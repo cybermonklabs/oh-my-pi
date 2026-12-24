@@ -497,6 +497,7 @@ import {
 	type LaunchCompletionEntry,
 } from "./launch-completion";
 import {
+	assistantTurnProducedOutput,
 	type BashExecutionMessage,
 	buildReplanTitleContext,
 	buildTitleDriftTurns,
@@ -667,8 +668,10 @@ import {
 	type RetryFallbackStateSnapshot,
 	type RouteHolds,
 	TurnRecovery,
+	type RetryReplacement,
 	type TurnRecoveryHost,
 } from "./turn-recovery";
+import { type CallerTaskFollower, type ReplyReceipt, type TaskEntry, type TaskResultSource, TaskRun } from "./task-run";
 import { YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -676,6 +679,7 @@ export * from "./agent-session-types";
 export { ModelCooldownError } from "./model-router";
 export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
 export type { RouteHolds } from "./turn-recovery";
+export type { CallerTaskFollower, TaskResult, TaskResultSource } from "./task-run";
 
 const SESSION_STOP_CONTINUATION_CAP = 8;
 /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
@@ -1142,9 +1146,17 @@ type AgentContinueSkipReason =
 
 type ScheduledAgentContinueOptions = {
 	source: string;
+	/**
+	 * The task this run continues: it runs only while that task may go on, and its requests go out for that task. The
+	 * current task when unset, except for a drain of queued input, where the batch the run takes decides
+	 * (`#acceptQueuedBatch`).
+	 */
+	task?: TaskRun;
 	delayMs?: number;
 	generation?: number;
 	shouldContinue?: () => boolean;
+	/** The run claimed the agent: its requests go out for {@link task}. */
+	onClaim?: () => void;
 	/** The tool choice the continued run's first turn goes out with: a retried turn's own (see `Agent.continue`). */
 	toolChoice?: ToolChoice;
 	/** Queue eligibility alone, without the scheduling checks this continuation changes. */
@@ -1166,6 +1178,8 @@ type ScheduledAgentContinueRequest = {
 	options: ScheduledAgentContinueOptions;
 	stopState: AgentRunStopState;
 	generation: number;
+	/** The task the run continues; undefined for a drain, whose batch decides. */
+	task: TaskRun | undefined;
 };
 
 type AgentContinueOutcome =
@@ -1218,6 +1232,26 @@ interface NextTurnTake {
 	messages: CustomMessage[];
 	preserveAdvisors: boolean;
 }
+
+/** How `AgentSession.#promptWithMessage` sends a prompt. */
+type PromptWithMessageOptions = Pick<
+	PromptOptions,
+	"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+> & {
+	/** A `prompt()` caller's own prompt: a task it starts is followed ({@link AgentSession.followCallerTasks}). */
+	fromCaller?: boolean;
+	prependMessages?: AgentMessage[];
+	skipPostPromptRecoveryWait?: boolean;
+	/** A caller's prompt: the usage check's refusal ends this prompt's run (`#runUsageAwarePreflight`). */
+	refusalEndsRun?: boolean;
+	acceptTerminalEmptyStop?: boolean;
+	/** Follow-ups held until this run goes live; queued behind it then. */
+	followUpBatch?: PromptFollowUps;
+	/** A hidden drain's take shares this run's claim but is released by the drain's own finally. */
+	queuedTake?: NextTurnTake;
+	/** The admitted task this prompt continues; without one the prompt is a new task. */
+	continues?: TaskRun;
+};
 
 interface AcceptedAliasOwner {
 	readonly signal?: AbortSignal;
@@ -1275,11 +1309,29 @@ type TaggedInputEffects = {
 
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
-	finish: (error?: unknown) => void | Promise<void>;
+	finish: TurnObservationFinish;
 	/** The observed turn returned; the observation only waits for owned async work. */
 	turnEnded: boolean;
 	closed: boolean;
 	turnError: unknown;
+	/**
+	 * The task whose result the observed turn's request has: the task of the first run that starts while the
+	 * observation is open, then each task that delivers the turn's own background job results while it waits.
+	 */
+	task: TaskResultSource | undefined;
+};
+
+/** Ends a turn observation with the turn's error, if any, and the task whose result the observed request has. */
+type TurnObservationFinish = (error?: unknown, task?: TaskResultSource) => void | Promise<void>;
+
+/**
+ * A claim for the next run of the agent ({@link AgentSession} `#claimRun`): the task the run continues (none for a
+ * drain, whose batch decides), and the task and retry episode its requests are bound to.
+ */
+type RunClaim = {
+	readonly task: TaskRun | undefined;
+	binding: { task: TaskRun; episode: number };
+	readonly drain: boolean;
 };
 
 type ActiveAgentContinue = {
@@ -1885,9 +1937,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#asyncDeliveryEpoch = 0;
 
 	readonly #irc: IrcBridge;
-	#ircWakeTurnObserver:
-		| ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
-		| undefined;
+	#ircWakeTurnObserver: ((records: AgentMessage[]) => TurnObservationFinish | undefined) | undefined;
 	/** Active {@link holdIrcWakes} holds. */
 	#ircWakeHolds = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #wakeForIrc}). */
@@ -2273,9 +2323,292 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
 
 	#resetPromptMaintenanceState(): void {
-		this.#recovery.resetForNewPrompt();
 		this.#maintenance.resetForNewPrompt();
 		this.#yieldTerminationPending = false;
+	}
+
+	#taskIds = 0;
+	/**
+	 * The task the newest admission made current ({@link TaskRun}): the session's retry state, outcome and route stop
+	 * are its.
+	 */
+	#task = new TaskRun(0, "session");
+	/** Admitted tasks not yet closed: a stop, a dispose or a committed session switch revokes each. */
+	readonly #liveTasks = new Set<TaskRun>([this.#task]);
+	/**
+	 * The claim the next run to start consumes at its `agent_start` ({@link #claimRun}): one token per agent call, so a
+	 * call can drop only its own unused claim, never a newer one.
+	 */
+	#pendingClaim: RunClaim | undefined;
+	/**
+	 * The run in flight was claimed to drain queued input, for no task of its own: the batch it takes decides its task
+	 * ({@link #acceptQueuedBatch}). A run claimed for a task carries the input it takes in that task.
+	 */
+	#drainRun = false;
+	/** The task and retry episode the replies arriving now were sent under, fixed when their run was claimed. */
+	#streamBinding: { task: TaskRun; episode: number } = { task: this.#task, episode: 0 };
+	/** What each reply carries back ({@link ReplyReceipt}), recorded as the reply arrives. */
+	readonly #receipts = new WeakMap<AssistantMessage, ReplyReceipt>();
+	/** The replies of the run whose events arrive now, until its `agent_end`. */
+	#runReceipts: ReplyReceipt[] = [];
+	/** The task each message of an accepted queued batch belongs to ({@link #acceptQueuedBatch}). */
+	readonly #inputTasks = new WeakMap<AgentMessage, TaskRun>();
+	/**
+	 * The task queued input arrived for: the task whose run was in flight, or `null` for input that arrived with no
+	 * live task's run in flight. A requeued message keeps its mark.
+	 */
+	readonly #queuedFor = new WeakMap<AgentMessage, TaskRun | null>();
+
+	/**
+	 * Admits a new task: an entry's runs, replies, retries and outcome are its own from here. The tasks before it are
+	 * closed when it claims its first run ({@link #claimRun}); an entry that ends without a run of its own releases
+	 * it ({@link #releaseTask}).
+	 */
+	#admitNewTask(entry: TaskEntry, options: { acceptTerminalEmptyStop?: boolean; ownerWork?: boolean } = {}): TaskRun {
+		const task = new TaskRun(++this.#taskIds, entry, {
+			previous: this.#task,
+			acceptTerminalEmptyStop: options.acceptTerminalEmptyStop,
+			ownerWork: options.ownerWork,
+		});
+		this.#task = task;
+		this.#liveTasks.add(task);
+		return task;
+	}
+
+	/**
+	 * `task`'s entry ended without a run of its own: its input went to a running turn, stayed in the transcript, or was
+	 * dropped. While no newer admission replaced it, the task before it is current again.
+	 */
+	#releaseTask(task: TaskRun): void {
+		if (task.dispatched) return;
+		const previous = task.release();
+		this.#liveTasks.delete(task);
+		if (this.#task === task && previous) this.#task = previous;
+	}
+
+	/**
+	 * Whether `task`, a new task, may claim its run now: it is not revoked, and no newer task replaced it as current. A
+	 * prompt is never replaced: a background entry admitted during its setup gives way to it instead.
+	 */
+	#mayDispatch(task: TaskRun): boolean {
+		return task.live && (task === this.#task || task.entry === "prompt");
+	}
+
+	/** Whether a run of `task` may be claimed now: a continuation while the task is live, a new task by {@link #mayDispatch}. */
+	#mayDispatchTask(task: TaskRun): boolean {
+		return task.dispatched ? task.live : this.#mayDispatch(task);
+	}
+
+	/**
+	 * Claims the next run for `task` (the current task when undefined); call it in the step that makes the agent call.
+	 * The run's requests are bound here, before dispatch, to that task and its retry episode of this moment; the run's
+	 * start marks a named task dispatched ({@link #markDispatched}).
+	 */
+	#claimRun(task: TaskRun | undefined): RunClaim | undefined {
+		// A run in flight: the agent call this claim precedes is refused as busy. It claims nothing, and leaves a pending
+		// claim alone.
+		if (this.agent.state.isStreaming) return undefined;
+		const bound = task ?? this.#task;
+		const claim: RunClaim = { task, binding: { task: bound, episode: bound.retry.id }, drain: task === undefined };
+		this.#pendingClaim = claim;
+		return claim;
+	}
+
+	/** Drops `claim` if no run consumed it: it never touches another call's claim. */
+	#dropClaim(claim: RunClaim | undefined): void {
+		if (claim && this.#pendingClaim === claim) this.#pendingClaim = undefined;
+	}
+
+	/**
+	 * Makes the agent call `start` under a claim for `task` (a drain's batch decides when undefined). The agent takes a
+	 * run with no await before it, so a call that did not take it at once started no run of this claim; and a claim no
+	 * run consumed is dropped when the call settles. `onClaimed` runs when the claim is made (the agent was idle).
+	 */
+	#startClaimedRun(task: TaskRun | undefined, start: () => Promise<void>, onClaimed?: () => void): Promise<void> {
+		const claim = this.#claimRun(task);
+		if (claim) onClaimed?.();
+		let run: Promise<void>;
+		try {
+			run = start();
+		} catch (error) {
+			this.#dropClaim(claim);
+			throw error;
+		}
+		if (!this.agent.state.isStreaming) this.#dropClaim(claim);
+		// The caller gets the call's own promise, so a refusal reaches it in the same microtask turn.
+		const drop = () => this.#dropClaim(claim);
+		void run.then(drop, drop);
+		return run;
+	}
+
+	/**
+	 * `task` claimed its first run: it is the current task, and the tasks it superseded close. A task still in its setup
+	 * is a concurrent entry, not one this run supersedes.
+	 */
+	#markDispatched(task: TaskRun): void {
+		if (task.dispatched) return;
+		for (const superseded of task.dispatch()) void this.#closeTask(superseded);
+		this.#task = task;
+		if (task.ownerWork) this.#followCallerTask(task);
+	}
+
+	/** What each {@link followCallerTasks} follower follows: the latest task of the caller's request, and every one. */
+	readonly #callerTaskFollowers = new Set<{ task: TaskRun | undefined; followed: WeakSet<TaskRun> }>();
+
+	/**
+	 * Follows the tasks a caller drives on this session (the task executor): each task a `prompt()`, `retry()` or
+	 * `restoreInterruptedTurn()` starts while it follows, each wake by the parent's own IRC message, and each turn that
+	 * delivers this session's own background job results, which the caller awaits as part of its request. `result` is the latest such task's result, whatever task
+	 * the session runs on its own meanwhile (an IRC wake, another idle delivery, an extension's turn).
+	 */
+	followCallerTasks(): CallerTaskFollower {
+		const follower = { task: undefined as TaskRun | undefined, followed: new WeakSet<TaskRun>() };
+		this.#callerTaskFollowers.add(follower);
+		return {
+			get result() {
+				return follower.task?.result;
+			},
+			owns: message => {
+				const task = message.role === "assistant" ? this.#receipts.get(message)?.task : undefined;
+				return task !== undefined && follower.followed.has(task);
+			},
+			stop: () => {
+				this.#callerTaskFollowers.delete(follower);
+			},
+		};
+	}
+
+	#followCallerTask(task: TaskRun): void {
+		for (const follower of this.#callerTaskFollowers) {
+			follower.task = task;
+			follower.followed.add(task);
+		}
+	}
+
+	/** Closes `task` once: no run of it starts again, its result is fixed, and a retry it left open ends. */
+	async #closeTask(task: TaskRun): Promise<void> {
+		if (!task.close()) return;
+		this.#liveTasks.delete(task);
+		try {
+			await this.#recovery.closeEpisode(task);
+		} catch (error) {
+			logger.warn("Closing a task's retry failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/**
+	 * A new transcript replaced the session's (`/new`, `/clear`, a switch): its tasks are revoked, so none sends into
+	 * the new transcript, which starts with no task of its own. Returns what a rollback restores ({@link #leaveTranscript}).
+	 */
+	#enterTranscript(): { revoked: TaskRun[]; previous: TaskRun; entered: TaskRun } {
+		const revoked = this.#revokeLiveTasks("session");
+		// The outgoing transcript's retries stop waiting now; each ends as cancelled when its wait wakes.
+		for (const task of revoked) if (task.dispatched) this.#recovery.abortRetry(task, { cutOff: true });
+		const previous = this.#task;
+		const entered = new TaskRun(++this.#taskIds, "session");
+		this.#task = entered;
+		this.#liveTasks.add(entered);
+		return { revoked, previous, entered };
+	}
+
+	/** A switch rolled back: only its own revocation goes, and the task that was current is again, unless a newer one is. */
+	#leaveTranscript(change: { revoked: TaskRun[]; previous: TaskRun; entered: TaskRun }): void {
+		for (const task of change.revoked) task.revocations.delete("session");
+		this.#liveTasks.delete(change.entered);
+		if (this.#task === change.entered) this.#task = change.previous;
+	}
+
+	/** Revokes every live task for `reason`; returns them, for a rollback that releases its own revocation. */
+	#revokeLiveTasks(reason: string): TaskRun[] {
+		const revoked = [...this.#liveTasks];
+		for (const task of revoked) task.revocations.add(reason);
+		return revoked;
+	}
+
+	/**
+	 * A stop: every live task is revoked at once, so nothing of it is dispatched again, and closes once. The current
+	 * task's input queued during its run, when the stop leaves any, continues it in one drain ({@link
+	 * TaskRun.drainGrant}); it closes after that drain. The closes publish without waiting for extension handlers:
+	 * one may await this stop.
+	 */
+	#stopTasks(cutOff: boolean): { stopped: TaskRun[]; done: Promise<void> } {
+		const stopped = this.#revokeLiveTasks("stop");
+		const current = this.#task;
+		const closes: Promise<void>[] = [];
+		for (const task of stopped) {
+			this.#liveTasks.delete(task);
+			// An admission still in its setup sends nothing now; its entry hands the session back as it ends.
+			if (!task.dispatched) continue;
+			const keepOpen = task === current && this.#hasQueuedInputFor(task);
+			task.drainGrant = keepOpen;
+			if (keepOpen) this.#liveTasks.add(task);
+			else task.close();
+			closes.push(this.#recovery.stopTask(task, { cutOff, keepOpen }));
+		}
+		return { stopped, done: Promise.allSettled(closes).then(() => undefined) };
+	}
+
+	/** Whether input queued during `task`'s run is still queued. */
+	#hasQueuedInputFor(task: TaskRun): boolean {
+		return (
+			this.agent.peekSteeringQueue().some(message => this.#queuedFor.get(message) === task) ||
+			this.agent.peekFollowUpQueue().some(message => this.#queuedFor.get(message) === task)
+		);
+	}
+
+	/** Marks queued input with the task it arrived for ({@link #queuedFor}); a message marked before keeps its mark. */
+	#noteQueuedInput(): void {
+		const owner = this.isStreaming && this.#task.live ? this.#task : null;
+		for (const message of this.agent.peekSteeringQueue()) {
+			if (!this.#queuedFor.has(message)) this.#queuedFor.set(message, owner);
+		}
+		for (const message of this.agent.peekFollowUpQueue()) {
+			if (!this.#queuedFor.has(message)) this.#queuedFor.set(message, owner);
+		}
+	}
+
+	/**
+	 * A run took `messages`, one queued batch. A run claimed for a task (a retry, a tool loop, a prompt) carries the
+	 * input in that task. In a drain, the batch itself decides the task its requests go out for, never what else is
+	 * queued: input queued during the current task's run continues it (also in the one drain a stop granted it); a batch
+	 * with input that arrived with no live task's run in flight starts a new task.
+	 */
+	#acceptQueuedBatch(messages: readonly AgentMessage[]): void {
+		// A batch taken before its run's `agent_start` belongs to the pending claim's run.
+		const claim = this.#pendingClaim;
+		const drain = claim ? claim.drain : this.#drainRun;
+		if (!drain) {
+			const runTask = claim ? claim.binding.task : this.#streamBinding.task;
+			for (const message of messages) this.#inputTasks.set(message, runTask);
+			return;
+		}
+		const current = this.#task;
+		const continuable = current.live || current.drainGrant;
+		const continues =
+			continuable &&
+			messages.every(message => {
+				const owner = this.#queuedFor.get(message);
+				return owner === undefined || owner === current;
+			});
+		const task = continues ? current : this.#admitNewTask("queued-input");
+		this.#markDispatched(task);
+		for (const message of messages) this.#inputTasks.set(message, task);
+		// The drain's run is this task's from here: its replies, route stop and turn observation read it.
+		const binding = { task, episode: task.retry.id };
+		if (claim) claim.binding = binding;
+		else this.#streamBinding = binding;
+	}
+
+	/** Removes a settled reply from its task's settling set; an episode waiting on it may end now. */
+	#settleReceipt(receipt: ReplyReceipt): void {
+		if (!receipt.task.settling.delete(receipt)) return;
+		this.#recovery.onReceiptSettled(receipt.task).catch(error =>
+			logger.warn("Ending a retry after its last reply settled failed", {
+				error: error instanceof Error ? error.message : String(error),
+			}),
+		);
 	}
 
 	#acquirePowerAssertion(): void {
@@ -2875,6 +3208,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turn's yield/output and relay it as this wake's reply.
 		let observation: TurnObservation | undefined;
 		this.#resetPromptMaintenanceState();
+		// A wake is a new task; a wake whose records get no turn of their own releases it. The parent's own message
+		// goes on with the parent's request: its caller follows the wake ({@link followCallerTasks}).
+		const task = this.#admitNewTask("wake");
+		if (wakeRecords.some(record => this.#irc.isParentRecord(record))) this.#followCallerTask(task);
 		// Capture the generation before the wake so its post-prompt recovery wait
 		// bails the instant an abort (which bumps #promptGeneration) supersedes
 		// this wake — otherwise the wait would follow a successor turn (a queued
@@ -2989,6 +3326,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.debug("IRC wake turn deferred to the ACP client's next turn");
 				return;
 			}
+			// A newer task took this wake's place during the preparation: its records go to that task's turn, or wake a
+			// turn of their own once it ends.
+			if (task.live && !this.#mayDispatch(task)) {
+				releaseOpeners?.();
+				this.#irc.queueAside(records);
+				this.#resumeStrandedIrcAsides();
+				return;
+			}
 			// An abort during the preparation supersedes what it prepared: as after an abort during the compaction
 			// wait above, the records take the stranded-aside path.
 			if (preparation.commit() === undefined) {
@@ -3010,7 +3355,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// turn, where it would make that turn's end look as if it had a continuation of its own.
 			custody.handOff();
 			prompted = true;
-			const run = this.agent.prompt(records);
+			const run = this.#startClaimedRun(task, () => this.agent.prompt(records));
 			dispatched();
 			await run;
 		} catch (error) {
@@ -3034,6 +3379,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		} finally {
 			releaseOpeners?.();
+			this.#releaseTask(task);
 			this.#turnSetupAbortControllers.delete(setupAbort);
 			dispatched();
 			// The agent emits a turn's `agent_end`, which registers its maintenance, before the
@@ -3101,7 +3447,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Turn observer failed to start", { error: String(error) });
 		}
 		if (!finish) return undefined;
-		const observation: TurnObservation = { finish, turnEnded: false, closed: false, turnError: undefined };
+		const observation: TurnObservation = {
+			finish,
+			turnEnded: false,
+			closed: false,
+			turnError: undefined,
+			task: undefined,
+		};
 		this.#openTurnObservation = observation;
 		return observation;
 	}
@@ -3139,7 +3491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		observation.closed = true;
 		if (this.#openTurnObservation === observation) this.#openTurnObservation = undefined;
 		try {
-			await observation.finish(observation.turnError);
+			await observation.finish(observation.turnError, observation.task);
 		} catch (error) {
 			logger.warn("Turn observer failed to finish", { error: String(error) });
 		}
@@ -3755,13 +4107,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
-			abortInProgress: () => this.#abortInProgress,
 			streamingEditAbortTriggered: () => this.#streamingEditGuard.abortTriggered,
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
+			currentTask: () => this.#task,
+			runTask: () => this.#streamBinding.task,
+			receiptOf: message => this.#receipts.get(message),
 			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
 			sessionId: () => this.sessionId,
-			emitSessionEvent: event => this.#emitSessionEvent(event),
+			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			queueHiddenNextTurnMessage: async message => {
 				await this.sendCustomMessage(
 					{
@@ -3986,6 +4340,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let turnError: unknown;
 				let prepared = false;
 				const inFlightEpoch = this.#beginInFlight();
+				// A delivery to an idle session is a new task; one that gets no turn of its own releases it. One that delivers
+				// this session's own background job results goes on with the request that awaits those jobs.
+				const task = this.#admitNewTask("idle-delivery", {
+					ownerWork: messages.some(
+						message => message.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE,
+					),
+				});
 				try {
 					// The turn applies the extensions' system prompt, as every run start does. A run that started during
 					// the preparation keeps its own and takes the deliveries as asides, as an IRC wake's records go to a
@@ -4015,6 +4376,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#irc.queueAside(messages);
 						return "deferred";
 					}
+					// A newer task took this delivery's place: its turn takes the deliveries as asides, as a running one does.
+					if (task.live && !this.#mayDispatch(task)) {
+						this.#irc.queueAside(messages);
+						this.#resumeStrandedIrcAsides();
+						return "deferred";
+					}
 					if (preparation.commit() === undefined) {
 						if (await this.#sessionGenerationChanged(sessionGeneration)) {
 							this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_SESSION));
@@ -4037,7 +4404,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						return;
 					}
-					await this.agent.prompt(messages.length === 1 ? first : messages);
+					await this.#startClaimedRun(task, () => this.agent.prompt(messages.length === 1 ? first : messages));
 				} catch (error) {
 					turnError = error;
 					throw error;
@@ -4046,6 +4413,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (prepared) this.#tools.clearTurnSystemPromptOverride();
 					this.#usagePreflightReadyForNextModelCall = false;
 					this.#usagePreflightReadyModel = undefined;
+					this.#releaseTask(task);
 					this.#endInFlight(inFlightEpoch);
 					// The delivery receipt settles when injectIdle returns; waiting for
 					// owned deliveries here would wait on this very flush.
@@ -4303,9 +4671,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			schedulePostPromptTask: task => this.#schedulePostPromptTask(task),
 			continueAgent: async () => {
 				// A guard's recovery run is a run of the session's own: what a queued batch it takes prepares ends with it.
+				// It continues the task whose run the guard stopped.
 				const epoch = this.#beginInFlight();
+				const task = this.#streamBinding.task;
 				try {
-					await this.#continueAgent();
+					await this.#continueAgent(undefined, undefined, { task });
 				} finally {
 					this.#endInFlight(epoch);
 				}
@@ -4656,7 +5026,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
 			dropPersistedAssistantTurnDurably: message => this.#recovery.dropPersistedAssistantTurnDurably(message),
 			retainTerminalFailure: message => {
-				this.#prunedTerminalFailure = message;
+				// A run's end maintenance retains its own task's failure; a check before any run, the current task's.
+				const task =
+					this.agent.state.isStreaming || this.#inFlightAgentEndMaintenance.size > 0
+						? this.#streamBinding.task
+						: this.#task;
+				this.#prunedTerminalFailure = { task, message };
 			},
 			runRecoveryCompactionWithRollback: (reason, message, options) =>
 				this.#recovery.runRecoveryCompactionWithRollback(reason, message, options),
@@ -6387,7 +6762,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * mode, task executor) still see the terminal error instead of a silently
 	 * successful-looking state.
 	 */
-	#prunedTerminalFailure: AssistantMessage | undefined = undefined;
+	#prunedTerminalFailure: { task: TaskRun; message: AssistantMessage } | undefined = undefined;
 
 	/**
 	 * In-flight {@link #dispatchAgentEvent} promises. agent-core invokes the
@@ -6415,18 +6790,59 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
 		// Taken as the run emits it, before the queued handlers: the call that awaited the run reads it at once.
+		let runReceipts: ReplyReceipt[] | undefined;
 		if (event.type === "agent_start") {
 			this.#runCount++;
 			this.#routeStopped = false;
+			// The run consumes the claim its agent call made: its requests go out for the task and retry episode bound
+			// there, and a claimed task's first run makes it current and closes the tasks it superseded.
+			const claim = this.#pendingClaim;
+			this.#pendingClaim = undefined;
+			if (claim) {
+				this.#streamBinding = claim.binding;
+				this.#drainRun = claim.drain;
+				if (claim.task) this.#markDispatched(claim.task);
+			} else {
+				// No claim: an extension or SDK caller started the agent directly. That is new work, a task of its own
+				// that supersedes the tasks before it, never a silent continuation of the current task.
+				const started = this.#admitNewTask("agent-run");
+				this.#streamBinding = { task: started, episode: started.retry.id };
+				this.#drainRun = false;
+				this.#markDispatched(started);
+			}
+			const task = this.#streamBinding.task;
+			// An open turn observation reads the result of its turn's task, then of the deliveries of that turn's own
+			// background job results ({@link TurnObservation.task}).
+			const observation = this.#openTurnObservation;
+			if (observation && (observation.task === undefined || task.ownerWork)) observation.task = task;
+			this.#runReceipts = [];
+		} else if (event.type === "message_end") {
+			const message = event.message;
+			if (message.role === "assistant") {
+				// The reply carries back what it was sent under, before any handler can delay its settlement.
+				const { task, episode } = this.#streamBinding;
+				const receipt = task.receive(message, episode);
+				this.#receipts.set(message, receipt);
+				this.#runReceipts.push(receipt);
+			} else {
+				// A queued batch the run took decides the task of the requests that follow it.
+				const owner = this.#inputTasks.get(message);
+				if (owner && owner !== this.#streamBinding.task) {
+					this.#streamBinding = { task: owner, episode: owner.retry.id };
+				}
+			}
 		} else if (event.type === "agent_end") {
 			this.#routeStopped = event.stop !== undefined;
 			if (event.stop) {
 				this.#lastRouteStop = event.stop;
 				this.#lastRouteStopRun = this.#runCount;
+				this.#streamBinding.task.noteRouteStop(event.stop);
 			}
+			runReceipts = this.#runReceipts;
+			this.#runReceipts = [];
 			if (this.#drainedAsideRun && !this.agent.state.isStreaming) this.#clearDrainedAsideRun(this.#drainedAsideRun);
 		}
-		const processing = this.#dispatchAgentEvent(event);
+		const processing = this.#dispatchAgentEvent(event, runReceipts);
 		this.#inFlightEventHandlers.add(processing);
 		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
 		return processing;
@@ -6477,7 +6893,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `#postPromptTasksPromise` is set the moment `#emit` invokes this handler, so
 	 * the recovery wait always sees the in-flight handler and blocks until it — and
 	 * everything it schedules — settles. */
-	#dispatchAgentEvent = async (event: AgentEvent): Promise<void> => {
+	#dispatchAgentEvent = async (event: AgentEvent, runReceipts: ReplyReceipt[] = []): Promise<void> => {
 		// Revoke before the first await: delayed end-of-turn maintenance must
 		// never revoke a foreground-control grant acquired by a later prompt.
 		const computerControlRevocation =
@@ -6504,12 +6920,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if ((event.type === "message_start" || event.type === "message_end") && isAdvisorCard(event.message)) {
 				this.#advisors.trackCardEvent(processing);
 			}
+			// An answer settles with its message_end; a failure with its run's end maintenance (below).
+			const receipt =
+				event.type === "message_end" ? this.#receipts.get(event.message as AssistantMessage) : undefined;
+			if (receipt && assistantTurnProducedOutput(receipt.message)) {
+				void processing.finally(() => this.#settleReceipt(receipt)).catch(() => {});
+			}
 			return processing;
 		}
+		const runTask = this.#streamBinding.task;
 		const generation = this.#activeAgentPromptGeneration;
 		const promptSequence = this.#promptSequence;
 		// The core appends a newer run's messages to this array while this run's maintenance can still be running.
-		const endSnapshot = { messages: [...this.agent.state.messages], turnId: Math.max(0, this.#turnIndex - 1) };
+		const endSnapshot = {
+			messages: [...this.agent.state.messages],
+			turnId: Math.max(0, this.#turnIndex - 1),
+			task: runTask,
+		};
 		const stopState = this.#agentRunStopState;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#trackPostPromptTask(promise);
@@ -6549,6 +6976,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolve();
 			// This turn's end is published: an end it held open settles if nothing else owes it.
 			this.#settleCancelledContinuation();
+			for (const receipt of runReceipts) {
+				if (!assistantTurnProducedOutput(receipt.message)) this.#settleReceipt(receipt);
+			}
+			// The drain a stop granted ran: with none of the stopped run's input left, the stopped task closes.
+			if (runTask.drainGrant && !this.#hasQueuedInputFor(runTask)) void this.#closeTask(runTask);
 		}
 	};
 
@@ -7112,7 +7544,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#processAgentEvent = async (
 		event: AgentEvent,
-		endSnapshot?: { messages: AgentMessage[]; turnId: number },
+		endSnapshot?: { messages: AgentMessage[]; turnId: number; task: TaskRun },
 	): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
 		const stopState = this.#agentRunStopState;
@@ -7570,7 +8002,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// took it), a retry it continued ends with it, and a fresh persistent session writes its file so
 			// closing before any assistant reply does not lose the prompt the run recorded.
 			if (event.stop) {
-				await this.#recovery.endRetryOnRouteStop(event.stop);
+				await this.#recovery.endRetryOnRouteStop(event.stop, endSnapshot.task);
 				await this.settleInFlightMessagePersistence();
 				if (event.messages.length > 0) await this.sessionManager.ensureOnDisk();
 			}
@@ -7829,7 +8261,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
-					this.#recovery.resolveRetry();
+					this.#recovery.resolveRetry(endSnapshot.task);
 					if (compactionResult.continuationScheduled) await settleContinuing({ willContinue: true });
 					else await stop("active-goal-compaction-blocked");
 					return;
@@ -7861,7 +8293,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// hidden retry while #ttsrAbortPending is still true.
 			if (msg.stopReason === "aborted") {
 				// A TTSR self-repair retry goes on; any other abort ends the retry saga it cut short.
-				if (ttsrAbortPendingAtAgentEnd) this.#recovery.resolveRetry();
+				if (ttsrAbortPendingAtAgentEnd) this.#recovery.resolveRetry(endSnapshot.task);
 				else await this.#recovery.resolveAbortedRetry(msg);
 				this.#resetSessionStopContinuationState();
 				if (ttsrAbortPendingAtAgentEnd) await settleContinuing({ willContinue: true });
@@ -7938,7 +8370,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// continue, telemetry) still fire — matching the pre-fix flow for
 			// `stopReason === "error"`.
 			if (this.#recovery.isClassifierRefusal(msg)) {
-				this.#prunedTerminalFailure = msg;
+				this.#prunedTerminalFailure = { task: this.#streamBinding.task, message: msg };
 				this.#recovery.removeAssistantMessageFromActiveContext(msg);
 			} else if (!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
 				// No retry, fallback, or compaction continuation fired: this errored
@@ -7950,7 +8382,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// persisting one would replay an empty assistant turn on reload.
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
-			this.#recovery.resolveRetry();
+			this.#recovery.resolveRetry(endSnapshot.task);
 
 			if (!checkedCompaction) {
 				maintenanceRoute("bottom-checkCompaction");
@@ -8114,7 +8546,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * cleared so a later agent-only batch never reuses it. Resolves false, claiming nothing, when the session is
 	 * disposed before the claim.
 	 */
-	async #continueAgent(signal?: AbortSignal, options?: AgentContinueOptions): Promise<boolean> {
+	async #continueAgent(
+		signal?: AbortSignal,
+		options?: AgentContinueOptions,
+		claimFor?: { task: TaskRun | undefined; onClaimed?: () => void },
+	): Promise<boolean> {
 		if (this.agent.state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -8131,7 +8567,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const preparedBefore = this.#preparedRun;
 		this.#continueNeedsWakePreparation = true;
 		try {
-			await this.agent.continue(signal, options);
+			// `continue()` takes the agent with no await before it: the run it starts is the claimed task's (a drain's
+			// batch decides when no task is named).
+			await this.#startClaimedRun(claimFor?.task, () => this.agent.continue(signal, options), claimFor?.onClaimed);
 		} finally {
 			this.#continueNeedsWakePreparation = false;
 			if (this.#pendingWithdrawnBatchRestore) {
@@ -8390,12 +8828,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (isAutomaticRetry && request.options.shouldContinue && !request.options.shouldContinue()) {
 						return { status: "skipped", reason: "should-continue-false" };
 					}
-					const claimed = await this.#continueAgent(signal, {
-						toolChoice: request.options.toolChoice,
-						followUpWake: taggedFollowUpWake
-							? { accept: this.#canWakeForTaggedFollowUp, onClaimed: onStart }
-							: undefined,
-					});
+					// The task this continues may not go on any more (a stop or a session change revoked it).
+					if (request.task && !request.task.live) return { status: "skipped", reason: "should-continue-false" };
+					const claimed = await this.#continueAgent(
+						signal,
+						{
+							toolChoice: request.options.toolChoice,
+							followUpWake: taggedFollowUpWake
+								? { accept: this.#canWakeForTaggedFollowUp, onClaimed: onStart }
+								: undefined,
+						},
+						{ task: request.task, onClaimed: request.options.onClaim },
+					);
 					if (!claimed) return { status: "skipped", reason: "session-unavailable" };
 					return { status: "completed" };
 				} catch (error) {
@@ -8512,6 +8956,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options,
 			stopState: this.#agentRunStopState,
 			generation: options.generation ?? this.#promptGeneration,
+			// Continue(task, cause): the task of the run whose maintenance schedules it, captured now, so a newer task's
+			// admission does not take this continuation over.
+			task: options.task ?? (options.hasQueuedInput ? undefined : this.#streamBinding.task),
 		};
 		logger.debug("agent.continue scheduled", {
 			source: options.source,
@@ -8530,6 +8977,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				if (canStart && !canStart()) {
+					this.#skipAgentContinue("should-continue-false", request);
+					return;
+				}
+				// A stop, a session change or a newer task's first run revoked the task this continues.
+				if (request.task && !request.task.live) {
 					this.#skipAgentContinue("should-continue-false", request);
 					return;
 				}
@@ -8644,6 +9096,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#scheduleAutoContinuePrompt(generation: number): boolean {
 		// Capture the run that is current when this continuation is scheduled.
 		const stopState = this.#agentRunStopState;
+		// The prompt continues the task whose turn the compaction rewrote; it takes over an open retry's next attempt.
+		const task = this.#streamBinding.task;
+		let replacement: RetryReplacement | undefined;
 		const continuePrompt = async (): Promise<boolean | CostCapRefusal> => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
 			// delegate-via-tasks / phased-todo reminders on this auto-resumed turn. This runs
@@ -8664,8 +9119,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				autoContinuePrompt,
 				{
 					skipPostPromptRecoveryWait: true,
+					continues: task,
 					prependMessages: eagerNudges.length > 0 ? eagerNudges : undefined,
 					onPromptAdmitted: () => {
+						if (task.live) replacement = this.#recovery.adoptReplacement(task);
 						if (stopState !== this.#agentRunStopState) return;
 						stopState.ownContinuationSequence = this.#promptSequence;
 						this.#adoptOwnContinuationSequence(stopState, stopState.deferredEnd);
@@ -8697,6 +9154,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Dropped before its run started (a cost-cap refusal included): the run's end still gets its stop
 					// pass and terminal settle.
 					if (!started) this.#recordDroppedContinuation(stopState, generation);
+					// A retry this prompt took over and left with no reply ends now, or once its last reply settled.
+					await this.#recovery.onReplacementEnded(task, replacement).catch(error =>
+						logger.error("Ending a retry the post-compaction prompt took over threw", {
+							error: error instanceof Error ? error.message : String(error),
+						}),
+					);
 				}
 			},
 			{ generation },
@@ -10241,7 +10704,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// cut-off. The reason says the kind to a sync subagent of the turn or of a continuation
 		// already running.
 		const stop = options.ownedJobsEnd === "stop" || options.reason === postmortem.Reason.SIGINT;
-		this.#recovery.abortRetry({ cutOff: !stop });
+		// Disposal revokes every task's outgoing work; a retry each left waiting ends with its cancelled wait.
+		for (const task of this.#revokeLiveTasks("dispose")) this.#recovery.abortRetry(task, { cutOff: !stop });
 		this.abortCompaction();
 		const processEnds = options.reason !== undefined && options.reason !== postmortem.Reason.MANUAL;
 		const abortReason = stop
@@ -10586,6 +11050,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// its record instead of landing here (mirrors newSession()). The reset has no rollback, so the
 		// queued records go with the bump and any end held open for a turn one of them promised settles now.
 		this.#sessionGeneration++;
+		// The cleared transcript's work is no longer the session's: no task of it is dispatched again.
+		this.#enterTranscript();
 		this.#discardOutgoingIrcRecords(true);
 		// Nothing a run prepared for the old transcript carries over into the cleared one.
 		this.#preparedRun = undefined;
@@ -11009,13 +11475,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Most recent settled assistant message. A classifier-refusal turn pruned
-	 * from active context at settle is still reported until the next run
-	 * starts, so terminal-outcome consumers (print mode, task executor) see
-	 * the refusal error rather than the previous turn — or nothing.
+	 * The current task's outcome: its latest reply, also a failed one its retry took out of the live context or a
+	 * classifier refusal pruned at settle, so terminal-outcome consumers (print mode, task executor) see the error
+	 * rather than the previous task's turn. A task that sent no request (refused before it, or with no route to send
+	 * it on) has none. Before any task, the transcript's last assistant message.
 	 */
 	getLastAssistantMessage(): AssistantMessage | undefined {
-		return this.#prunedTerminalFailure ?? this.#findLastAssistantMessage();
+		const task = this.#task;
+		// A failure pruned from the context is its own task's outcome, never a later task's.
+		const pruned = this.#prunedTerminalFailure;
+		if (pruned?.task === task) return pruned.message;
+		const outcome = task.result.outcome;
+		return outcome ?? (task.entry === "session" ? this.#findLastAssistantMessage() : undefined);
 	}
 	/** Current effective system prompt blocks (includes any per-turn extension modifications) */
 	get systemPrompt(): string[] {
@@ -12793,40 +13264,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * continuation. Both then wait for the continuation's end and report its route stop.
 	 */
 	async #resumeIdle(onAdmitted?: () => void, onScheduled?: () => void): Promise<void> {
-		// The resume marks each cut-off turn it drops by its entry, found on the whole stored branch: the entries before
-		// the newest compaction's cut are read first.
-		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
-		// The resume's runs start after this point.
-		const firstRun = this.#runCount + 1;
-		const prompt = this.#recovery.prepareResume();
-		if (!prompt) {
-			// A handoff or full compaction can leave only the summary: it carries the
-			// summarized requests, so it is a conversation the directive can resume.
-			const resumable = this.agent.state.messages.some(
-				message =>
-					isUserAuthoredMessage(message) ||
-					message.role === "compactionSummary" ||
-					message.role === "branchSummary",
-			);
-			if (!resumable) {
-				throw new Error("Nothing to resume");
+		// A manual continue is a new task. A stop, a session switch or a newer task during its waits takes its place: it
+		// then sends nothing.
+		const task = this.#admitNewTask("manual-continue");
+		try {
+			// The resume marks each cut-off turn it drops by its entry, found on the whole stored branch: the entries
+			// before the newest compaction's cut are read first.
+			if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
+			// A switch that commits revokes this task; one that rolls back leaves it as it was.
+			if (this.isSessionTransitioning) await this.waitForSessionTransition();
+			if (!this.#mayDispatch(task)) return;
+			// The resume's runs start after this point.
+			const firstRun = this.#runCount + 1;
+			const prompt = this.#recovery.prepareResume();
+			if (!prompt) {
+				// A handoff or full compaction can leave only the summary: it carries the
+				// summarized requests, so it is a conversation the directive can resume.
+				const resumable = this.agent.state.messages.some(
+					message =>
+						isUserAuthoredMessage(message) ||
+						message.role === "compactionSummary" ||
+						message.role === "branchSummary",
+				);
+				if (!resumable) {
+					throw new Error("Nothing to resume");
+				}
+				// The directive is a prompt, a task of its own in this one's place.
+				this.#releaseTask(task);
+				await this.prompt(manualContinuePrompt, {
+					synthetic: true,
+					userInitiated: true,
+					expandPromptTemplates: false,
+					onPromptAdmitted: onAdmitted,
+				});
+			} else {
+				this.#noteUserTurn();
+				this.#todo.resetCycle();
+				this.#resetPromptMaintenanceState();
+				this.#scheduleAgentContinue({
+					source: "manual-continue",
+					task,
+					turnRecords: [prompt],
+					refusalEndsRun: true,
+				});
+				onScheduled?.();
+				await this.#waitForPostPromptRecovery();
 			}
-			await this.prompt(manualContinuePrompt, {
-				synthetic: true,
-				userInitiated: true,
-				expandPromptTemplates: false,
-				onPromptAdmitted: onAdmitted,
-			});
-		} else {
-			this.#noteUserTurn();
-			this.#todo.resetCycle();
-			this.#resetPromptMaintenanceState();
-			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
-			onScheduled?.();
-			await this.#waitForPostPromptRecovery();
+			const stop = this.#routeStopOfRunsFrom(firstRun);
+			if (stop) throw new ModelCooldownError(stop);
+		} finally {
+			this.#releaseTask(task);
 		}
-		const stop = this.#routeStopOfRunsFrom(firstRun);
-		if (stop) throw new ModelCooldownError(stop);
 	}
 
 	/**
@@ -13213,6 +13701,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...options,
 				followUpBatch: followUps,
 				refusalEndsRun: true,
+				fromCaller: true,
 				images: normalizedImages,
 				prependMessages:
 					preludeMessages.length > 0 ||
@@ -13477,6 +13966,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...options,
 			followUpBatch: followUps,
 			refusalEndsRun: true,
+			fromCaller: true,
 			prependMessages:
 				keywordNotices.length > 0 || openingModelNotice || openingImageNotice
 					? [
@@ -13508,12 +13998,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The agent's hook for each queued batch a run takes: the batch is prepared ({@link #prepareQueuedBatch}), and once
+	 * it is accepted, the batch itself decides which task its requests go out for ({@link #acceptQueuedBatch}), never
+	 * what else is queued.
+	 */
+	#prepareQueuedUserMessages = (
+		messages: readonly AgentMessage[],
+		signal: AbortSignal,
+		queue: QueuedMessageQueue,
+	): Promise<QueuedMessagePreparation> | undefined => {
+		const preparation = this.#prepareQueuedBatch(messages, signal, queue);
+		if (!preparation) {
+			this.#acceptQueuedBatch(messages);
+			return undefined;
+		}
+		return preparation.then(prepared => {
+			const commit = prepared.commit.bind(prepared);
+			prepared.commit = () => {
+				const additional = commit();
+				if (additional !== undefined) this.#acceptQueuedBatch(messages);
+				return additional;
+			};
+			return prepared;
+		});
+	};
+
+	/**
 	 * Queue ownership belongs to Agent; only actual user deliveries refresh submission policy. Agent messages alone
 	 * continue an open turn or run under what its preparation committed ({@link SessionTools.turnPromptPrepared}).
 	 * A batch of them is prepared as a wake (with the same withdrawal rollback as a user batch) when no turn or run
 	 * preparation governs it, or when a base prompt replaced that run's override since.
 	 */
-	#prepareQueuedUserMessages = (
+	#prepareQueuedBatch = (
 		messages: readonly AgentMessage[],
 		signal: AbortSignal,
 		queue: QueuedMessageQueue,
@@ -14228,23 +14744,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/**
+	 * Sends a prompt as a new task, unless it continues an admitted one (`continues`: the prompt a compaction opens to go
+	 * on with a turn, a manual continue's directive). A prompt that ends before its run went live (an abort, a refusal it
+	 * hands back) releases its admission; one whose setup throws stays the current task, which sent no request.
+	 */
 	async #promptWithMessage(
 		message: AgentMessage,
 		expandedText: string,
-		options?: Pick<
-			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
-		> & {
-			prependMessages?: AgentMessage[];
-			skipPostPromptRecoveryWait?: boolean;
-			/** A caller's prompt: the usage check's refusal ends this prompt's run ({@link #runUsageAwarePreflight}). */
-			refusalEndsRun?: boolean;
-			acceptTerminalEmptyStop?: boolean;
-			/** Follow-ups held until this run goes live; queued behind it then. */
-			followUpBatch?: PromptFollowUps;
-			/** A hidden drain's take shares this run's claim but is released by the drain's own finally. */
-			queuedTake?: NextTurnTake;
-		},
+		options?: PromptWithMessageOptions,
+	): Promise<boolean | CostCapRefusal> {
+		let task = options?.continues;
+		if (!task) {
+			task = this.#admitNewTask("prompt", { acceptTerminalEmptyStop: options?.acceptTerminalEmptyStop === true });
+			if (options?.fromCaller) this.#followCallerTask(task);
+		}
+		const result = await this.#promptAsTask(task, message, expandedText, options);
+		// A prompt that started no run of its own (dropped, refused as capped, or a call that ran nothing) hands the
+		// session back; a dispatched task stays.
+		if (options?.continues === undefined) this.#releaseTask(task);
+		return result;
+	}
+
+	async #promptAsTask(
+		task: TaskRun,
+		message: AgentMessage,
+		expandedText: string,
+		options?: PromptWithMessageOptions,
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
 		// or false for another pre-dispatch drop. The caller can hand back the unsent prompt.
@@ -14386,7 +14912,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
-			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 
 			// Recover a previously failed/incomplete assistant turn before sending.
 			// Successful historical turns take the cheaper pre-prompt threshold path
@@ -14472,7 +14997,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			}
 			// No await may separate these checks and taking the nextTurn messages from the commit.
-			if (setupAbort.signal.aborted || this.#promptGeneration !== generation) {
+			if (setupAbort.signal.aborted || this.#promptGeneration !== generation || !this.#mayDispatchTask(task)) {
 				return false;
 			}
 
@@ -14596,19 +15121,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nonMessageTokens,
 				cutoffCount: this.messages.length + messages.length,
 			});
+			// A stop or a newer task during the steps above: the prompt sends nothing.
+			if (!this.#mayDispatchTask(task)) return false;
 			try {
-				await this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-					// Only this prompt's successful claim wakes steers parked on its dispatch.
-					this.#wakeDispatchLiveWaiters();
-					unstartedRun = undefined;
-					if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
-					if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
-					options?.followUpBatch?.release();
-					this.#promptSentWithheldChanges = true;
-					// The level this turn's classification resolved is kept now: a turn canceled before its run went
-					// live keeps none.
-					this.#models.commitAutoThinkingLevel();
-				});
+				await this.#recovery.promptAgentWithIdleRetry(
+					messages,
+					agentPromptOptions,
+					() => {
+						// Only this prompt's successful claim wakes steers parked on its dispatch.
+						this.#wakeDispatchLiveWaiters();
+						unstartedRun = undefined;
+						if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
+						if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
+						options?.followUpBatch?.release();
+						this.#promptSentWithheldChanges = true;
+						// The level this turn's classification resolved is kept now: a turn canceled before its run went
+						// live keeps none.
+						this.#models.commitAutoThinkingLevel();
+					},
+					start => this.#startClaimedRun(task, start),
+				);
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
 			}
@@ -15755,6 +16287,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options: { admittedTurn: boolean; acceptTerminalEmptyStop?: boolean; callerKeepsMessage?: boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
+		// An agent-initiated turn is a new task; a message that gets no turn of its own releases it.
+		const task = this.#admitNewTask("agent-message", { acceptTerminalEmptyStop: options?.acceptTerminalEmptyStop });
 		// The send that started this may go unawaited (an extension's `sendMessage`), so hold waitForIdle() as an IRC
 		// wake does, until the turn is dispatched or the message gets none.
 		const dispatch = Promise.withResolvers<void>();
@@ -15860,6 +16394,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return false;
 			}
+			// A newer task took this one's place: the message waits for that task's turn as an aside. (A stop or a session
+			// change ends the preparation below, which keeps the message without a turn.)
+			if (task.live && !this.#mayDispatch(task)) {
+				if (!options?.callerKeepsMessage && this.#sessionGeneration === sessionGeneration) {
+					this.#turnRequestingAsides.add(message);
+					this.#irc.queueAside([message]);
+					this.#resumeStrandedIrcAsides();
+				}
+				return false;
+			}
 			const preparedMessages = preparation.commit();
 			if (!preparedMessages) {
 				// Kept in the transcript without a turn, dropped only when the session it belonged to is gone.
@@ -15868,14 +16412,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return false;
 			}
-			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
-			if (acceptTerminalEmptyStop) {
-				this.#resetPromptMaintenanceState();
-			}
-			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
+			if (options?.acceptTerminalEmptyStop === true) this.#resetPromptMaintenanceState();
 			// `agent.prompt` claims the agent with no await before it, so the next run to start is this turn's.
 			const firstRun = this.#runCount + 1;
-			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
+			const run = this.#startClaimedRun(task, () =>
+				this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message),
+			);
 			dispatched();
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
@@ -15892,7 +16434,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#usagePreflightReadyModel = undefined;
 			this.#usageRefusal = undefined;
-			this.#recovery.setAcceptTerminalEmptyStop(false);
+			this.#releaseTask(task);
 			this.#endInFlight(inFlightEpoch);
 			custody.release();
 			this.#turnSetupAbortControllers.delete(setupAbort);
@@ -16807,6 +17349,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#queueUpdateDeferDepth = 0;
 
 	#handleAgentQueueChange(): void {
+		this.#noteQueuedInput();
 		this.#wakeQueueDrainWaiters();
 		this.#emitQueueUpdateIfChanged();
 	}
@@ -18111,7 +18654,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#abortAutolearnCapture();
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#imageDescriptionAbortControllers) controller.abort(options?.reason);
-			this.#recovery.abortRetry({ cutOff });
+			// A stop revokes every live task now, so nothing of it is dispatched again, and a retry it left open ends
+			// once. Manual compaction's pause (`preserveCompaction`) is no stop: it resumes the turn it interrupts as a
+			// continuation of its task, so it only ends that task's retry. The closes do not wait for extension
+			// handlers: one may await this stop.
+			const paused = this.#streamBinding.task;
+			const stopping = options?.preserveCompaction
+				? { stopped: [paused], done: this.#recovery.stopTask(paused, { cutOff, keepOpen: false }) }
+				: this.#stopTasks(cutOff);
 			this.#promptGeneration++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
@@ -18154,7 +18704,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// agent_end is awaited: a message_end stalled in an extension hook would
 			// otherwise hold /new and every abort for the full handler timeout.
 			await this.#drainAgentEndMaintenance();
-			this.#recovery.abortRetry({ cutOff });
+			// A retry the stopped tasks armed during the waits above is cancelled too; a task admitted since is not theirs.
+			for (const task of stopping.stopped) this.#recovery.abortRetry(task, { cutOff });
+			await stopping.done;
 			await this.#cancelPostPromptTasks(turnAbortReason);
 			// `/compact` disconnects the agent subscription until its finally block.
 			// Do not let abort-and-replace callers start a new prompt before that cleanup
@@ -18307,6 +18859,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the same breath so an aside-queueing call still awaiting normalization for the
 			// outgoing session also drops its record instead of landing in this new one.
 			this.#sessionGeneration++;
+			// The outgoing transcript's tasks are revoked: none of them sends into the new session.
+			this.#enterTranscript();
 			this.#discardOutgoingIrcRecords(true);
 			// Nothing prepared for the outgoing transcript carries over: a batch of agent messages in the new session
 			// gets a preparation of its own.
@@ -19474,7 +20028,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Cancel an in-progress retry: the user stops the turn, so it ends as aborted and `omp --restore` leaves it. */
 	abortRetry(): void {
-		this.#recovery.abortRetry();
+		this.#recovery.abortRetry(this.#task);
 	}
 
 	/** Whether auto-retry is currently in progress. */
@@ -19497,9 +20051,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.hasAbortedToolCallTail;
 	}
 
-	/** Retry the last failed assistant turn when the session is idle. */
+	/**
+	 * Retry the last failed assistant turn when the session is idle: the replay is a new task, with a fresh execution
+	 * and retry budget.
+	 */
 	async retry(): Promise<boolean> {
-		const didRetry = await this.#recovery.retry();
+		const didRetry = await this.#recovery.retry(() => {
+			const task = this.#admitNewTask("replay");
+			this.#followCallerTask(task);
+			return task;
+		});
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
 		if (didRetry) this.#advisors.autoResumeSuppressed = false;
@@ -19700,7 +20261,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * have no executor caller: IRC wakes, focused prompts and bare continuations.
 	 */
 	setIrcWakeTurnObserver(
-		observer: ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined) | undefined,
+		observer: ((records: AgentMessage[]) => TurnObservationFinish | undefined) | undefined,
 	): void {
 		this.#ircWakeTurnObserver = observer;
 	}
@@ -20444,6 +21005,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#ircRollbackSnapshots.add(previousIrcPending);
 		const previousSessionGeneration = this.#sessionGeneration++;
 		using generationChange = this.#beginSessionGenerationChange();
+		// The outgoing transcript's tasks are revoked: a rollback releases this revocation of the ones still valid.
+		const transcriptChange = this.#enterTranscript();
 		this.#clearPendingNextTurnMessages();
 		this.#nextTurnQueueRollbacks.add(previousNextTurnQueue);
 		// As in newSession: nothing prepared for the outgoing transcript carries over, and a rollback restores no run.
@@ -20772,6 +21335,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircRollbackSnapshots.delete(previousIrcPending);
 			this.#irc.restorePending(previousIrcPending);
 			this.#sessionGeneration = previousSessionGeneration;
+			// Only this switch's revocation goes: a task a stop revoked meanwhile stays revoked.
+			this.#leaveTranscript(transcriptChange);
 			generationChange.settle();
 			// The records are back in the live session, but the abort above ran while the agent was
 			// disconnected, so its own stranded-aside drain refused them and nothing else resumes

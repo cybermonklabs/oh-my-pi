@@ -23,6 +23,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TaskRun } from "@oh-my-pi/pi-coding-agent/session/task-run";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import {
 	answer,
@@ -722,6 +723,8 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		};
 		const messages: AgentMessage[] = [prompt, turn];
 		const turnWritten = Promise.withResolvers<void>();
+		// The task the turn was sent for.
+		const task = new TaskRun(1, "prompt");
 		// The members a stream-stall continuation reads; the turn's slot settles when
 		// the test says so, and its entry is found by the turn's persistence key.
 		const host = {
@@ -730,10 +733,12 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			settings: Settings.isolated(),
 			model: () => model,
 			textOutputCommitted: () => true,
-			abortInProgress: () => false,
 			isDisposed: () => false,
 			streamingEditAbortTriggered: () => false,
 			promptGeneration: () => 0,
+			currentTask: () => task,
+			runTask: () => task,
+			receiptOf: () => undefined,
 			scheduleAgentContinue: () => {},
 			waitForSessionMessagePersistence: (message: AgentMessage) =>
 				message === turn ? turnWritten.promise : Promise.resolve(),

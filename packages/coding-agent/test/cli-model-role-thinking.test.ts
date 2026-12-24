@@ -12,6 +12,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { singleTaskHost } from "./helpers/session-defaults";
 
 // Regression: `--model` used to record the `default` role without its effort,
 // so cycling back into that role with ctrl+p ran at the previous role's effort.
@@ -148,6 +149,7 @@ describe("--model role override thinking suffix", () => {
 			});
 			try {
 				const recovery = new TurnRecovery({
+					...singleTaskHost(),
 					model: () => session.model,
 					thinkingLevel: () => undefined,
 					sessionManager: session.sessionManager,

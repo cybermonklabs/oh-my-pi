@@ -25,7 +25,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { createSessionDefaults } from "./helpers/session-defaults";
+import { createSessionDefaults, singleTaskHost } from "./helpers/session-defaults";
 
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -126,6 +126,7 @@ describe("subagent runtime model resolution", () => {
 				let activeModel = options.model;
 				let activeLevel: ThinkingLevel | undefined = level;
 				const recovery = new TurnRecovery({
+					...singleTaskHost(),
 					model: () => activeModel,
 					thinkingLevel: () => activeLevel,
 					sessionManager: { getSessionId: () => "literal-model" },
@@ -188,6 +189,7 @@ describe("subagent runtime model resolution", () => {
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options?.settings || !options.sessionManager) throw new Error("Expected child settings and history");
 			const recovery = new TurnRecovery({
+				...singleTaskHost(),
 				model: () => primary,
 				thinkingLevel: () => undefined,
 				sessionManager: options.sessionManager,
@@ -1118,6 +1120,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 		await runNamedWorker("NamedChildParent", models, settings, { agentModel: [NAMED] });
 		const parent = new TurnRecovery(
 			{
+				...singleTaskHost(),
 				model: () => named,
 				thinkingLevel: () => undefined,
 				sessionManager: {},

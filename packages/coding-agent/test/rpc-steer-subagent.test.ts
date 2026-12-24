@@ -29,6 +29,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { fakeCallerTasks } from "./helpers/session-defaults";
 
 interface SentMessage {
 	id: string;
@@ -286,6 +287,7 @@ describe("handleRpcSteerSubagent", () => {
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForAdvisorCatchup: async () => true,
 			getLastAssistantMessage: () => undefined,
+			followCallerTasks: () => fakeCallerTasks(() => undefined),
 			hasPendingAsyncWork: () => false,
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 			settleAsyncWork: async () => {},

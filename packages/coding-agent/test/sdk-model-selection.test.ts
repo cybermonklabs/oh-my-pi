@@ -50,6 +50,7 @@ import {
 	cfgCompactionModelThresholdsEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { singleTaskHost } from "./helpers/session-defaults";
 
 describe("createAgentSession deferred model pattern resolution", () => {
 	let tempDir: string;
@@ -2179,6 +2180,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		// Live chain lookup on the primary: the persisted role must win over `default`, which shares the model.
 		const chainFor = (session: AgentSession) => {
 			const recovery = new TurnRecovery({
+				...singleTaskHost(),
 				model: () => session.model,
 				thinkingLevel: () => undefined,
 				sessionManager: session.sessionManager,

@@ -51,6 +51,8 @@ export function discardRecordReceipts(records: readonly AgentMessage[], error: E
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
 	readonly #parentSteers = new WeakSet<AgentMessage>();
+	/** A subagent's records from its parent (no broadcast leg), by object identity: the parent's own request. */
+	readonly #parentRecords = new WeakSet<AgentMessage>();
 	/** A subagent's records from anyone but its parent: answered in their own turn, never by
 	 *  extending a finished one (whose text is the subagent's result). */
 	readonly #peerMessages = new WeakSet<AgentMessage>();
@@ -81,6 +83,11 @@ export class IrcBridge {
 	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
 	isPeerMessage(record: AgentMessage): boolean {
 		return this.#peerMessages.has(record);
+	}
+
+	/** Whether `record` came to a subagent from its parent, not as a broadcast leg. */
+	isParentRecord(record: AgentMessage): boolean {
+		return this.#parentRecords.has(record);
 	}
 
 	/** Whether an incoming message can interrupt a wait: anything queued but a broadcast or progress note. */
@@ -324,6 +331,7 @@ export class IrcBridge {
 			timestamp: msg.ts,
 		};
 		if (peerMessage) this.#peerMessages.add(record);
+		else if (fromParent) this.#parentRecords.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
 			if (fromParent && !peerMessage) {

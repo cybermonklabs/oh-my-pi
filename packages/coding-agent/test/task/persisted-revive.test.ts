@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -27,7 +27,11 @@ import { AgentRegistry, qualifyPersistedAgentId } from "@oh-my-pi/pi-coding-agen
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	AgentSession,
+	type AgentSessionEvent,
+	type TaskResultSource,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -61,7 +65,7 @@ import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
 import { descriptorsUnder, HAS_PROC_FD } from "../helpers/open-descriptors";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import { createSessionDefaults, singleTaskHost } from "../helpers/session-defaults";
 
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 
@@ -109,11 +113,15 @@ function createRef(sessionFile: string): AgentRef {
 	};
 }
 
-type IrcWakeObserver = (records: CustomMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
+type IrcWakeObserver = (
+	records: CustomMessage[],
+) => ((error?: unknown, task?: TaskResultSource) => void | Promise<void>) | undefined;
+/** The observer a test drives: the stub passes the observed turn's task itself. */
+type IrcWakeTestObserver = (records: CustomMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
 
 interface RevivedSessionHandle {
 	session: AgentSession;
-	observer: () => IrcWakeObserver | undefined;
+	observer: () => IrcWakeTestObserver | undefined;
 	/** Reply obligations the wake monitor registered via `trackIrcReply`. */
 	trackedReplies: Promise<void>[];
 	/** Text the stubbed session reports as its last assistant message (a `stop`ped turn). */
@@ -163,9 +171,22 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 		discoverStartupSkillPaths: async () => {},
 		extensionRunner,
 	} as unknown as AgentSession;
+	// As the session does, the observation's finish gets the observed turn's task: here, the stub's last assistant message.
+	const turnTask = {
+		get result() {
+			return { outcome: lastAssistant as AssistantMessage | undefined, routeStop: undefined };
+		},
+	};
 	return {
 		session,
-		observer: () => observer,
+		observer: () => {
+			const current = observer;
+			if (!current) return undefined;
+			return records => {
+				const finish = current(records);
+				return finish && ((error?: unknown) => finish(error, turnTask));
+			};
+		},
 		trackedReplies,
 		setLastAssistantText: text => {
 			lastAssistant = { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" };
@@ -1668,6 +1689,7 @@ describe("persisted subagent revival", () => {
 		});
 		const recovery = new TurnRecovery(
 			{
+				...singleTaskHost(),
 				model: () => opus,
 				thinkingLevel: () => undefined,
 				sessionManager: {},

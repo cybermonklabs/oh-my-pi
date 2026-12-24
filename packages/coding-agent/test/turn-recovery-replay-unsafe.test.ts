@@ -19,6 +19,7 @@ import {
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { type ReplyReceipt, TaskRun } from "@oh-my-pi/pi-coding-agent/session/task-run";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createProviderErrorMessage } from "../../ai/src/providers/error-message";
 import { streamFactoryDroidGemini } from "../../ai/src/providers/factory-droid/gemini";
@@ -76,6 +77,18 @@ function createHost(
 	const agentState = { messages: options.messages ?? [] };
 	// The session's router: the record site asks it which route the next run takes and records the failed one.
 	const router = new ModelRouter({ registry: modelRegistry, settings });
+	// One task throughout: what the host's runs and replies are sent for. A reply is received when first looked up, under
+	// the task's retry episode of that moment, as the session receives each reply in order as it arrives.
+	const task = new TaskRun(1, "prompt");
+	const receipts = new WeakMap<AssistantMessage, ReplyReceipt>();
+	const receiptOf = (message: AssistantMessage): ReplyReceipt => {
+		let receipt = receipts.get(message);
+		if (!receipt) {
+			receipt = task.receive(message, task.retry.id);
+			receipts.set(message, receipt);
+		}
+		return receipt;
+	};
 	return {
 		agent: {
 			state: agentState,
@@ -106,10 +119,12 @@ function createHost(
 		isDisposed: () => false,
 		isStreaming: () => false,
 		isCompacting: () => false,
-		abortInProgress: () => false,
 		streamingEditAbortTriggered: () => false,
 		promptGeneration: () => 0,
 		promptSequence: () => 0,
+		currentTask: () => task,
+		runTask: () => task,
+		receiptOf,
 		sessionId: () => "test-session",
 		emitSessionEvent: async () => {},
 		scheduleAgentContinue: () => {},
@@ -1262,7 +1277,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(continues).toEqual(["malformed-function-call-retry"]);
 		});
 
-		it("stops continuing past the per-prompt cap and resets on a new prompt", () => {
+		it("stops continuing past the per-task cap and starts over in a new task", () => {
 			const message = malformedTextTurn();
 			const { host, continues } = continuationHost(message);
 			const recovery = new TurnRecovery(host);
@@ -1273,7 +1288,9 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(false);
 			expect(continues).toHaveLength(3);
 
-			recovery.resetForNewPrompt();
+			// A new task has a budget of its own.
+			const next = new TaskRun(2, "prompt");
+			host.currentTask = () => next;
 			expect(recovery.handleMalformedFunctionCallStop(message)).toBe(true);
 		});
 
@@ -1374,7 +1391,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(continues).toEqual(["stream-stall-continue"]);
 		});
 
-		it("stops continuing past the per-prompt cap and resets on a new prompt", () => {
+		it("stops continuing past the per-task cap and starts over in a new task", () => {
 			const message = stalledTextTurn();
 			const { host, continues } = continuationHost(message);
 			const recovery = new TurnRecovery(host);
@@ -1385,7 +1402,9 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
 			expect(continues).toHaveLength(3);
 
-			recovery.resetForNewPrompt();
+			// A new task has a budget of its own.
+			const next = new TaskRun(2, "prompt");
+			host.currentTask = () => next;
 			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
 		});
 

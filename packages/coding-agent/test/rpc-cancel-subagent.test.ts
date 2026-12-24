@@ -35,7 +35,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { createSessionDefaults } from "./helpers/session-defaults";
+import { createSessionDefaults, fakeCallerTasks } from "./helpers/session-defaults";
 
 describe("handleRpcCancelSubagent", () => {
 	let registry: RpcSubagentRegistry;
@@ -292,6 +292,7 @@ describe("handleRpcCancelSubagent", () => {
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForAdvisorCatchup: async () => true,
 			getLastAssistantMessage: () => lastAssistant,
+			followCallerTasks: () => fakeCallerTasks(() => lastAssistant),
 			hasPendingAsyncWork: () => manager.getRunningJobs({ ownerId: id }).length > 0,
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 			settleAsyncWork: async () => {
@@ -541,6 +542,7 @@ describe("handleRpcCancelSubagent", () => {
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForAdvisorCatchup: async () => true,
 			getLastAssistantMessage: () => undefined,
+			followCallerTasks: () => fakeCallerTasks(() => undefined),
 			hasPendingAsyncWork: () => false,
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 			settleAsyncWork: async () => {},
@@ -945,6 +947,7 @@ describe("handleRpcCancelSubagent", () => {
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForAdvisorCatchup: async () => true,
 			getLastAssistantMessage: () => undefined,
+			followCallerTasks: () => fakeCallerTasks(() => undefined),
 			hasPendingAsyncWork: () => false,
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 			settleAsyncWork: async () => {},

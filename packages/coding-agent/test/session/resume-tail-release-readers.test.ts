@@ -62,6 +62,7 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
+import { singleTaskHost } from "../helpers/session-defaults";
 
 const KiB = 1024;
 
@@ -370,6 +371,7 @@ async function onBothManagers<T>(f: Fixture, feature: (manager: SessionManager) 
  */
 function recoveryOver(manager: SessionManager, messages: AgentMessage[]): TurnRecovery {
 	const host = {
+		...singleTaskHost(),
 		agent: {
 			state: { messages },
 			replaceMessages: (next: AgentMessage[]) => messages.splice(0, messages.length, ...next),

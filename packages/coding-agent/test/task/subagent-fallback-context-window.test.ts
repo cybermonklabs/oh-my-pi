@@ -15,7 +15,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import { createSessionDefaults, singleTaskHost } from "../helpers/session-defaults";
 
 function model(provider: string, id: string, contextWindow: number): Model {
 	return buildModel({
@@ -50,6 +50,7 @@ describe("subagent context window after a model swap", () => {
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
 			let activeModel = primary;
 			const recovery = new TurnRecovery({
+				...singleTaskHost(),
 				model: () => activeModel,
 				thinkingLevel: () => undefined,
 				sessionManager: { getSessionId: () => "context-window-swap" },

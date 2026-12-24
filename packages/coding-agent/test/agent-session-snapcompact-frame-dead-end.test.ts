@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -13,8 +15,9 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
-import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 /**
@@ -85,6 +88,10 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		preArchiveKeptText?: string;
 		/** Bundled model to run on instead of Claude Sonnet 4.5. */
 		model?: Model;
+		/** Settings beside the compaction ones the rescue math is tuned to. */
+		settings?: Parameters<typeof Settings.isolated>[0];
+		/** The provider the session's requests go to. */
+		streamFn?: NonNullable<ConstructorParameters<typeof Agent>[0]>["streamFn"];
 	}): Promise<void> {
 		tempDir = TempDir.createSync("@pi-snapcompact-frame-dead-end-");
 		sessionManager = SessionManager.inMemory(tempDir.path());
@@ -180,6 +187,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 				tools: [],
 				messages: [],
 			},
+			...(options.streamFn ? { streamFn: options.streamFn } : {}),
 		});
 
 		session = new AgentSession({
@@ -192,6 +200,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 				// deterministic: band 0.8 × 60k = 48k minus base/edge reserves
 				// yields well under 16 frames — the rebuild must shrink.
 				"compaction.thresholdTokens": 60_000,
+				...options.settings,
 			}),
 			modelRegistry,
 			extensionRunner,
@@ -324,6 +333,143 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		expect(recovery.length).toBe(1);
 		expect(recovery[0].level).toBe("info");
 	});
+
+	it.each(["cannot start", "answers", "fails", "fails and its failure is handled after the prompt ends"] as const)(
+		"settles a retry whose request overflowed when the prompt a frame rescue opens %s",
+		async outcome => {
+			const compactionPromptError = "503 service unavailable: the compaction prompt's request failed";
+			const mock = createMockModel({
+				id: "claude-sonnet-4-5",
+				provider: "anthropic",
+				responses: [
+					outcome === "answers" ? { content: ["Recovered after compaction."] } : { throw: compactionPromptError },
+				],
+			});
+			await createSession({
+				frameCount: SEEDED_FRAME_COUNT,
+				settings: { "retry.enabled": true, "retry.baseDelayMs": 5, "retry.modelFallback": false },
+				streamFn: mock.stream,
+			});
+			// Each retry continuation is scheduled and then sends nothing.
+			const retryContinued = Promise.withResolvers<void>();
+			vi.spyOn(session.agent, "continue").mockImplementation(async () => retryContinued.resolve());
+			const promptSettled = Promise.withResolvers<void>();
+			if (outcome === "cannot start") {
+				// The prompt automatic compaction opens after the rescue is admitted, then fails before it sends a request.
+				vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+					promptSettled.resolve();
+					throw new Error("Post-compaction prompt refused before a request");
+				});
+			}
+			if (outcome === "fails and its failure is handled after the prompt ends") {
+				// The prompt ends before its failure reaches the retry policy, as when a usage-limit record awaits another thread.
+				const promptReturned = Promise.withResolvers<void>();
+				const prompt = session.agent.prompt.bind(session.agent) as (...args: unknown[]) => Promise<void>;
+				vi.spyOn(session.agent, "prompt").mockImplementation((async (...args: unknown[]) => {
+					try {
+						return await prompt(...args);
+					} finally {
+						promptReturned.resolve();
+					}
+				}) as typeof session.agent.prompt);
+				const recordUsageLimitOutcome = TurnRecovery.prototype.recordUsageLimitOutcome;
+				vi.spyOn(TurnRecovery.prototype, "recordUsageLimitOutcome").mockImplementation(
+					async function (this: TurnRecovery, message) {
+						if (message.errorMessage === compactionPromptError) {
+							await withTimeout(promptReturned.promise, 10_000, "The compaction prompt did not end");
+						}
+						return recordUsageLimitOutcome.call(this, message);
+					},
+				);
+			}
+			let rebuiltArchiveApplied = false;
+			vi.spyOn(session, "getContextUsage").mockImplementation(() =>
+				rebuiltArchiveApplied
+					? { tokens: 30000, contextWindow: 200000, percent: 15 }
+					: { tokens: 190000, contextWindow: 200000, percent: 95 },
+			);
+			vi.spyOn(snapcompact, "compact").mockImplementation(async () => {
+				rebuiltArchiveApplied = true;
+				return {
+					summary: "Rebuilt archive at a smaller frame budget.",
+					shortSummary: "rebuilt snapcompact archive",
+					firstKeptEntryId: (sessionManager.getBranch()[0] as { id: string }).id,
+					tokensBefore: 150_000,
+					details: { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
+					preserveData: makeArchivePreserveData(4),
+				};
+			});
+			const retryEvents: unknown[] = [];
+			let retryStarts = 0;
+			session.subscribe(event => {
+				if (event.type === "auto_retry_start") {
+					retryEvents.push({ start: event.attempt });
+					// The second start is the compaction prompt's failure being retried.
+					if (++retryStarts === 2) promptSettled.resolve();
+				}
+				if (event.type === "auto_retry_end") {
+					retryEvents.push({ end: event.attempt, success: event.success, finalError: event.finalError });
+					if (outcome === "answers") promptSettled.resolve();
+				}
+			});
+			const failedReply = (errorMessage: string): AssistantMessage => {
+				const message: AssistantMessage = {
+					...highUsageAssistant(),
+					content: [],
+					stopReason: "error",
+					errorMessage,
+					usage: { ...highUsageAssistant().usage, input: 1000, output: 0, totalTokens: 1000 },
+				};
+				message.errorId = AIError.classifyMessage(message);
+				return message;
+			};
+
+			const transient = failedReply("503 service unavailable: overloaded_error");
+			session.agent.emitExternalEvent({ type: "message_end", message: transient });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [transient] });
+			await withTimeout(retryContinued.promise, 10_000, "The retry did not continue");
+			// The retry's own request overflows; the overflow compaction rescues the archive and opens a prompt.
+			const overflow = failedReply("prompt is too long: 250000 tokens > 200000 maximum");
+			session.agent.emitExternalEvent({ type: "message_end", message: overflow });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [overflow] });
+			await withTimeout(promptSettled.promise, 10_000, "The post-compaction prompt did not settle the retry");
+			if (outcome === "cannot start") await session.waitForIdle();
+
+			const observed = {
+				calls: mock.calls.length,
+				retryEvents,
+				retryAttempt: session.retryAttempt,
+				outcome: session.getLastAssistantMessage()?.errorMessage ?? session.getLastAssistantMessage()?.content,
+			};
+			if (outcome === "cannot start") {
+				expect(observed).toMatchObject({
+					calls: 0,
+					retryEvents: [
+						{ start: 1 },
+						{ end: 1, success: false, finalError: expect.stringContaining("ended without a reply") },
+					],
+					retryAttempt: 0,
+					// The overflow ended the turn: it is the outcome, though compaction took it out of the live context.
+					outcome: "prompt is too long: 250000 tokens > 200000 maximum",
+				});
+			} else if (outcome === "answers") {
+				expect(observed).toMatchObject({
+					calls: 1,
+					retryEvents: [{ start: 1 }, { end: 1, success: true }],
+					retryAttempt: 0,
+					outcome: [{ type: "text", text: "Recovered after compaction." }],
+				});
+			} else {
+				// The prompt's failure is the retry's second attempt, whichever of its two handlers finishes first.
+				expect(observed).toMatchObject({
+					calls: 1,
+					retryEvents: [{ start: 1 }, { start: 2 }],
+					retryAttempt: 2,
+					outcome: compactionPromptError,
+				});
+			}
+		},
+	);
 
 	it("rebuilds the archive for a Claude reader without its reasoning", async () => {
 		// The rescue re-renders for the active model, so it must apply that

@@ -33,6 +33,7 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 import { sessionInitRecords } from "./revive-harness";
+import { fakeCallerTasks } from "../helpers/session-defaults";
 
 const MOCK_API_SOURCE = "test/subagent-spawn-spec";
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
@@ -239,6 +240,7 @@ describe("subagent spawn spec", () => {
 					hasPendingAsyncWork: () => false,
 					settleAsyncWork: async () => {},
 					getLastAssistantMessage: () => undefined,
+					followCallerTasks: () => fakeCallerTasks(() => undefined),
 					abort: () => {},
 					dispose: () => manager.close(),
 				};

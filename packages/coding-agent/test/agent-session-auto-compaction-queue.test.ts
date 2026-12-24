@@ -2194,8 +2194,12 @@ describe("AgentSession auto-compaction queue resume", () => {
 		cfgRetryModelFallback.set(session.settings, false);
 
 		mockSchedulerWaitWithClock();
+		// The retry's run: its reply below is sent from it.
+		const { promise: retryRunStarted, resolve: onRetryRunStarted } = Promise.withResolvers<void>();
 		vi.spyOn(session.agent, "continue").mockImplementation(async () => {
 			session.agent.clearAllQueues();
+			session.agent.emitExternalEvent({ type: "agent_start" });
+			onRetryRunStarted();
 		});
 
 		const { promise: retryStarted, resolve: onRetryStarted } = Promise.withResolvers<void>();
@@ -2232,6 +2236,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		await withTimeout(retryStarted, 1000, "Retry start timed out");
 		expect(session.isRetrying).toBe(true);
+		await withTimeout(retryRunStarted, 1000, "The retry's run did not start");
 
 		const recoveredOverThreshold = {
 			role: "assistant" as const,

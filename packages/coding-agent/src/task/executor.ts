@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
-import type { Api, Model, ServiceTierByFamily, Usage } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Model, ServiceTierByFamily, Usage } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
@@ -1439,6 +1439,11 @@ interface SubagentRunMonitor {
 	 * further work started. Source for `yield`'s data-less finalize.
 	 */
 	lastReportTurnText(): string | undefined;
+	/**
+	 * Counts only the replies `owns` accepts as report turns: the replies of the tasks the parent's request runs in
+	 * ({@link AgentSession.followCallerTasks}), so a turn the session runs on its own does not replace the result.
+	 */
+	followReports(owns: (message: AgentMessage) => boolean): void;
 	/** Whether any assistant message ended while this monitor was attached. */
 	sawAssistantMessage(): boolean;
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
@@ -1550,6 +1555,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// following the last such call qualifies. A text-less yield turn may still
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
+	let ownsReport: (message: AgentMessage) => boolean = () => true;
 	let sawAssistantMessage = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 	/**
@@ -2242,7 +2248,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
-					if (messageContent && Array.isArray(messageContent)) {
+					if (messageContent && Array.isArray(messageContent) && ownsReport(event.message)) {
 						const turnText: string[] = [];
 						let startedMoreWork = false;
 						let completedServerWork = false;
@@ -2538,6 +2544,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		captureSalvage,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: () => lastReportTurnText,
+		followReports: owns => {
+			ownsReport = owns;
+		},
 		sawAssistantMessage: () => sawAssistantMessage,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
@@ -2656,6 +2665,14 @@ async function driveSessionToResult(
 			abortSignal.removeEventListener("abort", onAbort);
 		}
 	};
+	// The parent's request goes on in the task this drive started last (the assignment or its restore, a yield
+	// reminder, the async-pending notice), with that task's own continuations, or in the turn that delivers the results
+	// of the subagent's own background jobs, which this drive's barrier awaits. Its result is the parent's. A task the
+	// session runs on its own meanwhile (an IRC wake from a peer, another idle delivery, an extension's turn) does not
+	// replace it; a turn of one that yields still answers through the monitor.
+	const ownTasks = session.followCallerTasks();
+	const ownOutcome = (): AssistantMessage | undefined => ownTasks.result?.outcome;
+	monitor.followReports(message => ownTasks.owns(message));
 	/**
 	 * Send a headless prompt, retrying pre-provider drops (`PromptDroppedError`).
 	 * Local slash commands are disabled so an assignment always reaches the
@@ -2696,9 +2713,6 @@ async function driveSessionToResult(
 			await untilAborted(abortSignal, () => Bun.sleep(250 * 2 ** (attempt - 1)));
 		}
 	};
-
-	// A run whose route hook let no request go out leaves its stop here; one recorded before this drive is not its.
-	const routeStopAtStart = session.lastRouteStop;
 
 	try {
 		try {
@@ -2751,8 +2765,7 @@ async function driveSessionToResult(
 				// rate-limit cap hit, auth failure). Re-prompting would just
 				// hit the same wall, multiplying the failure noise without
 				// any chance of producing a yield.
-				const lastBeforeReminder = session.getLastAssistantMessage();
-				if (lastBeforeReminder?.stopReason === "error") break;
+				if (ownOutcome()?.stopReason === "error") break;
 				// A turn waiting on owner work is a scheduling pause. The outer
 				// barrier settles that work before a reminder counts against it.
 				if (!budgetStop && session.hasPendingAsyncWork()) break;
@@ -2834,9 +2847,7 @@ async function driveSessionToResult(
 				await runYieldLadder();
 				if (
 					!monitor.yieldCalled() &&
-					(monitor.budgetStopRequested() ||
-						session.getLastAssistantMessage()?.stopReason === "error" ||
-						!session.hasPendingAsyncWork())
+					(monitor.budgetStopRequested() || ownOutcome()?.stopReason === "error" || !session.hasPendingAsyncWork())
 				)
 					break;
 			}
@@ -2885,7 +2896,7 @@ async function driveSessionToResult(
 			await awaitAbortable(session.waitForIdle());
 		}
 
-		const lastAssistant = session.getLastAssistantMessage();
+		const lastAssistant = ownOutcome();
 		if (lastAssistant) {
 			if (lastAssistant.stopReason === "aborted") {
 				if (!monitor.yieldCalled() || monitor.runtimeLimitExceeded()) {
@@ -2926,12 +2937,13 @@ async function driveSessionToResult(
 			error ??= refusal.message;
 		}
 
-		// No route could serve the run (every route cooling past the wait bound, or none that holds the context):
-		// the stop names the route, its cause and its deadline, which is why the run produced no result.
-		const routeStop = session.lastRouteStop;
-		if (!delivered && routeStop !== undefined && routeStop !== routeStopAtStart && !aborted) {
+		// No route could serve the task (every route cooling past the wait bound, or none that holds the context): the
+		// stop names the route, its cause and its deadline, which is why the task produced no result. It follows the
+		// task's own provider error, when a retry of that error is what found no route.
+		const routeStop = ownTasks.result?.routeStop;
+		if (!delivered && routeStop !== undefined && !aborted) {
 			exitCode = 1;
-			error ??= routeStop.reason;
+			error = error ? `${error}\n${routeStop.reason}` : routeStop.reason;
 		}
 
 		// A recorded yield that async-result deliveries superseded and the
@@ -2961,6 +2973,7 @@ async function driveSessionToResult(
 			}
 		}
 	} finally {
+		ownTasks.stop();
 		error ??= monitor.terminalError();
 		if (abortSignal.aborted && (!monitor.yieldCalled() || monitor.runtimeLimitExceeded())) {
 			aborted = monitor.isAbortedRun();
@@ -3647,7 +3660,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// hold the relay sends a waker the answer it already has, and revives it
 		// when it is parked.
 		const releaseSentMarks = IrcBus.global().holdSentMarks(id);
-		return async turnError => {
+		return async (turnError, turnTask) => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
 			// The wake turn is this run, and its drive has ended, whatever the
@@ -3656,7 +3669,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			AgentRegistry.global().markRunEnded(id, session);
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
-			const lastAssistant = session.getLastAssistantMessage();
+			// The observed turn's own task, or the delivery of its own background job results: not a later task's.
+			const lastAssistant = turnTask?.result.outcome;
 			const yielded = turnMonitor.yieldCalled();
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = turnMonitor.abortKind() === "budget";

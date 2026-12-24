@@ -13,6 +13,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 
 /** Byte-limit 413s may be recoverable when older live history can be compacted. */
 
@@ -56,11 +57,14 @@ describe("AgentSession payload-rejection 413 handling", () => {
 			streamFn?: NonNullable<ConstructorParameters<typeof Agent>[0]>["streamFn"];
 			initialMessages?: AgentMessage[];
 			extraSettings?: Parameters<typeof Settings.isolated>[0];
+			onMessageEnd?: (message: AgentMessage) => Promise<void>;
 		},
 	): Promise<void> {
 		const extensionRunner = {
-			hasHandlers: (type: string) => type === "session_before_compact",
-			emit: async (event: { type: string; preparation?: CompactionPreparation }) => {
+			hasHandlers: (type: string) =>
+				type === "session_before_compact" || (type === "message_end" && options?.onMessageEnd !== undefined),
+			emit: async (event: { type: string; preparation?: CompactionPreparation; message?: AgentMessage }) => {
+				if (event.type === "message_end" && event.message) await options?.onMessageEnd?.(event.message);
 				if (event.type !== "session_before_compact" || !event.preparation) return undefined;
 				return {
 					compaction: {
@@ -499,6 +503,126 @@ describe("AgentSession payload-rejection 413 handling", () => {
 			true,
 		);
 		expect(notices.some(notice => notice.message.includes("413"))).toBe(false);
+	});
+
+	it.each([
+		{ scenario: "settles a retry when auto-compaction continues the same task", refusal: undefined },
+		{ scenario: "closes the retry when the post-compaction prompt's key lookup fails", refusal: "key lookup" },
+		{ scenario: "closes the retry when the post-compaction prompt cannot start", refusal: "start" },
+	] as const)("$scenario", async ({ refusal }) => {
+		const releaseRetryReply = Promise.withResolvers<void>();
+		const continuationSettled = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			id: "claude-sonnet-4-5",
+			provider: "anthropic",
+			responses: [
+				{ throw: TRANSIENT_ERROR_MESSAGE },
+				{ content: ["Checkpoint."], usage: { input: 90_000 } },
+				...(refusal
+					? [{ throw: TRANSIENT_ERROR_MESSAGE }, { content: ["The new task recovered."] }]
+					: [{ content: ["Finished after compaction."], usage: { input: 142 } }]),
+			],
+		});
+		await createSession(200_000, undefined, {
+			streamFn: mock.stream,
+			onMessageEnd: async message => {
+				// Compaction sees the completed reply before its retry-success bookkeeping runs.
+				if (message.role !== "assistant" || message.usage.input !== 90_000) return;
+				// The post-compaction prompt is admitted, then dropped before it sends a request.
+				if (refusal === "key lookup") {
+					vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+						continuationSettled.resolve();
+						throw new Error("Credential store offline");
+					});
+				} else if (refusal === "start") {
+					vi.spyOn(session.agent, "prompt").mockImplementationOnce(async () => {
+						continuationSettled.resolve();
+						throw new Error("Post-compaction prompt refused before a request");
+					});
+				}
+				await releaseRetryReply.promise;
+			},
+			initialMessages: [
+				{ role: "user", content: "Old transcript. ".repeat(4_000), timestamp: Date.now() },
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "Old answer." }],
+					timestamp: Date.now(),
+				} as AgentMessage,
+			],
+			extraSettings: {
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				"compaction.thresholdTokens": 76_384,
+				"compaction.thresholdPercent": -1,
+				"retry.enabled": true,
+				"retry.baseDelayMs": 5,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+		});
+		activateOngoingGoal("retry-through-auto-compaction");
+		const observe = authStorage.usage.observe.bind(authStorage.usage);
+		vi.spyOn(authStorage.usage, "observe").mockImplementation(sample => {
+			observe(sample);
+			if (sample.usage.input === 142) continuationSettled.resolve();
+		});
+		const retryEnds: Extract<AgentSessionEvent, { type: "auto_retry_end" }>[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_end") retryEnds.push(event);
+		});
+
+		const running = session.prompt("Finish the current task.");
+		try {
+			await withTimeout(continuationSettled.promise, 10_000, "The post-compaction prompt did not settle");
+			if (refusal) await running;
+		} finally {
+			releaseRetryReply.resolve();
+			await running;
+		}
+		await session.waitForIdle();
+		const settled = session.getLastAssistantMessage();
+		const afterContinuation = {
+			compacted: sessionManager.getBranch().some(entry => entry.type === "compaction"),
+			calls: mock.calls.length,
+			retryAttempt: session.retryAttempt,
+			content: settled?.content,
+			retryEnds: retryEnds.map(({ success, attempt, finalError }) => ({ success, attempt, finalError })),
+			retryRecovery: retryEnds[0]?.retryErrors?.[0]?.retryRecovery,
+		};
+		// A new task has its own retry budget: one transient failure is retried and answered.
+		let afterNewTask: Record<string, unknown> | undefined;
+		if (refusal) {
+			await session.prompt("Start a new task.");
+			await session.waitForIdle();
+			const last = session.getLastAssistantMessage();
+			afterNewTask = {
+				calls: mock.calls.length,
+				errorMessage: last?.errorMessage,
+				content: last?.content,
+				retryEnds: retryEnds.map(({ success, attempt, finalError }) => ({ success, attempt, finalError })),
+			};
+		}
+		expect({ afterContinuation, afterNewTask }).toMatchObject({
+			afterContinuation: {
+				compacted: true,
+				calls: refusal ? 2 : 3,
+				retryAttempt: 0,
+				content: [{ type: "text", text: refusal ? "Checkpoint." : "Finished after compaction." }],
+				retryEnds: [{ success: true, attempt: 1 }],
+				retryRecovery: { supersededBy: { timestamp: settled?.timestamp } },
+			},
+			afterNewTask: refusal
+				? {
+						calls: 4,
+						content: [{ type: "text", text: "The new task recovered." }],
+						retryEnds: [
+							{ success: true, attempt: 1 },
+							{ success: true, attempt: 1 },
+						],
+					}
+				: undefined,
+		});
 	});
 
 	it("falls through to overflow recovery when the local gauge shows no headroom", async () => {
