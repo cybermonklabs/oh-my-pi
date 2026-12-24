@@ -1,0 +1,11 @@
+import {expect,it} from 'bun:test';
+import * as path from 'node:path';
+import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
+import {probeSessionFile} from '@oh-my-pi/pi-coding-agent/session/session-loader';
+import {listSessions} from '@oh-my-pi/pi-coding-agent/session/session-listing';
+import {configs,fixture,turn,Y} from './sol8-fixture';
+for(const[kind,url]of configs){if(kind==='file')continue;for(const name of ['invalid','truncated'])it.skipIf(!url)(`SOL10 INVALID OPEN ${kind} ${name}`,async()=>{
+ await using scope=new AsyncDisposableStack();const{tmp,storage}=await fixture(scope,kind,url!);const cwd=tmp.join('a'),dir=SessionManager.getDefaultSessionDir(cwd,undefined,storage),file=path.join(dir,'edge.jsonl');const head='{"type":"session","id":"'+Y+'","cwd":'+JSON.stringify(cwd);await storage.writeText(file,name==='invalid'?head+',}\n'+turn('invalid first'):head);await storage.drain();
+ const probe=(await probeSessionFile(file,storage)).header?.id;let opened:string|undefined,error:string|undefined;try{const m=await SessionManager.open(file,dir,storage,{suppressBreadcrumb:true});try{opened=m.getSessionId();}finally{await m.close();}}catch(e){error=String(e);}
+ const listed=(await listSessions(dir,storage)).find(s=>s.path===file)?.id;console.log('SOL10_INVALID_OPEN',JSON.stringify({kind,name,probe,opened,error,listed}));expect(opened).toBeUndefined();expect(error).toBeDefined();expect(listed).toBeUndefined();
+},60000);}

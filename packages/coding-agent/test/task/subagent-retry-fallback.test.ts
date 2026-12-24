@@ -8,6 +8,7 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -18,10 +19,15 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { RetryFallbackRole } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { withoutAmbientCredentials } from "../helpers/ambient-credentials";
 import {
 	executorOptions,
 	fakeModelRegistry,
@@ -526,6 +532,8 @@ describe("subagent runtime fallback on a real provider error", () => {
 	const NAMED = "anthropic/claude-opus-4";
 	const LISTED = "anthropic/claude-sonnet-4";
 	const OTHER = "google/gemini-2.5-pro";
+	/** A model the catalog lacks, which only an agent's definition names. */
+	const ABSENT = "anthropic/claude-planted-absent-9";
 
 	/** A child model that fails every request with {@link OVERLOADED}, or yields at once. */
 	function workerModel(selector: string, fails: boolean, contextWindow?: number): MockModel {
@@ -577,6 +585,23 @@ describe("subagent runtime fallback on a real provider error", () => {
 		});
 	}
 
+	function namedWorkerRegistry(models: MockModel[], authedProviders = models.map(mock => mock.provider)) {
+		const authStorage = createInMemoryAuthStorage();
+		for (const provider of authedProviders) authStorage.keys.setRuntime(provider, "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		const find = modelRegistry.find.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "find").mockImplementation(
+			(provider, modelId) =>
+				models.find(m => m.provider === provider && m.id === modelId) ?? find(provider, modelId),
+		);
+		const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "hasProvider").mockImplementation(
+			provider => models.some(m => m.provider === provider) || hasProvider(provider),
+		);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => models);
+		return { authStorage, modelRegistry };
+	}
+
 	/** Spawns a real `named-worker` child that can reach exactly `models`. */
 	async function runNamedWorker(
 		id: string,
@@ -592,20 +617,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 			prewalk?: string;
 		},
 	) {
-		const authStorage = createInMemoryAuthStorage();
-		const authed = spawn.authedProviders ?? models.map(mock => mock.provider);
-		for (const provider of authed) authStorage.keys.setRuntime(provider, "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
-		const find = modelRegistry.find.bind(modelRegistry);
-		vi.spyOn(modelRegistry, "find").mockImplementation(
-			(provider, modelId) =>
-				models.find(m => m.provider === provider && m.id === modelId) ?? find(provider, modelId),
-		);
-		const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
-		vi.spyOn(modelRegistry, "hasProvider").mockImplementation(
-			provider => models.some(m => m.provider === provider) || hasProvider(provider),
-		);
-		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => models);
+		const { authStorage, modelRegistry } = namedWorkerRegistry(models, spawn.authedProviders);
 		try {
 			return await runSubprocess({
 				cwd: path.join(root, "home", "work"),
@@ -631,6 +643,47 @@ describe("subagent runtime fallback on a real provider error", () => {
 				enableMCP: false,
 				enableIrc: false,
 			});
+		} finally {
+			authStorage.close();
+		}
+	}
+
+	/**
+	 * Spawns a real child the way the task tool does, through `runStructuredSubagent`: an agent that names no
+	 * model, from a parent session whose requested model is `parentModel`, so the child inherits that model.
+	 */
+	async function runInheritingWorker(id: string, models: MockModel[], settings: Settings, parentModel: string) {
+		const { authStorage, modelRegistry } = namedWorkerRegistry(models);
+		const agent: AgentDefinition = {
+			name: "inheriting-worker",
+			description: "test",
+			systemPrompt: "test",
+			tools: ["read"],
+			source: "bundled",
+		};
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+		const parent = {
+			cwd: path.join(root, "home", "work"),
+			hasUI: false,
+			settings,
+			authStorage,
+			modelRegistry,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getRequestedModelPatterns: () => [parentModel],
+			enableMCP: false,
+			enableLsp: false,
+			enableIrc: false,
+		} as unknown as ToolSession;
+		try {
+			const settled = await runStructuredSubagent({
+				session: parent,
+				invocationKind: "task",
+				assignment: "work",
+				agent: agent.name,
+				identity: { id },
+			});
+			return settled.result;
 		} finally {
 			authStorage.close();
 		}
@@ -694,6 +747,22 @@ describe("subagent runtime fallback on a real provider error", () => {
 			}),
 			{ agentModel: ["@worker-role"], modelOverride: [NAMED], modelRole: "worker-role" },
 		);
+		expect(other.calls.length).toBeGreaterThan(0);
+		expect(result.exitCode).toBe(0);
+		expect(result.resolvedModel).toBe(OTHER);
+		expect(result.resolvedModelIsFallback).toBe(true);
+	});
+
+	it("keeps an inherited parent model on its model-keyed chain when task.namedModelFallback is off", async () => {
+		const named = workerModel(NAMED, true);
+		const other = workerModel(OTHER, false);
+		const result = await runInheritingWorker(
+			"InheritedModel",
+			[named, other],
+			namedWorkerSettings({ "task.namedModelFallback": false, "retry.fallbackChains": { [NAMED]: [OTHER] } }),
+			NAMED,
+		);
+		expect(named.calls.length).toBeGreaterThan(0);
 		expect(other.calls.length).toBeGreaterThan(0);
 		expect(result.exitCode).toBe(0);
 		expect(result.resolvedModel).toBe(OTHER);
@@ -822,5 +891,58 @@ describe("subagent runtime fallback on a real provider error", () => {
 		expect(named.calls).toHaveLength(1);
 		expect(target.calls.length).toBeGreaterThan(0);
 		expect(result.exitCode).toBe(0);
+	});
+
+	// If this regresses, the chain entry serving a catalog-absent agent model is that spawn's last model: its failure
+	// fails the spawn although the parent's model ends the chain. The parent's model never stands in for such a model
+	// whose chain serves nothing (subagent-start-hook-model.test.ts).
+	it("ends a catalog-absent agent model's serving chain with the parent's model", async () => {
+		const entry = workerModel(NAMED, true);
+		const parent = workerModel(OTHER, false);
+		const result = await runNamedWorker(
+			"AbsentAgentChainParent",
+			[entry, parent],
+			namedWorkerSettings({ "retry.fallbackChains": { [ABSENT]: [NAMED] } }),
+			{ agentModel: [ABSENT], parentActiveModelPattern: OTHER },
+		);
+		expect(entry.calls.length).toBeGreaterThan(0);
+		expect(parent.calls.length).toBeGreaterThan(0);
+		expect(result.exitCode).toBe(0);
+		expect(result.resolvedModel).toBe(OTHER);
+	});
+
+	it("fails a subagent whose provider-qualified model its usable provider lacks, naming the refused match", async () => {
+		// `openai` has a key and no `<x>`; bundled providers with no key list the flat
+		// id `openai/<x>`. The child must not start there, and the parent must learn why.
+		const flat = getBundledModels("kilo").find(
+			candidate => candidate.id.startsWith("openai/") && !getBundledModel("openai", candidate.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		await withoutAmbientCredentials(async () => {
+			const authStorage = createInMemoryAuthStorage();
+			try {
+				authStorage.keys.setRuntime("openai", "test-key");
+				const modelRegistry = new ModelRegistry(authStorage);
+				expect([...new Set(modelRegistry.getAvailable().map(model => model.provider))]).toEqual(["openai"]);
+				const result = await runSubprocess({
+					cwd: path.join(root, "home", "work"),
+					agent: { name: "worker", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+					task: "work",
+					index: 0,
+					id: "RefusedSwap",
+					modelOverride: [flat.id],
+					authStorage,
+					modelRegistry,
+					settings: Settings.isolated({ "task.agentIdleTtlMs": 0, "advisor.enabled": false }),
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+				});
+				expect(result.exitCode).not.toBe(0);
+				expect(result.error).toContain(`"${flat.id}" not found: `);
+			} finally {
+				authStorage.close();
+			}
+		});
 	});
 });

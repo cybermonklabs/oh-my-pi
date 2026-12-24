@@ -18,6 +18,7 @@ import {
 	$env,
 	ContainerPath,
 	cloneJsonTree,
+	isNonNullObject,
 	jsonDeepEquals,
 	logger,
 	type NestedWalk,
@@ -2274,9 +2275,9 @@ const streamAnthropicOnce = (
 						// Each pass of this loop sends again (after a provider retry's backoff, a slow-mode or
 						// fallback-credit wait, a cache-control or thread recovery): each send, a prompt-cache
 						// pre-warm included, reads the model-call guards before it goes out. A held send throws
-						// out of the loop and ends the call with the hold's `cyber_policy` error. The client's
-						// fetch holds the request again (the dispatch hold) and reads the guards once more in the
-						// same step as its send.
+						// out of the loop and ends the call with the guard's error. The client's fetch holds the
+						// request again (the dispatch hold) and reads the guards once more in the same step as its
+						// send.
 						assertModelCallAllowed(model);
 						return isOAuthToken && client.beta
 							? client.beta.messages.create(body, requestOptions)
@@ -3075,7 +3076,15 @@ const streamAnthropicOnce = (
 							!streamedReplayUnsafeContent &&
 							!(streamFailure instanceof AnthropicStreamRefusalError && streamFailure.status === 429) &&
 							AIError.isProviderRetryableError(streamFailure));
-					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
+					// A caller that can send the request to another model gets a rate
+					// limit after one request: its fallback, not this loop, owns the wait.
+					const rateLimitForCaller = options?.retryRateLimits === false && AIError.status(streamFailure) === 429;
+					if (
+						activeAbortTracker.wasCallerAbort() ||
+						providerRetryAttempt >= PROVIDER_MAX_RETRIES ||
+						rateLimitForCaller ||
+						!canRetry
+					) {
 						throw streamFailure;
 					}
 					providerRetryAttempt++;
@@ -4561,12 +4570,7 @@ export type AnthropicMessageParam = MessageParam;
  * transcript line holds.
  */
 function toWellFormedDeep(value: unknown): unknown {
-	return isWellFormedWalked(value) ? runNested(wellFormedNode(value, new ContainerPath())) : wellFormedLeaf(value);
-}
-
-/** Whether {@link toWellFormedDeep} walks into `value`: an array or a record. */
-function isWellFormedWalked(value: unknown): value is unknown[] | Record<string, unknown> {
-	return Array.isArray(value) || isRecord(value);
+	return isNonNullObject(value) ? runNested(wellFormedNode(value, new ContainerPath())) : wellFormedLeaf(value);
 }
 
 /** {@link toWellFormedDeep} of a value it does not walk into: a string well-formed, any other as it is. */
@@ -4574,14 +4578,14 @@ function wellFormedLeaf(value: unknown): unknown {
 	return typeof value === "string" ? value.toWellFormed() : value;
 }
 
-/** {@link toWellFormedDeep} of `value`, an array or record `path` is inside of; each child array or record is a nested step. */
-function* wellFormedNode(value: unknown[] | Record<string, unknown>, path: ContainerPath): NestedWalk {
+/** {@link toWellFormedDeep} of `value`, an array or object `path` is inside of; each child array or object is a nested step. */
+function* wellFormedNode(value: object, path: ContainerPath): NestedWalk {
 	path.enter(value);
 	if (Array.isArray(value)) {
 		let out: unknown[] | undefined;
 		for (let index = 0; index < value.length; index++) {
 			const entry = value[index];
-			const sanitized = isWellFormedWalked(entry) ? yield wellFormedNode(entry, path) : wellFormedLeaf(entry);
+			const sanitized = isNonNullObject(entry) ? yield wellFormedNode(entry, path) : wellFormedLeaf(entry);
 			if (sanitized === entry) continue;
 			out ??= value.slice();
 			out[index] = sanitized;
@@ -4589,20 +4593,18 @@ function* wellFormedNode(value: unknown[] | Record<string, unknown>, path: Conta
 		path.leave(value);
 		return out ?? value;
 	}
+	// A non-array object here, as `JSON.parse` makes one.
+	const record = value as Record<string, unknown>;
 	// The compaction signature covers this opaque list; don't sanitize any nested values.
-	const opaqueKey = value.type === "compaction" ? "tool_changes" : undefined;
+	const opaqueKey = record.type === "compaction" ? "tool_changes" : undefined;
 	let out: Record<string, unknown> | undefined;
-	for (const [key, entry] of Object.entries(value)) {
+	for (const [key, entry] of Object.entries(record)) {
 		const sanitized =
-			key === opaqueKey
-				? entry
-				: isWellFormedWalked(entry)
-					? yield wellFormedNode(entry, path)
-					: wellFormedLeaf(entry);
+			key === opaqueKey ? entry : isNonNullObject(entry) ? yield wellFormedNode(entry, path) : wellFormedLeaf(entry);
 		if (sanitized === entry) continue;
 		// The spread copies a `__proto__` key JSON.parse made as an own key, which this assignment then
 		// writes; assigned to a fresh object, that key would set the copy's prototype instead.
-		out ??= { ...value };
+		out ??= { ...record };
 		out[key] = sanitized;
 	}
 	path.leave(value);

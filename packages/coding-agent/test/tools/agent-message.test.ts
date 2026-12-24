@@ -10,6 +10,8 @@ import { toolSession } from "../helpers/ucodingagen7";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { sessionJsonl } from "../helpers/ucodingagen8";
 
 const received = new Map<string, IrcMessage[]>();
 let registry: AgentRegistryApi;
@@ -131,6 +133,52 @@ describe("write agent:// messaging", () => {
 		const miscased = await tool.execute("to-scout", { path: "agent://scout", content: "found it" });
 		expect(miscased.content).toEqual([{ type: "text", text: "Delivered to Scout." }]);
 		expect(received.get("Scout")?.map(message => message.body)).toEqual(["found it"]);
+	});
+
+	it("delivers the first miscased write to a cold parked peer in the caller's tree", async () => {
+		using dir = TempDir.createSync("@omp-cold-agent-message-");
+		const senderFile = dir.join("root", "Sender.jsonl");
+		const peerFile = dir.join("root", "Older7.jsonl");
+		await Bun.write(dir.join("root.jsonl"), sessionJsonl("cold-message-root"));
+		await Bun.write(
+			peerFile,
+			sessionJsonl("cold-message-older7", [
+				{ type: "session_init", id: "init", systemPrompt: ["test"], task: "earlier work", tools: ["read"] },
+			]),
+		);
+		registerPeer("Sender");
+		const messages: IrcMessage[] = [];
+		const lifecycle = AgentLifecycleManager.global();
+		lifecycle.setPersistedSubagentReviverFactory(
+			async ref =>
+				ref.sessionFile === peerFile
+					? async () =>
+							({
+								deliverIrcMessage: async (message: IrcMessage) => {
+									messages.push(message);
+									return "woken";
+								},
+								dispose: async () => {},
+							}) as AgentSession
+					: undefined,
+			() => 0,
+		);
+		try {
+			expect(registry.get("Older7")).toBeUndefined();
+			const tool = new WriteTool({
+				...makeSession({ senderId: "Sender" }),
+				cwd: dir.path(),
+				taskDepth: 1,
+				getSessionFile: () => senderFile,
+			});
+			const result = await tool.execute("cold-send", { path: "agent://older7", content: "report status" });
+			expect(registry.get("Older7")?.sessionFile).toBe(peerFile);
+			expect(result.content).toEqual([{ type: "text", text: "Queued for Older7 (was parked; revived)." }]);
+			expect(result.details?.message?.receipts).toMatchObject([{ to: "Older7", outcome: "revived" }]);
+			expect(messages).toMatchObject([{ from: "Sender", to: "Older7", body: "report status" }]);
+		} finally {
+			await lifecycle.dispose();
+		}
 	});
 
 	it("holds a message for a spawned agent that has not started yet, counting it as sent", async () => {

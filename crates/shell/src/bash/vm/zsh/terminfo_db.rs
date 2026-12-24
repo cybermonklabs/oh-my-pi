@@ -805,12 +805,31 @@ fn cached(term: &[u8], env: &TermEnv<'_>, tgetent: bool) -> Option<Arc<TermInfo>
 /// Windows console ([`find`]).
 const WINDOWS_CONSOLE_ENTRY: &[u8] = include_bytes!("terminfo/xterm-256color");
 
+/// ncurses 6.4's compiled `dumb` entry (`80-column dumb tty`): the
+/// description every system's database has for a terminal with no
+/// capabilities, which programs name through `TERM=dumb` ([`find`]).
+const DUMB_ENTRY: &[u8] = include_bytes!("terminfo/dumb");
+
 /// A terminal name of the xterm family (`xterm`, `xterm-256color`,
 /// `xterm-kitty`, …, and the multiplexers that emulate it).
 fn is_xterm_family(term: &[u8]) -> bool {
 	[&b"xterm"[..], b"screen", b"tmux", b"ms-terminal", b"vt100", b"vt220"]
 		.iter()
 		.any(|p| term.starts_with(p))
+}
+
+/// The compiled description the shell carries for `term` where the host
+/// has no terminfo database (Windows). Every console there takes xterm's
+/// escape sequences (virtual-terminal processing), so a name of the xterm
+/// family (what the shell sets, and what terminals that emulate it export)
+/// reads as ncurses' `xterm-256color`, and `dumb` — the name a program
+/// exports to ask for no capabilities — reads as ncurses' `dumb`. Any
+/// other name (a typo) stays unknown, as without its entry.
+fn carried_entry(term: &[u8]) -> Option<&'static [u8]> {
+	if is_xterm_family(term) {
+		return Some(WINDOWS_CONSOLE_ENTRY);
+	}
+	(term == b"dumb").then_some(DUMB_ENTRY)
 }
 
 /// The uncached search behind [`load`] (`tgetent`) and [`load_raw`].
@@ -827,12 +846,9 @@ fn find(term: &[u8], env: &TermEnv<'_>, tgetent: bool) -> Option<TermInfo> {
 	}
 	let mut info = match search_dirs(env).iter().find_map(|d| read_from(d, term)) {
 		Some(info) => info,
-		// Windows has no terminfo database, and every console there takes
-		// xterm's escape sequences (virtual-terminal processing): a name of
-		// the xterm family (what the shell sets, and what terminals that
-		// emulate it export) reads as ncurses' `xterm-256color`. Any other
-		// name (`dumb`, a typo) stays unknown, as without its entry.
-		None if cfg!(windows) && is_xterm_family(term) => parse(WINDOWS_CONSOLE_ENTRY)?,
+		// Windows has no terminfo database: the shell carries the entries
+		// of the names it serves there ([`carried_entry`]).
+		None if cfg!(windows) => parse(carried_entry(term)?)?,
 		None => return None,
 	};
 	// `_nc_setupterm` refuses a generic type unless it can address the
@@ -1761,6 +1777,26 @@ mod tests {
 		let info = parse(WINDOWS_CONSOLE_ENTRY).expect("parses");
 		assert_eq!(info.s("cub1"), Some(&b"\x08"[..]));
 		assert!(info.s("cup").is_some() && info.s("el").is_some());
+	}
+
+	/// Each name the shell serves without a database (Windows) carries the
+	/// description the database holds for it: an xterm-family name
+	/// `xterm-256color`, and `dumb` the `80-column dumb tty` whose screen
+	/// size and bell every other system reports. An unknown name carries
+	/// none, so it stays unknown.
+	#[test]
+	fn carried_entries_serve_the_xterm_family_and_dumb() {
+		let carried = |term: &[u8]| parse(carried_entry(term).expect("a carried entry"));
+		let xterm = carried(b"xterm-256color").expect("parses");
+		assert_eq!(xterm.num("colors"), Some(256));
+		assert!(carried(b"screen-256color").is_some_and(|i| i.num("colors") == Some(256)));
+		let dumb = carried(b"dumb").expect("parses");
+		assert_eq!(dumb.num("cols"), Some(80));
+		assert_eq!(dumb.num("colors"), None);
+		assert!(dumb.flag("am"));
+		assert_eq!(dumb.str("cup"), None);
+		assert_eq!(dumb.str("bel"), Some(&b"\x07"[..]));
+		assert_eq!(carried_entry(b"nosuchterm"), None);
 	}
 
 	#[test]

@@ -71,6 +71,8 @@ async function decodeGatewayError(response: Response): Promise<AIError.AuthGatew
 	} catch {
 		body = await response.text().catch(() => "");
 	}
+	// The code through the shared body reader (the gateway names a refusal in its message), else the error's type.
+	const code = AIError.responseErrorCode(body);
 	if (typeof body === "object" && body !== null && "error" in body) {
 		const err = (body as { error: unknown }).error;
 		if (typeof err === "object" && err !== null) {
@@ -80,7 +82,7 @@ async function decodeGatewayError(response: Response): Promise<AIError.AuthGatew
 				typeof message === "string" ? message : `auth-gateway ${status}`,
 				status,
 				response.headers,
-				typeof type === "string" ? type : undefined,
+				code ?? (typeof type === "string" ? type : undefined),
 			);
 		}
 	}
@@ -89,6 +91,7 @@ async function decodeGatewayError(response: Response): Promise<AIError.AuthGatew
 		`auth-gateway ${status}: ${text || response.statusText}`,
 		status,
 		response.headers,
+		code,
 	);
 }
 

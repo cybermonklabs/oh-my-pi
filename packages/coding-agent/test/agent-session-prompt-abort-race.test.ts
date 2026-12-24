@@ -195,6 +195,8 @@ describe("AgentSession prompt admission racing abort", () => {
 		await dispatching;
 		await session.waitForIdle();
 		expect(handled()).toBe(1);
+		// The admission really injected into the owning run. The run chooses its route (reading the key) before its
+		// first steering poll, so the steer the run went live with is taken by that poll, into the run's one request.
 		const steerIndex = session.agent.state.messages.findIndex(
 			message => message.role === "user" && JSON.stringify(message.content).includes("steer during dispatch"),
 		);

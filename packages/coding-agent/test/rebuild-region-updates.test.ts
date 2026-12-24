@@ -360,7 +360,21 @@ describe("in-place transcript rebuild", () => {
 					details: { async: { state, jobId: "bash-1", type: "bash" } },
 				},
 			});
-			vi.spyOn(session, "activeToolExecutionUpdates").mockReturnValue([update("First benchmark sample", "running")]);
+			// The rebuild reads a call's frame by its id, and shows a running frame only while the job snapshot lists
+			// its job; AgentSession derives the three frame accessors from one frame map.
+			const frames = [update("First benchmark sample", "running")];
+			vi.spyOn(session, "activeToolExecutionUpdates").mockReturnValue(frames);
+			vi.spyOn(session, "unsettledToolExecutionUpdates").mockReturnValue(frames);
+			vi.spyOn(session, "toolExecutionUpdate").mockImplementation(id =>
+				frames.find(frame => frame.toolCallId === id),
+			);
+			vi.spyOn(session, "getAsyncJobSnapshot").mockReturnValue({
+				running: [
+					{ id: "bash-1", type: "bash", status: "running", label: "run benchmark", startTime: call.timestamp },
+				],
+				recent: [],
+				delivery: { queued: 0, delivering: false, pendingJobIds: [] },
+			});
 			mode.rebuildChatFromMessages();
 			setStreaming(true);
 			mode.rebuildChatFromMessages();

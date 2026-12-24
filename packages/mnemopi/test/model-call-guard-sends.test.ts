@@ -1,9 +1,8 @@
 /**
  * Mnemopi's remote completion (`llm.mode` remote) and API embedding requests go out by raw fetch, past
  * pi-ai's dispatch functions, so each reads the model-call guards itself, before every attempt. The guard
- * here holds what coding-agent's `cyber_policy` hold closes once a refusal is recorded: a model of the
- * OpenAI family, or of a family the catalog cannot tell (a configured name with no provider). A model of
- * another family stays open. Synthetic requests only: a mock fetch or a local server.
+ * here refuses a model of the OpenAI family, or of a family the catalog cannot tell (a configured name with
+ * no provider). A model of another family stays open. Synthetic requests only: a mock fetch or a local server.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";

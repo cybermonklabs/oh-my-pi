@@ -60,7 +60,13 @@ import type {
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
+import type {
+	ModelFallbackOf,
+	ModelUsageRecord,
+	SessionEntry,
+	SessionSpend,
+	UsageStatistics,
+} from "../session/session-entries";
 import type { SubagentParentInputs } from "../task/persisted-revive";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -348,6 +354,11 @@ export interface SessionViewState {
 	 * starts a watch; main keeps it current from the forwarded event stream.
 	 */
 	activeToolExecutionUpdates: ToolExecutionUpdateEvent[];
+	/**
+	 * `AgentSession.toolCallsSettledUnseen`: the worker session dropped the frames of calls that ended while it was
+	 * away from its agent, whose events main saw none of either; main drops its own such frames when it moves.
+	 */
+	toolCallsSettledUnseen: number;
 }
 
 /** Payload of {@link SessionBridgeProtocol.opened}. */
@@ -413,7 +424,11 @@ export type SessionHostProtocol = {
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	setModelTemporary: RpcMethod<
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
+		[
+			model: Model,
+			thinkingLevel?: ConfiguredThinkingLevel,
+			options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
+		],
 		void
 	>;
 	cycleRoleModels: RpcMethod<

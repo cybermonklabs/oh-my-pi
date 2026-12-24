@@ -41,7 +41,7 @@ describe.skipIf(Bun.env.PI_PYTHON_INTEGRATION !== "1")("python eval workflow hel
 		const { result, root } = await runPython(tempDir, [
 			"p = write('local://notes/merge-map.md', 'hello')",
 			"print('WROTE', str(p))",
-			"append('local://notes/merge-map.md', ' world')",
+			"write('local://notes/merge-map.md', read('local://notes/merge-map.md') + ' world')",
 			"print('READ', read('local://notes/merge-map.md'))",
 		]);
 		const file = path.join(root, "notes", "merge-map.md");

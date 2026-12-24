@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" assertions="1" failures="0" skipped="1" time="0.02921069">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="2" assertions="1" failures="0" skipped="1" time="0.00131598" hostname="sami-devbox">
+    <testcase name="accepts timeout [15ms]" classname="" time="0.000066" file="case.test.ts" line="2" assertions="1" />
+    <testcase name="never called, skipping optional path [15ms]" classname="" time="0" file="case.test.ts" line="2" assertions="0">
+      <skipped />
+    </testcase>
+  </testsuite>
+</testsuites>

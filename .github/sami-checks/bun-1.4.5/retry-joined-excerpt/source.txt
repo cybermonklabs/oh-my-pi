@@ -1,0 +1,11 @@
+import {test, expect} from "bun:test";
+import {helper} from "./helper";
+let n = 0;
+test("backs up", () => {
+	n++;
+	if (n === 1) {
+		process.stdout.write("calling helper: ");
+		helper();
+	}
+	expect(n).toBe(2);
+}, { retry: 2 });

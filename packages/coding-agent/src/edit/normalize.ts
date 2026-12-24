@@ -8,9 +8,14 @@ export function detectLineEnding(content: string): LineEnding {
 	return crlfIndex < lfIndex ? "\r\n" : "\n";
 }
 
-/** Normalize CRLF line endings to LF; a lone CR stays content, as grep and editors count lines. */
+/**
+ * Normalize line ends to LF: each LF absorbs the run of CR before it. A CR no LF follows stays
+ * inside its line, since grep, ast-grep and read number lines at LF alone. Must match
+ * `normalize_to_lf` in crates/edit (the snapshot store normalizes again); absorbing the whole run
+ * keeps both idempotent.
+ */
 export function normalizeToLF(text: string): string {
-	return text.indexOf("\r") === -1 ? text : text.replace(/\r\n/g, "\n");
+	return text.indexOf("\r\n") === -1 ? text : text.replace(/\r+\n/g, "\n");
 }
 
 /** Re-encode LF text with the requested line ending. */

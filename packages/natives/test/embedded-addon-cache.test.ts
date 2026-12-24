@@ -38,22 +38,34 @@ function sha256(bytes: string | Uint8Array): string {
 interface Build {
 	readonly binary: string;
 	readonly manifest: EmbeddedAddon;
-	/** Addon bytes by filename. */
+	/** Bytes of each fake addon, by filename. */
 	readonly addons: ReadonlyMap<string, string>;
 }
 
 /**
  * Compile a probe binary embedding fake addons, as a release build embeds the real ones.
- * Builds "A" and "B" embed addons of the same size and version stamp, different bytes.
+ * Builds "A" and "B" embed addons of the same size and version stamp, different bytes. Build
+ * "modern" embeds the x86-64-v2 addon this checkout built and a fake `-modern` addon beside it,
+ * as the linux-x64 release embeds its x86-64-v3 one: the modern addon never loads, and the
+ * fallback does.
  */
-async function compileBuild(root: string, name: "A" | "B"): Promise<Build> {
+async function compileBuild(root: string, name: "A" | "B" | "modern"): Promise<Build> {
 	const dir = path.join(root, name);
 	const nativeDir = path.join(dir, "native");
+	const modern = name === "modern";
+	const fakes = modern ? [`pi_natives.${tag}-modern.node`] : addonFilenames;
 	const addons = new Map(
-		addonFilenames.map(filename => [filename, `build ${name} ${filename} PI_NATIVES_VERSION_STAMP:${version}\0`]),
+		fakes.map(filename => [filename, `build ${name} ${filename} PI_NATIVES_VERSION_STAMP:${version}\0`]),
 	);
 	for (const [filename, bytes] of addons) await Bun.write(path.join(nativeDir, filename), bytes);
-	const embedded = await embeddedAddonFiles({ platform: process.platform, arch: process.arch, nativeDir, version });
+	if (modern) await fs.copyFile(path.join(loaderDir, addonFilenames[0]), path.join(nativeDir, addonFilenames[0]));
+	const embedded = await embeddedAddonFiles({
+		platform: process.platform,
+		arch: process.arch,
+		modern,
+		nativeDir,
+		version,
+	});
 
 	// The manifest the binary carries, read back from a copy of the generated files; dynamic
 	// because it is generated into this test's temp dir.
@@ -66,10 +78,33 @@ async function compileBuild(root: string, name: "A" | "B"): Promise<Build> {
 	const files: Record<string, string | Uint8Array> = {};
 	for (const file in embedded) files[path.join(loaderDir, path.basename(file))] = embedded[file];
 	const entry = path.join(dir, "entry.ts");
+	// Each dlopen prints its path and the addons extracted at that moment, so a test can tell
+	// which addon was written before which was opened. With PROBE_WORKER_ENV, the start then runs
+	// a worker thread given only that environment and PI_NATIVES_DIR, whose lines say "worker".
 	await Bun.write(
 		entry,
-		`import { loadNative } from ${JSON.stringify(path.join(loaderDir, "loader-state.js"))};\n` +
-			`try { loadNative(); console.log("loaded"); } catch (err) { console.log(err instanceof Error ? err.message : String(err)); }\n`,
+		[
+			`import * as fs from "node:fs";`,
+			`import * as path from "node:path";`,
+			`import { isMainThread } from "node:worker_threads";`,
+			`import { loadNative, nativeAddonStatus } from ${JSON.stringify(path.join(loaderDir, "loader-state.js"))};`,
+			`const thread = isMainThread ? "" : "worker ";`,
+			`const dlopen = process.dlopen;`,
+			`process.dlopen = (addonModule, filename, ...rest) => {`,
+			`	const versionDir = path.join(process.env.PI_NATIVES_DIR, ${JSON.stringify(version)});`,
+			`	const extracted = fs.readdirSync(versionDir, { recursive: true }).filter(file => String(file).endsWith(".node")).sort();`,
+			`	console.log(thread + "dlopen " + JSON.stringify({ path: filename, extracted }));`,
+			`	return dlopen.call(process, addonModule, filename, ...rest);`,
+			`};`,
+			`try { loadNative(); console.log(thread + "loaded " + nativeAddonStatus()?.path); } catch (err) { console.log(err instanceof Error ? err.message : String(err)); }`,
+			`if (isMainThread && process.env.PROBE_WORKER_ENV) {`,
+			`	const env = { PI_NATIVES_DIR: process.env.PI_NATIVES_DIR, ...JSON.parse(process.env.PROBE_WORKER_ENV) };`,
+			`	const worker = new Worker(Bun.main, { env });`,
+			`	const { promise, resolve } = Promise.withResolvers();`,
+			`	worker.addEventListener("close", () => resolve());`,
+			`	await promise;`,
+			`}`,
+		].join("\n"),
 	);
 	const binary = path.join(dir, process.platform === "win32" ? "probe.exe" : "probe");
 	const build = await Bun.build({
@@ -84,16 +119,49 @@ async function compileBuild(root: string, name: "A" | "B"): Promise<Build> {
 	return { binary, manifest, addons };
 }
 
-/** Start a build once against `nativesDir`; returns the addon path its loader tried first. */
-async function start(build: Build, nativesDir: string): Promise<string> {
-	const env: Record<string, string | undefined> = { ...process.env, PI_NATIVES_DIR: nativesDir };
-	const child = Bun.spawn([build.binary], { env, stdout: "pipe", stderr: "ignore" });
+interface ThreadStart {
+	/** The addon it loaded, or null when the load failed. */
+	readonly loaded: string | null;
+	/** Each dlopen, in order: the path, and the addons extracted below the version directory then. */
+	readonly dlopens: { path: string; extracted: string[] }[];
+}
+
+interface Start extends ThreadStart {
+	/** When the load failed, every path the loader tried, in order: the embedded ones, then the others. */
+	readonly tried: string[];
+	readonly worker: ThreadStart;
+}
+
+/** Start a build once against `nativesDir`, with `env` added to this process's environment. */
+async function run(build: Build, nativesDir: string, env: Record<string, string> = {}): Promise<Start> {
+	const child = Bun.spawn([build.binary], {
+		env: { ...process.env, PI_NATIVES_DIR: nativesDir, ...env },
+		stdout: "pipe",
+		stderr: "ignore",
+	});
 	const [output, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 	expect(exitCode).toBe(0);
-	// The fake addons never load, so the loader reports every path it tried, in order.
-	const tried = output.split("\n").find(line => line.startsWith("- "));
-	if (!tried) throw new Error(`the loader reported no tried path:\n${output}`);
-	return tried.slice(2, tried.indexOf(".node: ") + ".node".length);
+	const lines = output.split("\n");
+	const thread = (prefix: string): ThreadStart => ({
+		loaded: lines.find(line => line.startsWith(`${prefix}loaded `))?.slice(`${prefix}loaded `.length) ?? null,
+		dlopens: lines
+			.filter(line => line.startsWith(`${prefix}dlopen `))
+			.map(line => JSON.parse(line.slice(`${prefix}dlopen `.length))),
+	});
+	const main = thread("");
+	const tried = lines
+		.filter(line => line.startsWith("- ") && line.includes(".node: "))
+		.map(line => line.slice(2, line.indexOf(".node: ") + ".node".length));
+	if (main.loaded === null && tried.length === 0)
+		throw new Error(`the probe neither loaded nor reported a tried path:\n${output}`);
+	return { ...main, tried, worker: thread("worker ") };
+}
+
+/** Start a build of fake addons once against `nativesDir`; returns the addon path its loader tried first. */
+async function start(build: Build, nativesDir: string): Promise<string> {
+	const { tried } = await run(build, nativesDir);
+	if (tried.length === 0) throw new Error("a build of fake addons loaded one");
+	return tried[0];
 }
 
 /** Every file under `dir` with the identity a rewrite would change. */
@@ -169,6 +237,111 @@ describe("compiled binaries sharing one natives directory", () => {
 		}
 	}, 120_000);
 });
+
+describe.skipIf(process.platform !== "linux" || process.arch !== "x64")(
+	"a linux-x64 binary that embeds an x86-64-v3 addon beside its x86-64-v2 one",
+	() => {
+		let root = "";
+		let build: Build;
+
+		beforeAll(async () => {
+			if (!nodeFs.existsSync(path.join(loaderDir, addonFilenames[0]))) {
+				throw new Error(`no built addon in ${loaderDir}; run \`bun run build:native\``);
+			}
+			root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-natives-modern-"));
+			build = await compileBuild(root, "modern");
+		}, 600_000);
+
+		afterAll(async () => {
+			if (root) await fs.rm(root, { recursive: true, force: true });
+		});
+
+		/** Both addons' extraction paths under `nativesDir`, and each one's path relative to the version directory. */
+		function paths(nativesDir: string) {
+			const versionDir = path.join(nativesDir, version);
+			const modern = embeddedAddonPath(versionDir, build.manifest.modern!);
+			const baseline = embeddedAddonPath(versionDir, build.manifest.file);
+			return {
+				modern,
+				baseline,
+				modernEntry: path.relative(versionDir, modern),
+				baselineEntry: path.relative(versionDir, baseline),
+			};
+		}
+
+		it("falls back to the x86-64-v2 addon and loads it when the modern one fails to load, extracting it only then", async () => {
+			const nativesDir = path.join(root, "natives-modern");
+			const { modern, baseline, modernEntry, baselineEntry } = paths(nativesDir);
+
+			const { loaded, dlopens } = await run(build, nativesDir, { PI_NATIVE_VARIANT: "modern" });
+
+			expect(loaded).toBe(baseline);
+			// The modern addon is opened first (twice when its failure allows the owned-cache retry), while
+			// it is the only addon written; then the x86-64-v2 one is written, opened once, and loads.
+			const firstFallback = dlopens.findIndex(open => open.path === baseline);
+			expect(firstFallback).toBeGreaterThan(0);
+			for (const open of dlopens.slice(0, firstFallback)) {
+				expect(open).toEqual({ path: modern, extracted: [modernEntry] });
+			}
+			expect(dlopens.slice(firstFallback)).toEqual([
+				{ path: baseline, extracted: [modernEntry, baselineEntry].sort() },
+			]);
+		}, 120_000);
+
+		it("loads only the x86-64-v2 addon, and never extracts the modern one, under PI_NATIVE_VARIANT=baseline", async () => {
+			const nativesDir = path.join(root, "natives-baseline");
+			const { modern, baseline, baselineEntry } = paths(nativesDir);
+
+			const { loaded, dlopens } = await run(build, nativesDir, { PI_NATIVE_VARIANT: "baseline" });
+
+			expect(loaded).toBe(baseline);
+			expect(dlopens).toEqual([{ path: baseline, extracted: [baselineEntry] }]);
+			expect(await fs.exists(path.dirname(modern))).toBe(false);
+		}, 120_000);
+
+		it.each([
+			// Without its start's variant the worker would detect the CPU, which names the modern addon on a host with AVX2.
+			["no PI_NATIVE_VARIANT", "natives-worker-unset", {}],
+			["PI_NATIVE_VARIANT=modern", "natives-worker-modern", { PI_NATIVE_VARIANT: "modern" }],
+		] as const)(
+			"keeps a worker thread whose own environment holds %s on the x86-64-v2 addon of its PI_NATIVE_VARIANT=baseline start",
+			async (_label, dirname, workerEnv) => {
+				const nativesDir = path.join(root, dirname);
+				const { modern, baseline, baselineEntry } = paths(nativesDir);
+
+				const start = await run(build, nativesDir, {
+					PI_NATIVE_VARIANT: "baseline",
+					PROBE_WORKER_ENV: JSON.stringify(workerEnv),
+				});
+
+				expect(start.loaded).toBe(baseline);
+				expect(start.worker).toEqual({
+					loaded: baseline,
+					dlopens: [{ path: baseline, extracted: [baselineEntry] }],
+				});
+				expect(await fs.exists(path.dirname(modern))).toBe(false);
+			},
+			120_000,
+		);
+
+		it("keeps its modern addon's idle extraction on a PI_NATIVE_VARIANT=baseline start, and reclaims another build's", async () => {
+			const nativesDir = path.join(root, "natives-prune");
+			const { modern, baseline } = paths(nativesDir);
+			// A modern start writes both: the modern addon fails to load, so the x86-64-v2 one is extracted and loads.
+			expect((await run(build, nativesDir, { PI_NATIVE_VARIANT: "modern" })).loaded).toBe(baseline);
+			const otherBuild = path.join(nativesDir, version, `embedded-${"0".repeat(64)}`);
+			await Bun.write(path.join(otherBuild, addonFilenames[0]), "another build's addon");
+			// Both unused for two days, as on a machine that has started only this build's baseline since.
+			const twoDaysAgo = new Date(Date.now() - 2 * DAY_MS);
+			for (const dir of [path.dirname(modern), otherBuild]) await fs.utimes(dir, twoDaysAgo, twoDaysAgo);
+
+			expect((await run(build, nativesDir, { PI_NATIVE_VARIANT: "baseline" })).loaded).toBe(baseline);
+
+			expect(await fs.exists(otherBuild)).toBe(false);
+			expect(await Bun.file(modern).text()).toBe(build.addons.get(`pi_natives.${tag}-modern.node`)!);
+		}, 120_000);
+	},
+);
 
 describe("a compiled binary whose cache directory cleanup claims during the start", () => {
 	// The real addon this checkout built: the load must succeed for the start to count.

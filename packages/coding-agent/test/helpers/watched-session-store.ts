@@ -11,9 +11,9 @@ import {
 	type SqlSessionStorageAdapter,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { RedisClient, SQL } from "bun";
+import { RedisClient } from "bun";
 import { Longest, recordMethod } from "./longest-value";
-import { dropSessionStoreTables } from "./sql-session-storage";
+import { dropSessionStoreTables, openTestSqlClient } from "./sql-session-storage";
 
 /** The interface methods of a backend that {@link BackendWatch} wraps, where the backend has them. */
 const BACKEND_METHODS = [
@@ -154,7 +154,7 @@ export async function openStore(kind: StoreKind, url: string, watch: BackendWatc
 		};
 	}
 	const dir = kind === "sqlite" ? TempDir.createSync("@omp-watched-store-db-") : undefined;
-	const client = new SQL(dir ? `sqlite:${dir.join("sessions.sqlite")}` : url);
+	const client = openTestSqlClient(dir ? `sqlite:${dir.join("sessions.sqlite")}` : url);
 	const leaseTable = `${name}_leases`;
 	const storage = await openWatched(
 		SqlSessionStorage,

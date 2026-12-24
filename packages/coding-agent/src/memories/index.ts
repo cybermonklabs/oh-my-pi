@@ -34,7 +34,7 @@ import {
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
-import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
+import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
 import type { MemoryBackendSaveInput, MemoryBackendSaveResult } from "../memory-backend/types";
@@ -45,10 +45,14 @@ import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with 
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { journalCompletion } from "../session/model-usage-journal";
+import { MEMORY_SNAPSHOT_ENTRY_TYPE, type MemorySnapshot, memorySnapshotReducer } from "../session/open-facts";
+import { resolveTypedModelSelector } from "../session/retry-fallback-chains";
 import { transcriptByteChunks } from "../session/session-loader";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
+	readStoredSlices,
+	readStoredText,
 	retryRacedRead,
 	SessionReadConflictError,
 	type SessionStorage,
@@ -59,6 +63,7 @@ import {
 	clearMemoryData as clearMemoryDataInDb,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
+	findThreadIdentitiesByRolloutPath,
 	heartbeatGlobalJob,
 	listStage1OutputsForGlobal,
 	type MemoryThread,
@@ -72,6 +77,7 @@ import {
 	openMemoryDb,
 	type Stage1Claim,
 	type Stage1OutputRow,
+	type ThreadIdentity,
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
 } from "./storage";
@@ -189,7 +195,9 @@ export function startMemoryStartupTask(options: {
 }
 
 interface MemoryInstructionSession {
-	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry">;
+	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "appendCustomEntry"> & {
+		readReducer(reducer: typeof memorySnapshotReducer, root: string): Omit<MemorySnapshot, "root"> | undefined;
+	};
 	agent?: { state: { messages: readonly unknown[] } };
 }
 
@@ -218,41 +226,6 @@ const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDevelope
 
 function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
 	return session.sessionManager.getSessionFile() ?? undefined;
-}
-
-// The session's branch records the snapshot its prompt was built from, so a resumed
-// process reuses it instead of rereading files another session may have changed.
-const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
-
-// The memory root is recorded with the snapshot: a session moved to another project must not reuse the old one.
-interface PersistedMemoryToolDeveloperInstructionsSnapshot extends MemoryToolDeveloperInstructionsSnapshot {
-	root: string;
-}
-
-function isPersistedMemoryToolDeveloperInstructionsSnapshot(
-	value: unknown,
-): value is PersistedMemoryToolDeveloperInstructionsSnapshot {
-	if (typeof value !== "object" || value === null) return false;
-	const { root, summary, learned } = value as { root?: unknown; summary?: unknown; learned?: unknown };
-	return typeof root === "string" && typeof summary === "string" && typeof learned === "string";
-}
-
-/** The latest recorded snapshot on the branch for `root`; an empty record (after `clear`) yields undefined. */
-function readPersistedMemoryToolDeveloperInstructionsSnapshot(
-	session: MemoryInstructionSession,
-	root: string,
-): MemoryToolDeveloperInstructionsSnapshot | undefined {
-	const branch = session.sessionManager.getBranch();
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i];
-		if (entry.type === "custom" && entry.customType === MEMORY_SNAPSHOT_ENTRY_TYPE) {
-			if (!isPersistedMemoryToolDeveloperInstructionsSnapshot(entry.data) || entry.data.root !== root) {
-				return undefined;
-			}
-			return { summary: entry.data.summary, learned: entry.data.learned };
-		}
-	}
-	return undefined;
 }
 
 async function readMemoryToolDeveloperInstructionsSnapshot(
@@ -334,8 +307,8 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
 	if (memoryConversationStarted(session)) return;
 	// This session's own record comes first: the per-root baseline is shared, and another session under
-	// the same root may have replaced it since this session's first build.
-	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
+	// the same root may have replaced it since this session's first build. An empty record (after `clear`) holds none.
+	const recorded = session.sessionManager.readReducer(memorySnapshotReducer, root);
 	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
 	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
@@ -377,7 +350,7 @@ export async function buildMemoryToolDeveloperInstructions(
 		return renderMemoryToolDeveloperInstructionsSnapshot(cached.snapshot, settings);
 	}
 
-	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
+	const persisted = session.sessionManager.readReducer(memorySnapshotReducer, root);
 	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
 	if (!persisted && snapshot) {
 		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
@@ -454,7 +427,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 	const currentThreadId = session.sessionManager.getSessionId();
 
 	try {
-		const threads = await collectThreads(session, currentThreadId);
+		const threads = await collectThreads(session, currentThreadId, db);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
 
@@ -761,65 +734,56 @@ function markPhase2FailureWithFallback(
 }
 
 /**
+ * The coarsest timestamp step of a filesystem a session may live on (FAT
+ * records modification times in 2 s steps); it also covers a kernel's coarse
+ * file clock running behind the wall clock.
+ */
+const FILE_TIMESTAMP_STEP_MS = 2_000;
+
+/**
  * Past sessions in the current session's directory. They are read through the
  * current session's storage, where its sibling sessions live and which keeps
  * them as rows rather than files under `session.storage: sql`; stage 1 later
- * reads each claimed `rolloutPath` through the same storage.
+ * reads each claimed `rolloutPath` through the same storage. Each session's id
+ * and cwd come from its stored bytes ({@link readStoredSlices},
+ * {@link readStoredText}), never from the title slot SQL and Redis storage lay
+ * over the first 256 of them for display.
+ *
+ * A session's header changes only with its file (a move rewrites it in place),
+ * so with the memory store `db` a session whose thread row records the file's
+ * current modification time, at full precision, and size takes its id and cwd
+ * from that row (its cwd in normalized scope form); any other session has its
+ * header read. A stamp taken within {@link FILE_TIMESTAMP_STEP_MS} of the
+ * file's modification time is racy, as git calls an index entry racily clean:
+ * a same-size rewrite in that step leaves both as they were. Such a stamp is
+ * not recorded, so the next start reads that header again.
  *
  * @internal Exported for unit-testing.
  */
-export async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
+export async function collectThreads(
+	session: AgentSession,
+	currentThreadId?: string,
+	db?: Database,
+): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
 	const storage = session.sessionManager.getStorage();
-	await storage.refresh?.();
+	await storage.refresh?.({ dirs: [sessionDir] });
+	const rolloutPaths = storage.listFilesSync(sessionDir, "*.jsonl");
+	const known = db ? findThreadIdentitiesByRolloutPath(db, rolloutPaths) : undefined;
 	const threads: MemoryThread[] = [];
-	for (const fullPath of storage.listFilesSync(sessionDir, "*.jsonl")) {
+	const stampTakenAtMs = Date.now();
+	for (const fullPath of rolloutPaths) {
 		let stat: SessionStorageStat;
 		try {
 			stat = storage.statSync(fullPath);
 		} catch {
 			continue;
 		}
-		let cwd = "";
-		let id = path.basename(fullPath, ".jsonl");
-		try {
-			// Bounded head read: session files can grow to hundreds of MBs, but the
-			// session header line always lives at line 1 (or line 2 after a title
-			// slot). Reading a small head slice avoids full-file read and line-split
-			// allocations on startup for every past session. If the candidate line
-			// falls on the slice boundary, fall back to a full read.
-			const HEAD_CAP = 64 * 1024;
-			let isLarge = stat.size > HEAD_CAP;
-			let fileText = isLarge
-				? (await storage.readTextSlices(fullPath, HEAD_CAP, 0))[0]
-				: await storage.readText(fullPath);
-			let lines = fileText.split(/\r?\n/);
-			let sawTitleSlot = false;
-			for (let i = 0; i < lines.length; i++) {
-				// If the slice was cut before this line terminated, fall back to full read
-				if (isLarge && i === lines.length - 1) {
-					fileText = await storage.readText(fullPath);
-					lines = fileText.split(/\r?\n/);
-					isLarge = false;
-				}
-				const line = lines[i].trim();
-				if (!line) continue;
-				const parsed = parseJsonlLenient<Record<string, unknown>>(line);
-				const header = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : undefined;
-				if (!sawTitleSlot && header?.type === "title") {
-					sawTitleSlot = true;
-					continue;
-				}
-				if (header?.type === "session") {
-					if (typeof header.cwd === "string") cwd = header.cwd;
-					if (typeof header.id === "string") id = header.id;
-				}
-				break;
-			}
-		} catch {
-			// ignore malformed session files
-		}
-
+		const stored = known?.get(fullPath);
+		const { id, cwd } =
+			stored?.rolloutMtimeMs === stat.mtimeMs && stored.rolloutSize === stat.size
+				? stored
+				: await readSessionIdentity(storage, fullPath, stat);
 		if (currentThreadId && id === currentThreadId) continue;
 		threads.push({
 			id,
@@ -827,9 +791,60 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 			rolloutPath: fullPath,
 			cwd,
 			sourceKind: "cli",
+			rolloutMtimeMs: stat.mtimeMs < stampTakenAtMs - FILE_TIMESTAMP_STEP_MS ? stat.mtimeMs : undefined,
+			rolloutSize: stat.size,
 		});
 	}
 	return threads;
+}
+
+async function readSessionIdentity(
+	storage: SessionStorage,
+	fullPath: string,
+	stat: SessionStorageStat,
+): Promise<ThreadIdentity> {
+	let cwd = "";
+	let id = path.basename(fullPath, ".jsonl");
+	try {
+		// Bounded head read: session files can grow to hundreds of MBs, but the
+		// session header line always lives at line 1 (or line 2 after a title
+		// slot). Reading a small head slice avoids full-file read and line-split
+		// allocations on startup for every past session. If the candidate line
+		// falls on the slice boundary, fall back to a full read. Both read the
+		// stored bytes: the title slot a store lays over their head for display
+		// can cover the stored header and show a later line's header instead.
+		const HEAD_CAP = 64 * 1024;
+		let isLarge = stat.size > HEAD_CAP;
+		let fileText = isLarge
+			? (await readStoredSlices(storage, fullPath, HEAD_CAP, 0))[0]
+			: (await readStoredText(storage, fullPath)).text;
+		let lines = fileText.split(/\r?\n/);
+		let sawTitleSlot = false;
+		for (let i = 0; i < lines.length; i++) {
+			// If the slice was cut before this line terminated, fall back to full read
+			if (isLarge && i === lines.length - 1) {
+				fileText = (await readStoredText(storage, fullPath)).text;
+				lines = fileText.split(/\r?\n/);
+				isLarge = false;
+			}
+			const line = lines[i].trim();
+			if (!line) continue;
+			const parsed = parseJsonlLenient<Record<string, unknown>>(line);
+			const header = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : undefined;
+			if (!sawTitleSlot && header?.type === "title") {
+				sawTitleSlot = true;
+				continue;
+			}
+			if (header?.type === "session") {
+				if (typeof header.cwd === "string") cwd = header.cwd;
+				if (typeof header.id === "string") id = header.id;
+			}
+			break;
+		}
+	} catch {
+		// ignore malformed session files
+	}
+	return { id, cwd };
 }
 
 function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
@@ -1074,8 +1089,8 @@ async function stage1Items(
  * Build the stage-1 `response_items_json` payload for a rollout file.
  *
  * Equivalent to `truncateByApproxTokens(JSON.stringify(persistableMessages), tokenLimit)` over the
- * rollout's messages with its `entry_patch` records applied, but never holds the rollout whole. A
- * first pass finds the records (a record sets fields on messages before it, and an elide pass's
+ * rollout's messages with its `entry_patch` records applied. A first pass finds the records
+ * (a record sets fields on messages before it, and an elide pass's
  * placeholder must reach the model in place of what it replaced). A file backend then reads byte
  * windows from the front and back only until the head and tail budgets fill, all through the one
  * descriptor it opened, so the records and the messages come from one file even when another is
@@ -1085,11 +1100,12 @@ async function stage1Items(
  * separate window reads could join the head of one body to the tail of another that a rewrite put
  * in its place. A full rewrite between two chunks of one pass fails it, and one between the two
  * passes fails the second, which reads the whole rollout and compares its SHA-256 with the
- * first's; the passes then read the rollout again from its start. Peak memory is bounded by the
- * budgets plus a window, the largest single JSONL record (a record spanning windows is carried
- * until its newline) and the records, not by rollout size (a storage without chunked reads holds
- * the rollout's text once, for both passes). The rollout is read through `storage`, where
- * {@link collectThreads} found it (the current session's).
+ * first's; the passes then read the rollout again from its start. Peak memory includes the head
+ * and tail budgets, a window, the largest single JSONL record (carried until its newline), and
+ * all parsed patch records. The records term grows with the number and payload size of the
+ * rollout's `entry_patch` records. A storage without chunked reads also holds the rollout's text
+ * once, for both passes. The rollout is read through `storage`, where {@link collectThreads}
+ * found it (the current session's).
  */
 export async function buildStage1RolloutItems(
 	rolloutPath: string,
@@ -1098,6 +1114,7 @@ export async function buildStage1RolloutItems(
 ): Promise<string> {
 	// Opening throws for a missing rollout, matching the previous whole-file read failure.
 	if (!(storage instanceof FileSessionStorage)) {
+		await storage.load?.({ paths: [rolloutPath] });
 		storage.statSync(rolloutPath);
 		if (tokenLimit <= 0) return "";
 		return retryRacedRead(async () => {
@@ -1666,9 +1683,15 @@ function computeModelTokenBudget(model: Model, config: MemoryRuntimeConfig): num
 	return Math.max(2048, Math.floor(maxTokens));
 }
 
-async function resolveMemoryModel(options: {
+/**
+ * The model a memory stage runs on: the model of `fallbackRole`, else of `default`, resolved as a typed `@role`
+ * selector is (`resolveTypedModelSelector`): a role whose only match is another provider's copy without credentials
+ * never starts on it, and its `retry.fallbackChains` entry with credentials serves instead. With no role, or none
+ * that serves, the session's model.
+ */
+export async function resolveMemoryModel(options: {
 	modelRegistry: ModelRegistry;
-	session: AgentSession;
+	session: Pick<AgentSession, "settings" | "model">;
 	fallbackRole: string;
 }): Promise<Model | undefined> {
 	const { modelRegistry, session, fallbackRole } = options;
@@ -1677,13 +1700,20 @@ async function resolveMemoryModel(options: {
 	const models = cfgOffline.get(session.settings)
 		? modelRegistry.getAll().filter(model => model.provider === provider)
 		: modelRegistry.getAll();
-	const requestedModel = session.settings.getModelRole(fallbackRole) || session.settings.getModelRole("default");
-	if (requestedModel) {
-		const resolved = resolveModelRoleValue(requestedModel, models, {
+	const role = session.settings.getModelRole(fallbackRole)
+		? fallbackRole
+		: session.settings.getModelRole("default")
+			? "default"
+			: undefined;
+	if (role) {
+		const resolved = resolveTypedModelSelector({
+			selector: formatModelRoleAlias(role),
 			settings: session.settings,
-			matchPreferences: getModelMatchPreferences(session.settings),
+			modelRegistry,
 		});
-		if (resolved.model) return resolved.model;
+		if (resolved.model && (!cfgOffline.get(session.settings) || resolved.model.provider === provider)) {
+			return resolved.model;
+		}
 	}
 	return session.model ?? models[0];
 }

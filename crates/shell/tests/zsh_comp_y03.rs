@@ -1106,21 +1106,21 @@ fn c031_variable_length_option_arguments() {
 	run_case(&SUITE, 30);
 }
 
-/// opt_args
+/// `opt_args`
 #[test]
 fn c032_opt_args() {
 	run_case(&SUITE, 31);
 }
 
-/// opt_args with multiple arguments and quoting of colons and backslashes, part
-/// #1: default behaviour
+/// `opt_args` with multiple arguments and quoting of colons and backslashes,
+/// part #1: default behaviour
 #[test]
 fn c033_opt_args_with_multiple_arguments_and_quoting_of_colons_and_b() {
 	run_case(&SUITE, 32);
 }
 
-/// opt_args with multiple arguments and quoting of colons and backslashes, part
-/// #2: NUL escaping
+/// `opt_args` with multiple arguments and quoting of colons and backslashes,
+/// part #2: NUL escaping
 #[test]
 fn c034_opt_args_with_multiple_arguments_and_quoting_of_colons_and_b() {
 	run_case(&SUITE, 33);
@@ -1180,7 +1180,7 @@ fn c043_words_array_in_rest_arguments() {
 	run_case(&SUITE, 42);
 }
 
-/// opt_args
+/// `opt_args`
 #[test]
 fn c044_opt_args() {
 	run_case(&SUITE, 43);

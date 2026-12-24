@@ -415,8 +415,9 @@ export interface OpenAICompat {
 	/**
 	 * Value emitted for the reasoning field on tool-call turns when the provider
 	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
-	 * captured. Default: "". Some upstreams validate the exact value — the droid
-	 * proxy's DeepSeek family requires a single space.
+	 * captured. Default: "" where the provider rejects synthetic placeholders,
+	 * "." where it accepts them. Some upstreams validate the exact value — the
+	 * droid proxy's DeepSeek family requires a single space.
 	 */
 	syntheticReasoningContentFallback?: string;
 	/**
@@ -635,6 +636,13 @@ export interface OpenAICompat {
 	 * next request boundary.
 	 */
 	supportsSteering?: boolean;
+	/**
+	 * Whether system prompts go out as leading `developer` input items instead of
+	 * the top-level `instructions` field, which GPT-6.2 and later never
+	 * prompt-cache. Default: rule-detected (`true` for GPT-6.2+ on any host).
+	 * Set `false` for proxies that reject `developer` items.
+	 */
+	uncachedInstructions?: boolean;
 	/** Whether streamed reasoning deltas for the same field may repeat the full cumulative text snapshot. Default: false. */
 	reasoningDeltasMayBeCumulative?: boolean;
 	/** Strip leaked DeepSeek chat-template special tokens from visible content deltas. Default: auto-detected. */
@@ -1220,6 +1228,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsImageDetailOriginal"
 			| "supportsConfigurationUpdate"
 			| "supportsSteering"
+			| "uncachedInstructions"
 			| "stripImageInput"
 			| "whenThinking"
 		>
@@ -1268,8 +1277,9 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	supportsSteering: boolean;
 	/**
 	 * Whether the model never prompt-caches the top-level `instructions` field,
-	 * so system prompts must ride as leading `developer` input items on every
-	 * host. Rule-owned: GPT-6.2 (openai/codex#62312).
+	 * so system prompts ride as leading `developer` input items on every host.
+	 * Rule-owned: GPT-6.2 and later (openai/codex#62312); a host that rejects
+	 * `developer` items opts out in its provider rules or `models.yml` compat.
 	 */
 	uncachedInstructions: boolean;
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
@@ -1713,6 +1723,15 @@ export interface CursorModelRoute {
 	maxMode?: boolean;
 }
 
+/** What one model's endpoint said of it in its model list; see `Model.endpointDescription`. */
+export interface EndpointDescription {
+	contextWindow?: number;
+	maxTokens?: number;
+	input?: ("text" | "image")[];
+	/** The endpoint states the model does not reason. */
+	reasoning?: false;
+}
+
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {
 	id: string;
@@ -1900,6 +1919,13 @@ export interface Model<TApi extends Api = Api> {
 	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
+	/**
+	 * The fields the model's own endpoint gave for this row (a gateway's model
+	 * list). `buildModel` applies them over catalog corrections on every
+	 * rebuild: a correction fills what a vendor's list omits, and this endpoint
+	 * said it.
+	 */
+	endpointDescription?: EndpointDescription;
 	/** Speech runners: voice sent when the caller names none (gateways may reject a voiceless request). */
 	voice?: string;
 	/** Speech runners: the only output formats the endpoint returns; absent means any {@link SpeechFormat}. */
@@ -1990,6 +2016,14 @@ export interface Model<TApi extends Api = Api> {
 	isRecommended?: boolean;
 	/** Canonical thinking capability metadata for this model. */
 	thinking?: ThinkingConfig;
+	/**
+	 * Discovery's verdict that the endpoint lists none of the ids this row routes its efforts
+	 * to, so the row offers no reasoning: neither the compat engine nor the model manager
+	 * restores a dial for it. A configured `reasoning: true` or `thinking` patch replaces
+	 * this verdict. It is separate from `compat.trustExplicitThinkingOnly`, which a provider
+	 * or the catalog sets and which such a patch keeps.
+	 */
+	effortsUnlisted?: boolean;
 	/** Intelligence score delivered by the model catalog. */
 	int?: number | null;
 	/** Catalog-estimated output speed in tokens per second. */

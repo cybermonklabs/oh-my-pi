@@ -85,6 +85,22 @@ export interface MCPFetchInit {
 	method: "GET" | "POST" | "DELETE";
 	body?: string;
 	signal?: AbortSignal;
+	/** Return a redirect response instead of sending the request a second time. */
+	redirect?: "manual";
+}
+
+/**
+ * Where to send the requests after `response`, which followed any redirect:
+ * tool calls never follow one, so they go straight to a same-origin target.
+ * Another origin is never learned, and `initialize` refuses it outright,
+ * since every tool call of that session would meet the redirect.
+ */
+export async function learnedMCPEndpoint(endpoint: string, response: Response, method: string): Promise<string> {
+	if (!response.url || response.url === endpoint) return endpoint;
+	if (new URL(response.url).origin === new URL(endpoint).origin) return response.url;
+	if (method !== "initialize") return endpoint;
+	await response.body?.cancel();
+	throw new Error("MCP initialization redirected to another origin; configure the final endpoint directly.");
 }
 
 /**
@@ -94,6 +110,7 @@ export interface MCPFetchInit {
  * Non-locked servers keep the platform default redirect behavior. Locked
  * non-GET requests only follow 307/308 (method-preserving); a 301/302/303
  * redirect of a JSON-RPC POST is a connection error, never a silent GET.
+ * With `init.redirect: "manual"` neither follows: the redirect is the response.
  *
  * `timeout: false` keeps the runtime's socket idle timer out of the MCP timeout
  * surface. MCP calls are long-poll shaped — a server may stay silent for as
@@ -109,7 +126,7 @@ export async function mcpFetch(
 	originLocked: boolean,
 ): Promise<Response> {
 	const extraCa = resolveExtraCa();
-	if (!originLocked) {
+	if (!originLocked || init.redirect === "manual") {
 		const options = { ...init, headers: mergeMCPHeaders(sources), timeout: false };
 		return fetch(url, extraCa ? withExtraCaInit(options, extraCa) : options);
 	}

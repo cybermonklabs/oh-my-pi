@@ -3,6 +3,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { buildVersionDefine, releaseBuildVersion } from "./compile-binary";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { createJsonParsePlugin } from "./json-parse-plugin";
@@ -118,6 +119,9 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 			define: {
 				"process.env.PI_BUNDLED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify(docsPayload.payload),
+				// The release tag from OMP_BUILD_VERSION, empty without one, so an npm install's
+				// environment cannot rename what `omp --version` prints.
+				...buildVersionDefine(releaseBuildVersion()),
 			},
 			minify: {
 				whitespace: true,

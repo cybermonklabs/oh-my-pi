@@ -1,0 +1,2 @@
+import {test, expect} from "bun:test";
+test("checks the files", () => { console.log("checked 3 files (0 skipped)"); expect(1).toBe(1); });

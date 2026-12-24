@@ -1,10 +1,10 @@
 /**
  * The harness of the Hindsight retain tests: a fake bank that stores each retain under its
  * document id and can hold or lose a call, one omp process's Hindsight state over a session
- * manager, the test clock, the session helpers, and readers of the session's retain markers
- * and pending records. A test file calls {@link cleanUp} after each test. The harness loads on
- * a tree whose client and settings lack the append mode's options, so a test there fails on an
- * assertion, never on a load error.
+ * manager, the test clock, the session helpers, the session store mask a test turns on, and
+ * readers of the session's retain markers and pending records. A test file calls {@link cleanUp}
+ * after each test. The harness loads on a tree whose client and settings lack the append mode's
+ * options, so a test there fails on an assertion, never on a load error.
  */
 import { expect, setSystemTime, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -23,6 +23,7 @@ import type {
 import { HindsightApi, HindsightError } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -913,6 +914,42 @@ export function sessionFileOf(sessionManager: SessionManager): string {
 	const file = sessionManager.getSessionFile();
 	if (!file) throw new Error("session was not persisted");
 	return file;
+}
+
+/** The store masking of a row, as a session with `secrets.maskSessionStore` on has it. */
+export interface MaskedStore {
+	/** Makes the masker of the row's writes a new one that holds `values` alone, as environment values. */
+	hold(values: Record<string, string>): void;
+	/** Masks the writes of `sessionManager`. */
+	bind(sessionManager: SessionManager): void;
+	/** `text` as the mask that {@link hold} built last masks it. */
+	mask(text: string): string;
+}
+
+/**
+ * Each masked write of the row takes its mask from the process masker, which a spy makes the
+ * masker that {@link MaskedStore.hold} built last, as `sessionMaskedBy` in
+ * `test/secrets/session-store-mask.test.ts` sets it up. `agentDir`, the row's directory and the
+ * sessions' working directory, holds no secrets.yml, so the mask holds only the values the row gives.
+ */
+export function maskedStore(agentDir: string): MaskedStore {
+	let masker: storeMask.SessionStoreMasker | undefined;
+	const current = (): storeMask.SessionStoreMasker => {
+		if (!masker) throw new Error("the row holds no mask yet");
+		return masker;
+	};
+	vi.spyOn(storeMask, "processSessionStoreMasker").mockImplementation(current);
+	return {
+		hold(values) {
+			masker = new storeMask.SessionStoreMasker({ env: () => values, agentDir });
+		},
+		bind(sessionManager) {
+			sessionManager.setStoreMasking({ enabled: () => true, agentDir });
+		},
+		mask(text) {
+			return current().snapshot(agentDir).maskText(text);
+		},
+	};
 }
 
 /** The messages of the user turn `question <n>`: the question and its reply. */

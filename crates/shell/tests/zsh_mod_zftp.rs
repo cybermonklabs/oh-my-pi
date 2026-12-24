@@ -282,7 +282,7 @@ fn serve(c: TcpStream, files: &Files) -> String {
 			"RMD" => send("250 Removed"),
 			"RNFR" => {
 				if files.lock().unwrap().contains_key(arg) {
-					rnfr = arg.to_owned();
+					arg.clone_into(&mut rnfr);
 					send("350 Ready for RNTO");
 				} else {
 					send(&format!("550 {arg}: No such file"));

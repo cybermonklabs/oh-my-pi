@@ -25,7 +25,12 @@
  */
 import { isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ChildSpawn, ManagedChild, ManagedChildState, ModuleTunnel, ModuleUnit } from "../../daemon/module";
-import { type MCPTransportKind, MCPTransportError, normalizeMCPTransportError } from "../errors";
+import {
+	type MCPTransportKind,
+	MCPTransportError,
+	normalizeMCPTransportError,
+	unsentMCPTransportError,
+} from "../errors";
 import {
 	hasResourceSubscriptions,
 	isCacheableMethod,
@@ -911,13 +916,20 @@ export class McpEndpoint implements ModuleUnit {
 		this.#inflight++;
 		this.#armIdle();
 		let record: PeerRecord | undefined;
+		let handedOver = false;
 		try {
 			record = await this.#awaitPeer(options.signal);
 			options.signal.throwIfAborted();
 			if (!isCacheableMethod(method)) record.sessionBearing = true;
+			handedOver = true;
 			return await record.peer.request(method, params, options);
 		} catch (error) {
-			throw await this.#failure(error, record, "receive");
+			const failure = await this.#failure(error, record, "receive");
+			if (handedOver) throw failure;
+			// An upstream that could not be started never received the request.
+			const unsent: UpstreamFailure = unsentMCPTransportError(failure);
+			unsent[kExit] = failure[kExit];
+			throw unsent;
 		} finally {
 			this.#inflight--;
 			this.#armIdle();
@@ -976,7 +988,7 @@ export class McpEndpoint implements ModuleUnit {
 		error: unknown,
 		record: PeerRecord | undefined,
 		stage: "connect" | "receive",
-	): Promise<MCPTransportError> {
+	): Promise<UpstreamFailure> {
 		const failure: UpstreamFailure = normalizeMCPTransportError(error, { transport: this.#transport, stage });
 		if (this.era === "modern" && failure.rpc?.code === MCPErrorCode.UnsupportedProtocolVersion) {
 			try {

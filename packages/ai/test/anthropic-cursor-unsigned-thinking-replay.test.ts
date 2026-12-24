@@ -146,9 +146,11 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 		expect(JSON.stringify(wire)).toContain("Non-Claude foreign reasoning.");
 	});
 
-	it("preserves unclassified direct-API structured reasoning in tool_result on official Claude targets", () => {
-		const claudeTarget = testModel("anthropic-messages", "anthropic", "claude-opus-5-5", {
-			baseUrl: "https://api.anthropic.com",
+	it("preserves same-model structured reasoning in tool_result on a custom Claude host that replays no unsigned thinking", () => {
+		// Same model on a custom host with `replayUnsignedThinking: false`: its own block is demoted, then relocated.
+		const claudeTarget = testModel("anthropic-messages", "custom-claude", "claude-sonnet-4-6", {
+			baseUrl: "https://claude-gateway.example.com/v1",
+			compat: { replayUnsignedThinking: false },
 		});
 		const note = "- `src/finetune.py:12`: `batch_size = 32`";
 		const messages: Message[] = [
@@ -160,9 +162,9 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 					{ type: "toolCall", id: "call_local_1", name: "read", arguments: { path: "finetune.py" } },
 				],
 				{
-					api: "openai-completions",
-					provider: "local-vllm",
-					model: "my-custom-finetune-7b",
+					api: "anthropic-messages",
+					provider: "custom-claude",
+					model: "claude-sonnet-4-6",
 					stopReason: "toolUse",
 					timestamp: 2,
 				},
@@ -187,7 +189,7 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 		expect(JSON.stringify(toolResultUser)).toContain(note);
 	});
 
-	it("converts narration thinking blocks to plain text when filtering cross-wire Claude thinking", () => {
+	it("drops narration thinking blocks with the rest of cross-wire Claude thinking", () => {
 		const claudeTarget = testModel("anthropic-messages", "anthropic", "claude-opus-5-5", {
 			baseUrl: "https://api.anthropic.com",
 		});
@@ -223,9 +225,7 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 		expect(wire).toBeDefined();
 		expect(wire!.filter(b => b.type === "thinking")).toEqual([]);
 		expect(JSON.stringify(wire)).not.toContain("Internal Bedrock Claude reasoning.");
-		expect(wire!).toEqual([
-			{ type: "text", text: "I'll inspect the configuration next." },
-			{ type: "text", text: "Configuration looks valid." },
-		]);
+		// A Claude target gets none of another model's thinking, narration blocks included (`dropsForeignThinking`).
+		expect(wire!).toEqual([{ type: "text", text: "Configuration looks valid." }]);
 	});
 });

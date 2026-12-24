@@ -17,9 +17,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	readonly name = "recall";
 	readonly approval = "read" as const;
 	readonly label = "Recall";
-	get description(): string {
-		return prompt.render(recallDescription);
-	}
+	readonly description = prompt.render(recallDescription);
 	readonly parameters = memoryRecallSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";

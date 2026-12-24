@@ -865,6 +865,9 @@
 		"PI_BROWSER_WEBKIT",
 		"PI_BROWSER_WEBKIT_PATH"
 	],
+	"packages/coding-agent/src/tools/fetch.ts": [
+		"DISCOGS_TOKEN"
+	],
 	"packages/coding-agent/src/tools/gh-common.ts": [
 		"GH_HOST"
 	],

@@ -15,6 +15,9 @@ exports_files([
 ])
 _ADDONS = {
     "linux-x64": ("//bazel/platforms:linux-x64", "pi_natives.linux-x64.node"),
+    # The x86-64-v3 build that the linux-x64 release binary embeds beside the
+    # x86-64-v2 one; only sami-build.yml's release_binary builds it.
+    "linux-x64-modern": ("//bazel/platforms:linux-x64-modern", "pi_natives.linux-x64-modern.node"),
     "linux-arm64": ("//bazel/platforms:linux-arm64", "pi_natives.linux-arm64.node"),
     "linux-musl-x64": ("//bazel/platforms:linux-musl-x64", "pi_natives.linux-x64.node"),
     "linux-musl-arm64": ("//bazel/platforms:linux-musl-arm64", "pi_natives.linux-arm64.node"),
@@ -34,8 +37,9 @@ _ADDONS = {
     for target, (platform, out) in _ADDONS.items()
 ]
 
-# Every shipped addon. Linux hosts (the vmon CI runners) build all of them: the
-# zig, msvc and darwin cross toolchains all run there.
+# Every shipped addon but linux-x64-modern, which no npm leaf carries. Linux
+# hosts (the vmon CI runners) build all of them: the zig, msvc and darwin cross
+# toolchains all run there.
 filegroup(
     name = "natives-all",
     srcs = [
