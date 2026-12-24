@@ -4751,6 +4751,8 @@ export interface FollowUpTurnOptions {
 	 * `message` (`omp --restore`: {@link AgentSession.restoreInterruptedTurn}).
 	 */
 	restore?: boolean;
+	/** The journal selected by restore; a reused registry id must not wake a different session. */
+	expectedSessionFile?: string;
 	/**
 	 * With {@link restore}: the cut-off calls of the interrupted turn that started subagents, each
 	 * with their ids ({@link RestoreSkippedCalls}); the turn does not run those calls again.
@@ -4796,8 +4798,11 @@ export interface FollowUpTurnOptions {
  * on the subagent's home thread, where its live session is the local
  * {@link AgentSession}.
  */
-async function ensureLocalLive(id: string): Promise<AgentSession> {
-	const session = await AgentLifecycleManager.global().ensureLive(id);
+async function ensureLocalLive(id: string, expectedSessionFile?: string): Promise<AgentSession> {
+	const session = await AgentLifecycleManager.global().ensureLive(
+		id,
+		expectedSessionFile === undefined ? undefined : { expectedSessionFile },
+	);
 	if (!isLocalAgentSession(session)) {
 		throw new Error(`Subagent ${id} is homed on another thread; its follow-up turn must run there.`);
 	}
@@ -4822,7 +4827,10 @@ async function ensureLocalLive(id: string): Promise<AgentSession> {
  */
 export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Promise<SingleResult> {
 	const startTime = Date.now();
-	const session = await AgentLifecycleManager.global().ensureLive(options.id);
+	const session = await AgentLifecycleManager.global().ensureLive(
+		options.id,
+		options.expectedSessionFile === undefined ? undefined : { expectedSessionFile: options.expectedSessionFile },
+	);
 	if (!isLocalAgentSession(session)) return runFollowUpTurnOnHome(session, withWireSignal(options));
 	// A turn of a main-homed session loads the main thread like a placed run.
 	const endMainRun = isMainThread() ? existingSubagentWorkerPool()?.beginMainRun() : undefined;
@@ -4840,7 +4848,11 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
  */
 export async function runFollowUpTurnOnThisThread(options: FollowUpTurnOptions): Promise<SingleResult> {
 	const startTime = Date.now();
-	return driveFollowUpTurn(withLocalSignal(options), await ensureLocalLive(options.id), startTime);
+	return driveFollowUpTurn(
+		withLocalSignal(options),
+		await ensureLocalLive(options.id, options.expectedSessionFile),
+		startTime,
+	);
 }
 
 /**
@@ -4896,8 +4908,14 @@ async function driveFollowUpTurn(
 	// a released worker throws instead of driving a corpse. A replacement may
 	// already be streaming a wake, so ownership is reacquired every round.
 	for (let acquireAttempts = 0; ; acquireAttempts++) {
+		if (
+			options.expectedSessionFile !== undefined &&
+			session.sessionManager.getSessionFile() !== options.expectedSessionFile
+		) {
+			throw new Error(`Subagent "${id}" no longer runs the journal selected by restore.`);
+		}
 		await session.setWorkPoolYieldItems(options.workPoolYieldItems ?? []);
-		const live = await ensureLocalLive(id);
+		const live = await ensureLocalLive(id, options.expectedSessionFile);
 		if (live === session) break;
 		if (acquireAttempts >= 2) {
 			throw new Error(

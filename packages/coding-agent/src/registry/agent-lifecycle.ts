@@ -145,14 +145,17 @@ export interface PersistedReviveRefusal {
 }
 
 /**
- * A reviver scoped to one {@link AgentLifecycleApi.ensureLive} call, for a host that
- * cannot install one process-global {@link PersistedSubagentReviverFactory} (ACP).
+ * Constraints or a scoped reviver for one {@link AgentLifecycleApi.ensureLive} call.
  */
 export interface ColdReviveOptions {
-	reviverFactory: PersistedSubagentReviverFactory;
+	reviverFactory?: PersistedSubagentReviverFactory;
+	/** Restore must not follow a reused name to another journal or reopen a killed generation. */
+	expectedSessionFile?: string;
 	/**
 	 * TTL of the cold-revived adoption, fixed by a host that scopes it per session (ACP).
-	 * Omitted, it is 0: automatic parking is disabled.
+	 * Omitted with a {@link reviverFactory}, it is 0: automatic parking is disabled. Omitted
+	 * without one (restore names only {@link expectedSessionFile}), the adoption takes the TTL
+	 * a revive through the global factory would: the prior adoption's, else the global one.
 	 */
 	idleTtlMs?: number;
 }
@@ -735,6 +738,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 */
 	async ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
 		let ref = this.#registry.get(id);
+		const expectedFile = coldRevive?.expectedSessionFile;
+		if (expectedFile !== undefined) this.#assertRestoreTarget(id, ref, expectedFile);
 		if (!ref) {
 			throw new Error(
 				suppressedTranscriptNote(id) ??
@@ -764,6 +769,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (this.#registry.get(id) !== ref || this.#releasing.has(ref) || becameAborted) {
 				throw new Error(`Agent "${id}" changed while waiting for its session to park.`);
 			}
+			if (expectedFile !== undefined) this.#assertRestoreTarget(id, ref, expectedFile);
 			if (kept && ref.session) {
 				// Park cleared the idle timer; re-arm so TTL park still works.
 				const adopted = this.#adopted.get(id);
@@ -799,6 +805,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			return { session: await revival, agentId: ref.id, revived: true };
 		} finally {
 			if (this.#revivals.get(id) === pending) this.#revivals.delete(id);
+		}
+	}
+
+	#assertRestoreTarget(id: string, ref: AgentRef | undefined, expectedFile: string): void {
+		if (ref?.sessionFile !== expectedFile || ref.status === "aborted") {
+			throw new Error(`Subagent "${id}" no longer names the journal selected by restore.`);
 		}
 	}
 
@@ -939,13 +951,18 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (this.#registry.get(id) !== ref) {
 			throw new Error(`Agent "${id}" changed while its persisted session was being prepared.`);
 		}
+		if (coldRevive?.expectedSessionFile !== undefined) {
+			this.#assertRestoreTarget(id, ref, coldRevive.expectedSessionFile);
+		}
 		if (this.#releasing.has(ref)) {
 			throw new Error(`Agent "${id}" was released while its persisted session was being prepared.`);
 		}
 		if (coldReviver) {
 			adoption = {
 				ref,
-				idleTtlMs: coldRevive ? (coldRevive.idleTtlMs ?? 0) : (prior?.idleTtlMs ?? this.#persistedReviveTtlMs()),
+				idleTtlMs:
+					coldRevive?.idleTtlMs ??
+					(coldRevive?.reviverFactory ? 0 : (prior?.idleTtlMs ?? this.#persistedReviveTtlMs())),
 				reviver: reviveWithClosure,
 				reviveState: coldReviver,
 				onRelease: prior?.onRelease,

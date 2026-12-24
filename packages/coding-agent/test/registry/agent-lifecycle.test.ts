@@ -449,6 +449,20 @@ describe("AgentLifecycleManager", () => {
 		}
 	});
 
+	it("keeps the global TTL for a revive that names only the journal restore selected", async () => {
+		// `omp --restore` asks for its follow-up turn's session with only `expectedSessionFile`, no scoped reviver.
+		// If this regresses, each subagent restore relaunches keeps its session with automatic parking disabled.
+		vi.useFakeTimers();
+		coldFactory(async () => async () => makeSessionStub().session, TTL);
+		const ref = sub("Restored-Global");
+		await lifecycle.ensureLive("Restored-Global", { expectedSessionFile: ref.sessionFile! });
+		expect(registry.get("Restored-Global")?.status).toBe("idle");
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Restored-Global")).toMatchObject({ status: "parked", session: null });
+	});
+
 	it("does not let one stuck adopted agent block sibling disposal", async () => {
 		const stuck = gatedSessionStub();
 		const sibling = makeSessionStub();

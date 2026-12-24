@@ -77,35 +77,39 @@ export async function collectSubSessions(
 	options: CollectSubSessionsOptions = {},
 ): Promise<Record<string, SubSession>> {
 	const result: Record<string, SubSession> = {};
-	for (const found of await listSubSessionFiles(sessionFile, options)) {
-		const loaded = await loadCollectedSession(
-			found.file,
-			found.file.endsWith(".jsonl.gz"),
-			options.storage ?? defaultSessionStorage(),
-		);
-		if (!loaded) continue;
-		const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
-		// Empty files load as [] and are skipped; a corrupt or missing header is reported so exports do
-		// not look complete while omitting the transcript.
-		if (!invalidHeader && fileEntries.length > 0) {
-			applyToolResultPrunes(fileEntries);
-			applyEntryPatches(fileEntries);
-			const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
-			const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
-			result[found.key] = {
-				agentId: found.agentId,
-				parent: found.parent,
-				header,
-				entries,
-				leafId: resolveSessionLeafId(entries),
-				aborted: found.aborted,
-				malformedRecords,
-			};
-		} else if (invalidHeader) {
-			options.onUnreadable?.(found.key);
-		}
+	const storage = options.storage ?? defaultSessionStorage();
+	for (const file of await listSubSessionFiles(sessionFile, { ...options, storage })) {
+		const sub = await loadSubSession(file, storage, options.onUnreadable);
+		if (sub) result[file.key] = sub;
 	}
 	return result;
+}
+
+/** Load one discovered transcript and replay the entries' patches and prunes. */
+export async function loadSubSession(
+	found: SubSessionFile,
+	storage: SessionStorage,
+	onUnreadable?: UnreadableSubSessionHandler,
+): Promise<SubSession | undefined> {
+	const loaded = await loadCollectedSession(found.file, found.file.endsWith(".jsonl.gz"), storage);
+	if (!loaded) return undefined;
+	const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
+	// Report a corrupt or missing header so an export does not look complete while omitting the transcript.
+	if (invalidHeader) onUnreadable?.(found.key);
+	if (invalidHeader || fileEntries.length === 0) return undefined;
+	applyToolResultPrunes(fileEntries);
+	applyEntryPatches(fileEntries);
+	const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
+	const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	return {
+		agentId: found.agentId,
+		parent: found.parent,
+		header,
+		entries,
+		leafId: resolveSessionLeafId(entries),
+		aborted: found.aborted,
+		malformedRecords,
+	};
 }
 
 /**

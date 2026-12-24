@@ -182,7 +182,8 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
-- The first subagent started after a restart no longer waits for a scan of its session tree before its session exists. Its prompt lists live peers and counts the known parked peers in its tree. History lookups and restore still discover parked agents on demand. A first message can now discover a parked recipient by a unique case-insensitive name.
+- `omp --restore` checks bounded transcript windows before loading conversations and registers only the matching subagents it needs, without scanning the full roster.
+- The first subagent after a restart no longer waits for a scan of earlier transcripts in its session tree before its session is created. When peer messaging is enabled, its prompt lists visible live peers up to the display limit, without filtering them by session root; the root limits only the count of parked peers already in the registry. Reads through `history://` and `agent://`, messages to parked agents, and session restore can still discover retained transcripts on demand; a first message can now discover a parked recipient by a unique case-insensitive name.
 - A completed assistant reply stays in the journal when the user interrupts while its request capture settles. HTTP capture skips requests whose local send throws before accepting them.
 - Completed tool output is preserved when a session storage admission check throws synchronously.
 - Loading an extension reads its entry file, and each module it imports, once again, on its first load and on a reload (`/reload`, a later session): the module hash that session reducers and carry rules record is taken from the source the load reads and compiles, not from a separate read of the file, so an edit landing during a load no longer runs the new code under the old code's hash.
