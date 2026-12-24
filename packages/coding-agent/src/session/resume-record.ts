@@ -31,6 +31,9 @@ import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-rec
 /** Bytes of JSON text past which a record is left out of its compaction entry: 256 KiB. */
 export const RESUME_RECORD_MAX_BYTES = 256 * 1024;
 
+/** The warning a record past its cap is left out with; log readers search for this text. */
+const PAST_CAP_WARNING = "Compaction written without its resume record: the record passes its size cap";
+
 /**
  * Most bytes a record grows by for each entry of the window its states keep (`core.memory-transcript`'s journal): a
  * window entry is a frame of its id, stored line range, body digest, role and flag, and never its body. Measured: about
@@ -122,6 +125,8 @@ interface Candidate {
 	readonly stored: boolean;
 	/** The stored-line copy already made for this build's reducer fold. */
 	readonly copied?: SessionEntry;
+	/** Its carry, where the build's {@link CarriedCount} asked for it already: the selection does not ask again. */
+	carry?: EntryCarry;
 }
 
 /**
@@ -134,6 +139,9 @@ interface Candidate {
  * on that one: its states fold the entries between the two cuts, and its copies and id set are carried on. A record
  * whose JSON text passes {@link RESUME_RECORD_MAX_BYTES} is written without its id set when that brings it within the
  * cap (and one built on such a record has none either), else not at all; either way a warning names what overflowed.
+ * The build stops as soon as the copies the record carries whatever follows pass the cap ({@link CarriedCount}): such a
+ * record cannot fit even without its id set, so the build copies no entry after them and folds none, and the warning
+ * names the bytes and kinds counted before the stop (`countedBeforeStop`), a lower bound of the record's.
  * Where `maskChanged` finds a changed entry or carried copy, the record is left out. With masking on, a base whose rule
  * identity or decoded states fail the mask checks is refused: a partial caller omits the record, while a whole caller
  * rebuilds from `init()` under the entry checks. A clean base and all mask-off builds keep the usual composition.
@@ -151,8 +159,18 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 			throw error;
 		}
 	};
+	const count = new CarriedCount();
 	try {
-		const record = buildResumeRecordCandidate({ ...source, copy });
+		const record = buildRecord({ ...source, copy }, count);
+		if (count.passed) {
+			logger.warn(PAST_CAP_WARNING, {
+				bytes: count.bytes,
+				capBytes: RESUME_RECORD_MAX_BYTES,
+				kinds: kindsPastCap(count.byKind, count.bytes),
+				countedBeforeStop: true,
+			});
+			return undefined;
+		}
 		return record === undefined ? undefined : recordWithinCap(record);
 	} catch (error) {
 		if (error instanceof SessionHistoryNotLoadedError) throw error;
@@ -175,10 +193,19 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 	}
 }
 
-/** The record {@link buildResumeRecord} builds, before its size cap and error policy: for measurement. */
+/** The record {@link buildResumeRecord} builds, whole, before its size cap and error policy: for measurement. */
 export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRecord | undefined {
+	return buildRecord(source, undefined);
+}
+
+/**
+ * The record of `source.compaction` ({@link buildResumeRecord}) before its size cap and error policy; undefined
+ * where it is left out, and where `count` passes the cap, as soon as it does.
+ */
+function buildRecord(source: ResumeRecordSource, count: CarriedCount | undefined): ResumeRecord | undefined {
 	const { entries, path, copy, sessionId } = source;
 	const now = source.now ?? Date.now();
+	const context = { sessionId, now };
 	const cut = cutOf(entries, path, source.compaction, path.length);
 	if (cut === undefined) return undefined;
 	const rules = carryRulesDigest();
@@ -235,11 +262,14 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	}
 	const onPath = new Set(path.slice(0, cut.pathIndex).map(entry => entry.id));
 
-	// The candidates in file order: the previous record's copies, then every entry from its cut to this one.
+	// The candidates in file order: the previous record's copies, then every entry from its cut to this one. The count
+	// asks their carry rules in this order, as the selection would.
 	const candidates: Candidate[] = [];
 	for (const carried of base?.record.carried ?? []) {
 		const held = source.held?.(carried.entry.id);
-		candidates.push({ entry: held ?? carried.entry, onPath: carried.onPath, stored: held === undefined });
+		const candidate: Candidate = { entry: held ?? carried.entry, onPath: carried.onPath, stored: held === undefined };
+		candidates.push(candidate);
+		count?.ask(candidate, context);
 	}
 	const folded: SessionEntry[] = [];
 	for (let index = from; index < cut.fileIndex; index++) {
@@ -249,10 +279,13 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		const copied = copy(withoutRecord(entry));
 		const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
 		if (line) rememberStoredSessionLine(copied, line);
-		candidates.push({ entry, onPath: onPath.has(entry.id), stored: false, copied });
+		const candidate = { entry, onPath: onPath.has(entry.id), stored: false, copied };
+		candidates.push(candidate);
 		folded.push(copied);
+		if (count?.add(candidate, context)) return undefined;
 	}
-	const selected = selectCarried(candidates, { sessionId, now });
+	count?.rethrow();
+	const selected = selectCarried(candidates, context);
 	// A previous record's copy the record carries on is read as its source is: again from the entry the session holds,
 	// else in its stored form. The entries of this build's span were asked above.
 	for (const candidate of selected) {
@@ -296,7 +329,7 @@ export function recordWithinCap(record: ResumeRecord): ResumeRecord | undefined 
 		});
 		return withoutIds;
 	}
-	logger.warn("Compaction written without its resume record: the record passes its size cap", {
+	logger.warn(PAST_CAP_WARNING, {
 		bytes,
 		capBytes: RESUME_RECORD_MAX_BYTES,
 		kinds: overflowedKinds(record, bytes),
@@ -332,7 +365,7 @@ function selectCarried(candidates: readonly Candidate[], context: { sessionId: s
 	const kept = new Set<Candidate>();
 	const newest = new Map<string, { candidate: Candidate; carry: EntryCarry }>();
 	for (const candidate of candidates) {
-		const carry = carryOf(candidate.entry, { ...context, onPath: candidate.onPath });
+		const carry = candidate.carry ?? carryOf(candidate.entry, { ...context, onPath: candidate.onPath });
 		if (carry.rule === "none") continue;
 		if (!candidate.onPath && (carry.rule === "newest-on-path" || carry.rule === "all-on-path")) continue;
 		if (carry.rule === "all" || carry.rule === "all-on-path") {
@@ -354,6 +387,65 @@ function selectCarried(candidates: readonly Candidate[], context: { sessionId: s
 		}
 	}
 	return candidates.filter(candidate => kept.has(candidate));
+}
+
+/**
+ * The copies of a build's span that its record carries whatever entries follow them, counted as the build copies
+ * them: each entry whose kind's rule carries every one of it (`all`, or `all-on-path` on the path) while in force,
+ * which {@link selectCarried} keeps whichever other candidates it meets. The record's JSON text holds each such copy's
+ * text whole, so their bytes are a lower bound of the record's without its id set, and once they pass
+ * {@link RESUME_RECORD_MAX_BYTES} the record cannot fit. A previous record's copies, and the newest of a key that a
+ * later entry may yet replace, are left out of the count, which keeps it a lower bound.
+ *
+ * The count asks each candidate's carry rule once, in the selection's order, and the selection reuses the carry. Once
+ * a rule throws, the count asks no later candidate's rule and counts no more copies, and the build throws that error
+ * after its last copy ({@link rethrow}), where the selection would have thrown it: a copy that fails or an entry whose
+ * mask changed after it still comes first, and the record is left out with the warning naming the rule.
+ */
+class CarriedCount {
+	/** Bytes of JSON text of the copies counted. */
+	bytes = 0;
+	/** Those bytes by the copies' kinds ({@link EntryCarry.kind}). */
+	readonly byKind = new Map<string, number>();
+	/** What the first carry rule that threw threw. */
+	#thrown: { readonly error: unknown } | undefined;
+
+	/** Whether the copies counted pass the cap: the record cannot fit. */
+	get passed(): boolean {
+		return this.bytes > RESUME_RECORD_MAX_BYTES;
+	}
+
+	/** `candidate`'s carry, asked once and kept on it for the selection; undefined once a carry rule has thrown. */
+	ask(candidate: Candidate, context: { sessionId: string; now: number }): EntryCarry | undefined {
+		if (this.#thrown) return undefined;
+		try {
+			candidate.carry = carryOf(candidate.entry, { ...context, onPath: candidate.onPath });
+		} catch (error) {
+			this.#thrown = { error };
+			return undefined;
+		}
+		return candidate.carry;
+	}
+
+	/**
+	 * Counts `candidate`, a copy of the span, where the record carries it whatever follows; true once the count passes
+	 * the cap.
+	 */
+	add(candidate: Candidate & { readonly copied: SessionEntry }, context: { sessionId: string; now: number }): boolean {
+		const carry = this.ask(candidate, context);
+		if (!carry) return false;
+		const everyOne = carry.rule === "all" || (carry.rule === "all-on-path" && candidate.onPath);
+		if (!everyOne || !inForce(carry, context.now)) return false;
+		const bytes = jsonBytes({ entry: withoutRecord(candidate.copied), onPath: candidate.onPath });
+		this.bytes += bytes;
+		this.byKind.set(carry.kind, (this.byKind.get(carry.kind) ?? 0) + bytes);
+		return this.passed;
+	}
+
+	/** Throws what a carry rule threw when the count asked it, if one did. */
+	rethrow(): void {
+		if (this.#thrown) throw this.#thrown.error;
+	}
 }
 
 /**
@@ -523,6 +615,11 @@ function overflowedKinds(record: ResumeRecord, bytes: number): string[] {
 	}
 	for (const [id, state] of Object.entries(record.reducers.states)) byKind.set(`reducer ${id}`, jsonBytes(state));
 	if (record.ids) byKind.set("ids (the id set)", jsonBytes(record.ids));
+	return kindsPastCap(byKind, bytes);
+}
+
+/** The largest of the kinds `byKind` holds whose leaving out would bring `bytes` within the cap, each with its bytes. */
+function kindsPastCap(byKind: ReadonlyMap<string, number>, bytes: number): string[] {
 	const kinds: string[] = [];
 	let left = bytes;
 	for (const [kind, kindBytes] of [...byKind].sort((a, b) => b[1] - a[1])) {
