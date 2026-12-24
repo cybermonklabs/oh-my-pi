@@ -18,6 +18,7 @@ import {
 	sessionJournalLiveness,
 	type SessionStorage,
 	type SessionStorageStat,
+	type TranscriptDirectorySnapshot,
 } from "../session/session-storage";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
@@ -591,6 +592,7 @@ export async function scanPersistedSubagents(
 	let vibeOwnedIds: Promise<Set<string>> | undefined;
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
+	const indexSnapshot = options.onTranscriptIndex && storage.trackTranscriptIndex?.(root);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	let rootSessionId: Promise<string | undefined> | undefined;
 	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile, storage));
@@ -609,7 +611,9 @@ export async function scanPersistedSubagents(
 		options.rootParentId !== undefined,
 		options.suppressed,
 		options.onCopiedRef,
+		options.directorySnapshot,
 	);
+	options.onTranscriptIndex?.(indexSnapshot);
 	if (!hydrateHistory || !shouldContinue()) return;
 	let nextTranscript = 0;
 	const workers = Array.from({ length: Math.min(4, transcripts.length) }, async () => {
@@ -685,16 +689,20 @@ async function registerPersistedSubagentsFromDir(
 	scoped: boolean,
 	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
+	directorySnapshot?: TranscriptDirectorySnapshot,
 ): Promise<void> {
 	if (!shouldContinue()) return;
+	directorySnapshot?.observe(dir);
 	const names = storage
 		.listFilesSync(dir, "*.jsonl")
 		.map(file => path.basename(file))
 		.filter(name => !name.includes(".bak"))
 		.sort();
 	const localEntries = await localDirEntries(dir);
-	if (!shouldContinue() || names.length === 0) return;
-	const childDirectories = new Set(storage.listDirsSync(dir));
+	if (!shouldContinue() || (names.length === 0 && !directorySnapshot)) return;
+	const dirs = storage.listDirsSync(dir, directorySnapshot);
+	if (names.length === 0) return;
+	const childDirectories = new Set(dirs);
 	// Only real child directories from this listing may be traversed: transcript
 	// stems such as "." and "..", or symlinks, must not revisit ancestors.
 	// Child directories retain their on-disk stems, not qualified registry keys.
@@ -714,6 +722,7 @@ async function registerPersistedSubagentsFromDir(
 			scoped,
 			suppressed,
 			onCopiedRef,
+			directorySnapshot,
 		);
 	};
 	const recordExistingTranscript = async (ref: AgentRef, sessionFile: string): Promise<void> => {

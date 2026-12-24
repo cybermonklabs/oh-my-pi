@@ -114,6 +114,7 @@
 ### Fixed
 
 - The first subagent started after a restart no longer waits for a scan of its session tree before its session exists. Its prompt lists live peers and counts the known parked peers in its tree. History lookups and restore still discover parked agents on demand. A first message can now discover a parked recipient by a unique case-insensitive name.
+- `agent://<id>` reads of known outputs and exact `history://<id>` matches in the caller's session tree no longer wait for a scan of every earlier transcript. A lookup miss still discovers parked agents on demand, and the bare `history://` index still lists them.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

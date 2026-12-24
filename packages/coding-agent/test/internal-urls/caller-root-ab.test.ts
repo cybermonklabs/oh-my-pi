@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -7,6 +8,7 @@ import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/i
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ShellFsOp } from "@oh-my-pi/pi-natives";
@@ -55,6 +57,21 @@ async function setupRoot(dir: string, label: string) {
 		]),
 	);
 	await Bun.write(artifact, `${label} OUTPUT`);
+	const helper = "Lead.Helper";
+	const nested = path.join(scanDir(root), "Lead");
+	await Bun.write(
+		path.join(scanDir(root), "Lead.jsonl"),
+		sessionJsonl(`lead-${label}`, [
+			{ type: "session_init", id: "init", systemPrompt: "review", task: `task-${label}`, tools: ["read"] },
+		]),
+	);
+	await Bun.write(
+		path.join(nested, `${helper}.jsonl`),
+		sessionJsonl(`helper-${label}`, [
+			{ type: "session_init", id: "init", systemPrompt: "review", task: `task-${label}`, tools: ["read"] },
+		]),
+	);
+	await Bun.write(path.join(nested, `${helper}.md`), `${label} NESTED OUTPUT`);
 	return { root, child, artifact };
 }
 
@@ -117,7 +134,7 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 		expect(text).not.toContain(pattern(label === "A" ? "B" : "A"));
 	}
 
-	it("greps the caller's history and output and reuses its settled roster", async () => {
+	it("greps the caller's history and output and reuses the settled roster", async () => {
 		expect(AgentRegistry.global().get("Worker")?.sessionFile).toBe(childB);
 		await grep(rootA, "A", "agent");
 		await grep(rootA, "A", "history");
@@ -126,6 +143,96 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 		expect(countReaddirs(readdirs, scanDir(rootA))).toBe(1);
 		expect(countReaddirs(readdirs, scanDir(rootB))).toBe(1);
 	});
+
+	it.each(["parked", "idle"] as const)(
+		"discovers the caller root's nested output before a foreign %s match",
+		async status => {
+			const id = "Lead.Helper";
+			const nestedA = path.join(scanDir(rootA), "Lead");
+			const nestedB = path.join(scanDir(rootB), "Lead");
+			const registry = AgentRegistry.global();
+			const foreignFile = path.join(nestedB, `${id}.jsonl`);
+			expect(registry.get(id)?.sessionFile).toBe(foreignFile);
+			expect(registry.get("Lead")).toMatchObject({
+				sessionFile: path.join(scanDir(rootB), "Lead.jsonl"),
+				status: "parked",
+			});
+			const liveSession =
+				status === "idle" ? ({ isStreaming: false, messages: [] } as unknown as AgentSession) : null;
+			if (liveSession) {
+				expect(registry.attachSession(id, liveSession, foreignFile)).toBe(true);
+				expect(registry.setStatus(id, "idle")).toBe(true);
+			}
+			const router = InternalUrlRouter.instance();
+			const fallback = await router.resolve(`agent://${id}`);
+			expect({ content: resourceText(fallback), sourcePath: fallback.sourcePath }).toEqual({
+				content: "B NESTED OUTPUT",
+				sourcePath: path.join(nestedB, `${id}.md`),
+			});
+
+			const result = await router.resolve(`agent://${id}`, { sessionFile: rootA });
+
+			expect({ content: resourceText(result), sourcePath: result.sourcePath }).toEqual({
+				content: "A NESTED OUTPUT",
+				sourcePath: path.join(nestedA, `${id}.md`),
+			});
+			expect(registry.get("Lead")?.sessionFile).toBe(path.join(scanDir(rootA), "Lead.jsonl"));
+			if (liveSession) expect(registry.get(id)?.session).toBe(liveSession);
+		},
+	);
+
+	it("finds a registered nested output beside its transcript when the parent ref belongs to another root", async () => {
+		const id = "Lead.Helper";
+		const registry = AgentRegistry.global();
+		const nestedA = path.join(scanDir(rootA), "Lead");
+		const transcriptA = path.join(nestedA, `${id}.jsonl`);
+		expect(registry.get("Lead")?.sessionFile).toBe(path.join(scanDir(rootB), "Lead.jsonl"));
+		expect(registry.unregister(id)).toBe(true);
+		registry.register({
+			id,
+			displayName: id,
+			kind: "sub",
+			parentId: "Lead",
+			session: null,
+			sessionFile: transcriptA,
+			status: "parked",
+		});
+
+		const result = await InternalUrlRouter.instance().resolve(`agent://${id}`, { sessionFile: rootA });
+
+		expect({ content: resourceText(result), sourcePath: result.sourcePath }).toEqual({
+			content: "A NESTED OUTPUT",
+			sourcePath: path.join(nestedA, `${id}.md`),
+		});
+		expect(registry.get("Lead")?.sessionFile).toBe(path.join(scanDir(rootB), "Lead.jsonl"));
+		expect(countReaddirs(readdirs, scanDir(rootA))).toBe(0);
+	});
+
+	it.each(["idle", "parked"] as const)(
+		"checks the caller's output directory once for a repeated foreign %s ref",
+		async status => {
+			const ownDir = scanDir(rootA);
+			const foreign = path.join(scanDir(rootB), "OnlyForeign.md");
+			await Bun.write(foreign, "B ONLY OUTPUT");
+			const registry = AgentRegistry.global();
+			registry.register({
+				id: "OnlyForeign",
+				displayName: "OnlyForeign",
+				kind: "sub",
+				session: null,
+				sessionFile: path.join(scanDir(rootB), "OnlyForeign.jsonl"),
+				status,
+			});
+			const router = InternalUrlRouter.instance();
+			const context = { sessionFile: rootA };
+			expect((await router.resolve("agent://OnlyForeign", context)).sourcePath).toBe(foreign);
+			expect(registry.get("Worker")?.sessionFile).toBe(childA);
+
+			const readdir = spyOn(fsp, "readdir");
+			expect((await router.resolve("agent://OnlyForeign", context)).sourcePath).toBe(foreign);
+			expect(readdir.mock.calls.filter(([dir]) => dir === ownDir)).toHaveLength(1);
+		},
+	);
 
 	it("bash opens the caller root's agent:// output when the global Main is the other root", async () => {
 		const open = { read: true, write: false, append: false, truncate: false, create: false, createNew: false };
