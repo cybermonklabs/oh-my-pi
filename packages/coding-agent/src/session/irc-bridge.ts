@@ -18,6 +18,11 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	/**
+	 * Makes a record that starts no turn at once, or holds it while a reset window that passed its reset point is open,
+	 * so it lands in the conversation that window started.
+	 */
+	recordIdle(record: () => void): void;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
@@ -321,14 +326,16 @@ export class IrcBridge {
 			return "injected";
 		}
 		if (this.#host.planModeEnabled()) {
-			this.#host.agent.appendMessage(record);
-			this.#host.sessionManager.appendCustomMessageEntry(
-				record.customType,
-				record.content,
-				record.display,
-				record.details,
-				record.attribution ?? "agent",
-			);
+			this.#host.recordIdle(() => {
+				this.#host.agent.appendMessage(record);
+				this.#host.sessionManager.appendCustomMessageEntry(
+					record.customType,
+					record.content,
+					record.display,
+					record.details,
+					record.attribution ?? "agent",
+				);
+			});
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);
@@ -342,9 +349,13 @@ export class IrcBridge {
 
 	/** Persists queued IRC records that missed their step-boundary injection, idle wakes included. */
 	flushPending(): void {
-		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
-			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
-			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
-		}
+		const records = [...this.drainPending(), ...this.drainIdleWakes()];
+		if (records.length === 0) return;
+		this.#host.recordIdle(() => {
+			for (const record of records) {
+				this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
+				this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
+			}
+		});
 	}
 }

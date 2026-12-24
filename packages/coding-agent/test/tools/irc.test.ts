@@ -437,6 +437,7 @@ describe("IRC", () => {
 				planModeEnabled: () => false,
 				emitSessionEvent: async () => {},
 				wakeForIrc: wake,
+				recordIdle: (record: () => void) => record(),
 			} as unknown as IrcBridgeHost);
 			const session = {
 				...createSessionDefaults(),

@@ -27,6 +27,7 @@ function makeBridge(streaming: boolean) {
 		planModeEnabled: () => false,
 		emitSessionEvent: async (event: AgentSessionEvent) => observed.push(event),
 		wakeForIrc: (records: AgentMessage[]) => woken.push(records),
+		recordIdle: (record: () => void) => record(),
 	} as unknown as IrcBridgeHost;
 	const session = {} as AgentSession;
 	if (streaming)

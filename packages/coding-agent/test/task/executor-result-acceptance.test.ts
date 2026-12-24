@@ -734,6 +734,7 @@ describe("runSubprocess result acceptance", () => {
 			wakeForIrc: (records: AgentMessage[]) => {
 				finish = observer(records);
 			},
+			recordIdle: (record: () => void) => record(),
 		} as unknown as IrcBridgeHost);
 		Object.assign(harness.session, { deliverIrcMessage: (msg: IrcMessage) => bridge.deliver(msg) });
 		const parent = parentToolSession(jobs);

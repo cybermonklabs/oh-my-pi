@@ -1075,6 +1075,7 @@ describe("wait", () => {
 				planModeEnabled: () => false,
 				emitSessionEvent: async () => {},
 				wakeForIrc: () => {},
+				recordIdle: (record: () => void) => record(),
 			} as unknown as IrcBridgeHost);
 			const registry = AgentRegistry.global();
 			const live = {
