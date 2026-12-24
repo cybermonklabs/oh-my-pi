@@ -23,6 +23,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import { commandUsage, hintUsage } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
 import { MemoryStdin, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { batch, EXIT_FLUSH_MAX_ROWS, jsx } from "@oh-my-pi/pi-tui";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
@@ -54,12 +56,20 @@ import {
 let savedInteractiveHost: boolean;
 beforeEach(() => {
 	savedInteractiveHost = isInteractiveHost();
+	// InteractiveMode opens the process-wide history store, whose first open fixes its file for the process, and
+	// the usage counters open agent.db on their first load; the test thread waits on each sync of a file store.
+	HistoryStorage.close();
+	HistoryStorage.open(":memory:");
+	vi.spyOn(hintUsage, "load").mockResolvedValue();
+	vi.spyOn(commandUsage, "load").mockResolvedValue();
 });
 
 // `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
 afterEach(() => {
 	clearOmpExtensionCliRoots();
 	setInteractiveHost(savedInteractiveHost);
+	HistoryStorage.close();
+	vi.restoreAllMocks();
 });
 
 describe("guarded prepaint shutdown", () => {
@@ -165,7 +175,7 @@ describe("outer startup collaboration gate", () => {
 			return testSession.session;
 		});
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-		const authStorage = await AuthStorage.create(path.join(testSession.tempDir, "startup-auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		beginStartupComposer({
 			driver: memoryTerminal({ columns: 80, rows: 24 }).options,
 			version: "test",
