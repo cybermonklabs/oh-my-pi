@@ -56,6 +56,7 @@ setDefaultTimeout(TEST_TIMEOUT_MS);
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const HANG_TASK = `omp-test-scripted-hang-${SCRIPT_ID}`;
 const BG_JOB_TASK = `omp-test-scripted-bg-job-${SCRIPT_ID}`;
+const READ_ROSTER_TASK = `omp-test-read-roster-${SCRIPT_ID}`;
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
 /** The one eval custom tool of the runs that carry one. */
@@ -145,8 +146,9 @@ function chunks(reply: Reply): string {
  * {@link AGENT_MARKER}) are scripted, by their last user message: containing
  * {@link BG_JOB_TASK} → an async `bash` call; containing {@link DEFINE_TOOL_TASK} → an `eval`
  * call running {@link DEFINE_TOOL_CODE}; containing {@link CALL_TOOL_TASK} → a
- * {@link PARENT_LOOKUP} call; containing {@link HANG_TASK} → no answer until the request is
- * aborted. A tool result is answered with `tool said: …`; everything else (the job's
+ * {@link PARENT_LOOKUP} call; containing {@link READ_ROSTER_TASK} → a bare `history://` read;
+ * containing {@link HANG_TASK} → no answer until the request is aborted. A tool result is answered with `tool said: …`
+ * (or `pong` when the roster read lists Closing); everything else (the job's
  * completion notice, side requests) → `pong`.
  */
 class FakeModelServer {
@@ -230,10 +232,13 @@ class FakeModelServer {
 			this.runRequests.push({ model: String(Reflect.get(body, "model")), toolNames });
 		}
 		let reply: Reply = { text: "pong" };
+		const readRoster = runTurn && userText.includes(READ_ROSTER_TASK);
 		if (runTurn && last?.role === "tool") {
 			const result = messageText(last.content);
 			this.toolResults.push(result);
-			reply = { text: `tool said: ${result}` };
+			reply = { text: readRoster && result.includes("| Closing |") ? "pong" : `tool said: ${result}` };
+		} else if (readRoster) {
+			reply = { tool: "read", args: { path: "history://" } };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
 			reply = { tool: "bash", args: { command: "echo bg-done", async: true } };
 		} else if (runTurn && userText.includes(DEFINE_TOOL_TASK)) {
@@ -734,8 +739,9 @@ describe("subagent runs routed into pooled workers", () => {
 			registry.setHistory(ref.id, { rootSessionId: "before-peer-scan" }, sessionFile);
 			const releaseOpenBusy = worker.beginRun();
 			try {
+				// Subagent startup does not scan persisted peers, so the observer reads the roster on demand.
 				const active = await runSubprocess(
-					runOptions("OpenPeerObserver", "ping", {
+					runOptions("OpenPeerObserver", READ_ROSTER_TASK, {
 						artifactsDir,
 						agent: { ...AGENT, tools: ["read", "write"] },
 						enableIrc: true,
@@ -801,7 +807,7 @@ describe("subagent runs routed into pooled workers", () => {
 			const releaseBusy = worker.beginRun();
 			try {
 				const observed = await runSubprocess(
-					runOptions("PeerObserver", "ping", {
+					runOptions("PeerObserver", READ_ROSTER_TASK, {
 						artifactsDir,
 						agent: { ...AGENT, tools: ["read", "write"] },
 						enableIrc: true,

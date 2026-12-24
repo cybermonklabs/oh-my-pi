@@ -444,7 +444,7 @@ const subagentPromptInputClasses: InputClasses<SubagentPromptInputs> = {
 	outputSchemaOverridesAgent: "S",
 	pendingJobs: "S",
 	ircEnabled: "S",
-	// Resolved again at each build (`refreshSubagentIrcRoot`).
+	// Resolved again at each build (`resolveSubagentIrcRoot`).
 	ircRoot: "D",
 	// Made by each build; a warm revive's read again from the roster records its transcript holds
 	// (`IRC_ROSTER_ENTRY`, subagent-session-options.ts), so a parked subagent keeps none.

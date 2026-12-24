@@ -43,11 +43,13 @@ import {
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { holdRemoteSession, releaseRemoteSession } from "@oh-my-pi/pi-coding-agent/thread/session-directory";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { resourceText } from "../helpers/resource-text";
+import { toolSession } from "../helpers/ucodingagen7";
 
 /**
  * A session that only records what was delivered to it: these tests are about
@@ -1440,6 +1442,40 @@ describe("a session this process is running is not a revivable transcript", () =
 			{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
 			{ to: "Sibling", message: "resume" },
 		);
+		const started = gated.nextLoad();
+		gated.release();
+		await started;
+		const result = await sending;
+		expect(result.isError).toBeFalsy();
+		expect(revived).toEqual(["Sibling"]);
+	}, 30_000);
+
+	it("delivers an agent:// write to a subagent another thread ran that just ended, sent while the re-scan its end started is held", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-thread-write-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
+		const sibling = await holdLeaseFromAnotherThread(siblingFile);
+		try {
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			expect(registry.get("Sibling")).toBeUndefined();
+		} finally {
+			sibling.release();
+		}
+		const tool = new WriteTool(
+			toolSession(tree.dir, {
+				agentRegistry: registry,
+				getAgentId: () => "Worker",
+				getSessionSpawns: () => "*",
+				taskDepth: 1,
+				getSessionFile: () => tree.laneFile,
+				sessionManager: { getStorage: () => gated.storage } as unknown as SessionManager,
+			}),
+		);
+		// The write's own roster refresh answers at once with the roster from before Sibling ended, so
+		// it misses; the send then waits for the re-scan that offers Sibling.
+		gated.hold();
+		const sending = tool.execute("write-sibling", { path: "agent://Sibling", content: "resume" });
 		const started = gated.nextLoad();
 		gated.release();
 		await started;
