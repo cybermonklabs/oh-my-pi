@@ -46,10 +46,8 @@ pub fn below_tool_score() -> String {
 	match lowered_score(read, write) {
 		Ok(Some(baseline)) => baseline,
 		Ok(None) => panic!(
-			"the OOM adjustment in {score:?} stays at 1000: a writer that held CAP_SYS_RESOURCE set \
-			 1000 as its minimum, and this process does not hold CAP_SYS_RESOURCE, so a child \
-			 reading 1000 would not show that its spawn set it; run the test where the process \
-			 starts below 1000 or holds CAP_SYS_RESOURCE"
+			"the OOM adjustment in {score:?} stays at 1000, so a child reading 1000 would not show \
+			 that its spawn set it; run the test where the baseline can be read below 1000"
 		),
 		Err(err) => panic!("reading {score:?}: {err}"),
 	}
