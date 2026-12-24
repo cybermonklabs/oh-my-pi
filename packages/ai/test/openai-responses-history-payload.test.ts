@@ -335,6 +335,76 @@ function selfHostedTurn(
 }
 
 describe("OpenAI responses history payload", () => {
+	// A model can pad a call's JSON with whitespace between tokens past OpenAI's 1,048,576-character
+	// limit on a replayed `arguments` string (#22900). Both request builders must send it compacted,
+	// with every value as written (`1.50` stays `1.50`), or every later request fails.
+	it("replays native function call arguments with oversized whitespace compacted, values as written", () => {
+		const padding = " ".repeat(1_500_000);
+		const nativeCall = Object.freeze({
+			...readFunctionCall("read", "notes.txt"),
+			namespace: "files",
+			arguments: `{"path":${padding}"notes.txt",${padding}"limit":1.50}`,
+		});
+		const codexModel = createCodexModel("gpt-5.5");
+		for (const provider of ["openai", "openai-codex"] as const) {
+			const incremental = provider === "openai";
+			const context: Context = {
+				messages: [
+					nativeTurn([nativeCall], {
+						provider,
+						incremental,
+						content: [readToolCall("read", "notes.txt")],
+						stopReason: "toolUse",
+					}),
+					readResult("read", "file contents"),
+				],
+			};
+			const input = incremental
+				? responsesInput(gpt5Mini, context)
+				: convertCodexResponsesMessages(codexModel, context);
+			expect(JSON.stringify(input).length, provider).toBeLessThanOrEqual(1_048_576);
+			expect(findItem(input, "function_call", "call_read"), provider).toMatchObject({
+				name: "read",
+				namespace: "files",
+				arguments: '{"path":"notes.txt","limit":1.50}',
+			});
+			expect(findItem(input, "function_call_output", "call_read"), provider).toBeDefined();
+		}
+	});
+
+	it.each(["user", "developer", "inputPrefix"] as const)(
+		"compacts oversized stored function call arguments from Codex %s",
+		async route => {
+			const model = createCodexModel("gpt-5.5");
+			const call = Object.freeze({
+				...readFunctionCall("stored", "notes.txt"),
+				arguments: `{"path":${" ".repeat(1_048_576)}"notes.txt", "limit": 1.50}`,
+			});
+			const items = [call, { type: "function_call_output", call_id: "call_stored", output: "file contents" }];
+			const messages: Context["messages"] = [user("Continue")];
+			if (route !== "inputPrefix") {
+				messages.unshift({
+					role: route,
+					content: "Stored history",
+					timestamp: 0,
+					providerPayload: historyPayload(model.provider, items),
+				});
+			}
+			const body = await buildTransformedCodexRequestBody(
+				model,
+				{ messages },
+				undefined,
+				undefined,
+				route === "inputPrefix" ? items : undefined,
+			);
+
+			const args = findItem(body.input, "function_call", "call_stored")?.arguments;
+			expect(String(args).length).toBeLessThanOrEqual(1_048_576);
+			expect(args).toBe('{"path":"notes.txt","limit":1.50}');
+			expect(findItem(body.input, "function_call_output", "call_stored")?.output).toBe("file contents");
+		},
+	);
+
 	it("replays frozen native computer calls without writing to stored history", async () => {
 		const computer = Object.freeze({
 			type: "computer_call",

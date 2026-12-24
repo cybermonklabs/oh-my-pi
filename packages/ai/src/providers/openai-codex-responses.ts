@@ -26,7 +26,11 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
-import { parseToolCallArguments, replayableToolCallArguments } from "../utils/tool-call-arguments";
+import {
+	compactOversizedFunctionCallArguments,
+	parseToolCallArguments,
+	replayableToolCallArguments,
+} from "../utils/tool-call-arguments";
 import { getEnvApiKey } from "../env-api-key";
 import { assertModelCallAllowed, guardedRequestUrl, modelCallHoldReason } from "../model-call-guard";
 import type {
@@ -1469,6 +1473,7 @@ export async function buildTransformedCodexRequestBody(
 
 	const body = await transformRequestBody(params, model, codexOptions, { developerMessages });
 	applyCodexStableEffort(model, body, options);
+	if (body.input) body.input = compactOversizedFunctionCallArguments(body.input);
 	return body;
 }
 

@@ -40,6 +40,7 @@
 
 ### Fixed
 
+- OpenAI V1 remote compaction removes excess JSON whitespace from oversized stored function-call arguments before checking whether the request fits.
 - Compaction summaries and native OpenAI history serialize tool arguments nested past the native JSON writer's stack.
 - Image token estimates validate optional resolution hints on unchecked image blocks, while blocked images keep their placeholder-text charge.
 - Tool-free turns on Messages keep the tool inventory for cache reuse, decline every client tool call, start no argument previews or speculation, and make at most one hard-none continuation after a tool-call ending or an output-limit cut after a call
