@@ -1086,7 +1086,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	/**
 	 * Draw a fleet row at the end of the main transcript now (when it is shown) and save it in the
 	 * session there, a display-only message: it emits no message events (this draws it) and, never
-	 * in context, needs no turn boundary, so a row landing mid-run is saved where it showed.
+	 * in context, needs no turn boundary, so a row landing mid-run is saved where it showed. While
+	 * `/clear` or `/new` replaces the conversation, the save waits for it ({@link AgentSession.recordIdle}).
 	 */
 	#recordFleetRow(row: FleetRow): void {
 		const timestamp = Date.now();
@@ -1101,15 +1102,19 @@ export class InteractiveMode implements InteractiveModeContext {
 				timestamp,
 			});
 		}
-		this.session.sessionManager.appendCustomMessageEntry(
-			row.customType,
-			row.content,
-			true,
-			row.details,
-			"agent",
-			timestamp,
-			true,
-		);
+		const session = this.session;
+		session.recordIdle({
+			save: () =>
+				session.sessionManager.appendCustomMessageEntry(
+					row.customType,
+					row.content,
+					true,
+					row.details,
+					"agent",
+					timestamp,
+					true,
+				),
+		});
 	}
 
 	/**
