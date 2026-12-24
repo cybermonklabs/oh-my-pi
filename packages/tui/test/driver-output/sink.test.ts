@@ -1,4 +1,5 @@
 import { describe, expect, it, spyOn, vi } from "bun:test";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,6 +13,64 @@ function fakeStream() {
 	return {
 		writes,
 		stream: { write: (data: string) => (writes.push(data), true), writableLength: 42, once: () => {} },
+	};
+}
+
+/** A Node-like stream that every write backpressures until the test calls `drain()`. */
+function backpressuredStream(extra: { isTTY?: boolean; fd?: number } = {}) {
+	const events = new EventEmitter();
+	const writes: string[] = [];
+	const stream = {
+		...extra,
+		writableNeedDrain: false,
+		write(data: string) {
+			writes.push(data);
+			stream.writableNeedDrain = true;
+			return false;
+		},
+		once: (event: "drain", listener: () => void) => events.once(event, listener),
+	};
+	const drain = (): void => {
+		stream.writableNeedDrain = false;
+		events.emit("drain");
+	};
+	return { stream, writes, drain };
+}
+
+/**
+ * Makes the OS hold the next fd write: its bytes land at once, and its completion waits for `release()`. `completed`
+ * settles right after the sink's completion callback ran; `calls()` counts every `fs.write` from now on.
+ */
+function holdNextWrite(): {
+	readonly release: () => void;
+	readonly restore: () => void;
+	readonly completed: Promise<void>;
+	readonly calls: () => number;
+} {
+	const released = Promise.withResolvers<void>();
+	const completed = Promise.withResolvers<void>();
+	const write = spyOn(fs, "write").mockImplementationOnce(
+		Object.assign(
+			(...args: unknown[]) => {
+				const callback = args.at(-1);
+				if (typeof callback !== "function") throw new Error("fs.write without a callback");
+				const written: unknown = Reflect.apply(fs.writeSync, fs, args.slice(0, -1));
+				void released.promise.then(() => {
+					Reflect.apply(callback, undefined, [null, written, args[1]]);
+					completed.resolve();
+				});
+			},
+			{ __promisify__: fs.write.__promisify__ },
+		),
+	);
+	return {
+		release: () => released.resolve(),
+		restore: () => {
+			released.resolve();
+			write.mockRestore();
+		},
+		completed: completed.promise,
+		calls: () => write.mock.calls.length,
 	};
 }
 
@@ -245,6 +304,247 @@ describe("streamSink", () => {
 			}
 		} finally {
 			vi.useRealTimers();
+			write.mockRestore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("writes nothing of a small tail discardQueued() drops while an EAGAIN retry is pending", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-discard-"));
+		const eagain = Promise.withResolvers<void>();
+		const failWithEagain = Object.assign(
+			(...args: unknown[]) => {
+				const callback = args.at(-1);
+				queueMicrotask(() => {
+					if (typeof callback === "function") callback(Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }), 0);
+					eagain.resolve();
+				});
+			},
+			{ __promisify__: fs.write.__promisify__ },
+		);
+		const write = spyOn(fs, "write").mockImplementationOnce(failWithEagain);
+		vi.useFakeTimers();
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+				sink.write("stale frame");
+				await eagain.promise;
+				sink.discardQueued?.();
+				vi.advanceTimersByTime(10);
+				await sink.flush();
+				expect(sink.pending()).toBe(0);
+				expect(fs.readFileSync(outPath, "utf8")).toBe("");
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			vi.useRealTimers();
+			write.mockRestore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("calls onIdle back only once a batch its drain callback queued has gone out", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-idle-"));
+		const held = holdNextWrite();
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+				const batch = "Z".repeat(100 * 1024);
+				sink.write("first");
+				sink.onDrain(() => sink.write(batch));
+				const idle = Promise.withResolvers<number>();
+				sink.onIdle?.(() => idle.resolve(sink.pending()));
+				held.release();
+				expect(await idle.promise).toBe(0);
+				expect(fs.readFileSync(outPath, "utf8")).toBe(`first${batch}`);
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			held.restore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("never calls an idle callback whose wait was cancelled", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-idle-cancel-"));
+		const held = holdNextWrite();
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+				sink.write("first");
+				let cancelledRan = false;
+				const cancel = sink.onIdle?.(() => {
+					cancelledRan = true;
+				});
+				const idle = Promise.withResolvers<void>();
+				sink.onIdle?.(idle.resolve);
+				cancel?.();
+				held.release();
+				await idle.promise;
+				expect(cancelledRan).toBe(false);
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			held.restore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("calls a stream sink's onIdle back only once a batch its drain callback wrote has drained", () => {
+		const { stream, writes, drain } = backpressuredStream();
+		const sink = streamSink(stream);
+		sink.write("first");
+		sink.onDrain(() => sink.write("second"));
+		let idle = 0;
+		sink.onIdle?.(() => idle++);
+		drain();
+		expect(writes).toEqual(["first", "second"]);
+		expect(idle).toBe(0);
+		drain();
+		expect(idle).toBe(1);
+	});
+
+	it("after falling back to stream writes, calls onIdle back only once a batch its drain callback wrote has drained", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-fallback-idle-"));
+		const failed = Promise.withResolvers<void>();
+		const write = spyOn(fs, "write").mockImplementationOnce(
+			Object.assign(
+				(...args: unknown[]) => {
+					const callback = args.at(-1);
+					queueMicrotask(() => {
+						if (typeof callback === "function")
+							callback(Object.assign(new Error("EINVAL"), { code: "EINVAL" }), 0);
+						failed.resolve();
+					});
+				},
+				{ __promisify__: fs.write.__promisify__ },
+			),
+		);
+		try {
+			const fd = fs.openSync(path.join(dir, "out.bin"), "w");
+			try {
+				const { stream, writes, drain } = backpressuredStream({ isTTY: true, fd });
+				const sink = streamSink(stream, { conpty: () => false });
+				sink.write("first");
+				sink.onDrain(() => sink.write("second"));
+				let idle = 0;
+				sink.onIdle?.(() => idle++);
+				await failed.promise;
+				expect(writes).toEqual(["first"]);
+				drain();
+				expect(writes).toEqual(["first", "second"]);
+				expect(idle).toBe(0);
+				drain();
+				expect(idle).toBe(1);
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			write.mockRestore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("starts no write of its queue while its owner does not admit its writes", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-admits-"));
+		const held = holdNextWrite();
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				let open = true;
+				const sink = streamSink(
+					{ write: () => true, once: () => {}, isTTY: true, fd },
+					{ conpty: () => false, admits: () => open },
+				);
+				sink.write("F".repeat(256 * 1024));
+				open = false;
+				held.release();
+				await held.completed;
+				expect(held.calls()).toBe(1);
+				expect(fs.statSync(outPath).size).toBe(64 * 1024);
+				sink.discardQueued?.();
+				await sink.flush();
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			held.restore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("writes no replay after a write it cut off while its owner does not admit its writes", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-admits-replay-"));
+		const held = holdNextWrite();
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				let open = true;
+				const sink = streamSink(
+					{ write: () => true, once: () => {}, isTTY: true, fd },
+					{ conpty: () => false, admits: () => open },
+				);
+				sink.write("first");
+				expect(sink.syncWrites?.("flush")).toBe("in-flight");
+				const size = fs.statSync(outPath).size;
+				open = false;
+				held.release();
+				await held.completed;
+				expect(fs.statSync(outPath).size).toBe(size);
+				await sink.flush();
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			held.restore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("hands its unsent bytes to no stream when it falls back while its owner does not admit its writes", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-admits-fallback-"));
+		const failed = Promise.withResolvers<void>();
+		const write = spyOn(fs, "write").mockImplementationOnce(
+			Object.assign(
+				(...args: unknown[]) => {
+					const callback = args.at(-1);
+					queueMicrotask(() => {
+						if (typeof callback === "function")
+							callback(Object.assign(new Error("EINVAL"), { code: "EINVAL" }), 0);
+						failed.resolve();
+					});
+				},
+				{ __promisify__: fs.write.__promisify__ },
+			),
+		);
+		try {
+			const fd = fs.openSync(path.join(dir, "out.bin"), "w");
+			try {
+				let open = true;
+				const streamed: string[] = [];
+				const sink = streamSink(
+					{ write: data => (streamed.push(data), true), once: () => {}, isTTY: true, fd },
+					{ conpty: () => false, admits: () => open },
+				);
+				sink.write("frame");
+				open = false;
+				await failed.promise;
+				expect(streamed).toEqual([]);
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
 			write.mockRestore();
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
