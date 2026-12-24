@@ -19175,8 +19175,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// otherwise hold /new and every abort for the full handler timeout.
 			await this.#drainAgentEndMaintenance();
 			this.#recovery.abortRetry({ cutOff });
-			await this.#recovery.finishAbortedRetry();
 			await this.#cancelPostPromptTasks(turnAbortReason);
+			// A continuation this cancel skips ends its own saga, as its skip does for any cancel; finishAbortedRetry
+			// ends what is left.
+			await this.#recovery.finishAbortedRetry();
 			// `/compact` disconnects the agent subscription until its finally block.
 			// Do not let abort-and-replace callers start a new prompt before that cleanup
 			// finishes, or the replacement turn's events are neither forwarded nor persisted.

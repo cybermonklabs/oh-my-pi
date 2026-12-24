@@ -2117,6 +2117,67 @@ describe("AgentSession retry recovery", () => {
 		});
 	});
 
+	// Failure mode: the user cancels a job's retry while its failed attempt is saved, and a prompt's reply then takes the
+	// cancelled retry. The job's policy call reads the take as an attempt the reply owns and reports a retry, so the
+	// job's run settles as continuing: the failure the cancel left without a retry gets no error tail.
+	it("gives a job's run its error tail once when a prompt's reply takes its cancelled retry while the failed attempt is saved", async () => {
+		const { session, mock, retryEndEvents, deliverJob, prompt } = await startJobSession({
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ content: ["answered the prompt"], responseId: "resp-prompt" },
+				],
+			},
+		});
+		const starts: (number | undefined)[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") starts.push(event.saga);
+		});
+		const persist = TurnRecovery.prototype.persistTerminalEmptyErrorTurn;
+		const saving = Promise.withResolvers<void>();
+		const saved = Promise.withResolvers<void>();
+		let held = false;
+		vi.spyOn(TurnRecovery.prototype, "persistTerminalEmptyErrorTurn").mockImplementation(async function (
+			this: TurnRecovery,
+			message: AssistantMessage,
+		) {
+			if (message.stopReason === "error" && !held) {
+				held = true;
+				saving.resolve();
+				await saved.promise;
+			}
+			return persist.call(this, message);
+		});
+		const errorTails = vi.spyOn(TurnRecovery.prototype, "onErrorSettledWithoutRetry");
+		const delivered = deliverJob();
+		try {
+			await saving.promise;
+			session.abortRetry();
+			const taken = sessionEvent(session, event => event.type === "auto_retry_end");
+			const prompting = prompt(JOB_PROMPT);
+			await taken;
+			saved.resolve();
+			await prompting;
+		} finally {
+			saved.resolve();
+			await delivered;
+		}
+		await session.waitForIdle();
+
+		const failedTails = errorTails.mock.calls.filter(([message]) => message.stopReason === "error").length;
+		expect({
+			errorTails: failedTails,
+			calls: mock.calls.length,
+			starts,
+			ends: sagaOutcomes(retryEndEvents),
+		}).toEqual({
+			errorTails: 1,
+			calls: 2,
+			starts: [],
+			ends: [{ saga: 1, success: true, attempt: 1, finalError: undefined }],
+		});
+	});
+
 	/**
 	 * Holds the usage preflight of the next continuation after `arm()`: the continuation has been admitted and waits
 	 * there, before its provider call, until `release()`. Settles `held` with the session's `TurnRecovery`.
@@ -2498,6 +2559,70 @@ describe("AgentSession retry recovery", () => {
 			release();
 			await prompting;
 		}
+	});
+
+	/**
+	 * A prompt fails, and `stop` ends the turn while its retry's request is in flight; then the next prompt's first
+	 * request fails, and that failure's retry is answered. Returns what must hold for both retries.
+	 */
+	async function stopRetriedRequestThenFailAgain(stop: (session: AgentSession) => Promise<unknown>) {
+		const inFlight = Promise.withResolvers<void>();
+		const { session, sessionManager, mock, retryEndEvents, prompt } = start({
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					() => {
+						inFlight.resolve();
+						return { content: ["must not finish"], delayMs: 60_000 };
+					},
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ content: ["answered the next prompt"], responseId: "resp-next" },
+				],
+			},
+		});
+		const starts: (number | undefined)[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") starts.push(event.saga);
+		});
+		const prompting = session.prompt("Fail, then stop while the retry's request runs").catch(() => {});
+		await inFlight.promise;
+		await stop(session);
+		await prompting;
+		const askOutcome = await settledWithin(prompt("Ask again"));
+		return {
+			askOutcome,
+			calls: mock.calls.length,
+			starts,
+			ends: sagaOutcomes(retryEndEvents),
+			stoppedTurnRecords: assistantEntries(sessionManager).filter(
+				({ message }) => message.stopReason === "aborted" && message.errorMessage === "Retry cancelled",
+			).length,
+			lastReply: lastReply(session),
+		};
+	}
+
+	const retriedAfterStop = {
+		askOutcome: "idle",
+		calls: 4,
+		starts: [1, 2],
+		ends: [
+			{ saga: 1, success: false, attempt: 1, finalError: "Retry cancelled" },
+			{ saga: 2, success: true, attempt: 1, finalError: undefined },
+		],
+		stoppedTurnRecords: 0,
+		lastReply: "resp-next",
+	};
+
+	// Failure mode: a session transition disconnects from the agent before it aborts, so the aborted run's end never
+	// reaches the session and nothing ends the retry the abort cancelled. The next failure then closes that retry as the
+	// cancel's end: it gets no retry of its own, and its turn is recorded as one the user stopped.
+	it("retries a failure after a new session cut the previous retry's request short", async () => {
+		expect(await stopRetriedRequestThenFailAgain(session => session.newSession())).toEqual(retriedAfterStop);
+	});
+
+	// Control: an abort that hears its run's end ends the retry it cancelled there, exactly once.
+	it("retries a failure after an abort cut the previous retry's request short", async () => {
+		expect(await stopRetriedRequestThenFailAgain(session => session.abort())).toEqual(retriedAfterStop);
 	});
 
 	// Guards the scope of the dispatch check: `shouldContinue` admits a continuation, and the queued drain's reads

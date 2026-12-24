@@ -765,4 +765,122 @@ describe("TurnRecovery retry saga lifecycle", () => {
 			retryPromise: undefined,
 		});
 	});
+
+	// Failure mode: the user cancels the retry while its policy call awaits, and another run's reply takes the cancelled
+	// saga before the call resumes. The call reads the take as an attempt the reply owns and reports a retry, so the
+	// session settles the failure as continuing and the turn the cancel stopped gets no error tail. Once the call reports
+	// no retry, the session's second policy call for the same failure must not open a saga of its own either.
+	it.each(["save", "wait"] as const)(
+		"reports no retry for a cancelled saga a reply took while the policy call held the %s seam, nor on the next call",
+		async seam => {
+			const run = createRecovery();
+			for (const name of ["save", "start", "wait"] as const) if (name !== seam) run.gates[name].release();
+			const failure = overloaded();
+			const policy = run.recovery.handleRetryableError(failure);
+			await run.gates[seam].entered;
+			run.cancel();
+			run.answer();
+			for (const gate of Object.values(run.gates)) gate.release();
+			const retried = await policy;
+			// The session hands the failure to the policy again only when the first call started no retry.
+			const retriedAgain = retried ? undefined : await run.recovery.handleRetryableError(failure);
+			const dispatched = run.runContinuations();
+			await Promise.all(run.ends);
+			await run.recovery.retryPromise;
+
+			expect({
+				retried,
+				retriedAgain,
+				dispatched,
+				sagas: [...new Set(sagaEvents(run.events).map(event => event.saga))],
+				ends: endKinds(run.events),
+				retryPromise: run.recovery.retryPromise,
+			}).toEqual({
+				retried: false,
+				retriedAgain: false,
+				dispatched: 0,
+				sagas: [1],
+				ends: ["recovered"],
+				retryPromise: undefined,
+			});
+		},
+	);
+
+	type CancelledEntryRoute = "attempt save" | "backoff" | "refusal walk" | "next route's start";
+
+	/**
+	 * The session's first recovery entry for one failure, with the user's cancel landing while the entry awaits at
+	 * `route`, then its second entry for the same failure, the policy. Returns what must hold for both.
+	 */
+	async function askAgainAfterCancelledEntry(route: CancelledEntryRoute) {
+		const cyberPolicy =
+			"cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
+		const run =
+			route === "refusal walk"
+				? createRecovery({
+						current: fable,
+						// No same-model resend: the refusal walks to the credit's target at once.
+						settings: { "retry.maxRetries": 0, "retry.fallbackChains": { [selector(fable)]: [selector(opus)] } },
+					})
+				: createRecovery({ current: route === "next route's start" ? gpt : sonnet });
+		const seams: Record<CancelledEntryRoute, Gate | undefined> = {
+			"attempt save": run.gates.save,
+			backoff: run.gates.wait,
+			"refusal walk": undefined,
+			"next route's start": run.gates.start,
+		};
+		const seam = seams[route];
+		for (const gate of Object.values(run.gates)) if (gate !== seam) gate.release();
+		const lookup = route === "refusal walk" ? holdKeyLookup(opus) : undefined;
+		const failure =
+			route === "refusal walk"
+				? refusedWithCredit()
+				: route === "next route's start"
+					? assistant(gpt, { stopReason: "error", errorMessage: cyberPolicy })
+					: overloaded();
+		if (route === "next route's start") {
+			const closure = new CyberPolicyClosure();
+			closure.record();
+			run.host.cyberPolicyClosure = () => closure;
+		}
+		const first =
+			route === "next route's start"
+				? run.recovery.continueOnNextRoute(failure)
+				: run.recovery.handleRetryableError(failure);
+		await (lookup ? lookup.entered : seam?.entered);
+		run.cancel();
+		lookup?.release();
+		for (const gate of Object.values(run.gates)) gate.release();
+		const firstRetried = await first;
+		const retried = await run.recovery.handleRetryableError(failure);
+		const dispatched = run.runContinuations();
+		await Promise.all(run.ends);
+		await run.recovery.retryPromise;
+		return {
+			firstRetried,
+			retried,
+			dispatched,
+			sagas: [...new Set(sagaEvents(run.events).map(event => event.saga))],
+			ends: endKinds(run.events),
+			retryPromise: run.recovery.retryPromise,
+		};
+	}
+
+	// Failure mode: the user cancels the retry while the session's first recovery entry for a failure awaits, and that
+	// entry ends the saga as cancelled. The session can hand the same failure to a second entry (the policy after the
+	// Fireworks Fast degrade, the hard-error chain consult or the cooling-route continuation), which opens a saga of its
+	// own and retries the failure the user cancelled.
+	it.each<CancelledEntryRoute>(["attempt save", "backoff", "refusal walk", "next route's start"])(
+		"opens no saga on a failure's second recovery entry after a cancel at the %s ended its first",
+		async route => {
+			expect(await askAgainAfterCancelledEntry(route)).toEqual({
+				firstRetried: false,
+				retried: false,
+				dispatched: 0,
+				sagas: [1],
+				ends: ["cancelled"],
+				retryPromise: undefined,
+			});
+		},
+	);
 });
