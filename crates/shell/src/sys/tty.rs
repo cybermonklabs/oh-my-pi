@@ -677,7 +677,7 @@ mod unix {
 				let raw = attrs(s.as_raw_fd()).unwrap();
 				assert!(!raw.get(TermFlag::Icanon) && !raw.get(TermFlag::Echo));
 				assert!(guard.same_device(s.as_raw_fd()));
-				let mut t = raw.clone();
+				let mut t = raw;
 				t.set(TermFlag::Isig, true);
 				t.set_char(CtlChar::Intr, Some(7));
 				set_attrs(s.as_raw_fd(), &t, SetWhen::Now).unwrap();

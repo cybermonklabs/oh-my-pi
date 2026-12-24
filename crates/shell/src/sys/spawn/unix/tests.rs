@@ -4194,7 +4194,9 @@ mod refused_calls {
 		let usr1 = action(libc::SIGUSR1, None);
 		// SAFETY: a handler that only records; the old action comes back
 		// below.
-		unsafe { libc::signal(libc::SIGUSR1, record_reach as libc::sighandler_t) };
+		unsafe {
+			libc::signal(libc::SIGUSR1, record_reach as extern "C" fn(c_int) as libc::sighandler_t)
+		};
 		let handler = Action { mask: !0, ..action(libc::SIGUSR1, None) };
 		let mut kept = Vec::new();
 		for n in 1..=64 {
@@ -4291,7 +4293,7 @@ mod refused_calls {
 		// counts.
 		unsafe {
 			let mut action = std::mem::zeroed::<libc::sigaction>();
-			action.sa_sigaction = interrupted as usize;
+			action.sa_sigaction = interrupted as extern "C" fn(c_int) as libc::sighandler_t;
 			libc::sigemptyset(&raw mut action.sa_mask);
 			assert_eq!(libc::sigaction(libc::SIGUSR1, &raw const action, ptr::null_mut()), 0);
 		}

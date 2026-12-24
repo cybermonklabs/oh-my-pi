@@ -275,7 +275,7 @@ impl Spawn {
 
 	/// The window size.
 	#[must_use]
-	pub fn size(mut self, rows: u16, cols: u16) -> Self {
+	pub const fn size(mut self, rows: u16, cols: u16) -> Self {
 		self.rows = rows;
 		self.cols = cols;
 		self
@@ -299,7 +299,7 @@ impl Spawn {
 	/// Have [`Self::spawn`] create the FIFO and write the
 	/// [`ZLE_SYNC_SCRIPT`] that [`Pty::zle_sync`] needs.
 	#[must_use]
-	pub fn zle_sync(mut self) -> Self {
+	pub const fn zle_sync(mut self) -> Self {
 		self.sync = true;
 		self
 	}
