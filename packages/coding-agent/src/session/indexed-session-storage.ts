@@ -15,6 +15,7 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	type TranscriptIndexSnapshot,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
@@ -360,8 +361,8 @@ export class SessionAppendBatchRolledBackError extends Error {
  * takes the title from the backend read it makes, with the bytes.
  */
 interface IndexEntry {
-	size: number;
-	mtimeMs: number;
+	readonly size: number;
+	readonly mtimeMs: number;
 	/**
 	 * Set on an entry restored after a failed removal: the backend may have
 	 * removed the path before the removal reported its failure (a reply lost
@@ -1598,6 +1599,46 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#keysWithPrefix(prefix, reportKeysVisited).filter(key =>
 			matchesGlobSegment(path.basename(key), pattern),
 		);
+	}
+
+	/**
+	 * {@link SessionStorage.trackTranscriptIndex}: the transcript rows under `dir`, read from the per-directory
+	 * index ({@link PathIndex.keysUnder}), so a check visits only that tree's keys. A tree this storage has not
+	 * loaded has no rows to compare, and a key spelled otherwise than the tree's canonical range is not read by a
+	 * refresh of that range: both answer `undefined`, which leaves the caller to discovery.
+	 */
+	trackTranscriptIndex(dir: string): TranscriptIndexSnapshot | undefined {
+		const resolved = path.resolve(dir);
+		if (this.#deferredOpen || !this.#dirLoaded(resolved)) return undefined;
+		const prefix = artifactsKeyPrefix(resolved);
+		const transcriptsUnder = (): string[] => {
+			const keys = this.#index.keysUnder(resolved);
+			reportKeysVisited(keys.length);
+			return keys.filter(key => key.endsWith(".jsonl"));
+		};
+		const before = new Map<string, IndexEntry>();
+		for (const key of transcriptsUnder()) {
+			const entry = this.#index.get(key);
+			if (!entry || entry.unconfirmed || !key.startsWith(prefix)) return undefined;
+			before.set(key, entry);
+		}
+		return registeredPaths => {
+			let count = 0;
+			for (const key of transcriptsUnder()) {
+				const old = before.get(key);
+				const current = this.#index.get(key);
+				if (
+					!old ||
+					!current ||
+					current.unconfirmed ||
+					(!registeredPaths.has(key) && (current.size !== old.size || current.mtimeMs !== old.mtimeMs))
+				) {
+					return false;
+				}
+				count++;
+			}
+			return count === before.size;
+		};
 	}
 
 	/** Every key the store holds; only after a whole load ({@link refresh} without a scope). */

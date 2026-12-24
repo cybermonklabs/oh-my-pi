@@ -451,6 +451,24 @@ describe("resolveSessionStorage", () => {
 		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
 	});
 
+	it.each(["trackTranscriptDirectories", "trackTranscriptIndex"])(
+		"refuses a storage whose %s capability is not a function",
+		async capability => {
+			const modulePath = path.join(makeTempDir("@pi-storage-provider-"), `bad-${capability}.mjs`);
+			await Bun.write(
+				modulePath,
+				`export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), { ${capability}: 1 });\n`,
+			);
+			const error = await rejection(
+				resolveSessionStorage({
+					settings: Settings.isolated(),
+					env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+				}),
+			);
+			expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+		},
+	);
+
 	it("session.storage: sql opens the database the setting's file names and round-trips a session through the default seam", async () => {
 		const dsnFile = await writeDsnFile("sqlite::memory:\n");
 		const settings = Settings.isolated({ "session.storage": "sql", "session.sql.dsnFile": dsnFile });

@@ -6,10 +6,15 @@ import { readSessionHeaderIdSync } from "../session/session-header-id";
 import {
 	defaultSessionStorage,
 	isSameJournalFile,
+	localSessionWriterChanges,
 	type SessionJournalLiveness,
 	sessionJournalLiveness,
 	sessionWriterClaimGeneration,
+	SessionWriterChanges,
 	type SessionStorage,
+	type TranscriptDirectorySnapshot,
+	type TranscriptIndexSnapshot,
+	transcriptStorageKey,
 } from "../session/session-storage";
 import { RpcClosedError } from "../thread/rpc";
 import { findRemoteSession } from "../thread/session-directory";
@@ -125,6 +130,9 @@ export interface PersistedScanOptions {
 	rootParentId?: string;
 	/** Storage holding this session's child transcripts. */
 	storage?: SessionStorage;
+	directorySnapshot?: TranscriptDirectorySnapshot;
+	/** Receives the pre-scan index snapshot after ownership has been recorded. */
+	onTranscriptIndex?: (snapshot: TranscriptIndexSnapshot | undefined) => void;
 	/**
 	 * When supplied, every (id → sessionFile) pair this scan restores or
 	 * confirms as this root's parked ref is recorded here: the narrowest
@@ -203,9 +211,11 @@ export interface RosterLookupMark {
 
 /** The roster calls a registry's owner thread answers ({@link kPersistedRosterOwner}). */
 export interface PersistedRosterOwner {
-	ensure(sessionFileHint: string | null): Promise<string | undefined>;
+	ensure(sessionFileHint: string | null, reuse?: RosterReuse): Promise<string | undefined>;
 	lookupMark(): RosterLookupMark;
-	lookupWait(scope: { sessionFile: string }, mark: RosterLookupMark, waitMs: number): Promise<boolean>;
+	lookupWait(scope: RosterWaitScope, mark: RosterLookupMark, waitMs: number): Promise<boolean>;
+	/** {@link settledRosterRevision}; with `verify`, against the store the owner reads the tree through. */
+	settledRevision(rootSessionFile: string, verify?: boolean): number | undefined;
 	restorePending(rootSessionFile: string, id: string): boolean;
 }
 
@@ -225,6 +235,15 @@ interface PersistedRosterLatch {
 	settled: boolean;
 	/** The `persistedRosterCallSeq` of the call that inserted this latch: its age for eviction. */
 	seq: number;
+	/** The store the scan read ({@link transcriptStorageKey}): plain file stores share one key. */
+	storageKey: object;
+	/** Plain file stores: the directory stamps the scan took before it listed each directory. */
+	directories?: TranscriptDirectorySnapshot;
+	/** Indexed stores: whether the caller-tree rows the scan read still match the loaded index. */
+	indexedTranscriptsCurrent?: () => boolean;
+	/** The writer histories, this thread's and the workers' reports, already checked for changes in this root. */
+	localScopeGeneration: number;
+	remoteScopeGeneration: number;
 	/**
 	 * Narrowest root-ownership token: every (id → sessionFile) pair this root's
 	 * scan restored as a parked ref — registered fresh, replaced from another
@@ -317,7 +336,7 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 	[kPersistedRosterHolds]?: Set<() => void>;
 	[kPersistedRosterScanEnds]?: number;
 	[kPersistedRosterOwner]?: PersistedRosterOwner;
-	[kRemoteWriterChanges]?: number;
+	[kRemoteWriterChanges]?: SessionWriterChanges;
 }
 
 /** Journal writer changes subagent workers reported to this registry ({@link noteRemoteWriterChange}). */
@@ -332,14 +351,118 @@ const kRemoteWriterChanges = Symbol("remoteWriterChanges");
  */
 function rosterGeneration(registry: AgentRegistryApi): number {
 	return (
-		sessionWriterClaimGeneration() + ((registry as RegistryWithPersistedRosterLatches)[kRemoteWriterChanges] ?? 0)
+		sessionWriterClaimGeneration() +
+		((registry as RegistryWithPersistedRosterLatches)[kRemoteWriterChanges]?.generation ?? 0)
 	);
 }
 
-/** Records that a subagent worker started, stopped or moved a journal writer: the roster on `registry` is old. */
-export function noteRemoteWriterChange(registry: AgentRegistryApi): void {
+/**
+ * Records that a subagent worker stopped or moved a journal writer, from the resolved path `before` (to `after`
+ * for a move): the roster on `registry` is old, and a settled roster of a tree holding either path is unsettled.
+ */
+export function noteRemoteWriterChange(registry: AgentRegistryApi, before?: string, after?: string): void {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
-	taggedRegistry[kRemoteWriterChanges] = (taggedRegistry[kRemoteWriterChanges] ?? 0) + 1;
+	(taggedRegistry[kRemoteWriterChanges] ??= new SessionWriterChanges()).record(before, after);
+}
+
+/**
+ * The settled roster revision (its scan's {@link PersistedRosterLatch.scanStart}) a lookup may answer from without
+ * discovery: no journal writer change in the tree since it settled, here or reported by a worker, and every ref it
+ * restored still holds. With `verifyStorage`, the latch must also come from that store and its directories must be
+ * unchanged. A writer change in another tree does not unsettle it: on success the latch's checked-writer marks move
+ * past such changes. This does not change the wait for a genuine miss ({@link lookOnceMore}).
+ */
+export function settledRosterRevision(
+	registry: AgentRegistryApi,
+	rootSessionFile: string,
+	verifyStorage?: SessionStorage,
+): number | undefined {
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	const owner = taggedRegistry[kPersistedRosterOwner];
+	if (owner) return owner.settledRevision(rootSessionFile, verifyStorage !== undefined);
+	const latch = taggedRegistry[kPersistedRosterLatches]?.get(rootSessionFile);
+	if (
+		!latch?.settled ||
+		(verifyStorage && (latch.storageKey !== transcriptStorageKey(verifyStorage) || !latch.directories?.isCurrent()))
+	) {
+		return undefined;
+	}
+	const remote = taggedRegistry[kRemoteWriterChanges];
+	const localGeneration = localSessionWriterChanges.generation;
+	const remoteGeneration = remote?.generation ?? 0;
+	if (localGeneration !== latch.localScopeGeneration || remoteGeneration !== latch.remoteScopeGeneration) {
+		const belongs = (file: string) => sessionFileBelongsToRoot(file, rootSessionFile);
+		if (
+			localSessionWriterChanges.affectsSince(latch.localScopeGeneration, belongs) ||
+			remote?.affectsSince(latch.remoteScopeGeneration, belongs)
+		) {
+			return undefined;
+		}
+	}
+	if (latchState(registry, latch, false) !== "current") return undefined;
+	latch.localScopeGeneration = localGeneration;
+	latch.remoteScopeGeneration = remoteGeneration;
+	return latch.scanStart;
+}
+
+/** The settled latch of `root` that captured `storage`'s caller-tree index rows. */
+function indexedLatch(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+): PersistedRosterLatch | undefined {
+	const latch = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root);
+	if (!latch?.indexedTranscriptsCurrent || latch.storageKey !== transcriptStorageKey(storage)) return undefined;
+	return settledRosterRevision(registry, root) === latch.scanStart ? latch : undefined;
+}
+
+/**
+ * The settled roster revision whose caller-tree rows still match the index
+ * `storage` has loaded. It does not refresh that index.
+ */
+export function indexedRosterRevision(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+): number | undefined {
+	const latch = indexedLatch(registry, root, storage);
+	return latch?.indexedTranscriptsCurrent?.() ? latch.scanStart : undefined;
+}
+
+/**
+ * Verify a foreign fallback against a refreshed index without reading
+ * transcript bodies. The refresh reads only the caller tree's key range: the
+ * per-directory index answers for that range alone, and the rows compared are
+ * the ones under it. Returns the revision it verified, or undefined when the
+ * roster must be scanned again. Throws when the refresh is still pending at
+ * the lookup bound ({@link setRosterLookupWaitForTests}).
+ */
+export async function indexedRosterCurrent(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+): Promise<number | undefined> {
+	const latch = indexedLatch(registry, root, storage);
+	if (!latch || !storage.refresh) return undefined;
+	const deadline = performance.now() + lookupWaitMs;
+	let refreshed: Promise<boolean>;
+	try {
+		refreshed = storage.refresh({ dirs: [root.slice(0, -".jsonl".length)] }).then(
+			() => true,
+			() => false,
+		);
+	} catch {
+		// Fall back to discovery, which reports storage failures.
+		return undefined;
+	}
+	// A pending check is not evidence that no caller transcript exists. Do not
+	// start a second refresh after this wait expires or serve the foreign ref.
+	if (!(await settlesBefore(refreshed, deadline))) {
+		throw new Error("The caller's session index refresh is pending; try again in a moment.");
+	}
+	return (await refreshed) && indexedRosterRevision(registry, root, storage) === latch.scanStart
+		? latch.scanStart
+		: undefined;
 }
 
 /**
@@ -355,9 +478,16 @@ export function noteRemoteWriterChange(registry: AgentRegistryApi): void {
  *   so the caller gets it at once while a re-scan runs; a lookup that misses
  *   a name waits for that re-scan.
  * - `"current"`: nothing changed.
+ *
+ * `writerChanged` false judges the refs and refused journals alone, for a
+ * caller that has checked the writer histories itself.
  */
-function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "stale" | "old" | "current" {
-	let old = rosterGeneration(registry) !== latch.claimGeneration;
+function latchState(
+	registry: AgentRegistryApi,
+	latch: PersistedRosterLatch,
+	writerChanged = rosterGeneration(registry) !== latch.claimGeneration,
+): "stale" | "old" | "current" {
+	let old = writerChanged;
 	for (const [id, sessionFile] of latch.owned) {
 		const ref = registry.get(id);
 		if (ref && ref.sessionFile === sessionFile) continue;
@@ -499,6 +629,17 @@ export function isCurrentSessionRosterRef(
 }
 
 /**
+ * When {@link ensurePersistedRoster} reuses a settled roster instead of scanning again:
+ * - `valid`: while every ref its scan restored still holds; a writer change alone makes it old, and a re-scan
+ *   runs in the background. For callers that need a roster, not a lookup answer.
+ * - `verified`: also from the same store, with unchanged directories. For a foreign fallback that failed its check.
+ *
+ * A lookup that could not skip discovery needs a roster with no writer change in the tree since it settled; it
+ * waits through {@link lookOnceMore} for one that covers every writer change from before the lookup began.
+ */
+export type RosterReuse = "valid" | "verified";
+
+/**
  * Restore parked sibling transcripts once per current root session. Scans are
  * latched per root: concurrent calls for the same root share one in-flight
  * scan, while distinct roots stay latched independently but serialize their
@@ -516,22 +657,24 @@ export function isCurrentSessionRosterRef(
  * about which ref that writer touched. A call that must wait for a re-scan
  * waits for none past the first that started after the call came: that scan
  * answers it even when its roster is stale again by the time it settles, so
- * a stream of changes cannot hold one call through scan after scan. No call
- * waits on another call's root lookup, so latches are inserted and scans
- * queued in the order the lookups answer. The latch cache is bounded by
- * forgetting the settled roots of the oldest calls first (each call's
- * `persistedRosterCallSeq`, taken before its lookup), so a switch back to an
- * old root re-scans only once its latch was pruned. IO failure degrades
- * roster counts, never task startup, and remains retryable.
+ * a stream of changes cannot hold one call through scan after scan. `reuse`
+ * adds the checks a foreign fallback needs. No call waits on another call's
+ * root lookup, so latches are inserted and scans queued in the order the
+ * lookups answer. The latch cache is bounded by forgetting the settled roots
+ * of the oldest calls first (each call's `persistedRosterCallSeq`, taken
+ * before its lookup), so a switch back to an old root re-scans only once its
+ * latch was pruned. IO failure degrades roster counts, never task startup,
+ * and remains retryable.
  */
 export async function ensurePersistedRoster(
 	registry: AgentRegistryApi,
 	sessionFileHint?: string | null,
 	storage: SessionStorage = defaultSessionStorage(),
+	reuse: RosterReuse = "valid",
 ): Promise<string | undefined> {
 	const owner = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterOwner];
 	// Another thread keeps this roster: its latch answers, and nothing scans here.
-	if (owner) return owner.ensure(sessionFileHint ?? null);
+	if (owner) return owner.ensure(sessionFileHint ?? null, reuse);
 	(registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLastCall] = performance.now();
 	const seq = ++persistedRosterCallSeq;
 	// A scan whose body starts after this count moved read everything this
@@ -539,6 +682,7 @@ export async function ensurePersistedRoster(
 	const calledAt = rosterScanStarts;
 	const root = await resolveRosterRoot(registry, sessionFileHint, storage);
 	if (!root) return undefined;
+	const storageKey = transcriptStorageKey(storage);
 
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
 	let latches = taggedRegistry[kPersistedRosterLatches];
@@ -555,8 +699,10 @@ export async function ensurePersistedRoster(
 		if (!existing.settled) return root;
 		// A scan that started after the call came answers it, also when a
 		// later call's scan replaced its latch or other roots' calls evicted
-		// it; a latch still cached answers it below.
-		if (existing.scanStart > calledAt && latches.get(root) !== existing) return root;
+		// it; a latch still cached answers it below. Every scan refreshes the
+		// store it reads, so a verified call takes only a scan of its store.
+		const answeredByScan = existing.scanStart > calledAt && (reuse === "valid" || existing.storageKey === storageKey);
+		if (answeredByScan && latches.get(root) !== existing) return root;
 		// A re-scan replaced this latch while the call waited: judge that one.
 		if (latches.get(root) !== existing) continue;
 		// A settled latch is reusable only while every parked ref its scan
@@ -568,10 +714,15 @@ export async function ensurePersistedRoster(
 		// its own transcripts win again. A journal writer change alone, or a
 		// refused journal now free, leaves the roster as a latch that ignored
 		// writers would answer it, so this call returns it and the re-scan
-		// runs in the background. The decision is made on what the registry
+		// runs in the background. A verified call also needs the latch of its
+		// store with unchanged directories: another process's writes there move
+		// no writer generation here. The decision is made on what the registry
 		// and the journals say now, with nothing awaited between reading them
 		// and returning.
-		const state = latchState(registry, existing);
+		const state =
+			reuse === "verified" && (existing.storageKey !== storageKey || !existing.directories?.isCurrent())
+				? "stale"
+				: latchState(registry, existing);
 		if (state === "current") return root;
 		if (state === "old") {
 			refreshInBackground(registry, latches, root, existing, storage);
@@ -579,7 +730,7 @@ export async function ensurePersistedRoster(
 		}
 		// This scan started after the call came, so it answers the call: what
 		// changed since is a later call's to wait for.
-		if (existing.scanStart > calledAt) return root;
+		if (answeredByScan) return root;
 		// A re-scan of this root already runs or is held, and a scan queued now
 		// would only start after it: start it now, wait for it, and judge the
 		// latch it leaves, which already answers for what changed before that
@@ -588,8 +739,10 @@ export async function ensurePersistedRoster(
 			existing.releaseRefresh?.();
 			// A re-scan that succeeded and started after the call came answers
 			// it, also when other roots' calls evicted this latch meanwhile, so
-			// the latch it filled was dropped; a failed one answers nothing.
-			if (((await existing.refresh) ?? 0) > calledAt) return root;
+			// the latch it filled was dropped; a failed one answers nothing. A
+			// verified call judges the latch that re-scan left.
+			const refreshed = await existing.refresh;
+			if (reuse === "valid" && (refreshed ?? 0) > calledAt) return root;
 			continue;
 		}
 		latches.delete(root);
@@ -664,7 +817,12 @@ export function setRosterLookupWaitForTests(ms: number | undefined): void {
 export interface RosterLookupScope {
 	sessionFile?: string | null;
 	storage?: SessionStorage;
+	/** How the wait for a covering roster may reuse a settled one ({@link RosterReuse}); `valid` without it. */
+	reuse?: RosterReuse;
 }
+
+/** {@link RosterLookupScope} as a roster owner thread hears it: it reads the tree through its own storage. */
+export type RosterWaitScope = Omit<RosterLookupScope, "storage"> & { sessionFile: string };
 
 /**
  * Look for what a roster lookup needs. When it is missing, wait until the
@@ -700,7 +858,8 @@ export async function lookOnceMore<T>(
 	const deadline = performance.now() + lookupWaitMs;
 	const found = await look();
 	if (found !== undefined || !scope.sessionFile) return found;
-	const lookup = { sessionFile: scope.sessionFile };
+	// Read after the first look, which may have set `reuse`.
+	const lookup: RosterWaitScope = { sessionFile: scope.sessionFile, reuse: scope.reuse };
 	const waitMs = Math.max(0, deadline - performance.now());
 	const again = owner
 		? await owner.lookupWait(lookup, mark, waitMs)
@@ -723,7 +882,7 @@ export function rosterLookupMark(registry: AgentRegistryApi): RosterLookupMark {
  */
 export async function rosterLookupWait(
 	registry: AgentRegistryApi,
-	scope: RosterLookupScope & { sessionFile: string },
+	scope: RosterWaitScope & { storage?: SessionStorage },
 	mark: RosterLookupMark,
 	waitMs: number,
 ): Promise<boolean> {
@@ -755,7 +914,7 @@ async function waitForRosterCovering(
 ): Promise<boolean> {
 	let waited = false;
 	for (let round = 0; round < 2; round++) {
-		const root = await ensurePersistedRoster(registry, sessionFile, scope.storage);
+		const root = await ensurePersistedRoster(registry, sessionFile, scope.storage, scope.reuse);
 		const latches = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches];
 		const latch = root ? latches?.get(root) : undefined;
 		if (!root || !latches || !latch?.settled) return waited;
@@ -831,27 +990,47 @@ function scanRoot(
 		pending: undefined!,
 		settled: false,
 		seq,
+		storageKey: transcriptStorageKey(storage),
 		owned: new Map(),
 		suppressed: new Map(),
 		live: new Map(),
 		// Read when the scan body starts, after any other root's scan ahead of it.
 		claimGeneration: 0,
+		localScopeGeneration: 0,
+		remoteScopeGeneration: 0,
 		scanStart: 0,
 	};
-	const scanOptions = {
+	const scanOptions: PersistedScanOptions = {
 		hydrateHistory: false,
 		owned: latch.owned,
 		suppressed: latch.suppressed,
 		live: latch.live,
 		storage,
+		// The rows read before the scan, compared later for the paths it did not register.
+		onTranscriptIndex: storage.trackTranscriptIndex
+			? snapshot => {
+					if (!snapshot) return;
+					const registeredPaths = new Set(latch.owned.values());
+					latch.indexedTranscriptsCurrent = () => snapshot(registeredPaths);
+				}
+			: undefined,
+	};
+	// Each pass reads the writer state, the directories and the index rows afresh.
+	const scanPass = (): Promise<void> => {
+		latch.localScopeGeneration = sessionWriterClaimGeneration();
+		latch.remoteScopeGeneration = taggedRegistry[kRemoteWriterChanges]?.generation ?? 0;
+		latch.claimGeneration = latch.localScopeGeneration + latch.remoteScopeGeneration;
+		latch.directories = storage.trackTranscriptDirectories?.();
+		scanOptions.directorySnapshot = latch.directories;
+		latch.indexedTranscriptsCurrent = undefined;
+		return registerPersistedSubagents(registry, root, scanOptions);
 	};
 	const chainScan = (): Promise<void> => {
 		const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 		const scan = tail.then(async () => {
 			latch.scanStart = ++rosterScanStarts;
 			try {
-				latch.claimGeneration = rosterGeneration(registry);
-				await registerPersistedSubagents(registry, root, scanOptions);
+				await scanPass();
 				// The scan decides on a free journal before anything else can run, so a
 				// writer here can start, stop or move after it decided on that journal.
 				// When one did, scan once more now, so a caller that waits already gets
@@ -861,8 +1040,7 @@ function scanRoot(
 				latch.owned.clear();
 				latch.suppressed.clear();
 				latch.live.clear();
-				latch.claimGeneration = rosterGeneration(registry);
-				await registerPersistedSubagents(registry, root, scanOptions);
+				await scanPass();
 			} finally {
 				taggedRegistry[kPersistedRosterScanEnds] = (taggedRegistry[kPersistedRosterScanEnds] ?? 0) + 1;
 			}

@@ -19,6 +19,7 @@ import {
 	sessionJournalLiveness,
 	type SessionStorage,
 	type SessionStorageStat,
+	type TranscriptDirectorySnapshot,
 } from "../session/session-storage";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
@@ -613,6 +614,7 @@ export async function scanPersistedSubagents(
 	let vibeOwnedIds: Promise<Set<string>> | undefined;
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
+	const indexSnapshot = options.onTranscriptIndex && storage.trackTranscriptIndex?.(root);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	// A subagent's own transcript names that subagent's session in its header, which is no main session's.
 	const scanner = options.rootParentId === undefined ? undefined : registry.get(options.rootParentId);
@@ -639,7 +641,9 @@ export async function scanPersistedSubagents(
 		options.suppressed,
 		options.onCopiedRef,
 		options.live,
+		options.directorySnapshot,
 	);
+	options.onTranscriptIndex?.(indexSnapshot);
 	if (!hydrateHistory || !shouldContinue()) return;
 	let nextTranscript = 0;
 	const workers = Array.from({ length: Math.min(4, transcripts.length) }, async () => {
@@ -840,11 +844,13 @@ async function registerPersistedSubagentsFromDir(
 	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
 	liveOwned?: Map<string, LiveOwnedEntry>,
+	directorySnapshot?: TranscriptDirectorySnapshot,
 ): Promise<void> {
 	if (!shouldContinue()) return;
 	// A key-indexed store lists only a directory it loaded: one the launch's directory load did not cover (a session
 	// of another project's directory) is loaded here, once.
 	await storage.load?.({ dirs: [dir] });
+	directorySnapshot?.observe(dir);
 	const names = storage
 		.listFilesSync(dir, "*.jsonl")
 		.map(file => path.basename(file))
@@ -855,8 +861,12 @@ async function registerPersistedSubagentsFromDir(
 	// registered needs none.
 	let localEntries: Promise<fs.Dirent[]> | undefined;
 	const readLocalEntries = () => (localEntries ??= localDirEntries(dir));
-	if (!shouldContinue() || names.length === 0) return;
-	const childDirectories = new Set(storage.listDirsSync(dir));
+	if (!shouldContinue() || (names.length === 0 && !directorySnapshot)) return;
+	// A snapshot needs this listing even without transcripts here: a transcript
+	// symlink, which the file listing skips, can gain its target unseen.
+	const dirs = storage.listDirsSync(dir, directorySnapshot);
+	if (names.length === 0) return;
+	const childDirectories = new Set(dirs);
 	// Only real child directories from this listing may be traversed: transcript
 	// stems such as "." and "..", or symlinks, must not revisit ancestors.
 	// Child directories retain their on-disk stems, not qualified registry keys.
@@ -878,6 +888,7 @@ async function registerPersistedSubagentsFromDir(
 			suppressed,
 			onCopiedRef,
 			liveOwned,
+			directorySnapshot,
 		);
 	};
 	const recordExistingTranscript = async (ref: AgentRef, sessionFile: string): Promise<void> => {
