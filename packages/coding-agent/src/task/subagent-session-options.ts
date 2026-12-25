@@ -364,6 +364,63 @@ type SubagentBaseOptions = Omit<
 	| "onFirstChatDispatch"
 >;
 
+/** What {@link buildSubagentSessionSteps} reports back about the journal it took: see {@link buildSubagentSession}. */
+interface SubagentBuildProgress {
+	/** The session it built, from `createAgentSession` on: the holder of the journal's claim once it exists. */
+	session?: AgentSession;
+	/** The undo {@link SessionManager.claimForWriting} returned for a revive: gives the claim back and clears the
+	 * writer flag, so a bare `close()` (which does not seal) does not leave the manager vouching for the journal. */
+	releaseClaim?: () => void;
+	/** Set when the build returns that session to its caller, which from then owns the claim. */
+	handedOver?: boolean;
+}
+
+/**
+ * Builds a subagent session ({@link buildSubagentSessionSteps}) and owns, for a revive, the writer claim that
+ * build takes on the reopened journal: a build that does not hand its session over gives the claim back, at
+ * whatever step it failed.
+ *
+ * A revive's reopened manager, and the session built on it, are this build's alone, and the claim lives as long
+ * as the build. Releasing it only where the session is created would leave it held by a build that is gone
+ * whenever a step after `createAgentSession` fails — the tool set, the pending prompt, the extensions, the
+ * replayed start — and the next revive of that transcript would find the journal held and go to a sibling file
+ * under a new id, with the transcript this one left behind open to a second process. A session that was built
+ * gives the claim back through its own dispose, which closes its manager, as the lifecycle's own failed-revive
+ * branches do; before it exists the manager is closed directly. A failure to release is logged and never
+ * replaces the error that caused it.
+ */
+export async function buildSubagentSession(input: SubagentBuildInput): Promise<AgentSession> {
+	const progress: SubagentBuildProgress = {};
+	try {
+		return await buildSubagentSessionSteps(input, progress);
+	} finally {
+		if (input.revive && !progress.handedOver) {
+			try {
+				if (progress.session) await progress.session.dispose();
+				else {
+					// The bare close below does not seal, so clear the writer claim first: a closed manager that
+					// still reads as a writer keeps vouching for this journal (`holdsJournalForWriting`) until a
+					// collection drops its weak reference, and a write aimed at the path (a title rename, a
+					// custom-entry append) would then answer with a lease nothing holds.
+					//
+					// This gives the claim back BEFORE the close rather than after it, which is the opposite of
+					// the order `close()` keeps for itself (it releases the claim last, once its writes have
+					// landed). It is safe here only because every write inside the close re-takes the claim
+					// through `#sessionOwnedElsewhere()`: if that stops being true, this release must move back
+					// behind the close and the writer flag be cleared another way.
+					progress.releaseClaim?.();
+					await input.sessionManager.close();
+				}
+			} catch (error) {
+				logger.error("Failed to release a revived subagent's journal after its build failed", {
+					id: input.spec.prompt.id,
+					error: String(error),
+				});
+			}
+		}
+	}
+}
+
 /**
  * Builds a subagent session from its spawn spec, the live inputs of the process and its session manager:
  * the only code that builds one. The spawn's first build adds its launch inputs and steps; a warm revive
@@ -372,8 +429,14 @@ type SubagentBaseOptions = Omit<
  * first turn: the MCP follower bind, the registry status, the tracker of a session a warm revive follows, the
  * todo strip, a revive's held work-pool items, the extension start, and at a revive the `before_agent_start`
  * replay and the wake-turn monitor.
+ *
+ * `progress` reports the journal's claim to {@link buildSubagentSession}, which releases it unless this build
+ * hands the session over.
  */
-export async function buildSubagentSession(input: SubagentBuildInput): Promise<AgentSession> {
+async function buildSubagentSessionSteps(
+	input: SubagentBuildInput,
+	progress: SubagentBuildProgress,
+): Promise<AgentSession> {
 	const { spec, live, sessionManager, launch, revive } = input;
 	const id = spec.prompt.id;
 	const cache = launch?.cache ?? revive?.cache;
@@ -393,6 +456,17 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 				rootThresholds: spec.settings.rootThresholds,
 			});
 		if (revive?.heldSystemPrompt) held.blocks = revive.heldSystemPrompt(settings);
+		if (revive) {
+			// A revive reopened this journal from the store, and the workspace-root rewrite below (and any other
+			// revive write) runs before `createAgentSession` claims the session for writing, which is where the SDK
+			// judges a resume. Take the writer claim here, before that first write: a resume whose ownership lease
+			// cannot be taken is refused now, with nothing written, instead of the rewrite finding the session owned
+			// elsewhere, diverting it to a sibling journal, and the build starting the agent under a new id while the
+			// journal the revive abandoned stays open for a second process. `createAgentSession` adopts this claim
+			// (its own `claimForWriting` is then a no-op), and `buildSubagentSession` gives it back for a build that
+			// fails at any step from here on.
+			progress.releaseClaim = sessionManager.claimForWriting();
+		}
 		// A revive of a record that holds a spawn spec (the warm revive too) writes its file header's workspace roots
 		// once, before the build, as the roots the build uses: the policy's (at a cold revive, the live parent's, or the
 		// root's where the parent is not live) and the live settings'. A spec whose policy part is missing or malformed
@@ -466,13 +540,14 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			livePromptBuild: revive?.heldInit?.livePromptBuild,
 		});
 		({ session } = await settle(creation));
+		// From here the session holds the journal's claim, so `buildSubagentSession` releases it through the
+		// session's own dispose rather than by closing the manager under it.
+		progress.session = session;
 	} catch (error) {
 		mcpFollower?.dispose();
 		if (creation) launch?.abandon(creation);
-		// A revive's reopened manager is this build's alone, whatever step failed. Once built, the session
-		// claimed this journal as its writer: leaving it claimed would divert the next revive of this
-		// transcript to a sibling file instead of rebuilding it in place.
-		if (revive) await sessionManager.close();
+		// The journal a revive took stays this build's until it returns the session: `buildSubagentSession`
+		// gives it back for this failure and for every one after this block.
 		throw error;
 	}
 	mcpFollower?.bind(session);
@@ -530,6 +605,8 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		await replayRevivedAgentStart(session);
 		attachIrcWakeTurnMonitor(session, revivedWakeOptions(spec, live, sessionManager));
 	}
+	// The build is done: the session this returns owns the journal's claim, and nothing gives it back.
+	progress.handedOver = true;
 	return session;
 }
 

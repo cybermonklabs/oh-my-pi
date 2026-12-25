@@ -227,6 +227,69 @@ export class SessionLeaseLostError extends Error {
 }
 
 /**
+ * A session another live omp process holds, where this process was about to
+ * move the session's own files: a restore of an archived session publishes its
+ * transcript and artifact tree and drops the archive copy, and the holder
+ * writes those same paths. Nothing was touched.
+ */
+export class SessionHeldElsewhereError extends Error {
+	readonly sessionId: string;
+
+	constructor(sessionId: string, detail: string) {
+		super(`Session ${sessionId} cannot be restored: ${detail}`);
+		this.name = "SessionHeldElsewhereError";
+		this.sessionId = sessionId;
+	}
+}
+
+/**
+ * The owners directory of the session leases is not one this user owns that
+ * nobody else can enter (a symlink, another user's, not a directory, or a mode
+ * this process could not set back to 0700). Only this fault has a remedy the
+ * refusal below can name.
+ */
+export class SessionLeaseDirectoryError extends Error {
+	readonly directory: string;
+
+	constructor(directory: string) {
+		super(`Session ownership lease directory ${directory} is not a private directory owned by this user`);
+		this.name = "SessionLeaseDirectoryError";
+		this.directory = directory;
+	}
+}
+
+/**
+ * A session opened from the store (a resume) whose ownership lease cannot be
+ * taken: the lock call failed for a reason other than another holder. Such a
+ * claim counts as held, so a new session is never moved off its file, and it
+ * guards nothing, so `SessionManager` refuses to resume a session under it
+ * with this error.
+ *
+ * It always names the reason. Only the owners directory being the fault
+ * ({@link SessionLeaseDirectoryError}) has a remedy this process can name, so
+ * only then does the message say what to do; any other failure (a stray entry
+ * at the lock's own name, a filesystem whose locks the kernel refuses) is left
+ * to the reason, which names that lock. Nothing was written.
+ */
+export class SessionLeaseUnavailableError extends Error {
+	readonly sessionId: string;
+	readonly directory: string;
+
+	constructor(sessionId: string, directory: string, cause: unknown) {
+		const reason = toError(cause).message.replace(/\.+$/, "");
+		super(
+			`Session ${sessionId} cannot be resumed: its ownership lease cannot be taken: ${reason}.` +
+				(cause instanceof SessionLeaseDirectoryError
+					? ` Make ${directory} a directory this user owns with mode 0700, then open this session again.`
+					: ""),
+		);
+		this.name = "SessionLeaseUnavailableError";
+		this.sessionId = sessionId;
+		this.directory = directory;
+	}
+}
+
+/**
  * The two kinds of refused write. An outage (a full disk, a store that is down, busy or read-only for
  * now) ends when the store comes back, so a session waits for a write to land on the same store. A
  * permission refusal (a directory or database the process may not write, a read-only mount) ends only
@@ -943,6 +1006,12 @@ export interface SessionStorage {
 	 * guard held across an operation that then opens the session) keep sharing
 	 * the process's lease.
 	 *
+	 * A lock that cannot be taken for a reason other than another holder (the
+	 * owners directory is not private) counts as held, so a new session is
+	 * never moved off its file; its release is recorded with the reason
+	 * ({@link unleasedClaimError}), and `SessionManager` refuses to resume a
+	 * session opened from the store under it.
+	 *
 	 * Optional because only backends with a process-owned lock can tell that
 	 * another process writes a session. A backend that can learn only later
 	 * that the claim is not held (SQL storage on PostgreSQL or MySQL, whose
@@ -1342,7 +1411,32 @@ interface SessionLease {
 }
 
 const sessionLeases = new Map<string, SessionLease>();
-const unverifiedSessionRelease = () => {};
+/**
+ * Claims counted held although their ownership lease could not be taken (see
+ * {@link FileSessionStorage.claimSession}), each with the refusal a resume
+ * under it meets: {@link unleasedClaimError}.
+ */
+const unleasedClaims = new WeakMap<() => void, SessionLeaseUnavailableError>();
+
+/**
+ * Record `release` as the release of a claim of `sessionId` counted held
+ * although its ownership lease could not be taken, `cause` being the lock
+ * call's failure. Returns `release`.
+ */
+export function markUnleasedClaim(release: () => void, sessionId: string, cause: unknown): () => void {
+	unleasedClaims.set(release, new SessionLeaseUnavailableError(sessionId, sessionOwnersDir(), cause));
+	return release;
+}
+
+/**
+ * Why the claim `release` releases holds no ownership lease, or `undefined`
+ * when it holds one (or claims nothing that could have one). Such a claim
+ * counts as held, so a new session is never moved off its file; a session
+ * opened from the store refuses to go on under it (`SessionManager`).
+ */
+export function unleasedClaimError(release: () => void): SessionLeaseUnavailableError | undefined {
+	return unleasedClaims.get(release);
+}
 
 /** Bounded writer history. An unknown path or a change that aged out cannot prove a tree unchanged. */
 export class SessionWriterChanges {
@@ -1780,10 +1874,45 @@ function sessionLeasePath(sessionId: string, createDir: boolean): string {
 		}
 		const uid = process.getuid?.();
 		if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
-			throw new Error(`Session ownership lease directory ${dir} is not a private directory owned by this user`);
+			// A directory this user owns that others may enter is made private again, as mkdirSync above makes it,
+			// when a lease is taken in it; a probe leaves it as it is.
+			if (!createDir || !restrictToOwner(dir, st, uid)) {
+				throw new SessionLeaseDirectoryError(dir);
+			}
 		}
 	}
 	return path.join(dir, name);
+}
+
+/**
+ * Set `dir`, the directory `st` (its lstat) describes, back to mode 0700 when
+ * it is a directory this user owns whose only fault is its group or other mode
+ * bits: through a descriptor opened without following a symlink and checked to
+ * be that same directory, so a path swapped since the lstat is never changed.
+ * Returns whether it did.
+ */
+function restrictToOwner(dir: string, st: fs.Stats, uid: number | undefined): boolean {
+	if (!st.isDirectory() || uid === undefined || st.uid !== uid) return false;
+	let fd: number;
+	try {
+		fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+	} catch {
+		return false;
+	}
+	try {
+		const opened = fs.fstatSync(fd);
+		if (!opened.isDirectory() || opened.dev !== st.dev || opened.ino !== st.ino || opened.uid !== uid) return false;
+		fs.fchmodSync(fd, 0o700);
+		logger.warn("Session ownership lease directory was not private; set it back to mode 0700", {
+			dir,
+			mode: (st.mode & 0o777).toString(8),
+		});
+		return true;
+	} catch {
+		return false;
+	} finally {
+		fs.closeSync(fd);
+	}
 }
 
 /**
@@ -1794,7 +1923,14 @@ function sessionLeasePath(sessionId: string, createDir: boolean): string {
  * probed.
  */
 export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null {
-	return tryAcquireFileLock(sessionLeasePath(sessionId, true));
+	const lease = sessionLeasePath(sessionId, true);
+	try {
+		return tryAcquireFileLock(lease);
+	} catch (err) {
+		// The lock call's own message names no path (a stray entry at the lock's name gives "Is a directory", a
+		// filesystem whose locks the kernel refuses gives ENOLCK): say which lock it was about.
+		throw new Error(`${lease}.lock: ${toError(err).message}`, { cause: err });
+	}
 }
 
 /**
@@ -2720,7 +2856,8 @@ export class FileSessionStorage implements SessionStorage {
 	 * `flock` lock on a sidecar under ~/.omp/run/session-owners), so the kernel
 	 * drops a dead owner's claim.
 	 * Never throws: a lock that cannot be taken for another reason counts as
-	 * owned, so it never moves a session off its file.
+	 * owned, so it never moves a session off its file; its release is
+	 * recorded with the reason ({@link unleasedClaimError}).
 	 *
 	 * A writer claim is refused while this process already has a writer on the
 	 * journal, so the caller is diverted to a sibling file exactly as a second
@@ -2749,7 +2886,7 @@ export class FileSessionStorage implements SessionStorage {
 				lease = tryAcquireSessionLease(sessionId);
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
-				return unverifiedSessionRelease;
+				return markUnleasedClaim(() => {}, sessionId, err);
 			}
 			if (!lease) return null;
 			held = { lease, holders: 0, writers: 0 };
@@ -2788,7 +2925,7 @@ export class FileSessionStorage implements SessionStorage {
 	hasVerifiedCaptureWriter(sessionId: string, sessionPath: string, release: () => void): boolean {
 		const held = sessionLeases.get(sessionId);
 		return (
-			release !== unverifiedSessionRelease &&
+			unleasedClaimError(release) === undefined &&
 			held?.writers === 1 &&
 			held.writerPath !== undefined &&
 			isSameJournalFile(held.writerPath, sessionPath)

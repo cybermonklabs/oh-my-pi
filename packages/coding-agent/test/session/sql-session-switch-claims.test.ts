@@ -576,10 +576,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}).toEqual({ id: targetId, notices: [], leftFree: true, inLeft: true, inTarget: false });
 		}, 60_000);
 
-		it("records the sibling a write made while a switch loaded its target moved to, when another process took the session left", async () => {
-			// If this regresses, the write in the gap finds the session left held by another process and moves it to a
-			// sibling, but the switch records only what it read before the load: the sibling, which holds the write, is
-			// never recorded as left, and a work pool stopped after the switch writes no discard records there.
+		it("keeps the session it leaves claimed while it loads its target, so a write in that gap stays in it", async () => {
+			// The switch holds the claim of the session it leaves until its load is judged (a resume whose ownership
+			// lease cannot be taken is refused before the switch gives that claim up), so another process cannot take
+			// the session in the gap: a write that lands there goes on in the session left, which the switch records
+			// as left, and no sibling is made. Before that, the gap write found the session held elsewhere and moved
+			// it to a sibling, which the switch had to record as well.
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const base = await db.open({ lease: STILL });
 			const ownId = Bun.randomUUIDv7();
@@ -616,7 +618,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.setSessionFile(target, { claim: { waitMs: 0 } });
 			await manager.flush();
 
-			const sibling = notices[0]?.to ?? "";
 			const before = {
 				id: manager.getSessionId(),
 				notices,
@@ -625,12 +626,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.close();
 			expect({
 				...before,
-				inSibling: ((await db.row(sibling))?.content ?? "").includes("written during the load"),
+				inLeft: ((await db.row(own))?.content ?? "").includes("written during the load"),
 			}).toEqual({
 				id: targetId,
-				notices: [{ reason: "open-elsewhere", from: own, to: sibling }],
-				left: [own, sibling],
-				inSibling: true,
+				notices: [],
+				left: [own],
+				inLeft: true,
 			});
 		}, 60_000);
 

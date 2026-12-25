@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +9,7 @@ import { restoreArchivedSession } from "@oh-my-pi/pi-coding-agent/session/sessio
 import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4b";
@@ -361,6 +362,33 @@ test("a restore refuses an archive that is not the session already at that path"
 	await Bun.write(sessionFile, sessionBody(SESSION_ID, "a different conversation", root));
 
 	await expect(restoreArchivedSession(archiveFile, root)).rejects.toThrow("different session file");
+	expect(await Bun.file(archiveFile).exists()).toBe(true);
+});
+
+test("a restore never replaces a session another process started at the path while the archive inflated", async () => {
+	await archiveEverything();
+	// Another process switches to the missing path while the transcript inflates: it starts a session of its own
+	// there and takes its writer lease, after the restore found the path absent and before it publishes.
+	const otherId = "01a18630-42ae-7117-ba7c-029b1eee0f4c";
+	const liveBody = sessionBody(otherId, "started meanwhile", root);
+	const staging = `.${path.basename(sessionFile)}.`;
+	const other: { release?: (() => void) | null } = {};
+	const realStat = fs.stat.bind(fs);
+	const stat = spyOn(fs, "stat").mockImplementation((async (target: string) => {
+		if (!("release" in other) && path.basename(String(target)).startsWith(staging)) {
+			await Bun.write(sessionFile, liveBody);
+			other.release = new FileSessionStorage().claimSession(otherId, sessionFile, { writer: true });
+		}
+		return realStat(target);
+	}) as typeof fs.stat);
+	try {
+		await expect(restoreArchivedSession(archiveFile, root)).rejects.toThrow("different session file");
+	} finally {
+		stat.mockRestore();
+		other.release?.();
+	}
+	expect("release" in other).toBe(true);
+	expect(await Bun.file(sessionFile).text()).toBe(liveBody);
 	expect(await Bun.file(archiveFile).exists()).toBe(true);
 });
 

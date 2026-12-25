@@ -138,7 +138,12 @@ import {
 	SessionManager,
 	SessionMoveRefusedError,
 } from "./session/session-manager";
-import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionClaimHolder,
+	SessionLeaseUnavailableError,
+	setDefaultSessionStorage,
+} from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { sessionFactsReducer } from "./session/open-facts";
@@ -958,12 +963,20 @@ export class SessionResolutionError extends Error {
 	}
 }
 
-function exitForSessionResolutionError(error: SessionResolutionError): Promise<never> {
+function exitForSessionResolutionError(error: SessionResolutionError | SessionLeaseUnavailableError): Promise<never> {
 	process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
-	if (error.hint) {
+	if (error instanceof SessionResolutionError && error.hint) {
 		process.stderr.write(`${chalk.dim(error.hint)}\n`);
 	}
 	return postmortem.exitAfterCleanup(1);
+}
+
+/**
+ * A session the CLI refuses to resume: its ownership lease cannot be taken. Printed and ended as a
+ * {@link SessionResolutionError} is, from every startup step that can resume a session.
+ */
+function isResumeRefusal(error: unknown): error is SessionLeaseUnavailableError {
+	return error instanceof SessionLeaseUnavailableError;
 }
 
 function resolveForeignSessionSource(
@@ -2533,7 +2546,7 @@ export async function runRootCommand(
 				);
 			}
 		} catch (error: unknown) {
-			if (error instanceof SessionResolutionError) {
+			if (error instanceof SessionResolutionError || isResumeRefusal(error)) {
 				await exitForSessionResolutionError(error);
 			}
 			throw error;
@@ -2649,7 +2662,9 @@ export async function runRootCommand(
 			const replaced = sessionManager;
 			let pickedManager: SessionManager;
 			if (replaced !== undefined && replaced.getSessionFile() === chosen.path) {
-				pickedManager = await claimOpenedSession(replaced);
+				pickedManager = await claimOpenedSession(replaced).catch((error: unknown) =>
+					isResumeRefusal(error) ? exitForSessionResolutionError(error) : Promise.reject(error),
+				);
 			} else {
 				try {
 					pickedManager = await claimOpenedSession(
@@ -2662,7 +2677,9 @@ export async function runRootCommand(
 						),
 					);
 				} catch (error: unknown) {
-					if (error instanceof SessionResolutionError) await exitForSessionResolutionError(error);
+					if (error instanceof SessionResolutionError || isResumeRefusal(error)) {
+						await exitForSessionResolutionError(error);
+					}
 					throw error;
 				}
 				if (replaced && replaced !== pickedManager) await replaced.close();
@@ -3004,6 +3021,7 @@ export async function runRootCommand(
 			try {
 				createdSession = await createSession({ ...sessionOptions, ...startupContext });
 			} catch (error) {
+				if (isResumeRefusal(error)) await exitForSessionResolutionError(error);
 				if (!isInteractive || !autoResumed || !sessionManager || !(error instanceof SessionModelRestoreError)) {
 					throw error;
 				}

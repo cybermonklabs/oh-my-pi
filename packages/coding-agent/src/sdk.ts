@@ -2341,6 +2341,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Bind before the first write below: every write masks by this session's settings, with the
 	// secrets.yml of the agent dir the provider obfuscator reads.
 	sessionManager.setStoreMasking({ enabled: () => cfgSecretsMaskSessionStore.get(settings), agentDir });
+	// This manager now belongs to an agent loop, which will write its journal. The claim is taken here, before the
+	// first write below (workspace roots, interrupted-turn records) and before the registration, so the journal is
+	// known to be open in this process from the moment anything can see this agent: a roster scan must not offer a
+	// session running here as a revivable transcript, and a revive must not reopen it. A resumed pane nobody has
+	// typed into yet is as protected as a busy one. A resume whose ownership lease cannot be taken is refused here,
+	// with nothing written (SessionLeaseUnavailableError).
+	//
+	// A startup that fails from here on (the id collision below, an extension or model failure, a cancelled
+	// launch) has no loop to write anything, so the claim goes back, with that of a sibling a startup write moved
+	// the session to: left standing, it would outlive this call for the life of the process and divert the next
+	// resume of this very journal to a sibling file. A manager a running caller already owns keeps its claim.
+	startupCleanup.defer(sessionManager.claimForWriting());
 	const restrictToolNames = options.restrictToolNames === true;
 	// Load extensions. Four paths:
 	//   1. `preloadedExtensions` (CLI): caller already loaded — reuse the
@@ -5034,21 +5046,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				initialToolNames.push(name);
 			}
 		}
-
-		// This manager now belongs to a running agent loop, which will write its
-		// journal. The claim is taken here rather than at the first append, and
-		// before the registration below, so the journal is known to be open in
-		// this process from the moment anything can see this agent: a roster scan
-		// must not offer a session running here as a revivable transcript, and a
-		// revive must not reopen it. A resumed pane nobody has typed into yet is
-		// as protected as a busy one.
-		//
-		// A startup that fails from here on (the id collision below, an extension
-		// or model failure, a cancelled launch) has no loop to write anything, so
-		// the claim goes back: left standing, it would outlive this call for the
-		// life of the process and divert the next resume of this very journal to
-		// a sibling file. A manager a running caller already owns keeps its claim.
-		startupCleanup.defer(sessionManager.claimForWriting());
 
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in

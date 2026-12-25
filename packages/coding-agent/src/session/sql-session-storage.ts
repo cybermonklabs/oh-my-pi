@@ -34,6 +34,7 @@ import {
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
+	markUnleasedClaim,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
@@ -3427,6 +3428,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				release();
 				free();
 			};
+		// A claim whose SQLite lock could not be taken counts as held; its release is recorded with the reason, so a
+		// resume under it is refused (`markUnleasedClaim`).
+		const claimRelease = (claim: LeaseClaim, sessionId: string, release: () => void): (() => void) =>
+			claim.lock?.unleased ? markUnleasedClaim(release, sessionId, claim.lock.unleased.cause) : release;
 		// A claim holds the session's key exactly as given, as every write names it: the store keeps keys as given,
 		// so a relative key's session and the absolute key it resolves to are two sessions, and a claim of one must
 		// never fence the other's writes.
@@ -3438,7 +3443,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				free();
 				return null;
 			}
-			return withWriterSlot(free, releaser(claim, file, options?.onLost));
+			return claimRelease(claim, sessionId, withWriterSlot(free, releaser(claim, file, options?.onLost)));
 		};
 		this.acquireSessionClaim = async (sessionId, file, options) => {
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
@@ -3451,7 +3456,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				free();
 				return null;
 			}
-			return withWriterSlot(free, releaser(claim, file, options?.onLost));
+			return claimRelease(claim, sessionId, withWriterSlot(free, releaser(claim, file, options?.onLost)));
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
@@ -3897,6 +3902,12 @@ interface SqliteLock {
 	readonly key: string;
 	readonly lease: FileLockHandle;
 	holders: number;
+	/**
+	 * Why the OS lock could not be taken (it could not be probed, not held elsewhere), when it could not: the
+	 * claims under it count as held and guard nothing, and each release a store gives for one is recorded
+	 * with this reason (`markUnleasedClaim`), so a resume refuses to go on under it.
+	 */
+	readonly unleased?: { readonly cause: unknown };
 }
 
 /** SQLite claims' OS locks by database file and session id, shared by every store of this process. */
@@ -4572,15 +4583,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let lock = sqliteLocks.get(key);
 		if (!lock) {
 			let lease: FileLockHandle | null;
+			let unleased: { cause: unknown } | undefined;
 			try {
 				lease = tryAcquireSessionLease(key);
 			} catch (err) {
-				// As a file claim that cannot be probed: counts as held, guards nothing.
+				// As a file claim that cannot be probed: counts as held, guards nothing, and is recorded as such.
 				logger.debug("SqlSessionStorage could not take a session lock", { sessionId, error: toError(err).message });
 				lease = { release: () => {} };
+				unleased = { cause: err };
 			}
 			if (!lease) return null;
-			lock = { key, lease, holders: 0 };
+			lock = unleased ? { key, lease, holders: 0, unleased } : { key, lease, holders: 0 };
 			sqliteLocks.set(key, lock);
 		}
 		lock.holders++;

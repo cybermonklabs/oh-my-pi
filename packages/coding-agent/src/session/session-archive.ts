@@ -17,13 +17,22 @@
  * then artifact tree), which is also what the archive phase does in reverse,
  * so both hold `<agentDir>/gc.lock` while they do it.
  */
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { getAgentDir, getSessionsDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir, isEexist, isEnoent } from "@oh-my-pi/pi-utils";
 import { withGcLock } from "./gc-lock";
-import { sessionStagingPath } from "./session-storage";
+import {
+	FileSessionStorage,
+	SessionHeldElsewhereError,
+	SESSION_HEADER_PREFIX_BYTES,
+	sessionHeaderIdInPrefix,
+	sessionLeaseId,
+	sessionStagingPath,
+	unleasedClaimError,
+} from "./session-storage";
 
 /** Suffix `gc --archive` gives a transcript it has compressed. */
 export const ARCHIVED_SESSION_SUFFIX = ".jsonl.gz";
@@ -172,21 +181,42 @@ export async function inflateArchivedBytes(file: string): Promise<Uint8Array> {
  * disk then leaves the destination untouched instead of a zero-length
  * transcript — which is exactly what a hand-written `gunzip -c … > …`
  * produces. The temp file shares the destination's directory so the publish
- * is a rename, which the archive and the sessions tree being on different
- * filesystems would otherwise rule out.
+ * is a link, which the archive and the sessions tree being on different
+ * filesystems would otherwise rule out. The publish never replaces a file:
+ * a transcript another process started at the path while this one inflated
+ * (and holds the lease of) stays, and this rejects with `EEXIST`.
  */
 export async function inflateArchivedTranscript(source: string, destination: string): Promise<number> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	const tempPath = sessionStagingPath(destination);
+	let size: number;
 	try {
 		const handle = await fs.open(tempPath, "w");
 		await pipeline(Bun.file(source).stream(), createGunzip(), handle.createWriteStream());
-		const { size } = await fs.stat(tempPath);
-		await fs.rename(tempPath, destination);
-		return size;
+		({ size } = await fs.stat(tempPath));
 	} catch (error) {
 		await fs.rm(tempPath, { force: true });
 		throw archiveReadError(source, error);
+	}
+	try {
+		await publishWithoutReplacing(tempPath, destination);
+	} finally {
+		await fs.rm(tempPath, { force: true });
+	}
+	return size;
+}
+
+/**
+ * Put `file` at `destination` unless something is there already (`EEXIST`): a hard link, which the kernel refuses
+ * over an existing name, or, on a filesystem without hard links, an exclusive copy.
+ */
+async function publishWithoutReplacing(file: string, destination: string): Promise<void> {
+	try {
+		await fs.link(file, destination);
+	} catch (error) {
+		const code = error instanceof Error && "code" in error ? error.code : undefined;
+		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "ENOSYS") throw error;
+		await fs.copyFile(file, destination, fsConstants.COPYFILE_EXCL);
 	}
 }
 
@@ -286,6 +316,68 @@ async function archiveIsPrefixOfLive(archiveFile: string, sessionPath: string): 
 	}
 }
 
+/** Whether `error` is the abort a destroyed stream source raises (`AbortError` / `ABORT_ERR`). */
+function isAbortError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const code = "code" in error ? error.code : undefined;
+	return error.name === "AbortError" || code === "ABORT_ERR" || code === "ERR_STREAM_PREMATURE_CLOSE";
+}
+
+/**
+ * The session id this restore is about: the one the live path's name carries, else the one the archived transcript's
+ * own header names, so an archive whose name does not carry an id is covered too.
+ */
+async function archivedSessionId(archiveFile: string, sessionPath: string): Promise<string | undefined> {
+	const fromName = sessionLeaseId(sessionPath);
+	if (fromName !== undefined) return fromName;
+	// Inflate only the head of the transcript: enough for the header line, which holds the id. The head is kept
+	// outside the stream, so breaking out of the loop (which destroys the source and makes `pipeline` reject with
+	// an abort once there was more data) does not lose what was already read; a real read error leaves `head`
+	// empty, and an empty head parses to no id, so a restore with no readable id takes no lease.
+	let head = "";
+	try {
+		await pipeline(Bun.file(archiveFile).stream(), createGunzip(), async (source: NodeJS.ReadableStream) => {
+			for await (const chunk of source as AsyncIterable<Uint8Array>) {
+				head += new TextDecoder().decode(chunk);
+				// The id is in the header line, which a title slot may follow; no session's header needs more.
+				if (head.length >= SESSION_HEADER_PREFIX_BYTES || head.includes("\n")) break;
+			}
+		});
+	} catch (error) {
+		// An abort from breaking out of the stream is expected and leaves `head` intact; any other failure is read
+		// as no readable head.
+		if (!isAbortError(error)) head = "";
+	}
+	return sessionHeaderIdInPrefix(head);
+}
+
+/**
+ * Take the writer claim of the session this restore is about and hold it until `publish` has run, so the transcript
+ * is published and the archive dropped under the same lease the refusal checks. Nothing is touched unless the claim
+ * is this process's own: a claim the store refuses because another live process holds the session ends the restore
+ * ({@link SessionHeldElsewhereError}), since that process writes the live transcript and its artifacts, and a
+ * claim counted held without its lease ends it with the reason ({@link unleasedClaimError}). Only a session whose id
+ * cannot be read at all is restored without a lease to check, which no archive of this program's making is.
+ */
+async function underRestoreLease<T>(archiveFile: string, sessionPath: string, publish: () => Promise<T>): Promise<T> {
+	const sessionId = await archivedSessionId(archiveFile, sessionPath);
+	const release = sessionId ? new FileSessionStorage().claimSession(sessionId, sessionPath, { writer: true }) : null;
+	if (sessionId !== undefined && !release) {
+		throw new SessionHeldElsewhereError(
+			sessionId,
+			`another omp process holds it, and that process writes ${sessionPath} and its artifact tree. Close that ` +
+				`session, then open this one again.`,
+		);
+	}
+	try {
+		const refusal = release ? unleasedClaimError(release) : undefined;
+		if (refusal) throw refusal;
+		return await publish();
+	} finally {
+		release?.();
+	}
+}
+
 /**
  * Put an archived transcript back where it belongs, with its artifact tree,
  * and drop the archive copy so the session exists in exactly one place.
@@ -302,42 +394,54 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 				`Inflate it yourself with \`gunzip -c "${archiveFile}" > <file>.jsonl\`; omp does not move files outside its own storage.`,
 		);
 	}
-	const archiveArtifacts = archiveFile.slice(0, -ARCHIVED_SESSION_SUFFIX.length);
-	const liveArtifacts = sessionPath.slice(0, -SESSION_SUFFIX.length);
-	let bytes: number;
-	if (await pathExists(sessionPath)) {
-		// The transcript is already live. Either another process restored it
-		// while this one waited for the lock, or an earlier attempt moved the
-		// transcript and failed on its artifact tree. Finishing that attempt is
-		// the only way the tree comes home, so a retry resumes rather than
-		// refusing — for this session, carried on or not, never another.
-		if ((await pathExists(archiveFile)) && !(await archiveIsPrefixOfLive(archiveFile, sessionPath))) {
-			throw new Error(`Refusing to restore over a different session file: ${sessionPath}`);
+	// The whole publication runs under the session's own writer claim: a restore moves the transcript to its live
+	// path and drops the archive copy, so a lease this process cannot take refuses before any of that, and one it
+	// holds is not given up between the publication and the removal.
+	return await underRestoreLease(archiveFile, sessionPath, async () => {
+		const archiveArtifacts = archiveFile.slice(0, -ARCHIVED_SESSION_SUFFIX.length);
+		const liveArtifacts = sessionPath.slice(0, -SESSION_SUFFIX.length);
+		let bytes: number | undefined;
+		if (!(await pathExists(sessionPath))) {
+			try {
+				bytes = await inflateArchivedTranscript(archiveFile, sessionPath);
+			} catch (error) {
+				// A transcript appeared at the path while this one inflated (another process started a session there):
+				// it is judged below as one already live, and never replaced.
+				if (!isEexist(error)) throw error;
+			}
 		}
-		bytes = (await fs.stat(sessionPath)).size;
-	} else {
-		bytes = await inflateArchivedTranscript(archiveFile, sessionPath);
-	}
+		if (bytes === undefined) {
+			// The transcript is already live. Either another process restored it
+			// while this one waited for the lock, or an earlier attempt moved the
+			// transcript and failed on its artifact tree. Finishing that attempt is
+			// the only way the tree comes home, so a retry resumes rather than
+			// refusing — for this session, carried on or not, never another.
+			if ((await pathExists(archiveFile)) && !(await archiveIsPrefixOfLive(archiveFile, sessionPath))) {
+				throw new Error(`Refusing to restore over a different session file: ${sessionPath}`);
+			}
+			bytes = (await fs.stat(sessionPath)).size;
+		}
 
-	const notRestored: string[] = [];
-	const hasArtifacts = await pathExists(archiveArtifacts);
-	let artifactsRestored = !hasArtifacts && (await pathExists(liveArtifacts));
-	if (hasArtifacts) {
-		try {
-			await copyTreeDereferenced(archiveArtifacts, liveArtifacts);
-			artifactsRestored = true;
-		} catch (error) {
-			notRestored.push(
-				`the artifact tree (subagent transcripts, tool output) at ${archiveArtifacts}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
+		const notRestored: string[] = [];
+		const hasArtifacts = await pathExists(archiveArtifacts);
+		let artifactsRestored = !hasArtifacts && (await pathExists(liveArtifacts));
+		if (hasArtifacts) {
+			try {
+				await copyTreeDereferenced(archiveArtifacts, liveArtifacts);
+				artifactsRestored = true;
+			} catch (error) {
+				notRestored.push(
+					`the artifact tree (subagent transcripts, tool output) at ${archiveArtifacts}: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+			}
 		}
-	}
-	// Keep the archive when its artifacts did not come with it, so the next
-	// attempt still has both halves to work from.
-	if (artifactsRestored || !hasArtifacts) await fs.rm(archiveFile, { force: true });
-	return { sessionPath, archivePath: archiveFile, bytes, artifactsRestored, notRestored };
+		// Keep the archive when its artifacts did not come with it, so the next
+		// attempt still has both halves to work from.
+		if (artifactsRestored || !hasArtifacts) await fs.rm(archiveFile, { force: true });
+		return { sessionPath, archivePath: archiveFile, bytes, artifactsRestored, notRestored };
+	});
 }
 
 /**
