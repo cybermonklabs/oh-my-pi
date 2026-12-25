@@ -26,6 +26,7 @@
 import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type {
 	AsyncJob,
+	AsyncJobBackgroundOptions,
 	AsyncJobDeliverySink,
 	AsyncJobDeliveryState,
 	AsyncJobDetails,
@@ -325,6 +326,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		const wireOptions: WireRegisterOptions = {
 			id: options?.id,
 			ownerId: options?.ownerId,
+			messageFailureOwners: options?.messageFailureOwners,
 			agentId: options?.agentId,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
@@ -377,8 +379,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#rows(this.#remote.callSync("getAllJobs", filter));
 	}
 
-	backgroundJob(jobId: string): boolean {
-		return this.#remote.callSync("backgroundJob", jobId);
+	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean {
+		return this.#remote.callSync("backgroundJob", jobId, options);
 	}
 
 	/**

@@ -16,7 +16,7 @@ import {
 } from "@oh-my-pi/pi-tui/render/render-utils";
 import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
-import { raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import { createJobCompletion, raceJobSettlement, resolveAutoBackgroundWaitMs, ToolCallBackgrounder } from "../async";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
@@ -550,6 +550,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			throw new ToolError(`Validation failed for tool "eval": ${validated.summary}`);
 		}
 		params = validated;
+		const callSessionId = this.session?.getSessionId?.() ?? undefined;
 
 		const shadowCell = this.#shadowCells.get(_toolCallId);
 		this.#shadowCells.delete(_toolCallId);
@@ -673,7 +674,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let latestText = notice ?? "";
 		let latestDetails: EvalToolDetails | undefined;
 		let backgrounded = startBackgrounded;
-		const completion = Promise.withResolvers<ManagedEvalJobCompletion>();
+		const completion = createJobCompletion<ManagedEvalJobCompletion>();
 
 		const jobId = autoBgManager.register(
 			"eval",
@@ -760,11 +761,26 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		// The job was registered as foreground-backed: hidden from listings and
 		// delivery-suppressed until backgroundJob() promotes it, so a cell
 		// finishing within the wait never surfaces as a background job.
+		const backgrounder =
+			languages.length === 1 && languages[0] === "python" ? ToolCallBackgrounder.get(session) : undefined;
 		const waitResult = await raceJobSettlement(
 			completion.promise,
 			autoBackgroundWaitMs,
 			signal,
 			ctx?.toolCall?.steeringSignal,
+			backgrounder
+				? {
+						backgrounder,
+						sessionId: callSessionId,
+						toolCallId: _toolCallId,
+						manager: autoBgManager,
+						jobId,
+						canPromote: () => !completion.settled && !sessionAbortController.signal.aborted,
+						onBackground: () => {
+							backgrounded = true;
+						},
+					}
+				: undefined,
 		);
 		if (waitResult.kind === "completed") {
 			autoBgManager.releaseForegroundJob(jobId);
@@ -781,8 +797,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			autoBgManager.releaseForegroundJob(jobId);
 			throw new ToolAbortError(latestText || "Eval cell aborted");
 		}
-		backgrounded = true;
-		autoBgManager.backgroundJob(jobId);
+		if (waitResult.kind !== "promoted") {
+			backgrounded = true;
+			autoBgManager.backgroundJob(jobId);
+		}
 		// "steer": a queued user/peer message arrived mid-wait — background the
 		// cell (it keeps running) so the message injects promptly.
 		const steerNotice =

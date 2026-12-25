@@ -899,6 +899,7 @@ export class ExtensionRunner {
 		private readonly agent: ExtensionAgentIdentity = TOP_LEVEL_AGENT,
 		/** Builds `ctx.annotations`; supplied by the host that wires the bundled `/annotate` command. */
 		createAnnotations?: ExtensionAnnotationsFactory,
+		private readonly promoteToolCall?: (sessionId: string, toolCallId: string) => string | undefined,
 	) {
 		this.#uiContext = noOpUIContext;
 		this.#getMemoryFn = getMemory;
@@ -1913,6 +1914,7 @@ export class ExtensionRunner {
 			void this.runtime.sendUserMessage(text, options);
 		};
 		const getSessionModes = () => this.#sessionModes;
+		const sessionId = this.promoteToolCall ? this.sessionManager.getSessionId() : undefined;
 		const runner = this;
 		return {
 			ui: this.#uiForCall(delegation?.toolCallId, delegation?.context?.toolCall?.execution),
@@ -1920,6 +1922,8 @@ export class ExtensionRunner {
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#getAsyncJobSnapshotFn(),
+			backgroundToolCall: toolCallId =>
+				sessionId === undefined ? undefined : this.promoteToolCall?.(sessionId, toolCallId),
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,

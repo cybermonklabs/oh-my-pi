@@ -1,4 +1,5 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
+import { raceJobSettlement, ToolCallBackgrounder } from "../../src/async/auto-background";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJobManagerApi,
@@ -263,6 +264,36 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			);
 		case "registerJob":
 			return registerJob(manager(args[0]), String(args[1]), jobOptions(args[2]));
+		case "backgroundToolCall": {
+			const jobs = manager(args[0]);
+			const jobId = String(args[1]);
+			const sessionId = "Worker";
+			const toolCallId = "fixture-call";
+			const backgrounder = new ToolCallBackgrounder({
+				cwd: process.cwd(),
+				hasUI: false,
+				settings: Settings.isolated(),
+				getSessionFile: () => null,
+				getSessionId: () => sessionId,
+				getSessionSpawns: () => null,
+			});
+			const abort = new AbortController();
+			const wait = raceJobSettlement(body(jobId).finish.promise, 30_000, abort.signal, undefined, {
+				backgrounder,
+				sessionId,
+				toolCallId,
+				manager: jobs,
+				jobId,
+				canPromote: () => true,
+				onBackground: () => {},
+			});
+			try {
+				return backgrounder.backgroundToolCall(sessionId, toolCallId);
+			} finally {
+				abort.abort();
+				await wait;
+			}
+		}
 		case "appendHeld":
 			body(args[0]).tapRef?.deref()?.append(String(args[1]));
 			return true;

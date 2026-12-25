@@ -499,16 +499,32 @@ async function readPersistedAgentHistory(
 }
 
 /**
- * Nested-repo patch files the isolation runner wrote beside a transcript,
- * picked out of the directory listing the scan already holds:
- * `<id>.nested-<n>-<path>.patch`, in capture order.
+ * Names of the nested-repo patch files the isolation runner wrote beside
+ * transcripts (`<id>.nested-<n>-<path>.patch`), by the stem of the transcript
+ * each belongs to, in listing order. Picked out of the directory listing the
+ * scan already holds, once per directory rather than once per transcript.
  */
-function nestedPatchFilesFor(dir: string, transcriptName: string, entries: readonly fs.Dirent[]): string[] {
-	const prefix = `${transcriptName.slice(0, -".jsonl".length)}.nested-`;
-	return entries
-		.filter(entry => entry.isFile() && entry.name.startsWith(prefix) && entry.name.endsWith(".patch"))
-		.map(entry => entry.name)
-		.sort((a, b) => Number.parseInt(a.slice(prefix.length), 10) - Number.parseInt(b.slice(prefix.length), 10))
+function nestedPatchNamesByStem(entries: readonly fs.Dirent[]): Map<string, string[]> {
+	const byStem = new Map<string, string[]>();
+	for (const entry of entries) {
+		const name = entry.name;
+		if (!name.endsWith(".patch") || !name.includes(".nested-") || !entry.isFile()) continue;
+		// A stem can itself hold ".nested-": the name belongs to every stem it starts with that way.
+		for (let at = name.indexOf(".nested-"); at !== -1; at = name.indexOf(".nested-", at + 1)) {
+			const stem = name.slice(0, at);
+			const names = byStem.get(stem);
+			if (names) names.push(name);
+			else byStem.set(stem, [name]);
+		}
+	}
+	return byStem;
+}
+
+/** The nested-repo patch files of the transcript `<stem>.jsonl` in `dir`, in capture order. */
+function nestedPatchFiles(dir: string, stem: string, byStem: ReadonlyMap<string, readonly string[]>): string[] {
+	const start = `${stem}.nested-`.length;
+	return [...(byStem.get(stem) ?? [])]
+		.sort((a, b) => Number.parseInt(a.slice(start), 10) - Number.parseInt(b.slice(start), 10))
 		.map(name => path.join(dir, name));
 }
 
@@ -528,6 +544,103 @@ async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
 		if (code === "ENOENT" || code === "ENOTDIR") return [];
 		throw error;
 	}
+}
+
+function peerJournalId(name: string): string | undefined {
+	if (
+		path.basename(name) !== name ||
+		!name.endsWith(".jsonl") ||
+		name.includes(".bak") ||
+		isAdvisorTranscriptName(name)
+	) {
+		return undefined;
+	}
+	return name.slice(0, -".jsonl".length);
+}
+
+export function samePersistedPeer(
+	firstId: string,
+	secondId: string,
+	firstJournal: string | null,
+	secondJournal: string | null,
+): boolean {
+	return (
+		firstId === secondId ||
+		(firstJournal !== null && secondJournal !== null && isSameJournalFile(firstJournal, secondJournal))
+	);
+}
+
+async function namedJournalEntries(root: string, name: string): Promise<string[]> {
+	const candidates: string[] = [];
+	const directories = [root];
+	while (directories.length > 0) {
+		const dir = directories.pop()!;
+		const entries = await localDirEntries(dir);
+		const stems = new Set<string>();
+		for (const entry of entries) {
+			if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+			const stem = peerJournalId(entry.name);
+			if (stem === undefined) continue;
+			stems.add(stem);
+			if (stem === name) candidates.push(path.join(dir, entry.name));
+		}
+		// The roster follows directories belonging to an actual child journal.
+		for (const entry of entries) {
+			if (entry.isDirectory() && stems.has(entry.name)) directories.push(path.join(dir, entry.name));
+		}
+	}
+	return candidates;
+}
+
+export type PersistedJournalAliasMatch = (journal: string) => Promise<boolean>;
+
+async function localArtifactRoot(hint: string): Promise<string> {
+	let journal = path.resolve(hint);
+	for (;;) {
+		const parent = path.resolve(`${path.dirname(journal)}.jsonl`);
+		if (parent === journal) break;
+		try {
+			if (!(await fs.promises.stat(parent)).isFile()) break;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") break;
+			throw error;
+		}
+		journal = parent;
+	}
+	return journal.slice(0, -".jsonl".length);
+}
+
+/** Probe possible aliases without waiting for roster discovery to bind the name. */
+export function persistedJournalAliasMatcher(
+	hint: string,
+	name: string,
+	lookupRoot?: () => Promise<string | undefined>,
+): PersistedJournalAliasMatch | undefined {
+	const filename = `${name}.jsonl`;
+	if (!hint.endsWith(".jsonl") || peerJournalId(filename) !== name) return undefined;
+	let root: Promise<string> | undefined;
+	let candidates: Promise<string[]> | undefined;
+	return async journal => {
+		const file = path.resolve(journal);
+		const sameName = path.basename(file) === filename;
+		const onDisk = fs.existsSync(file);
+		if (!sameName && !onDisk) return false;
+		// Roster discovery cannot bind a different-name copy of a locally held journal to its live writer.
+		if (lookupRoot && !sameName && sessionJournalLiveness(file) === "copy") return false;
+		// Indexed roots can still contain materialized journals with physical aliases.
+		root ??= lookupRoot
+			? lookupRoot().then(stored =>
+					stored ? path.resolve(stored).slice(0, -".jsonl".length) : localArtifactRoot(hint),
+				)
+			: localArtifactRoot(hint);
+		const artifactRoot = await root;
+		if (sameName && file.startsWith(`${artifactRoot}${path.sep}`)) return true;
+		if (!onDisk) return false;
+		if (isSameJournalFile(path.join(artifactRoot, filename), file)) return true;
+		candidates ??= namedJournalEntries(artifactRoot, name);
+		return (await candidates).some(entry => isSameJournalFile(entry, file));
+	};
 }
 
 /**
@@ -1633,13 +1746,10 @@ export async function registerRestoreTranscript(
 		if (!replaceableParkedRef(existing, rootSessionFile)) return unavailable();
 	}
 	const dir = path.dirname(sessionFile);
-	const localEntries = await localDirEntries(dir);
+	const patchNames = nestedPatchNamesByStem(await localDirEntries(dir));
+	const stem = path.basename(sessionFile).slice(0, -".jsonl".length);
 	const [metadata, rootId] = await Promise.all([
-		readPersistedAgentMetadata(
-			sessionFile,
-			nestedPatchFilesFor(dir, path.basename(sessionFile), localEntries),
-			storage,
-		),
+		readPersistedAgentMetadata(sessionFile, nestedPatchFiles(dir, stem, patchNames), storage),
 		rootSessionId(),
 	]);
 	if (metadata.incomplete || (await transcriptTombstoned(sessionFile))) return unavailable();
@@ -1843,8 +1953,8 @@ async function registerPersistedSubagentsFromDir(
 	// storage; a fault reading it propagates the same way. Listed only once
 	// this scan registers a transcript from here: an awaited listing is an
 	// event-loop turn, and a rescan of a tree whose refs are registered needs none.
-	let localEntries: Promise<fs.Dirent[]> | undefined;
-	const readLocalEntries = () => (localEntries ??= localDirEntries(dir));
+	let localPatchNames: Promise<Map<string, string[]>> | undefined;
+	const readNestedPatchNames = () => (localPatchNames ??= localDirEntries(dir).then(nestedPatchNamesByStem));
 	if (!shouldContinue() || (names.length === 0 && !directorySnapshot)) return;
 	const dirs = storage.listDirsSync(dir, directorySnapshot);
 	if (names.length === 0) return;
@@ -1897,10 +2007,8 @@ async function registerPersistedSubagentsFromDir(
 		sessionFile: string,
 		liveness: LiveJournalHolder,
 	): Promise<void> => {
-		// Advisor transcripts are observability-only and never peers, so a
-		// live one is simply not listed.
-		if (isAdvisorTranscriptName(entryName)) return;
-		const liveId = entryName.slice(0, -".jsonl".length);
+		const liveId = peerJournalId(entryName);
+		if (liveId === undefined) return;
 		let live: AgentRef | undefined;
 		if (liveness === "here") {
 			for (const ref of registry.list()) {
@@ -2116,7 +2224,7 @@ async function registerPersistedSubagentsFromDir(
 			const tombstoned = await transcriptTombstoned(sessionFile);
 			if (!shouldContinue()) return;
 			const [metadata, rootId] = await Promise.all([
-				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await readLocalEntries()), storage),
+				readPersistedAgentMetadata(sessionFile, nestedPatchFiles(dir, fsId, await readNestedPatchNames()), storage),
 				rootSessionId(),
 			]);
 			clock.lastYield = performance.now();

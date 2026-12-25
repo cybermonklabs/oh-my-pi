@@ -3382,6 +3382,7 @@ async function relayWakeTurnOutput(args: {
 	finalizeError: unknown;
 	/** Waker already receiving this turn's outcome as an async job delivery. */
 	jobOwnerId: string | undefined;
+	deferReply: (reply: Promise<void>) => void;
 }): Promise<void> {
 	const bus = IrcBus.global();
 	const sources = wakeSources(args.records, args.id);
@@ -3390,25 +3391,37 @@ async function relayWakeTurnOutput(args: {
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
 		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
-		// A completed turn's answer would duplicate what the agent already sent
-		// this waker, so dedup stays. A failed/cancelled turn is a distinct
-		// lifecycle fact: `sentSince` cannot tell "already answered you" from
-		// "pinged you 'on it'", and suppressing the failure notice on a mere ping
-		// strands the waker exactly as before — one message later. So the failure
-		// lane always notifies, flavoured to acknowledge the earlier message.
 		if (alreadyMessaged && !failed) continue;
-		const body = buildWakeRelayBody({ ...args, alreadyMessaged });
+		const pending = bus.pendingReplyDeliveries(args.id, source.from, args.turnStartTime);
+		const body = buildWakeRelayBody({ ...args, alreadyMessaged, messagePending: failed && pending.length > 0 });
 		if (!body) continue;
-		const receipt = await bus.send({
-			from: args.id,
-			to: source.from,
-			body,
-			replyTo: source.messageId,
-			wakeRelay: true,
-		});
-		if (receipt.outcome === "failed") {
-			logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
+		const send = async (sequence?: number): Promise<void> => {
+			const receipt = await bus.send({
+				from: args.id,
+				to: source.from,
+				body,
+				replyTo: source.messageId,
+				wakeRelay: true,
+				sequence,
+			});
+			if (receipt.outcome === "failed") {
+				logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
+			}
+		};
+		if (failed || pending.length === 0) {
+			await send();
+			continue;
 		}
+		const fallback = Promise.all(pending)
+			.then(async () => {
+				if (!bus.sentSince(args.id, source.from, args.turnStartTime)) await send(sequence);
+			})
+			.catch(error => {
+				logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
+			});
+		// Keep reply waits open between the explicit send settling and the fallback's receipt.
+		const sequence = bus.trackQueuedSend(args.id, [source.from], fallback, { wakeRelay: true });
+		args.deferReply(fallback);
 	}
 }
 
@@ -3442,6 +3455,7 @@ export function buildWakeRelayBody(args: {
 	abortReason: string | undefined;
 	finalizeError: unknown;
 	alreadyMessaged: boolean;
+	messagePending?: boolean;
 }): string {
 	const transcript = `See history://${args.id} for details.`;
 	// Computed once, above the completed/failed split: a turn that yielded an
@@ -3460,9 +3474,11 @@ export function buildWakeRelayBody(args: {
 		if (summary) {
 			return `${headline} A result was recorded before the turn ended:\n\n${summary}\n\n${transcript}`;
 		}
-		const context = args.alreadyMessaged
-			? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
-			: "No answer was produced.";
+		const context = args.messagePending
+			? "A message from this turn is still queued."
+			: args.alreadyMessaged
+				? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
+				: "No answer was produced.";
 		return `${headline} ${context} ${transcript}`;
 	}
 
@@ -3473,6 +3489,9 @@ export function buildWakeRelayBody(args: {
 	if (args.finalizeError) {
 		const message = args.finalizeError instanceof Error ? args.finalizeError.message : String(args.finalizeError);
 		return `Wake turn failed to finalize: ${message}. No answer was produced. ${transcript}`;
+	}
+	if (args.messagePending) {
+		return `Wake turn completed; ${args.id} queued a message during this turn. ${transcript}`;
 	}
 	if (args.alreadyMessaged) {
 		return `Wake turn completed; ${args.id} sent a message during this turn. ${transcript}`;
@@ -3796,10 +3815,12 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						turnText,
 						abortReason,
 						alreadyMessaged: IrcBus.global().sentSince(id, wakeJob.ownerId, turnStartTime),
+						messagePending: IrcBus.global().pendingReplyDeliveries(id, wakeJob.ownerId, turnStartTime).length > 0,
 					});
 					if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
 					else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
 				}
+				const deferredReplies: Promise<void>[] = [];
 				// Unconditional: a failed, cancelled, empty, or even un-finalized
 				// wake turn must still tell whoever woke it, or a `send await:true`
 				// waiter mistakes a dead peer for a healthy-but-silent one.
@@ -3816,6 +3837,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						abortReason,
 						finalizeError,
 						jobOwnerId: wakeJob?.ownerId,
+						deferReply: reply => {
+							deferredReplies.push(reply);
+						},
 					});
 				} catch (relayError) {
 					logger.warn("IRC wake-turn relay threw", {
@@ -3823,8 +3847,21 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						error: relayError instanceof Error ? relayError.message : String(relayError),
 					});
 				} finally {
-					releaseSentMarks();
-					relay.resolve();
+					const finishRelay = () => {
+						try {
+							releaseSentMarks();
+						} finally {
+							relay.resolve();
+						}
+					};
+					if (deferredReplies.length === 0) finishRelay();
+					else {
+						void Promise.allSettled(deferredReplies)
+							.then(finishRelay)
+							.catch(error =>
+								logger.warn("IRC wake-turn send marks release failed", { id, error: String(error) }),
+							);
+					}
 				}
 			}
 		};

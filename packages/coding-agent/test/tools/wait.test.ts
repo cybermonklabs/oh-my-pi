@@ -14,6 +14,7 @@ import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 
 function session(manager?: AsyncJobManager, agentId = "Main", launch = false): ToolSession {
@@ -668,6 +669,52 @@ describe("wait", () => {
 			expect(result.details?.waited).toMatchObject([{ from: "Main", body: "heliotrope" }]);
 			// The answer settled the question: nothing is owed any more.
 			expect(await idleText(childWait())).toContain("no agent you messaged this run owes a reply");
+		});
+
+		test.each([false, true])("keeps an accepted reply pending across idle (failed: %p)", async failed => {
+			const { registry, main } = registerParentAndChild();
+			const manager = new AsyncJobManager({});
+			const bus = IrcBus.global();
+			await ask();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const original = bus.send.bind(bus);
+			const spy = vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+				entered.resolve();
+				await release.promise;
+				if (failed) throw new Error("reply hand-off failed");
+				return original(...args);
+			});
+			const abort = new AbortController();
+			const wait = () => new WaitTool(session(manager, "Child")).execute("held-reply", {}, abort.signal);
+			let waiting = failed ? undefined : wait();
+			try {
+				const write = new WriteTool({ ...session(manager), getSessionFile: () => null });
+				await write.execute("queued-reply", { path: "agent://Child", content: "heliotrope" });
+				await entered.promise;
+				main.endTurn();
+				registry.setStatus("Main", "idle");
+				waiting ??= wait();
+				expect(await stillPending(waiting)).toBe(true);
+				release.resolve();
+				await manager.waitForAll();
+				const checkpoint = Promise.withResolvers<"blocked">();
+				setImmediate(() => checkpoint.resolve("blocked"));
+				const result = await Promise.race([waiting, checkpoint.promise]);
+				if (result === "blocked") throw new Error("Reply wait remained pending after the job settled");
+				if (failed) {
+					expect(result.details).toEqual({ op: "wait", jobs: [] });
+					expect(result.useless).toBeUndefined();
+				} else {
+					expect(result.details?.waited).toMatchObject([{ from: "Main", body: "heliotrope" }]);
+				}
+			} finally {
+				release.resolve();
+				abort.abort();
+				await waiting;
+				await manager.dispose();
+				spy.mockRestore();
+			}
 		});
 
 		test("blocks for a second question asked in the same millisecond its first was answered", async () => {

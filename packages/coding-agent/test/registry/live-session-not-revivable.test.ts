@@ -1,12 +1,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
-import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
+import { enqueueSend, executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import {
@@ -28,6 +29,7 @@ import {
 	setRosterLookupWaitForTests,
 	waitForPersistedRosterRefresh,
 } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -39,9 +41,12 @@ import {
 	sessionJournalLiveness,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
+import { SQL } from "bun";
 
 /**
  * A session that only records what was delivered to it: these tests are about
@@ -404,6 +409,217 @@ describe("a session this process is running is not a revivable transcript", () =
 		// A transcript nothing here writes is still restored as a revivable peer.
 		expect(registry.get("Parked")).toMatchObject({ status: "parked", session: null, sessionFile: tree.parkedFile });
 	});
+
+	it.each(["root", "nested", "held root storage"])(
+		"orders a differently named hard-link journal alias (%s)",
+		async placement => {
+			using tempDir = TempDir.createSync("@omp-live-session-hard-link-");
+			const tree = await buildTree(tempDir);
+			const live = await runLaneHere(tree.laneFile);
+			const unrelated = makeFakeSession();
+			const aliasDir = path.join(tree.dir, "root", ...(placement === "nested" ? ["Parked"] : []));
+			fs.mkdirSync(aliasDir, { recursive: true });
+			const aliasFile = path.join(aliasDir, "JournalLink.jsonl");
+			const unrelatedFile = path.join(tree.dir, "Unrelated.jsonl");
+			fs.linkSync(tree.laneFile, aliasFile);
+			fs.copyFileSync(tree.laneFile, unrelatedFile);
+			expect(sessionJournalLiveness(aliasFile)).toBe("here");
+			registry.register({ id: "Sender", displayName: "Sender", kind: "sub", session: null });
+			registry.register({
+				id: "Unrelated",
+				displayName: "Unrelated",
+				kind: "sub",
+				session: unrelated.session,
+				sessionFile: unrelatedFile,
+			});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const storage = new FileSessionStorage();
+			const owner = await SessionManager.open(tree.rootFile, tree.dir, storage, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			openManagers.push(owner);
+			const discover = ensurePersistedRoster;
+			const scan =
+				placement !== "held root storage"
+					? spyOn(persistedAgents, "ensurePersistedRoster").mockImplementation(async (...args) => {
+							entered.resolve();
+							await release.promise;
+							return discover(...args);
+						})
+					: undefined;
+			if (placement === "held root storage") {
+				const exists = storage.exists.bind(storage);
+				storage.exists = async file => {
+					if (file === `${tree.dir}.jsonl`) {
+						entered.resolve();
+						await release.promise;
+					}
+					return exists(file);
+				};
+			}
+			const jobs = new AsyncJobManager({});
+			const write = new WriteTool({
+				cwd: tree.dir,
+				hasUI: false,
+				settings: Settings.isolated(),
+				taskDepth: 1,
+				agentRegistry: registry,
+				asyncJobManager: jobs,
+				getAgentId: () => "Sender",
+				getSessionFile: () => tree.rootFile,
+				sessionManager: owner,
+				getSessionSpawns: () => null,
+			});
+			const submit = async (target: string, body: string) => {
+				const result = await write.execute(`message-${target}`, { path: `agent://${target}`, content: body });
+				const id = result.details?.message?.jobId;
+				const job = id === undefined ? undefined : jobs.getJob(id);
+				if (!job) throw new Error(`Missing accepted job for ${target}`);
+				return job;
+			};
+			try {
+				await submit("JournalLink", "first");
+				await entered.promise;
+				expect(registry.get("JournalLink")).toBeUndefined();
+				await submit(MAIN_AGENT_ID, "second");
+				const other = await submit("Unrelated", "independent");
+				await withTimeout(other.promise, 1_000, "Unrelated delivery did not settle during the roster hold");
+				expect(unrelated.delivered.map(message => message.body)).toEqual(["independent"]);
+				expect(live.delivered).toEqual([]);
+			} finally {
+				release.resolve();
+				await jobs.waitForAll();
+				await jobs.dispose();
+				scan?.mockRestore();
+			}
+			expect(registry.get("JournalLink")?.id).toBe(MAIN_AGENT_ID);
+			expect(live.delivered.map(message => message.body)).toEqual(["first", "second"]);
+		},
+	);
+
+	it.each(["basename", "hard link", "hard link with held storage"] as const)(
+		"orders a journal alias under an indexed-only root (%s)",
+		async naming => {
+			using tempDir = TempDir.createSync("@omp-virtual-message-root-");
+			const source = await buildTree(tempDir);
+			const rootFile = tempDir.join("virtual", "root.jsonl");
+			const senderFile = tempDir.join("virtual", "root", "Sender.jsonl");
+			const otherFile = tempDir.join("virtual", "root", "Other.jsonl");
+			const alias = naming === "basename" ? "Lane" : "JournalLink";
+			const journalFile = tempDir.join("virtual", "root", "Lane.jsonl");
+			const aliasFile = tempDir.join("virtual", "root", `${alias}.jsonl`);
+			const client = new SQL("sqlite::memory:");
+			const storage = await SqlSessionStorage.create({ client });
+			const jobs = new AsyncJobManager({});
+			const entered = Promise.withResolvers<void>();
+			const lookupEntered = Promise.withResolvers<void>();
+			const releaseLookup = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const discover = ensurePersistedRoster;
+			const scan = spyOn(persistedAgents, "ensurePersistedRoster").mockImplementation(async (...args) => {
+				entered.resolve();
+				await release.promise;
+				return discover(...args);
+			});
+			const compared = Promise.withResolvers<boolean>();
+			const matchAlias = persistedAgents.persistedJournalAliasMatcher;
+			const matcher = spyOn(persistedAgents, "persistedJournalAliasMatcher").mockImplementation((...args) => {
+				const match = matchAlias(...args);
+				if (!match) return undefined;
+				return async journal => {
+					const matches = await match(journal);
+					if (journal === journalFile) compared.resolve(matches);
+					return matches;
+				};
+			});
+			const live = makeFakeSession();
+			const other = makeFakeSession();
+			registry.register({
+				id: "Sender",
+				displayName: "Sender",
+				kind: "sub",
+				session: null,
+				sessionFile: senderFile,
+			});
+			registry.register({
+				id: MAIN_AGENT_ID,
+				displayName: "Canonical",
+				kind: "main",
+				session: live.session,
+				sessionFile: journalFile,
+			});
+			registry.register({
+				id: "Other",
+				displayName: "Other",
+				kind: "sub",
+				session: other.session,
+				sessionFile: otherFile,
+			});
+			const deps = { registry, senderId: "Sender", sessionFileHint: senderFile, storage };
+			const submit = (to: string, message: string) => {
+				const result = enqueueSend(jobs, deps, { to, message });
+				const id = result.details?.jobId;
+				const job = id === undefined ? undefined : jobs.getJob(id);
+				if (!job) throw new Error(`Missing accepted job for ${to}`);
+				return job;
+			};
+			let liveWriter: SessionManager | undefined;
+			try {
+				await storage.writeText(rootFile, await Bun.file(source.rootFile).text());
+				await storage.writeText(senderFile, await Bun.file(source.parkedFile).text());
+				const transcript = await Bun.file(source.laneFile).text();
+				await storage.writeText(aliasFile, transcript);
+				await Bun.write(journalFile, transcript);
+				if (aliasFile !== journalFile) fs.linkSync(journalFile, aliasFile);
+				liveWriter = await SessionManager.open(journalFile, path.dirname(journalFile), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+					throwIfMissing: true,
+				});
+				liveWriter.claimForWriting();
+				expect(sessionJournalLiveness(aliasFile)).toBe("here");
+				expect(await storage.exists(rootFile)).toBe(true);
+				expect(fs.existsSync(rootFile)).toBe(false);
+				if (naming === "hard link with held storage") {
+					fs.copyFileSync(journalFile, otherFile);
+					expect(sessionJournalLiveness(otherFile)).toBe("copy");
+					const exists = storage.exists.bind(storage);
+					storage.exists = async file => {
+						if (file === rootFile) {
+							lookupEntered.resolve();
+							await releaseLookup.promise;
+						}
+						return exists(file);
+					};
+				}
+				submit(alias, "first");
+				await entered.promise;
+				expect(registry.get(alias)).toBeUndefined();
+				submit(MAIN_AGENT_ID, "second");
+				if (naming === "hard link with held storage") {
+					await withTimeout(lookupEntered.promise, 1_000, "The candidate alias did not query the stored root");
+				}
+				await withTimeout(submit("Other", "independent").promise, 1_000, "Unrelated message did not settle");
+				expect(other.delivered.map(message => message.body)).toEqual(["independent"]);
+				releaseLookup.resolve();
+				expect(await withTimeout(compared.promise, 1_000, "The canonical journal was never compared")).toBe(true);
+				expect(live.delivered).toEqual([]);
+			} finally {
+				releaseLookup.resolve();
+				release.resolve();
+				await jobs.waitForAll();
+				await jobs.dispose();
+				scan.mockRestore();
+				matcher.mockRestore();
+				await liveWriter?.close();
+				await storage.drain();
+				await client.end();
+			}
+			expect(registry.get(alias)?.id).toBe(MAIN_AGENT_ID);
+			expect(live.delivered.map(message => message.body)).toEqual(["first", "second"]);
+		},
+	);
 
 	it("resolves the running session's transcript name to it for messages, hub focus and task resume", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-name-");

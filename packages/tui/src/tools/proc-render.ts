@@ -76,6 +76,7 @@ export function renderAgentWrite(
 		const error = result?.isError || (failed > 0 && delivered === 0);
 		const meta: string[] = [];
 		if (recipient === "all") meta.push("broadcast");
+		if (details?.jobId) meta.push("queued");
 		if (receipts.length === 1) meta.push(theme.fg(receiptColor(receipts[0]!.outcome), receipts[0]!.outcome));
 		else if (receipts.length > 1) {
 			if (delivered) meta.push(theme.fg("success", `${delivered} delivered`));
@@ -337,6 +338,7 @@ export function describeAgentWrite(
 	const failed = receipts.length - delivered;
 	const meta: TspSpan[] = [];
 	if (recipient === "all") meta.push(span("broadcast", "muted"));
+	if (details?.jobId) meta.push(span("queued", "muted"));
 	if (receipts.length === 1) meta.push(span(receipts[0]!.outcome, RECEIPT_TONE[receipts[0]!.outcome]));
 	else if (receipts.length > 1) {
 		if (delivered) meta.push(span(`${delivered} delivered`, "success"));

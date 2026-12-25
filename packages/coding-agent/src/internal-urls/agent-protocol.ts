@@ -32,7 +32,7 @@ import {
 	sessionFileBelongsToRoot,
 	settledRosterRevision,
 } from "../registry/persisted-agents";
-import { executeSend, isIrcEnabled } from "../irc/messaging";
+import { enqueueSend, executeSend, isIrcEnabled } from "../irc/messaging";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
@@ -197,10 +197,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), storage: sessionTreeStorage(session) },
-			{ to, message: content, progress },
-		);
+		const deps = {
+			registry,
+			senderId,
+			sessionFileHint: session.getSessionFile?.(),
+			storage: sessionTreeStorage(session),
+		};
+		const params = { to, message: content, progress };
+		const result = session.asyncJobManager
+			? enqueueSend(session.asyncJobManager, deps, params)
+			: await executeSend(deps, params);
 		return {
 			content: [
 				{

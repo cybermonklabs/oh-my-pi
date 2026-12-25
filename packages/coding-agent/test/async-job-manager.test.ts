@@ -1096,6 +1096,66 @@ describe("AsyncJobManager", () => {
 		expect(defaultDeliveries).toEqual(["unowned-1"]);
 	});
 
+	test("hands an accepted send to its original live ancestor when caller cleanup runs", async () => {
+		const manager = new AsyncJobManager({});
+		const release = Promise.withResolvers<void>();
+		const notices: string[] = [];
+		manager.registerDeliverySink("Parent", id => {
+			notices.push(id);
+		});
+		const unregister = manager.registerDeliverySink("Sender", () => {
+			throw new Error("Caller sink closed");
+		});
+		const id = manager.register(
+			"message",
+			"peer send",
+			async ({ signal }) => {
+				await release.promise;
+				signal.throwIfAborted();
+				throw new Error("peer refused delivery");
+			},
+			{ ownerId: "Sender", queued: true, messageFailureOwners: ["Parent"] },
+		);
+		try {
+			unregister();
+			manager.registerDeliverySink("Sender", () => {
+				notices.push("unrelated sender session");
+			});
+			manager.cancelAll({ ownerId: "Sender" }, plainTurnAbortReason("stop"));
+			manager.evictCompletedJobs({ ownerId: "Sender" });
+			expect(manager.getJob(id)?.ownerId).toBe("Parent");
+			release.resolve();
+			await manager.waitForAll();
+			await manager.drainDeliveries();
+			expect(manager.getJob(id)?.status).toBe("failed");
+			expect(notices).toEqual([id]);
+		} finally {
+			release.resolve();
+			await manager.dispose();
+		}
+	});
+
+	test("keeps a successful message silent after a result watcher leaves", async () => {
+		const manager = new AsyncJobManager({});
+		const notices: string[] = [];
+		manager.registerDeliverySink("Sender", id => {
+			notices.push(id);
+		});
+		try {
+			const id = manager.register("message", "peer send", async () => ({ text: "delivered", silent: true }), {
+				ownerId: "Sender",
+			});
+			manager.watchJobs([id]);
+			await manager.waitForAll();
+			expect(manager.getJob(id)).toMatchObject({ status: "completed", resultText: "delivered" });
+			manager.unwatchJobs([id]);
+			await manager.drainDeliveries();
+			expect(notices).toEqual([]);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
 	test("delivers a completion that settled while a wait watched it but returned something else", async () => {
 		const delivered: string[] = [];
 		const manager = new AsyncJobManager({});

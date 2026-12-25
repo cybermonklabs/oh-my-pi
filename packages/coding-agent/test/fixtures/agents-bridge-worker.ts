@@ -1,6 +1,6 @@
 /**
  * Subagent worker entry for the agents-bridge tests: the real link wiring of
- * `subagent-worker-entry` with only the identity and agents services, plus a
+ * `subagent-worker-entry` with the identity, agents and async job services, plus a
  * probe service that hands the test functions driving real `AgentSession`s
  * homed on this worker.
  */
@@ -8,6 +8,7 @@ import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { AsyncJobManagerApi } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
@@ -24,7 +25,9 @@ import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
+import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { WriteTool } from "../../src/tools/write";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
 export interface PeerReport {
@@ -41,7 +44,7 @@ export interface PeerReport {
 export interface AgentsProbe {
 	threadId(): Promise<string>;
 	/** Build a real session (mock model) and register it as `id` in the (remote) registry. */
-	open(id: string, options: { sessionFile?: string; gated?: boolean }): Promise<string>;
+	open(id: string, options: { sessionFile?: string; gated?: boolean; parentId?: string }): Promise<string>;
 	/** Run a prompt on the local session to completion. */
 	prompt(id: string, text: string): Promise<void>;
 	/** Let gated model calls answer. */
@@ -50,6 +53,8 @@ export interface AgentsProbe {
 	rewriteInterior(id: string, text: string): Promise<void>;
 	/** Custom message types of the local session's transcript. */
 	localCustomTypes(id: string): Promise<string[]>;
+	writePeer(manager: AsyncJobManagerApi, from: string, to: string, body: string): Promise<string | undefined>;
+	registerPeerNoticeSink(manager: AsyncJobManagerApi, ownerId: string): Promise<void>;
 	/** Keep the current ref object for `id`. */
 	grab(id: string): Promise<number>;
 	/** CAS `setStatus` with the grabbed ref, then with a fresh one. */
@@ -62,8 +67,15 @@ export interface AgentsProbe {
 	peerPrompt(id: string, text: string): Promise<{ accepted: boolean }>;
 	/** Event types and run states the peer subscriptions received. */
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
-	/** Adopt `id` into the main lifecycle with a reviver that builds a fresh session here. */
-	adopt(id: string): Promise<void>;
+	/** Adopt `id` with a reviver. The teardown gate can hold its release hook or revive. */
+	adopt(id: string, options?: { holdRelease?: boolean; holdRevive?: boolean }): Promise<void>;
+	/** Held disposes, release hooks and revives waiting for the teardown gate. */
+	held(): Promise<number>;
+	/** Number of held calls that received the lifecycle deadline signal. */
+	abortsSeen(): Promise<number>;
+	/** Hold the end of the real session disposal after the publisher has sent `closed`. */
+	holdDispose(id: string): Promise<void>;
+	releaseTeardown(): Promise<void>;
 	/** Whether the local session of `key` was disposed. */
 	disposed(key: string): Promise<boolean>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
@@ -139,10 +151,28 @@ const peerTaken: string[] = [];
 let threadName = "";
 let gate = Promise.withResolvers<void>();
 let gateOpen = false;
+const teardownGate = Promise.withResolvers<void>();
+let heldTeardowns = 0;
+let abortsSeen = 0;
 /** The model call {@link AgentsProbe.holdNextModelCall} holds: reached, and let go. */
 let modelCallHold = { held: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
 /** Settled by the first take-back by name after {@link AgentsProbe.watchTakeBacks}. */
 const takeBack = Promise.withResolvers<void>();
+
+async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
+	const onAbort = (): void => {
+		abortsSeen++;
+	};
+	if (wait?.aborted) onAbort();
+	else wait?.addEventListener("abort", onAbort, { once: true });
+	heldTeardowns++;
+	try {
+		await teardownGate.promise;
+	} finally {
+		wait?.removeEventListener("abort", onAbort);
+		heldTeardowns--;
+	}
+}
 
 async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -195,6 +225,7 @@ const probe: AgentsProbe = {
 			id,
 			displayName: id,
 			kind: "sub",
+			parentId: options.parentId,
 			session,
 			sessionFile: options.sessionFile ?? null,
 			status: "idle",
@@ -220,6 +251,25 @@ const probe: AgentsProbe = {
 	},
 	localCustomTypes: async id =>
 		local(id).messages.flatMap(message => (message.role === "custom" ? [message.customType] : [])),
+	writePeer: async (manager, from, to, body) => {
+		const session = local(from);
+		const write = new WriteTool({
+			cwd: session.sessionManager.getCwd(),
+			hasUI: false,
+			settings: session.settings,
+			taskDepth: 1,
+			agentRegistry: AgentRegistry.global(),
+			asyncJobManager: manager,
+			getAgentId: () => from,
+			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+			getSessionSpawns: () => null,
+		});
+		const result = await write.execute(`peer-${to}`, { path: `agent://${to}`, content: body });
+		return result.details?.message?.jobId;
+	},
+	registerPeerNoticeSink: async (manager, ownerId) => {
+		manager.registerDeliverySink(ownerId, () => {});
+	},
 	grab: async id => {
 		const ref = AgentRegistry.global().get(id);
 		if (!ref) throw new Error(`no ref ${id}`);
@@ -261,7 +311,7 @@ const probe: AgentsProbe = {
 		return { accepted: await session.prompt(text) };
 	},
 	peerSeen: async () => ({ events: [...peerSeen.events], runStates: [...peerSeen.runStates] }),
-	adopt: async id => {
+	adopt: async (id, options) => {
 		const registry = AgentRegistry.global();
 		const ref = registry.get(id);
 		if (!ref) throw new Error(`no ref ${id}`);
@@ -269,11 +319,26 @@ const probe: AgentsProbe = {
 			id,
 			{
 				idleTtlMs: 0,
-				revive: async () => makeSession(id, false),
+				revive: async (_expected: AgentRef, wait?: AbortSignal) => {
+					if (options?.holdRevive) await heldUntilReleased(wait);
+					return makeSession(id, false);
+				},
+				onRelease: options?.holdRelease ? heldUntilReleased : undefined,
 			},
 			ref,
 		);
 	},
+	held: async () => heldTeardowns,
+	abortsSeen: async () => abortsSeen,
+	holdDispose: async id => {
+		const manager = local(id).sessionManager;
+		const close = manager.close.bind(manager);
+		manager.close = async () => {
+			await heldUntilReleased();
+			await close();
+		};
+	},
+	releaseTeardown: async () => teardownGate.resolve(),
 	disposed: async key => {
 		const session = byKey.get(key);
 		if (!session) throw new Error(`no session ${key}`);
@@ -391,7 +456,12 @@ const probeService: ThreadService = {
 	},
 };
 
-const services: readonly ThreadService[] = [identityThreadService, agentsThreadService, probeService];
+const services: readonly ThreadService[] = [
+	identityThreadService,
+	agentsThreadService,
+	asyncJobsThreadService,
+	probeService,
+];
 
 function isInit(value: unknown): value is SubagentWorkerInit {
 	return (
