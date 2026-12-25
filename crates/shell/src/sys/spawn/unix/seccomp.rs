@@ -496,8 +496,8 @@ mod arch {
 /// The filter, built before any fork: the forked child only reads it.
 /// Empty where tracking is unsupported.
 static FILTER: LazyLock<Vec<SockFilter>> = LazyLock::new(|| {
-	let calls: Vec<_> = TRACED.iter().map(|call| (call.nr, call.gate)).collect();
-	build_filter(&calls, SECCOMP_RET_USER_NOTIF, OtherAbi::Allow)
+	let calls = TRACED.iter().map(|call| (call.nr, call.gate));
+	build_filter(calls, SECCOMP_RET_USER_NOTIF, OtherAbi::Allow)
 });
 
 /// Instructions of one flags check.
@@ -518,7 +518,7 @@ enum OtherAbi {
 /// passes and allows every other call, and treats a call through another
 /// ABI as `other_abi` says. Empty where the architecture has no filter.
 fn build_filter(
-	calls: &[(libc::c_long, Gate)],
+	calls: impl ExactSizeIterator<Item = (libc::c_long, Gate)> + Clone,
 	action: u32,
 	other_abi: OtherAbi,
 ) -> Vec<SockFilter> {
@@ -530,7 +530,7 @@ fn build_filter(
 		#[cfg(any(test, feature = "test-support"))]
 		OtherAbi::Act => arch::X32_BIT,
 	};
-	let checks: usize = calls.iter().map(|&(_, gate)| gate.check_len()).sum();
+	let checks: usize = calls.clone().map(|(_, gate)| gate.check_len()).sum();
 	// Layout: the ABI check (load, compare), the number's load and, for an
 	// acting filter on `x86_64`, the x32 check; one comparison per call;
 	// allow any other call; the gates' checks; the shared returns. Jumps
@@ -553,7 +553,7 @@ fn build_filter(
 		jump(&mut filter, BPF_JSET_K, bit, act, header);
 	}
 	let mut check = first_check;
-	for &(nr, gate) in calls {
+	for (nr, gate) in calls.clone() {
 		let to = match gate.check_len() {
 			0 => act,
 			len => {
@@ -567,7 +567,7 @@ fn build_filter(
 	}
 	filter.push(ret(SECCOMP_RET_ALLOW));
 	assert_eq!(filter.len(), first_check, "seccomp filter layout");
-	for &(_, gate) in calls {
+	for (_, gate) in calls {
 		gate.check(&mut filter, allow, act);
 	}
 	assert_eq!(filter.len(), allow, "seccomp filter layout");
@@ -919,8 +919,11 @@ impl Handler for Recorder {
 
 /// Serves `listeners`, and the listeners arriving on `sock`, for `handler`
 /// until the socket has ended and every listener has hung up.
-fn supervisor_loop(sock: OwnedFd, mut listeners: Vec<OwnedFd>, mut handler: impl Handler) {
+fn supervisor_loop(sock: OwnedFd, listeners: Vec<OwnedFd>, mut handler: impl Handler) {
+	// The listeners and the socket must close before the handler (a
+	// `Recorder`'s collector) drops, and parameters drop after every local.
 	let mut sock = Some(sock);
+	let mut listeners = listeners;
 	let mut polled: Vec<libc::pollfd> = Vec::with_capacity(2);
 	while sock.is_some() || !listeners.is_empty() {
 		polled.clear();
@@ -1179,7 +1182,7 @@ pub mod timed_waits {
 			.filter(|call| call.kill || !kill)
 			.map(|call| (call.nr, call.gate))
 			.collect();
-		build_filter(&calls, action, OtherAbi::Act)
+		build_filter(calls.iter().copied(), action, OtherAbi::Act)
 	}
 
 	/// How the filter observes a call.
