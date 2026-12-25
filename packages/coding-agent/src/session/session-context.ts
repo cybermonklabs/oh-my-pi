@@ -33,6 +33,8 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	kPersistedSessionEntryId,
+	copyEntryProvenance,
+	markProjectedEntry,
 	messageAfterLeftOutTurns,
 	type PersistedAssistantMessage,
 	PREWALK_PLAN_MESSAGE_TYPE,
@@ -42,12 +44,7 @@ import {
 	withoutLeftOutTurns,
 } from "./messages";
 import { coldRolloverRequestMark } from "./cold-message";
-import {
-	compactionArchiveKey,
-	copyCompactionSummaryEntry,
-	type Journal,
-	setCompactionSummaryEntry,
-} from "./compaction-summary-entry";
+import { compactionArchiveKey, type Journal, setCompactionSummaryEntry } from "./compaction-summary-entry";
 import {
 	CONTEXT_NOTES_ENTRY_TYPE,
 	contextNotesEntriesRead,
@@ -107,7 +104,9 @@ function rebuiltReply(message: PersistedAssistantMessage, entryId: string): Pers
 	if (message.stopReason !== "error" && message.stopReason !== "aborted" && message.stopReason !== "length") {
 		return message;
 	}
-	return { ...message, [kPersistedSessionEntryId]: entryId };
+	const copy: PersistedAssistantMessage = { ...message, [kPersistedSessionEntryId]: entryId };
+	markProjectedEntry(copy, entryId);
+	return copy;
 }
 
 /** `turn`, without the turns a rebuild left out after it, followed by those turns: all of them in path order. */
@@ -406,6 +405,27 @@ export function getOpenAiRemoteCompactionPayload(
 	};
 }
 
+/**
+ * The fields a compaction's summary message takes from the compaction itself, as {@link buildSessionContext} builds it:
+ * a patch of the compaction can change each of them (its dead-end warning, the tokens it left, the native replay its
+ * `preserveData` holds). A reader of a summary compares these by value with the summary it holds.
+ */
+export interface CompactionSummaryProjection {
+	warning: string | undefined;
+	tokensAfter: number | undefined;
+	providerPayload: ProviderPayload | undefined;
+}
+
+/** {@link CompactionSummaryProjection} of `compaction`. */
+export function compactionSummaryProjection(compaction: CompactionEntry): CompactionSummaryProjection {
+	return {
+		warning: compaction.warning,
+		tokensAfter: compaction.tokensAfter,
+		providerPayload:
+			getOpenAiRemoteCompactionPayload(compaction) ?? getAnthropicCompactionPayload(compaction.preserveData),
+	};
+}
+
 /** Session entries that replay as transcript messages: persisted messages and custom messages. */
 export type TranscriptEntry = SessionMessageEntry | CustomMessageEntry;
 
@@ -641,6 +661,7 @@ export function buildSessionContext(
 
 	const pushMessage = (msg: AgentMessage, entryId?: string) => {
 		messages.push(msg);
+		if (entryId !== undefined) markProjectedEntry(msg, entryId);
 		if (messageEntryIds) messageEntryIds.push(entryId ?? "");
 		if (!options?.transcript) return;
 		cacheMissExplainedAt.push(trackMessageCacheState(msg));
@@ -698,7 +719,7 @@ export function buildSessionContext(
 		const previous = messages.at(-1);
 		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
 			const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
-			copyCompactionSummaryEntry(carrier, previous);
+			copyEntryProvenance(carrier, previous);
 			if (leftOutTurns.length > 0) {
 				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
 			}
@@ -840,11 +861,12 @@ export function buildSessionContext(
 			appendMessage(path[i]);
 		}
 	} else if (compaction) {
-		const remotePayload = getOpenAiRemoteCompactionPayload(compaction);
+		// What the summary takes from the compaction itself; a reader of a summary held from before compares it.
+		const projection = compactionSummaryProjection(compaction);
 		// Anthropic server compaction persists a plain-text summary plus its
 		// native replay; the kept tail still comes from entries below.
 		const anthropicPayload = getAnthropicCompactionPayload(compaction.preserveData);
-		const providerPayload = remotePayload ?? anthropicPayload;
+		const providerPayload = projection.providerPayload;
 
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
@@ -883,9 +905,9 @@ export function buildSessionContext(
 				shortSummary: compaction.shortSummary,
 				providerPayload,
 				blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
-				warning: compaction.warning,
+				warning: projection.warning,
 				method: compaction.method,
-				tokensAfter: compaction.tokensAfter,
+				tokensAfter: projection.tokensAfter,
 				historyRewriteAt,
 			},
 		);
@@ -904,6 +926,8 @@ export function buildSessionContext(
 		// compacted context before recent messages.
 		if (!options?.transcript) {
 			pushMessage(compactionSummaryMsg);
+			// Tagged here, not through `pushMessage`, which would also change what `messageEntryIds` holds for it.
+			markProjectedEntry(compactionSummaryMsg, compaction.id);
 		}
 
 		// Notes-backed windows do not summarize a discarded turn prefix. Recover
@@ -1020,11 +1044,15 @@ export function buildSessionContext(
 					if (messages[insertAt]?.role === "assistant") insertAt++;
 					while (messages[insertAt]?.role === "toolResult") insertAt++;
 				}
-				messages.splice(
-					insertAt,
-					0,
-					createCustomMessage(CONTEXT_NOTES_ENTRY_TYPE, renderedNotes, false, undefined, sourceEntry.timestamp),
+				const notesMessage = createCustomMessage(
+					CONTEXT_NOTES_ENTRY_TYPE,
+					renderedNotes,
+					false,
+					undefined,
+					sourceEntry.timestamp,
 				);
+				markProjectedEntry(notesMessage, sourceEntry.id);
+				messages.splice(insertAt, 0, notesMessage);
 			}
 		}
 	}
@@ -1077,6 +1105,7 @@ export function buildSessionContext(
 			messages.splice(i, 1);
 		} else {
 			const rewritten = { ...message, content: normalized };
+			copyEntryProvenance(rewritten, message);
 			if (options?.transcript) {
 				// Display transcript: keep the turn (even content-less) and mark
 				// how many calls were dropped so the TUI renders a placeholder
@@ -1145,7 +1174,7 @@ export function buildSessionContext(
 			const previous = messages[i - 1];
 			if (previous) {
 				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
-				copyCompactionSummaryEntry(carrier, previous);
+				copyEntryProvenance(carrier, previous);
 				// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
 				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
 				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);

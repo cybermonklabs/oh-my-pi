@@ -259,6 +259,24 @@ export function isStoredVariant(view: snapcompact.ArchiveView, stored: unknown):
 	);
 }
 
+/**
+ * Whether two `preserveData` values of a compaction are the same by value, the no-reasoning variant stored beside its
+ * snapcompact archive (`withoutThinking`) aside, as {@link sameArchive} leaves it out: a patch that only stores that
+ * variant changes nothing a context build reads.
+ */
+export function samePreserveDataBesideVariant(a: unknown, b: unknown): boolean {
+	return Bun.deepEquals(withoutStoredVariant(a), withoutStoredVariant(b));
+}
+
+/** `preserveData` with its snapcompact slot's `withoutThinking` left out. */
+function withoutStoredVariant(preserveData: unknown): unknown {
+	if (!isRecord(preserveData)) return preserveData;
+	const slot = preserveData[snapcompact.PRESERVE_KEY];
+	if (!isRecord(slot) || !Object.hasOwn(slot, "withoutThinking")) return preserveData;
+	const { withoutThinking: _variant, ...archive } = slot;
+	return { ...preserveData, [snapcompact.PRESERVE_KEY]: archive };
+}
+
 /** Whether two archive slots hold the same archive, a no-reasoning variant stored beside it aside. */
 function sameArchive(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
 	const fields = (slot: Record<string, unknown>) => Object.keys(slot).filter(field => field !== "withoutThinking");

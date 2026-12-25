@@ -62,7 +62,6 @@ import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/th
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
-import { copyCompactionSummaryEntry } from "./compaction-summary-entry";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { isModelCooldownHold } from "./model-cooldown-guard";
@@ -85,10 +84,12 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	assistantTurnProducedOutput,
+	copyEntryProvenance,
 	type CustomMessage,
 	isEmptyAssistantStop,
 	isExcludedFromContext,
 	isUserAuthoredMessage,
+	markProjectedEntry,
 	operatorTitleText,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	withoutLeftOutTurns,
@@ -1451,7 +1452,7 @@ export class TurnRecovery {
 		const sessionManager = this.#host.sessionManager;
 		const entryId = this.#host.persistedAssistantEntryId(turn);
 		if (!endsOnTurn(storedLastMessage(sessionManager), entryId, persistenceKey)) return;
-		sessionManager.appendCustomMessageEntry(
+		const reminderEntryId = sessionManager.appendCustomMessageEntry(
 			reminder.customType,
 			reminder.content,
 			reminder.display,
@@ -1459,6 +1460,7 @@ export class TurnRecovery {
 			reminder.attribution,
 			reminder.timestamp,
 		);
+		markProjectedEntry(reminder, reminderEntryId);
 	}
 
 	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
@@ -1910,6 +1912,15 @@ export class TurnRecovery {
 	/** Remembers `message`, a failed turn kept in context, until a successful turn continues from it. */
 	#keepTurn(message: AssistantMessage): void {
 		if (!this.#keptTurns.includes(message)) this.#keptTurns.push(message);
+	}
+
+	/**
+	 * The failed turns kept in context that no successful turn has continued from yet ({@link #keepTurn}): a context
+	 * build leaves each out, with its continue reminder, until the continuation succeeds, while the live context keeps
+	 * them.
+	 */
+	get keptTurns(): readonly AssistantMessage[] {
+		return this.#keptTurns;
 	}
 
 	/**
@@ -5256,12 +5267,12 @@ export class TurnRecovery {
 			if (remaining.length === 0) {
 				const bare: AgentMessage & ReplyLeftOutCarrier = { ...withoutLeftOutTurns(message) };
 				delete bare[kReplyLeftOut];
-				copyCompactionSummaryEntry(bare, message);
+				copyEntryProvenance(bare, message);
 				return bare;
 			}
 			const updated: AgentMessage & LeftOutTurnsCarrier = { ...withoutLeftOutTurns(message) };
 			setLeftOutTurns(updated, remaining);
-			copyCompactionSummaryEntry(updated, message);
+			copyEntryProvenance(updated, message);
 			return updated;
 		});
 		return changed ? next : undefined;

@@ -14,7 +14,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import type { CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai";
+import { restoreAnthropicFallback } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getLeftOutTurns, isReplyLeftOut } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -28,7 +30,9 @@ import {
 	compactionArchiveKey,
 	compactionSummaryEntry,
 } from "@oh-my-pi/pi-coding-agent/session/compaction-summary-entry";
+import { type EntryPatch, toEntryPatchData } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { PROVIDER_FALLBACKS_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import {
 	type CompactionEntry,
 	CURRENT_SESSION_VERSION,
@@ -39,6 +43,7 @@ import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-co
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
@@ -412,6 +417,532 @@ describe("snapcompact archive read by another model", () => {
 		expect(lookups).toHaveBeenCalledTimes(1);
 		expect(boundChecks).toHaveBeenCalledTimes(3);
 		expect(resumedManager.isHistoryLoaded()).toBe(false);
+	});
+
+	/**
+	 * Append, as a writer that takes no lease does, an entry patch record of `patches` to `sessionManager`'s journal;
+	 * after this session's own writes reach it, unless `flush` is false (a write of this session is in flight).
+	 */
+	async function patchElsewhere(sessionManager: SessionManager, patches: EntryPatch[], flush = true): Promise<string> {
+		if (flush) await sessionManager.flush();
+		const sessionFile = sessionManager.getSessionFile()!;
+		const lines = Bun.JSONL.parse(await Bun.file(sessionFile).text()) as { id: string }[];
+		const record = {
+			type: "custom",
+			customType: "entry_patch",
+			data: toEntryPatchData(patches),
+			id: `foreign-${crypto.randomUUID().slice(0, 8)}`,
+			parentId: lines.at(-1)!.id,
+			timestamp: new Date().toISOString(),
+		};
+		await fs.appendFile(sessionFile, `${JSON.stringify(record)}\n`);
+		return record.id;
+	}
+
+	/** The compaction summary of `messages`. */
+	function liveSummary(messages: readonly AgentMessage[]): CompactionSummaryMessage {
+		const summary = messages.find(message => message.role === "compactionSummary");
+		if (summary?.role !== "compactionSummary") throw new Error("Expected a compaction summary");
+		return summary;
+	}
+
+	it("sends, in that same request, patches of frozen notes the archive renders' own writes took in", async () => {
+		const cwd = path.join(tempDir, "render-takes-in");
+		const sessionDir = path.join(cwd, "sessions");
+		const sessionManager = SessionManager.create(cwd, sessionDir);
+		const original = await seedArchive(sessionManager);
+		const noteId = sessionManager.appendCustomMessageEntry("foreign.note", "OLD FROZEN NOTE", true);
+		const laterId = sessionManager.appendCustomMessageEntry("foreign.later", "OLD LATER NOTE", true);
+		await sessionManager.flush();
+		const { session, mock } = startSession(sessionManager, claude);
+		for (const customType of ["foreign.note", "foreign.later"]) {
+			const live = session.agent.state.messages.find(
+				message => message.role === "custom" && message.customType === customType,
+			);
+			if (!live) throw new Error(`Expected ${customType} in the live messages`);
+			Object.freeze(live);
+		}
+		const sessionFile = sessionManager.getSessionFile()!;
+		/** Append, as a writer that takes no lease does, a patch of `entryId`'s content. */
+		const commitElsewhere = async (entryId: string, content: string, id: string): Promise<void> => {
+			const lines = Bun.JSONL.parse(await Bun.file(sessionFile).text()) as { id: string }[];
+			const record = {
+				type: "custom",
+				customType: "entry_patch",
+				data: toEntryPatchData([{ entryId, entry: { content } }]),
+				id,
+				parentId: lines.at(-1)!.id,
+				timestamp: new Date().toISOString(),
+			};
+			await fs.appendFile(sessionFile, `${JSON.stringify(record)}\n`);
+		};
+		// Claude's first request makes the render store the archive's no-reasoning variant (patchEntries). Just before
+		// that write, the other writer patches the first note, which the render's write takes in: after this request's
+		// own take-in ran.
+		const patchEntries = sessionManager.patchEntries.bind(sessionManager);
+		let committed = false;
+		vi.spyOn(sessionManager, "patchEntries").mockImplementation(async (...args) => {
+			if (!committed) {
+				committed = true;
+				await commitElsewhere(noteId, "NOTE PATCHED BY ANOTHER WRITER", "foreign02");
+			}
+			return patchEntries(...args);
+		});
+		// The render run again for that note writes too: the other writer patches the later note first, which that
+		// write takes in.
+		const render = SessionMaintenance.prototype.renderArchiveForModel;
+		let renders = 0;
+		let committedLater = false;
+		vi.spyOn(SessionMaintenance.prototype, "renderArchiveForModel").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			renders++;
+			await render.apply(this, args);
+			if (committed && !committedLater && renders > 1) {
+				committedLater = true;
+				await commitElsewhere(laterId, "LATER NOTE PATCHED BY ANOTHER WRITER", "foreign03");
+				await sessionManager.patchEntries([
+					{ entryId: latestCompaction(sessionManager).id, entry: { tokensAfter: 4321 } },
+				]);
+			}
+		});
+
+		await session.prompt("Continue.");
+
+		const sent = JSON.stringify(mock.calls[0]?.context.messages ?? []);
+		expect({
+			committed,
+			committedLater,
+			patchedSent: sent.includes("NOTE PATCHED BY ANOTHER WRITER"),
+			laterPatchedSent: sent.includes("LATER NOTE PATCHED BY ANOTHER WRITER"),
+			oldSent: sent.includes("OLD FROZEN NOTE"),
+			oldLaterSent: sent.includes("OLD LATER NOTE"),
+		}).toEqual({
+			committed: true,
+			committedLater: true,
+			patchedSent: true,
+			laterPatchedSent: true,
+			oldSent: false,
+			oldLaterSent: false,
+		});
+		expectVariantSent(sessionManager, original, mock.calls[0]?.context);
+	});
+
+	it.each(["settling", "rereading a competing variant", "releasing a held prompt"])(
+		"sends the patched note when the archive's variant write takes in a patch across the resume cut before %s",
+		async nextReader => {
+			const cwd = path.join(tempDir, `render-takes-in-before-cut-${nextReader}`);
+			const sessionDir = path.join(cwd, "sessions");
+			const creator = SessionManager.create(cwd, sessionDir);
+			const older = creator.appendCustomMessageEntry("foreign.older", "OLDER NOTE BEFORE PATCH", true);
+			appendOlderTurns(creator);
+			const original = await seedArchive(creator);
+			const recent = creator.appendCustomMessageEntry("foreign.recent", "RECENT NOTE BEFORE PATCH", true);
+			const manager = await openFromCut(creator, sessionDir);
+			await creator.close();
+			const { session, mock } = startSession(manager, claude, {
+				settings: Settings.isolated({ "compaction.enabled": false, "providers.cacheRetention": "long" }),
+			});
+			const competingVariant = "VARIANT STORED BY THE OTHER WRITER";
+			const foreignPatches: EntryPatch[] = [
+				{ entryId: older, entry: { content: "OLDER NOTE AFTER PATCH" } },
+				{ entryId: recent, entry: { content: "RECENT NOTE AFTER PATCH" } },
+			];
+			if (nextReader === "rereading a competing variant") {
+				const compaction = manager.getLoadedBranch().findLast(entry => entry.type === "compaction");
+				if (!compaction) throw new Error("Expected the loaded compaction");
+				foreignPatches.push({
+					entryId: compaction.id,
+					entry: { preserveData: withVariant(compaction, textVariant(competingVariant)) },
+				});
+			}
+			let adoptedWithHistoryUnread = false;
+			const keptPrompt = Object.getOwnPropertyDescriptor(SessionTools.prototype, "keepsStoredPromptBytes")!;
+			if (nextReader === "releasing a held prompt") {
+				// Select the held-prompt path after adoption. Its real cache lookup reads the resumed journal.
+				Object.defineProperty(SessionTools.prototype, "keepsStoredPromptBytes", {
+					...keptPrompt,
+					get: () => adoptedWithHistoryUnread,
+				});
+			}
+			const patchEntries = manager.patchEntries.bind(manager);
+			let patchId: string | undefined;
+			vi.spyOn(manager, "patchEntries").mockImplementation(async patches => {
+				if (patchId !== undefined) return patchEntries(patches);
+				patchId = await patchElsewhere(manager, foreignPatches, false);
+				// The variant write itself adopts the append. The earlier request hook has already run.
+				await patchEntries(patches);
+				adoptedWithHistoryUnread = manager.getEntry(patchId) !== undefined && !manager.isHistoryLoaded();
+			});
+
+			try {
+				await session.prompt("Continue after the variant write.");
+				expect(adoptedWithHistoryUnread).toBe(true);
+				expect({
+					requests: mock.calls.length,
+					error: session.getLastAssistantMessage()?.errorMessage,
+					historyLoaded: manager.isHistoryLoaded(),
+				}).toEqual({ requests: 1, error: undefined, historyLoaded: true });
+				const sent = JSON.stringify(mock.calls[0]?.context.messages);
+				expect(sent).toContain("RECENT NOTE AFTER PATCH");
+				expect(sent).not.toContain("RECENT NOTE BEFORE PATCH");
+				expect(sent).not.toContain("OLDER NOTE AFTER PATCH");
+				expect(manager.getEntry(older)).toMatchObject({ content: "OLDER NOTE AFTER PATCH" });
+				if (nextReader === "rereading a competing variant") {
+					expect(requestContent(mock.calls[0]?.context.messages).text).toContain(competingVariant);
+				} else {
+					expectVariantSent(manager, original, mock.calls[0]?.context);
+				}
+			} finally {
+				Object.defineProperty(SessionTools.prototype, "keepsStoredPromptBytes", keptPrompt);
+				// Dispose reads the active branch to record the exit. Leave it readable even when the request failed.
+				await manager.loadHistory();
+			}
+		},
+	);
+
+	it("records a provider fallback after rendering the archive and before sending a request with no foreign write", async () => {
+		const manager = SessionManager.inMemory();
+		await seedArchive(manager);
+		const { session, mock } = startSession(manager, claude);
+		await session.prompt("Store the archive variant first.");
+		const providerState = session.agent.providerSessionState;
+		if (!providerState) throw new Error("Expected provider state");
+		const fallback = {
+			api: "anthropic-messages",
+			baseUrl: claude.baseUrl,
+			modelId: claude.id,
+			off: "strict-tools",
+		} as const;
+		restoreAnthropicFallback(providerState, fallback);
+		const record = () =>
+			manager
+				.getEntries()
+				.findLast(entry => entry.type === "custom" && entry.customType === PROVIDER_FALLBACKS_ENTRY_TYPE);
+		expect(record()).toBeUndefined();
+		const render = SessionMaintenance.prototype.renderArchiveForModel;
+		let afterRender: unknown;
+		let atRequest: unknown;
+		vi.spyOn(SessionMaintenance.prototype, "renderArchiveForModel").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			await render.apply(this, args);
+			if (args[0]) afterRender = record();
+		});
+		mock.push(() => {
+			atRequest = record();
+			return { content: ["ok"] };
+		});
+
+		await session.prompt("Continue with the provider fallback.");
+
+		expect(mock.calls).toHaveLength(2);
+		expect(afterRender).toBeUndefined();
+		expect(atRequest).toMatchObject({ data: { version: 1, fallbacks: [fallback] } });
+	});
+
+	it("reads a variant already committed by another writer without rendering a local one first", async () => {
+		const cwd = path.join(tempDir, "variant-before-request");
+		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		await seedArchive(manager, { summary: EXTENSION_SUMMARY });
+		const { session, mock } = startSession(manager, claude);
+		const compaction = latestCompaction(manager);
+		const marker = "VARIANT ALREADY COMMITTED";
+		await patchElsewhere(manager, [
+			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(marker)) } },
+		]);
+		const render = vi.spyOn(snapcompact, "compact");
+
+		await session.prompt("Continue with the committed variant.");
+
+		expect(mock.calls).toHaveLength(1);
+		expect(requestContent(mock.calls[0]?.context.messages).text).toContain(marker);
+		expect(render).not.toHaveBeenCalled();
+	});
+
+	it("renders a replay's replacement summary when the running array keeps its first message", async () => {
+		const cwd = path.join(tempDir, "reshape-after-first-message");
+		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const { failedId } = await seedCarriedReply(manager);
+		const { session, mock } = startSession(manager, claude);
+		const prefix: AgentMessage = {
+			role: "custom",
+			customType: "live-prefix",
+			content: "LIVE PREFIX BEFORE THE SUMMARY",
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+		session.agent.replaceMessages([prefix, ...session.messages]);
+		await session.prompt("Store the reader's variant.");
+		const variantFrames = requestContent(mock.calls[0]?.context.messages).images;
+		expect(variantFrames.length).toBeGreaterThan(0);
+		// The display rebuilds between scan and conversion. The running array keeps its original first message
+		// and still holds the old carrier, which its own replay has to replace after the scan.
+		const render = SessionMaintenance.prototype.renderArchiveForModel;
+		let patched = false;
+		vi.spyOn(SessionMaintenance.prototype, "renderArchiveForModel").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			await render.apply(this, args);
+			if (patched || args[0]?.[0] !== prefix) return;
+			patched = true;
+			await patchElsewhere(
+				manager,
+				[{ entryId: failedId, message: { content: [{ type: "text", text: "PATCHED CARRIED REPLY" }] } }],
+				false,
+			);
+			expect(await manager.takeInForeignWrites()).toBe(true);
+			const rebuilt = session.buildDisplaySessionContext().messages;
+			session.agent.replaceMessages([prefix, ...(await this.messagesForModel(rebuilt, claude))]);
+		});
+
+		await session.prompt("Continue after the replay.");
+
+		expect(patched).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+		const sent = mock.calls[1]?.context.messages;
+		expect(JSON.stringify(sent)).toContain("LIVE PREFIX BEFORE THE SUMMARY");
+		expect(JSON.stringify(sent)).toContain("PATCHED CARRIED REPLY");
+		expect(requestContent(sent).images).toEqual(variantFrames);
+	});
+
+	it("sends a no-reasoning variant another writer patched after the request's archive render, in that request", async () => {
+		const cwd = path.join(tempDir, "variant-patch");
+		const sessionDir = path.join(cwd, "sessions");
+		const sessionManager = SessionManager.create(cwd, sessionDir);
+		await seedArchive(sessionManager);
+		const { session, mock } = startSession(sessionManager, claude);
+		// The first request stores the variant, and the second's render reads it as stored.
+		await session.prompt("Continue.");
+		await sessionManager.flush();
+		const compaction = latestCompaction(sessionManager);
+		type Slot = { withoutThinking: { summary: string } };
+		const preserveData = structuredClone(compaction.preserveData) as Record<string, Slot>;
+		const slot = preserveData[snapcompact.PRESERVE_KEY];
+		if (!slot?.withoutThinking) throw new Error("Expected the stored no-reasoning variant");
+		// Only the variant changes: the original archive, and the summary every other reader sees, stay.
+		slot.withoutThinking.summary = `${slot.withoutThinking.summary}\nVARIANT PATCHED BY ANOTHER WRITER`;
+		// After the second request's regular archive render, the other writer patches the stored variant, and an own
+		// write takes it in, before conversion.
+		const render = SessionMaintenance.prototype.renderArchiveForModel;
+		let committed = false;
+		vi.spyOn(SessionMaintenance.prototype, "renderArchiveForModel").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			await render.apply(this, args);
+			if (committed) return;
+			committed = true;
+			await patchElsewhere(sessionManager, [{ entryId: compaction.id, entry: { preserveData } }], false);
+			await sessionManager.patchEntries([{ entryId: compaction.id, entry: { tokensAfter: 4321 } }]);
+		});
+
+		await session.prompt("Continue after the other writer's variant.");
+
+		const { text } = requestContent(mock.calls[1]?.context.messages);
+		expect({
+			committed,
+			requests: mock.calls.length,
+			variantPatchSent: text.includes("VARIANT PATCHED BY ANOTHER WRITER"),
+			reasoningSent: text.includes(REASONING),
+		}).toEqual({ committed: true, requests: 2, variantPatchSent: true, reasoningSent: false });
+	});
+
+	it("keeps sending the no-reasoning variant after another writer patched the compaction, and shows the patch live", async () => {
+		const cwd = path.join(tempDir, "foreign-patch");
+		const sessionDir = path.join(cwd, "sessions");
+		const sessionManager = SessionManager.create(cwd, sessionDir);
+		const original = await seedArchive(sessionManager);
+		const { session, mock } = startSession(sessionManager, claude);
+		await session.prompt("Continue.");
+		const variantFrames = expectVariantSent(sessionManager, original, mock.calls[0]?.context);
+		const before = liveSummary(session.messages);
+
+		// A writer that takes no lease patches the compaction (its dead-end warning and the tokens after it); the next
+		// prompt's request takes it in while the live messages hold Claude's copy of the summary.
+		const compaction = latestCompaction(sessionManager);
+		await patchElsewhere(sessionManager, [
+			{ entryId: compaction.id, entry: { warning: "FOREIGN DEAD-END WARNING", tokensAfter: 4242 } },
+		]);
+
+		await session.prompt("Continue after the other writer's patch.");
+
+		expect(latestCompaction(sessionManager).warning).toBe("FOREIGN DEAD-END WARNING");
+		expectVariantSent(sessionManager, original, mock.calls[1]?.context, variantFrames);
+		const after = liveSummary(session.messages);
+		expect({
+			requests: mock.calls.length,
+			before: [before.warning, before.tokensAfter === 4242],
+			warning: after.warning,
+			tokensAfter: after.tokensAfter,
+			// Still Claude's copy: the summary and frames of the no-reasoning view.
+			summary: after.summary.includes("¶think:") || after.summary.includes(REASONING),
+			images: after.images?.map(image => image.data),
+		}).toEqual({
+			requests: 2,
+			before: [undefined, false],
+			warning: "FOREIGN DEAD-END WARNING",
+			tokensAfter: 4242,
+			summary: false,
+			images: variantFrames,
+		});
+	});
+
+	it("shows a compaction's patch on a reader's summary cached before it, once the session switches back to that reader", async () => {
+		const cwd = path.join(tempDir, "foreign-patch-readers");
+		const sessionDir = path.join(cwd, "sessions");
+		const sessionManager = SessionManager.create(cwd, sessionDir);
+		const original = await seedArchive(sessionManager);
+		const { session, mock } = startSession(sessionManager, claude);
+		// Claude's copy of the summary, then DeepSeek's: each reader's copy is cached.
+		await session.prompt("Continue.");
+		const variantFrames = expectVariantSent(sessionManager, original, mock.calls[0]?.context);
+		await session.setModel(deepseek);
+		await session.prompt("Continue under DeepSeek.");
+		const compaction = latestCompaction(sessionManager);
+		await patchElsewhere(sessionManager, [
+			{ entryId: compaction.id, entry: { warning: "FOREIGN DEAD-END WARNING", tokensAfter: 4242 } },
+		]);
+		// DeepSeek's request takes the patch in.
+		await session.prompt("Continue after the other writer's patch.");
+		const underDeepSeek = liveSummary(session.messages);
+
+		await session.setModel(claude);
+
+		const underClaude = liveSummary(session.messages);
+		expect({
+			requests: mock.calls.length,
+			deepseek: [underDeepSeek.warning, underDeepSeek.tokensAfter, underDeepSeek.images],
+			claude: [underClaude.warning, underClaude.tokensAfter],
+			claudeImages: underClaude.images?.map(image => image.data),
+			claudeReasoning: underClaude.summary.includes(REASONING),
+		}).toEqual({
+			requests: 3,
+			deepseek: ["FOREIGN DEAD-END WARNING", 4242, undefined],
+			claude: ["FOREIGN DEAD-END WARNING", 4242],
+			claudeImages: variantFrames,
+			claudeReasoning: false,
+		});
+	});
+
+	it("fails a request whose archive a write replaces at each render, before any provider request", async () => {
+		const sessionManager = SessionManager.inMemory();
+		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
+		const compaction = latestCompaction(sessionManager);
+		const other = await renderArchive(compaction.firstKeptEntryId, "OTHER ");
+		const archives = [compaction.preserveData, other.preserveData];
+		const { session, mock } = startSession(sessionManager, gpt);
+		// Each render of the request's archive meets a write that puts another archive in place.
+		const render = SessionMaintenance.prototype.renderArchiveForModel;
+		let renders = 0;
+		vi.spyOn(SessionMaintenance.prototype, "renderArchiveForModel").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			await render.apply(this, args);
+			if (args[0] === undefined) return;
+			renders++;
+			await sessionManager.patchEntries([
+				{ entryId: compaction.id, entry: { preserveData: archives[renders % 2] } },
+			]);
+		});
+
+		let failure: unknown;
+		await session.prompt("Continue.").catch(error => {
+			failure = error;
+		});
+		await session.waitForIdle();
+
+		const outcome = session.getLastAssistantMessage();
+		expect({
+			renders,
+			requests: mock.calls.length,
+			reported: `${String(failure ?? "")} ${outcome?.errorMessage ?? ""}`.includes("kept changing the archive"),
+		}).toEqual({ renders: 3, requests: 0, reported: true });
+	});
+
+	/** A failed reply with text the compaction keeps first, carried on the summary, and a prompt after it. */
+	async function seedCarriedReply(
+		sessionManager: SessionManager,
+	): Promise<{ failedId: string; compactionId: string }> {
+		const failed: AssistantMessage = {
+			...assistant(gpt, [{ type: "text", text: "CARRIED FAILED REPLY" }]),
+			stopReason: "error",
+			errorMessage: "overloaded",
+		};
+		const failedId = sessionManager.appendMessage(failed);
+		const rendered = await renderArchive(failedId);
+		const compactionId = sessionManager.appendCompaction(
+			EXTENSION_SUMMARY,
+			rendered.shortSummary,
+			failedId,
+			rendered.tokensBefore,
+			{ details: rendered.details, preserveData: rendered.preserveData, method: "snapcompact" },
+		);
+		sessionManager.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() });
+		return { failedId, compactionId };
+	}
+
+	it("sends another writer's patch of the failed reply Claude's copy of a summary carries", async () => {
+		const cwd = path.join(tempDir, "carried-reply");
+		const sessionManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const { failedId } = await seedCarriedReply(sessionManager);
+		const { session, mock } = startSession(sessionManager, claude);
+		await session.prompt("Continue.");
+		const carrier = liveSummary(session.messages);
+		const before = JSON.stringify(mock.calls[0]?.context.messages ?? []);
+		await patchElsewhere(sessionManager, [
+			{ entryId: failedId, message: { content: [{ type: "text", text: "PATCHED CARRIED REPLY" }] } },
+		]);
+
+		await session.prompt("Continue after the other writer's patch.");
+
+		const sent = JSON.stringify(mock.calls[1]?.context.messages ?? []);
+		expect({
+			carried: getLeftOutTurns(carrier)?.length,
+			before: [before.includes("CARRIED FAILED REPLY"), before.includes(REASONING)],
+			requests: mock.calls.length,
+			patched: sent.includes("PATCHED CARRIED REPLY"),
+			stale: sent.includes("CARRIED FAILED REPLY"),
+			reasoning: sent.includes(REASONING),
+		}).toEqual({
+			carried: 1,
+			before: [true, false],
+			requests: 2,
+			patched: true,
+			stale: false,
+			reasoning: false,
+		});
+	});
+
+	it("sends another writer's patch of a carried failed reply's text after a patch of the archive rebuilt the summary", async () => {
+		const cwd = path.join(tempDir, "carried-reply-rebuilt");
+		const sessionManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const { failedId, compactionId } = await seedCarriedReply(sessionManager);
+		const { session, mock } = startSession(sessionManager, gpt);
+		const built = liveSummary(session.messages);
+		const other = await renderArchive(failedId, "OTHER ");
+		await sessionManager.patchEntries([{ entryId: compactionId, entry: { preserveData: other.preserveData } }]);
+		// GPT reads the summary rebuilt with the archive put in place, the failed reply riding on it.
+		await session.prompt("Continue.");
+		const rebuilt = liveSummary(session.messages);
+		await patchElsewhere(sessionManager, [
+			{ entryId: failedId, message: { content: [{ type: "text", text: "PATCHED CARRIED REPLY" }] } },
+		]);
+
+		await session.prompt("Continue after the other writer's patch.");
+
+		const sent = JSON.stringify(mock.calls[1]?.context.messages ?? []);
+		expect({
+			rebuilt: rebuilt !== built && getLeftOutTurns(rebuilt)?.length === 1,
+			requests: mock.calls.length,
+			patched: sent.includes("PATCHED CARRIED REPLY"),
+			stale: sent.includes("CARRIED FAILED REPLY"),
+		}).toEqual({ rebuilt: true, requests: 2, patched: true, stale: false });
 	});
 
 	it("gives a side request to Claude the no-reasoning view while GPT stays active", async () => {

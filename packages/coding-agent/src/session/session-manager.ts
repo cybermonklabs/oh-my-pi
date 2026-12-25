@@ -91,6 +91,7 @@ import {
 	type CustomMessage,
 	type FileMentionMessage,
 	type HookMessage,
+	markProjectedEntry,
 	normalizeCustomMessagePayload,
 	type PythonExecutionMessage,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
@@ -281,6 +282,7 @@ import { recordSessionRecap, recordSessionTitle } from "./session-index";
 import {
 	applyEntryPatches,
 	type EntryPatch,
+	type EntryPatchTargets,
 	maskEntryPatchRecord,
 	setPatchedFields,
 	toEntryPatchData,
@@ -1407,6 +1409,8 @@ interface SessionHistory {
 	 * reads them, whatever the size of their prefix.
 	 */
 	readonly markedRecords: MarkedRecords;
+	/** A foreign append changed entries before this cut. Loading the prefix discards this history fence. */
+	foreignPatchBeforeCut?: true;
 }
 
 /** The entries of a session from a compaction's cut on, as `SessionManager.#loadTranscriptTail` read them. */
@@ -2127,6 +2131,45 @@ export class SessionExclusiveStopError extends Error {
 }
 
 /**
+ * What {@link SessionManager.takeInForeignWrites} rejects with when the session's journal changed size since this
+ * manager last read or wrote it and reading it failed: what another writer committed there (a patch that removed a
+ * value, among others) is unknown.
+ */
+export class SessionForeignWritesUnreadError extends Error {
+	constructor(
+		readonly sessionFile: string,
+		cause: unknown,
+	) {
+		super(`Session file ${sessionFile} changed since this process last read it, and reading it failed.`, { cause });
+		this.name = "SessionForeignWritesUnreadError";
+	}
+}
+
+class SessionForeignPatchHistoryUnreadError extends Error {
+	constructor(sessionFile: string, cause: unknown) {
+		super(`Cannot read the older entries of ${sessionFile} to apply another writer's patch.`, { cause });
+		this.name = "SessionForeignPatchHistoryUnreadError";
+	}
+}
+
+/**
+ * An entry another writer's records patched, as it stood before they applied: an assistant reply, its content cloned,
+ * or a compaction's `preserveData`, cloned ({@link SessionManager.onForeignEntryPatches}).
+ */
+export type ForeignPatchedEntryBefore =
+	| { readonly type: "message"; readonly message: SessionMessageEntry["message"] }
+	| { readonly type: "compaction"; readonly preserveData: CompactionEntry["preserveData"] };
+
+/**
+ * A subscriber of {@link SessionManager.onForeignEntryPatches}: the ids of the entries another writer's records patched,
+ * and, for those that are assistant replies or compactions, each as it stood before the patch.
+ */
+export type ForeignEntryPatchListener = (
+	entryIds: ReadonlySet<string>,
+	before: ReadonlyMap<string, ForeignPatchedEntryBefore>,
+) => void;
+
+/**
  * Thrown by {@link SessionManager.forkFrom} when the fork source is missing.
  * The CLI maps this to a clean session-resolution failure at its own boundary
  * (this module must not import `main.ts`, where `SessionResolutionError` lives).
@@ -2526,6 +2569,7 @@ export class SessionManager {
 	 */
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
+	#foreignEntryPatchCallbacks = new Set<ForeignEntryPatchListener>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
 	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
 	/**
@@ -2546,6 +2590,12 @@ export class SessionManager {
 	 * {@link close} gave the claim up, and once the claim was lost.
 	 */
 	#sessionClaim: { sessionId: string; release: (() => void) | undefined } | undefined;
+
+	/** The writer claim this manager holds on its current session, or none. */
+	#heldClaim(): { sessionId: string; release: (() => void) | undefined } | undefined {
+		const claim = this.#sessionClaim;
+		return claim?.release && claim.sessionId === this.#sessionId ? claim : undefined;
+	}
 	/**
 	 * Set once an `OMP_SESSION_EXCLUSIVE=1` session began to stop (see {@link #stopExclusive}): what a flush or close
 	 * that finds an entry unsaved rejects with, once `announced` (the stop line is on stderr), and whether the seal
@@ -3604,6 +3654,16 @@ export class SessionManager {
 	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
 		const leaf = this.#index.leafId();
 		const durable = this.#durable;
+		// A cold target is made whole without reading its images, and goes back to the store with the values
+		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
+		const hydrated: SessionEntry[] = [];
+		const targets = wholeTargetsOf(this.#index, hydrated);
+		// What the records patch, as it stands before anything of them is kept: a copy that cannot be made is left out,
+		// and the adoption goes on.
+		const before = this.#foreignPatchTargetsBefore(
+			found.foreign.filter(entry => !this.#index.has(entry.id)),
+			targets,
+		);
 		const kept: SessionEntry[] = [];
 		for (const entry of found.foreign) {
 			// A recovery that raced this one may already have kept it.
@@ -3618,10 +3678,6 @@ export class SessionManager {
 		this.#index.setLeaf(leaf);
 		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
 		this.#expectedDiskSize = diskSize;
-		// A cold target is made whole without reading its images, and goes back to the store with the values
-		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
-		const hydrated: SessionEntry[] = [];
-		const targets = wholeTargetsOf(this.#index, hydrated);
 		const pruned = applyToolResultPrunes(kept, targets);
 		const patched = applyEntryPatches(kept, targets);
 		// Past the adopted records, this manager's entries not yet in the file: the append writes them after those.
@@ -3630,7 +3686,16 @@ export class SessionManager {
 			if (!convertToColdEntry(target, () => this.#openColdStore()))
 				resolveBlobRefsInEntriesSync([target], this.#blobs);
 		}
-		if (pruned || patched) this.#bodyRevision++;
+		// A record naming an entry this manager does not hold (one before a partial resume's cut) changes nothing here;
+		// a load of the older entries applies it, and a context build refuses until then.
+		if (this.#history && kept.some(record => patchedEntryIds(record).some(id => !this.#index.has(id)))) {
+			this.#history.foreignPatchBeforeCut = true;
+		}
+		if (pruned || patched) {
+			this.#bodyRevision++;
+			// A copy of a patched entry held elsewhere (the live messages) is stale until it is rebuilt.
+			this.#notifyForeignEntryPatches(kept, before);
+		}
 		this.#durable =
 			found.extendsFrontier && durable && kept.length === found.foreign.length
 				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
@@ -3672,6 +3737,32 @@ export class SessionManager {
 			});
 			if (trimmed) record.data = { patches };
 		}
+	}
+
+	/**
+	 * Read the older entries when an adopted foreign patch named a target before the cut. This applies the patch
+	 * and removes the history fence. No read is needed after switching to a different journal.
+	 */
+	loadHistoryForForeignPatch(): Promise<void> | undefined {
+		const history = this.#history;
+		if (!history?.foreignPatchBeforeCut) return undefined;
+		return this.loadHistory().catch((cause: unknown) => {
+			throw new SessionForeignPatchHistoryUnreadError(history.file, cause);
+		});
+	}
+
+	/**
+	 * Report a failed prefix read to {@link takeInForeignWrites} without recording a disk write failure.
+	 */
+	async #readHistoryForForeignPatch(): Promise<{ error: unknown } | undefined> {
+		const load = this.loadHistoryForForeignPatch();
+		if (!load) return undefined;
+		try {
+			await load;
+		} catch (error) {
+			return { error };
+		}
+		return undefined;
 	}
 
 	/**
@@ -3899,6 +3990,92 @@ export class SessionManager {
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
 		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
 		return contested;
+	}
+
+	/**
+	 * Take in what another writer committed to this session's journal since this manager last read or wrote it,
+	 * writing nothing. The stored size is read behind this manager's own queued writes: on file storage always (a
+	 * stat); on a store whose size read is a statement (SQL, Redis) while this manager holds a writer claim on the
+	 * session, since a writer that takes none (an older omp, an external tool) can still write it. A store built
+	 * without claims (the SQL storage's SDK default, which keeps a store as it was before claims) is outside this
+	 * detection: it is not read before a request, and its appends do not check the stored size either, so another
+	 * writer's write there is not taken in. A size that cannot be read is no change known: nothing is taken in, and
+	 * the request goes ahead. Only when the size is not the one this manager expects is the journal read: the bytes
+	 * past the durable frontier alone when they are plain appends ({@link #adoptEntriesAppendedPastFrontier}),
+	 * else the whole journal, the entries before the newest compaction's cut first, and the other writer's entries
+	 * adopted as a recovery of a refused write does ({@link #adoptForeignEntries}, with its `entry_patch` and
+	 * `tool_result_prune` records applied and {@link onForeignEntryPatches} told). This holds while a rewrite is
+	 * required (a resume that tolerated a malformed record) and before the file is proven current: the scan finds the
+	 * other writer's entries by id. After a whole read the next write republishes against the size just read. A
+	 * journal that no longer holds this session, or that is gone, is left to that next write, which recovers or moves
+	 * off as it does now. A journal whose size changed and that cannot be read rejects
+	 * ({@link SessionForeignWritesUnreadError}): its caller cannot tell what the other writer changed. An adopted
+	 * patch that needs an unreadable prefix reports that failure instead. Whether anything was taken in.
+	 */
+	async takeInForeignWrites(): Promise<boolean> {
+		// A detached or stopped manager does not read its old journal. A live manager can still owe a prefix read
+		// when the current stored size is unknown, because adoption happens before that read.
+		if (!this.#persist || this.#released || this.#exclusiveStop) return false;
+		const outcome = await this.#scheduleDiskWork(async (): Promise<boolean | { error: unknown }> => {
+			const sessionFile = this.#sessionFile;
+			// A record adopted by its bytes since (an append's recovery adopts so too) may name an entry before the cut.
+			const missedOlder = await this.#readHistoryForForeignPatch();
+			if (missedOlder) return missedOlder;
+			if (!sessionFile || this.#sessionFile !== sessionFile || this.#expectedDiskSize === null) return false;
+			if (this.#storage.defersSyncPublish) {
+				await this.#storage.confirmWrites?.(sessionFile).catch(() => undefined);
+			}
+			if (this.#storage.readStoredSize && !this.#heldClaim()) return false;
+			let storedSize: number;
+			try {
+				storedSize = this.#storage.readStoredSize
+					? await this.#storage.readStoredSize(sessionFile)
+					: this.#storage.statSync(sessionFile).size;
+			} catch {
+				return false;
+			}
+			if (this.#sessionFile !== sessionFile) return false;
+			if (storedSize === this.#expectedDiskSize) return false;
+			const durable = this.#durable;
+			if (
+				durable?.generation === this.#entriesGeneration &&
+				durable.issuedSize === this.#expectedDiskSize &&
+				storedSize > durable.issuedSize &&
+				this.#adoptEntriesAppendedPastFrontier(sessionFile, durable, storedSize)
+			) {
+				return (await this.#readHistoryForForeignPatch()) ?? true;
+			}
+			try {
+				if (this.#storage.defersSyncPublish) await this.#storage.refresh?.({ paths: [sessionFile] });
+				if (this.#history) await this.loadHistory();
+			} catch (error) {
+				return { error: new SessionForeignWritesUnreadError(sessionFile, error) };
+			}
+			const epoch = this.#diskEpoch;
+			const scan = this.#foreignEntryScan();
+			try {
+				await visitEntriesFromFileStream(sessionFile, scan.visit, {
+					...scan.options,
+					storage: this.#storage,
+					throwIfMissing: true,
+				});
+			} catch (error) {
+				return isEnoent(error) || isEnotdir(error)
+					? false
+					: { error: new SessionForeignWritesUnreadError(sessionFile, error) };
+			}
+			if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile) return false;
+			const found = scan.found();
+			if (!found || found.foreign.length === 0) return false;
+			await resolveBlobRefsInEntries(found.foreign, this.#blobs);
+			if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile) return false;
+			this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
+			return true;
+		});
+		if (typeof outcome === "object" && outcome !== null) {
+			throw outcome.error;
+		}
+		return outcome === true;
 	}
 
 	/**
@@ -6358,6 +6535,64 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Of the entries this manager holds that `records` patch, each one a subscriber of {@link onForeignEntryPatches} may
+	 * need as it stands before they apply, copied: an assistant reply (a running loop holds its own object of one, which
+	 * may name no entry; a tool result, a user message or a note reaches the loop as the stored object), its content
+	 * cloned, and a compaction's `preserveData`, cloned ({@link ForeignPatchedEntryBefore}). A copy that cannot be made (a
+	 * value that does not clone) is left out. Nothing when no one subscribes.
+	 */
+	#foreignPatchTargetsBefore(
+		records: readonly SessionEntry[],
+		targets: EntryPatchTargets,
+	): ReadonlyMap<string, ForeignPatchedEntryBefore> {
+		const before = new Map<string, ForeignPatchedEntryBefore>();
+		if (this.#foreignEntryPatchCallbacks.size === 0) return before;
+		for (const record of records) {
+			for (const id of patchedEntryIds(record)) {
+				if (before.has(id) || !this.#index.has(id)) continue;
+				const target = targets.get(id);
+				try {
+					if (target?.type === "message" && target.message.role === "assistant") {
+						const message = { ...target.message, content: structuredClone(target.message.content) };
+						before.set(id, { type: "message", message });
+					} else if (target?.type === "compaction") {
+						before.set(id, { type: "compaction", preserveData: structuredClone(target.preserveData) });
+					}
+				} catch (err) {
+					logger.debug("SessionManager: no copy of a patched entry as it stood before the patch", {
+						entryId: id,
+						error: String(err),
+					});
+				}
+			}
+		}
+		return before;
+	}
+
+	/**
+	 * Tell {@link onForeignEntryPatches} subscribers the entries this manager holds that `records` patch, with `before`,
+	 * those entries as they stood before the records applied ({@link #foreignPatchTargetsBefore}).
+	 */
+	#notifyForeignEntryPatches(
+		records: readonly SessionEntry[],
+		before: ReadonlyMap<string, ForeignPatchedEntryBefore>,
+	): void {
+		if (this.#foreignEntryPatchCallbacks.size === 0) return;
+		const entryIds = new Set<string>();
+		for (const record of records) {
+			for (const id of patchedEntryIds(record)) if (this.#index.has(id)) entryIds.add(id);
+		}
+		if (entryIds.size === 0) return;
+		for (const callback of Array.from(this.#foreignEntryPatchCallbacks)) {
+			try {
+				callback(entryIds, before);
+			} catch (err) {
+				logger.warn("SessionManager: foreign entry patch hook failed", { error: String(err) });
+			}
+		}
+	}
+
 	static #cleanTitle(raw: string): string {
 		return raw
 			.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
@@ -6470,7 +6705,7 @@ export class SessionManager {
 			oversizedLines: new Set(this.#oversizedLines),
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
-			history: this.#history,
+			history: this.#history && { ...this.#history },
 		};
 	}
 
@@ -6548,8 +6783,8 @@ export class SessionManager {
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
-		// A snapshot of a session read from its newest compaction on holds the entries from the cut on.
-		this.#history = snapshot.history;
+		// A snapshot holds the entries from the cut on and its own pending foreign patch state.
+		this.#history = snapshot.history && { ...snapshot.history };
 		this.#historyLoad = undefined;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
 		// The leaf the snapshot had, not the newest entry the replay above leaves it on.
@@ -10501,6 +10736,24 @@ export class SessionManager {
 	}
 
 	/**
+	 * Subscribe to the entries of this session another writer's records
+	 * changed in place: an `entry_patch` or `tool_result_prune` record that a
+	 * write of this manager took in from the journal set fields on them, as a
+	 * load does (see `#adoptForeignEntries`). An entry the live messages copy
+	 * (a custom message, a failed or cut reply) is stale there until they are
+	 * rebuilt. `cb` gets the ids of those entries and, for each patched
+	 * assistant reply or compaction, a copy of it as it stood before the records
+	 * applied ({@link ForeignPatchedEntryBefore}). It runs inside the write that took
+	 * the records in: it must not write to the session itself.
+	 */
+	onForeignEntryPatches(cb: ForeignEntryPatchListener): () => void {
+		this.#foreignEntryPatchCallbacks.add(cb);
+		return () => {
+			this.#foreignEntryPatchCallbacks.delete(cb);
+		};
+	}
+
+	/**
 	 * The persistence failure latched for the current session file, or
 	 * `undefined`: the one a rejecting flush()/close() throws.
 	 */
@@ -10788,6 +11041,7 @@ export class SessionManager {
 	): string {
 		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
 		this.#recordEntry(entry);
+		markProjectedEntry(message, entry.id);
 		return entry.id;
 	}
 
@@ -11262,10 +11516,10 @@ export class SessionManager {
 	/**
 	 * Append `message`, a custom message the agent was sent, as its entry ({@link appendCustomMessageEntry}). The entry
 	 * keeps the message's own timestamp: what names a turn by it (the image clamp, the date/cwd reminder) finds, after
-	 * a re-read, the same turn the model was sent.
+	 * a re-read, the same turn the model was sent. `message` is marked as standing for the entry (`projectedEntryId`).
 	 */
 	appendCustomMessage<T>(message: CustomMessage<T>): string {
-		return this.appendCustomMessageEntry(
+		const entryId = this.appendCustomMessageEntry(
 			message.customType,
 			message.content,
 			message.display,
@@ -11273,6 +11527,8 @@ export class SessionManager {
 			message.attribution,
 			message.timestamp,
 		);
+		markProjectedEntry(message, entryId);
+		return entryId;
 	}
 
 	/** Append a TTSR injection entry recording which rules were injected. */

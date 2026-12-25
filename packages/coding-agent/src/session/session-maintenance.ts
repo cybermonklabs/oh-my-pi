@@ -120,7 +120,6 @@ import {
 	compactionArchiveKey,
 	type FrameDataResolver,
 	compactionSummaryEntry,
-	copyCompactionSummaryEntry,
 	isStoredVariant,
 	type Journal,
 	journalCopiedFrom,
@@ -131,6 +130,8 @@ import type { EntryPatch } from "./entry-patches";
 import {
 	assistantTurnDelivered,
 	convertToLlm,
+	copyEntryProvenance,
+	copyProjectedEntry,
 	hasStrippableImages,
 	invalidateConvertToLlmArrayCache,
 	isExcludedFromContext,
@@ -145,10 +146,11 @@ import {
 	resolveContextPromotionConfiguredTarget,
 	resolveRoleModelFull,
 } from "./role-models";
-import type { BuildSessionContextOptions, SessionContext } from "./session-context";
+import type { BuildSessionContextOptions, CompactionSummaryProjection, SessionContext } from "./session-context";
 import {
 	buildSessionContext,
 	compactionContextStart,
+	compactionSummaryProjection,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
@@ -450,6 +452,27 @@ const SNAPCOMPACT_POST_COMPACTION_TARGET = 0.6;
 /** Payload-shaped 413s share text patterns with overflow; trust the payload classification when local
  *  occupancy stays under this ceiling (≥10% headroom) and reported usage stays within the window (#9235). */
 const PAYLOAD_REJECTION_OCCUPANCY_CEILING = 0.9;
+
+/** Whether `message` holds `projection` (compared by value: a native replay payload is built anew per build). */
+function holdsProjection(
+	message: CompactionSummaryMessage,
+	projection: CompactionSummaryProjection | undefined,
+): boolean {
+	return (
+		projection === undefined ||
+		(Bun.deepEquals(message.warning, projection.warning) &&
+			Bun.deepEquals(message.tokensAfter, projection.tokensAfter) &&
+			Bun.deepEquals(message.providerPayload, projection.providerPayload))
+	);
+}
+
+/** Give `copy`, a summary copy made here, `projection`'s fields, as a context build sets them on a summary it makes. */
+function setProjection(copy: CompactionSummaryMessage, projection: CompactionSummaryProjection | undefined): void {
+	if (!projection) return;
+	copy.warning = projection.warning;
+	copy.tokensAfter = projection.tokensAfter;
+	copy.providerPayload = projection.providerPayload;
+}
 
 /** A speculation-produced compaction result, ready to commit at threshold. */
 interface ArmedSpeculation {
@@ -862,14 +885,18 @@ export class SessionMaintenance {
 	>();
 	/** Reader copies that read an archive as text in place of its frames. */
 	readonly #textCopies = new WeakSet<AgentMessage>();
-	/** Summaries rebuilt with the archive a patch put in place of the one they were built with ({@link #rebuiltSummary}):
-	 *  each reads as its original does now, after another patch too. */
+	/** Summaries rebuilt with the archive a patch put in place of the one they were built with, or with the fields a patch
+	 *  of their compaction changed ({@link #rebuiltSummary}): each reads as its original does now, after another patch too. */
 	readonly #rebuiltCopies = new WeakSet<AgentMessage>();
 	/** Reader copies of archive summary messages keyed by the original message, then by {@link ArchiveReader.key},
-	 *  so repeated swaps keep one identity. */
+	 *  so repeated swaps keep one identity; with the body revision at which each was last found to hold its compaction's
+	 *  fields ({@link #readerMessage}). */
 	readonly #readerSummaries = new WeakMap<
 		AgentMessage,
-		Map<ArchiveReader["key"], { view: snapcompact.ArchiveView; message: CompactionSummaryMessage }>
+		Map<
+			ArchiveReader["key"],
+			{ view: snapcompact.ArchiveView; message: CompactionSummaryMessage; bodyRevision: number }
+		>
 	>();
 	/** The original summary message behind each reader copy, restored for readers that read the original. */
 	readonly #originalSummaries = new WeakMap<AgentMessage, CompactionSummaryMessage>();
@@ -892,6 +919,7 @@ export class SessionMaintenance {
 			length: number;
 			first: AgentMessage | undefined;
 			revision: string;
+			bodyRevision: number;
 			summaries: readonly AgentMessage[];
 		}
 	>();
@@ -4035,7 +4063,7 @@ export class SessionMaintenance {
 				if (message && message.role !== "assistant" && !isReplyLeftOut(message)) {
 					const marked: AgentMessage & ReplyLeftOutCarrier = { ...message };
 					markReplyLeftOut(marked);
-					copyCompactionSummaryEntry(marked, message);
+					copyEntryProvenance(marked, message);
 					this.#host.agent.replaceMessages(messages.with(index, marked));
 				}
 			}
@@ -5513,6 +5541,7 @@ export class SessionMaintenance {
 		const scanned = lists.map(list => list.length);
 		// Read before the awaits: a patch while they run makes the next scan visit these summaries again.
 		const revision = this.#archiveRevision;
+		const bodyRevision = this.#host.sessionManager.bodyRevision;
 		const scans = lists.map(list => this.#priorScan(list, scanKey, journal));
 		const visits = lists.map((list, index) => {
 			const scan = scans[index];
@@ -5551,6 +5580,7 @@ export class SessionMaintenance {
 				length: scanned[index]!,
 				first: list[0],
 				revision,
+				bodyRevision,
 				summaries: [...kept, ...visited],
 			});
 		});
@@ -5563,6 +5593,29 @@ export class SessionMaintenance {
 		return scan?.key === scanKey && scan.journal === journal && scan.first === list[0] && scan.length <= list.length
 			? scan
 			: undefined;
+	}
+
+	/**
+	 * Whether the archive a request reads from `lists` may be stale: a scan of one of them
+	 * ({@link renderArchiveForModel}) read the session at a body revision it no longer holds, so a patch taken in since
+	 * (one a write of a later hook took in, which can replace an archive without replacing any live message) is unseen.
+	 * A list no render scanned is not behind: the next render reads it whole.
+	 */
+	summaryScanBehind(lists: readonly (readonly AgentMessage[])[]): boolean {
+		const bodyRevision = this.#host.sessionManager.bodyRevision;
+		return lists.some(list => {
+			const scan = this.#summaryScans.get(list);
+			return scan !== undefined && scan.bodyRevision !== bodyRevision;
+		});
+	}
+
+	/**
+	 * Forget how far `lists` were scanned for summaries to swap, so the next {@link renderArchiveForModel} reads each
+	 * whole: a list written in place (a reshape of a run's own array) can hold, at any index, a summary its scan record
+	 * does not name.
+	 */
+	forgetSummaryScans(lists: readonly (readonly AgentMessage[])[]): void {
+		for (const list of lists) this.#summaryScans.delete(list);
 	}
 
 	/**
@@ -5584,6 +5637,9 @@ export class SessionMaintenance {
 		for (const messages of lists) {
 			for (const message of messages ?? []) {
 				if (message.role !== "compactionSummary" || replacements.has(message)) continue;
+				// An earlier summary's variant write may have adopted a patch that invalidates the resume record.
+				const historyLoad = this.#host.sessionManager.loadHistoryForForeignPatch();
+				if (historyLoad) await historyLoad;
 				const original = this.#originalSummaries.get(message) ?? message;
 				let wanted: CompactionSummaryMessage;
 				if (reader.withoutFrames && mayHoldArchive(original)) {
@@ -5755,11 +5811,13 @@ export class SessionMaintenance {
 
 	/**
 	 * `message`, a summary as a context build made it, as it reads now. It carries the blocks of the archive its
-	 * compaction held when it was built ({@link CompactionSummaryLink.archive}); once a patch has added, removed or
-	 * replaced that archive, a copy with the blocks of the archive the compaction holds now, or with none, reads in its
-	 * place, one per summary and archive. Decided once per loaded branch and body revision, without the bound check of
-	 * a reader's lookup. A summary whose link names another journal or no archive it was built from, or whose compaction
-	 * is not on the branch (one a compaction is committing), reads as it is.
+	 * compaction held when it was built ({@link CompactionSummaryLink.archive}) and the fields it took from the compaction
+	 * ({@link compactionSummaryProjection}: the warning, the tokens after, the native replay); once a patch has added,
+	 * removed or replaced that archive, or changed one of those fields, a copy with the blocks of the archive the
+	 * compaction holds now, or with none, and with its fields now, reads in its place, one per summary, archive and
+	 * fields. Decided once per loaded branch and body revision, without the bound check of a reader's lookup. A summary
+	 * whose link names another journal or no archive it was built from, or whose compaction is not on the branch (one a
+	 * compaction is committing), reads as it is.
 	 */
 	#currentOriginal(message: CompactionSummaryMessage): CompactionSummaryMessage {
 		const link = this.#journalLink(message);
@@ -5774,12 +5832,13 @@ export class SessionMaintenance {
 		// The compaction the branch holds under the link's id, whatever its archive ({@link #linkedCompaction}).
 		const entry = this.#linkedCompaction(message, link, branch);
 		const archive = entry ? (this.#archiveKey(entry) ?? null) : link.archive;
+		const projection = entry && compactionSummaryProjection(entry);
 		let current = message;
-		if (archive !== link.archive) {
+		if (archive !== link.archive || !holdsProjection(message, projection)) {
 			current =
-				known?.link === link && known.archive === archive
+				known?.link === link && known.archive === archive && holdsProjection(known.message, projection)
 					? known.message
-					: this.#rebuiltSummary(message, link, entry, archive);
+					: this.#rebuiltSummary(message, link, entry, archive, projection);
 		}
 		this.#currentOriginals.set(message, {
 			link,
@@ -5791,23 +5850,29 @@ export class SessionMaintenance {
 		return current;
 	}
 
-	/** `message` with the blocks of `entry`'s archive (`archive`), or with none: the copy {@link #currentOriginal} reads
-	 *  in its place, which readers swap as they swap `message`. */
+	/** `message` with the blocks of `entry`'s archive (`archive`), or with none, and with the fields `projection` gives:
+	 *  the copy {@link #currentOriginal} reads in its place, which readers swap as they swap `message`. An archive that
+	 *  is still the one `message` was built from keeps its blocks. */
 	#rebuiltSummary(
 		message: CompactionSummaryMessage,
 		link: CompactionSummaryLink,
 		entry: CompactionEntry | undefined,
 		archive: object | null,
+		projection: CompactionSummaryProjection | undefined,
 	): CompactionSummaryMessage {
-		const preserved = entry && archive ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
-		const blocks = preserved ? this.#host.sessionManager.snapcompactHistoryBlocks(preserved) : [];
-		const images = blocks.filter(block => block.type === "image");
-		const rebuilt: CompactionSummaryMessage = {
-			...message,
-			blocks: blocks.length > 0 ? blocks : undefined,
-			images: images.length > 0 ? images : undefined,
-		};
-		setCompactionSummaryEntry(rebuilt, { ...link, archive });
+		const rebuilt: CompactionSummaryMessage = { ...message };
+		let rebuiltLink = link;
+		if (archive !== link.archive) {
+			const preserved = entry && archive ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
+			const blocks = preserved ? this.#host.sessionManager.snapcompactHistoryBlocks(preserved) : [];
+			const images = blocks.filter(block => block.type === "image");
+			rebuilt.blocks = blocks.length > 0 ? blocks : undefined;
+			rebuilt.images = images.length > 0 ? images : undefined;
+			rebuiltLink = { ...link, archive };
+		}
+		setProjection(rebuilt, projection);
+		copyProjectedEntry(rebuilt, message);
+		setCompactionSummaryEntry(rebuilt, rebuiltLink);
 		this.#originalSummaries.set(rebuilt, message);
 		this.#rebuiltCopies.add(rebuilt);
 		return rebuilt;
@@ -5866,6 +5931,7 @@ export class SessionMaintenance {
 		else delete copy.blocks;
 		if (original.images) copy.images = original.images.slice();
 		else delete copy.images;
+		copyProjectedEntry(copy, message);
 		setCompactionSummaryEntry(copy, { ...link, journal });
 		this.#copiedSummaries.set(message, copy);
 		return copy;
@@ -5981,6 +6047,9 @@ export class SessionMaintenance {
 				return view ? this.#readerMessage(message, view, reader) : this.#currentOriginal(message);
 			}
 			if (rereads < SUMMARY_REREADS) {
+				// The write of the variant just rendered can adopt a patch that makes the next lookup need older entries.
+				const historyLoad = this.#host.sessionManager.loadHistoryForForeignPatch();
+				if (historyLoad) await historyLoad;
 				return this.#readerSummary(message, model, reader, this.#backingArchiveEntry(message), rereads + 1);
 			}
 		}
@@ -6006,7 +6075,11 @@ export class SessionMaintenance {
 		return this.#currentOriginal(message);
 	}
 
-	/** `message` rebuilt from `view`, one copy per original, reader and view. */
+	/**
+	 * `message` rebuilt from `view`, with the fields its compaction gives it now ({@link compactionSummaryProjection}):
+	 * one copy per original, reader, view and fields. A cached copy is checked against those fields again at each body
+	 * revision, so a reader cached before a patch of the compaction (a switch back to it) gets them too.
+	 */
 	#readerMessage(
 		message: CompactionSummaryMessage,
 		view: snapcompact.ArchiveView,
@@ -6017,8 +6090,14 @@ export class SessionMaintenance {
 			cache = new Map();
 			this.#readerSummaries.set(message, cache);
 		}
+		const bodyRevision = this.#host.sessionManager.bodyRevision;
 		const cached = cache.get(reader.key);
-		if (cached?.view === view) return cached.message;
+		if (cached?.view === view && cached.bodyRevision === bodyRevision) return cached.message;
+		const projection = this.#summaryProjection(message);
+		if (cached?.view === view && holdsProjection(cached.message, projection)) {
+			cached.bodyRevision = bodyRevision;
+			return cached.message;
+		}
 		const blocks = this.#host.sessionManager.snapcompactHistoryBlocks(view.archive);
 		const images = blocks.filter(block => block.type === "image");
 		const readerMessage: CompactionSummaryMessage = {
@@ -6027,12 +6106,20 @@ export class SessionMaintenance {
 			blocks: blocks.length > 0 ? blocks : undefined,
 			images: images.length > 0 ? images : undefined,
 		};
-		cache.set(reader.key, { view, message: readerMessage });
+		setProjection(readerMessage, projection);
+		cache.set(reader.key, { view, message: readerMessage, bodyRevision });
 		this.#originalSummaries.set(readerMessage, message);
 		// A copy of it made later (a Retry that drops a turn it carries) still names the compaction.
-		copyCompactionSummaryEntry(readerMessage, message);
+		copyEntryProvenance(readerMessage, message);
 		if (reader.withoutFrames) this.#textCopies.add(readerMessage);
 		return readerMessage;
+	}
+
+	/** What `message`'s compaction gives it now ({@link compactionSummaryProjection}), when the loaded branch holds it. */
+	#summaryProjection(message: CompactionSummaryMessage): CompactionSummaryProjection | undefined {
+		const link = this.#journalLink(message);
+		const entry = link && this.#linkedCompaction(message, link, this.#host.sessionManager.getLoadedBranch());
+		return entry ? compactionSummaryProjection(entry) : undefined;
 	}
 
 	/**
