@@ -132,7 +132,13 @@ function validBranchEntry(entry: FileEntry): boolean {
 export async function readRestoreTranscripts<T extends object>(
 	sessionFile: string,
 	storage: SessionStorage,
-	summarize: (sub: SubSession, branch: readonly SessionEntry[], restorable: boolean, hasChildren: boolean) => T,
+	summarize: (
+		sub: SubSession,
+		branch: readonly SessionEntry[],
+		restorable: boolean,
+		hasChildren: boolean,
+		transcript: string,
+	) => T,
 ) {
 	const files = await listSubSessionFiles(sessionFile, storage);
 	const byKey = new Map(files.map(file => [file.key, file]));
@@ -146,7 +152,9 @@ export async function readRestoreTranscripts<T extends object>(
 		if (!sub || (sub.aborted && !isAncestor)) return undefined;
 		const branch = activeBranch(sub.entries, sub.leafId);
 		const restorable = !sub.aborted && hasRestorableTurn(branch);
-		return isAncestor || restorable ? summarize(sub, branch, restorable, parents.has(file.key)) : undefined;
+		return isAncestor || restorable
+			? summarize(sub, branch, restorable, parents.has(file.key), file.file)
+			: undefined;
 	};
 	for (let i = files.length - 1; i >= 0; i--) {
 		const file = files[i]!;

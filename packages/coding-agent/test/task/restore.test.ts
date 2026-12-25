@@ -42,7 +42,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as subSessionsModule from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { type RestoreOutcome, restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { readRestoreTranscripts } from "@oh-my-pi/pi-coding-agent/task/restore-transcripts";
 import { TASK_LAUNCH_DISCARDED_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -431,19 +431,9 @@ describe("restoreSession (omp --restore)", () => {
 	/**
 	 * Restores the parent session `main` in a new process, as its last one left it: what went on, and
 	 * the parent's own resumed turn, called with the cut-off calls that started relaunched subagents.
-	 * `extraEntries` join the parent's entries as a file holding them would give them (a corrupt one).
 	 */
-	async function restoreParent(
-		main: SessionManager,
-		mainFile: string,
-		extraEntries: readonly SessionEntry[] = [],
-		storage?: SessionStorage,
-	) {
-		const sessionManager = restoringSessionManager(
-			mainFile,
-			[...main.getEntries(), ...extraEntries],
-			main.getLeafId(),
-		);
+	async function restoreParent(main: SessionManager, mainFile: string, storage?: SessionStorage) {
+		const sessionManager = restoringSessionManager(mainFile, main.getEntries(), main.getLeafId());
 		await main.close();
 		return restoreWith(sessionManager, storage);
 	}
@@ -469,6 +459,62 @@ describe("restoreSession (omp --restore)", () => {
 		return { outcome, followUp, restoreTurn, sessionManager };
 	}
 
+	/**
+	 * How long restore may run in {@link restoreParentInWorker} before the test calls it hung: a real timer, since the
+	 * loop it catches spins on another thread, which no fake clock drives. It is cleared as soon as restore ends.
+	 */
+	const RESTORE_DEADLINE_MS = 10_000;
+
+	/**
+	 * The timeout of a test that restores in {@link restoreParentInWorker}: loading the worker takes seconds, and
+	 * {@link RESTORE_DEADLINE_MS} must fire first, so a hang fails that test with its own message.
+	 */
+	const WORKER_TEST_TIMEOUT_MS = 30_000;
+
+	/**
+	 * Restores `main` as {@link restoreParent} does, through {@link restoringSessionManager}, but on a worker thread,
+	 * and fails the test when restore has not ended {@link RESTORE_DEADLINE_MS} after the worker loaded. A walk over
+	 * the transcript's parents that never ends is a synchronous loop: on the test's own thread it would block every
+	 * timer, so no per-test timeout could fire and the whole run would hang. `extraEntries` join the parent's entries
+	 * as a file holding them would give them (a corrupt one). The worker's job manager is a stub: relaunched subagents'
+	 * jobs are neither registered nor run.
+	 * Returns the outcome, and the context of each warning that a transcript holds entries whose parents run in a cycle.
+	 */
+	async function restoreParentInWorker(
+		main: SessionManager,
+		mainFile: string,
+		extraEntries: readonly SessionEntry[] = [],
+	): Promise<{ outcome: RestoreOutcome; cycleWarnings: unknown[] }> {
+		const entries = [...main.getEntries(), ...extraEntries];
+		const leafId = main.getLeafId();
+		await main.close();
+		const worker = new Worker(new URL("../fixtures/restore-worker.ts", import.meta.url).href, { type: "module" });
+		const done = Promise.withResolvers<{ outcome: RestoreOutcome; warnings: Parameters<typeof logger.warn>[] }>();
+		let deadline: Timer | undefined;
+		worker.addEventListener("message", (event: MessageEvent) => {
+			if (event.data === "ready") {
+				deadline = setTimeout(
+					() => done.reject(new Error(`restore did not end within ${RESTORE_DEADLINE_MS} ms`)),
+					RESTORE_DEADLINE_MS,
+				);
+				worker.postMessage({ mainFile, entries, leafId });
+			} else if (event.data.error !== undefined) {
+				done.reject(new Error(event.data.error));
+			} else {
+				done.resolve(event.data);
+			}
+		});
+		worker.addEventListener("error", event => done.reject(event.error ?? new Error(event.message)));
+		try {
+			const { outcome, warnings } = await done.promise;
+			const cycleWarnings = warnings.filter(([message]) => message.includes("cycle")).map(([, context]) => context);
+			return { outcome, cycleWarnings };
+		} finally {
+			clearTimeout(deadline);
+			worker.terminate();
+		}
+	}
+
 	/** A parent session that asked for work: its file, and the manager that writes it. */
 	function openParent(storage?: SessionStorage): { main: SessionManager; mainFile: string; cwd: string } {
 		tempDir = TempDir.createSync("@pi-restore-parent-waits-");
@@ -478,6 +524,18 @@ describe("restoreSession (omp --restore)", () => {
 		if (!mainFile) throw new Error("Expected a persisted session file");
 		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 		return { main, mainFile, cwd };
+	}
+
+	/**
+	 * Two off-branch entries a corrupt file can hold, each the other's parent. `activeLeafId` keeps the leaf the file
+	 * selected when they are its last records.
+	 */
+	function parentCycle(activeLeafId?: string): SessionEntry[] {
+		const timestamp = new Date().toISOString();
+		return [
+			{ type: "custom", id: "cycle-a", parentId: "cycle-b", timestamp, customType: "note", data: {}, activeLeafId },
+			{ type: "custom", id: "cycle-b", parentId: "cycle-a", timestamp, customType: "note", data: {}, activeLeafId },
+		] as unknown as SessionEntry[];
 	}
 
 	it("goes on with each subagent cut off mid-turn as a job its parent receives, not with finished or killed ones", async () => {
@@ -800,7 +858,7 @@ describe("restoreSession (omp --restore)", () => {
 				return windows;
 			});
 			try {
-				const { outcome, followUp } = await restoreParent(main, mainFile, [], storage);
+				const { outcome, followUp } = await restoreParent(main, mainFile, storage);
 				expect(outcome.subagents).toEqual(["Cut"]);
 				expect(followUp).toHaveBeenCalledTimes(1);
 				expect(followUp.mock.calls[0]?.[0]).toMatchObject({ id: "Cut", restore: true, message: "Cut task" });
@@ -973,7 +1031,7 @@ describe("restoreSession (omp --restore)", () => {
 			prefix + '{"unfinished":' + " ".repeat(70_000) + `\n${JSON.stringify(reply)}\n${JSON.stringify(exit)}\n`,
 		);
 		const read = vi.spyOn(storage, "readText");
-		const { outcome } = await restoreParent(main, mainFile, [], storage);
+		const { outcome } = await restoreParent(main, mainFile, storage);
 		expect(outcome.subagents).not.toContain("Done");
 		expect(outcome.subagents).toEqual(["Cut"]);
 		expect(read.mock.calls.some(([file]) => file === finishedFile)).toBe(false);
@@ -1004,7 +1062,7 @@ describe("restoreSession (omp --restore)", () => {
 			return windows;
 		});
 		try {
-			const { outcome, restoreTurn } = await restoreParent(main, mainFile, [], storage);
+			const { outcome, restoreTurn } = await restoreParent(main, mainFile, storage);
 			expect(outcome.subagents).toEqual([]);
 			expect(restoreTurn).toHaveBeenCalledWith({ relaunched: {}, ran: { call_pool: [...ids].sort() } });
 			expect(read.mock.calls.filter(([file]) => file !== mainFile)).toHaveLength(0);
@@ -1031,7 +1089,7 @@ describe("restoreSession (omp --restore)", () => {
 		main.appendMessage(finished[1]!);
 		const read = vi.spyOn(storage, "readText");
 
-		const { outcome } = await restoreParent(main, mainFile, [], storage);
+		const { outcome } = await restoreParent(main, mainFile, storage);
 		expect(outcome).toEqual({ subagents: [], turn: false });
 		expect(read.mock.calls.filter(([file]) => file !== mainFile)).toHaveLength(0);
 	});
@@ -1055,7 +1113,7 @@ describe("restoreSession (omp --restore)", () => {
 		await fs.writeFile(getAgentTombstonePath(killedFile), "");
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 
-		const { outcome } = await restoreParent(main, mainFile, [], storage);
+		const { outcome } = await restoreParent(main, mainFile, storage);
 		expect(outcome.subagents).toEqual([]);
 		expect(warn).toHaveBeenCalledWith("Subagent transcript unreadable; not restored", { key: "LiveBad" });
 		expect(warn).toHaveBeenCalledWith("Subagent transcript unreadable; not restored", { key: "KilledBad" });
@@ -1624,6 +1682,69 @@ describe("restoreSession (omp --restore)", () => {
 		expect(outcome).toEqual({ turn: false, subagents: [] });
 	});
 
+	for (const [shape, corruptEntries] of Object.entries<(input: string, first: SessionEntry) => SessionEntry[]>({
+		"off-branch entries whose parents run in a cycle": () => parentCycle(),
+		// The replay-branch walk records the branch root it finds for each id it passes. The first copy of `dup` has
+		// its parent on the branch, so the walks from `dup-child` and from the second copy stop at that recorded root
+		// before they meet the cycle: only the walk to where the reply forked meets it.
+		"a later copy of an off-branch entry's id, which makes their parents run in a cycle": input => {
+			const timestamp = new Date().toISOString();
+			return [
+				{ type: "custom", id: "dup", parentId: input, timestamp, customType: "note", data: {} },
+				{ type: "custom", id: "dup-child", parentId: "dup", timestamp, customType: "note", data: {} },
+				{ type: "custom", id: "dup", parentId: "dup-child", timestamp, customType: "note", data: {} },
+			] as unknown as SessionEntry[];
+		},
+		// The later copy of the selected branch's first entry names an entry of the cycle as its parent: the walk from
+		// the leaf runs into the cycle and stops at its repeat, so the selected branch begins with the cycle, before the
+		// input. `cycle-off` forks from the cycle, before the input, so it moves no fork, and the walks from the entries
+		// off the selected branch stop at the cycle before they meet its repeat: only the walk from the leaf meets it.
+		"a later copy of its first entry whose parent is in a cycle, which puts the cycle on the selected branch": (
+			_input,
+			first,
+		) => {
+			const timestamp = new Date().toISOString();
+			return [
+				{ ...first, parentId: "cycle-a" },
+				...parentCycle(),
+				{ type: "custom", id: "cycle-off", parentId: "cycle-a", timestamp, customType: "note", data: {} },
+			] as unknown as SessionEntry[];
+		},
+	})) {
+		it(
+			`relaunches only the streamed reply's spawn when the parent's file also holds ${shape}`,
+			async () => {
+				// If this regresses, the walk from an off-branch entry to where it forks from the selected branch
+				// follows the cycle for ever, and `--restore` never ends, at full CPU (the restore deadline fails the
+				// test); the cycle's branch moves the fork that places the parent's return to the input; or restore
+				// does not warn of the file. The same case without the corrupt entries is the test "relaunches
+				// only the spawn of the reply that streamed after the parent went back to the input, not one of
+				// the reply it replaced".
+				const tick = clockFrom(Date.parse("2026-11-17T12:00:00.000Z"));
+				const { main, mainFile, cwd } = openParent();
+				const input = main.getLeafId();
+				if (!input) throw new Error("Expected the parent's input entry");
+				tick();
+				main.appendMessage(toolCallMessage("call_eval_replaced", "eval"));
+				tick();
+				await writeSubagent(mainFile, cwd, "Replaced", stranded, { normalExit: true });
+				tick();
+				main.branchWithSummary(input, "The replaced reply ran a cell.");
+				tick();
+				await writeSubagent(mainFile, cwd, "Streamed", stranded, { normalExit: true });
+				const first = main.getBranch()[0];
+				if (!first) throw new Error("Expected the parent's selected branch");
+				const extraEntries = corruptEntries(input, first);
+
+				const { outcome, cycleWarnings } = await restoreParentInWorker(main, mainFile, extraEntries);
+
+				expect(outcome).toEqual({ turn: false, subagents: ["Streamed"] });
+				expect(cycleWarnings).toEqual([{ transcript: mainFile }]);
+			},
+			WORKER_TEST_TIMEOUT_MS,
+		);
+	}
+
 	it("does not relaunch a key-stranded subagent of a turn its parent ended by an abort that gave a reason", async () => {
 		// If this regresses, an abort with a caller's own reason reads as a process exit here though it reads as a turn
 		// the parent took everywhere else: the subagent of a turn that lived on and ended is relaunched.
@@ -1756,6 +1877,32 @@ describe("restoreSession (omp --restore)", () => {
 		outer.appendMessage({ role: "user", content: "Outer task", timestamp: Date.now() });
 		return { outer, outerFile };
 	}
+
+	it.each([false, true])(
+		"goes on with a parent subagent cut off before its reply to its input was saved, its file holding off-branch entries whose parents run in a cycle: %p",
+		async cycle => {
+			// If this regresses, the walk from an off-branch entry to where it forks from the selected branch follows the
+			// cycle for ever, and `--restore` never ends, at full CPU (the restore deadline fails the test). Without the
+			// cycle: the control.
+			const { main, mainFile, cwd } = openParent();
+			const { outer, outerFile } = await openOuter(main, mainFile, cwd);
+			const input = outer.getLeafId();
+			if (!input) throw new Error("Expected Outer's input entry");
+			await outer.close();
+			// Outer's own subagent has Outer's records read, with the window of the reply Outer was streaming.
+			await writeSubagent(outerFile, cwd, "Inner", finished, { normalExit: true });
+			if (cycle) {
+				const lines = parentCycle(input).map(entry => `${JSON.stringify(entry)}\n`);
+				await fs.appendFile(outerFile, lines.join(""));
+			}
+
+			const { outcome, cycleWarnings } = await restoreParentInWorker(main, mainFile);
+
+			expect(outcome).toEqual({ turn: false, subagents: ["Outer"] });
+			expect(cycleWarnings).toEqual(cycle ? [{ transcript: outerFile }] : []);
+		},
+		WORKER_TEST_TIMEOUT_MS,
+	);
 
 	it("leaves a paused yield's grandchild when the executor's abort parked its parent, which restore does not go on with", async () => {
 		// If this regresses, the subagent the parked run's backgrounded cell spawned is relaunched with that run as its
@@ -2705,17 +2852,16 @@ describe("restoreSession (omp --restore)", () => {
 	 * the process ended again before the replay's first result: `afterFork` writes the selected branch after the
 	 * fork, by default the replayed cell's start record. With `noFork` the replay wrote nothing before it was cut off:
 	 * its move of the leaf to the reply (`branch()`) is in memory only, so the file holds no fork and the first run
-	 * stays the selected branch. `extraEntries` join the parent's entries.
+	 * stays the selected branch.
 	 */
-	async function restoreAfterCutOffReplay(
+	async function writeCutOffReplay(
 		options: {
 			firstRun?: (main: SessionManager) => void;
 			forkAtStart?: boolean;
 			noFork?: boolean;
 			afterFork?: (main: SessionManager) => void;
-			extraEntries?: readonly SessionEntry[];
 		} = {},
-	) {
+	): Promise<{ main: SessionManager; mainFile: string }> {
 		const tick = clockFrom(Date.parse("2026-11-17T12:00:00.000Z"));
 		const { main, mainFile, cwd } = openParent();
 		tick();
@@ -2734,7 +2880,13 @@ describe("restoreSession (omp --restore)", () => {
 			main.branch(anchor);
 			(options.afterFork ?? (() => appendExecutionStart(main, "call_eval", "eval")))(main);
 		}
-		return restoreParent(main, mainFile, options.extraEntries);
+		return { main, mainFile };
+	}
+
+	/** Restores the parent {@link writeCutOffReplay} writes with `options` ({@link restoreParent}). */
+	async function restoreAfterCutOffReplay(options: Parameters<typeof writeCutOffReplay>[0] = {}) {
+		const { main, mainFile } = await writeCutOffReplay(options);
+		return restoreParent(main, mainFile);
 	}
 
 	/**
@@ -3312,19 +3464,20 @@ describe("restoreSession (omp --restore)", () => {
 		});
 	}
 
-	it("judges the branches off the selected one when a corrupt file holds entries whose parents run in a cycle", async () => {
-		// If this regresses, the walk from an off-branch entry to its fork follows the cycle for ever, and restore never
-		// ends (the test times out).
-		const at = new Date(Date.parse("2026-11-17T12:00:00.000Z")).toISOString();
-		const cycle = [
-			{ type: "custom", id: "cycle-a", parentId: "cycle-b", timestamp: at, customType: "note", data: {} },
-			{ type: "custom", id: "cycle-b", parentId: "cycle-a", timestamp: at, customType: "note", data: {} },
-		] as unknown as SessionEntry[];
+	it(
+		"judges the branches off the selected one when a corrupt file holds entries whose parents run in a cycle",
+		async () => {
+			// If this regresses, the walk from an off-branch entry to its fork follows the cycle for ever, and restore
+			// never ends (the restore deadline fails the test); or restore does not warn of the file.
+			const { main, mainFile } = await writeCutOffReplay();
 
-		const { outcome } = await restoreAfterCutOffReplay({ extraEntries: cycle });
+			const { outcome, cycleWarnings } = await restoreParentInWorker(main, mainFile, parentCycle());
 
-		expect(outcome.subagents).toEqual([]);
-	}, 10_000);
+			expect(outcome.subagents).toEqual([]);
+			expect(cycleWarnings).toEqual([{ transcript: mainFile }]);
+		},
+		WORKER_TEST_TIMEOUT_MS,
+	);
 
 	it("relaunches a subagent the current conversation still waits on, when its handover is only on the branch a /tree re-answer of an ask left", async () => {
 		// If this regresses, the branch a person left by re-answering an `ask` (the reply's only call, which got its
