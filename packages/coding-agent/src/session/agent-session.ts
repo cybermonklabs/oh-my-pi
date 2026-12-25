@@ -594,7 +594,6 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeAssistantForReparentedHistory,
 	USER_INTERRUPT_LABEL,
-	replaceLiveMessages,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import {
@@ -2251,8 +2250,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#continueNeedsWakePreparation = false;
 	#pendingWithdrawnBatchRestore: (() => Promise<void>) | undefined;
 	readonly #stateWrites: Record<PreparationValue, number> = { model: 0, thinking: 0, retryFallback: 0 };
-	#activeLoopHistoryModel: Model | undefined;
-	#activeLoopBaseMessages = new Set<AgentMessage>();
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
 	readonly #preparedMemoryRecalls = new WeakMap<PreparedInputContext, PreparedMemoryRecall>();
@@ -3951,8 +3948,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#drainPendingWithdrawnBatchRestore();
 			if (
 				!cfgRetryUsageAwareFallback.get(this.settings) ||
-				// A run that `agent.continue()` starts is checked at step 4, on the model its first request's preparation
-				// leaves, unless nothing can switch that model: then its batch is checked here, before the dequeue.
+				// A run that `agent.continue()` starts is checked by the usage admission of `#admitModelCall`, on the
+				// model its first request's preparation leaves, unless nothing can switch that model: then its batch is
+				// checked here, before the dequeue.
 				(this.#continueNeedsWakePreparation && !this.#continuationKeepsModel()) ||
 				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
 			) {
@@ -3976,9 +3974,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Single request admission point before each model call, in fixed order:
 		// (a) settle what governs the run (an open turn's preparation, a confirmed delivered batch, or else the wake);
 		// (b) run that wake preparation if needed;
-		// (c) reconcile `context.messages` with any model switch across a native-compaction boundary while
-		//     preserving messages staged for this request and not yet persisted;
-		// (d) run usage admission on the model the request goes to (reconciling again if fallback switches models).
+		// (c) run usage admission on the model the request goes to.
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook((signal, context) =>
 			this.#admitModelCall(signal, context),
 		);
@@ -7492,8 +7488,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			stopState.deferredEnd = undefined;
 			stopState.droppedContinuation = undefined;
 			if (this.#activeAgentContinue) this.#activeAgentContinue.turnEnded = true;
-			this.#activeLoopHistoryModel = undefined;
-			this.#activeLoopBaseMessages.clear();
 			if (this.#pendingWithdrawnBatchRestore) {
 				const pending = this.#pendingWithdrawnBatchRestore;
 				this.#pendingWithdrawnBatchRestore = undefined;
@@ -7503,8 +7497,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
-			this.#activeLoopHistoryModel = this.model;
-			this.#activeLoopBaseMessages = new Set(this.agent.state.messages);
 			this.#agentRunStopState.deferredEnd = undefined;
 			stopState.hiddenContinuationEnd = undefined;
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
@@ -7537,9 +7529,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turn) so planned-but-aborted or permission-denied calls never count,
 		// and only successful mutating tools tick — read-only exploration is
 		// not progress an agent could mark done.
-		if (event.type === "message_end") {
-			this.#activeLoopBaseMessages.add(event.message);
-		}
 		if (event.type === "message_end" && event.message.role === "toolResult") {
 			this.#todo.onToolResult(event.message.toolName, event.message.isError);
 		}
@@ -8506,7 +8495,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a `before_agent_start` handler that may switch the model (registered without an internal keeps-model mark, or
 	 * loaded by a pending deferred load) in a wake's or a taken batch's preparation; and the prewalk in a taken
 	 * follow-up task's (the return from an auto handoff).
-	 * Later requests are checked at step 4 of {@link #admitModelCall}.
+	 * Later requests are checked by the usage admission of {@link #admitModelCall}.
 	 */
 	#continuationKeepsModel(): boolean {
 		if (this.#pendingWithdrawnBatchRestore) return false;
@@ -8542,9 +8531,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Single request admission point executed right before each model call:
 	 * 1. Settle what governs the run (an open turn's preparation, a confirmed delivered batch, or else the wake).
 	 * 2. Run wake preparation when no governing preparation is active for a continued run.
-	 * 3. Reconcile `context.messages` if preparation switched models across a native-compaction boundary, keeping
-	 *    every staged message not yet persisted to the session store.
-	 * 4. Run usage admission on the model the request actually goes to (and reconcile again if fallback switches).
+	 * 3. Run usage admission on the model the request actually goes to.
+	 * Nothing here rebuilds `context.messages`: a run's route hook installs the history that route reads before the
+	 * run's first request, and a refit of the running model goes on with the messages the run holds.
 	 */
 	async #admitModelCall(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
 		if (this.#pendingWithdrawnBatchRestore) {
@@ -8557,72 +8546,63 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal?.throwIfAborted();
 			throw new DOMException("Session disposed before model call", "AbortError");
 		}
-		if (this.#activeLoopHistoryModel === undefined) {
-			this.#activeLoopHistoryModel = this.model;
-			this.#activeLoopBaseMessages = new Set(this.agent.state.messages);
-		}
 		const needsWake = this.#continueNeedsWakePreparation;
 		this.#continueNeedsWakePreparation = false;
-		try {
-			// Steps 1 & 2: run wake preparation if this continued run has no confirmed governing preparation
-			// (neither an open turn's preparation nor a confirmed delivered batch's).
-			if (needsWake && !this.#tools.turnPromptPrepared) {
-				const tail = context.messages.at(-1);
-				if (tail) {
-					const rollback: PreparationRollback = {
-						model: this.#requestedModel ?? this.model,
-						thinking: this.#models.snapshotThinkingState(),
-						retryFallback: this.#recovery.snapshotRetryFallbackState(),
-						writes: { start: { ...this.#stateWrites }, own: {} },
-					};
-					try {
-						for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
-							if (this.#isDisposed) {
-								this.#preparedRun = undefined;
-								this.#tools.clearTurnSystemPromptOverride();
-								this.agent.abort("Session disposed");
-								signal?.throwIfAborted();
-								throw new DOMException("Session disposed during wake preparation", "AbortError");
-							}
-							if (this.#tools.turnPromptPrepared || signal?.aborted) break;
-							const preparation = await preparationWriteScope.run(rollback.writes, () =>
-								this.#prepareAgentStart(tail, "", undefined, this.#promptGeneration, signal, "direct", "wake"),
-							);
-							if (this.#isDisposed) {
-								this.#preparedRun = undefined;
-								this.#tools.clearTurnSystemPromptOverride();
-								this.agent.abort("Session disposed");
-								signal?.throwIfAborted();
-								throw new DOMException("Session disposed during wake preparation", "AbortError");
-							}
-							if (this.#tools.turnPromptPrepared) break;
-							if (preparationWriteScope.run(rollback.writes, () => preparation.commit()) !== undefined) break;
-							if (signal?.aborted) {
-								signal.throwIfAborted();
-								return;
-							}
-							if (attempt === AGENT_START_POLICY_MAX_ATTEMPTS - 1) {
-								throw new AgentStartPolicyChangedError();
-							}
+		// Steps 1 & 2: run wake preparation if this continued run has no confirmed governing preparation
+		// (neither an open turn's preparation nor a confirmed delivered batch's).
+		if (needsWake && !this.#tools.turnPromptPrepared) {
+			const tail = context.messages.at(-1);
+			if (tail) {
+				const rollback: PreparationRollback = {
+					model: this.#requestedModel ?? this.model,
+					thinking: this.#models.snapshotThinkingState(),
+					retryFallback: this.#recovery.snapshotRetryFallbackState(),
+					writes: { start: { ...this.#stateWrites }, own: {} },
+				};
+				try {
+					for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
+						if (this.#isDisposed) {
+							this.#preparedRun = undefined;
+							this.#tools.clearTurnSystemPromptOverride();
+							this.agent.abort("Session disposed");
+							signal?.throwIfAborted();
+							throw new DOMException("Session disposed during wake preparation", "AbortError");
 						}
-					} catch (error) {
-						// A wake that throws or aborts leaves nothing it set itself behind: a handler's model switch,
-						// thinking level and retry-fallback change are rolled back, as for a queued batch.
-						if (!this.#isDisposed) await this.#rollBackPreparation(rollback);
-						throw error;
+						if (this.#tools.turnPromptPrepared || signal?.aborted) break;
+						const preparation = await preparationWriteScope.run(rollback.writes, () =>
+							this.#prepareAgentStart(tail, "", undefined, this.#promptGeneration, signal, "direct", "wake"),
+						);
+						if (this.#isDisposed) {
+							this.#preparedRun = undefined;
+							this.#tools.clearTurnSystemPromptOverride();
+							this.agent.abort("Session disposed");
+							signal?.throwIfAborted();
+							throw new DOMException("Session disposed during wake preparation", "AbortError");
+						}
+						if (this.#tools.turnPromptPrepared) break;
+						if (preparationWriteScope.run(rollback.writes, () => preparation.commit()) !== undefined) break;
+						if (signal?.aborted) {
+							signal.throwIfAborted();
+							return;
+						}
+						if (attempt === AGENT_START_POLICY_MAX_ATTEMPTS - 1) {
+							throw new AgentStartPolicyChangedError();
+						}
 					}
+				} catch (error) {
+					// A wake that throws or aborts leaves nothing it set itself behind: a handler's model switch,
+					// thinking level and retry-fallback change are rolled back, as for a queued batch.
+					if (!this.#isDisposed) await this.#rollBackPreparation(rollback);
+					throw error;
 				}
 			}
-		} finally {
-			// Step 3: reconcile history after any preparation model switch (wake or queued batch), preserving staged input.
-			this.#reconcileLiveHistoryForModelSwitch(context);
 		}
 		if (this.#isDisposed) {
 			this.agent.abort("Session disposed");
 			signal?.throwIfAborted();
 			throw new DOMException("Session disposed before model call", "AbortError");
 		}
-		// Step 4: run usage admission on the model the request will actually go to, and refuse here.
+		// Step 3: run usage admission on the model the request will actually go to, and refuse here.
 		if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 		if (this.#usagePreflightReadyForNextModelCall) {
 			const checkedModel = this.#usagePreflightReadyModel;
@@ -8652,24 +8632,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal?.throwIfAborted();
 			throw new DOMException("Session disposed during usage preflight", "AbortError");
 		}
-		this.#reconcileLiveHistoryForModelSwitch(context);
-	}
-
-	/**
-	 * Reconciles the running loop's `context.messages` after a model switch across a native-compaction boundary,
-	 * keeping every message staged for the outgoing request that is not yet persisted in the session store.
-	 */
-	#reconcileLiveHistoryForModelSwitch(context: AgentContext): void {
-		const currentModel = this.model;
-		if (
-			currentModel !== this.#activeLoopHistoryModel &&
-			this.#providerBoundary.readsOtherCompaction(this.#activeLoopHistoryModel, currentModel)
-		) {
-			const staged = context.messages.filter(message => !this.#activeLoopBaseMessages.has(message));
-			replaceLiveMessages(context.messages, [...this.agent.state.messages, ...staged]);
-			this.#activeLoopBaseMessages = new Set(this.agent.state.messages);
-		}
-		this.#activeLoopHistoryModel = currentModel;
 	}
 
 	async #runAgentContinue(
@@ -8703,8 +8665,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Where nothing can switch the model of the run's first request, the check before dispatch refuses as it
 			// does without the run-start rule, so a refusal leaves no turn. Where the run's preparation can switch it, a
 			// queued drain's check still holds before the dequeue (a removal during the hold ends the drain with no run),
-			// but its answer neither refuses nor admits: step 4 of `#admitModelCall` checks the first request's route
-			// after that preparation, afresh.
+			// but its answer neither refuses nor admits: the usage admission of `#admitModelCall` checks the first
+			// request's route after that preparation, afresh.
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
 				const keepsModel = this.#continuationKeepsModel();
 				if (keepsModel || hasQueuedInput) {
@@ -11258,7 +11220,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The usage check before a continuation's dispatch, ended as `no-queued-input` once `hasInput` reports no queued
 	 * input left. With `holdOnly`, it only holds: its answer (a refusal included) neither refuses the run nor marks
-	 * the model checked, and no flag of an earlier check survives it, so step 4 of `#admitModelCall` checks afresh.
+	 * the model checked, and no flag of an earlier check survives it, so the usage admission of `#admitModelCall` checks
+	 * afresh.
 	 * Its probe's side effects are those of every usage check (`#runUsageAwarePreflight`): a spent route cooled for
 	 * its fallback, a reserve approval kept or ended, an unhealthy account's session lease released.
 	 * With `refusalEndsRun` (a resume's continuation), the refusal of a check that does not only hold is the run's: its
