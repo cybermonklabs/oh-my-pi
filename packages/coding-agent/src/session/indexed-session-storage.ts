@@ -1581,6 +1581,25 @@ export class IndexedSessionStorage implements SessionStorage {
 		return names;
 	}
 
+	/**
+	 * {@link SessionStorage.listsNothingSync}: `dir` is loaded and neither listing has a key there to name. A store
+	 * whose listings are not this class's (a subclass's, or a stand-in's) answers false.
+	 */
+	listsNothingSync(dir: string): boolean {
+		if (
+			this.listFilesSync !== IndexedSessionStorage.prototype.listFilesSync ||
+			this.listDirsSync !== IndexedSessionStorage.prototype.listDirsSync
+		) {
+			return false;
+		}
+		const resolvedDir = path.resolve(dir);
+		return (
+			this.#dirLoaded(resolvedDir) &&
+			!this.#index.filesIn(resolvedDir)?.size &&
+			!this.#index.dirsIn(resolvedDir)?.size
+		);
+	}
+
 	/** {@link SessionStorage.listPrefixSync}: the loaded keys directly in `prefix`'s directory whose names start with its last segment. */
 	listPrefixSync(prefix: string): string[] {
 		if (!this.#prefixLoaded(prefix)) throw new SessionIndexScopeError(prefix);
