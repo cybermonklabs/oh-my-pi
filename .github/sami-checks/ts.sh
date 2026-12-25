@@ -7,8 +7,22 @@
 # twice, while such a test has not passed; the summary reads its failure KNOWN only when it passed in
 # such a retry.
 #   ts.sh small           the suites sc.py's TS_SMALL lists, one after another
+#   ts.sh native          the suites sc.py's TS_NATIVE lists, then sc.py ts-drift: each suite that a mode
+#                         of the runner ts-drift-pin.json names runs (its own --dry-run, which needs the
+#                         tree's `bun install`) and no row runs, and each file of the tree's CI surface,
+#                         or site no one reviewed, that differs from that pin. A suite added through
+#                         product code (code outside root scripts/ and packages' scripts/ and bench/
+#                         that a CI helper or a product entrypoint imports) reads PASS until someone
+#                         pins again; upstream's runner dry run stays the precise check for suites.
+#                         The site reader models shell and TypeScript and is not a parser: it does not
+#                         see what a wrapper function's callers pass it, a process call inside a
+#                         template's ${...}, one made through globalThis or a re-export, or a call's
+#                         cwd: option.
 #   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1
 #   ts.sh checkts         bun run check:ts
+# SC_PLANT=ts-small or ts-native (the row of `small` or `native`) first puts that row's control in the
+# tree (sc.py plant: a failing test for each bun unit, and for ts-native a package the drift unit must
+# name), and each unit of the row must then read FAIL naming it.
 # The verdicts are the summary's: this script ends 0 once every unit wrote its result.
 set -uo pipefail
 mode=$1
@@ -26,6 +40,9 @@ chrome_env=()
 omp_timeout=$(sed -n 's/^ *OMP_TEST_TIMEOUT: *"\{0,1\}\([0-9][0-9]*\)"\{0,1\} *$/\1/p' "$SC_TREE/.github/workflows/ci.yml" | head -n 1)
 omp_timeout=${omp_timeout:-30}
 echo "TIMEOUT bun test --timeout=$((omp_timeout * 1000)) (OMP_TEST_TIMEOUT=$omp_timeout, the tree's ci.yml or its runner's default)"
+if [ "${SC_PLANT:-}" = "ts-$mode" ]; then
+	python3 "$tool/sc.py" plant "ts-$mode" "$SC_TREE" || exit 1
+fi
 
 one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	local row=$1 unit=$2 dir=$3 bound=$4 safe log junit s rc secs try rj t got
@@ -90,6 +107,16 @@ small)
 		one ts-small "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:3}"
 	done < <(python3 "$tool/sc.py" ts-small)
 	;;
+native)
+	while IFS=$'\t' read -r -a f; do
+		one ts-native "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:3}"
+	done < <(python3 "$tool/sc.py" ts-native)
+	if timeout -k 10 120 python3 "$tool/sc.py" ts-drift "$SC_TREE" > "$SC/res/ts-native-drift.json"; then
+		python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print("DRIFT", r["status"], r["note"]); [print(" ", f) for f in r["failures"]]' "$SC/res/ts-native-drift.json"
+	else
+		echo "::error title=ts-drift::sc.py ts-drift failed or its 120 s bound ended it, so its unit has no result and reads UNKNOWN"
+	fi
+	;;
 ca)
 	shard=$2
 	mapfile -t files < <(cd "$SC_TREE/packages/coding-agent" && find test -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) | LC_ALL=C sort)
@@ -110,7 +137,7 @@ checkts)
 	tail -n 40 "$SC/res/logs/checkts.log"
 	;;
 *)
-	echo "usage: ts.sh small | ca SHARD | checkts" >&2
+	echo "usage: ts.sh small | native | ca SHARD | checkts" >&2
 	exit 2
 	;;
 esac
