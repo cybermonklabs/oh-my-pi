@@ -22360,6 +22360,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
+				// The spend the copy starts from counts the subagents the session's file holds: a session reopened from
+				// its file registers them only when this scan runs. The checks below follow it.
+				await this.hydratePersistedSubagents();
 				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
 				}
@@ -22371,7 +22374,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
 				imageDrops = recordedImageDrops(this.sessionManager.getEntries());
-				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
+				// The copy keeps the session's spills and subagent transcripts, so `local://` links in the kept history
+				// still read what they cited, and the subagent tree's spend goes with it, as on a branch at an entry.
+				this.sessionManager.createBranchedSession(leafId, {
+					trigger: "btw",
+					copyArtifacts: true,
+					subagentTree: this.getSubagentTreeSpend(),
+				});
+				this.#carrySubagentTree(sessionId);
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();

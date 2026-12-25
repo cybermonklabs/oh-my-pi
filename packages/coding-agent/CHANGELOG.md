@@ -113,6 +113,7 @@
 
 ### Fixed
 
+- Promoting a `/btw` answer to a new session copies the session's spills and carries its subagents' spend: each `local://N.log` link in the kept history reads the spill it cited, the new session's next spill gets a new id instead of reusing a cited one, and the subagent tree's cost goes with the promoted session, also for a session reopened from its file whose subagents nothing had counted yet.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { AssistantMessage, ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseSessionFile } from "@oh-my-pi/omp-stats/parser";
@@ -9,12 +10,15 @@ import type {
 	SessionBeforeBranchEvent,
 	SessionBeforeBranchResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { RpcBtwController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-btw";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BtwAssistantMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { withTimeout } from "@oh-my-pi/pi-utils";
+import { sessionSpend, spendSinceFork } from "@oh-my-pi/pi-coding-agent/session/session-spend";
+import { spillUrl, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
 import {
@@ -473,6 +477,146 @@ it.each<[string, BtwOptions["onBranch"]]>([
 	expect(result.sessionFile).not.toBe(originalFile);
 	expect(await Bun.file(originalFile!).text()).toBe(originalRaw);
 	expectPromoted(session, "why did this fail?");
+});
+
+/** Read `url` as the session's own tools do: through the router, at the session's `local://` root. */
+function readLocal(session: AgentSession, url: string) {
+	const { sessionManager } = session;
+	return InternalUrlRouter.instance().resolve(url, {
+		localProtocolOptions: {
+			getArtifactsDir: () => sessionManager.getArtifactsDir(),
+			getSessionId: () => sessionManager.getSessionId(),
+		},
+	});
+}
+
+/** A persisted /btw session whose history cites a spill it saved. */
+async function btwSessionCitingSpill() {
+	const harness = await btwSession();
+	const manager = harness.session.sessionManager;
+	const spillId = await manager.saveArtifact("kept tool output");
+	if (spillId === undefined) throw new Error("Expected a persisted spill");
+	const citation = `Full output: ${spillUrl(spillId)}`;
+	manager.appendMessage({ role: "user", content: "what ran?", timestamp: Date.now() });
+	manager.appendMessage(createAssistantMessage(citation));
+	harness.session.agent.replaceMessages(manager.buildSessionContext().messages);
+	await manager.flush();
+	return { ...harness, spillId, citation };
+}
+
+it("copies the session's spills, so the promoted session reads its kept local:// links and gives new spills new ids", async () => {
+	const { session, originalFile, spillId, citation } = await btwSessionCitingSpill();
+
+	const result = await branch(session, "what did that print?");
+
+	expect(result.cancelled).toBe(false);
+	expect(session.sessionFile).not.toBe(originalFile);
+	expect(JSON.stringify(session.messages)).toContain(citation);
+	const manager = session.sessionManager;
+	const keptPath = await manager.getArtifactPath(spillId);
+	expect(keptPath).not.toBeNull();
+	expect(path.dirname(keptPath!)).toBe(path.join(manager.getArtifactsDir()!, "local"));
+	expect((await readLocal(session, spillUrl(spillId))).content).toBe("kept tool output");
+	// The copy's ids continue past the kept ones, so a new spill cannot overwrite a cited one.
+	const newId = await manager.saveArtifact("promoted output");
+	if (newId === undefined) throw new Error("Expected a persisted spill");
+	expect(newId).not.toBe(spillId);
+	expect((await readLocal(session, spillUrl(newId))).content).toBe("promoted output");
+	expect((await readLocal(session, spillUrl(spillId))).content).toBe("kept tool output");
+});
+
+/** Writes the transcript of a subagent of `session` that spent 0.25, as its run would have left it. */
+async function writeSpentSubagent(session: AgentSession, agent: string): Promise<string> {
+	const now = new Date().toISOString();
+	const records = [
+		{ type: "session", id: `${agent}-header`, timestamp: now },
+		{ type: "session_init", id: `${agent}-init`, parentId: null, timestamp: now, agent: "task", task: "fixture" },
+		{
+			type: "message",
+			id: `${agent}-reply`,
+			parentId: `${agent}-init`,
+			timestamp: now,
+			message: {
+				...createAssistantMessage("done"),
+				usage: { ...PAID_USAGE, cost: { ...PAID_USAGE.cost, total: 0.25 } },
+			},
+		},
+	];
+	const file = path.join(session.sessionManager.getArtifactsDir()!, `${agent}.jsonl`);
+	await Bun.write(file, `${records.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	return file;
+}
+
+it.each([
+	["after a scan of its subagents", true],
+	["before any scan of its subagents", false],
+])(
+	"starts a promotion of a reopened session %s from the spend its subagents' transcripts record",
+	async (_label, scanned) => {
+		const agent = `BtwReopenedWorker${scanned ? "Scanned" : "Unscanned"}`;
+		const registry = AgentRegistry.global();
+		onDispose(() => {
+			for (const entry of registry.list()) if (entry.id.includes(agent)) registry.unregister(entry.id);
+		});
+		const { session: writer } = await btwSession();
+		await writeSpentSubagent(writer, agent);
+		const sourceFile = writer.sessionFile!;
+		const storage = writer.sessionManager.getStorage();
+		await writer.dispose();
+		await writer.sessionManager.close();
+		const reopened = await SessionManager.open(sourceFile, undefined, storage, { throwIfMissing: true });
+		onDispose(() => reopened.close());
+		const { session } = createTestSession({ sessionManager: reopened });
+		if (scanned) await session.hydratePersistedSubagents();
+		expect(session.getSubagentTreeSpend().cost).toBeCloseTo(scanned ? 0.25 : 0, 10);
+
+		await branch(session);
+
+		expect(session.sessionFile).not.toBe(sourceFile);
+		// The copy holds the subagent's transcript, so a later scan of the promoted session counts it again.
+		await session.sessionManager.flush();
+		await session.hydratePersistedSubagents();
+		const baseline = session.sessionManager.getForkBaseline()?.subagents ?? 0;
+		const current = session.getSubagentTreeSpend().cost;
+		expect(current).toBeCloseTo(0.25, 10);
+		expect(baseline).toBeCloseTo(0.25, 10);
+		// None of it is spend since the promotion.
+		expect(
+			spendSinceFork(sessionSpend(0, 0, current), session.sessionManager.getForkBaseline()).subagents,
+		).toBeCloseTo(0, 10);
+	},
+);
+
+it("carries the session's real subagent spend into the promoted session", async () => {
+	const { session } = await btwSession();
+	const sourceId = session.sessionManager.getSessionId();
+	const registry = AgentRegistry.global();
+	const worker = "BtwPromotionSpendWorker";
+	registry.register({
+		id: worker,
+		displayName: worker,
+		kind: "sub",
+		session: null,
+		sessionFile: null,
+		status: "parked",
+		history: {
+			rootSessionId: sourceId,
+			metrics: { tokens: 1, requests: 1, tools: 0, cost: 0.25, durationMs: 0 },
+		},
+	});
+	onDispose(() => registry.unregister(worker));
+	const spend = session.getSubagentTreeSpend();
+	expect(spend.cost).toBeCloseTo(0.25, 10);
+
+	await branch(session);
+
+	const promotedId = session.sessionManager.getSessionId();
+	expect(promotedId).not.toBe(sourceId);
+	// The copy's baseline holds the spend so far, so its own counters start at zero,
+	expect(session.sessionManager.getForkBaseline()?.subagents ?? 0).toBeCloseTo(spend.cost, 10);
+	// and the copied subagent counts in the promoted session's tree, as it will when its file is restored.
+	expect(registry.get(worker)?.history?.rootSessionId).toBe(promotedId);
+	expect(session.getSubagentTreeSpend().cost).toBeCloseTo(spend.cost, 10);
 });
 
 it.each([
