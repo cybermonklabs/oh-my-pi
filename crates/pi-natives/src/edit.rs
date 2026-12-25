@@ -388,6 +388,13 @@ impl EditStore {
 		self.inner.clear();
 	}
 
+	/// Estimated bytes of snapshots and provenance the store retains: the
+	/// figure its byte ceiling bounds. Zero once closed.
+	#[napi]
+	pub fn retained_bytes(&self) -> f64 {
+		self.inner.retained_bytes() as f64
+	}
+
 	/// Empty the store and drop every later write: its owner released it.
 	#[napi]
 	pub fn close(&self) {

@@ -386,6 +386,11 @@ impl EditStore {
 			.collect()
 	}
 
+	/// Estimated bytes the store retains: the figure its byte ceiling bounds.
+	pub fn retained_bytes(&self) -> usize {
+		self.inner.lock().retained_bytes
+	}
+
 	/// Remove one path's history.
 	pub fn invalidate(&self, path: &Path) {
 		let mut state = self.inner.lock();
@@ -643,6 +648,23 @@ mod tests {
 		assert!(store.head(Path::new("cjk")).is_none());
 		store.record(Path::new("emoji"), &"😀".repeat(1_100), None);
 		assert!(store.head(Path::new("emoji")).is_none());
+	}
+
+	#[test]
+	fn retained_bytes_follow_records_lookups_and_clear() {
+		let store = EditStore::new();
+		assert_eq!(store.retained_bytes(), 0);
+		store.record(Path::new("a"), &"a".repeat(4_096), Some(&[1, 2, 3]));
+		let one = store.retained_bytes();
+		assert!(one >= 4_096);
+		// A lookup changes nothing it holds; a second identical display neither.
+		assert!(store.head(Path::new("a")).is_some());
+		store.record_seen_lines(Path::new("a"), &file_hash(&"a".repeat(4_096)), &[1, 2, 3]);
+		assert_eq!(store.retained_bytes(), one);
+		store.record(Path::new("b"), &"b".repeat(4_096), None);
+		assert!(store.retained_bytes() > one);
+		store.clear();
+		assert_eq!(store.retained_bytes(), 0);
 	}
 
 	#[test]

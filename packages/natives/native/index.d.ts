@@ -250,6 +250,11 @@ export declare class EditStore {
   invalidate(absolutePath: string): void
   relocate(from: string, to: string): void
   clear(): void
+  /**
+   * Estimated bytes of snapshots and provenance the store retains: the
+   * figure its byte ceiling bounds. Zero once closed.
+   */
+  retainedBytes(): number
   /** Empty the store and drop every later write: its owner released it. */
   close(): void
 }

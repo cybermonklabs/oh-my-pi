@@ -63,6 +63,7 @@ import { ModelsConfigFile } from "./config/models-config";
 import { serviceTierSettingToTier } from "./config/service-tier";
 import { all, combine, type ProtocolHost } from "./config/registry";
 import { Settings, settings } from "./config/settings";
+import { MEMORY_SAMPLE_FILE_ENV, startMemorySampler } from "./debug/memory-sampler";
 import { initializeWithSettings } from "./discovery";
 import {
 	clearPluginRootsAndCaches,
@@ -2177,6 +2178,10 @@ export async function runRootCommand(
 			writeStartupNotice(parsedArgs, `Exported to: ${result}\n`);
 			process.exit(0);
 		}
+
+		// Opt-in: a process with OMP_MEMORY_SAMPLE_FILE reports its memory once a minute (pods: /proc/1/fd/1).
+		const memorySampleFile = $env[MEMORY_SAMPLE_FILE_ENV];
+		if (memorySampleFile && !isBunTestRuntime()) startMemorySampler({ file: memorySampleFile });
 
 		if ((parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui") && parsedArgs.fileArgs.length > 0) {
 			process.stderr.write(`${chalk.red("Error: @file arguments are not supported in RPC mode")}\n`);

@@ -11,10 +11,43 @@ export interface EditStoreOwner {
 	editStore?: EditStore;
 }
 
+/** Stores created while a {@link trackEditStores} hold is open, for {@link estimateEditStoreBytes}; a closed store reports zero. */
+const trackedStores = new Set<WeakRef<EditStore>>();
+let trackers = 0;
+
 /** The session's store, created on first use. */
 export function getEditStore(session: EditStoreOwner): EditStore {
-	session.editStore ??= new EditStore();
+	if (!session.editStore) {
+		session.editStore = new EditStore();
+		if (trackers > 0) trackedStores.add(new WeakRef(session.editStore));
+	}
 	return session.editStore;
+}
+
+/**
+ * Count the stores sessions create from now on (the memory sampler) until the returned release runs. Each release
+ * counts once; the last open hold's release forgets every tracked store.
+ */
+export function trackEditStores(): () => void {
+	trackers++;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		trackers--;
+		if (trackers === 0) trackedStores.clear();
+	};
+}
+
+/** Bytes the tracked read-snapshot stores retain, as each native store counts them; 0 while no hold is open. */
+export function estimateEditStoreBytes(): number {
+	let total = 0;
+	for (const ref of trackedStores) {
+		const store = ref.deref();
+		if (store) total += store.retainedBytes();
+		else trackedStores.delete(ref);
+	}
+	return total;
 }
 
 const SEEN_ROW_PREFIX = /^[ *]?(\d+)(?:-(\d+))?:/;
