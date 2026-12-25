@@ -2947,7 +2947,8 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 			const disposed = session.dispose();
 			preparation.open();
 			await receipt.durable.catch(() => {});
-			// The turn that was being prepared starts after the quit, and the quit waits for the model's answer to it.
+			// The quit ends the turn that was being prepared before that turn sends a request: it does not wait for the
+			// model's answer.
 			model.releaseAll();
 			await disposed;
 			await expectOneEnd(receipt, [file], cardText, "either");

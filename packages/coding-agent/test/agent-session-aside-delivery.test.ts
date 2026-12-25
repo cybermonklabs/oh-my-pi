@@ -907,9 +907,10 @@ describe("AgentSession aside delivery", () => {
 		// preparation waits in the handler.
 		await current.abort();
 		await held.promise;
-		// The dispose ends while the preparation still waits.
+		// The dispose ends while the handler still waits. Its abort ends the preparation, after which no turn can take the
+		// result, so the result is discarded before the dispose ends.
 		await current.dispose();
-		expect(outcome()).toBeUndefined();
+		expect(outcome()).toBe("discarded");
 
 		// The preparation ends on a disposed session, where no turn takes the result.
 		release.resolve();
