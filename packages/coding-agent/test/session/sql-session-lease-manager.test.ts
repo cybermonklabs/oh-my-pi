@@ -42,6 +42,7 @@ import {
 	appendAsOlderBuild,
 	type GatedClient,
 	gatedClient,
+	HELD_LEASE,
 	LEASE_BACKENDS,
 	type LeaseDb,
 	LeaseProcess,
@@ -69,15 +70,16 @@ function sessionFile(db: LeaseDb): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 }
 
-/** Open the session at `file` in `storage` as a resume does, claiming it, and collect its notices. */
+/** Open the session at `file` in `storage` as a resume does, claiming it with `claim`'s wait; collect its notices. */
 async function resume(
 	storage: SqlSessionStorage,
 	file: string,
+	claim: { waitMs?: number } = {},
 ): Promise<{ manager: SessionManager; notices: SessionPersistenceNotice[] }> {
 	const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
 	const notices: SessionPersistenceNotice[] = [];
 	manager.onPersistenceNotice(notice => notices.push(notice));
-	await manager.claimOpenedSession();
+	await manager.claimOpenedSession(claim);
 	return { manager, notices };
 }
 
@@ -997,37 +999,43 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		}, 30_000);
 
-		it("moves off at once when the stall let another holder take the session, writing its paused entry there", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const proxy = TcpProxy.for(url ?? "");
-			try {
-				const storage = await db.open({ dsn: proxy.urlFor(url ?? ""), lease: SHORT });
-				const file = sessionFile(db);
-				await storage.writeText(file, transcript(ID, "before"));
-				const { manager, notices } = await resume(storage, file);
-				await manager.flush();
-				const before = await db.row(file);
+		it(
+			"moves off at once when the stall let another holder take the session, writing its paused entry there",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const proxy = TcpProxy.for(url ?? "");
+				try {
+					const storage = await db.open({ dsn: proxy.urlFor(url ?? ""), lease: SHORT });
+					const file = sessionFile(db);
+					await storage.writeText(file, transcript(ID, "before"));
+					const { manager, notices } = await resume(storage, file);
+					await manager.flush();
+					const before = await db.row(file);
 
-				proxy.freeze();
-				await Bun.sleep(SHORT.expiryMs + 1500);
-				const next = await db.open({ lease: SHORT });
-				const releaseNext = await next.acquireSessionClaim?.(ID, file);
-				expect(releaseNext).toBeFunction();
-				manager.appendMessage(userTurn("paused by the stall"));
-				proxy.thaw();
-				await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
-				await manager.flush();
+					proxy.freeze();
+					await db.ageLease(ID, SHORT.expiryMs + 60_000);
+					const next = await db.open({ lease: SHORT });
+					// The next holder waits for the stalled holder's lease to expire on the database clock: a heartbeat on
+					// its way when the proxy froze can land after the aging, and then decides nothing.
+					const releaseNext = await next.acquireSessionClaim?.(ID, file, { waitMs: ROW_GUARD_MS });
+					expect(releaseNext).toBeFunction();
+					manager.appendMessage(userTurn("paused by the stall"));
+					proxy.thaw();
+					await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
+					await manager.flush();
 
-				const sibling = manager.getSessionFile() ?? "";
-				expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
-				expect((await db.row(sibling))?.content).toContain("paused by the stall");
-				expect(await db.row(file)).toEqual(before);
-				await manager.close();
-				releaseNext?.();
-			} finally {
-				proxy.stop();
-			}
-		}, 30_000);
+					const sibling = manager.getSessionFile() ?? "";
+					expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+					expect((await db.row(sibling))?.content).toContain("paused by the stall");
+					expect(await db.row(file)).toEqual(before);
+					await manager.close();
+					releaseNext?.();
+				} finally {
+					proxy.stop();
+				}
+			},
+			ROW_GUARD_MS,
+		);
 
 		it("moves off without a write as soon as a heartbeat finds another holder", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -1046,48 +1054,54 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.close();
 		}, 30_000);
 
-		it("counts its lease row gone after a stall as lost: it moves off, and X holds the other holder's turns", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const proxy = TcpProxy.for(url ?? "");
-			try {
-				const storage = await db.open({ dsn: proxy.urlFor(url ?? ""), lease: SHORT });
-				const file = sessionFile(db);
-				await storage.writeText(file, transcript(ID, "before"));
-				const { manager, notices } = await resume(storage, file);
-				await manager.flush();
+		it(
+			"counts its lease row gone after a stall as lost: it moves off, and X holds the other holder's turns",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const proxy = TcpProxy.for(url ?? "");
+				try {
+					const storage = await db.open({ dsn: proxy.urlFor(url ?? ""), lease: SHORT });
+					const file = sessionFile(db);
+					await storage.writeText(file, transcript(ID, "before"));
+					const { manager, notices } = await resume(storage, file);
+					await manager.flush();
 
-				// A pauses past the expiry; B resumes X, writes two turns and exits, releasing the row.
-				proxy.freeze();
-				await Bun.sleep(SHORT.expiryMs + 500);
-				manager.appendMessage(userTurn("A's entry from the pause"));
-				const b = await resume(await db.open({ lease: SHORT }), file);
-				expect(b.manager.getSessionId()).toBe(ID);
-				b.manager.appendMessage(userTurn("B's first turn"));
-				b.manager.appendMessage(userTurn("B's second turn"));
-				await b.manager.close();
-				expect(await db.leases(ID)).toEqual([]);
-				proxy.thaw();
-				await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
-				await manager.flush();
+					// A stalls, its lease aged past the expiry; B resumes X, writes two turns and exits, releasing the row.
+					proxy.freeze();
+					await db.ageLease(ID, SHORT.expiryMs + 60_000);
+					manager.appendMessage(userTurn("A's entry from the pause"));
+					// B waits for A's lease to expire on the database clock: a heartbeat of A on its way when the proxy
+					// froze can land after the aging, and then decides nothing.
+					const b = await resume(await db.open({ lease: SHORT }), file, { waitMs: ROW_GUARD_MS });
+					expect(b.manager.getSessionId()).toBe(ID);
+					b.manager.appendMessage(userTurn("B's first turn"));
+					b.manager.appendMessage(userTurn("B's second turn"));
+					await b.manager.close();
+					expect(await db.leases(ID)).toEqual([]);
+					proxy.thaw();
+					await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
+					await manager.flush();
 
-				const sibling = manager.getSessionFile() ?? "";
-				expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
-				expect((await db.row(sibling))?.content).toContain("A's entry from the pause");
-				// X's next load holds B's turns on its branch, and nothing of A's after the pause.
-				const reloaded = await SessionManager.open(file, path.dirname(file), await db.open({ claims: false }), {
-					suppressBreadcrumb: true,
-				});
-				const branch = reloaded
-					.getBranch()
-					.flatMap(entry =>
-						entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
-					);
-				expect(branch).toEqual(["before", "B's first turn", "B's second turn"]);
-				await manager.close();
-			} finally {
-				proxy.stop();
-			}
-		}, 30_000);
+					const sibling = manager.getSessionFile() ?? "";
+					expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+					expect((await db.row(sibling))?.content).toContain("A's entry from the pause");
+					// X's next load holds B's turns on its branch, and nothing of A's after the pause.
+					const reloaded = await SessionManager.open(file, path.dirname(file), await db.open({ claims: false }), {
+						suppressBreadcrumb: true,
+					});
+					const branch = reloaded
+						.getBranch()
+						.flatMap(entry =>
+							entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+						);
+					expect(branch).toEqual(["before", "B's first turn", "B's second turn"]);
+					await manager.close();
+				} finally {
+					proxy.stop();
+				}
+			},
+			ROW_GUARD_MS,
+		);
 
 		it("pauses its writes through a 25 s outage past its self-fence, then claims again, writes what it kept and keeps its id", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -1255,32 +1269,49 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.close();
 		});
 
-		it("keeps reporting the session it had while a switch waits for another holder's lease", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: SHORT });
-			const file = sessionFile(db);
-			await storage.writeText(file, transcript(ID, "held elsewhere"));
-			await storage.drain();
-			const holder = await db.open({ lease: SHORT });
-			const releaseHolder = await holder.acquireSessionClaim?.(ID, file);
-			expect(releaseHolder).toBeFunction();
-			const manager = SessionManager.create(db.dir.path(), path.dirname(file), storage);
-			const before = manager.getSessionId();
-			// A listener, as an extension's heartbeat is, reads the id while the switch waits.
-			const seen = new Set<string>();
-			const listener = setInterval(() => seen.add(manager.getSessionId()), 20);
-			let waited = false;
-			const switched = manager.setSessionFile(file, { claim: { waitMs: 1500, onWait: () => (waited = true) } });
-			await until(() => waited, ROW_GUARD_MS);
-			await Bun.sleep(500);
-			const duringWait = [...seen];
-			await switched;
-			clearInterval(listener);
+		it(
+			"keeps reporting the session it had while a switch waits for another holder's lease",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: HELD_LEASE });
+				const file = sessionFile(db);
+				await storage.writeText(file, transcript(ID, "held elsewhere"));
+				await storage.drain();
+				const holder = await db.open({ lease: HELD_LEASE });
+				const releaseHolder = await holder.acquireSessionClaim?.(ID, file);
+				expect(releaseHolder).toBeFunction();
+				const manager = SessionManager.create(db.dir.path(), path.dirname(file), storage);
+				const before = manager.getSessionId();
+				// A listener, as an extension's heartbeat is, reads the id while the switch waits. The switch's claim may
+				// wait as long as the row, so its first look at the holder always ends inside the wait, and the claim says
+				// so. The holder lets go only once the listener read the id after that, while the holder still held: a read
+				// inside the wait. Reads stop at the release, before the switch can take the session.
+				const seen = new Set<string>();
+				let waiting = false;
+				let released = false;
+				const listener = setInterval(() => {
+					if (released) return;
+					seen.add(manager.getSessionId());
+					if (!waiting) return;
+					released = true;
+					releaseHolder?.();
+				}, 20);
+				await manager.setSessionFile(file, {
+					claim: {
+						waitMs: ROW_GUARD_MS,
+						onWait: () => {
+							waiting = true;
+						},
+					},
+				});
+				clearInterval(listener);
+				const duringWait = [...seen];
 
-			expect({ duringWait, after: manager.getSessionId() === ID }).toEqual({ duringWait: [before], after: false });
-			releaseHolder?.();
-			await manager.close();
-		}, 30_000);
+				expect({ duringWait, after: manager.getSessionId() === ID }).toEqual({ duringWait: [before], after: true });
+				await manager.close();
+			},
+			ROW_GUARD_MS,
+		);
 
 		it("claims a new session at its first write, so another store's open of it waits", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
