@@ -718,8 +718,11 @@ function checkMemoryTranscriptBound(state: MemoryTranscriptState, bound: number,
 	}
 	if (query.documentId !== undefined && state.claimsTrimmed && !query.resolveDocuments) {
 		if (query.documentText) fail("a replace of the whole append document");
-		const appendState = findAppendState(journal, scope, query.documentId);
-		if (!appendState.written) fail("whether the bank kept an append claim from before the cut");
+		// The bound dropped older claims, so it cannot say whether the bank kept one. A read for metadata alone
+		// answers all the same: it is used for operation ids, and `written` comes from a read of every claim.
+		if (!query.metadataOnly && !findAppendState(journal, scope, query.documentId).written) {
+			fail("whether the bank kept an append claim from before the cut");
+		}
 	}
 }
 

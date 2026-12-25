@@ -1897,6 +1897,53 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("four"), ...turn("five"), ...rest]);
 	});
 
+	for (const [after, accepted, refused] of [
+		["accepted writes and then two refused ones", ["one", "two", "three"], ["x", "y"]],
+		// With no write ever accepted, a third refusal puts the first refused claim before the bound.
+		["three refused writes and none accepted", [], ["x", "y", "z"]],
+	] as const) {
+		it(`after ${after}, a compaction and a partial resume, the session goes on retaining`, async () => {
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const first = new Process(newSession(dir), bank, appendConfig());
+			pad(first, 1100 * KiB);
+			for (const n of accepted) {
+				first.userTurn(`question ${n}`);
+				await first.endTurn();
+			}
+			for (const n of refused) {
+				bank.next("status:422");
+				first.userTurn(`question ${n}`);
+				await first.endTurn();
+			}
+			const unsent = Array.from({ length: 8 }, (_, index) => `unsent ${index}`);
+			for (const text of unsent) first.userTurn(text);
+			const kept = first.sessionManager.appendMessage({ role: "user", content: "kept", timestamp: Date.now() });
+			first.reply("reply to kept");
+			first.sessionManager.appendCompaction("summary", undefined, kept, 1000);
+			const file = sessionFileOf(first.sessionManager);
+			await first.exit();
+
+			const before = { ...SessionManager.transcriptLoads };
+			const manager = await reopen(dir, file);
+			expect(pathSince(before)).toBe("partial");
+			const second = new Process(manager, bank, appendConfig());
+			const fromReq = bank.requests.length;
+			for (const n of ["six", "seven"]) {
+				second.userTurn(`question ${n}`);
+				await second.endTurn();
+			}
+			await second.exit();
+
+			const rest = [...unsent.flatMap(text => [text, `reply to ${text}`]), "kept", "reply to kept"];
+			expect(bank.requests.slice(fromReq).map(req => messageTexts(req.content))).toEqual([
+				[...rest, ...turn("six")],
+				turn("seven"),
+			]);
+			expectEachOnce(bank, [...accepted.flatMap(n => turn(n)), ...rest, ...turn("six"), ...turn("seven")]);
+		});
+	}
+
 	it("a session with an unfinished last-turn record finishes it under its own id before its append document starts", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();

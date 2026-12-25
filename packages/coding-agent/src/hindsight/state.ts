@@ -1369,7 +1369,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				).appendState!;
 				// Another retain wrote this document meanwhile: start over from what it left.
 				if (fresh.lastOperationId !== state.lastOperationId) continue;
-				state = { ...fresh, openOperationIds: [], replaceNext: fresh.replaceNext || state.replaceNext };
+				// `written` stays the whole read's: a record's bound may have dropped the claims that say so.
+				state = { ...state, openOperationIds: [], replaceNext: fresh.replaceNext || state.replaceNext };
 				window = read.appendWindow!;
 				if (window.length === 0 && !(state.written && state.replaceNext)) break;
 				const replace = carry === undefined && (state.replaceNext || !state.written || !keepsText);
