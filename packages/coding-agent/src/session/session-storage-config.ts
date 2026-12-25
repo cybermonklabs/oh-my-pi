@@ -126,6 +126,7 @@ type RequiredStorageMethod = {
 const REQUIRED_STORAGE_METHODS = {
 	ensureDirSync: true,
 	existsSync: true,
+	presenceSync: true,
 	writeTextSync: true,
 	updateSessionTitle: true,
 	statSync: true,

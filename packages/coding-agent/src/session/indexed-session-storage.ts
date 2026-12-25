@@ -11,6 +11,7 @@ import {
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
+	type SessionStoragePresence,
 	type SessionStorageScope,
 	type SessionStorageStat,
 	type SessionStorageWriter,
@@ -1417,6 +1418,15 @@ export class IndexedSessionStorage implements SessionStorage {
 	existsSync(path: string): boolean {
 		this.#requireLoaded(path);
 		return this.#index.has(path);
+	}
+
+	presenceSync(path: string): SessionStoragePresence {
+		// The index answers only for a path it loaded; for any other it says so rather than
+		// reporting the key empty. A loaded key the backend may be ahead of is still this store's
+		// own answer: a caller that may not read a queued write as stored asks `defersSyncPublish`
+		// and `existsConfirmedSync`, which this does not replace.
+		if (!this.#pathLoaded(path)) return "unknown";
+		return this.#index.has(path) ? "present" : "absent";
 	}
 
 	existsConfirmedSync(path: string): boolean {
