@@ -29,11 +29,15 @@ import {
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { cfgSessionMaxCost } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	answer,
 	copiesIn,
@@ -333,6 +337,7 @@ describe("prompt and triggered custom message run admission", () => {
 			toolNames?: string[];
 			planYoloTarget?: [provider: string, id: string];
 			storage?: SessionStorage;
+			sessionManager?: SessionManager;
 		},
 	): Promise<{ requests: MessagesRequest[] }> {
 		const { requests, restore } = mockGatewayFetch(turn => options.reply?.(turn) ?? answer(turn));
@@ -344,9 +349,11 @@ describe("prompt and triggered custom message run admission", () => {
 		const model = modelRegistry.find(provider, modelId);
 		if (!model) throw new Error(`Expected gateway model ${provider}/${modelId}`);
 		const planYoloTarget = options.planYoloTarget && modelRegistry.find(...options.planYoloTarget);
-		const sessionManager = sessionFile
-			? await SessionManager.open(sessionFile, undefined, options.storage)
-			: SessionManager.create(dir.path(), dir.join("sessions"), options.storage);
+		const sessionManager =
+			options.sessionManager ??
+			(sessionFile
+				? await SessionManager.open(sessionFile, undefined, options.storage)
+				: SessionManager.create(dir.path(), dir.join("sessions"), options.storage));
 		const { session } = await createAgentSession({
 			...gatewaySessionOptions(dir),
 			sessionManager,
@@ -2575,6 +2582,220 @@ describe("prompt and triggered custom message run admission", () => {
 		for (const prompt of prompts) expect(sent).not.toContain(prompt);
 		return sent;
 	}
+
+	it("keeps nextTurn messages in enqueue order when a branch's post-discard flush fails", async () => {
+		using dir = TempDir.createSync("@pi-branch-flush-keeps-next-turn-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const storage = new MemorySessionStorage();
+		const failure = new Error("ENOSPC: branch preparation cannot be saved");
+		let storeDown = false;
+		const append = storage.appendSync.bind(storage);
+		const write = storage.writeTextSync.bind(storage);
+		vi.spyOn(storage, "appendSync").mockImplementation((file, chunk) => {
+			if (storeDown) throw failure;
+			append(file, chunk);
+		});
+		vi.spyOn(storage, "writeTextSync").mockImplementation((file, content, options) => {
+			if (storeDown) throw failure;
+			write(file, content, options);
+		});
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async (session, requests) => {
+				await session.prompt("Initial prompt");
+				await session.waitForIdle();
+				const manager = session.sessionManager;
+				const entryId = manager.appendMessage({ role: "user", content: "Branch before this", timestamp: 3 });
+				await manager.flush();
+				const sourceFile = session.sessionFile;
+				session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+				expect(
+					await session.sendCustomMessage(nextTurnNote(QUEUED_NOTE), { deliverAs: "nextTurn", triggerTurn: true }),
+				).toBe(false);
+				const flushing = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const flush = manager.flush.bind(manager);
+				let calls = 0;
+				const flushSpy = vi.spyOn(manager, "flush").mockImplementation(async () => {
+					if (++calls === 2) {
+						flushing.resolve();
+						await release.promise;
+					}
+					return flush();
+				});
+				const branching = session.branch(entryId).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				try {
+					await flushing.promise;
+					expect(
+						await session.sendCustomMessage(nextTurnNote(GAP_NOTE), { deliverAs: "nextTurn", triggerTurn: true }),
+					).toBe(false);
+					storeDown = true;
+					manager.appendCustomEntry("unsaved-branch-preparation");
+					release.resolve();
+					expect(await branching).toBe(failure);
+					expect(session.sessionFile).toBe(sourceFile);
+					expect(requests).toHaveLength(1);
+				} finally {
+					storeDown = false;
+					release.resolve();
+					await branching;
+					flushSpy.mockRestore();
+				}
+				await manager.recoverPersistenceFromCurrentState();
+				await session.prompt(NEXT_PROMPT);
+				await session.waitForIdle();
+				expect(copiesIn(requests[1]?.messages, QUEUED_NOTE)).toBe(1);
+				expect(copiesIn(requests[1]?.messages, GAP_NOTE)).toBe(1);
+				const entries = await loadEntriesFromFile(session.sessionFile!, storage);
+				const notes = entries.flatMap(entry =>
+					entry.type === "custom_message" && entry.customType === "taken-next-turn"
+						? [contentText(entry.content)]
+						: [],
+				);
+				expect(notes).toEqual([QUEUED_NOTE, GAP_NOTE]);
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [],
+				storage,
+				settings: { "retry.enabled": false, "compaction.enabled": false },
+			},
+		);
+		expect(requests).toHaveLength(2);
+	}, 60_000);
+
+	it.each(["pre-reset move rejection", "reset then move rejection", "in-memory reset"] as const)(
+		"keeps nextTurn input owned by the selected transcript across an empty branch: %s",
+		async outcome => {
+			using dir = TempDir.createSync("@pi-empty-branch-next-turn-");
+			await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+			const storage = new FileSessionStorage();
+			const owners: SessionManager[] = [];
+			const failure = new Error("Empty branch preparation failed");
+			const manager =
+				outcome === "in-memory reset"
+					? SessionManager.inMemory(dir.path())
+					: SessionManager.create(dir.path(), dir.join("sessions"), storage);
+			const firstId = manager.appendMessage({ role: "user", content: "Original first request", timestamp: 1 });
+			manager.appendMessage(createAssistantMessage("Original answer"));
+			await manager.flush();
+			const { requests } = await runSession(
+				dir,
+				undefined,
+				async (session, requests) => {
+					expect(manager.getEntry(firstId)?.parentId).toBeNull();
+					const originalHeader = manager.getHeader();
+					session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+					const enqueue = (text: string) =>
+						session.sendCustomMessage(nextTurnNote(text), { deliverAs: "nextTurn", triggerTurn: true });
+					expect(await enqueue(QUEUED_NOTE)).toBe(false);
+					const move = async () => {
+						const file = manager.getSessionFile();
+						if (!file) throw new Error("Expected a persisted source for the journal move");
+						const id = manager.getSessionId();
+						manager.giveUpSessionClaim(id);
+						const owner = await SessionManager.open(file, undefined, storage);
+						owners.push(owner);
+						owner.claimForWriting();
+						owner.appendCustomEntry("other-writer", {});
+						await owner.flush();
+						manager.appendCustomEntry("move-during-empty-branch", {});
+						await manager.flush();
+						expect(manager.getSessionFile()).not.toBe(file);
+						expect(manager.getHeader()?.parentSession).toBe(id);
+					};
+					const resolveOrigin = manager.resolveBranchOrigin.bind(manager);
+					const ensureOnDisk = manager.ensureOnDisk.bind(manager);
+					const resolveSpy = vi.spyOn(manager, "resolveBranchOrigin");
+					const ensureSpy = vi.spyOn(manager, "ensureOnDisk");
+					if (outcome === "pre-reset move rejection") {
+						resolveSpy.mockImplementationOnce(async leafId => {
+							await resolveOrigin(leafId);
+							expect(await enqueue(GAP_NOTE)).toBe(false);
+							await move();
+							throw failure;
+						});
+					} else if (outcome === "reset then move rejection") {
+						ensureSpy.mockImplementationOnce(async () => {
+							await ensureOnDisk();
+							expect(manager.getHeader()).not.toBe(originalHeader);
+							expect(await enqueue(GAP_NOTE)).toBe(false);
+							await move();
+							throw failure;
+						});
+					}
+					const subscribe = manager.onLocationChanged.bind(manager);
+					const subscriptions = new Set<() => void>();
+					let subscribed = 0;
+					const locationSpy = vi.spyOn(manager, "onLocationChanged").mockImplementation(callback => {
+						subscribed++;
+						subscriptions.add(callback);
+						const unsubscribe = subscribe(callback);
+						return () => {
+							subscriptions.delete(callback);
+							unsubscribe();
+						};
+					});
+					try {
+						const result = await session.branch(firstId).then(
+							value => {
+								expect(subscriptions.size).toBe(0);
+								return value;
+							},
+							(error: unknown) => {
+								expect(subscriptions.size).toBe(0);
+								return error;
+							},
+						);
+						if (outcome === "in-memory reset") {
+							expect(result).toMatchObject({ cancelled: false });
+							expect(session.sessionFile).toBeUndefined();
+							expect(manager.getHeader()?.parentSession).toBeUndefined();
+							expect(manager.getHeader()?.forkTrigger).toBeUndefined();
+							expect(await enqueue(GAP_NOTE)).toBe(false);
+						} else {
+							expect(result).toBe(failure);
+						}
+					} finally {
+						locationSpy.mockRestore();
+						resolveSpy.mockRestore();
+						ensureSpy.mockRestore();
+					}
+					await session.prompt(NEXT_PROMPT);
+					await session.waitForIdle();
+					const expected = outcome === "pre-reset move rejection" ? [QUEUED_NOTE, GAP_NOTE] : [GAP_NOTE];
+					const notes = manager
+						.getEntries()
+						.flatMap(entry =>
+							entry.type === "custom_message" && entry.customType === "taken-next-turn"
+								? [contentText(entry.content)]
+								: [],
+						);
+					expect(notes).toEqual(expected);
+					expect(copiesIn(requests[0]?.messages, QUEUED_NOTE)).toBe(
+						outcome === "pre-reset move rejection" ? 1 : 0,
+					);
+					expect(copiesIn(requests[0]?.messages, GAP_NOTE)).toBe(1);
+					expect(subscribed).toBe(1);
+				},
+				{
+					model: ["anthropic", "claude-opus-5-5"],
+					extensions: [],
+					storage,
+					sessionManager: manager,
+					settings: { "retry.enabled": false, "compaction.enabled": false },
+				},
+			).finally(async () => {
+				await Promise.all(owners.map(owner => owner.close()));
+			});
+			expect(requests).toHaveLength(1);
+		},
+		60_000,
+	);
 
 	it("puts none of the nextTurn messages a prompt took back on the transcript a branch that superseded the prompt left", async () => {
 		const PROMPT = "Prompt superseded by a branch.";

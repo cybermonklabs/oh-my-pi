@@ -10,6 +10,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -17,6 +18,7 @@ import { formatAiuCredits } from "@oh-my-pi/pi-coding-agent/session/aiu-billing"
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { sessionSpend, spendSinceFork } from "@oh-my-pi/pi-coding-agent/session/session-spend";
 import { buildUsageReportText } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-report";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -64,12 +66,14 @@ async function writeSession(file: string, cwd: string, message: AssistantMessage
 describe("readers of a resumed session's tree spend", () => {
 	const tempDir = TempDir.createSync("@omp-subagent-spend-readers-");
 	const sessions: AgentSession[] = [];
+	const owners: SessionManager[] = [];
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("github-copilot", "ghu_test");
 
 	beforeAll(() => initTheme());
 	afterEach(async () => {
 		await Promise.all(sessions.splice(0).map(session => session.dispose()));
+		await Promise.all(owners.splice(0).map(owner => owner.close()));
 		vi.restoreAllMocks();
 		resetSettingsForTest();
 		AgentRegistry.global().unregister("Worker");
@@ -88,7 +92,7 @@ describe("readers of a resumed session's tree spend", () => {
 		return file;
 	}
 
-	async function resume(file: string): Promise<AgentSession> {
+	async function resume(file: string, extensionRunner?: ExtensionRunner): Promise<AgentSession> {
 		const model = getBundledModel("github-copilot", "claude-sonnet-4.5");
 		if (!model) throw new Error("Expected a bundled Copilot Claude model");
 		const session = new AgentSession({
@@ -96,6 +100,7 @@ describe("readers of a resumed session's tree spend", () => {
 			sessionManager: await SessionManager.open(file),
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: new ModelRegistry(authStorage),
+			extensionRunner,
 		});
 		sessions.push(session);
 		// No provider reports: `/usage` reads the session's own tallies.
@@ -107,12 +112,13 @@ describe("readers of a resumed session's tree spend", () => {
 	 * Holds every scan of `file`'s persisted subagents at its listing of the artifacts folder, which it reads just before
 	 * it registers `Worker`, until `open()`.
 	 */
-	function holdScanAt(file: string): { reached: Promise<void>; open: () => void } {
-		const stem = file.slice(0, -".jsonl".length);
+	function holdScanAt(file: string | (() => string | undefined)): { reached: Promise<void>; open: () => void } {
 		const reached = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
 		const readdir = fs.promises.readdir.bind(fs.promises);
 		const listing = async (target: fs.PathLike, options: { withFileTypes: true }) => {
+			const current = typeof file === "string" ? file : file();
+			const stem = current?.slice(0, -".jsonl".length);
 			if (path.resolve(target.toString()) === stem) {
 				reached.resolve();
 				await gate.promise;
@@ -183,15 +189,59 @@ describe("readers of a resumed session's tree spend", () => {
 		["whole", undefined],
 		["at an entry", "e1"],
 	] as const)(
-		"a fork of a resumed session (%s) records its tree's spend in its header on its first read",
+		"a fork of a resumed session (%s) waits for a hook-moved source's scan before recording its tree's spend",
 		async (_, entryId) => {
-			const session = await resume(await writeRoot(`fork-${entryId ?? "whole"}`));
-			expect(await session.fork(entryId)).toBe(true);
-			const baseline = { own: OWN.cost, subagents: WORKER.cost, aiu: TREE_AIU };
-			expect(session.sessionManager.getForkBaseline()).toEqual(baseline);
-			// Read as the loader reads it: a title slot line can come before the header.
-			const [header] = await loadEntriesFromFile(session.sessionFile!);
-			expect(header).toMatchObject({ type: "session", forkBaseline: baseline });
+			const file = await writeRoot(`fork-${entryId ?? "whole"}`);
+			const owner = await SessionManager.open(file);
+			owners.push(owner);
+			owner.appendMessage({ role: "user", content: "owner", timestamp: 2 });
+			await owner.flush();
+			const sourceReady = Promise.withResolvers<Promise<void>>();
+			let sourceFile: string | undefined;
+			const held = holdScanAt(() => sourceFile);
+			const before = entryId ? "session_before_branch" : "session_before_switch";
+			const extensionRunner = {
+				hasHandlers: (type: string) => type === before,
+				emit: async (event: { type: string }) => {
+					if (event.type !== before) return;
+					session.sessionManager.appendCustomEntry("fork-hook", {});
+					sourceFile = session.sessionFile;
+					await session.sessionManager.ensureOnDisk();
+					expect(sourceFile).not.toBe(file);
+					await held.reached;
+					sourceReady.resolve(nextHydrate(session));
+				},
+			} as unknown as ExtensionRunner;
+			const session = await resume(file, extensionRunner);
+			const running = session.fork(entryId);
+			try {
+				const read = await Promise.race([sourceReady.promise.then(() => true), running.then(() => false)]);
+				held.open();
+				expect(await running).toBe(true);
+				const baseline = { own: OWN.cost, subagents: WORKER.cost, aiu: TREE_AIU };
+				expect(session.sessionManager.getForkBaseline()).toEqual(baseline);
+				// Read as the loader reads it: a title slot line can come before the header.
+				const [header] = await loadEntriesFromFile(session.sessionFile!);
+				expect(header).toMatchObject({ type: "session", forkBaseline: baseline });
+				expect(read).toBe(true);
+				expect(session.sessionFile).not.toBe(sourceFile);
+				expect(AgentRegistry.global().get("Worker")?.history?.rootSessionId).toBe(
+					session.sessionManager.getSessionId(),
+				);
+				const tree = session.getSubagentTreeSpend();
+				expect(tree.cost).toBe(WORKER.cost);
+				expect(session.getSessionAiu()).toEqual(TREE_AIU);
+				const usage = session.sessionManager.getUsageStatistics();
+				expect(
+					spendSinceFork(
+						sessionSpend(usage.cost, usage.subagentCost ?? 0, tree.cost, session.getSessionAiu()),
+						session.sessionManager.getForkBaseline(),
+					),
+				).toEqual({ own: 0, subagents: 0 });
+			} finally {
+				held.open();
+				await running;
+			}
 		},
 	);
 

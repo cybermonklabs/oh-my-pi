@@ -183,7 +183,8 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 ### Fixed
 
 - Resumed sessions that move to a new journal now include their earlier background subagents in the displayed spend after the artifact copy completes, including on SQL storage before the first write. Vibe children remain assigned to Vibe.
-- `/usage`, `/session` and a fork's recorded baseline now count a resumed session's earlier background subagents on their first read, instead of reading the tree before its scan finished.
+- `/usage`, `/session` and a fork's recorded baseline now count a resumed session's earlier background subagents on their first read, including when a pre-copy hook moves the source journal.
+- Queued next-turn input survives when branch preparation fails before the conversation is replaced.
 - The first subagent started after a restart no longer waits for a scan of its session tree before its session exists. Its prompt lists live peers and counts the known parked peers in its tree. History lookups and restore still discover parked agents on demand. A first message can now discover a parked recipient by a unique case-insensitive name.
 - A completed assistant reply stays in the journal when the user interrupts while its request capture settles. HTTP capture skips requests whose local send throws before accepting them.
 - Completed tool output is preserved when a session storage admission check throws synchronously.

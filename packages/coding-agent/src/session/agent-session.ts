@@ -725,6 +725,7 @@ import {
 	cleanupEmptyMoveSession,
 	extractSessionInit,
 	newestCopiedEntryId,
+	type SessionBranchOrigin,
 	type SessionClaimHandle,
 	type SessionContextBuildOptions,
 	SessionExclusiveStopError,
@@ -1325,7 +1326,7 @@ interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 
 /** Hidden context held by a prompt or drain until its own run claims it or its setup ends. */
 interface NextTurnTake {
-	readonly clear: symbol;
+	clear: symbol;
 	messages: CustomMessage[];
 	preserveAdvisors: boolean;
 }
@@ -1773,10 +1774,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
 	/** Rows kept out of context that arrived while a run was live; drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
-	/** The latest clear of {@link #pendingNextTurnMessages} ({@link #clearPendingNextTurnMessages}), a new token each time;
-	 *  a rolled-back switchSession() restores the one before its clear. */
+	/** The latest clear of {@link #pendingNextTurnMessages}, restored when a transcript transition fails before commit. */
 	#nextTurnQueueClear = Symbol("nextTurn queue clear");
-	/** The queues a switchSession() still in progress cleared, each with the clear before its own, for its rollback. */
+	/** Queues a transcript transition cleared but can still restore, including takes returned during preparation. */
 	readonly #nextTurnQueueRollbacks = new Set<{ clear: symbol; messages: CustomMessage[] }>();
 	/** Takes no run has claimed yet; a claim or the take's end removes them. */
 	readonly #nextTurnTakes = new Set<NextTurnTake>();
@@ -19753,9 +19753,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				{ trigger: options?.trigger ?? "fork", copyArtifacts: true, requireIdleFor },
 			);
 		}
-		// The fork's baseline holds the tree's spend so far, which counts a resumed session's persisted subagents only
-		// once they are scanned. A subagent session's own scan would take its children from the main tree.
-		if (this.#isMainSession()) await this.hydratePersistedSubagents();
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		const previousSessionFile = this.sessionFile;
 		const previousSessionId = this.sessionManager.getSessionId();
@@ -19782,6 +19779,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Fork keeps the conversation, but still needs a quiet artifact boundary:
 			// stop and settle in-flight advisors before muting their feeds.
 			await this.#advisors.drainAndDetachRecorders();
+			// A hook or a drained write can move the journal; the baseline and carry must describe the same root.
+			let sourceSessionFile: string | undefined;
+			let sourceSessionId: string;
+			do {
+				await this.sessionManager.flush();
+				sourceSessionFile = this.sessionFile;
+				sourceSessionId = this.sessionManager.getSessionId();
+				if (this.#isMainSession()) await this.hydratePersistedSubagents();
+				await this.sessionManager.flush();
+			} while (this.sessionFile !== sourceSessionFile || this.sessionManager.getSessionId() !== sourceSessionId);
+			if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 			const bashTransition = this.#bash.beginSessionTransition();
 
 			// Fork the session (creates new session file with same entries)
@@ -19806,8 +19814,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The fork clones the transcript and keeps this recovery state running
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
-			this.#carrySubagentTree(previousSessionId);
-			this.#followSessionCopy(previousSessionId);
+			this.#carrySubagentTree(sourceSessionId);
+			this.#followSessionCopy(sourceSessionId);
 
 			await forkResult.artifactsCopied;
 
@@ -22545,11 +22553,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		// The new session copies the path from its root: the entries before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
-		// The copy's baseline holds the tree's spend so far, which counts a resumed session's persisted subagents only
-		// once they are scanned. A subagent session's own scan would take its children from the main tree.
-		if (options.copyArtifacts && this.#isMainSession()) await this.hydratePersistedSubagents();
 		const previousSessionFile = this.sessionFile;
-		const previousSessionId = this.sessionManager.getSessionId();
+		let sourceSessionId = this.sessionManager.getSessionId();
 		const requireIdleFor = options.requireIdleFor;
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let skipConversationRestore = false;
@@ -22575,12 +22580,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#flushExcludedRows();
 		// Flush pending writes before branching
 		await this.sessionManager.flush();
-		// Last refusal point. Nothing below is rolled back when the transition stops, so an
-		// idle-only snapshot refuses here, after the flush awaits but before any state of the
-		// old session (pending messages, auto-learn capture) is discarded.
+		// Refuse busy snapshots before cancelling the outgoing autolearn capture.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 
-		// Clear pending messages (bound to old session state)
+		const previousNextTurnQueue = { clear: this.#nextTurnQueueClear, messages: [...this.#pendingNextTurnMessages] };
+		const previousExcludedRows = this.#pendingExcludedRows;
+		const previousScheduledHiddenNextTurnGeneration = this.#scheduledHiddenNextTurnGeneration;
+		const previousQueuedMessageDrainBlocked = this.#queuedMessageDrainBlocked;
+		const previousUsagePreflightReadyForNextModelCall = this.#usagePreflightReadyForNextModelCall;
+		using _pendingInput = {
+			[Symbol.dispose]: () => {
+				if (!this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue)) return;
+				// Takes admitted after the clear must still return to the queue that survives this failed copy.
+				for (const take of this.#nextTurnTakes) {
+					if (take.clear === this.#nextTurnQueueClear) take.clear = previousNextTurnQueue.clear;
+				}
+				this.#nextTurnQueueClear = previousNextTurnQueue.clear;
+				this.#pendingNextTurnMessages = this.#nextTurnMessagesInOrder([
+					...previousNextTurnQueue.messages,
+					...this.#pendingNextTurnMessages,
+				]);
+				this.#pendingExcludedRows = [...previousExcludedRows, ...this.#pendingExcludedRows];
+				// A generation bump invalidates the task too; restoring only its latch would strand the queue.
+				this.#scheduledHiddenNextTurnGeneration =
+					this.#scheduledHiddenNextTurnGeneration === this.#promptGeneration
+						? this.#scheduledHiddenNextTurnGeneration
+						: previousScheduledHiddenNextTurnGeneration === this.#promptGeneration
+							? previousScheduledHiddenNextTurnGeneration
+							: undefined;
+				this.#queuedMessageDrainBlocked ||= previousQueuedMessageDrainBlocked;
+				this.#usagePreflightReadyForNextModelCall ||= previousUsagePreflightReadyForNextModelCall;
+			},
+		};
+		this.#nextTurnQueueRollbacks.add(previousNextTurnQueue);
 		this.#clearPendingNextTurnMessages();
 		this.#pendingExcludedRows = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
@@ -22605,29 +22637,82 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
-					await this.sessionManager.newSession({
-						parentSession: previousSessionFile,
-						forkTrigger: options.trigger,
-						providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(
-							this.sessionManager.getHeader() ?? undefined,
-						),
-					});
+					const copyingFrom = this.sessionManager.getHeader();
+					const copyingFromId = this.sessionManager.getSessionId();
+					const resetTrigger = previousSessionFile === undefined ? undefined : options.trigger;
+					let reset = false;
+					const observeReset = () => {
+						const header = this.sessionManager.getHeader();
+						// A persistence move changes the id too, but names its parent by id, not this reset's path.
+						if (
+							header &&
+							header !== copyingFrom &&
+							header.id !== copyingFromId &&
+							header.parentSession === previousSessionFile &&
+							header.forkTrigger === resetTrigger
+						) {
+							reset = true;
+						}
+					};
+					const unsubscribe = this.sessionManager.onLocationChanged(observeReset);
+					try {
+						await this.sessionManager.newSession({
+							parentSession: previousSessionFile,
+							forkTrigger: options.trigger,
+							providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(
+								this.sessionManager.getHeader() ?? undefined,
+							),
+						});
+						reset = true;
+					} finally {
+						unsubscribe();
+						observeReset();
+						if (reset) {
+							this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
+						}
+					}
 					this.#restoreSamplingOverrides();
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
+					let sourceSessionFile: string | undefined;
+					let origin: SessionBranchOrigin | undefined;
+					// Origin resolution and hydration both await storage, where a pending write can move the root.
+					do {
+						await this.sessionManager.flush();
+						sourceSessionFile = this.sessionFile;
+						sourceSessionId = this.sessionManager.getSessionId();
+						origin = isAutomaticForkTrigger(options.trigger)
+							? await this.sessionManager.resolveBranchOrigin(leafId)
+							: undefined;
+						if (
+							this.sessionFile !== sourceSessionFile ||
+							this.sessionManager.getSessionId() !== sourceSessionId
+						) {
+							continue;
+						}
+						if (options.copyArtifacts && this.#isMainSession()) await this.hydratePersistedSubagents();
+						await this.sessionManager.flush();
+					} while (
+						this.sessionFile !== sourceSessionFile ||
+						this.sessionManager.getSessionId() !== sourceSessionId
+					);
+					this.#promptGeneration++;
 					imageDrops = recordedImageDrops(this.sessionManager.getEntries());
 					const subagentTree = options.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
-					const origin = isAutomaticForkTrigger(options.trigger)
-						? await this.sessionManager.resolveBranchOrigin(leafId)
-						: undefined;
-					this.sessionManager.createBranchedSession(leafId, {
-						trigger: options.trigger,
-						origin,
-						copyArtifacts: options.copyArtifacts,
-						subagentTree,
-					});
+					try {
+						this.sessionManager.createBranchedSession(leafId, {
+							trigger: options.trigger,
+							origin,
+							copyArtifacts: options.copyArtifacts,
+							subagentTree,
+						});
+					} finally {
+						if (this.sessionManager.getSessionId() !== sourceSessionId) {
+							this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
+						}
+					}
 					if (options.copyArtifacts) {
-						this.#carrySubagentTree(previousSessionId);
+						this.#carrySubagentTree(sourceSessionId);
 						this.#hydrateWhenCopyLands();
 					}
 				}
@@ -22664,7 +22749,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId();
 			// A copy of the path goes on with the conversation, and so do the session's records that sat off it: those of
 			// a change its prompt withholds, and the image drops of the conversations it holds.
-			if (leafId) this.#followSessionCopy(previousSessionId, imageDrops);
+			if (leafId) this.#followSessionCopy(sourceSessionId, imageDrops);
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
 
