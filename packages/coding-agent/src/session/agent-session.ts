@@ -451,7 +451,7 @@ import type {
 } from "./agent-session-types";
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { AppendOnlyResponses } from "./append-only-responses";
-import { writeArtifact } from "./artifacts";
+import { ArtifactManager, writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice } from "./attachment-source-notice";
 import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "../tools/output-meta-format";
@@ -22186,6 +22186,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			// The spend the copy starts from counts the subagents the session's file holds: a session reopened from
+			// its file registers them only when this scan runs.
+			if (leafId && options.copyArtifacts) await this.hydratePersistedSubagents();
 			try {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
@@ -23079,10 +23082,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const root = this.sessionFile;
 		if (!root || !this.sessionManager.isSessionOnDisk()) return Promise.resolve();
 		if (this.#subagentHydration?.root === root) return this.#subagentHydration.promise;
-		const promise: Promise<void> = registerPersistedSubagents(AgentRegistry.global(), root, {
-			shouldContinue: () => this.sessionFile === root,
-			storage: this.sessionManager.getStorage(),
-		})
+		// A branch or a moved session copies its subagent transcripts in the background: scan once they have landed.
+		const artifactsDir = this.sessionManager.getArtifactsDir();
+		const promise: Promise<void> = (artifactsDir ? ArtifactManager.copySettled(artifactsDir) : Promise.resolve())
+			.then(() =>
+				registerPersistedSubagents(AgentRegistry.global(), root, {
+					shouldContinue: () => this.sessionFile === root,
+					storage: this.sessionManager.getStorage(),
+				}),
+			)
 			.catch(error => {
 				logger.warn("Persisted subagent cost hydration failed", { rootSessionFile: root, error: String(error) });
 			})

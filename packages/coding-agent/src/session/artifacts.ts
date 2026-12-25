@@ -4,6 +4,7 @@
  * Spill `N` is the file `<N>.log` at the session's `local://` root, read back as
  * `local://<N>.log` (see `spillUrl` in `@oh-my-pi/pi-utils`).
  */
+import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, logger, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
@@ -48,6 +49,24 @@ export async function writeArtifact(path: string, content: string): Promise<numb
 	return expectedBytes;
 }
 
+/** The running background copies of a session's artifact directory into another's, by destination directory. */
+const pendingCopies = new Map<string, Promise<void>>();
+
+/**
+ * The identity of the artifact directory `dir` for {@link pendingCopies}: its real path, through any symlink above it,
+ * as far as it exists, so a copy recorded under one name is found under another.
+ */
+function copyKey(dir: string): string {
+	const resolved = path.resolve(dir);
+	try {
+		return realpathSync(resolved);
+	} catch {}
+	try {
+		return path.join(realpathSync(path.dirname(resolved)), path.basename(resolved));
+	} catch {}
+	return resolved;
+}
+
 /**
  * Spill surface shared by a session and the subagents that adopt its manager.
  * {@link ArtifactManager} implements it on the owning thread; a subagent worker
@@ -84,6 +103,30 @@ export interface ArtifactManagerApi {
  * subagent tree shares one id space and one root.
  */
 export class ArtifactManager implements ArtifactManagerApi {
+	/**
+	 * Records `done`, a background copy into the artifact directory `dir` that never rejects, until it settles, and
+	 * returns it: a branch, a fork at an entry or a /btw promotion that copies the artifacts, or a move off a session
+	 * file another process writes. A copy started while an earlier one into `dir` runs keeps the record until both end.
+	 */
+	static trackCopy(dir: string, done: Promise<void>): Promise<void> {
+		const key = copyKey(dir);
+		const entry = Promise.all([pendingCopies.get(key), done]).then(() => undefined);
+		pendingCopies.set(key, entry);
+		void entry.then(() => {
+			if (pendingCopies.get(key) === entry) pendingCopies.delete(key);
+		});
+		return done;
+	}
+
+	/**
+	 * Settles once the background copies into the artifact directory `dir` have ended; at once when none runs. A
+	 * session's own manager waits for its copy before it hands out ids or paths; `local://` reads the directory
+	 * itself, so it waits here.
+	 */
+	static copySettled(dir: string): Promise<void> {
+		return pendingCopies.get(copyKey(dir)) ?? Promise.resolve();
+	}
+
 	#nextId = 0;
 	readonly #dir: string;
 	readonly #sessionDir: string | null;

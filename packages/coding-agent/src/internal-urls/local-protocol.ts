@@ -4,6 +4,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import localDoc from "../prompts/internal-urls/local.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
+import { ArtifactManager } from "../session/artifacts";
 import {
 	buildDirectoryResource,
 	containedRealPath,
@@ -342,12 +343,26 @@ type ResolvedLocalTarget =
 	| { kind: "file"; path: string; size: number };
 
 /**
+ * A branch, a fork at an entry, a /btw promotion or a move copies the previous session's artifacts into this one's in
+ * the background, after it has handed the session on: a spill the kept history cites is there only once that copy
+ * ends, so a read or a write waits for it first. Returns the options as they were when the wait began, so the root
+ * it goes on with is the one it waited for, though the session behind `opts` moves on meanwhile.
+ */
+async function copiedArtifacts(opts: LocalProtocolOptions): Promise<LocalProtocolOptions> {
+	const artifactsDir = opts.getArtifactsDir?.() ?? null;
+	const sessionId = opts.getSessionId?.() ?? null;
+	if (artifactsDir) await ArtifactManager.copySettled(artifactsDir);
+	return { getArtifactsDir: () => artifactsDir, getSessionId: () => sessionId };
+}
+
+/**
  * Resolve a local:// URL to its on-disk target with realpath + containment
  * checks on the root, parent, and target so symlinks cannot escape the session
  * local root. Does NOT read or decode file contents — callers decide how to
  * consume the resolved path.
  */
-async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions): Promise<ResolvedLocalTarget> {
+async function resolveLocalTarget(url: InternalUrl, options: LocalProtocolOptions): Promise<ResolvedLocalTarget> {
+	const opts = await copiedArtifacts(options);
 	const localRoot = path.resolve(resolveLocalRoot(opts));
 	await fs.mkdir(localRoot, { recursive: true });
 
@@ -394,9 +409,10 @@ async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions):
  */
 async function locateLocalTarget(
 	url: InternalUrl,
-	opts: LocalProtocolOptions,
+	options: LocalProtocolOptions,
 	create: boolean,
 ): Promise<string | null> {
+	const opts = await copiedArtifacts(options);
 	const localRoot = path.resolve(resolveLocalRoot(opts));
 	const relativePath = extractRelativePath(url);
 	const targetPath = relativePath ? path.resolve(localRoot, relativePath) : localRoot;
@@ -536,9 +552,9 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	}
 
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
-		const opts = LocalProtocolHandler.resolveOptions(context);
-		if (!opts) return [];
-		const localRoot = path.resolve(resolveLocalRoot(opts));
+		const options = LocalProtocolHandler.resolveOptions(context);
+		if (!options) return [];
+		const localRoot = path.resolve(resolveLocalRoot(await copiedArtifacts(options)));
 		try {
 			const files = await listCompletionFiles(localRoot);
 			return files.map(value => ({ value }));

@@ -390,6 +390,9 @@ export async function copySessionArtifacts(
 	const sourceArtifactsDir = artifactsDirectoryFor(realSource);
 	const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
 	if (!sourceArtifactsDir || !destinationArtifactsDir) return;
+	// A background copy into the source that has not landed yet (a branch moved on before its copy ended) goes
+	// first, so this copy carries what that one brings.
+	await ArtifactManager.copySettled(sourceArtifactsDir);
 	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
 	try {
 		if ((await fs.promises.stat(sourceArtifactsDir)).isDirectory()) {
@@ -3407,6 +3410,7 @@ export class SessionManager {
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#pendingArtifactCopy = { sessionFile: to, done: copySessionArtifacts(from, to, this.#storage) };
+		ArtifactManager.trackCopy(to.slice(0, -JSONL_SUFFIX_LENGTH), this.#pendingArtifactCopy.done);
 		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
 		this.#movedOffFrom.add(path.resolve(from));
 		this.#rememberBreadcrumb(this.#cwd, to);
@@ -6682,6 +6686,9 @@ export class SessionManager {
 			if (this.#persist && this.#sessionFile) {
 				this.#storage.ensureDirSync(nextSessionDir);
 				await this.#drainAndCloseWriter();
+				// A background copy into the artifacts that has not landed would land at the old path once they move.
+				const landingArtifactsDir = artifactsDirectoryFor(this.#sessionFile);
+				if (landingArtifactsDir) await ArtifactManager.copySettled(landingArtifactsDir);
 				this.#clearDiskError();
 
 				const oldSessionFile = this.#sessionFile;
@@ -9498,6 +9505,7 @@ export class SessionManager {
 				sessionFile: newSessionFile,
 				done: copySessionArtifacts(sourceSessionFile, newSessionFile, this.#storage),
 			};
+			ArtifactManager.trackCopy(newSessionFile.slice(0, -JSONL_SUFFIX_LENGTH), this.#pendingArtifactCopy.done);
 		}
 		this.#expectedDiskSize = null;
 		this.#oversizedLines = new Set();

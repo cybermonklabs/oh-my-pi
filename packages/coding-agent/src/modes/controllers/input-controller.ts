@@ -38,6 +38,7 @@ import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
+import { ArtifactManager } from "../../session/artifacts";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
 import {
@@ -3590,16 +3591,26 @@ export class InputController {
 	/**
 	 * Save a large paste to the session's `local://` store and insert a clean `local://paste-N.md`
 	 * reference into the editor so the agent can `read` it on demand — instead of inlining the text or
-	 * leaking a raw temp path. Falls back to an inline text chip when the write fails, so the
-	 * content is never lost.
+	 * leaking a raw temp path. Falls back to an inline text chip when the write fails, or when the
+	 * composer's session changes before the link is published, so the content is never lost.
 	 */
 	async #attachPasteAsFile(text: string, lineCount: number): Promise<void> {
 		try {
+			// A branch or a moved session copies its pastes in the background: pick a name once the copy has landed,
+			// so a new paste does not take the name of one the kept history cites, in the session the wait was for.
+			const artifactsDir = this.ctx.sessionManager.getArtifactsDir();
+			const sessionId = this.ctx.sessionManager.getSessionId();
+			if (artifactsDir) await ArtifactManager.copySettled(artifactsDir);
+			// A `local://` link resolves against the session the composer sends to: one that changed during the awaits
+			// would read another file under the name. The paste then goes inline instead.
+			const sameSession = (): boolean =>
+				this.ctx.sessionManager.getArtifactsDir() === artifactsDir &&
+				this.ctx.sessionManager.getSessionId() === sessionId;
 			// Mirror the exact mapping the read tool's local:// resolver uses so a later
 			// `read local://paste-N.md` lands on the file written here.
 			const localRoot = resolveLocalRoot({
-				getArtifactsDir: () => this.ctx.sessionManager.getArtifactsDir(),
-				getSessionId: () => this.ctx.sessionManager.getSessionId(),
+				getArtifactsDir: () => artifactsDir,
+				getSessionId: () => sessionId,
 			});
 			let name: string;
 			let filePath: string;
@@ -3608,7 +3619,15 @@ export class InputController {
 				name = `paste-${this.#pasteCounter}.md`;
 				filePath = path.join(localRoot, name);
 			} while (await Bun.file(filePath).exists());
+			if (!sameSession()) {
+				this.ctx.composer.insertTextAttachment(text);
+				return;
+			}
 			await Bun.write(filePath, text);
+			if (!sameSession()) {
+				this.ctx.composer.insertTextAttachment(text);
+				return;
+			}
 			this.ctx.composer.insertText(`local://${name} `);
 			this.ctx.showStatus(`Saved ${lineCount} pasted lines to local://${name}`);
 		} catch (error) {

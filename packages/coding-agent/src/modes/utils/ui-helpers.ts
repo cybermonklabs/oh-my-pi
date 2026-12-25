@@ -10,8 +10,9 @@ import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
-import { InternalUrlRouter } from "../../internal-urls";
+import { InternalUrlRouter, type LocalProtocolOptions } from "../../internal-urls";
 import type { QueueSnapshot } from "../../session/agent-session-types";
+import { ArtifactManager } from "../../session/artifacts";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
@@ -161,18 +162,13 @@ type ImageChipSource = { kind: "file"; path: string } | { kind: "internal"; path
  * file holds the original pasted bytes (the payload may be auto-resized), so the chip
  * opens a stable blob copy of that file. Undefined when no file backs the image.
  */
-function imageChipSource(image: ImageContent, sessionManager: ImageChipSessionManager): ImageChipSource | undefined {
+function imageChipSource(image: ImageContent, localProtocolOptions: LocalProtocolOptions): ImageChipSource | undefined {
 	const sourcePath = imageAttachmentSource(image)?.path;
 	if (!sourcePath) return undefined;
 	const router = InternalUrlRouter.instance();
 	if (!router.canHandle(sourcePath)) return { kind: "file", path: sourcePath };
 	try {
-		const located = router.locateSync(sourcePath, {
-			localProtocolOptions: {
-				getArtifactsDir: () => sessionManager.getArtifactsDir(),
-				getSessionId: () => sessionManager.getSessionId(),
-			},
-		});
+		const located = router.locateSync(sourcePath, { localProtocolOptions });
 		return located === undefined ? undefined : { kind: "internal", path: located };
 	} catch {
 		return undefined;
@@ -185,9 +181,18 @@ export async function materializeImageChipLinks(
 	sessionManager: ImageChipSessionManager,
 ): Promise<(string | undefined)[]> {
 	const putBlob = sessionManager.putBlob.bind(sessionManager);
+	// A branch or a moved session copies its pasted images in the background: locate them once the copy has landed,
+	// in the session the wait was for, though the caller moves on meanwhile.
+	const artifactsDir = sessionManager.getArtifactsDir();
+	const sessionId = sessionManager.getSessionId();
+	if (artifactsDir) await ArtifactManager.copySettled(artifactsDir);
+	const localProtocolOptions: LocalProtocolOptions = {
+		getArtifactsDir: () => artifactsDir,
+		getSessionId: () => sessionId,
+	};
 	return Promise.all(
 		images.map(async image => {
-			const source = imageChipSource(image, sessionManager);
+			const source = imageChipSource(image, localProtocolOptions);
 			if (source?.kind === "file") return source.path;
 			if (source) {
 				try {
@@ -213,8 +218,12 @@ export function imageLinksForMessage(
 ): (string | undefined)[] | undefined {
 	if (images.length === 0) return undefined;
 	const putBlobSync = sessionManager.putBlobSync.bind(sessionManager);
+	const localProtocolOptions: LocalProtocolOptions = {
+		getArtifactsDir: () => sessionManager.getArtifactsDir(),
+		getSessionId: () => sessionManager.getSessionId(),
+	};
 	return images.map(image => {
-		const source = imageChipSource(image, sessionManager);
+		const source = imageChipSource(image, localProtocolOptions);
 		if (source?.kind === "file") return source.path;
 		if (source) {
 			try {
