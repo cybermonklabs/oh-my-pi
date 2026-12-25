@@ -76,6 +76,12 @@ export interface HindsightAppendEntryData {
 	 * markers lack it, and its refused replace passed nothing over ({@link documentLedger}).
 	 */
 	passedOver?: true;
+	/**
+	 * On a `refused` marker: the refused write was the last try for what it held of earlier claims, a
+	 * carry with no window of its own or a replace on a bank that keeps no document text. Those claims
+	 * are passed over for good ({@link documentLedger}).
+	 */
+	gaveUp?: true;
 	/** UTF-16 code units of the refused window's first entry id; omitted on accepted markers and older records. */
 	firstEntryCodes?: number[];
 	/**
@@ -156,6 +162,7 @@ export function isHindsightAppendEntryData(data: unknown): data is HindsightAppe
 		"refused" in data &&
 		typeof data.refused === "boolean" &&
 		(!("passedOver" in data) || data.passedOver === true) &&
+		(!("gaveUp" in data) || data.gaveUp === true) &&
 		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes)) &&
 		(!("repairPending" in data) || data.repairPending === true)
 	);
@@ -280,8 +287,9 @@ export interface AppendRepairClaim {
  *
  * A refused write's claim is passed over, but for one: an earlier client's replace, which that
  * client passed over too (its marker has no `passedOver`). The bank refused the whole document
- * there, not the claim's window, so the window stays owed until a write holds it. It is given up
- * when the bank refuses a write that held it and held nothing that could go without it.
+ * there, not the claim's window, so the window stays owed until a write holds it. A write refused
+ * as the last try (`gaveUp`) passes over what it held too, so no later write sends it: every claim
+ * it carried, or for a replace each such earlier replace that no write has held since.
  */
 function documentLedger(
 	entries: readonly SessionEntry[],
@@ -303,8 +311,8 @@ function documentLedger(
 			: (claim.carryCodes?.map(fromCodes) ?? []);
 		if (refusal && (refusal.passedOver || !claim.replace)) {
 			passedOver.add(operationId);
-			if (refusal.passedOver && !refusal.replaceNext) {
-				for (const held of holds) if (unheld.delete(held)) passedOver.add(held);
+			if (refusal.gaveUp) {
+				for (const held of holds) if (unheld.delete(held) || !claim.replace) passedOver.add(held);
 			}
 			continue;
 		}

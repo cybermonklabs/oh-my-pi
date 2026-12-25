@@ -1739,6 +1739,43 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("four"), ...turn("five")]);
 	});
 
+	it("a carried window the bank refused alone stays passed over: no later /memory enqueue sends it, also after a restart", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank, appendConfig());
+		first.userTurn("question one");
+		await first.endTurn();
+		const failQ2 = bank.next("fail-later");
+		first.userTurn("question two");
+		await first.endTurn();
+		await arrival(failQ2, "the fail-later append of question two");
+		bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
+		// The bank refuses every write that holds question two, from here on.
+		bank.refuseStatus = request => (request.content.includes("question two") ? 422 : undefined);
+
+		const fromReq = bank.requests.length;
+		for (const n of ["three", "four"]) {
+			first.userTurn(`question ${n}`);
+			await first.endTurn();
+		}
+		await first.enqueue();
+		const file = sessionFileOf(first.sessionManager);
+		await first.exit();
+		const second = new Process(await reopen(dir, file), bank, appendConfig());
+		await second.enqueue();
+		await second.exit();
+
+		const whole = [...turn("one"), ...turn("four")];
+		expect(bank.requests.slice(fromReq).map(req => [req.updateMode, messageTexts(req.content)])).toEqual([
+			["append", [...turn("two"), ...turn("three")]],
+			["append", turn("two")],
+			["append", turn("four")],
+			["replace", whole],
+			["replace", whole],
+		]);
+		expectEachOnce(bank, whole);
+	});
+
 	it("a 422 on the replace of /memory enqueue leaves the window the bank lacks owed: it goes as an append", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
@@ -1765,7 +1802,7 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	it("operations the bank has forgotten are not sent again: a repair reaches back no further than the newest plain append", async () => {
+	it("operations the bank has forgotten behind the newest plain append are not sent again", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
 		for (const n of ["one", "two", "three"]) {

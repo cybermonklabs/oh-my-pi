@@ -1514,9 +1514,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			outcome === "no-text" ||
 			(prior.replaceNext && !data.replace && data.carryCodes === undefined);
 		// A refusal passes over the claim's own window, not the earlier ones it held: after a replace, or a
-		// carry with a window of its own, they go in an append of their own. Refused alone, they are given up.
-		if (outcome === "refused" && data.replace) replaceNext = await this.#readBankKeepsText();
-		else if (outcome === "refused" && data.carryCodes !== undefined) replaceNext = data.parts.length > 0;
+		// carry with a window of its own, they go in an append of their own. A carry refused alone, or a
+		// replace refused by a bank that keeps no document text, was the last try for what it held.
+		let gaveUp = false;
+		if (outcome === "refused" && (data.replace || data.carryCodes !== undefined)) {
+			replaceNext = data.replace ? await this.#readBankKeepsText() : data.parts.length > 0;
+			gaveUp = !replaceNext;
+		}
 		if (kind === "resend" && open.length > 0) {
 			const read = await this.#readOperations(ownership, open);
 			open = read.open;
@@ -1533,6 +1537,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			replaceNext,
 			refused: outcome === "refused",
 			...(outcome === "refused" ? { passedOver: true } : {}),
+			...(gaveUp ? { gaveUp: true } : {}),
 			...(outcome === "refused" && data.firstEntryCodes ? { firstEntryCodes: data.firstEntryCodes } : {}),
 			...((kind === "other" || kind === "unsent") && (replaceNext || open.length > 0)
 				? { repairPending: true }
@@ -1707,11 +1712,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * The operation ids of the claims of `documentId` that the bank may lack, in file order: each
 	 * claim not passed over, from the newest back to the first write that the bank completed or
 	 * the first plain append, whose claim was made only once every write before it was known
-	 * stored, so an operation that the bank has forgotten since sends nothing again. An earlier
-	 * client's refused replace that no write has held since keeps the walk going until it is
-	 * reached. Undefined when an operation is still open or its read failed, so that nothing the
-	 * bank may still apply is sent twice. A failed operation that had applied part of its write
-	 * is sent again whole, so that part may repeat.
+	 * stored, so nothing older is asked about. An earlier client's refused replace that no write
+	 * has held since keeps the walk going until it is reached. Undefined when an operation is
+	 * still open or its read failed, so that nothing the bank may still apply is sent twice.
+	 *
+	 * Two writes can be sent again although the bank holds them: a failed operation that had
+	 * applied part of its write, sent whole, and an operation whose record the bank pruned before
+	 * it was read. `not_found` also answers for a write the bank never took and a pruned failure,
+	 * so it counts as lost.
 	 */
 	async #unstoredOperations(
 		sessionManager: SessionManager,
