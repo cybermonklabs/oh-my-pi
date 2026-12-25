@@ -4,6 +4,9 @@
   sc.py plan                       GITHUB_OUTPUT lines: the commit, the rows and jobs that run, the job matrices, the controls
   sc.py shard WHO N K META WEIGHTS the omp-shell test binaries of shard N of K, one "id<TAB>path" a line
   sc.py ts-small                   the small TypeScript suites, one "unit<TAB>dir<TAB>bound<TAB>args" a line
+  sc.py ts-native                  the native and integration TypeScript suites, in the same form
+  sc.py ts-drift TREE              the ts-native row's unit TS_DRIFT_UNIT (JSON): each suite TREE's scripts/ci-test-ts.ts
+                                           and ci.yml list for upstream's test_workspace and test_ts_native that no row runs
   sc.py libtest LOG EXIT SECS ROW UNIT WHO   one libtest binary's result (JSON on stdout)
   sc.py nextest JUNIT EXIT SECS ROW UNIT WHO one nextest run's result
   sc.py gv-control LOG EXIT SECS ROW UNIT WHO the map-limit control: gv-libtest, UNKNOWN unless each ORPHAN_CONTROL_TESTS test ran
@@ -30,8 +33,8 @@
   sc.py selftest                           the counters and the summary against hand-made inputs
   sc.py docs UNIT STREAM LOG EXIT SECS     `cargo doc --message-format=json -p omp-shell`: each broken intra-doc link (docs.sh)
   sc.py changelog LOG EXIT SECS FILES DIFF WRITE_EXIT  `fix-changelogs.ts --check`: each CHANGELOG it would rewrite (changelog.sh)
-  sc.py plant WHAT TREE                    the docs, changelog, rustfmt, membench, builtins-lint or bazel-lock row's control: puts its
-                                           planted fault in TREE
+  sc.py plant WHAT TREE                    the docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, ts-small or
+                                           ts-native row's control: puts its planted fault in TREE
   sc.py rustfmt-workspaces                 the manifests of the cargo workspaces the rustfmt row checks, one a line
   sc.py rustfmt UNIT LOG EXIT SECS TREE [BASE_LOG BASE_EXIT BASE_TREE BASE_SHA FORK_DIFF]
                                            one workspace's `cargo fmt --all --check -v -- -v`, each place sorted by the same
@@ -100,8 +103,10 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -112,12 +117,44 @@ SET_WHO = ("runner", "root")
 WORKSPACE_PARTS = 2
 CODING_AGENT_SHARDS = 10
 # The small TypeScript suites, run one after another in one job (ts.sh small reads this):
-# (unit, directory in the tree, bound in seconds, `bun test` arguments).
+# (unit, directory in the tree, bound in seconds, `bun test` arguments). From omptype on they are
+# the rest of upstream's ci.yml test_workspace, each run as that job runs it: a package as its
+# scripts/ci-test-ts.ts runs one, `bun test` in its directory at the width it asks for, and the one
+# file the job's own step runs from the root.
 TS_SMALL = (
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
+    ("omptype", "packages/omptype", 1200, ["--parallel=8"]),
+    ("catalog", "packages/catalog", 1200, ["--parallel=8"]),
+    ("ai", "packages/ai", 1200, ["--parallel=8"]),
+    ("snapcompact", "packages/snapcompact", 1200, ["--parallel=8"]),
+    ("agent", "packages/agent", 1200, ["--parallel=8"]),
+    ("stats", "packages/stats", 1200, ["--parallel=8"]),
+    ("metaharness", "packages/metaharness", 1200, ["--parallel=8"]),
+    ("test-preload", ".", 1200, ["scripts/test-preload.test.ts"]),
 )
+# The native and integration TypeScript suites, upstream's ci.yml test_ts_native, in the same form
+# and run as its scripts/ci-test-ts.ts runs them (ts.sh native reads this). The project tool's test
+# is one file, run from the root with .omp/tools' own install (the job's step), so it takes no width.
+TS_NATIVE = (
+    ("tui", "packages/tui", 1500, ["--parallel=4"]),
+    ("collab-web", "packages/collab-web", 1500, ["--parallel=4"]),
+    ("typescript-edit-benchmark", "packages/typescript-edit-benchmark", 1500, ["--parallel=4"]),
+    (".omp/tests", ".", 1500, ["./.omp/tests/tui.test.ts"]),
+)
+# The ts-native row's other unit (sc.py ts-drift): each suite the tree's own lists give those two
+# upstream jobs must be one a row runs, so that a suite a rebase brings is not left unrun. Its
+# sources: the string arrays TS_LISTS and the test file of TS_LISTS_COMMAND's command in
+# TS_LISTS_FILE, and each `bun test` in the run steps of TS_CI_JOBS in TS_CI_FILE.
+TS_DRIFT_UNIT = "upstream's TS lists"
+TS_LISTS_FILE = "scripts/ci-test-ts.ts"
+TS_LISTS = ("fastWorkspacePackages", "nativeAndIntegrationPackages")
+TS_LISTS_COMMAND = "projectToolTestCommand"
+TS_CI_FILE = ".github/workflows/ci.yml"
+TS_CI_JOBS = ("test_workspace", "test_ts_native")
+# A `bun test` argument that names one test file, not a directory to look under.
+TS_TEST_FILE = re.compile(r"\.test\.tsx?$")
 PI_SHELL = "omp-shell"
 # The gVisor rows (sami-checks-gvisor.yml): the omp-shell set, one libtest process per binary, over
 # GV_SET_SHARDS shards (its run of the lib binary is also the one-process lib row), and omp-builtins
@@ -189,6 +226,7 @@ ROWS = (
     ("omp-builtins, nextest default profile", "builtins"),
     ("workspace, nextest (not omp-shell, omp-builtins)", "workspace"),
     ("TypeScript suites", "ts-small"),
+    ("TypeScript native and integration suites (upstream test_ts_native), and upstream's TypeScript lists", "ts-native"),
     ("coding-agent --isolate", "ts-ca"),
     ("check:ts", "checkts"),
     ("macOS: omp-shell, platform checks", "macos"),
@@ -251,7 +289,7 @@ SEED_CONTROL_EVERY = 5
 # The rows whose results hold their passing tests' output (libtest logs, JUnit reports), which the
 # skip prints row's run-time unit reads (sc.py skip-lines, passing_outputs). The gVisor set shards
 # also hold the gVisor lib and map-limit rows' logs.
-TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-ca", "gv-set-uid1000",
+TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "gv-set-uid1000",
                     "gv-set-root", "gv-builtins-uid1000", "gv-builtins-root")
 
 
@@ -284,7 +322,7 @@ def all_job_names():
     names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()]
     # macos-bash is no job: it skips the macOS legs' Homebrew bash install (the platform checks'
     # skip_bash_install), whose check must then stop the legs, so the macOS row reads UNKNOWN.
-    names += ["ts-small", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
+    names += ["ts-small", "ts-native", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
     names += [m["name"] for m in gvisor_matrix()]
     names += ["docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock"]
     return names
@@ -312,6 +350,7 @@ def row_work():
         "builtins": entries("builtins", builtins_matrix()),
         "workspace": entries("workspace", workspace_matrix()),
         "ts-small": one("ts-small"),
+        "ts-native": one("ts-native"),
         "ts-ca": entries("ts-ca", ts_matrix()),
         "checkts": one("checkts"),
         "clippy": one("clippy"),
@@ -471,8 +510,8 @@ def cmd_plan():
         print(f"{k}={v}")
 
 
-def cmd_ts_small():
-    for unit, d, bound, args in TS_SMALL:
+def cmd_ts_units(units):
+    for unit, d, bound, args in units:
         print("\t".join([unit, d, str(bound)] + args))
 
 
@@ -1464,6 +1503,9 @@ def expected_units(build_dir):
             exp.append(("workspace", f"part {p}/{WORKSPACE_PARTS}", who))
     for unit, _, _, _ in TS_SMALL:
         exp.append(("ts-small", unit, "runner"))
+    for unit, _, _, _ in TS_NATIVE:
+        exp.append(("ts-native", unit, "runner"))
+    exp.append(("ts-native", TS_DRIFT_UNIT, "runner"))
     for s in range(1, CODING_AGENT_SHARDS + 1):
         exp.append(("ts-ca", f"shard {s}/{CODING_AGENT_SHARDS}", "runner"))
     exp.append(("checkts", "check:ts", "runner"))
@@ -4891,9 +4933,9 @@ def selftest():
                 else:
                     os.environ[k] = v
 
-    # The docs, changelog, rustfmt, membench and builtins-lint rows. The plan takes `plant` as one of them or nothing.
+    # The rows with a control (PLANTS). The plan takes `plant` as one of them or nothing.
     for plant_in, ok in (("", True), ("docs", True), ("changelog", True), ("rustfmt", True), ("membench", True), ("builtins-lint", True),
-                         ("bazel-lock", True),
+                         ("bazel-lock", True), ("ts-small", True), ("ts-native", True),
                          ("both", False)):
         r = plan_out(plant=plant_in)
         check(f"plan with plant={plant_in!r}", isinstance(r, dict) and r.get("plant") == plant_in, ok)
@@ -4944,6 +4986,7 @@ def selftest():
     for rows, want_rows, want_jobs in (
             ("docs,changelog", "docs,changelog", ["docs", "changelog"]),
             ("ts-ca", "ts-ca", ["natives", "ts-ca"]),
+            ("ts-native", "ts-native", ["natives", "ts-native"]),
             ("set-root", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("lib4", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("rust_test", "rust_test", ["build", "natives", "seed-linux", "rust-test", "rust-test-drift",
@@ -4951,9 +4994,9 @@ def selftest():
             ("rust_test_macos", "rust_test_macos", ["build", "seed-macos", "rust-test-macos"]),
             ("gv-orphan-root", "gv-set-uid1000,gv-set-root,gv-lib4-uid1000,gv-lib4-root,gv-orphan-uid1000,gv-orphan-root",
              ["tools", "build", "gvisor"]),
-            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-ca,skipforms," + ",".join(
+            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-native,ts-ca,skipforms," + ",".join(
                 k for k in ROW_KEYS if k.startswith("gv-")),
-             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-ca", "gvisor", "skip-forms"]),
+             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "gvisor", "skip-forms"]),
             ("windows", "windows", ["platforms"]),
             ("rustfmt", "rustfmt", ["rustfmt"]),
             ("membench", "membench", ["membench"]),
@@ -4975,13 +5018,16 @@ def selftest():
     for rows, silent, plant, ok in (("changelog", "", "docs", False), ("docs", "", "docs", True),
                                     ("docs", "set-root-2", "", False), ("set-root", "set-root-2", "", True),
                                     ("windows", "macos-bash", "", False), ("macos", "macos-bash", "", True),
-                                    ("docs", "platforms", "", False), ("windows", "platforms", "", True)):
+                                    ("docs", "platforms", "", False), ("windows", "platforms", "", True),
+                                    ("ts-small", "", "ts-native", False), ("ts-native", "", "ts-native", True),
+                                    ("ts-native", "", "ts-small", False), ("ts-small", "", "ts-small", True)):
         r = plan_out(rows=rows, silent=silent, plant=plant)
         check(f"plan: rows={rows} with silent={silent!r} plant={plant!r}",
               (r.get("silent"), r.get("plant")) if isinstance(r, dict) else "does not run" in r and repr(silent or plant) in r,
               (silent, plant) if ok else True)
-    check("docs, changelog, rustfmt, membench, builtins-lint and bazel-lock are job names silent takes",
-          {"docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock"} <= set(all_job_names()), True)
+    check("docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, ts-small and ts-native are job names silent takes",
+          {"docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock", "ts-small", "ts-native"} <= set(all_job_names()),
+          True)
     # Each plant lands where the job's tool reads it.
     ptree = os.path.join(d, "ptree")
     for what, body in (("docs", "//! omp-shell\n#![allow(x)]\nmod a;\npub mod bash;\npub mod b;\n"),
@@ -5030,6 +5076,176 @@ def selftest():
         cmd_plant("bazel-lock", ptree)
     check("the bazel-lock plant", (open(p).read(), buf.getvalue()),
           (f"[workspace]\nmembers = []\n{PLANTS['bazel-lock'][1]}\n", f"PLANT bazel-lock: Cargo.toml:3: {PLANTS['bazel-lock'][1]}\n"))
+    # The ts-native row's drift unit (sc.py ts-drift) on hand-made lists of upstream's: this base's lists
+    # read PASS, naming each it compared; a suite the rows run and upstream does not list is no failure;
+    # one upstream lists and no row runs is a failure naming it alone, from the TypeScript lists or from
+    # a `bun test` of ci.yml's; a source or a list it cannot read is UNKNOWN, never PASS, unless a list
+    # it did read fails.
+    upstream_ts = "\n".join([
+        "// Smaller workspace packages stay separate from native/TUI/integration suites.",
+        "const fastWorkspacePackages = [",
+        *[f'\t"packages/{p}",' for p in ("omptype", "utils", "catalog", "ai", "snapcompact", "agent", "mnemopi", "stats",
+                                         "metaharness")],
+        "];",
+        "",
+        "const nativeAndIntegrationPackages: string[] = [",
+        '\t"packages/natives", // the addon',
+        "\t'packages/tui',",
+        '\t"packages/collab-web",',
+        '\t"packages/typescript-edit-benchmark"',
+        "];",
+        "",
+        "const projectToolTestCommand: TestCommand = {",
+        '\tlabel: ".omp/tests (project-local TUI debug tool)",',
+        '\tcwd: ".",',
+        '\tcommand: ["bun", "test", ...onlyFailuresArgs, "./.omp/tests/tui.test.ts"],',
+        "\tparallel: 1,",
+        "};",
+        ""])
+    upstream_ci = "\n".join([
+        "jobs:",
+        "  test_workspace:",
+        "    steps:",
+        "      - uses: actions/checkout@v6",
+        "      - name: Test workspace packages (TS)",
+        "        run: |",
+        "          bun run ci:test:ts:workspace",
+        "          bun test scripts/test-preload.test.ts",
+        "  test_ts_native:",
+        "    steps:",
+        "      - run: bun install --cwd .omp/tools --frozen-lockfile",
+        "      - run: bun run ci:test:ts:native",
+        ""])
+    dtree = os.path.join(d, "dtree")
+
+    def drift(lists=upstream_ts, ci=upstream_ci):
+        """ts_drift on dtree with LISTS as its scripts/ci-test-ts.ts and CI as its ci.yml (None: no such file)."""
+        for rel, body in ((TS_LISTS_FILE, lists), (TS_CI_FILE, ci)):
+            p = os.path.join(dtree, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            if body is not None:
+                open(p, "w").write(body)
+            elif os.path.exists(p):
+                os.remove(p)
+        return ts_drift(dtree)
+
+    def gap(source, where, verb, entry):
+        return f"upstream's {source} {where} {verb} {entry}, which no sami-checks row runs"
+
+    one_more = upstream_ts.replace('\t"packages/stats",\n', '\t"packages/stats",\n\t"packages/x",\n')
+    r = drift()
+    check("ts-drift: this base's lists read PASS, naming each list it compared and what it holds",
+          (r["row"], r["unit"], r["status"], r["failures"], [s for s in (
+              "fastWorkspacePackages (packages/omptype, packages/utils, packages/catalog, packages/ai,",
+              "nativeAndIntegrationPackages (packages/natives, packages/tui, packages/collab-web, packages/typescript-edit-benchmark)",
+              "projectToolTestCommand (.omp/tests/tui.test.ts)", "job test_workspace (scripts/test-preload.test.ts)",
+              "job test_ts_native (none)") if s not in r["note"]]),
+          ("ts-native", TS_DRIFT_UNIT, "PASS", [], []))
+    r = drift(upstream_ts.replace('\t"packages/utils",\n', ""))
+    check("ts-drift: a suite the rows run and upstream does not list is no failure", (r["status"], r["failures"]), ("PASS", []))
+    r = drift(one_more)
+    check("ts-drift: one package more reads FAIL naming that package alone", (r["status"], r["failures"]),
+          ("FAIL", [gap(TS_LISTS_FILE, "fastWorkspacePackages", "lists", "packages/x")]))
+    r = drift(ci=upstream_ci.replace("bun run ci:test:ts:native", "bun test --bail ./scripts/x.test.ts && echo done"))
+    check("ts-drift: a `bun test` in ci.yml of a file no row runs reads FAIL naming it, up to the shell's next operator",
+          (r["status"], r["failures"]), ("FAIL", [gap(TS_CI_FILE, "job test_ts_native", "runs bun test", "scripts/x.test.ts")]))
+    r = drift("const other = [];\n")
+    check("ts-drift: a file without the lists reads UNKNOWN, naming each",
+          (r["status"], r["failures"], [n for n in TS_LISTS + (TS_LISTS_COMMAND,) if n not in r["note"]]), ("UNKNOWN", [], []))
+    r = drift(upstream_ts.replace("const fastWorkspacePackages = [\n", "const fastWorkspacePackages = [\n\t...base,\n"))
+    check("ts-drift: a list it cannot read whole (a spread) reads UNKNOWN, never PASS on the lists it did read",
+          (r["status"], r["failures"], "has no array fastWorkspacePackages of strings" in r["note"]), ("UNKNOWN", [], True))
+    r = drift(ci=None)
+    check("ts-drift: no ci.yml reads UNKNOWN, naming it", (r["status"], f"{TS_CI_FILE}: it is not in the tree" in r["note"]),
+          ("UNKNOWN", True))
+    r = drift(ci="jobs: [unclosed\n")
+    check("ts-drift: a ci.yml yq cannot read reads UNKNOWN, with yq's words",
+          (r["status"], f"{TS_CI_FILE}: yq could not read its jobs: Error:" in r["note"]), ("UNKNOWN", True))
+    r = drift(ci=upstream_ci.split("  test_ts_native:")[0])
+    check("ts-drift: a ci.yml without one of the jobs reads UNKNOWN, naming it",
+          (r["status"], "it has no job test_ts_native" in r["note"]), ("UNKNOWN", True))
+    r = drift(None)
+    check("ts-drift: no scripts/ci-test-ts.ts reads UNKNOWN, naming it",
+          (r["status"], f"{TS_LISTS_FILE} could not be read" in r["note"]), ("UNKNOWN", True))
+    r = drift(one_more, None)
+    check("ts-drift: a list it read that fails outranks a source it could not read",
+          (r["status"], r["failures"], "not read: " in r["note"]),
+          ("FAIL", [gap(TS_LISTS_FILE, "fastWorkspacePackages", "lists", "packages/x")], True))
+    exp_ts = [(row, unit) for row, unit, _ in expected_units(build)[0] if row in ("ts-small", "ts-native")]
+    check("expected_units: the TypeScript rows' units, upstream's test_workspace and test_ts_native suites and the drift unit",
+          ([u for row, u in exp_ts if row == "ts-small"], [u for row, u in exp_ts if row == "ts-native"]),
+          (["natives", "utils", "mnemopi", "omptype", "catalog", "ai", "snapcompact", "agent", "stats", "metaharness", "test-preload"],
+           ["tui", "collab-web", "typescript-edit-benchmark", ".omp/tests", "upstream's TS lists"]))
+
+    # The TypeScript rows' plants, on a hand-made tree with each unit's place: in each bun unit of the
+    # row, one failing test holding the needle where the unit's own arguments find it, every other file
+    # as it was; for ts-native also the extra package, which the drift unit then names alone.
+    def finds(d0, args, path):
+        """Whether `bun test ARGS` run in D0 runs the test file PATH (both relative to the tree): a file
+        under an argument that is no flag, or any under D0 when there is none."""
+        rel = os.path.relpath(path, d0)
+        pos = [os.path.normpath(a) for a in args if not a.startswith("-")]
+        return (not rel.startswith("..") and bool(TS_TEST_FILE.search(rel))
+                and (not pos or any(rel == q or rel.startswith(q + "/") for q in pos)))
+
+    def ts_tree(name):
+        """A tree with each TypeScript unit's test file or directory, and upstream's lists of this base."""
+        t = os.path.join(d, name)
+        for _, d0, _, args in TS_SMALL + TS_NATIVE:
+            files = [a for a in args if TS_TEST_FILE.search(a)]
+            for f in files:
+                p = os.path.join(t, d0, f)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                open(p, "w").write('import { test } from "bun:test";\n\ntest("its own", () => {});\n')
+            if not files:
+                os.makedirs(os.path.join(t, d0, *[a for a in args if not a.startswith("-")]), exist_ok=True)
+        for rel, body in ((TS_LISTS_FILE, upstream_ts), (TS_CI_FILE, upstream_ci)):
+            os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
+            open(os.path.join(t, rel), "w").write(body)
+        return t
+
+    def tree_files(t):
+        return {os.path.relpath(os.path.join(dp, f), t): open(os.path.join(dp, f)).read() for dp, _, fs in os.walk(t) for f in fs}
+
+    planted_drift = None
+    for row, units in (("ts-small", TS_SMALL), ("ts-native", TS_NATIVE)):
+        t = ts_tree(f"plant-{row}")
+        before = tree_files(t)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            cmd_plant(row, t)
+        after = tree_files(t)
+        changed = sorted(p for p in after if after[p] != before.get(p))
+        planted = [p for p in changed if p != TS_LISTS_FILE]
+        found = {u: [p for p in planted if finds(d0, args, p)] for u, d0, _, args in units}
+        check(f"the {row} plant: each unit's arguments find one planted test, and each planted test is a unit's",
+              ({u: len(v) for u, v in found.items()}, sorted(p for v in found.values() for p in v) == planted),
+              ({u: 1 for u, *_ in units}, True))
+        check(f"the {row} plant: a test file a unit names keeps its text, the planted test after it; a new file holds that "
+              "test alone; the test's name holds the needle the summary reads",
+              ([p for p in planted if after[p] != (before[p] + f"\n{TS_PLANT_IMPORT}\n{TS_PLANT_TEST}\n" if p in before
+                                                     else f"{TS_PLANT_IMPORT}\n\n{TS_PLANT_TEST}\n")],
+               PLANTS[row][2] in TS_PLANT_TEST.split('"')[1], buf.getvalue().count(f"PLANT {row}: ")),
+              ([], True, len(units) + (row == "ts-native")))
+        if row == "ts-small":
+            check("the ts-small plant leaves upstream's lists as they were", TS_LISTS_FILE in changed, False)
+        else:
+            planted_drift = ts_drift(t)
+            check("the ts-native plant: its package first in fastWorkspacePackages, which the drift unit names alone",
+                  (ts_string_array(after[TS_LISTS_FILE], TS_LISTS[0]),
+                   planted_drift["status"], planted_drift["failures"]),
+                  ([TS_PLANT_PACKAGE] + ts_string_array(before[TS_LISTS_FILE], TS_LISTS[0]),
+                   "FAIL", [gap(TS_LISTS_FILE, TS_LISTS[0], "lists", TS_PLANT_PACKAGE)]))
+    t = ts_tree("plant-gone")
+    shutil.rmtree(os.path.join(t, TS_NATIVE[0][1]))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_plant("ts-native", t)
+        stopped_plant = None
+    except SystemExit as e:
+        stopped_plant = str(e.code)
+    check("the ts-native plant with a unit's directory missing stops the job, naming it", stopped_plant,
+          f"::error::{TS_NATIVE[0][1]}, where the ts-native unit {TS_NATIVE[0][0]} looks for tests, is not in the tree: no place "
+          "for its plant")
     # A unified diff's first change in each file; a removed line that starts `-- ` is no header.
     dfile = os.path.join(d, "c.diff")
     open(dfile, "w").write("--- a/p/x.md\n+++ b/p/x.md\n@@ -3,5 +3,3 @@\n ## [Unreleased]\n \n-### Planted\n--- dashes\n"
@@ -5429,6 +5645,30 @@ def selftest():
           (f"**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming `@@//Cargo.toml:`: "
            f"`{BAZEL_LOCK_UNIT}`." in out, rc), (True, 1))
     json.dump(result("bazel-lock", BAZEL_LOCK_UNIT, "runner", "PASS", "0", 1, 19), open(os.path.join(res2, blk), "w"))
+    # The ts-native row's control: each of its units must read FAIL naming the needle, the drift unit
+    # with the result it gives the planted tree above; a drift unit that misses the package is a control
+    # that failed, named.
+    tn = {}
+    for f in os.listdir(res2):
+        r = json.load(open(os.path.join(res2, f)))
+        if r["row"] == "ts-native":
+            tn[r["unit"]] = f
+    tn_units = [u for u, *_ in TS_NATIVE] + [TS_DRIFT_UNIT]
+    planted_case = "sc-planted-failing-test.test.ts::" + TS_PLANT_TEST.split('"')[1]
+    for u, *_ in TS_NATIVE:
+        json.dump(result("ts-native", u, "runner", "FAIL", "1", 1, 3, 1, failures=[planted_case]), open(os.path.join(res2, tn[u]), "w"))
+    json.dump(planted_drift, open(os.path.join(res2, tn[TS_DRIFT_UNIT]), "w"))
+    rc, out = summary2(rows_env="ts-native", plant_env="ts-native")
+    check("summary: a planted ts-native run that each unit names, the drift unit by the planted package",
+          (f"The control caught it: the row reads FAIL, and each of its units ({', '.join(f'`{u}`' for u in tn_units)}) "
+           f"names `{TS_PLANT}`." in out, rc), (True, 1))
+    json.dump(result("ts-native", TS_DRIFT_UNIT, "runner", "PASS", 0, 0, 1), open(os.path.join(res2, tn[TS_DRIFT_UNIT]), "w"))
+    rc, out = summary2(rows_env="ts-native", plant_env="ts-native")
+    check("summary: a planted ts-native run whose drift unit does not name the planted package",
+          (f"**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming `{TS_PLANT}`: `{TS_DRIFT_UNIT}`."
+           in out, rc), (True, 1))
+    for u in tn_units:
+        json.dump(result("ts-native", u, "runner", "PASS", 0, 1, passed=1), open(os.path.join(res2, tn[u]), "w"))
     rc, out = summary2(drop=[f for f in docs_i.values() if os.path.exists(os.path.join(res2, f))] + log_i)
     check("summary: no docs or changelog result", ("| rustdoc intra-doc links (omp-shell) | **UNKNOWN** | 0 / 0 / 0 / 2 |" in out,
           "| CHANGELOG format (fix-changelogs --check) | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out,
@@ -6142,7 +6382,9 @@ def selftest():
           "2 UNKNOWN, a fault outranking a row that could not be read, 2 for a summary that stopped), the known and flaky "
           "entries, skip-forms and skip-lines with their controls, the gVisor rows and their known skips, the "
           "docs and changelog rows with their planted controls, the builtins-lint row's lift, readers, sorting "
-          "and plant, the bazel-lock row's reading of Bazel and its plant, the Rust tests' rows from their jobs' "
+          "and plant, the bazel-lock row's reading of Bazel and its plant, the ts-native row's reading of upstream's "
+          "TypeScript lists (PASS, a suite no row runs, UNKNOWN for a list it cannot read) and both TypeScript rows' "
+          "plants, the Rust tests' rows from their jobs' "
           "conclusions, the row selection (its jobs from the workflow's needs, the cut's every row, a control "
           "on a row that does not run), the summary's NOT RUN rows and verdict line, its first-seen comparison "
           "with the previous cut's report (a new finding listed, one at both cuts not, UNKNOWN for a report that "
@@ -6172,7 +6414,8 @@ CHANGELOG_FILE = re.compile(r"^  (\S+): (\d+ promoted item\(s\), .*)$", re.M)
 # target root (rustfmt_plant_target), so each unit of the row must name it; the memory bench's shell
 # gets a 1 MiB reserve in a list its kernel keeps (Shell::create, just after the kernel is made),
 # which the shell's drop frees, so the bench's shell line must read MISS; omp-builtins' library root
-# gets two consts (BUILTINS_LINT_PLANT_LINES), one for each unit of the builtins-lint row.
+# gets two consts (BUILTINS_LINT_PLANT_LINES), one for each unit of the builtins-lint row; each unit of
+# a TypeScript row gets a test that fails, and the ts-native row's drift unit a suite no row runs.
 # The builtins-lint row (builtins-lint.sh): the crate the clippy row lints only under its own
 # opt-outs and the rustfmt row never reads (rustfmt.toml ignores it), under both tools with those
 # opt-outs lifted for the check (builtins_lint_lift). Two units, clippy and rustfmt.
@@ -6184,6 +6427,15 @@ BUILTINS_LINT_UNITS = ("clippy", "rustfmt")
 BUILTINS_LINT_PLANT = "SC_BUILTINS_LINT_PLANT"
 BUILTINS_LINT_PLANT_LINES = (f"pub const {BUILTINS_LINT_PLANT}_CLIPPY: &'static str = \"planted\";",
                              f"pub const {BUILTINS_LINT_PLANT}_FMT:u8=0;")
+# The TypeScript rows' control (plant_ts): one test that fails, its name holding TS_PLANT, in each bun
+# unit of the row where the unit's `bun test` arguments find it: at the end of the test file they name,
+# under a namespace import of its own so that it cannot clash with the file's imports, or else in a
+# new file in the directory they name. The ts-native row's drift unit gets TS_PLANT_PACKAGE in the
+# tree's fastWorkspacePackages: a package upstream lists and no row runs, which it must name.
+TS_PLANT = "sc-planted-failing-test"
+TS_PLANT_IMPORT = 'import * as scPlant from "bun:test";'
+TS_PLANT_TEST = f'scPlant.test("{TS_PLANT}: the row\'s control", () => scPlant.expect("planted").toBe("caught"));'
+TS_PLANT_PACKAGE = f"packages/{TS_PLANT}"
 PLANTS = {
     "docs": ("crates/shell/src/lib.rs", "/// See [`NoSuchItemPlanted`].", "NoSuchItemPlanted"),
     "changelog": ("packages/browser-relay/CHANGELOG.md", "### Planted empty heading", "Planted empty heading"),
@@ -6193,6 +6445,11 @@ PLANTS = {
     # One comment line at the end of the root Cargo.toml, a file the lock records by its sha256: Bazel
     # must then name it, and the row's failure for it starts `@@//Cargo.toml:`.
     "bazel-lock": ("Cargo.toml", "# sami-checks plant: bazel-lock", "@@//Cargo.toml:"),
+    "ts-small": (f"the end of each unit's test file, or a new {TS_PLANT}.test.ts where the unit's `bun test` looks",
+                 TS_PLANT_TEST, TS_PLANT),
+    "ts-native": (f"the end of each bun unit's test file, or a new {TS_PLANT}.test.ts where the unit's `bun test` looks "
+                  f"(and {TS_PLANT_PACKAGE} to {TS_LISTS[0]} in {TS_LISTS_FILE}, for the drift unit)",
+                  TS_PLANT_TEST, TS_PLANT),
 }
 # The line of Shell::create the membench plant goes after: the kernel the shell owns is made there.
 MEMBENCH_PLANT_AT = "let mut k = Kernel::new("
@@ -7276,6 +7533,184 @@ def plant_bazel_lock(tree):
     print(f"PLANT bazel-lock: {path}:{body.count(chr(10))}: {text}")
 
 
+# The ts-native row's drift unit (ts.sh native: sc.py ts-drift TREE). What a list of suites may hold
+# and still be read whole: a string, a comma, a comment or a blank.
+TS_ARRAY_TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|,|"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'', re.S)
+TS_STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'')
+
+
+def ts_const(text, name, opener):
+    """The offset just past `const NAME[: type] = <OPENER>` at the start of a line of TypeScript TEXT,
+    or None."""
+    m = re.search(rf"^[ \t]*(?:export[ \t]+)?const[ \t]+{re.escape(name)}\b[^=\n]*=[ \t]*{re.escape(opener)}", text, re.M)
+    return m.end() if m else None
+
+
+def ts_string_array(text, name):
+    """The strings of the array literal `const NAME = [...]` in TypeScript TEXT; None when TEXT has no
+    such array, or it holds anything but strings, commas and comments (a spread, a name), or no string."""
+    i = ts_const(text, name, "[")
+    if i is None:
+        return None
+    out = []
+    while i < len(text) and text[i] != "]":
+        t = TS_ARRAY_TOKEN.match(text, i)
+        if not t:
+            return None
+        if t[1] is not None or t[2] is not None:
+            out.append(t[1] if t[1] is not None else t[2])
+        i = t.end()
+    return out if i < len(text) and out else None
+
+
+def ts_command_files(text, name):
+    """The .test.ts(x) strings in the `command: [...]` of the object literal `const NAME = {...}` in
+    TypeScript TEXT, which ends at its first line that starts with `}`; None when TEXT has no such
+    object or command, or the command names no test file."""
+    i = ts_const(text, name, "{")
+    end = None if i is None else re.compile(r"^\}", re.M).search(text, i)
+    if end is None:
+        return None
+    c = re.search(r"\bcommand\s*:\s*\[([^\]]*)\]", text[i:end.start()])
+    files = [s for s in (a or b for a, b in TS_STRING.findall(c[1] if c else "")) if TS_TEST_FILE.search(s)]
+    return files or None
+
+
+def ci_bun_tests(path, jobs):
+    """({job: [the path each `bun test` in its run steps names, relative to the tree]}, None) for each
+    of JOBS of the workflow at PATH, read with yq as workflow_jobs reads one; a `bun test` that names
+    none runs in its step's working directory, which it then names. (None, why) when the file cannot
+    be read, lacks one of JOBS, or has a run line shlex cannot split."""
+    if not os.path.isfile(path):
+        return None, "it is not in the tree"
+    try:
+        out = subprocess.run(["yq", "-o=json", ".jobs", path], capture_output=True, text=True, check=True).stdout
+        found = json.loads(out)
+    except subprocess.CalledProcessError as e:
+        return None, f"yq could not read its jobs: {first_line(e.stderr) or e}"
+    except (OSError, ValueError) as e:
+        return None, f"yq could not read its jobs: {e}"
+    runs = {}
+    for job in jobs:
+        body = found.get(job) if isinstance(found, dict) else None
+        if not isinstance(body, dict):
+            return None, f"it has no job {job}"
+        runs[job] = []
+        for step in body.get("steps") or []:
+            if not isinstance(step, dict) or not isinstance(step.get("run"), str):
+                continue
+            wd = step.get("working-directory") or "."
+            for line in step["run"].replace("\\\n", " ").splitlines():
+                lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+                lex.whitespace_split = True
+                try:
+                    words = list(lex)
+                except ValueError as e:
+                    return None, f"a run line of its job {job} cannot be split ({e}): {line.strip()!r}"
+                for k in range(len(words) - 1):
+                    if words[k:k + 2] != ["bun", "test"]:
+                        continue
+                    paths = []
+                    # Up to the next shell operator (`&&`, `;`, `|`, a redirection), flags left out.
+                    for w in words[k + 2:]:
+                        if not w.strip("();<>|&"):
+                            break
+                        if not w.startswith("-"):
+                            paths.append(os.path.normpath(os.path.join(wd, w)))
+                    runs[job] += paths or [os.path.normpath(wd)]
+    return runs, None
+
+
+def ts_run_by_rows():
+    """Each suite a TypeScript row runs, as upstream's lists name one: a TS_SMALL or TS_NATIVE unit's
+    directory, or the test file its arguments name, and packages/coding-agent (ts.sh ca)."""
+    run = {"packages/coding-agent"}
+    for _, d, _, args in TS_SMALL + TS_NATIVE:
+        run |= {os.path.normpath(os.path.join(d, a)) for a in args if TS_TEST_FILE.search(a)} or {os.path.normpath(d)}
+    return run
+
+
+def ts_drift(tree):
+    """The ts-native row's unit TS_DRIFT_UNIT: each suite that the tree's own lists give upstream's
+    test_workspace and test_ts_native (in TS_LISTS_FILE, the arrays TS_LISTS and the test file of
+    TS_LISTS_COMMAND; in TS_CI_FILE, each `bun test` of TS_CI_JOBS) and that no TypeScript row runs
+    (ts_run_by_rows) is a failure. A suite a row runs and upstream does not list is none. A source or
+    a list that cannot be read makes the unit UNKNOWN, named, unless a list it did read fails it;
+    PASS names each list it compared."""
+    start = time.monotonic()
+    run = ts_run_by_rows()
+    compared, fails, unread = [], [], []
+
+    def compare(source, where, verb, entries):
+        compared.append(f"{source} {where} ({', '.join(entries) or 'none'})")
+        fails.extend(f"upstream's {source} {where} {verb} {e}, which no sami-checks row runs" for e in entries if e not in run)
+
+    try:
+        text = open(os.path.join(tree, TS_LISTS_FILE), encoding="utf-8").read()
+    except OSError as e:
+        text = None
+        unread.append(f"{TS_LISTS_FILE} could not be read ({e.strerror})")
+    if text is not None:
+        for name in TS_LISTS:
+            entries = ts_string_array(text, name)
+            if entries is None:
+                unread.append(f"{TS_LISTS_FILE} has no array {name} of strings to read (none, or one that holds something "
+                              "else or nothing)")
+            else:
+                compare(TS_LISTS_FILE, name, "lists", [os.path.normpath(e) for e in entries])
+        files = ts_command_files(text, TS_LISTS_COMMAND)
+        if files is None:
+            unread.append(f"{TS_LISTS_FILE} has no {TS_LISTS_COMMAND} whose command names a .test.ts file")
+        else:
+            compare(TS_LISTS_FILE, TS_LISTS_COMMAND, "runs", [os.path.normpath(f) for f in files])
+    runs, why = ci_bun_tests(os.path.join(tree, TS_CI_FILE), TS_CI_JOBS)
+    if runs is None:
+        unread.append(f"{TS_CI_FILE}: {why}")
+    else:
+        for job in TS_CI_JOBS:
+            compare(TS_CI_FILE, f"job {job}", "runs bun test", runs[job])
+    status = "FAIL" if fails else "UNKNOWN" if unread else "PASS"
+    said = "compared " + "; ".join(compared) if compared else "nothing compared"
+    note = "; ".join(([f"not read: {'; '.join(unread)}"] if unread else [])
+                     + (["each suite upstream lists is one a sami-checks row runs"] if status == "PASS" else []) + [said])
+    return result("ts-native", TS_DRIFT_UNIT, "runner", status, 0, time.monotonic() - start, int(status == "PASS"), len(fails),
+                  failures=fails, note=note)
+
+
+def plant_ts(row, tree):
+    """The ts-small or ts-native row's plant (TS_PLANT_TEST) in each bun unit of the row: at the end of
+    the first test file its arguments name, else in a new file in the first directory they name (the
+    unit's own when they name none); for ts-native also TS_PLANT_PACKAGE, first in the tree's
+    fastWorkspacePackages. A place that is not there stops the job, so the control cannot pass quietly."""
+    for unit, d, _, args in TS_SMALL if row == "ts-small" else TS_NATIVE:
+        files = [a for a in args if TS_TEST_FILE.search(a)]
+        if files:
+            path = os.path.normpath(os.path.join(d, files[0]))
+            p = os.path.join(tree, path)
+            if not os.path.isfile(p):
+                sys.exit(f"::error::{path}, the test file of the {row} unit {unit}, is not in the tree: no place for its plant")
+            body = open(p, encoding="utf-8").read()
+            body += ("" if body.endswith("\n") else "\n") + f"\n{TS_PLANT_IMPORT}\n{TS_PLANT_TEST}\n"
+        else:
+            where = os.path.normpath(os.path.join(d, *[a for a in args if not a.startswith("-")][:1]))
+            if not os.path.isdir(os.path.join(tree, where)):
+                sys.exit(f"::error::{where}, where the {row} unit {unit} looks for tests, is not in the tree: no place for its plant")
+            path = os.path.join(where, f"{TS_PLANT}.test.ts")
+            p = os.path.join(tree, path)
+            body = f"{TS_PLANT_IMPORT}\n\n{TS_PLANT_TEST}\n"
+        open(p, "w", encoding="utf-8").write(body)
+        print(f"PLANT {row}: {unit}: {path}:{body.count(chr(10))}: {TS_PLANT_TEST}")
+    if row == "ts-native":
+        p = os.path.join(tree, TS_LISTS_FILE)
+        text = open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
+        i = ts_const(text, TS_LISTS[0], "[")
+        if i is None:
+            sys.exit(f"::error::{TS_LISTS_FILE} has no array {TS_LISTS[0]} for the ts-native plant")
+        line = f'"{TS_PLANT_PACKAGE}",'
+        open(p, "w", encoding="utf-8").write(f"{text[:i]}\n\t{line}{text[i:]}")
+        print(f"PLANT ts-native: {TS_DRIFT_UNIT}: {TS_LISTS_FILE}:{text[:i].count(chr(10)) + 2}: {line}")
+
+
 def cmd_plant(what, tree):
     """Puts a row's planted fault (PLANTS) in TREE and prints where."""
     if what == "rustfmt":
@@ -7284,6 +7719,8 @@ def cmd_plant(what, tree):
         return plant_builtins_lint(tree)
     if what == "bazel-lock":
         return plant_bazel_lock(tree)
+    if what in ("ts-small", "ts-native"):
+        return plant_ts(what, tree)
     path, text, _ = PLANTS[what]
     p = os.path.join(tree, path)
     lines = open(p, encoding="utf-8").read().split("\n")
@@ -7311,7 +7748,11 @@ def main(argv):
     elif c == "shard":
         cmd_shard(*a)
     elif c == "ts-small":
-        cmd_ts_small()
+        cmd_ts_units(TS_SMALL)
+    elif c == "ts-native":
+        cmd_ts_units(TS_NATIVE)
+    elif c == "ts-drift":
+        print(json.dumps(ts_drift(*a)))
     elif c == "libtest":
         print(json.dumps(parse_libtest(*a)))
     elif c == "nextest":

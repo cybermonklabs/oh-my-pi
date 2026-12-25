@@ -8,13 +8,13 @@
 #     later, so sami itself is not tested again).
 #   - A dispatch tests any pushed commit, given as a full 40-character id:
 #       gh workflow run sami-checks.yml --repo cybermonklabs/oh-my-pi --ref <branch with this file> \
-#         -f commit=<sha> [-f rows=<row>,<row>...] [-f silent=<job name>] [-f plant=docs|changelog|rustfmt|membench|builtins-lint|bazel-lock] [-f previous=<run id>]
+#         -f commit=<sha> [-f rows=<row>,<row>...] [-f silent=<job name>] [-f plant=docs|changelog|rustfmt|membench|builtins-lint|bazel-lock|ts-small|ts-native] [-f previous=<run id>]
 #     `rows` selects the rows the run runs: all (the default), or a comma list of the summary's row
-#     names (sc.py ROW_KEYS): set-runner, set-root, lib4, builtins, workspace, ts-small, ts-ca,
-#     checkts, macos, windows, clippy, skipforms, gv-set-uid1000, gv-set-root, gv-lib4-uid1000,
-#     gv-lib4-root, gv-builtins-uid1000, gv-builtins-root, gv-orphan-uid1000, gv-orphan-root, docs,
-#     changelog, rustfmt, membench, builtins-lint, bazel-lock, rust_test, rust_test_macos. A name that
-#     is no row fails the plan, which lists them.
+#     names (sc.py ROW_KEYS): set-runner, set-root, lib4, builtins, workspace, ts-small, ts-native,
+#     ts-ca, checkts, macos, windows, clippy, skipforms, gv-set-uid1000, gv-set-root,
+#     gv-lib4-uid1000, gv-lib4-root, gv-builtins-uid1000, gv-builtins-root, gv-orphan-uid1000,
+#     gv-orphan-root, docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, rust_test,
+#     rust_test_macos. A name that is no row fails the plan, which lists them.
 #     The plan runs the jobs whose results the selected rows read and the jobs those need by their
 #     `needs:` (the reference tools, the test archive, the host addon), and no other job: a proof of
 #     the docs row builds nothing else. A row reads the same alone as in a run of every row, so rows
@@ -27,15 +27,18 @@
 #     `silent` is the summary's control: the named job (for example set-root-2) uploads nothing,
 #     and the summary must then read its units and its row UNKNOWN. `silent=macos-bash` instead
 #     makes the macOS legs skip their bash 5 install, and the macOS row must read UNKNOWN.
-#     `plant` is the docs, changelog, rustfmt, membench, builtins-lint or bazel-lock row's control:
-#     that job first adds a fault to the tree (sc.py PLANTS: a doc comment with a broken intra-doc
-#     link, an empty CHANGELOG heading, a function rustfmt would space out at the end of each cargo
-#     workspace's first target root, a 1 MiB reserve in the kernel a omp-shell Shell owns, which the
-#     memory bench's shell line must read as a MISS, two consts at the end of omp-builtins' library
-#     root, one clippy reports and one rustfmt would space out, each unit's own, or a comment line at
-#     the end of the root Cargo.toml, which MODULE.bazel.lock records), and the summary says at its
-#     top whether the row then read FAIL naming it. A silent or plant whose job or row the run does
-#     not run fails the plan: that control would pass quietly.
+#     `plant` is the docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, ts-small or
+#     ts-native row's control: that job first adds a fault to the tree (sc.py PLANTS: a doc comment
+#     with a broken intra-doc link, an empty CHANGELOG heading, a function rustfmt would space out at
+#     the end of each cargo workspace's first target root, a 1 MiB reserve in the kernel a omp-shell
+#     Shell owns, which the memory bench's shell line must read as a MISS, two consts at the end of
+#     omp-builtins' library root, one clippy reports and one rustfmt would space out, each unit's
+#     own, a comment line at the end of the root Cargo.toml, which MODULE.bazel.lock records, or a
+#     failing test in each unit of a TypeScript row where its `bun test` finds it, and for ts-native
+#     a package in the tree's scripts/ci-test-ts.ts fastWorkspacePackages that no row runs, which
+#     its drift unit must name), and the summary says at its top whether the row then read FAIL
+#     naming it. A silent or plant whose job or row the run does not run fails the plan: that
+#     control would pass quietly.
 #     `previous` names the run whose sc-report the summary compares this run's failures with (first
 #     seen at this cut): a run id. Empty, the default, takes the newest completed run on a push of
 #     release-candidate before this one, of another commit. A run with no sc-report to read (none,
@@ -53,9 +56,13 @@
 #   - omp-builtins under nextest's default profile, with the tree's own .config/nextest.toml, as
 #     the runner's user and as root;
 #   - the rest of the root workspace under nextest, in 2 partitions, as both users;
-#   - TypeScript: natives, utils and mnemopi --isolate in one
-#     job; coding-agent --isolate over 10 shards by file; check:ts. The host addon they load is
-#     built once, in the natives job.
+#   - TypeScript: natives, utils and mnemopi --isolate, and the rest of upstream's ci.yml
+#     test_workspace (omptype, catalog, ai, snapcompact, agent, stats and metaharness, each as its
+#     scripts/ci-test-ts.ts runs it, and scripts/test-preload.test.ts) in one job; upstream's
+#     test_ts_native (tui, collab-web, typescript-edit-benchmark and .omp/tests/tui.test.ts) in
+#     another, with a unit that fails on each suite the tree's own lists give those two upstream
+#     jobs and no row runs (sc.py ts-drift); coding-agent --isolate over 10 shards by file;
+#     check:ts. The host addon they load is built once, in the natives job.
 #   - the Rust tests under Bazel (`bazel test //crates/...` with the known-failure gate, the other
 #     cargo workspaces, sdk/rust/omp-rpc among them, and the tests only macOS can run): the
 #     rust-test and rust-test-macos jobs call .github/workflows/sami-rust-test.yml, one for each of
@@ -237,7 +244,7 @@ on:
         default: ""
         type: string
       plant:
-        description: "Control: docs, changelog, rustfmt, membench, builtins-lint or bazel-lock, a row whose job first plants a fault the row must name"
+        description: "Control: docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, ts-small or ts-native, a row whose job first plants a fault the row must name"
         required: false
         default: ""
         type: string
@@ -673,7 +680,9 @@ jobs:
     needs: [plan, natives]
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-small') && needs.natives.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # The sum of its units' bounds (sc.py TS_SMALL), each with timeout's 10 s grace, the WebMCP probe's
+    # two 600 s bounds, and its setup.
+    timeout-minutes: 250
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -702,11 +711,61 @@ jobs:
         continue-on-error: true
         run: bash tool/.github/sami-checks/ts.sh webmcp-probe
       - name: Tests
+        env:
+          SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/ts.sh small
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'ts-small' }}
         with:
           name: sc-res-ts-small
+          path: ${{ github.workspace }}/sc/res/
+          retention-days: 14
+
+  ts-native:
+    name: TypeScript native and integration suites
+    needs: [plan, natives]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-native') && needs.natives.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # The sum of its units' bounds (sc.py TS_NATIVE, and ts.sh's 120 s for the drift unit), each with
+    # timeout's 10 s grace, and its setup.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+          sparse-checkout: .github/sami-checks
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: bun 1.4.5
+        run: bash tool/.github/sami-checks/bun.sh
+      - name: bun install
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: The only addon a workspace load reads
+        run: bash tool/.github/sami-checks/bun.sh addon
+      - name: The Chrome the tree's puppeteer-core pins
+        run: bash tool/.github/sami-checks/bun.sh chrome
+      # .omp/tests/tui.test.ts loads the project tool, whose dependencies are its own install, as in
+      # upstream's ci.yml test_ts_native.
+      - name: bun install (.omp/tools)
+        working-directory: tree
+        run: bun install --cwd .omp/tools --frozen-lockfile
+      - name: Tests
+        env:
+          SC_PLANT: ${{ needs.plan.outputs.plant }}
+        run: bash tool/.github/sami-checks/ts.sh native
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && needs.plan.outputs.silent != 'ts-native' }}
+        with:
+          name: sc-res-ts-native
           path: ${{ github.workspace }}/sc/res/
           retention-days: 14
 
@@ -1153,7 +1212,7 @@ jobs:
     name: summary
     # rust-test, rust-test-macos and rust-test-drift are here so that the summary runs last and
     # reads their results (SC_RUST_TESTS).
-    needs: [plan, tools, build, natives, set, builtins, workspace, ts-small, ts-ca, checkts, skip-forms,
+    needs: [plan, tools, build, natives, set, builtins, workspace, ts-small, ts-native, ts-ca, checkts, skip-forms,
             platforms, clippy, gvisor, docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, seed-linux, seed-macos,
             rust-test, rust-test-macos, rust-test-drift, rust-test-cold, rust-test-compare]
     if: ${{ always() && needs.plan.result == 'success' }}
