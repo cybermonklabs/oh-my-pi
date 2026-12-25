@@ -3579,11 +3579,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * session setting crosses a transaction-mode pool, and the update binds
 	 * the holder token and the session ids. Its row locks can last through the
 	 * runner's COMMIT round trip, but the server ends a stalled transaction
-	 * 1.5 s before a fence would mark its claim lost. A heartbeat whose
-	 * transaction or COMMIT answer is lost (the server ended a stalled one, and
-	 * the runner closed its connection) is a failed beat: it leaves every claim
-	 * as it is until another database answer proves it held or lost, and the
-	 * next beat runs on a new connection.
+	 * 1.5 s before a fence would mark its claim lost. A heartbeat the server
+	 * ended for idleness (SQLSTATE 25P03, the client stalled between its
+	 * statements) runs once more within the same beat, on a new connection,
+	 * from its opening (see {@link #postgres}); its claims' validity still
+	 * counts from the first attempt's send. A heartbeat whose transaction or
+	 * COMMIT answer is lost otherwise (the runner closed its connection) is a
+	 * failed beat: it leaves every claim as it is until another database
+	 * answer proves it held or lost, and the next beat runs on a new
+	 * connection.
 	 */
 	async #beat(): Promise<void> {
 		const lease = this.#q.lease;
@@ -3834,6 +3838,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		let indexMade = false;
 		await this.#postgres("open", "start-up", async transaction => {
+			// Each attempt decides afresh: a transaction the server ended for idleness runs again (see #postgres).
+			indexMade = false;
 			const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
 			const missing: string[] = [];
 			if (!now?.session) missing.push(this.#q.createTable);
@@ -3988,6 +3994,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *   {@link PG_REPAIR_WARNING}, and runs the attempt again on a new one, at
 	 *   most {@link PG_REPAIR_RETRIES} times. The last attempt's error is
 	 *   thrown, marked for {@link repairsSpent}.
+	 * - SQLSTATE 25P03 at any later step, `COMMIT` included: the server ended
+	 *   the transaction while it sat idle before its `COMMIT` (the client
+	 *   stalled between two statements past `idle_in_transaction_session_timeout`),
+	 *   so nothing of it committed. The store closes the connection and runs
+	 *   the attempt once more on a new one, from its opening; a second 25P03 is
+	 *   thrown. It is answered before the repairless run-again, so it never
+	 *   spends that one's budget, and `attempt` counts repairless tries alone.
 	 * - The connection ended after the opening's answer, `COMMIT` included:
 	 *   the store closes it and throws, and runs nothing again, since whether
 	 *   `work` committed is unknown and an append is not idempotent.
@@ -4004,7 +4017,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		work: (transaction: SqlSessionStorageTransaction) => Promise<T>,
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
-		for (let attempt = 1; ; attempt++) {
+		// Whether the attempt ran again once already because the server ended it for idleness (SQLSTATE 25P03).
+		let idleOnce = false;
+		for (let attempt = 1; ;) {
 			const reserving = this.#client.reserve?.();
 			if (!reserving) throw new Error(PG_NO_RESERVE);
 			const reserved = await reserving;
@@ -4023,6 +4038,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				committed = await reserved.unsafe("COMMIT");
 			} catch (err) {
 				const sqlstate = pgSqlstate(err);
+				// The server ended the transaction while it sat idle before its COMMIT, so nothing of it committed:
+				// it runs once more, from its opening, on a new connection, wherever the answer arrived. A second such
+				// end is thrown, before any other run-again could spend its own budget on it.
+				if (sqlstate === "25P03") {
+					await reserved.close();
+					if (idleOnce) throw err;
+					idleOnce = true;
+					logger.warn("SqlSessionStorage runs a transaction again: the server ended it for idleness", {
+						operation,
+						sqlstate,
+					});
+					continue;
+				}
 				if (!opened || sqlstate === "25006" || sqlstate === "42501") {
 					await reserved.close();
 					logger.warn(PG_REPAIR_WARNING, {
@@ -4031,7 +4059,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						message: toError(err).message,
 						attempt,
 					});
-					if (attempt <= PG_REPAIR_RETRIES) continue;
+					if (attempt <= PG_REPAIR_RETRIES) {
+						attempt++;
+						continue;
+					}
 					if (typeof err === "object" && err !== null) this.#spentRepairs.add(err);
 					throw err;
 				}
@@ -4286,6 +4317,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
 		const problems: string[] = [];
 		await this.#read("open", async executor => {
+			// Each attempt reads afresh: a transaction the server ended for idleness runs again (see #postgres).
+			problems.length = 0;
 			for (const [name, declared] of tables) {
 				const relation = this.#relation(name);
 				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
