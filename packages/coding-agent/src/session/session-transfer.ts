@@ -830,6 +830,15 @@ export async function markSessionMoved(sessionFile: string, label: string): Prom
  * away, close it untouched and return a fork of it (in `sessionDir`, default:
  * the cwd's session directory) carrying a visible `forked` notice. Otherwise
  * return `manager` itself.
+ *
+ * The fork copies the source's subagent transcripts with its entries
+ * ({@link SessionManager.forkFrom}), so this resume reads the whole worker tree
+ * before it returns. That is the point of it, not a cost to cut: the session
+ * that moved belongs to the place it moved to, which this process must not
+ * write, while the fork's own entries name its workers by id under its own
+ * artifacts directory. Without the copy the resumed conversation would keep
+ * `task` results, `history://` and `agent://` lookups, a revive and a restore
+ * pointing at transcripts it does not own, or at nothing at all.
  */
 export async function forkIfMovedAway(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
 	const marker = await manager.withHistory(() => manager.readReducer(sessionFactsReducer).transfer);

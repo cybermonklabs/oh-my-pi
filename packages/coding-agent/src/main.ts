@@ -1434,6 +1434,12 @@ function validateSessionPersistenceArgs(parsed: Pick<Args, "continue" | "noSessi
 		throw new SessionResolutionError("--continue requires session persistence");
 	}
 }
+
+/** Whether a `--resume` or `--fork` argument names a transcript's path rather than a session id or a prefix of one. */
+function isSessionPath(sessionArg: string): boolean {
+	return sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl");
+}
+
 /**
  * Resolves CLI session flags into an existing, forked, in-memory, new, or cancelled session manager.
  *
@@ -1469,11 +1475,24 @@ export async function createSessionManager(
 		storage.refreshAndFindPathsById !== undefined;
 	const continueOwnsDirectoryLoad =
 		parsed.sessionId === undefined && !parsed.fork && typeof parsed.resume !== "string" && parsed.continue;
+	// `--resume <path>` names the session it opens, so only that path is read here. The directory itself is read
+	// after this only by the continuation lookup, which refreshes what it lists; under OMP_SESSION_EXCLUSIVE=1
+	// there is no lookup, so nothing lists the directory, whose rows on SQL storage hold every worker's path too.
+	const resumePath =
+		parsed.sessionId === undefined &&
+		!parsed.fork &&
+		typeof parsed.resume === "string" &&
+		isSessionPath(parsed.resume)
+			? parsed.resume
+			: undefined;
 	// Preloading here would duplicate continueRecent's fresh selection read.
 	if (!parsed.noSession && !lookupRefreshes && !continueOwnsDirectoryLoad) {
-		await storage.refresh?.({
-			dirs: [parsed.sessionDir ?? SessionManager.getDefaultSessionDir(cwd)],
-		});
+		if (resumePath !== undefined) await storage.refresh?.({ paths: [resumePath] });
+		else {
+			await storage.refresh?.({
+				dirs: [parsed.sessionDir ?? SessionManager.getDefaultSessionDir(cwd)],
+			});
+		}
 	}
 	if (parsed.sessionId !== undefined) {
 		return await openOrCreateSessionById(
@@ -1490,7 +1509,7 @@ export async function createSessionManager(
 			throw new SessionResolutionError("--fork requires session persistence");
 		}
 		const forkSource = parsed.fork;
-		if (forkSource.includes("/") || forkSource.includes("\\") || forkSource.endsWith(".jsonl")) {
+		if (isSessionPath(forkSource)) {
 			try {
 				return await SessionManager.forkFrom(forkSource, cwd, parsed.sessionDir, undefined, {
 					repairInterruptedTail: true,
@@ -1532,7 +1551,7 @@ export async function createSessionManager(
 		// A launcher's recorded id (OMP_SESSION_EXCLUSIVE=1), and an exact id, open
 		// exactly that session: no continuation an older build recorded is followed.
 		const followContinuation = !isSessionExclusive();
-		if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
+		if (isSessionPath(sessionArg)) {
 			// The conversation may have gone on in a sibling file while another process held this one.
 			const continuation = followContinuation ? await findSessionContinuation(sessionArg) : undefined;
 			if (continuation) options.onSessionContinuation?.(continuation);

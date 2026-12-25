@@ -2662,7 +2662,15 @@ export class SelectorController {
 		});
 	}
 
-	showAgentHub(observers: SessionObserverRegistry, options?: AgentHubOpenOptions): void {
+	/**
+	 * Open the Agent Hub; `onPersistedLoaded` hears of each load of the session's persisted agents that ends while
+	 * the hub is open (see `createAgentHubRuntime`).
+	 */
+	showAgentHub(
+		observers: SessionObserverRegistry,
+		options?: AgentHubOpenOptions,
+		onPersistedLoaded?: (sessionFile: string) => void,
+	): void {
 		// A repeat request reuses the open hub, still honoring its deep link (`/hub` → activity).
 		const reuseOpenHub = (): boolean => {
 			const open = this.#openMenus.get("agent-hub")?.component;
@@ -2702,6 +2710,7 @@ export class SelectorController {
 				remote: this.ctx.collabGuest?.hubRemote,
 				sessionFile: this.ctx.sessionManager.getSessionFile() ?? null,
 				storage: this.ctx.sessionManager.getStorage(),
+				onPersistedLoaded,
 			}),
 			observers,
 			hubKeys,

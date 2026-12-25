@@ -65,6 +65,11 @@ export function createAgentHubRuntime(
 		sessionFile?: string | null;
 		/** Storage the session's subagent tree lives in (its session manager's); default: the default session storage. */
 		storage?: SessionStorage;
+		/**
+		 * Called with the session file once a load of its persisted agents ran to its end with the hub open: the hub
+		 * has read the tree. It says nothing about their spend: the status line's `partial` label does not use it.
+		 */
+		onPersistedLoaded?: (sessionFile: string) => void;
 	} = {},
 ): Pick<
 	AgentHubDeps<AgentRef>,
@@ -95,12 +100,14 @@ export function createAgentHubRuntime(
 		activity: options.activity ?? new AgentActivityIndex({ remote: options.remote, storage }),
 		manageActivityLive: !options.activity,
 		transcript: storage ? transcriptSource(() => storage) : agentTranscriptSource,
-		loadPersisted: shouldContinue =>
-			registerPersistedSubagents(registry, options.sessionFile, {
+		loadPersisted: async shouldContinue => {
+			await registerPersistedSubagents(registry, options.sessionFile, {
 				shouldContinue,
 				storage,
 				onCopiedRef: ref => copied.add(ref),
-			}),
+			});
+			if (rootSessionFile && shouldContinue()) options.onPersistedLoaded?.(rootSessionFile);
+		},
 		getRoleInfo: options.settings ? role => getRoleInfo(role, options.settings!) : undefined,
 	};
 }

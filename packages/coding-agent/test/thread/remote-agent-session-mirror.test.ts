@@ -8,10 +8,13 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { deobfuscateAssistantContent } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
+import type { AgentSessionDisposeOptions, SessionFinalUsage } from "../../src/session/agent-session-types";
 import type { SessionEntry, SessionMessageEntry } from "../../src/session/session-entries";
 import { emptyMirrorState, RemoteAgentSession, SessionHostClient } from "../../src/thread/remote-agent-session";
 import type { RemoteObject } from "../../src/thread/rpc";
 import type { SessionHostProtocol } from "../../src/thread/session-mirror";
+import { SESSION_HOST_SERVE } from "../../src/thread/session-publisher";
+import { MainSessionBridge } from "../../src/thread/services/agents";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 /** Messages the history tests append before they measure. */
@@ -328,6 +331,104 @@ describe("worker session mirror: the transcript a replay reads", () => {
 		expect({ whole: transcript(), fromE2: transcript("e2") }).toEqual({
 			whole: ["prompt 0", "prompt 1", "prompt 2", "prompt 3"],
 			fromE2: ["prompt 2", "prompt 3"],
+		});
+	});
+});
+
+describe("worker session mirror: the run's final usage over the dispose", () => {
+	it("sends the dispose options without the final-usage callback, and calls it with the worker's reply", async () => {
+		let sentKeys: string[] | undefined;
+		const disposer: RemoteObject<SessionHostProtocol> = {
+			id: 2,
+			call: ((method: string, ...args: unknown[]) => {
+				if (method !== "dispose") return Promise.reject(new Error(`unexpected ${method}`));
+				// The encoder would carry a function as a callable handle: the request must hold none.
+				sentKeys = Object.keys((args[0] ?? {}) as object);
+				return Promise.resolve({ cost: 0.7, subagentCost: 0.1 });
+			}) as never,
+			callSync: () => {
+				throw new Error("no sync call expected");
+			},
+			notify: () => {},
+		};
+		const mirror = new RemoteAgentSession({
+			key: "dispose-test",
+			home: "w1",
+			agentId: "Disposed",
+			host: new SessionHostClient(disposer),
+			state: emptyMirrorState(),
+			messages: [],
+		});
+		const handed: unknown[] = [];
+		await mirror.dispose({ ownedJobsEnd: "stop", onFinalUsage: usage => handed.push(usage) });
+		expect({ sentKeys, handed }).toEqual({ sentKeys: ["ownedJobsEnd"], handed: [{ cost: 0.7, subagentCost: 0.1 }] });
+	});
+
+	it("answers a dispose with the usage its session handed off once the run drained, after a flush", async () => {
+		const calls: string[] = [];
+		const publisher = {
+			session: {
+				dispose: async (options?: AgentSessionDisposeOptions) => {
+					calls.push(`dispose ${options?.ownedJobsEnd}`);
+					options?.onFinalUsage?.({ cost: 0.7, subagentCost: 0.1 });
+				},
+			},
+			flush: () => {
+				calls.push("flush");
+			},
+		};
+		const reply = await SESSION_HOST_SERVE.dispose(publisher as never, { ownedJobsEnd: "stop" });
+		expect({ reply, calls }).toEqual({ reply: { cost: 0.7, subagentCost: 0.1 }, calls: ["dispose stop", "flush"] });
+	});
+
+	it("keeps the worker resident through the pending dispose, whose reply carries the usage", async () => {
+		let holds = 0;
+		const peer = {
+			threadId: "w1",
+			link: undefined,
+			retain: () => {
+				holds++;
+				return () => {
+					holds--;
+				};
+			},
+		};
+		const bridge = new MainSessionBridge(peer as never);
+		const answer = Promise.withResolvers<SessionFinalUsage>();
+		const disposer: RemoteObject<SessionHostProtocol> = {
+			id: 3,
+			call: ((method: string) => {
+				if (method !== "dispose") return Promise.reject(new Error(`unexpected ${method}`));
+				// The worker's publisher posts `closed` as its dispose begins, and the reply comes when the dispose ends.
+				queueMicrotask(() => bridge.closed("held"));
+				return answer.promise;
+			}) as never,
+			callSync: () => {
+				throw new Error("no sync call expected");
+			},
+			notify: () => {},
+		};
+		bridge.opened({
+			key: "held",
+			host: new SessionHostClient(disposer),
+			state: emptyMirrorState(),
+			messages: [],
+		} as never);
+		const mirror = bridge.session("held");
+		if (!mirror) throw new Error("the bridge holds no mirror");
+		const handed: unknown[] = [];
+		const disposing = mirror.dispose({ onFinalUsage: usage => handed.push(usage) });
+		await Bun.sleep(0);
+		const closedBeforeReply = { holds, open: bridge.session("held") !== undefined };
+		answer.resolve({ cost: 0.7, subagentCost: 0 });
+		await disposing;
+		await Bun.sleep(0);
+		// One hold before the reply: the pending command's. The bridge released the open session's at `closed`, and
+		// the command's ends with the reply, which carries the usage.
+		expect({ closedBeforeReply, after: holds, handed }).toEqual({
+			closedBeforeReply: { holds: 1, open: false },
+			after: 0,
+			handed: [{ cost: 0.7, subagentCost: 0 }],
 		});
 	});
 });

@@ -111,6 +111,21 @@ export interface AgentSessionDisposeOptions {
 	 * store did not take. Every other caller releases it, as after a close that lands.
 	 */
 	keepTranscriptAfterFailedClose?: boolean;
+	/**
+	 * Called with the session's usage once the active run and its event handlers drained, before the dispose releases
+	 * the entries that usage folds: the run's final spend. Not called when the drain hit its deadline (work may still
+	 * be unwinding). A session bridged from another thread does not send the callback: its worker calls its own and
+	 * returns the usage in the dispose's reply, and the bridge calls this one with it.
+	 */
+	onFinalUsage?: (usage: SessionFinalUsage) => void;
+}
+
+/** A session's usage once its run drained ({@link AgentSessionDisposeOptions.onFinalUsage}). */
+export interface SessionFinalUsage {
+	/** Total cost of the session's own replies and the task results it folds. */
+	cost: number;
+	/** The part of `cost` that task results bill. */
+	subagentCost: number;
 }
 
 /** Listener notified when command metadata changes. */

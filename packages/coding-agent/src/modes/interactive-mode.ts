@@ -145,9 +145,15 @@ import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type:
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import type { AgentHubRegistry } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { registerPersistedSubagents } from "../registry/persisted-agents";
-import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
+import {
+	type AgentRef,
+	AgentRegistry,
+	agentAncestors,
+	MAIN_AGENT_ID,
+	type RegistryEvent,
+} from "../registry/agent-registry";
+import { onTranscriptSuppressed, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { type AgentCostSnapshot, readLiveSessionCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import { sumSubagentTreeCost } from "./agent-hub-runtime";
 import {
 	type AgentSession,
@@ -820,34 +826,122 @@ interface RunningSegmentSpec {
 	readonly act: string;
 }
 
+/**
+ * What this process knows of the current root session's subagent tree for its `partial` label
+ * (`InteractiveMode#subagentTreeHeld`), for as long as that root is current.
+ */
+interface SubagentTreeEvidence {
+	/**
+	 * What the tree is followed by: the root's session file, or `id:<session id>` for a session with no file
+	 * (`--no-session`, an in-memory session). Its workers still bill, so they are still followed.
+	 */
+	readonly root: string;
+	/** The root's session id: an agent whose record names it is of the tree ({@link isSubagentTreeAgent}). */
+	readonly rootSessionId: string;
+	/** The tree's agents by id, as last seen, each with the live session it has had since it was attached. */
+	readonly agents: Map<string, SubagentTreeAgent>;
+	/** The tree may miss spend: it stays labelled `partial` until the root changes. */
+	revoked: boolean;
+	/**
+	 * The Agent Hub read this tree (a load of its persisted agents ran to its end with the hub open). For the HUD's
+	 * offer to load the session's agents only: it says nothing of their spend, and the label does not use it.
+	 */
+	hubRead: boolean;
+}
+
+/** Cost readings that differ by less than this are equal (float noise of `cost - subagentCost`). */
+const SPEND_EPSILON = 1e-9;
+
+/** One agent of the current tree: the ref, and what it can bill or billed. */
+interface SubagentTreeAgent {
+	ref: AgentRef;
+	/** The journal it ran on when last seen: a run that changes journal can drop the earlier one's spend. */
+	file: string | null;
+	/** The session attached to it: it can bill while it has one. Read for its spend when it is detached. */
+	session: NonNullable<AgentRef["session"]> | undefined;
+	/**
+	 * The spend its session reported when it was detached (`Infinity` when unreadable), until the run's final spend
+	 * is settled: its session drained and the park recorded that spend. Pending, the run may still bill.
+	 */
+	detached: number | undefined;
+	/** Its settled spend, the final one its park recorded once its session drained. */
+	final: number | undefined;
+	/**
+	 * The highest spend known of its journal: every live reading and every settled final. Its spend is cumulative, so
+	 * a reading below it (a rollback, a revived session that reads less) means spend the sum no longer holds.
+	 */
+	floor: number;
+}
+
+/**
+ * Whether `ref` is an agent of the subagent tree `tree` names, as the sum takes it (`sumSubagentTreeCost`): its
+ * record names the tree's session, or, naming none, its transcript sits in the tree, or, with no transcript
+ * either, this session's observers hold it. The main session and its own advisors are billed apart.
+ */
+function isSubagentTreeAgent(
+	ref: AgentRef,
+	tree: Pick<SubagentTreeEvidence, "root" | "rootSessionId">,
+	observed = false,
+): boolean {
+	if (ref.id === MAIN_AGENT_ID) return false;
+	if (ref.kind === "advisor" && (ref.parentId ?? MAIN_AGENT_ID) === MAIN_AGENT_ID) return false;
+	const rootSessionId = ref.history?.rootSessionId;
+	if (rootSessionId !== undefined) return rootSessionId === tree.rootSessionId;
+	// A ref with no transcript of its own is the sum's third branch: it bills what an observer of this session
+	// holds for it, so the tracker must follow it too, or spend could leave an unlabelled total.
+	if (!ref.sessionFile) return observed;
+	return sessionFileBelongsToRoot(ref.sessionFile, tree.root);
+}
+
+/**
+ * The spend the sum held for an agent of the tree: its live session's, the one its detach kept, or its record's. A
+ * live session whose spend cannot be read counts as unknown (`Infinity`). A spawn not attached yet holds none.
+ */
+function heldSpend(agent: SubagentTreeAgent): number {
+	if (agent.session) return readLiveSessionCost(agent.session) ?? Number.POSITIVE_INFINITY;
+	return agent.detached ?? agent.final ?? agent.ref.history?.directCost ?? 0;
+}
+
 /** The agents segment with the session's inspectable agent count it was described from. */
 interface AgentsSegment extends RunningSegment {
 	readonly inSession: number;
+	/** Whether this session's agents from before this process are not read yet. */
+	readonly countUnknown: boolean;
 }
 
 /**
  * The running count while subagents run; once none do, a muted icon while the
- * session still has agents the hub can inspect (finished, parked, killed), so
- * the click into the hub outlives the last running subagent. Undefined when
- * the session has none.
+ * session still has agents the hub can inspect (finished, parked, killed), or
+ * may have some not read yet (`countUnknown`: a resumed session before the
+ * hub has read its agents), so the click into the hub outlives the last
+ * running subagent. Undefined when the session has none.
  */
 function agentsSegment(
 	prev: AgentsSegment | undefined,
 	running: number,
 	inSession: number,
+	countUnknown: boolean,
 	spec: RunningSegmentSpec,
 ): AgentsSegment | undefined {
 	if (running > 0) {
-		return prev?.running === running ? prev : { running, inSession, node: describeRunningSegment(spec, running) };
+		return prev?.running === running
+			? prev
+			: { running, inSession, countUnknown, node: describeRunningSegment(spec, running) };
 	}
-	if (inSession === 0) return undefined;
-	if (prev?.running === 0 && prev.inSession === inSession) return prev;
-	return { running: 0, inSession, node: describeIdleAgentsSegment(spec, inSession) };
+	if (inSession === 0 && !countUnknown) return undefined;
+	if (prev?.running === 0 && prev.inSession === inSession && prev.countUnknown === countUnknown) return prev;
+	return { running: 0, inSession, countUnknown, node: describeIdleAgentsSegment(spec, inSession) };
 }
 
-/** The idle agents segment: a muted icon, no count; the hover label says how many agents the hub holds. */
+/**
+ * The idle agents segment: a muted icon, no count; the hover label says how many agents the hub holds, or, with
+ * none held yet, that opening the hub loads them.
+ */
 function describeIdleAgentsSegment(spec: RunningSegmentSpec, inSession: number): NativeNode {
-	const label = `No ${spec.noun}s running · ${inSession} in this session`;
+	const label =
+		inSession > 0
+			? `No ${spec.noun}s running · ${inSession} in this session`
+			: `No ${spec.noun}s running · open the hub to load this session's ${spec.noun}s`;
 	return node(
 		"row",
 		{
@@ -1677,6 +1771,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#agentsSegment,
 			showAgents ? this.#runningSubagentCount : 0,
 			showAgents ? this.#inspectableSubagentCount : 0,
+			showAgents && this.#agentCountUnknown,
 			{
 				key: "agents",
 				icon: "users",
@@ -2101,7 +2196,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	#agentRegistrySubscriptionTarget?: AgentHubRegistry;
 	#subagentHudKey = "";
 	#subagentSessionCosts = new WeakMap<object, AgentCostSnapshot>();
-	#subagentCostHydratedRoot?: string;
+	/** What this process knows of the current root's subagent tree ({@link #subagentTreeHeld}). */
+	#subagentTree?: SubagentTreeEvidence;
+	/** This session may have agents from before this process that the hub has not read: the HUD keeps its control. */
+	#agentCountUnknown = false;
 	#mcpStatusOrder: string[] = [];
 	#mcpPendingServers = new Set<string>();
 	#mcpConnectedServers = new Set<string>();
@@ -2727,6 +2825,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#observerRegistry.subscribeToEventBus(this.#eventBus, this.#subagentEventBus ?? this.#eventBus);
 		}
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);
+		this.#eventBusUnsubscribers.push(this.sessionManager.onSessionFileChanged(() => this.#noteSubagentTreeRoot()));
+		// A rollback, a lost ownership or a departure under way ends an unlabelled total at the same file: repaint.
+		this.#eventBusUnsubscribers.push(
+			this.sessionManager.onStartedSessionFileLost(() => this.#scheduleObserverUiSync("progress")),
+		);
+		// A roster scan met a journal of this tree that another holder runs.
+		this.#eventBusUnsubscribers.push(onTranscriptSuppressed(file => this.#noteSubagentTreeSuppressed(file)));
 		this.syncRunningSubagentBadge();
 		this.#observerRegistry.onChange(kind => {
 			this.#scheduleObserverUiSync(kind);
@@ -4951,15 +5056,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Refresh the running-subagents status badge from the active local or collab
-	 * registry, and the cost segment's subagent-tree spend (local sessions only:
-	 * a collab guest's registry mirrors host transcripts outside this root).
+	 * registry, and the cost segment's subagent-tree spend ({@link #subagentTreeSpend}).
 	 */
 	syncRunningSubagentBadge(options: { requestRender?: boolean } = {}): boolean {
 		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
 		if (this.#agentRegistrySubscriptionTarget !== registry) {
 			this.#agentRegistryUnsubscribe?.();
 			this.#agentRegistrySubscriptionTarget = registry;
-			this.#agentRegistryUnsubscribe = registry.onChange(() => {
+			this.#agentRegistryUnsubscribe = registry.onChange(event => {
+				this.#noteSubagentTreeAgent(event);
 				// Restoring a roster emits one event per agent. Rebuild the badge and
 				// lists once per burst through the observer scheduler.
 				this.#scheduleObserverUiSync("progress");
@@ -4968,51 +5073,221 @@ export class InteractiveMode implements InteractiveModeContext {
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
 		this.#runningSubagentCount = agentIds.length;
 		const inspectable = getInspectableSubagentCount(registry);
-		const inspectableChanged = inspectable !== this.#inspectableSubagentCount;
+		const rootSessionFile = this.sessionManager.getSessionFile() ?? undefined;
+		const spend = this.#subagentTreeSpend(rootSessionFile);
+		// A collab guest's registry mirrors the host's agents, all of them: its spend is never partial. Once the Agent
+		// Hub read the tree, the HUD offers no load (the label may stay: the read says nothing of the spend).
+		const countUnknown = spend.partial && this.#subagentTree?.hubRead !== true;
+		const inspectableChanged =
+			inspectable !== this.#inspectableSubagentCount || countUnknown !== this.#agentCountUnknown;
 		this.#inspectableSubagentCount = inspectable;
+		this.#agentCountUnknown = countUnknown;
 		const agentsChanged = this.statusLine.setRunningSubagents(agentIds);
-		let treeCost = 0;
-		if (!this.collabGuest) {
-			const rootSessionFile = this.sessionManager.getSessionFile() ?? undefined;
-			this.#hydratePersistedSubagentCosts(rootSessionFile);
-			treeCost = sumSubagentTreeCost({
-				refs: AgentRegistry.global().list(),
-				observers: this.#observerRegistry,
-				rootSessionFile,
-				rootSessionId: this.sessionManager.getSessionId(),
-				sessionCosts: this.#subagentSessionCosts,
-			});
-		}
-		const costChanged = this.statusLine.setSubagentTreeCost(treeCost);
+		const costChanged = this.statusLine.setSubagentTreeCost(spend.cost, spend.partial);
 		const changed = agentsChanged || costChanged || inspectableChanged;
 		if (changed && options.requestRender !== false) this.ui.requestRender();
 		return changed;
 	}
 
 	/**
-	 * Register a resumed session's persisted subagent transcripts (with usage
-	 * history) so the status line's tree cost matches the Agent Hub without it
-	 * being opened first. Once per on-disk root; registry changes re-sync the cost.
-	 * The root is taken before the on-disk check settles, so the syncs meanwhile
-	 * start no second check, and given back when it is not on disk yet, so a
-	 * later sync checks again.
+	 * The spend of the session's subagent tree the cost segment shows, and whether it may miss spend: the one place
+	 * both are decided. The amount sums the registry's refs (the agents this process ran, and those the Agent Hub
+	 * read); the cost segment keeps the root's task results as its floor. The label is {@link #subagentTreeHeld}'s
+	 * rule. Startup reads no subagent transcript for either.
 	 */
-	#hydratePersistedSubagentCosts(rootSessionFile: string | undefined): void {
-		if (!rootSessionFile || this.#subagentCostHydratedRoot === rootSessionFile) return;
-		this.#subagentCostHydratedRoot = rootSessionFile;
-		const shouldContinue = (): boolean => this.sessionManager.getSessionFile() === rootSessionFile;
-		void (async () => {
-			if (!(await this.sessionManager.isSessionOnDisk()) || !shouldContinue()) {
-				if (this.#subagentCostHydratedRoot === rootSessionFile) this.#subagentCostHydratedRoot = undefined;
+	#subagentTreeSpend(rootSessionFile: string | undefined): { cost: number; partial: boolean } {
+		// A collab guest's registry mirrors host transcripts outside this root.
+		if (this.collabGuest) return { cost: 0, partial: false };
+		const cost = sumSubagentTreeCost({
+			refs: AgentRegistry.global().list(),
+			observers: this.#observerRegistry,
+			rootSessionFile,
+			rootSessionId: this.sessionManager.getSessionId(),
+			sessionCosts: this.#subagentSessionCosts,
+		});
+		return { cost, partial: !this.#subagentTreeHeld(rootSessionFile) };
+	}
+
+	/**
+	 * Whether this process accounts for every spend of `root`'s subagent tree, so its total shows without the
+	 * `partial` label. Only a tree the session manager created empty in this process, and has not left, copied
+	 * into, rolled back or lost to another writer since ({@link SessionManager.startedSessionFile}), none of whose
+	 * agents that could bill lost the spend the sum held for it ({@link #noteSubagentTreeAgent}). A tree that fails
+	 * either keeps the label for the rest of the visit: a resumed, opened, forked, branched, copied, moved,
+	 * switched-to or returned-to tree never shows a total without it, and the Agent Hub raises its amount only. A
+	 * session with no file (`--no-session`) needs no mark, since no other writer can reach it, but its own agents
+	 * are followed as any other tree's: a kill or a lost reading labels it too.
+	 */
+	#subagentTreeHeld(root: string | undefined): boolean {
+		const tree = this.#subagentTreeOf(root ?? `id:${this.sessionManager.getSessionId()}`);
+		// A session with no file was made in this process and is in no store, so no other writer can hold it: only
+		// its own agents can lose spend. A persisted one needs the manager's mark as well.
+		if (!tree.revoked && root !== undefined && !this.sessionManager.startedSessionFile()) tree.revoked = true;
+		if (tree.revoked) return false;
+		let held = true;
+		for (const agent of tree.agents.values()) {
+			// A run detached but not settled yet may still bill.
+			if (agent.detached !== undefined) held = false;
+			if (!agent.session) continue;
+			// A live spend that cannot be read drops out of the sum: partial until it can be read again.
+			const reading = readLiveSessionCost(agent.session);
+			if (reading === undefined) held = false;
+			else if (!this.#noteSubagentSpendReading(tree, agent, reading)) return false;
+		}
+		return held;
+	}
+
+	/**
+	 * Take `reading`, a cumulative spend of `agent`'s journal, into its floor. A reading below the floor (a rollback, a
+	 * revived session that reads less than the run before it settled) means spend the sum no longer holds: the tree is
+	 * revoked. Returns whether the tree still holds.
+	 */
+	#noteSubagentSpendReading(tree: SubagentTreeEvidence, agent: SubagentTreeAgent, reading: number): boolean {
+		if (reading + SPEND_EPSILON < agent.floor) {
+			tree.revoked = true;
+			return false;
+		}
+		agent.floor = Math.max(agent.floor, reading);
+		return true;
+	}
+
+	/**
+	 * A roster scan refused a journal of the current tree because another holder runs it: the spend that holder adds
+	 * is not this process's. Only an agent attached here is exempt (its own loop holds the writer claim, in a worker
+	 * thread when it is thread-hosted, so no other process can). A detached run is not, though a thread-hosted park
+	 * still draining holds its claim in its worker thread: a scan then leaves the tree `partial` (fails safe).
+	 */
+	#noteSubagentTreeSuppressed(sessionFile: string): void {
+		const tree = this.#subagentTree;
+		if (!tree || tree.revoked || !sessionFileBelongsToRoot(sessionFile, tree.root)) return;
+		const journal = path.resolve(sessionFile);
+		for (const agent of tree.agents.values()) {
+			if (agent.session && agent.file !== null && path.resolve(agent.file) === journal) return;
+		}
+		tree.revoked = true;
+		this.#scheduleObserverUiSync("progress");
+	}
+
+	/** The Agent Hub read `root`'s tree (see {@link SubagentTreeEvidence.hubRead}). */
+	#noteSubagentTreeLoaded(root: string): void {
+		if (this.#subagentTree?.root !== root) return;
+		this.#subagentTree.hubRead = true;
+		// An empty tree's load makes no registry event: repaint here.
+		this.#scheduleObserverUiSync("progress");
+	}
+
+	/** The evidence about `root`'s tree, started afresh when `root` is not the one it holds. */
+	#subagentTreeOf(root: string): SubagentTreeEvidence {
+		if (this.#subagentTree?.root !== root) {
+			const rootSessionId = this.sessionManager.getSessionId();
+			this.#subagentTree = { root, rootSessionId, agents: new Map(), revoked: false, hubRead: false };
+			// Agents already registered (the startup's, those a change of root found) are seen as they stand.
+			for (const ref of AgentRegistry.global().list()) this.#noteSubagentTreeRef(this.#subagentTree, ref, "seen");
+		}
+		return this.#subagentTree;
+	}
+
+	/**
+	 * At each change of session file, once the manager has made it: the evidence about the root left goes, and the
+	 * badge refreshes, so the status line shows the new root's spend and label at once.
+	 */
+	#noteSubagentTreeRoot(): void {
+		this.#subagentTree = undefined;
+		this.#subagentTreeOf(this.sessionManager.getSessionFile() ?? `id:${this.sessionManager.getSessionId()}`);
+		this.#scheduleObserverUiSync("progress");
+	}
+
+	/**
+	 * A registry change, as it happens (the registry tells each session attach and detach): an agent of the current
+	 * tree is followed from the moment it can bill, and the tree is revoked when the sum loses spend it held for one
+	 * (see {@link #noteSubagentTreeRef}).
+	 */
+	#noteSubagentTreeAgent(event: RegistryEvent): void {
+		const tree = this.#subagentTree;
+		if (!tree || tree.revoked) return;
+		const settledCost = event.type === "metadata_changed" ? event.settledCost : undefined;
+		this.#noteSubagentTreeRef(tree, event.ref, event.type, settledCost);
+	}
+
+	/**
+	 * Follow `ref` in `tree` after a registry event of `kind` (`seen`: found in the registry as it stands). An agent
+	 * can bill once a session is attached to it; a spawn registered before that cannot, and holds no spend. A detach
+	 * leaves the run pending (the tree is shown partial) until the run's own settlement: the park records the final
+	 * spend once the session's dispose drained its billable work (`settledCost`), at or above what the session
+	 * reported at the detach. Nothing else settles a run: a kill (whose teardown can still bill), a worker's exit and
+	 * the park of a session bridged from another thread leave it pending for the rest of the visit. Revoked: a
+	 * settlement below the reported spend, a session attached while the run is pending, an agent that could have
+	 * billed leaving the registry, losing its id to another ref, changing journal (the registry resets its record's
+	 * cost, and its session may report the new journal's spend only), or leaving the tree.
+	 */
+	#noteSubagentTreeRef(
+		tree: SubagentTreeEvidence,
+		ref: AgentRef,
+		kind: RegistryEvent["type"] | "seen",
+		settledCost?: number,
+	): void {
+		const known = tree.agents.get(ref.id);
+		// A ref with no transcript is in the tree while an observer of this session holds it, as the sum has it.
+		const observed = this.#observerRegistry.getSession(ref.id) !== undefined;
+		const inTree = isSubagentTreeAgent(ref, tree, observed);
+		if (known && (kind === "removed" || known.ref !== ref)) {
+			tree.agents.delete(ref.id);
+			// A run still attached or pending may have billed more than anything read of it (a disposed session reads
+			// no entries; a mirror stops at its close): its removal loses that. A settled one loses what it kept.
+			const unsettled = known.session !== undefined || known.detached !== undefined;
+			if (unsettled || heldSpend(known) > 0) tree.revoked = true;
+		} else if (known) {
+			// Before its membership is judged again: a journal outside the tree drops the worker from the sum too.
+			const billed = known.session !== undefined || known.detached !== undefined || known.final !== undefined;
+			if (billed && ((ref.sessionFile ?? null) !== known.file || !inTree)) {
+				tree.revoked = true;
 				return;
 			}
-			await registerPersistedSubagents(AgentRegistry.global(), rootSessionFile, {
-				shouldContinue,
-				storage: this.sessionManager.getStorage(),
-			});
-		})().catch(error => {
-			logger.warn("Persisted subagent cost hydration failed", { rootSessionFile, error: String(error) });
-		});
+			known.file = ref.sessionFile ?? null;
+			if (!inTree) tree.agents.delete(ref.id);
+		}
+		if (kind === "removed" || tree.revoked || !inTree) return;
+		let agent = tree.agents.get(ref.id);
+		if (!agent) {
+			agent = {
+				ref,
+				file: ref.sessionFile ?? null,
+				session: undefined,
+				detached: undefined,
+				final: undefined,
+				floor: 0,
+			};
+			tree.agents.set(ref.id, agent);
+		}
+		if (ref.session) {
+			if (ref.session !== agent.session) {
+				// A run whose end is still unsettled may have billed more than anything kept for it.
+				if (agent.detached !== undefined) {
+					tree.revoked = true;
+					return;
+				}
+				agent.session = ref.session;
+				agent.final = undefined;
+				// A revived session reads its journal's whole spend: below what the run before it settled at is lost.
+				const reading = readLiveSessionCost(ref.session);
+				if (reading !== undefined) this.#noteSubagentSpendReading(tree, agent, reading);
+			}
+			return;
+		}
+		if (agent.session) {
+			const reading = readLiveSessionCost(agent.session);
+			agent.detached = reading ?? Number.POSITIVE_INFINITY;
+			agent.session = undefined;
+			if (reading !== undefined && !this.#noteSubagentSpendReading(tree, agent, reading)) return;
+		}
+		if (agent.detached === undefined || settledCost === undefined) return;
+		// Settled only at or above every reading of the journal: the detach's and the floor.
+		if (settledCost + SPEND_EPSILON < Math.max(agent.detached, agent.floor)) tree.revoked = true;
+		else {
+			agent.final = settledCost;
+			agent.floor = Math.max(agent.floor, settledCost);
+		}
+		agent.detached = undefined;
 	}
 
 	/**
@@ -9781,7 +10056,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showAgentHub(options?: AgentHubOpenOptions): void {
-		this.#selectorController.showAgentHub(this.#observerRegistry, options);
+		this.#selectorController.showAgentHub(this.#observerRegistry, options, root =>
+			this.#noteSubagentTreeLoaded(root),
+		);
 	}
 
 	resetObserverRegistry(): void {
