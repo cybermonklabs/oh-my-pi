@@ -20478,7 +20478,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}),
 				},
 			});
-			await this.sessionManager.withHistory(() => this.sessionManager.buildSessionContext());
+			// A target read from its newest compaction on answers its readers from the states its resume record
+			// stored: admit them as an open does, which reads the history before the cut when they no longer serve.
+			await this.sessionManager.admitHistory();
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
@@ -20510,7 +20512,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
-			let sessionContext = this.buildDisplaySessionContext();
+			// The context the model reads can start before the cut of a target read from its newest compaction on
+			// (a model that cannot replay that compaction reads an older one): the build reads that history if so.
+			let sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext());
 			// Resolve the target's model before announcing the switch, so an
 			// unrestorable one rolls back before any hook sees the target session.
 			const targetModelStrings = getRestorableSessionModels(
@@ -20568,9 +20572,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				targetModel &&
 				(frameDataBytesBudget(targetModel) !== frameDataBytesBudget(this.model) ||
-					this.#providerBoundary.readsOtherCompaction(targetModel, this.model))
+					(await this.sessionManager.withHistory(() =>
+						this.#providerBoundary.readsOtherCompaction(targetModel, this.model),
+					)))
 			) {
-				sessionContext = this.buildDisplaySessionContext(targetModel);
+				sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(targetModel));
 			}
 			const didReloadConversationChange =
 				previousSessionContext !== undefined &&
