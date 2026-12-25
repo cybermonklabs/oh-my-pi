@@ -11,6 +11,7 @@ import {
 	createSurface,
 	type Host,
 	type HostOptions,
+	nativeFeature,
 	nativeRendering,
 	type Surface,
 	signal,
@@ -37,6 +38,9 @@ class Stdin extends EventEmitter {
 
 const DA1 = "\x1b[?62c";
 const HELLO_REPLY = encodeTspJson("r", { r: "hello", v: 1, term: "tern", kinds: ["col", "text"], hour12: true });
+/** A hello reply that names `feature`: the published connection is the one that read it while `nativeFeature(feature)`. */
+const helloNaming = (feature: string) =>
+	encodeTspJson("r", { r: "hello", v: 1, term: "tern", kinds: ["col", "text"], hour12: true, features: [feature] });
 
 /** `output` without its APC strings (TSP messages): what the terminal shows as rows. */
 const rows = (output: string) => output.replace(/\x1b_[\s\S]*?\x1b\\/g, "");
@@ -55,14 +59,15 @@ async function launch(
 	stdin: Stdin,
 	options: { env?: Record<string, string>; probeTimeoutMs?: number; write?: (data: string) => void } & Pick<
 		HostOptions,
-		"screen"
+		"screen" | "signal"
 	> = {},
 	beforeReady?: () => void,
 ): Promise<Host> {
-	const { env = {}, probeTimeoutMs = 1, write = () => {}, screen } = options;
+	const { env = {}, probeTimeoutMs = 1, write = () => {}, screen, signal } = options;
 	const starting = startHost({
 		surface,
 		...(screen ? { screen } : {}),
+		...(signal ? { signal } : {}),
 		theme: () => loadThemeSync("dark"),
 		driver: {
 			env,
@@ -70,7 +75,15 @@ async function launch(
 			conpty: false,
 			tmux: () => null,
 			probeTimeoutMs,
-			sink: { write, flush: () => Promise.resolve() },
+			sink: {
+				write,
+				flush: () => Promise.resolve(),
+				onIdle: callback => {
+					callback();
+					return () => {};
+				},
+				discardQueued: () => {},
+			},
 			stdin,
 			stdout: Object.assign(new EventEmitter(), { columns: 40, rows: 10 }),
 			events: new EventEmitter(),
@@ -191,6 +204,51 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		const h = await start(env);
 		expect(h.host.native).toBe(false);
 		expect(h.sent("o")).toBe(0);
+	});
+});
+
+describe("startHost native surface ownership", () => {
+	it("publishes nothing for a start cancelled while its handshake was pending", async () => {
+		const stdin = new Stdin();
+		const surface = createSurface(() => ({ main: <text>stale</text> }));
+		const cancelled = new AbortController();
+		let answering = false;
+		const starting = launch(
+			surface,
+			stdin,
+			{
+				env: TERN,
+				// The handshake stays pending until the test aborts the start: the longest timer delay never elapses.
+				probeTimeoutMs: 2 ** 31 - 1,
+				signal: cancelled.signal,
+				// Once released, the terminal answers each later probe: handing the terminal back waits on one.
+				write: data => {
+					if (answering && data.includes("\x1b[c")) queueMicrotask(() => stdin.emit("data", Buffer.from(DA1)));
+				},
+			},
+			() => cancelled.abort(),
+		);
+		const h = await start(TERN);
+		h.feed(helloNaming("published") + DA1.repeat(3));
+		expect([h.host.native, nativeFeature("published")]).toEqual([true, true]);
+		answering = true;
+		stdin.emit("data", Buffer.from(helloNaming("cancelled") + DA1.repeat(3)));
+		await expect(starting).rejects.toThrow("terminal stopped during startup");
+		surface.dispose();
+		expect([nativeRendering(), nativeFeature("published"), nativeFeature("cancelled")]).toEqual([true, true, false]);
+	});
+
+	it("leaves a newer host's native surface published when an older one stops", async () => {
+		const older = await start(TERN);
+		const newer = await start(TERN);
+		// Both terminals confirm their surfaces, so neither falls back to rows meanwhile.
+		older.feed(helloNaming("older") + DA1.repeat(3));
+		newer.feed(helloNaming("newer") + DA1.repeat(3));
+		expect([newer.host.native, nativeFeature("newer"), nativeFeature("older")]).toEqual([true, true, false]);
+		const stopping = older.host.stop();
+		older.feed(DA1);
+		await stopping;
+		expect([nativeRendering(), nativeFeature("newer")]).toEqual([true, true]);
 	});
 });
 

@@ -704,8 +704,11 @@ export class VibeSessionRegistry {
 		});
 	}
 
-	/** Reconcile resumable and terminal workers from the persisted parent journal. */
-	async rehydrate(session: VibeParentSession): Promise<number> {
+	/**
+	 * Reconcile resumable and terminal workers from the persisted parent journal. An aborted `signal` ends it before
+	 * the next worker's registry update, never inside one.
+	 */
+	async rehydrate(session: VibeParentSession, signal?: AbortSignal): Promise<number> {
 		const sessionFile = session.getSessionFile();
 		const sessionManager = session.sessionManager;
 		if (!sessionFile || !sessionManager) return 0;
@@ -761,6 +764,7 @@ export class VibeSessionRegistry {
 			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, childStorage, {
 				requireAgentMatch: false,
 			});
+			if (signal?.aborted) return 0;
 			if (!childSessionFile) continue;
 			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, childStorage);
 			this.#records.delete(scopeKey(scope, id));
@@ -771,6 +775,7 @@ export class VibeSessionRegistry {
 			const { spawn } = candidate;
 			if (candidate.tombstoneReason || terminalIntents.has(spawn.id) || candidate.turnCount < 1) continue;
 			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, childStorage);
+			if (signal?.aborted) return restored;
 			if (!childSessionFile) continue;
 			const key = scopeKey(scope, spawn.id);
 			if (this.#records.has(key)) continue;

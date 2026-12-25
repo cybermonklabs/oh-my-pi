@@ -26,6 +26,8 @@ export interface StreamSinkOptions {
 	readonly logPath?: string;
 	/** Called when an fd write fails fatally (e.g. `EPIPE`/`EIO`/`EBADF`). */
 	readonly onError?: (error: unknown) => void;
+	/** Whether the sink may still write on its own: while this returns false, it starts no queued write. */
+	readonly admits?: () => boolean;
 }
 
 /** An {@link OutputSink} that also reports its backlog. */
@@ -34,6 +36,13 @@ export interface StreamSink extends OutputSink {
 	pending(): number;
 	/** Run `callback` once the backlog drained (at once when there is none). */
 	onDrain(callback: () => void): void;
+	/**
+	 * Run `callback` once this sink will write nothing more on its own: nothing is queued, or the sink failed or was
+	 * discarded (at once when idle). That holds after the drain callbacks ran: output one of them queues keeps the wait.
+	 * A sink writing through a Node stream queues nothing of its own: it is idle at once, and what it handed the stream
+	 * is the stream's. The returned function cancels the wait: the sink drops `callback` without calling it.
+	 */
+	onIdle?(callback: () => void): () => void;
 	/**
 	 * Write synchronously from now on, for teardown that cannot await (a crash, a hard exit).
 	 * `"flush"` delivers every queued byte; `"drop"` discards a stale frame backlog
@@ -48,6 +57,11 @@ export interface StreamSink extends OutputSink {
 	 * Returns `"flushed"` when the unsent tail is idle and small enough to keep.
 	 */
 	dropQueued?(): SyncWritesResult;
+	/**
+	 * Drop every queued byte and write nothing for it, no tail and no {@link STREAM_RESET}: for a writer that no
+	 * longer owns the terminal. A sink writing through a Node stream keeps what that stream buffered.
+	 */
+	discardQueued?(): void;
 	/** Drain all queued output synchronously, without a deadline; a dead descriptor ends the wait. */
 	flushSync?(): void;
 	/** Permanently discard the backlog, without writing a reset or waiting. Later writes are no-ops. */
@@ -152,6 +166,9 @@ const SYNC_EAGAIN_SLEEP_MS = 2;
 const SMALL_SYNC_TAIL_BYTES = 8 * 1024;
 const SYNC_SLEEP_CELL = new Int32Array(new SharedArrayBuffer(4));
 
+/** What {@link StreamSink.onIdle} returns for a wait that already ended. */
+const NO_WAIT = (): void => {};
+
 function resolveWaiters(waiters: (() => void)[]): void {
 	if (waiters.length === 0) return;
 	const pending = waiters.splice(0, waiters.length);
@@ -196,7 +213,7 @@ function appendWriteLog(logPath: string, data: string): void {
  * owned by an async callback, so exit can synchronously drain without needing the event loop.
  */
 export function streamSink(stream: TtyStream = process.stdout, options: StreamSinkOptions = {}): StreamSink {
-	const { conpty, logPath, onError } = options;
+	const { conpty, logPath, onError, admits } = options;
 	const useFd = process.platform !== "win32" && stream.isTTY === true && typeof stream.fd === "number";
 	const sourceFd = stream.fd ?? -1;
 	const reopenFd = useFd && tty.isatty(sourceFd);
@@ -215,6 +232,11 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		privateFd ??= fs.openSync(`/dev/fd/${sourceFd}`, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
 		return privateFd;
 	};
+	/**
+	 * Runs `callback` on the stream's next "drain", or at once while it needs none or the sink is discarded. If a drain
+	 * callback backpressures the stream again, a wait it registers runs on the next drain: Node does not add a new
+	 * listener to the emission already in progress.
+	 */
 	const drained = (callback: () => void): void => {
 		if (dead || !stream.writableNeedDrain) callback();
 		else stream.once("drain", callback);
@@ -241,6 +263,13 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			},
 			pending: () => (dead ? 0 : (stream.writableLength ?? 0)),
 			onDrain: drained,
+			// Nothing is queued here and nothing is written on its own: what the stream still buffers is the stream's.
+			onIdle(callback) {
+				callback();
+				return NO_WAIT;
+			},
+			// Each write went to the stream at once: nothing is queued here.
+			discardQueued() {},
 			discard() {
 				dead = true;
 				resolveWaiters(waiters);
@@ -257,6 +286,21 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 	let retryTimer: Timer | undefined;
 	const drainWaiters: (() => void)[] = [];
 	const flushWaiters: (() => void)[] = [];
+	const idleWaiters: (() => void)[] = [];
+	/** {@link StreamSink.onIdle}'s wait in `idleWaiters`: cancelling it drops `callback`. */
+	const waitIdle = (callback: () => void): (() => void) => {
+		idleWaiters.push(callback);
+		return () => {
+			const at = idleWaiters.indexOf(callback);
+			if (at >= 0) idleWaiters.splice(at, 1);
+		};
+	};
+	/** Nothing queued, or the sink failed or was discarded: it writes nothing more on its own. */
+	const idle = (): boolean => dead || writeError !== undefined || queuedBytes === 0;
+	/** Callers run it after the drain callbacks: output one of them queued keeps the idle waiters waiting for it too. */
+	const settleIdle = (): void => {
+		if (idle()) resolveWaiters(idleWaiters);
+	};
 
 	const cancelRetry = (): void => {
 		if (retryTimer === undefined) return;
@@ -267,6 +311,7 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		const flushes = flushWaiters.splice(0);
 		resolveWaiters(drainWaiters);
 		for (const callback of flushes) callback();
+		settleIdle();
 	};
 	const clearQueue = (): void => {
 		queue.length = 0;
@@ -301,6 +346,7 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 	};
 	const pump = (): void => {
 		if (dead || syncMode || writeError !== undefined || queue.length === 0) return;
+		if (admits?.() === false) return;
 		const firstRemaining = queue[0]!.byteLength - headOffset;
 		if (!conpty?.() && queue.length > 1 && firstRemaining + queue[1]!.byteLength <= ASYNC_WRITE_CHUNK_BYTES) {
 			const parts: Buffer[] = [headOffset === 0 ? queue[0]! : queue[0]!.subarray(headOffset)];
@@ -394,6 +440,13 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			if (queuedBytes === 0 || writeError !== undefined) callback();
 			else drainWaiters.push(callback);
 		},
+		onIdle(callback) {
+			if (idle()) {
+				callback();
+				return NO_WAIT;
+			}
+			return waitIdle(callback);
+		},
 		syncWrites(queued) {
 			syncMode = true;
 			if (dead) return "flushed";
@@ -420,6 +473,14 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		dropQueued() {
 			if (headOffset === 0 && queuedBytes <= SMALL_SYNC_TAIL_BYTES) return "flushed";
 			return drop();
+		},
+		discardQueued() {
+			cancelRetry();
+			// Discarded bytes may leave a synchronized update (`?2026h`) open: the sink's next write closes it, unless
+			// asyncWrites() clears this first, as a driver's restart does.
+			needsSyncReset = true;
+			clearQueue();
+			notifyDrained();
 		},
 		flushSync,
 		discard() {

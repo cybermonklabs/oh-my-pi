@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import {
 	activeTerminalDriver,
 	emergencyTerminalRestore,
@@ -82,7 +83,8 @@ describe("ordered terminal handoff", () => {
 			const output = term.output.join("");
 			expect(output).toContain("\x1b[?2004l");
 			expect(output.endsWith("\x1b[c")).toBe(true);
-			await Promise.resolve(); // The sink flushed; the terminal has not answered yet.
+			// The hand-back's flush settles through the output lease's relay, a microtask after the sink's.
+			await setImmediate(); // The sink flushed; the terminal has not answered yet.
 			term.feed(da1);
 			clock.advance(200);
 			term.feed(ack.slice(0, 13));
@@ -116,7 +118,7 @@ describe("ordered terminal handoff", () => {
 		term.driver.onInput(input);
 		const stopped = term.driver.stop();
 		try {
-			await Promise.resolve();
+			await setImmediate();
 			clock.advance(49);
 			term.feed(da1 + "x");
 			clock.advance(49);
