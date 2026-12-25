@@ -4,6 +4,11 @@
   sc.py plan                       GITHUB_OUTPUT lines: the commit, the rows and jobs that run, the job matrices, the controls
   sc.py shard WHO N K META WEIGHTS the omp-shell test binaries of shard N of K, one "id<TAB>path" a line
   sc.py ts-small                   the small TypeScript suites, one "unit<TAB>dir<TAB>bound<TAB>args" a line
+  sc.py ts-native                  the native and integration TypeScript suites, in the same form
+  sc.py ts-drift TREE              the ts-native row's unit TS_DRIFT_UNIT (JSON): each suite a pinned mode of TREE's
+                                           scripts/ci-test-ts.ts runs (its own --dry-run) that no row runs, and each file
+                                           of TREE's CI surface that differs from ts-drift-pin.json
+  sc.py ts-drift-pin TREE [MODE...] writes ts-drift-pin.json from TREE's CI surface, with MODEs or the pin's own
   sc.py libtest LOG EXIT SECS ROW UNIT WHO   one libtest binary's result (JSON on stdout)
   sc.py nextest JUNIT EXIT SECS ROW UNIT WHO one nextest run's result
   sc.py gv-control LOG EXIT SECS ROW UNIT WHO the map-limit control: gv-libtest, UNKNOWN unless each ORPHAN_CONTROL_TESTS test ran
@@ -30,8 +35,8 @@
   sc.py selftest                           the counters and the summary against hand-made inputs
   sc.py docs UNIT STREAM LOG EXIT SECS     `cargo doc --message-format=json -p omp-shell`: each broken intra-doc link (docs.sh)
   sc.py changelog LOG EXIT SECS FILES DIFF WRITE_EXIT  `fix-changelogs.ts --check`: each CHANGELOG it would rewrite (changelog.sh)
-  sc.py plant WHAT TREE                    the docs, changelog, rustfmt, membench, builtins-lint or bazel-lock row's control: puts its
-                                           planted fault in TREE
+  sc.py plant WHAT TREE                    the docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, ts-small or
+                                           ts-native row's control: puts its planted fault in TREE
   sc.py rustfmt-workspaces                 the manifests of the cargo workspaces the rustfmt row checks, one a line
   sc.py rustfmt UNIT LOG EXIT SECS TREE [BASE_LOG BASE_EXIT BASE_TREE BASE_SHA FORK_DIFF]
                                            one workspace's `cargo fmt --all --check -v -- -v`, each place sorted by the same
@@ -96,12 +101,15 @@ step whose job did not run reads NOT RUN, which is no gap.
 """
 
 import fnmatch
+import glob
 import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -112,12 +120,50 @@ SET_WHO = ("runner", "root")
 WORKSPACE_PARTS = 2
 CODING_AGENT_SHARDS = 10
 # The small TypeScript suites, run one after another in one job (ts.sh small reads this):
-# (unit, directory in the tree, bound in seconds, `bun test` arguments).
+# (unit, directory in the tree, bound in seconds, `bun test` arguments). From omptype on they are
+# the rest of upstream's ci.yml test_workspace, each run as that job runs it: a package as its
+# scripts/ci-test-ts.ts runs one, `bun test` in its directory at the width it asks for (TS_NATIVE
+# says why), and the one file the job's own step runs from the root.
 TS_SMALL = (
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
+    # From here, and in TS_NATIVE: ten times the first measured run (CI run 51751894150), 300 s or more, in minutes.
+    ("omptype", "packages/omptype", 300, ["--parallel=8"]),
+    ("catalog", "packages/catalog", 300, ["--parallel=8"]),
+    ("ai", "packages/ai", 420, ["--parallel=8"]),
+    ("snapcompact", "packages/snapcompact", 300, ["--parallel=8"]),
+    ("agent", "packages/agent", 1260, ["--parallel=8"]),
+    ("stats", "packages/stats", 300, ["--parallel=8"]),
+    ("metaharness", "packages/metaharness", 300, ["--parallel=8"]),
+    ("test-preload", ".", 300, ["scripts/test-preload.test.ts"]),
 )
+# The native and integration TypeScript suites, upstream's ci.yml test_ts_native, in the same form
+# and run as its scripts/ci-test-ts.ts runs them (ts.sh native reads this); the project tool's test
+# runs from the root with .omp/tools' own install (the job's step). Each width is the one upstream's
+# runner asks for, since sami runs one suite at a time and that runner's budget (budgetedParallel,
+# applyChunkBudget) grants a lone process the width it asks for; its CI's pool of 4 at a time is not
+# what these rows run.
+TS_NATIVE = (
+    ("tui", "packages/tui", 300, ["--parallel=4"]),
+    ("collab-web", "packages/collab-web", 300, ["--parallel=4"]),
+    ("typescript-edit-benchmark", "packages/typescript-edit-benchmark", 300, ["--parallel=4"]),
+    (".omp/tests", ".", 300, ["--parallel=1", "./.omp/tests/tui.test.ts"]),
+)
+# The ts-native row's other unit (sc.py ts-drift): each suite upstream's runner (TS_RUNNER) runs must
+# be one a row runs, so that a suite a rebase brings is not left unrun. What a mode of the runner runs
+# is read from its own --dry-run in the tree, with the pool width upstream's jobs give it
+# (TS_RUNNER_ENV), and never from its source; the modes, and the rest of CI that decides which tests
+# run, are what TS_DRIFT_PIN records (sc.py ts-drift-pin), read from the tool's checkout: the tree's
+# own copy, at TS_DRIFT_PIN_PATH, is no part of the surface it records.
+TS_DRIFT_UNIT = "upstream's TS lists"
+TS_RUNNER = "scripts/ci-test-ts.ts"
+TS_RUNNER_ENV = {"OMP_TEST_CONCURRENCY": "4"}
+TS_DRIFT_PIN_PATH = ".github/sami-checks/ts-drift-pin.json"
+TS_DRIFT_PIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.path.basename(TS_DRIFT_PIN_PATH))
+# The files `bun test` finds by name (https://bun.com/docs/test/discovery): `*.test.*`, `*_test.*`,
+# `*.spec.*` and `*_spec.*`, each in js, jsx, ts, tsx, mjs, cjs, mts or cts.
+BUN_TEST_FILE = re.compile(r"(\.test|_test|\.spec|_spec)\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$")
 PI_SHELL = "omp-shell"
 # The gVisor rows (sami-checks-gvisor.yml): the omp-shell set, one libtest process per binary, over
 # GV_SET_SHARDS shards (its run of the lib binary is also the one-process lib row), and omp-builtins
@@ -189,6 +235,7 @@ ROWS = (
     ("omp-builtins, nextest default profile", "builtins"),
     ("workspace, nextest (not omp-shell, omp-builtins)", "workspace"),
     ("TypeScript suites", "ts-small"),
+    ("TypeScript native and integration suites (upstream test_ts_native), and upstream's TypeScript lists", "ts-native"),
     ("coding-agent --isolate", "ts-ca"),
     ("check:ts", "checkts"),
     ("macOS: omp-shell, platform checks", "macos"),
@@ -251,7 +298,7 @@ SEED_CONTROL_EVERY = 5
 # The rows whose results hold their passing tests' output (libtest logs, JUnit reports), which the
 # skip prints row's run-time unit reads (sc.py skip-lines, passing_outputs). The gVisor set shards
 # also hold the gVisor lib and map-limit rows' logs.
-TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-ca", "gv-set-uid1000",
+TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "gv-set-uid1000",
                     "gv-set-root", "gv-builtins-uid1000", "gv-builtins-root")
 
 
@@ -284,7 +331,7 @@ def all_job_names():
     names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()]
     # macos-bash is no job: it skips the macOS legs' Homebrew bash install (the platform checks'
     # skip_bash_install), whose check must then stop the legs, so the macOS row reads UNKNOWN.
-    names += ["ts-small", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
+    names += ["ts-small", "ts-native", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
     names += [m["name"] for m in gvisor_matrix()]
     names += ["docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock"]
     return names
@@ -312,6 +359,7 @@ def row_work():
         "builtins": entries("builtins", builtins_matrix()),
         "workspace": entries("workspace", workspace_matrix()),
         "ts-small": one("ts-small"),
+        "ts-native": one("ts-native"),
         "ts-ca": entries("ts-ca", ts_matrix()),
         "checkts": one("checkts"),
         "clippy": one("clippy"),
@@ -471,8 +519,8 @@ def cmd_plan():
         print(f"{k}={v}")
 
 
-def cmd_ts_small():
-    for unit, d, bound, args in TS_SMALL:
+def cmd_ts_units(units):
+    for unit, d, bound, args in units:
         print("\t".join([unit, d, str(bound)] + args))
 
 
@@ -1464,6 +1512,9 @@ def expected_units(build_dir):
             exp.append(("workspace", f"part {p}/{WORKSPACE_PARTS}", who))
     for unit, _, _, _ in TS_SMALL:
         exp.append(("ts-small", unit, "runner"))
+    for unit, _, _, _ in TS_NATIVE:
+        exp.append(("ts-native", unit, "runner"))
+    exp.append(("ts-native", TS_DRIFT_UNIT, "runner"))
     for s in range(1, CODING_AGENT_SHARDS + 1):
         exp.append(("ts-ca", f"shard {s}/{CODING_AGENT_SHARDS}", "runner"))
     exp.append(("checkts", "check:ts", "runner"))
@@ -4891,9 +4942,9 @@ def selftest():
                 else:
                     os.environ[k] = v
 
-    # The docs, changelog, rustfmt, membench and builtins-lint rows. The plan takes `plant` as one of them or nothing.
+    # The rows with a control (PLANTS). The plan takes `plant` as one of them or nothing.
     for plant_in, ok in (("", True), ("docs", True), ("changelog", True), ("rustfmt", True), ("membench", True), ("builtins-lint", True),
-                         ("bazel-lock", True),
+                         ("bazel-lock", True), ("ts-small", True), ("ts-native", True),
                          ("both", False)):
         r = plan_out(plant=plant_in)
         check(f"plan with plant={plant_in!r}", isinstance(r, dict) and r.get("plant") == plant_in, ok)
@@ -4944,6 +4995,7 @@ def selftest():
     for rows, want_rows, want_jobs in (
             ("docs,changelog", "docs,changelog", ["docs", "changelog"]),
             ("ts-ca", "ts-ca", ["natives", "ts-ca"]),
+            ("ts-native", "ts-native", ["natives", "ts-native"]),
             ("set-root", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("lib4", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("rust_test", "rust_test", ["build", "natives", "seed-linux", "rust-test", "rust-test-drift",
@@ -4951,9 +5003,9 @@ def selftest():
             ("rust_test_macos", "rust_test_macos", ["build", "seed-macos", "rust-test-macos"]),
             ("gv-orphan-root", "gv-set-uid1000,gv-set-root,gv-lib4-uid1000,gv-lib4-root,gv-orphan-uid1000,gv-orphan-root",
              ["tools", "build", "gvisor"]),
-            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-ca,skipforms," + ",".join(
+            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-native,ts-ca,skipforms," + ",".join(
                 k for k in ROW_KEYS if k.startswith("gv-")),
-             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-ca", "gvisor", "skip-forms"]),
+             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "gvisor", "skip-forms"]),
             ("windows", "windows", ["platforms"]),
             ("rustfmt", "rustfmt", ["rustfmt"]),
             ("membench", "membench", ["membench"]),
@@ -4975,13 +5027,16 @@ def selftest():
     for rows, silent, plant, ok in (("changelog", "", "docs", False), ("docs", "", "docs", True),
                                     ("docs", "set-root-2", "", False), ("set-root", "set-root-2", "", True),
                                     ("windows", "macos-bash", "", False), ("macos", "macos-bash", "", True),
-                                    ("docs", "platforms", "", False), ("windows", "platforms", "", True)):
+                                    ("docs", "platforms", "", False), ("windows", "platforms", "", True),
+                                    ("ts-small", "", "ts-native", False), ("ts-native", "", "ts-native", True),
+                                    ("ts-native", "", "ts-small", False), ("ts-small", "", "ts-small", True)):
         r = plan_out(rows=rows, silent=silent, plant=plant)
         check(f"plan: rows={rows} with silent={silent!r} plant={plant!r}",
               (r.get("silent"), r.get("plant")) if isinstance(r, dict) else "does not run" in r and repr(silent or plant) in r,
               (silent, plant) if ok else True)
-    check("docs, changelog, rustfmt, membench, builtins-lint and bazel-lock are job names silent takes",
-          {"docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock"} <= set(all_job_names()), True)
+    check("docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, ts-small and ts-native are job names silent takes",
+          {"docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock", "ts-small", "ts-native"} <= set(all_job_names()),
+          True)
     # Each plant lands where the job's tool reads it.
     ptree = os.path.join(d, "ptree")
     for what, body in (("docs", "//! omp-shell\n#![allow(x)]\nmod a;\npub mod bash;\npub mod b;\n"),
@@ -5030,6 +5085,605 @@ def selftest():
         cmd_plant("bazel-lock", ptree)
     check("the bazel-lock plant", (open(p).read(), buf.getvalue()),
           (f"[workspace]\nmembers = []\n{PLANTS['bazel-lock'][1]}\n", f"PLANT bazel-lock: Cargo.toml:3: {PLANTS['bazel-lock'][1]}\n"))
+    # The ts-native row's drift unit (sc.py ts-drift) on a hand-made tree pinned by sc.py ts-drift-pin,
+    # with its runner's --dry-run output given by hand for each pinned mode (the selftest runs no bun).
+    # The tree as pinned, its sites reviewed, reads PASS. A file or a field the pin records that changed,
+    # a new one or a gone one, and a site no one has reviewed, reads UNKNOWN naming it, however the
+    # change would reach a test; a change it does not record (a dependency, key order, a bunfig.toml's
+    # other sections, a file nothing followed names, what the fork's own files name, what a product file
+    # imports, the tree's own copy of the pin) is none. A suite a dry run lists that no row runs is a
+    # failure naming it, which outranks UNKNOWN; a dry run it cannot read whole is UNKNOWN.
+    def dry(*commands):
+        """A --dry-run's output: each (label, argv) as the runner's printCommandHeader prints it."""
+        return "".join(f"\n==> {label}\n$ {argv}\n" for label, argv in commands)
+
+    def package_run(p, width):
+        return p, f"bun test --only-failures --parallel={width} --timeout=120000"
+
+    ws_out = dry(*(package_run(f"packages/{p}", 2) for p in ("omptype", "utils", "catalog", "ai", "snapcompact", "agent",
+                                                             "mnemopi", "stats", "metaharness")))
+    native_out = dry(*(package_run(f"packages/{p}", 1) for p in ("natives", "tui", "collab-web", "typescript-edit-benchmark")),
+                     (".omp/tests (project-local TUI debug tool)",
+                      "bun test --only-failures ./.omp/tests/tui.test.ts --parallel=1 --timeout=120000"))
+    base_runs = {
+        "workspace": (0, ws_out, ""),
+        "native": (0, native_out, ""),
+        "coding-agent-native": (0, dry(
+            ("packages/coding-agent (native/tooling/browser/unit bucket; 3 files; parallel=1 chunk 1/2; 2 files)",
+             "bun test --only-failures test/a.test.ts 'test/b c.test.ts' --parallel=1 --timeout=120000"),
+            ("packages/coding-agent (native/tooling/browser/unit bucket; 3 files; parallel=1 chunk 2/2; 1 files)",
+             "bun test --only-failures test/tools/d.test.ts --parallel=1 --timeout=120000")), ""),
+    }
+
+    def pj(**fields):
+        return json.dumps(fields, indent=2) + "\n"
+
+    root_pj = {"name": "root", "workspaces": ["packages/*"],
+               "scripts": {"check": "npm run lint", "lint": "oxlint .", "check:ts": "bun run gen:prompts",
+                           "gen:prompts": "bun scripts/gen-prompts.ts", "build": "tsc -b",
+                           "smoke": "bun packages/a/src/cli.ts --version",
+                           "ci:test:ts:workspace": f"bun {TS_RUNNER} workspace", "ci:test:ts:native": f"bun {TS_RUNNER} native"},
+               "devDependencies": {"oxlint": "1.0.0"}}
+    a_pj = {"name": "@x/a", "exports": {".": "./src/index.ts", "./*": {"types": "./src/*.d.ts", "import": "./src/*.ts"}},
+            "scripts": {"test": "bun test", "gen": "bun scripts/gen.ts --out=dist/x.json", "prep": "bash ./tools/y.sh",
+                        "bench": "bun bench/run.ts"},
+            "dependencies": {"left-pad": "1.0.0"}}
+    a_bunfig = '[test]\npreload = ["../../scripts/test-preload.ts"]\n\n[install]\nexact = true\n'
+    ci_yml = "\n".join([
+        "jobs:", "  check:", "    steps:", "      - run: bun run check", "      - run: bun run check:ts",
+        "      - run: bash tools/ci-extra.sh", "      - run: bash scripts/ci.sh", "      - uses: ./tools/act",
+        "      - run: bash ./run.sh", "        working-directory: packages/a", "  test_workspace:", "    steps:",
+        "      - uses: ./.github/actions/setup", "      - run: |", "          bun run ci:test:ts:workspace",
+        "          bun test scripts/test-preload.test.ts", "  test_ts_native:", "    steps:",
+        "      - run: bun install --cwd .omp/tools --frozen-lockfile", "      - run: bun run ci:test:ts:native",
+        "      - run: |", '          "$BINARY" --version', ""])
+    ci_sh = "\n".join([
+        "#!/bin/bash", "source tools/lib.sh", 'arr+=("$x")', "awk '", '{ print $1 }; "$x"', "' list.txt", "cat <<'EOF'",
+        '"$y" run', "EOF", '[[ -n "$K" && "$K" != x ]]', '((${#arr[@]} > 0)) || exit 1',
+        'while read -r f; do :; done < <(find "$D" -name x)', 'bash "$TOOLS/extra.sh"', ""])
+    gen_ts = ('import { helper } from "./helper";\nimport { product } from "../src/product";\n'
+              'import data from "./gen.generated.json";\nexport const gen = [helper, product, data];\n')
+    # A followed root helper's process calls: a commented import and a local `spawn` are none, a ${...} that
+    # is no command word or script and an inline -e are no site, and the last line is one.
+    ci_ts = "\n".join([
+        'import { $ } from "bun";', 'import * as cp from "node:child_process";',
+        'import { execFileSync as run } from "child_process";', 'const { spawnSync } = require("node:child_process");',
+        '// import { spawn } from "node:child_process";', "const spawn = (x: string) => x;", "spawn(name);",
+        'Bun.spawnSync(["bun", "packages/a/scripts/extra.ts"], { stdio: "inherit" });',
+        "await Bun.$`bun packages/a/scripts/shelled.ts`;", 'run("bun", ["packages/a/scripts/execd.ts"]);',
+        'cp.fork("packages/a/scripts/forked.ts", [ref]);', 'spawnSync("bash", ["packages/a/scripts/req.sh"]);',
+        'Bun.spawn({ cmd: ["bun", "packages/a/scripts/obj.ts"], cwd });', 'cp.execSync("bash packages/a/scripts/cmd.sh");',
+        'Bun.spawnSync(["bun", "packages/a/src/cli.ts"]);', "await $`git log ${ref}`.quiet();",
+        'Bun.spawnSync(["git", "status", ref, `--format=${f}`]);', 'Bun.spawnSync(["bun", "-e", code]);',
+        'Bun.spawnSync(["bun", "--preload", "./packages/a/scripts/preload.ts", "-e", "console.log(1)"]);',
+        'Bun.spawnSync(["grep", "-r", pattern, "."]);',
+        "await $`${tool} --version`;", ""])
+    extra_ts = 'import { lib } from "./extra-lib";\nexport const extra = lib;\n'
+    run_ts = 'Bun.spawnSync(["bun", "./near.ts"]);\n'
+    base_tree = {
+        ".github/workflows/ci.yml": ci_yml,
+        ".github/workflows/release.yml": "jobs:\n  release:\n    steps:\n      - run: bun scripts/release.ts\n",
+        ".github/workflows/sami-checks.yml": "jobs:\n  ours:\n    steps:\n      - run: bash tools/ours.sh\n",
+        ".github/sami-checks/gate.sh": '"$tool" run\n',
+        ".github/actions/setup/action.yml": ("runs:\n  using: composite\n  steps:\n    - run: bun install --frozen-lockfile\n"
+                                             "      shell: bash\n"),
+        TS_DRIFT_PIN_PATH: "{}\n",
+        "package.json": pj(**root_pj),
+        "packages/a/package.json": pj(**a_pj),
+        "packages/a/bunfig.toml": a_bunfig,
+        "packages/a/scripts/gen.ts": gen_ts,
+        "packages/a/scripts/helper.ts": 'import { deep } from "./deep";\nexport const helper = deep;\n',
+        "packages/a/scripts/deep.ts": "export const deep = 1;\n",
+        "packages/a/src/product.ts": 'import { below } from "./below";\nexport const product = below;\n',
+        "packages/a/src/below.ts": "export const below = 1;\n",
+        "packages/a/src/cli.ts": 'import { below } from "./below";\nconsole.log(below);\n',
+        "packages/a/src/util.ts": "export const util = 1;\n",
+        "packages/a/src/other.ts": "export const other = 1;\n",
+        "packages/a/bench/run.ts": run_ts,
+        "packages/a/bench/near.ts": "export {};\n",
+        "packages/a/scripts/extra.ts": extra_ts,
+        "packages/a/scripts/extra-lib.ts": "export const lib = 1;\n",
+        "packages/a/scripts/shelled.ts": "export {};\n",
+        "packages/a/scripts/execd.ts": "export {};\n",
+        "packages/a/scripts/forked.ts": "export {};\n",
+        "packages/a/scripts/obj.ts": "export {};\n",
+        "packages/a/scripts/req.sh": "echo req\n",
+        "packages/a/scripts/cmd.sh": "echo cmd\n",
+        "packages/a/scripts/preload.ts": "export {};\n",
+        "packages/a/tools/y.sh": "echo prep\n",
+        "packages/a/run.sh": "echo run\n",
+        "packages/a/fixtures/app/package.json": pj(name="app", scripts={"start": "node ."}),
+        ".omp/tools/package.json": pj(name="tools", dependencies={"x": "1.0.0"}),
+        TS_RUNNER: ('import { util } from "@x/a/util";\nimport { env } from "./env";\n\n'
+                    'const fastWorkspacePackages = [\n\t"packages/omptype",\n];\n'),
+        "scripts/env.ts": 'import names from "./env-names.json" with { type: "json" };\nexport const env = names;\n',
+        "scripts/env-names.json": "{}\n",
+        "scripts/gen-prompts.ts": ('/**\n * import { x } from "./gone";\n */\nconst s = "import y from \'./gone2\'";\n'
+                                   "export const prompts = [s];\n"),
+        "scripts/release.ts": "console.log('release');\n",
+        "scripts/ci.sh": ci_sh,
+        "scripts/ci.ts": ci_ts,
+        "scripts/native-seed-key.sh": "cat Cargo.lock\n",
+        "Cargo.lock": "# lock\n",
+        "tools/ci-extra.sh": "echo extra\n",
+        "tools/lib.sh": "echo lib\n",
+        "tools/extra.sh": "echo reached\n",
+        "tools/ours.sh": "echo ours\n",
+        "tools/act/action.yml": "runs:\n  using: node20\n  main: index.js\n",
+        "tools/act/index.js": 'const lib = require("./lib.js");\n',
+        "tools/act/lib.js": "module.exports = 1;\n",
+        "node_modules/left-pad/package.json": pj(name="left-pad", scripts={"test": "bun test"}),
+    }
+    # The files a filtered unit (natives, utils, mnemopi: `test`) or ts.sh ca must be seen to run, and the
+    # places of the ts-native plant.
+    base_tree.update({f: "" for f in (
+        "packages/natives/test/a.test.ts", "packages/utils/test/a.test.ts", "packages/mnemopi/test/a.test.ts",
+        "packages/coding-agent/test/a.test.ts", "packages/coding-agent/test/b c.test.ts", "packages/coding-agent/test/tools/d.test.ts",
+        "packages/tui/test/a.test.ts", "packages/collab-web/test/a.test.ts", "packages/typescript-edit-benchmark/test/a.test.ts",
+        ".omp/tests/tui.test.ts")})
+    dtree, pin, dvar = os.path.join(d, "dtree"), os.path.join(d, "ts-drift-pin.json"), os.path.join(d, "dvar")
+    modes = ["coding-agent-native", "native", "workspace"]
+
+    def made(t, changes=None):
+        """The base tree at T with CHANGES ({path: its text, or None to leave it out})."""
+        shutil.rmtree(t, ignore_errors=True)
+        for rel, body in {**base_tree, **(changes or {})}.items():
+            if body is not None:
+                os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
+                open(os.path.join(t, rel), "w").write(body)
+        return t
+
+    def drift(t=dtree, runs=base_runs, pin_path=pin):
+        """ts_drift on T against PIN_PATH, its runner's dry runs RUNS ({mode: (exit, stdout, stderr)}): the
+        result and the modes the runner was run for."""
+        asked = []
+
+        def runner(tree, mode):
+            asked.append(mode)
+            return runs.get(mode, (1, "", f"error: Unknown mode {mode}"))
+
+        return ts_drift(t, runner, pin_path), asked
+
+    def gap(mode, suite):
+        return f"upstream's {TS_RUNNER} {mode} runs {suite}, which no sami-checks row runs"
+
+    def unread_part(r):
+        return r["note"].split("; compared ")[0]
+
+    binary_line = ci_yml.splitlines().index('          "$BINARY" --version') + 1
+    extra_line = ci_sh.splitlines().index('bash "$TOOLS/extra.sh"') + 1
+    tool_line = ci_ts.splitlines().index("await $`${tool} --version`;") + 1
+    made(dtree)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_ts_drift_pin(dtree, modes, pin)
+        stopped = None
+    except SystemExit as e:
+        stopped = str(e.code)
+    first = json.load(open(pin))
+    check("ts-drift-pin: each site on the followed surface is written with no reaches until a person reviews it, and the "
+          "pin stops, naming each",
+          (stopped.split(" (")[0] if stopped else None, [(s["path"], s["line"], s["kind"], s["reaches"]) for s in first["sites"]]),
+          ("::error::4 sites are not reviewed",
+           [(".github/workflows/ci.yml", binary_line, "a command word given only when it runs", None),
+            ("packages/a/scripts/gen.ts", 3, "an import it cannot resolve", None),
+            ("scripts/ci.sh", extra_line, "bash of a path given only when it runs", None),
+            ("scripts/ci.ts", tool_line, "a command word given only when it runs", None)]))
+    # A person reads each site and writes what it reaches, as the real pin's reviews are written.
+    reviews = {".github/workflows/ci.yml": ([], "BINARY is the release binary the job downloaded"),
+               "packages/a/scripts/gen.ts": ([], "gen.generated.json is generated at build time and not committed"),
+               "scripts/ci.sh": (["tools/extra.sh"], "TOOLS is tools/, which the job sets"),
+               "scripts/ci.ts": ([], "tool is git, which the job installs")}
+    for s in first["sites"]:
+        s["reaches"], s["review"] = reviews[s["path"]]
+    json.dump(first, open(pin, "w"))
+    with contextlib.redirect_stdout(io.StringIO()) as buf:
+        cmd_ts_drift_pin(dtree, [], pin)
+    pin_text = open(pin).read()
+    pin_lines = pin_text.splitlines()
+    at = pin_lines.index('  "files": [')
+    rows = [json.loads(line.rstrip(",")) for line in pin_lines[at + 1:-2]]
+    site_rows = [json.loads(line.rstrip(",")) for line in pin_lines[4:at - 1]]
+    check("ts-drift-pin: its comment, its modes, its reviewed sites and one file a line, sorted by path, each naming what "
+          "of it is pinned; what our own files name and what a product file imports is not in it",
+          (pin_lines[:4] + pin_lines[at - 1:at + 1] + pin_lines[-2:], [(s["path"], s["reaches"]) for s in site_rows],
+           {e["path"]: e["pinned"] for e in rows}, [e["path"] for e in rows], buf.getvalue()),
+          (["{", f'  "comment": {json.dumps(TS_PIN_COMMENT)},', f'  "modes": {json.dumps(modes)},', '  "sites": [', "  ],",
+            '  "files": [', "  ]", "}"],
+           [(".github/workflows/ci.yml", []), ("packages/a/scripts/gen.ts", []), ("scripts/ci.sh", ["tools/extra.sh"]),
+            ("scripts/ci.ts", [])],
+           {".github/actions/setup/action.yml": "whole file", ".github/sami-checks/gate.sh": "whole file",
+            ".github/workflows/ci.yml": "whole file", ".github/workflows/release.yml": "whole file",
+            ".github/workflows/sami-checks.yml": "whole file", ".omp/tools/package.json": "no scripts or workspaces",
+            "package.json": "scripts, workspaces",
+            "packages/a/bench/near.ts": "whole file, which packages/a/bench/run.ts runs",
+            "packages/a/bench/run.ts": "whole file, which packages/a/package.json's scripts name",
+            "packages/a/bunfig.toml": "[test]", "packages/a/fixtures/app/package.json": "scripts", "packages/a/package.json": "scripts",
+            "packages/a/run.sh": "whole file, which .github/workflows/ci.yml names",
+            "packages/a/scripts/cmd.sh": "whole file, which scripts/ci.ts runs",
+            "packages/a/scripts/deep.ts": "whole file, which packages/a/scripts/helper.ts imports",
+            "packages/a/scripts/execd.ts": "whole file, which scripts/ci.ts runs",
+            "packages/a/scripts/extra-lib.ts": "whole file, which packages/a/scripts/extra.ts imports",
+            "packages/a/scripts/extra.ts": "whole file, which scripts/ci.ts runs",
+            "packages/a/scripts/forked.ts": "whole file, which scripts/ci.ts runs",
+            "packages/a/scripts/gen.ts": "whole file, which packages/a/package.json's scripts name",
+            "packages/a/scripts/helper.ts": "whole file, which packages/a/scripts/gen.ts imports",
+            "packages/a/scripts/obj.ts": "whole file, which scripts/ci.ts runs",
+            "packages/a/scripts/preload.ts": "whole file, which scripts/ci.ts runs",
+            "packages/a/scripts/req.sh": "whole file, which scripts/ci.ts runs",
+            "packages/a/scripts/shelled.ts": "whole file, which scripts/ci.ts runs",
+            "packages/a/src/cli.ts": "whole file, which package.json's scripts name",
+            "packages/a/src/product.ts": "whole file, which packages/a/scripts/gen.ts imports",
+            "packages/a/src/util.ts": f"whole file, which {TS_RUNNER} imports",
+            "packages/a/tools/y.sh": "whole file, which packages/a/package.json's scripts name",
+            TS_RUNNER: "whole file", "scripts/ci.sh": "whole file", "scripts/ci.ts": "whole file",
+            "scripts/env-names.json": "whole file", "scripts/env.ts": "whole file",
+            "scripts/gen-prompts.ts": "whole file", "scripts/native-seed-key.sh": "whole file", "scripts/release.ts": "whole file",
+            "tools/act/action.yml": "whole file, which .github/workflows/ci.yml uses",
+            "tools/act/index.js": "whole file, which tools/act/action.yml runs",
+            "tools/act/lib.js": "whole file, which tools/act/index.js imports",
+            "tools/ci-extra.sh": "whole file, which .github/workflows/ci.yml names",
+            "tools/extra.sh": f"whole file, which the reviewed site scripts/ci.sh:{extra_line} reaches",
+            "tools/lib.sh": "whole file, which scripts/ci.sh names"},
+           sorted(e["path"] for e in rows), f"PIN {pin}: 43 files, 4 sites; modes {', '.join(modes)}\n"))
+    with contextlib.redirect_stdout(io.StringIO()):
+        cmd_ts_drift_pin(dtree, [], pin)
+    check("ts-drift-pin: with no mode given it keeps the pin's own and each review, and the same tree writes the same pin",
+          open(pin).read(), pin_text)
+    stops = []
+    for t, p, m in ((dtree, os.path.join(d, "no-pin.json"), []), (made(dvar, {"packages/a/package.json": "{"}), pin, modes)):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_ts_drift_pin(t, m, p)
+            stops.append(None)
+        except SystemExit as e:
+            stops.append(str(e.code))
+    check("ts-drift-pin: no mode and no pin, or a surface file it cannot read, stops it, writing nothing, naming why",
+          (stops[0],
+           (stops[1] or "").startswith("::error::the CI surface cannot be pinned: packages/a/package.json: cannot be read as JSON ("),
+           open(pin).read() == pin_text, os.path.exists(os.path.join(d, "no-pin.json"))),
+          ("::error::no runner mode given, and the pin no-pin.json cannot be read (No such file or directory)", True, True, False))
+    r, asked = drift()
+    check("ts-drift: the tree as pinned, its sites reviewed, with dry runs a row runs each suite of, reads PASS, naming what "
+          "it compared, its runner run once for each pinned mode",
+          (r["row"], r["unit"], r["status"], r["failures"], asked, [s for s in (
+              "each suite of the pinned modes is one a sami-checks row runs, and the 43 files and 4 reviewed sites of the CI "
+              "surface are as pinned; ",
+              f"{TS_RUNNER} workspace (9: packages/omptype; ",
+              f"{TS_RUNNER} native (5: packages/natives; packages/tui; packages/collab-web; packages/typescript-edit-benchmark; "
+              ".omp/tests/tui.test.ts)",
+              f"{TS_RUNNER} coding-agent-native (2: packages/coding-agent (filters: test/a.test.ts, test/b c.test.ts); "
+              "packages/coding-agent (filters: test/tools/d.test.ts))") if s not in r["note"]]),
+          ("ts-native", TS_DRIFT_UNIT, "PASS", [], modes, []))
+    for what, changes in (
+            ("a dependency version", {"packages/a/package.json": pj(**{**a_pj, "dependencies": {"left-pad": "2.0.0"}})}),
+            ("a package.json's layout and key order",
+             {"package.json": json.dumps({**dict(reversed(list(root_pj.items()))),
+                                          "scripts": dict(reversed(list(root_pj["scripts"].items())))})}),
+            ("a bunfig.toml's section other than [test]",
+             {"packages/a/bunfig.toml": a_bunfig.replace("exact = true", "exact = false")}),
+            ("a file that nothing followed names or imports", {"packages/a/src/other.ts": "export const other = 2;\n"}),
+            ("a file that a product file a helper imports imports, the stated limit",
+             {"packages/a/src/below.ts": "export const below = 2;\n"}),
+            ("a file that only the fork's own workflow names", {"tools/ours.sh": "bun test ./x.test.ts\n"}),
+            ("a file that only the fork's own script names (Cargo.lock)", {"Cargo.lock": "# lock 2\n"}),
+            ("the tree's own copy of the pin", {TS_DRIFT_PIN_PATH: '{"modes": []}\n'}),
+            ("a package.json under node_modules or .git",
+             {"node_modules/left-pad/package.json": pj(name="left-pad", scripts={"test": "x"}),
+              ".git/x/package.json": pj(scripts={"test": "x"})})):
+        r, _ = drift(made(dvar, changes))
+        check(f"ts-drift: a change the pin does not record ({what}) reads PASS", (r["status"], r["failures"]), ("PASS", []))
+    root_scripts = root_pj["scripts"]
+    new_step = len(ci_yml.splitlines()) + 2
+    planted_ts = 'Bun.spawnSync(["bun", "test", "./sc-planted-failing-test.test.ts"]);\n'
+    planted_sh = "bun test ./sc-planted-failing-test.test.ts\n"
+
+    def changed_callee(callee):
+        return f"{callee} (whole file, which scripts/ci.ts runs) differs from the pin"
+
+    def new_ts_site(kind, line):
+        return (f"scripts/ci.ts (whole file) differs from the pin; scripts/ci.ts:{len(ci_ts.splitlines()) + 1}: {kind} that no "
+                f"one has reviewed: {line}")
+
+    for what, changes, said in (
+            ("the reader's control: a helper a pinned entrypoint imports",
+             {"packages/a/scripts/helper.ts": ('import { deep } from "./deep";\n'
+                                               'Bun.spawnSync(["bun", "test", "./sc-planted-failing-test.test.ts"]);\n')},
+             "packages/a/scripts/helper.ts (whole file, which packages/a/scripts/gen.ts imports) differs from the pin"),
+            ("the reader's control: tools/ci-extra.sh, which only an upstream workflow names",
+             {"tools/ci-extra.sh": "bun test ./sc-planted-failing-test.test.ts\n"},
+             "tools/ci-extra.sh (whole file, which .github/workflows/ci.yml names) differs from the pin"),
+            ("a helper two imports deep", {"packages/a/scripts/deep.ts": "export const deep = 2;\n"},
+             "packages/a/scripts/deep.ts (whole file, which packages/a/scripts/helper.ts imports) differs from the pin"),
+            ("a shell script that a followed script sources", {"tools/lib.sh": "bun test\n"},
+             "tools/lib.sh (whole file, which scripts/ci.sh names) differs from the pin"),
+            ("a product file that a helper imports", {"packages/a/src/product.ts": "export const product = 2;\n"},
+             "packages/a/src/product.ts (whole file, which packages/a/scripts/gen.ts imports) differs from the pin"),
+            ("a file that a reviewed site reaches", {"tools/extra.sh": "bun test\n"},
+             f"tools/extra.sh (whole file, which the reviewed site scripts/ci.sh:{extra_line} reaches) differs from the pin"),
+            ("a reviewed site whose text changed",
+             {"scripts/ci.sh": ci_sh.replace('bash "$TOOLS/extra.sh"', 'bash "$TOOLS/other.sh"')},
+             "scripts/ci.sh (whole file) differs from the pin; tools/extra.sh, which the pin records, is no longer in the tree's "
+             f"CI surface; scripts/ci.sh:{extra_line}: bash of a path given only when it runs that no one has reviewed: "
+             'bash "$TOOLS/other.sh"'),
+            ("an import a followed helper cannot resolve",
+             {"packages/a/scripts/helper.ts": ('import { deep } from "./deep";\nexport const helper = deep;\n'
+                                               'import x from "./missing";\n')},
+             "packages/a/scripts/helper.ts (whole file, which packages/a/scripts/gen.ts imports) differs from the pin; "
+             'packages/a/scripts/helper.ts:3: an import it cannot resolve that no one has reviewed: import x from "./missing";'),
+            ("a new non-literal import() in a followed helper",
+             {"packages/a/scripts/deep.ts": "export const deep = 1;\nawait import(name);\n"},
+             "packages/a/scripts/deep.ts (whole file, which packages/a/scripts/helper.ts imports) differs from the pin; "
+             "packages/a/scripts/deep.ts:2: a dynamic import or require of a computed path that no one has reviewed: "
+             "await import(name);"),
+            ("a new step whose command word is a variable, in an upstream workflow",
+             {".github/workflows/ci.yml": ci_yml + '      - run: |\n          "$X" --flag\n'},
+             ".github/workflows/ci.yml (whole file) differs from the pin; .github/workflows/ci.yml:"
+             f'{new_step}: a command word given only when it runs that no one has reviewed: "$X" --flag'),
+            ("a new `bash \"$X\"` step in an upstream workflow", {".github/workflows/ci.yml": ci_yml + "      - run: bash \"$X\"\n"},
+             ".github/workflows/ci.yml (whole file) differs from the pin; .github/workflows/ci.yml:"
+             f'{new_step - 1}: bash of a path given only when it runs that no one has reviewed: - run: bash "$X"'),
+            ("a new action", {".github/actions/x/action.yml": "runs:\n  using: composite\n"},
+             ".github/actions/x/action.yml (whole file) is new since the pin"),
+            ("a new workflow file", {".github/workflows/new.yml": "jobs: {}\n"},
+             ".github/workflows/new.yml (whole file) is new since the pin"),
+            ("a helper a pinned script runs (gen:prompts, through check:ts) that starts running a test",
+             {"scripts/gen-prompts.ts": 'Bun.spawnSync(["bun", "test", "./sc-planted-failing-test.test.ts"]);\n'},
+             "scripts/gen-prompts.ts (whole file) differs from the pin"),
+            ("a script that `npm run` reaches (lint, through check), and nothing else",
+             {"package.json": pj(**{**root_pj, "scripts": {**root_scripts, "lint": "bun test ./x.test.ts"}})},
+             "package.json (scripts, workspaces) differs from the pin"),
+            ("a script that runs another through a variable ($PM run lint)",
+             {"package.json": pj(**{**root_pj, "scripts": {**root_scripts, "check": "$PM run lint"}})},
+             "package.json (scripts, workspaces) differs from the pin"),
+            ("a script that no test, hook or workflow names",
+             {"package.json": pj(**{**root_pj, "scripts": {**root_scripts, "build": "tsc -b --force"}})},
+             "package.json (scripts, workspaces) differs from the pin"),
+            ("a package's own helper that its script names by path",
+             {"packages/a/bench/run.ts": run_ts + "Bun.spawnSync(['bun', 'test']);\n"},
+             "packages/a/bench/run.ts (whole file, which packages/a/package.json's scripts name) differs from the pin"),
+            ("a file an upstream workflow names in a step's working directory", {"packages/a/run.sh": "bun test\n"},
+             "packages/a/run.sh (whole file, which .github/workflows/ci.yml names) differs from the pin"),
+            ("a file a local action runs, and what it requires", {"tools/act/lib.js": "module.exports = 2;\n"},
+             "tools/act/lib.js (whole file, which tools/act/index.js imports) differs from the pin"),
+            ("a new scripts/x.sh", {"scripts/x.sh": "bun test\n"}, "scripts/x.sh (whole file) is new since the pin"),
+            ("a changed [test] root in a bunfig.toml",
+             {"packages/a/bunfig.toml": a_bunfig.replace("[test]\n", '[test]\nroot = "src"\n')},
+             "packages/a/bunfig.toml ([test]) differs from the pin"),
+            ("a new nested package.json", {"packages/a/fixtures/b/package.json": pj(name="b")},
+             "packages/a/fixtures/b/package.json (no scripts or workspaces) is new since the pin"),
+            ("a new hook in a hidden package.json (.omp/tools, which test_ts_native installs)",
+             {".omp/tools/package.json": pj(name="tools", dependencies={"x": "1.0.0"}, scripts={"postinstall": "bun test"})},
+             ".omp/tools/package.json (scripts) differs from the pin"),
+            ("a pinned file that is gone", {".github/workflows/release.yml": None},
+             ".github/workflows/release.yml, which the pin records, is no longer in the tree's CI surface"),
+            ("an import of the runner it cannot resolve", {TS_RUNNER: base_tree[TS_RUNNER] + 'import { gone } from "./gone";\n'},
+             f"{TS_RUNNER} (whole file) differs from the pin; {TS_RUNNER}:7: an import it cannot resolve that no one has reviewed: "
+             'import { gone } from "./gone";'),
+            ("a new pwsh step that calls a computed path, in an upstream workflow",
+             {".github/workflows/ci.yml": ci_yml + "      - shell: pwsh\n        run: |\n          & $env:X --version\n"},
+             ".github/workflows/ci.yml (whole file) differs from the pin; .github/workflows/ci.yml:"
+             f"{new_step + 1}: a pwsh call of a path given only when it runs that no one has reviewed: & $env:X --version"),
+            ("a run of a computed path inside a quoted $(...) in a followed script", {"scripts/ci.sh": ci_sh + 'v="$(bash "$S")"\n'},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f'{len(ci_sh.splitlines()) + 1}: bash of a path given only when it runs that no one has reviewed: v="$(bash "$S")"'),
+            ("the reader's control: the callee of a followed helper's Bun.spawnSync argv",
+             {"packages/a/scripts/extra.ts": extra_ts + planted_ts}, changed_callee("packages/a/scripts/extra.ts")),
+            ("the reader's control: the callee of a followed helper's Bun.$ template",
+             {"packages/a/scripts/shelled.ts": planted_ts}, changed_callee("packages/a/scripts/shelled.ts")),
+            ("the callee of a node:child_process execFileSync's literal helper path",
+             {"packages/a/scripts/execd.ts": planted_ts}, changed_callee("packages/a/scripts/execd.ts")),
+            ("the module a namespace import's fork runs", {"packages/a/scripts/forked.ts": planted_ts},
+             changed_callee("packages/a/scripts/forked.ts")),
+            ("the script a required spawnSync runs", {"packages/a/scripts/req.sh": planted_sh},
+             changed_callee("packages/a/scripts/req.sh")),
+            ("the script a Bun.spawn {cmd} runs", {"packages/a/scripts/obj.ts": planted_ts},
+             changed_callee("packages/a/scripts/obj.ts")),
+            ("the script an execSync command line runs", {"packages/a/scripts/cmd.sh": planted_sh},
+             changed_callee("packages/a/scripts/cmd.sh")),
+            ("a callee named relative to its caller's directory", {"packages/a/bench/near.ts": planted_ts},
+             "packages/a/bench/near.ts (whole file, which packages/a/bench/run.ts runs) differs from the pin"),
+            ("a file a process callee imports", {"packages/a/scripts/extra-lib.ts": "export const lib = 2;\n"},
+             "packages/a/scripts/extra-lib.ts (whole file, which packages/a/scripts/extra.ts imports) differs from the pin"),
+            ("a new non-literal spawn argument", {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun", script]);\n'},
+             new_ts_site("bun of a path given only when it runs", 'Bun.spawnSync(["bun", script]);')),
+            ("a new spawn of a computed argv", {"scripts/ci.ts": ci_ts + "Bun.spawn(command, { cwd });\n"},
+             new_ts_site("a process call of a command given only when it runs", "Bun.spawn(command, { cwd });")),
+            ("a new fork of a computed module", {"scripts/ci.ts": ci_ts + "cp.fork(worker);\n"},
+             new_ts_site("node of a path given only when it runs", "cp.fork(worker);")),
+            ("a new spawn of a script built in a template", {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun", `${root}/x.ts`]);\n'},
+             new_ts_site("bun of a path given only when it runs", 'Bun.spawnSync(["bun", `${root}/x.ts`]);')),
+            ("a new Bun.$ whose command word holds a ${...}", {"scripts/ci.ts": ci_ts + "await Bun.$`${dir}/bin/tool --check`;\n"},
+             new_ts_site("a command word given only when it runs", "await Bun.$`${dir}/bin/tool --check`;")),
+            ("a new execSync of a script built in a template", {"scripts/ci.ts": ci_ts + "cp.execSync(`bash ${script}`);\n"},
+             new_ts_site("bash of a path given only when it runs", "cp.execSync(`bash ${script}`);")),
+            ("the reader's control: the module a followed helper's spawn preloads, its code given inline",
+             {"packages/a/scripts/preload.ts": planted_ts}, changed_callee("packages/a/scripts/preload.ts")),
+            ("a new spawn whose -r module is computed", {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun", "-r", pre, "x.ts"]);\n'},
+             new_ts_site("bun preload of a path given only when it runs", 'Bun.spawnSync(["bun", "-r", pre, "x.ts"]);')),
+            ("a new spawn whose --import= module is built in a template",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun", `--import=${pre}`, "-e", code]);\n'},
+             new_ts_site("bun preload of a path given only when it runs", 'Bun.spawnSync(["bun", `--import=${pre}`, "-e", code]);')),
+            ("a run of a computed --require module in a followed script", {"scripts/ci.sh": ci_sh + "bun --require \"$PRE\" -e 'x'\n"},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f"{len(ci_sh.splitlines()) + 1}: bun preload of a path given only when it runs that no one has reviewed: "
+             "bun --require \"$PRE\" -e 'x'")):
+        r, _ = drift(made(dvar, changes))
+        check(f"ts-drift: {what} reads UNKNOWN naming it", (r["status"], r["failures"], unread_part(r)),
+              ("UNKNOWN", [], f"not read: {said}"))
+    r, _ = drift(made(dvar, {"packages/a/fixtures/app/package.json": "{"}))
+    check("ts-drift: a package.json it cannot read reads UNKNOWN naming it",
+          (r["status"], unread_part(r).startswith("not read: packages/a/fixtures/app/package.json: cannot be read as JSON (")),
+          ("UNKNOWN", True))
+    r, asked = drift(pin_path=os.path.join(d, "no-pin.json"))
+    check("ts-drift: no pin reads UNKNOWN naming it, and runs no dry run", (r["status"], r["note"], asked),
+          ("UNKNOWN", "not read: the pin no-pin.json cannot be read (No such file or directory); nothing compared", []))
+    open(os.path.join(d, "bad-pin.json"), "w").write('{"modes": [], "files": []}\n')
+    r, _ = drift(pin_path=os.path.join(d, "bad-pin.json"))
+    check("ts-drift: a pin with no mode reads UNKNOWN naming it", (r["status"], r["note"]),
+          ("UNKNOWN", "not read: the pin bad-pin.json holds no runner modes, files and sites it can read; nothing compared"))
+    planted = made(os.path.join(d, "dplant"))
+    with contextlib.redirect_stdout(io.StringIO()):
+        cmd_plant("ts-native", planted)
+    planted_drift, _ = drift(planted, dict(base_runs, workspace=(0, dry(package_run(TS_PLANT_PACKAGE, 2)) + ws_out, "")))
+    check("ts-drift: the ts-native plant (its package first in the runner's list, which changes the runner too) reads FAIL "
+          "naming the package alone, the runner's change UNKNOWN beside it",
+          (planted_drift["status"], planted_drift["failures"], unread_part(planted_drift)),
+          ("FAIL", [gap("workspace", TS_PLANT_PACKAGE)], f"not read: {TS_RUNNER} (whole file) differs from the pin"))
+    r, _ = drift(runs=dict(base_runs, workspace=(0, ws_out.replace(dry(package_run("packages/utils", 2)), ""), "")))
+    check("ts-drift: a suite the rows run and upstream does not is no failure", (r["status"], r["failures"]), ("PASS", []))
+    moved_native = native_out.replace("$ bun test --only-failures --parallel=1",
+                                      "$ bun test --only-failures --cwd=../nowhere --parallel=1", 2)
+    r, _ = drift(runs=dict(base_runs, native=(0, moved_native, "")))
+    check("ts-drift: a dry run's --cwd= moves its suite, which the label's directory's unit then does not run",
+          (r["status"], r["failures"]), ("FAIL", [gap("native", "packages/nowhere")]))
+    ca_js = dry(("packages/coding-agent (UI/TUI bucket; 1 files; parallel=1; chunk 1/1; 1 files)",
+                 "bun test --only-failures test/x.test.js --parallel=1 --timeout=120000"))
+    for what, changes, runs, want in (
+            ("a coding-agent .test.js under test, which ts.sh ca's find does not run, reads FAIL naming it",
+             {"packages/coding-agent/test/x.test.js": ""}, dict(base_runs, **{"coding-agent-native": (0, ca_js, "")}),
+             [gap("coding-agent-native", "packages/coding-agent/test/x.test.js")]),
+            ("a utils test under src whose path the utils unit's filter `test` does not hold reads FAIL naming it", {},
+             dict(base_runs, workspace=(0, ws_out + dry(("packages/utils", "bun test ./src/a.spec.ts")), "")),
+             [gap("workspace", "packages/utils/src/a.spec.ts")]),
+            ("a utils test under src whose path that filter holds reads PASS", {},
+             dict(base_runs, workspace=(0, ws_out + dry(("packages/utils", "bun test ./src/a.test.ts")), "")), [])):
+        r, _ = drift(made(dvar, changes), runs)
+        check(f"ts-drift: {what}", (r["status"], r["failures"]), ("FAIL" if want else "PASS", want))
+    for what, run, said in (
+            ("a line it cannot place", (0, ws_out + "warning: no timing history\n", ""),
+             "its line 28 is no command header: 'warning: no timing history'"),
+            ("a command whose label names no directory", (0, dry(("rust (cargo nextest; skipped if no Rust changes)",
+                                                                  "bun scripts/run-rs-task.ts test:rs")), ""),
+             "a label that names no directory it knows"),
+            ("a command that is no bun test", (0, dry(("packages/x", "bun scripts/run-rs-task.ts test:rs")), ""), "is no `bun test`"),
+            ("a header with no command", (0, ws_out + "\n==> packages/x\n", ""), "has no command"),
+            ("a flag it does not read", (0, dry(("packages/x", "bun test --only-failures --bail packages")), ""),
+             "the `bun test` flag --bail, which it does not read"),
+            ("a flag that may take the next word", (0, dry(("packages/x", "bun test -t name")), ""),
+             "the `bun test` flag -t, which it does not read"),
+            ("a word the shell expands", (0, dry(("packages/x", "bun test $f")), ""),
+             "`bun test` argument '$f', a word the shell expands"),
+            ("an absolute path", (0, dry(("packages/x", "bun test /tmp/a.test.ts")), ""), "which is absolute"),
+            ("an exit of 1", (1, ws_out, "error: Cannot find package '@oh-my-pi/pi-utils'"),
+             "it ended 1: error: Cannot find package '@oh-my-pi/pi-utils'"),
+            ("no command", (0, "", ""), "it printed no command"),
+            ("a runner that could not be started", (None, "", "[Errno 2] No such file or directory: 'bun'"),
+             "it could not be started: [Errno 2]")):
+        r, _ = drift(runs=dict(base_runs, workspace=run))
+        check(f"ts-drift: a dry run with {what} reads UNKNOWN, naming it",
+              (r["status"], r["failures"], unread_part(r).startswith(f"not read: {TS_RUNNER}'s --dry-run of workspace: "),
+               said in r["note"]), ("UNKNOWN", [], True, True))
+    r, _ = drift(runs=dict(base_runs, native=(1, "", "error: x"), workspace=(0, ws_out + dry(package_run("packages/extra", 2)), "")))
+    check("ts-drift: a suite no row runs outranks a dry run it could not read",
+          (r["status"], r["failures"], unread_part(r)),
+          ("FAIL", [gap("workspace", "packages/extra")], f"not read: {TS_RUNNER}'s --dry-run of native: it ended 1: error: x"))
+    check("ts-drift: a unit whose arguments it cannot model makes the rows unreadable",
+          (ts_unit_selectors([("odd", "packages/odd", 1, ["--bail"])])[1],
+           ts_unit_selectors([("mix", ".", 1, ["./a.test.ts", "b"])])[1]),
+          ("the unit odd: the `bun test` flag --bail, which it does not read",
+           "the unit mix: `bun test` with both paths and filters, whose mix it does not model"))
+    # The runner's own invocation (ts_runner_output), with a stand-in for bun on PATH that prints its
+    # directory, its arguments and its pool width; and with no bun there at all.
+    fake_bin = os.path.join(d, "fake-bin")
+    os.makedirs(fake_bin)
+    open(os.path.join(fake_bin, "bun"), "w").write(
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$(pwd -P)\" \"$*\" \"$OMP_TEST_CONCURRENCY\"\nexit 3\n")
+    os.chmod(os.path.join(fake_bin, "bun"), 0o755)
+    kept_path = os.environ.get("PATH", "")
+    try:
+        os.environ["PATH"] = fake_bin + os.pathsep + kept_path
+        ran = ts_runner_output(dtree, "workspace")
+        os.environ["PATH"] = os.path.join(d, "no-bin")
+        not_ran = ts_runner_output(dtree, "workspace")
+    finally:
+        os.environ["PATH"] = kept_path
+    check("ts-drift: the runner runs as `bun scripts/ci-test-ts.ts MODE --dry-run` in the tree with a pool of 4; no bun reads UNKNOWN",
+          (ran, not_ran[0], ts_runner_suites(*not_ran)[1].startswith("it could not be started: ")),
+          ((3, f"{os.path.realpath(dtree)}|{TS_RUNNER} workspace --dry-run|4\n", ""), None, True))
+    exp_ts = [(row, unit) for row, unit, _ in expected_units(build)[0] if row in ("ts-small", "ts-native")]
+    check("expected_units: the TypeScript rows' units, upstream's test_workspace and test_ts_native suites and the drift unit",
+          ([u for row, u in exp_ts if row == "ts-small"], [u for row, u in exp_ts if row == "ts-native"]),
+          (["natives", "utils", "mnemopi", "omptype", "catalog", "ai", "snapcompact", "agent", "stats", "metaharness", "test-preload"],
+           ["tui", "collab-web", "typescript-edit-benchmark", ".omp/tests", "upstream's TS lists"]))
+
+    # The TypeScript rows' plants, on a hand-made tree with each unit's place: in each bun unit of the
+    # row, one failing test holding the needle where the unit's own arguments find it, every other file
+    # as it was; for ts-native also the extra package, first in the runner's list (the dry run that then
+    # prints it is the drift case above).
+    def finds(d0, args, path):
+        """Whether `bun test ARGS` run in D0 runs the test file PATH (both relative to the tree): a file
+        under an argument that is no flag, or any under D0 when there is none."""
+        rel = os.path.relpath(path, d0)
+        pos = [os.path.normpath(a) for a in args if not a.startswith("-")]
+        return (not rel.startswith("..") and bool(BUN_TEST_FILE.search(rel))
+                and (not pos or any(rel == q or rel.startswith(q + "/") for q in pos)))
+
+    runner_ts = "// The fast packages.\nconst fastWorkspacePackages = [\n\t\"packages/omptype\",\n];\n"
+
+    def ts_tree(name):
+        """A tree with each TypeScript unit's test file or directory, and a runner with its list."""
+        t = os.path.join(d, name)
+        for _, d0, _, args in TS_SMALL + TS_NATIVE:
+            files = [a for a in args if BUN_TEST_FILE.search(a)]
+            for f in files:
+                p = os.path.join(t, d0, f)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                open(p, "w").write('import { test } from "bun:test";\n\ntest("its own", () => {});\n')
+            if not files:
+                os.makedirs(os.path.join(t, d0, *[a for a in args if not a.startswith("-")]), exist_ok=True)
+        os.makedirs(os.path.join(t, os.path.dirname(TS_RUNNER)), exist_ok=True)
+        open(os.path.join(t, TS_RUNNER), "w").write(runner_ts)
+        return t
+
+    def tree_files(t):
+        return {os.path.relpath(os.path.join(dp, f), t): open(os.path.join(dp, f)).read() for dp, _, fs in os.walk(t) for f in fs}
+
+    for row, units in (("ts-small", TS_SMALL), ("ts-native", TS_NATIVE)):
+        t = ts_tree(f"plant-{row}")
+        before = tree_files(t)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            cmd_plant(row, t)
+        after = tree_files(t)
+        changed = sorted(p for p in after if after[p] != before.get(p))
+        planted = [p for p in changed if p != TS_RUNNER]
+        found = {u: [p for p in planted if finds(d0, args, p)] for u, d0, _, args in units}
+        check(f"the {row} plant: each unit's arguments find one planted test, and each planted test is a unit's",
+              ({u: len(v) for u, v in found.items()}, sorted(p for v in found.values() for p in v) == planted),
+              ({u: 1 for u, *_ in units}, True))
+        check(f"the {row} plant: a test file a unit names keeps its text, the planted test after it; a new file holds that "
+              "test alone; the test's name holds the needle the summary reads",
+              ([p for p in planted if after[p] != (before[p] + f"\n{TS_PLANT_IMPORT}\n{TS_PLANT_TEST}\n" if p in before
+                                                     else f"{TS_PLANT_IMPORT}\n\n{TS_PLANT_TEST}\n")],
+               PLANTS[row][2] in TS_PLANT_TEST.split('"')[1], buf.getvalue().count(f"PLANT {row}: ")),
+              ([], True, len(units) + (row == "ts-native")))
+        if row == "ts-small":
+            check("the ts-small plant leaves upstream's runner as it was", TS_RUNNER in changed, False)
+        else:
+            check("the ts-native plant: its package first in the runner's list",
+                  (after[TS_RUNNER], f"PLANT ts-native: {TS_DRIFT_UNIT}: {TS_RUNNER}:3: \"{TS_PLANT_PACKAGE}\"," in buf.getvalue()),
+                  (runner_ts.replace("= [\n", f"= [\n\t\"{TS_PLANT_PACKAGE}\",\n", 1), True))
+    t = ts_tree("plant-gone")
+    shutil.rmtree(os.path.join(t, TS_NATIVE[0][1]))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_plant("ts-native", t)
+        stopped_plant = None
+    except SystemExit as e:
+        stopped_plant = str(e.code)
+    check("the ts-native plant with a unit's directory missing stops the job, naming it", stopped_plant,
+          f"::error::{TS_NATIVE[0][1]}, where the ts-native unit {TS_NATIVE[0][0]} looks for tests, is not in the tree: no place "
+          "for its plant")
+    t = ts_tree("plant-no-list")
+    open(os.path.join(t, TS_RUNNER), "w").write("const otherPackages = [];\n")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_plant("ts-native", t)
+        stopped_plant = None
+    except SystemExit as e:
+        stopped_plant = str(e.code)
+    check("the ts-native plant with no list in the runner stops the job, naming it", stopped_plant,
+          f"::error::{TS_RUNNER} has no array {TS_PLANT_LIST} for the ts-native plant")
     # A unified diff's first change in each file; a removed line that starts `-- ` is no header.
     dfile = os.path.join(d, "c.diff")
     open(dfile, "w").write("--- a/p/x.md\n+++ b/p/x.md\n@@ -3,5 +3,3 @@\n ## [Unreleased]\n \n-### Planted\n--- dashes\n"
@@ -5429,6 +6083,30 @@ def selftest():
           (f"**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming `@@//Cargo.toml:`: "
            f"`{BAZEL_LOCK_UNIT}`." in out, rc), (True, 1))
     json.dump(result("bazel-lock", BAZEL_LOCK_UNIT, "runner", "PASS", "0", 1, 19), open(os.path.join(res2, blk), "w"))
+    # The ts-native row's control: each of its units must read FAIL naming the needle, the drift unit
+    # with the result it gives the planted tree above; a drift unit that misses the package is a control
+    # that failed, named.
+    tn = {}
+    for f in os.listdir(res2):
+        r = json.load(open(os.path.join(res2, f)))
+        if r["row"] == "ts-native":
+            tn[r["unit"]] = f
+    tn_units = [u for u, *_ in TS_NATIVE] + [TS_DRIFT_UNIT]
+    planted_case = "sc-planted-failing-test.test.ts::" + TS_PLANT_TEST.split('"')[1]
+    for u, *_ in TS_NATIVE:
+        json.dump(result("ts-native", u, "runner", "FAIL", "1", 1, 3, 1, failures=[planted_case]), open(os.path.join(res2, tn[u]), "w"))
+    json.dump(planted_drift, open(os.path.join(res2, tn[TS_DRIFT_UNIT]), "w"))
+    rc, out = summary2(rows_env="ts-native", plant_env="ts-native")
+    check("summary: a planted ts-native run that each unit names, the drift unit by the planted package",
+          (f"The control caught it: the row reads FAIL, and each of its units ({', '.join(f'`{u}`' for u in tn_units)}) "
+           f"names `{TS_PLANT}`." in out, rc), (True, 1))
+    json.dump(result("ts-native", TS_DRIFT_UNIT, "runner", "PASS", 0, 0, 1), open(os.path.join(res2, tn[TS_DRIFT_UNIT]), "w"))
+    rc, out = summary2(rows_env="ts-native", plant_env="ts-native")
+    check("summary: a planted ts-native run whose drift unit does not name the planted package",
+          (f"**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming `{TS_PLANT}`: `{TS_DRIFT_UNIT}`."
+           in out, rc), (True, 1))
+    for u in tn_units:
+        json.dump(result("ts-native", u, "runner", "PASS", 0, 1, passed=1), open(os.path.join(res2, tn[u]), "w"))
     rc, out = summary2(drop=[f for f in docs_i.values() if os.path.exists(os.path.join(res2, f))] + log_i)
     check("summary: no docs or changelog result", ("| rustdoc intra-doc links (omp-shell) | **UNKNOWN** | 0 / 0 / 0 / 2 |" in out,
           "| CHANGELOG format (fix-changelogs --check) | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out,
@@ -6142,8 +6820,13 @@ def selftest():
           "2 UNKNOWN, a fault outranking a row that could not be read, 2 for a summary that stopped), the known and flaky "
           "entries, skip-forms and skip-lines with their controls, the gVisor rows and their known skips, the "
           "docs and changelog rows with their planted controls, the builtins-lint row's lift, readers, sorting "
-          "and plant, the bazel-lock row's reading of Bazel and its plant, the Rust tests' rows from their jobs' "
-          "conclusions, the row selection (its jobs from the workflow's needs, the cut's every row, a control "
+          "and plant, the bazel-lock row's reading of Bazel and its plant, the ts-native row's pin of the CI surface, "
+          "what it follows from upstream's CI (imports, named paths and the paths a process call runs) and its reviewed "
+          "sites, and its runner's dry runs (PASS, a suite no row runs, "
+          "UNKNOWN for a pinned file or field that changed or a site no one reviewed, none for what it does not pin, or "
+          "output it cannot read whole) and both TypeScript rows' plants, "
+          "the Rust tests' rows from their jobs' conclusions, the row selection (its jobs from the workflow's needs, "
+          "the cut's every row, a control "
           "on a row that does not run), the summary's NOT RUN rows and verdict line, its first-seen comparison "
           "with the previous cut's report (a new finding listed, one at both cuts not, UNKNOWN for a report that "
           "is missing or does not parse, the plant's control, and the run previous-report fetches), and that "
@@ -6172,7 +6855,8 @@ CHANGELOG_FILE = re.compile(r"^  (\S+): (\d+ promoted item\(s\), .*)$", re.M)
 # target root (rustfmt_plant_target), so each unit of the row must name it; the memory bench's shell
 # gets a 1 MiB reserve in a list its kernel keeps (Shell::create, just after the kernel is made),
 # which the shell's drop frees, so the bench's shell line must read MISS; omp-builtins' library root
-# gets two consts (BUILTINS_LINT_PLANT_LINES), one for each unit of the builtins-lint row.
+# gets two consts (BUILTINS_LINT_PLANT_LINES), one for each unit of the builtins-lint row; each unit of
+# a TypeScript row gets a test that fails, and the ts-native row's drift unit a suite no row runs.
 # The builtins-lint row (builtins-lint.sh): the crate the clippy row lints only under its own
 # opt-outs and the rustfmt row never reads (rustfmt.toml ignores it), under both tools with those
 # opt-outs lifted for the check (builtins_lint_lift). Two units, clippy and rustfmt.
@@ -6184,6 +6868,17 @@ BUILTINS_LINT_UNITS = ("clippy", "rustfmt")
 BUILTINS_LINT_PLANT = "SC_BUILTINS_LINT_PLANT"
 BUILTINS_LINT_PLANT_LINES = (f"pub const {BUILTINS_LINT_PLANT}_CLIPPY: &'static str = \"planted\";",
                              f"pub const {BUILTINS_LINT_PLANT}_FMT:u8=0;")
+# The TypeScript rows' control (plant_ts): one test that fails, its name holding TS_PLANT, in each bun
+# unit of the row where the unit's `bun test` arguments find it: at the end of the test file they name,
+# under a namespace import of its own so that it cannot clash with the file's imports, or else in a
+# new file in the directory they name. The ts-native row's drift unit gets TS_PLANT_PACKAGE first in
+# TS_PLANT_LIST of upstream's runner: a package that runner's workspace mode then prints and no row
+# runs, which the drift unit must name.
+TS_PLANT = "sc-planted-failing-test"
+TS_PLANT_IMPORT = 'import * as scPlant from "bun:test";'
+TS_PLANT_TEST = f'scPlant.test("{TS_PLANT}: the row\'s control", () => scPlant.expect("planted").toBe("caught"));'
+TS_PLANT_PACKAGE = f"packages/{TS_PLANT}"
+TS_PLANT_LIST = "fastWorkspacePackages"
 PLANTS = {
     "docs": ("crates/shell/src/lib.rs", "/// See [`NoSuchItemPlanted`].", "NoSuchItemPlanted"),
     "changelog": ("packages/browser-relay/CHANGELOG.md", "### Planted empty heading", "Planted empty heading"),
@@ -6193,6 +6888,11 @@ PLANTS = {
     # One comment line at the end of the root Cargo.toml, a file the lock records by its sha256: Bazel
     # must then name it, and the row's failure for it starts `@@//Cargo.toml:`.
     "bazel-lock": ("Cargo.toml", "# sami-checks plant: bazel-lock", "@@//Cargo.toml:"),
+    "ts-small": (f"the end of each unit's test file, or a new {TS_PLANT}.test.ts where the unit's `bun test` looks",
+                 TS_PLANT_TEST, TS_PLANT),
+    "ts-native": (f"the end of each bun unit's test file, or a new {TS_PLANT}.test.ts where the unit's `bun test` looks "
+                  f"(and {TS_PLANT_PACKAGE} to {TS_PLANT_LIST} in {TS_RUNNER}, for the drift unit)",
+                  TS_PLANT_TEST, TS_PLANT),
 }
 # The line of Shell::create the membench plant goes after: the kernel the shell owns is made there.
 MEMBENCH_PLANT_AT = "let mut k = Kernel::new("
@@ -7276,6 +7976,1104 @@ def plant_bazel_lock(tree):
     print(f"PLANT bazel-lock: {path}:{body.count(chr(10))}: {text}")
 
 
+# How upstream's runner labels each command its --dry-run prints (printCommandHeader: `==> <label>`,
+# then `$ <argv>`), and so the directory that command runs in: a coding-agent chunk
+# (codingAgentTestCommands), the project tool's test, run from the root (projectToolTestCommand), and a
+# package, whose label is its directory (workspaceTestCommand). A command whose label has another form
+# is one the drift unit cannot place.
+TS_RUNNER_LABELS = (
+    (re.compile(r"(packages/coding-agent) \(.*\)"), r"\1"),
+    (re.compile(r"\.omp/tests \(project-local TUI debug tool\)"), "."),
+    (re.compile(r"([\w.-]+(?:/[\w.-]+)*)"), r"\1"),
+)
+# The `bun test` flags a dry run's command may pass, by kind: "value" takes one (`--f=v` or `--f v`),
+# "optional" one only as `--f=v`, "switch" none (https://bun.com/docs/test,
+# https://bun.com/docs/test/parallel); each is one the runner's dry runs or a TypeScript unit passes at
+# 85c1c4ce, beside --cwd, which moves a suite. Any other flag reads UNKNOWN.
+BUN_TEST_FLAGS = {"--only-failures": "switch", "--isolate": "optional", "--parallel": "optional", "--timeout": "value",
+                  "--cwd": "value"}
+# ts.sh ca's own selection: each *.test.ts and *.test.tsx file under this directory (find -name).
+TS_CA_TESTS = "packages/coding-agent/test"
+# A word whose value the shell gives only when it runs (a variable, a command, a glob, a home directory).
+SHELL_EXPANDS = re.compile(r"[$`*?\[~]")
+# The CI surface TS_DRIFT_PIN records: what decides which tests run beside what a pinned mode of the
+# runner prints, and that no reader can follow whole, so that someone reads each change and pins it
+# again. Every file under TS_WHOLE_DIRS is pinned whole, each package.json by its `scripts` and
+# `workspaces`, and each bunfig.toml by its [test] section, so that a dependency bump is no change. From
+# upstream's CI entry surface (its workflows and local actions, root scripts/, and the helpers a package
+# script names) the unit follows each local import, each path a step, an action or a shell script names,
+# and each path a followed TypeScript or JavaScript file's process call runs (its program, a runner's script
+# or a module it preloads), and pins what it reaches whole; a helper (TS_HELPER_DIRS) is followed in turn, a
+# product file is not. So a suite added through product code (code outside root scripts/ and packages'
+# scripts/ and bench/ that a CI helper or a product entrypoint imports) reads PASS until someone pins again;
+# upstream's runner dry run stays the precise check for suites. The site reader models shell and TypeScript
+# and is not a parser: it does not see what a wrapper function's callers pass it, a process call inside a
+# template's ${...}, one made through globalThis or a re-export, or a call's cwd: option. Where a followed
+# file runs or imports a path it builds only at run time, a person reads that site once: the pin lists it
+# with the files it reaches.
+TS_WHOLE_DIRS = (".github", "scripts")
+# The fork's own files, pinned whole and never followed, so that what they name (Cargo.lock, say) is no
+# part of the pin: its gate tooling under .github, and each file under scripts/ that the fork added (the
+# files under scripts/ at 85c1c4ce that upstream's tree at its base eb1436866133 does not have).
+TS_OURS_PREFIXES = (".github/sami/", ".github/sami-checks/", ".github/platform-checks/", ".github/workflows/sami-",
+                    ".github/workflows/platform-checks", ".github/CODEOWNERS")
+TS_OURS_FILES = frozenset((
+    "scripts/ci-release-publish.test.ts", "scripts/entry_patches.py", "scripts/find-stranded-eval-runners.ts",
+    "scripts/gvisor-fifo-rendezvous/make-job.py", "scripts/gvisor-fifo-rendezvous/probe.py",
+    "scripts/gvisor-fifo-rendezvous/test_make_job.py", "scripts/gvisor-fifo-rendezvous/test_probe.py",
+    "scripts/native-seed-key.sh", "scripts/ruff.ts", "scripts/session-stats/audit.test.ts", "scripts/session-stats/test_sync.py",
+    "scripts/test-env-census.ts", "scripts/test-env-names.json", "scripts/test-env.test.ts", "scripts/test-env.ts",
+    "scripts/test-preload.fixture.ts", "scripts/test-preload.test.ts", "scripts/test-preload.ts", "scripts/test-preload.worker.ts",
+    "scripts/test_tool_io.py",
+))
+# The directories of CI's helpers: root scripts/, and a scripts/ or bench/ directory in a package.
+TS_HELPER_DIRS = ("scripts", "bench")
+TS_PIN_COMMENT = ("The CI surface that someone read at the commit that holds this file (sc.py ts-drift-pin): a change to "
+                  "any file listed here reads UNKNOWN in the ts-native row's drift unit until it is read and pinned again.")
+# A word that may be a path: the text between spaces, quotes, `=` and shell operators. It only chooses
+# files to pin, so it may take words that are no path.
+TS_SCRIPT_WORD = re.compile(r"""[^\s"'`;&|()<>=]+""")
+# Where an import's specifier starts, at a quote, in text whose comments and literals ts_blank blanked:
+# after `from`, `import`, `import(` or `require(` that is no property of that name.
+TS_IMPORT = re.compile(r"""(?<![.\w$])(?:from|import\s*\(|require\s*\(|import)\s*(?=["'`])""")
+# A dynamic import or a require whose argument is no literal (ts_blank marks a template that holds ${...}
+# with a `T`).
+TS_DYNAMIC = re.compile(r"""(?<![.\w$])(?:import|require)\s*\(\s*(?![\s"'`)])""")
+TS_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json")
+# The calls that start a process, by the module whose import or require gives them (Bun is also a
+# global), and what each is given: an argv array or {cmd: argv} (argv), a program and an argument array
+# (file), a module node runs and an argument array (module), a command line a shell reads (command), or
+# a template Bun's shell reads (template).
+TS_PROCESS_CALLS = {
+    "bun": {"spawn": "argv", "spawnSync": "argv", "$": "template"},
+    "child_process": {"spawn": "file", "spawnSync": "file", "execFile": "file", "execFileSync": "file", "fork": "module",
+                      "exec": "command", "execSync": "command"},
+}
+TS_PROCESS_IMPORT = re.compile(r"""\bimport\s+([\w$\s{},*]+?)\s*from\s*(["'])(?:node:)?(child_process|bun)\2""")
+TS_PROCESS_REQUIRE = re.compile(
+    r"""\b(?:const|let|var)\s+(\{[^}]*\}|[\w$]+)\s*=\s*require\s*\(\s*(["'])(?:node:)?(child_process|bun)\2\s*\)""")
+# The words that may stand before a shell command and leave its words as they are.
+TS_SHELL_LEADERS = frozenset(("then", "do", "else", "elif", "if", "while", "until", "!", "{", "time", "exec", "nohup", "command"))
+# The programs that run the script their first argument names (`bun run` or `bun test`: the next one).
+TS_SHELL_RUNNERS = frozenset(("source", ".", "bash", "sh", "zsh", "dash", "bun", "bunx", "node", "deno", "npx", "tsx",
+                              "python", "python3"))
+# The options that name a module a runner loads before its script (Bun's --preload and -r, and the aliases
+# --require and --import that Node takes too), as `--opt value` or `--opt=value`.
+TS_PRELOAD_FLAGS = frozenset(("--preload", "-r", "--require", "--import"))
+# A shell word that is a variable's value and nothing more: as a command word, a program the shell knows
+# only when it runs.
+TS_SHELL_VARIABLE = re.compile(r'"?\$(?:\w+|\{[^}]*\}|[@*#?$!])"?')
+# A PowerShell call of a program by a value (`& $x`, `. $x`), as a pwsh step runs a path it computes.
+TS_PWSH_CALL = re.compile(r"^[ \t]*[&.][ \t]+\S*\$", re.M)
+
+
+def read_flags(args, kinds, what):
+    """The flags at the start of ARGS, read by KINDS (BUN_TEST_FLAGS): ({flag: value or True}, the words after
+    them), or (None, why) for a flag it does not read, one that lacks its value, or a value the shell expands."""
+    flags, k = {}, 0
+    while k < len(args) and args[k].startswith("-"):
+        flag, eq, value = args[k].partition("=")
+        kind = kinds.get(flag)
+        if kind is None:
+            return None, f"the {what} flag {flag}, which it does not read"
+        if kind == "switch" and eq:
+            return None, f"the {what} flag {flag}, which takes no value"
+        if kind == "value" and not eq:
+            if k + 1 >= len(args):
+                return None, f"the {what} flag {flag} has no value"
+            value, k = args[k + 1], k + 1
+        if SHELL_EXPANDS.search(value):
+            return None, f"the {what} flag {flag}'s value {value!r} is a word the shell expands"
+        flags[flag] = value if (eq or kind == "value") else True
+        k += 1
+    return (flags, args[k:]), None
+
+
+def bun_test_selector(args, cwd):
+    """What `bun test ARGS`, run in CWD, runs: (cwd, the paths it names, its filters), relative to the
+    tree, as bun reads them: a positional argument that starts with `./` or `/` is a path, any other a
+    filter. (None, why) for a flag BUN_TEST_FLAGS does not hold, a word the shell expands, an absolute
+    path or one that names no test file, or both paths and filters, whose mix it does not model."""
+    paths, filters, positional, rest = [], [], [], list(args)
+    while rest:
+        read, why = read_flags(rest, BUN_TEST_FLAGS, "`bun test`")
+        if why:
+            return None, why
+        flags, rest = read
+        if "--cwd" in flags:
+            cwd = os.path.normpath(os.path.join(cwd, flags["--cwd"]))
+        positional += rest[:1]
+        rest = rest[1:]
+    for w in positional:
+        if SHELL_EXPANDS.search(w):
+            return None, f"`bun test` argument {w!r}, a word the shell expands"
+        if w.startswith("/"):
+            return None, f"`bun test` path {w!r}, which is absolute"
+        if w.startswith("./"):
+            if not BUN_TEST_FILE.search(w):
+                return None, f"`bun test` path {w!r}, which names no test file"
+            paths.append(os.path.normpath(os.path.join(cwd, w)))
+        else:
+            filters.append(w)
+    if paths and filters:
+        return None, "`bun test` with both paths and filters, whose mix it does not model"
+    return (cwd, tuple(sorted(paths)), tuple(sorted(filters))), None
+
+
+def ts_runner_output(tree, mode):
+    """Upstream's runner's `--dry-run` of MODE in TREE, with TS_RUNNER_ENV: (exit, stdout, stderr), the
+    exit None when it could not be started (stderr then says why)."""
+    try:
+        p = subprocess.run(["bun", TS_RUNNER, mode, "--dry-run"], cwd=tree, capture_output=True, text=True,
+                           env=dict(os.environ, **TS_RUNNER_ENV))
+    except OSError as e:
+        return None, "", str(e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def ts_runner_suites(exit_code, out, err):
+    """The suites one dry run of upstream's runner printed: ([(label, suite)], None), each suite as
+    bun_test_selector gives it; (None, why) when it did not end 0, printed no command, or printed a line
+    that is not a command it can place."""
+    if exit_code != 0:
+        said = [line.strip() for line in err.splitlines() if line.strip()]
+        why = next((line for line in said if "error" in line.lower()), said[-1] if said else "nothing on stderr")
+        return None, (f"it could not be started: {why}" if exit_code is None else f"it ended {exit_code}: {why}")[:400]
+    suites, label = [], None
+    for n, line in enumerate(out.splitlines(), 1):
+        if label is None:
+            if line.startswith("==> "):
+                label = line[len("==> "):]
+            elif line.strip():
+                return None, f"its line {n} is no command header: {line[:200]!r}"
+            continue
+        if not line.startswith("$ "):
+            return None, f"its line {n} is not the command of {label!r}: {line[:200]!r}"
+        cwd = next((os.path.normpath(m.expand(template)) for pattern, template in TS_RUNNER_LABELS
+                    for m in [pattern.fullmatch(label)] if m), None)
+        if cwd is None or cwd.startswith(".."):
+            return None, f"its command {label!r}, a label that names no directory it knows"
+        try:
+            argv = shlex.split(line[2:])
+        except ValueError as e:
+            return None, f"its line {n} cannot be split ({e})"
+        if argv[:2] != ["bun", "test"]:
+            return None, f"its command {label!r} is no `bun test`: {line[2:202]!r}"
+        suite, why = bun_test_selector(argv[2:], cwd)
+        if why:
+            return None, f"its command {label!r}: {why}"
+        suites.append((label, suite))
+        label = None
+    if label is not None:
+        return None, f"its last command header {label!r} has no command"
+    return (suites, None) if suites else (None, "it printed no command")
+
+
+def bun_finds(rel, filters):
+    """Whether `bun test` with FILTERS finds the file REL, relative to the directory it runs in: a test
+    file by name, outside node_modules and hidden directories, whose path holds one of the filters."""
+    parts = rel.split("/")
+    return (bool(BUN_TEST_FILE.search(parts[-1])) and not any(p.startswith(".") or p == "node_modules" for p in parts[:-1])
+            and (not filters or any(f in rel for f in filters)))
+
+
+def ts_unit_selectors(units):
+    """[(unit, its suite as bun_test_selector reads it)] of UNITS (TS_SMALL, TS_NATIVE), or (None, why)
+    for one whose arguments it cannot model."""
+    out = []
+    for unit, d, _, args in units:
+        suite, why = bun_test_selector(args, os.path.normpath(d))
+        if why:
+            return None, f"the unit {unit}: {why}"
+        out.append((unit, suite))
+    return out, None
+
+
+def ts_row_runs_file(path, selectors):
+    """Whether a row runs the test file PATH (relative to the tree): ts.sh ca's find (TS_CA_TESTS), a
+    path a unit names, or a file a unit's discovery finds in its directory."""
+    if path.startswith(TS_CA_TESTS + "/") and path.endswith((".test.ts", ".test.tsx")):
+        return True
+    for _, (cwd, paths, filters) in selectors:
+        if paths:
+            if path in paths:
+                return True
+        elif cwd == "." or path.startswith(cwd + "/"):
+            if bun_finds(path if cwd == "." else path[len(cwd) + 1:], filters):
+                return True
+    return False
+
+
+def bun_test_files(tree, cwd, listed):
+    """The test files `bun test` finds under TREE/CWD, relative to the tree: by name, outside
+    node_modules and hidden directories, through links to directories but not round a cycle. LISTED
+    keeps each directory's list."""
+    if cwd not in listed:
+        found, seen = [], set()
+        for dp, dirs, files in os.walk(os.path.join(tree, cwd), followlinks=True):
+            real = os.path.realpath(dp)
+            if real in seen:
+                dirs[:] = []
+                continue
+            seen.add(real)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "node_modules")
+            found += [os.path.relpath(os.path.join(dp, f), tree) for f in sorted(files) if BUN_TEST_FILE.search(f)]
+        listed[cwd] = found
+    return listed[cwd]
+
+
+def ts_suite_gaps(tree, suite, selectors, listed):
+    """What of SUITE (cwd, paths, filters) no row runs: each path no row runs; for a directory or
+    filters, nothing when a unit runs the same directory with the same filters or with none, else each
+    file bun finds there that no row runs, or the suite itself when bun finds none."""
+    cwd, paths, filters = suite
+    if paths:
+        return [p for p in paths if not ts_row_runs_file(p, selectors)]
+    if any(c == cwd and not p and f in ((), filters) for _, (c, p, f) in selectors):
+        return []
+    files = [p for p in bun_test_files(tree, cwd, listed) if bun_finds(p if cwd == "." else p[len(cwd) + 1:], filters)]
+    if not files:
+        return [cwd + (f" (filters: {', '.join(filters)})" if filters else "")]
+    return [p for p in files if not ts_row_runs_file(p, selectors)]
+
+
+def ts_suite_name(suite):
+    """A suite for the note: its paths, or its directory and its first two filters."""
+    cwd, paths, filters = suite
+    more = f", and {len(filters) - 2} more" if len(filters) > 2 else ""
+    return ", ".join(paths) if paths else cwd + (f" (filters: {', '.join(filters[:2])}{more})" if filters else "")
+
+
+def read_json(path):
+    """The JSON at PATH: (its value, None), or (None, why) when it cannot be read as JSON."""
+    try:
+        return json.load(open(path, encoding="utf-8")), None
+    except OSError as e:
+        return None, e.strerror or str(e)
+    except ValueError as e:
+        return None, str(e)
+
+
+def sha256_json(value):
+    """The sha256 of VALUE as canonical JSON (sorted keys, no spaces), so that order and layout are no change."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def ts_workspaces(tree):
+    """{name: directory} of the workspace packages that TREE's root package.json `workspaces` names."""
+    root, _ = read_json(os.path.join(tree, "package.json"))
+    patterns = root.get("workspaces") if isinstance(root, dict) else None
+    if isinstance(patterns, dict):
+        patterns = patterns.get("packages")
+    out = {}
+    for pattern in patterns if isinstance(patterns, list) else []:
+        for d in sorted(glob.glob(os.path.join(tree, str(pattern)), recursive=True)):
+            pj, _ = read_json(os.path.join(d, "package.json"))
+            if isinstance(pj, dict) and isinstance(pj.get("name"), str):
+                out.setdefault(pj["name"], os.path.relpath(d, tree))
+    return out
+
+
+def ts_export_target(value):
+    """The path an `exports` value gives bun: the value itself, or under the first condition bun reads."""
+    if isinstance(value, dict):
+        for condition in ("bun", "import", "default", "require"):
+            if condition in value:
+                return ts_export_target(value[condition])
+        return None
+    return value if isinstance(value, str) else None
+
+
+def ts_export(tree, d, sub):
+    """The path, relative to TREE, that the workspace package in D gives for SUB ("" for the package
+    itself): by its package.json `exports` (an exact key, else the pattern with the longest prefix, as
+    Node and bun choose), else its `main`, or SUB in D; (None, why) when its exports give none."""
+    pj, why = read_json(os.path.join(tree, d, "package.json"))
+    if not isinstance(pj, dict):
+        return None, f"{d}/package.json cannot be read ({why or 'it is no object'})"
+    key, exports = "./" + sub if sub else ".", pj.get("exports")
+    if exports is None:
+        return os.path.normpath(os.path.join(d, sub or str(pj.get("main") or "index"))), None
+    if not (isinstance(exports, dict) and all(k.startswith(".") for k in exports)):
+        exports = {".": exports}
+    if key in exports:
+        target = ts_export_target(exports[key])
+    else:
+        patterns = [k for k in exports if k.count("*") == 1 and len(key) >= len(k) - 1
+                    and key.startswith(k.split("*")[0]) and key.endswith(k.split("*")[1])]
+        target = None
+        if patterns:
+            k = max(patterns, key=lambda k: (len(k.split("*")[0]), len(k)))
+            prefix, suffix = k.split("*")
+            target = ts_export_target(exports[k])
+            target = target.replace("*", key[len(prefix):len(key) - len(suffix)]) if target else None
+    if target is None:
+        return None, f"{d}/package.json exports no {key} it can read"
+    return os.path.normpath(os.path.join(d, target)), None
+
+
+def ts_resolve(tree, spec, importer, workspaces):
+    """The files of TREE that SPEC, imported by IMPORTER, may load, relative to TREE: ([path], None), each
+    file bun may choose; ([], None) for a module outside the tree (node:, bun:, or a package that is no
+    workspace package); (None, why) when it finds no file of the tree for it."""
+    if spec.startswith(("node:", "bun:")) or spec == "bun":
+        return [], None
+    if spec.startswith("/"):
+        return None, f"{importer} imports {spec}, an absolute path"
+    if spec.startswith(("./", "../")) or spec in (".", ".."):
+        base = os.path.normpath(os.path.join(os.path.dirname(importer), spec))
+    else:
+        n = 2 if spec.startswith("@") else 1
+        name, sub = "/".join(spec.split("/")[:n]), "/".join(spec.split("/")[n:])
+        if name not in workspaces:
+            return [], None
+        base, why = ts_export(tree, workspaces[name], sub)
+        if why:
+            return None, f"{importer} imports {spec}: {why}"
+    stems = [base] + ([base[:-3]] if base.endswith(".js") else [])
+    names = [base] + [s + e for s in stems for e in TS_EXTENSIONS] + [os.path.join(base, "index" + e) for e in TS_EXTENSIONS]
+    found = [p for p in dict.fromkeys(names) if not p.startswith("..") and os.path.isfile(os.path.join(tree, p))]
+    if not found:
+        return None, f"{importer} imports {spec}, which is no file of the tree"
+    return found, None
+
+
+def ts_ours(path):
+    """Whether PATH is one of the fork's own files (TS_OURS_PREFIXES, TS_OURS_FILES)."""
+    return path.startswith(TS_OURS_PREFIXES) or path in TS_OURS_FILES
+
+
+def ts_helper(path):
+    """Whether PATH is a CI helper (in root scripts/, or a package's TS_HELPER_DIRS), which is followed."""
+    parts = path.split("/")
+    return parts[0] == "scripts" or (parts[0] == "packages" and any(p in TS_HELPER_DIRS for p in parts[2:-1]))
+
+
+def ts_ci_file(path):
+    """Whether PATH is a workflow (a YAML file in .github/workflows) or a local action's action.yml."""
+    return (os.path.dirname(path) == ".github/workflows" and path.endswith((".yml", ".yaml"))) \
+        or os.path.basename(path) in ("action.yml", "action.yaml")
+
+
+def ts_quote_end(text, i):
+    """The index of the quote that closes the string or template literal whose quote is at I in TypeScript or
+    JavaScript TEXT (a template's ${...} may hold quotes of its own), or of the line end where a string stops."""
+    c, j, depth, n = text[i], i + 1, 0, len(text)
+    while j < n and (text[j] != c or depth) and (c == "`" or text[j] != "\n"):
+        if text[j] == "\\":
+            j += 1
+        elif c == "`" and text.startswith("${", j):
+            depth += 1
+            j += 1
+        elif c == "`" and text[j] == "}" and depth:
+            depth -= 1
+        j += 1
+    return min(j, n - 1)
+
+
+def ts_blank(text):
+    """TypeScript or JavaScript TEXT at the same offsets with each comment, string, template and regular
+    expression literal blanked (its newlines kept); a template that holds ${...} starts with `T` in place of
+    its first quote, so that what an import or a process call is given shows whether it was a literal."""
+    out, i, n, prev = [], 0, len(text), ""
+
+    def blank(s):
+        return re.sub(r"[^\n]", " ", s)
+
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i) or text.startswith("/*", i):
+            j = text.find("\n", i) if text[i + 1] == "/" else text.find("*/", i + 2)
+            j = n if j < 0 else j + (2 if text[i + 1] == "*" else 0)
+            out.append(blank(text[i:j]))
+            i = j
+            continue
+        if c in "\"'`":
+            j = ts_quote_end(text, i)
+            body = text[i:j + 1]
+            out.append(("T" if c == "`" and "${" in body else c) + blank(body[1:-1]) + body[-1:])
+            i, prev = j + 1, c
+            continue
+        if c == "/":
+            k = i - 1
+            while k >= 0 and text[k] in " \t":
+                k -= 1
+            w = k
+            while w >= 0 and (text[w].isalnum() or text[w] in "_$"):
+                w -= 1
+            if prev in ("", "\n") or prev in "(,=:[!&|?{};+-*%<>~^" or text[w + 1:k + 1] in ("return", "typeof", "case", "of", "in",
+                                                                                         "yield", "await"):
+                j, klass = i + 1, False
+                while j < n and text[j] != "\n" and (text[j] != "/" or klass):
+                    klass = (klass or text[j] == "[") and text[j] != "]"
+                    j += 2 if text[j] == "\\" else 1
+                if j < n and text[j] == "/":
+                    out.append("/" + blank(text[i + 1:j]) + "/")
+                    i, prev = j + 1, "/"
+                    continue
+        out.append(c)
+        prev = c if not c.isspace() else (prev if c != "\n" else "\n")
+        i += 1
+    return "".join(out)
+
+
+def shell_commands(text):
+    """The simple commands of shell TEXT: [(the line it starts on, [(word, whether it expands)])]. A quote
+    may span lines; a comment, a here-document's body and a redirection's target are left out; `$(`, a
+    backtick, a process substitution, `(`, `)`, `;`, `&`, `|` and a line end end a command, and each
+    $(...) inside double quotes is read as commands too; `x=(...)`, `$((...))` and `[[ ... ]]` are one
+    word, and `((...))` is no command."""
+    out, cmd, word, expands, start, line, i, n, heredocs, target = [], [], "", False, 1, 1, 0, len(text), [], False
+
+    def end_word():
+        nonlocal word, expands, target
+        if word and target:
+            target = False
+        elif word:
+            cmd.append((start, word, expands))
+        word, expands = "", False
+
+    def end_command():
+        nonlocal cmd
+        end_word()
+        if cmd:
+            out.append((cmd[0][0], [(w, e) for _, w, e in cmd]))
+        cmd = []
+
+    def quoted_end(j):
+        """The index of the quote that closes the one at J (a double quote's own $(...), backticks and
+        backslashes hold quotes of their own), and the spans of the $(...) inside a double quote."""
+        if text[j] == "'":
+            k = text.find("'", j + 1)
+            return (n - 1 if k < 0 else k), []
+        k, subs = j + 1, []
+        while k < n and text[k] != '"':
+            if text[k] == "\\":
+                k += 2
+            elif text.startswith("$(", k):
+                e = bracket_end(k + 1, "(", ")")
+                subs += [] if text.startswith("$((", k) else [(k + 2, e)]
+                k = e + 1
+            elif text[k] == "`":
+                e = text.find("`", k + 1)
+                k = n if e < 0 else e + 1
+            else:
+                k += 1
+        return min(k, n - 1), subs
+
+    def bracket_end(j, opener, closer):
+        depth = 0
+        while j < n:
+            if text[j] in "\"'":
+                j = quoted_end(j)[0]
+            elif text[j] == "\\":
+                j += 1
+            elif text[j] == opener:
+                depth += 1
+            elif text[j] == closer:
+                depth -= 1
+                if not depth:
+                    return j
+            j += 1
+        return n - 1
+
+    while i < n:
+        c = text[i]
+        if not word:
+            start = line
+        if c == "\\" and i + 1 < n:
+            line += text[i + 1] == "\n"
+            word += text[i:i + 2] if text[i + 1] != "\n" else ""
+            i += 2
+        elif c in "\"'":
+            j, subs = quoted_end(i)
+            for a, b in subs:
+                at = line + text.count("\n", i, a) - 1
+                out += [(at + sub_line, words) for sub_line, words in shell_commands(text[a:b])]
+            seg = text[i:j + 1]
+            word, expands = word + seg, expands or (c == '"' and re.search(r"[$`]", seg) is not None)
+            line, i = line + seg.count("\n"), j + 1
+        elif c == "$" and text.startswith("$((", i) or c == "$" and text.startswith("${", i):
+            j = bracket_end(i + 1, text[i + 1], ")" if text[i + 1] == "(" else "}")
+            word, expands, line, i = word + text[i:j + 1], True, line + text.count("\n", i, j + 1), j + 1
+        elif c == "$" and text.startswith("$(", i) or c == "`" or c in "<>" and text.startswith("(", i + 1):
+            end_command()
+            target, i = False, i + (1 if c == "`" else 2)
+        elif c == "$":
+            word, expands, i = word + c, True, i + 1
+        elif c == "#" and not word:
+            i = text.find("\n", i) % (n + 1) or n
+        elif c in " \t\r":
+            end_word()
+            i += 1
+        elif c == "\n":
+            end_command()
+            line, i = line + 1, i + 1
+            for delimiter, tabs in heredocs:
+                while i < n:
+                    j = text.find("\n", i) % (n + 1) or n
+                    body, i, line = text[i:j], j + 1, line + 1
+                    if (body.lstrip("\t") if tabs else body) == delimiter:
+                        break
+            heredocs = []
+        elif c == "[" and not word and re.match(r"\[\[\s", text[i:i + 3]):
+            j = text.find("]]", i + 2)
+            j = n - 2 if j < 0 else j
+            word, line, i = text[i:j + 2], line + text.count("\n", i, j + 2), j + 2
+        elif c == "(" and re.fullmatch(r"[A-Za-z_]\w*(\[[^]]*\])?\+?=", word):
+            j = bracket_end(i, "(", ")")
+            word, line, i = word + text[i:j + 1], line + text.count("\n", i, j + 1), j + 1
+        elif c == "(" and text.startswith("((", i) and not word:
+            j = bracket_end(i, "(", ")")
+            line, i = line + text.count("\n", i, j + 1), j + 1
+        elif c in ";&|()":
+            end_command()
+            i += 1
+        elif c in "<>":
+            if word.isdigit():
+                word = ""
+            end_word()
+            m = re.match(r"<<(-?)[ \t]*(['\"]?)([^\s'\";&|()<>]+)\2", text[i:i + 200])
+            if m and not text.startswith("<<<", i):
+                heredocs.append((m[3], m[1] == "-"))
+                i += m.end()
+            else:
+                m = re.match(r"[<>]+&?\d*-?|<<<", text[i:i + 8])
+                target = not re.fullmatch(r"[<>]+&\d*-?", m[0])
+                i += m.end()
+        else:
+            word, i = word + c, i + 1
+    end_command()
+    return out
+
+
+def shell_run(words):
+    """What a command of WORDS ([(word, whether it expands)]) runs: (the index of its command word, past the
+    leaders, assignments and timeout's own words before it; that word's basename; the index of the script
+    a runner (TS_SHELL_RUNNERS) is given, or None when it is no runner or is given its code inline; the
+    indexes of the words that name a module a runner preloads (TS_PRELOAD_FLAGS), its code inline or not),
+    or None when the command has no command word."""
+    k = 0
+    assignment = r"[A-Za-z_]\w*(\[[^]]*\])?\+?=.*"
+    while k < len(words) and (words[k][0] in TS_SHELL_LEADERS or re.fullmatch(assignment, words[k][0], re.S)):
+        k += 1
+        while words[k - 1][0] == "exec" and k < len(words) and words[k][0].startswith("-"):
+            k += 2 if words[k][0] == "-a" else 1
+    if k < len(words) and words[k][0] == "timeout":
+        k += 1
+        while k < len(words) and (words[k][0].startswith("-") or re.fullmatch(r"[\d.]+[smhd]?", words[k][0])):
+            k += 1
+    if k >= len(words):
+        return None
+    runner = os.path.basename(words[k][0].strip("\"'"))
+    preloads, taken = [], set()
+    for i in range(k + 1, len(words)) if runner in TS_SHELL_RUNNERS else ():
+        word = words[i][0].strip("\"'")
+        if word in TS_PRELOAD_FLAGS and i + 1 < len(words):
+            preloads.append(i + 1)
+            taken.add(i + 1)
+        elif "=" in word and word.split("=", 1)[0] in TS_PRELOAD_FLAGS:
+            preloads.append(i)
+    args = [i for i in range(k + 1, len(words)) if not words[i][0].startswith("-") and i not in taken]
+    if runner == "bun" and args and words[args[0]][0] in ("run", "test", "x", "exec"):
+        args = args[1:]
+    # `-c` and `-e` give a runner its code inline, in the followed file's own text.
+    inline = any(w in ("-c", "-e", "--eval", "-p", "--print") for w, _ in words[k + 1:])
+    return k, runner, args[0] if runner in TS_SHELL_RUNNERS and args and not inline else None, preloads
+
+
+def ts_shell_sites(text):
+    """[(line, kind)] of each command of shell TEXT that runs a program or a script it knows only when it
+    runs: a command word that is a variable (TS_SHELL_VARIABLE), or a runner (TS_SHELL_RUNNERS) whose
+    script argument or preloaded module (TS_PRELOAD_FLAGS) expands."""
+    sites = []
+    for line, words in shell_commands(text):
+        run = shell_run(words)
+        if run is None:
+            continue
+        k, runner, script, preloads = run
+        if TS_SHELL_VARIABLE.fullmatch(words[k][0]):
+            sites.append((line, "a command word given only when it runs"))
+        elif script is not None and words[script][1]:
+            sites.append((line, f"{runner} of a path given only when it runs"))
+        sites += [(line, f"{runner} preload of a path given only when it runs") for p in preloads if words[p][1]]
+    return sites
+
+
+def ts_literal(text, a, b):
+    """The value of TEXT[a:b] when it is one string or template literal of TypeScript or JavaScript, with each
+    ${...} of a template as the shell word $X, and whether it holds one: (value, whether), or None."""
+    if b - a < 2 or text[a] not in "\"'`" or ts_quote_end(text, a) != b - 1:
+        return None
+    body = text[a + 1:b - 1]
+    if text[a] != "`" or "${" not in body:
+        return body, False
+    out, i = [], 0
+    while i < len(body):
+        if body.startswith("${", i):
+            depth, j = 1, i + 2
+            while j < len(body) and depth:
+                depth += {"{": 1, "}": -1}.get(body[j], 0)
+                j += 1
+            out.append("$X")
+            i = j
+        else:
+            step = 2 if body[i] == "\\" else 1
+            out.append(body[i:i + step])
+            i += step
+    return "".join(out), True
+
+
+def ts_args(bare, at):
+    """The spans of the items in the bracket at AT of BARE (ts_blank text): a call's arguments, an array's
+    elements, each without its outer spaces: [(start, end)]."""
+    spans, depth, start = [], 0, at + 1
+    for j in range(at, len(bare)):
+        depth += 1 if bare[j] in "([{" else -1 if bare[j] in ")]}" else 0
+        if (bare[j] == "," and depth == 1) or not depth:
+            seg = bare[start:j]
+            if seg.strip():
+                spans.append((start + len(seg) - len(seg.lstrip()), start + len(seg.rstrip())))
+            start = j + 1
+            if not depth:
+                break
+    return spans
+
+
+def ts_process_names(text, bare):
+    """The names TypeScript or JavaScript TEXT (BARE: ts_blank(TEXT)) starts a process through: ({name: what it
+    is given (TS_PROCESS_CALLS)}, {namespace: its module}), from each import or require in its code of a
+    module TS_PROCESS_CALLS lists, and the global Bun."""
+    names, spaces = {}, {"Bun": "bun"}
+    for rx, alias in ((TS_PROCESS_IMPORT, r"\s+as\s+"), (TS_PROCESS_REQUIRE, r"\s*:\s*")):
+        for m in rx.finditer(text):
+            if bare[m.start()] != text[m.start()]:
+                continue
+            calls = TS_PROCESS_CALLS[m[3]]
+            braces = re.search(r"\{([^}]*)\}", m[1])
+            for item in braces[1].split(",") if braces else []:
+                parts = re.split(alias, item.strip())
+                if parts[0] in calls:
+                    names[parts[-1]] = calls[parts[0]]
+            for name in re.findall(r"[\w$]+", re.sub(r"\{[^}]*\}|\*\s*as\b", "", m[1])):
+                spaces[name] = m[3]
+    return names, spaces
+
+
+def ts_process_sites(text, bare):
+    """The process calls of TypeScript or JavaScript TEXT (BARE: ts_blank(TEXT)), each command read as
+    shell_run reads one: ([(line, kind)] of each call whose argv or command line is no literal, whose
+    command word holds what it knows only when it runs (an expression, a ${...}, a shell variable), or whose
+    runner's script or preloaded module does, [each literal word it runs]: a command word, a runner's script,
+    a preloaded module)."""
+    names, spaces = ts_process_names(text, bare)
+    calls = [(m.end(), what) for name, what in names.items()
+             for m in re.finditer(rf"(?<![.\w$]){re.escape(name)}\s*", bare)]
+    for name, module in spaces.items():
+        # A lone `$` first: before a template that holds ${...}, ts_blank's `T` follows it.
+        for m in re.finditer(rf"(?<![.\w$]){re.escape(name)}\s*\.\s*(\$|[A-Za-z_][\w$]*)\s*", bare):
+            if m[1] in TS_PROCESS_CALLS[module]:
+                calls.append((m.end(), TS_PROCESS_CALLS[module][m[1]]))
+    sites, runs = [], []
+
+    def line(at):
+        return bare.count("\n", 0, at) + 1
+
+    def command(words, lines):
+        run = shell_run(words)
+        if run is None:
+            return
+        k, runner, script, preloads = run
+        if words[k][1]:
+            sites.append((lines[k], "a command word given only when it runs"))
+        elif script is not None and words[script][1]:
+            sites.append((lines[script], f"{runner} of a path given only when it runs"))
+        sites.extend((lines[p], f"{runner} preload of a path given only when it runs") for p in preloads if words[p][1])
+        runs.extend(words[i][0] for i in (k, script, *preloads) if i is not None and not words[i][1])
+
+    def shell(body, at):
+        for sub_line, words in shell_commands(body):
+            command(words, [line(at) + sub_line - 1] * len(words))
+
+    def element(a, b):
+        value = ts_literal(text, a, b)
+        return (*value, a) if value else ("$X", True, a)
+
+    def array(at):
+        return [element(a, b) for a, b in ts_args(bare, at)]
+
+    for at, what in sorted(calls):
+        if what == "template":
+            value = ts_literal(text, at, ts_quote_end(text, at) + 1) if text[at:at + 1] == "`" else None
+            if value:
+                shell(value[0], at)
+            continue
+        args = ts_args(bare, at) if bare[at:at + 1] == "(" else []
+        if not args:
+            continue
+        a, b = args[0]
+        words = None
+        if what == "argv":
+            cmd = re.search(r"(?<![\w$.])cmd\s*:\s*\[", bare[a:b]) if bare[a] == "{" else None
+            a = a + cmd.end() - 1 if cmd else a
+            words = array(a) if bare[a] == "[" else None
+        elif what == "command":
+            value = ts_literal(text, a, b)
+            if value:
+                shell(value[0], a)
+                continue
+        else:
+            more = args[1][0] if len(args) > 1 else None
+            rest = [] if more is None or bare[more] == "{" else array(more) if bare[more] == "[" else [("$X", True, more)]
+            words = ([("node", False, a)] if what == "module" else []) + [element(a, b)] + rest
+        if words is None:
+            sites.append((line(a), "a process call of a command given only when it runs"))
+        else:
+            command([(w, e) for w, e, _ in words], [line(x) for _, _, x in words])
+    return sites, runs
+
+
+def ts_is_shell(path, text):
+    """Whether PATH, its text TEXT, is a shell script: by its name, or by a shebang that names a shell."""
+    return path.endswith((".sh", ".bash")) or re.match(r"#![^\n]*\b(ba|z|da)?sh\b", text) is not None
+
+
+def ts_named(tree, text, dirs):
+    """The files of TREE that a word of TEXT (TS_SCRIPT_WORD) names, relative to one of DIRS."""
+    out = []
+    for word in dict.fromkeys(TS_SCRIPT_WORD.findall(text)):
+        for d in dirs:
+            p = os.path.normpath(os.path.join(d, word))
+            parts = p.split("/")
+            if not (os.path.isabs(p) or parts[0] == ".." or "node_modules" in parts or ".git" in parts) \
+                    and os.path.isfile(os.path.join(tree, p)):
+                out.append(p)
+    return list(dict.fromkeys(out))
+
+
+def ts_yaml(tree, path):
+    """TREE's YAML file PATH as yq reads it: (its data, None), or (None, why)."""
+    try:
+        return json.loads(subprocess.run(["yq", "-o=json", ".", os.path.join(tree, path)], capture_output=True, text=True,
+                                         check=True).stdout), None
+    except subprocess.CalledProcessError as e:
+        return None, f"yq could not read it: {first_line(e.stderr) or e}"
+    except (OSError, ValueError) as e:
+        return None, f"yq could not read it: {e}"
+
+
+def ts_steps(data):
+    """The steps of a workflow or an action (DATA, as yq gives it), in order: {run, shell, wd, uses}, a job
+    that calls a workflow as {uses}, and each script a node action runs (pre, main, post) as {script}.
+    Their shell and working directory are the step's, else its job's or its workflow's defaults, else
+    bash (pwsh on a Windows runner) and the root, as Actions gives them."""
+    def run_defaults(body):
+        run = (body.get("defaults") or {}).get("run") if isinstance(body.get("defaults"), dict) else None
+        return run if isinstance(run, dict) else {}
+
+    def step(s, defaults, shell):
+        return {"run": s.get("run"), "uses": s.get("uses"), "shell": str(s.get("shell") or defaults.get("shell") or shell),
+                "wd": str(s.get("working-directory") or defaults.get("working-directory") or ".")}
+
+    out = []
+    if not isinstance(data, dict):
+        return out
+    jobs = data.get("jobs") if isinstance(data.get("jobs"), dict) else {}
+    for job in jobs.values():
+        if isinstance(job, dict):
+            out += [{"uses": job["uses"]}] if isinstance(job.get("uses"), str) else []
+            defaults = {**run_defaults(data), **run_defaults(job)}
+            shell = "pwsh" if "windows" in str(job.get("runs-on", "")).lower() else "bash"
+            out += [step(s, defaults, shell) for s in job.get("steps") or [] if isinstance(s, dict)]
+    runs = data.get("runs") if isinstance(data.get("runs"), dict) else {}
+    out += [step(s, {}, "bash") for s in runs.get("steps") or [] if isinstance(s, dict)]
+    out += [{"script": runs[k]} for k in ("pre", "main", "post") if isinstance(runs.get(k), str)]
+    return out
+
+
+def ts_surface(tree, reviewed=()):
+    """TREE's CI surface as TS_DRIFT_PIN records it, found by walks that leave node_modules and .git out:
+    ({path: (what of it is pinned, its sha256, or None when it cannot be read)}, [why] for each workflow
+    or action it cannot read, [site]), relative to TREE. A site (path, line, kind, text, sha256 of the
+    text, and reaches and review from the REVIEWED pin entry with its path and text, reaches None when
+    there is none) is a place on the followed surface that runs or imports what it knows only when it
+    runs, or imports what it cannot find; the files a reviewed one reaches are pinned whole. The tree's
+    own copy of the pin is no part of it."""
+    entries, why, sites, todo, followed = {}, [], [], [], set()
+    workspaces = ts_workspaces(tree)
+
+    def walk(top):
+        for dp, dirs, files in os.walk(os.path.join(tree, top)):
+            dirs[:] = sorted(x for x in dirs if x not in ("node_modules", ".git"))
+            yield from (os.path.relpath(os.path.join(dp, f), tree) for f in sorted(files))
+
+    def whole(path, what, follow):
+        if path == TS_DRIFT_PIN_PATH:
+            return
+        if path not in entries:
+            try:
+                entries[path] = (what, hashlib.sha256(open(os.path.join(tree, path), "rb").read()).hexdigest())
+            except OSError as e:
+                entries[path] = (f"{what}, which cannot be read ({e.strerror or e})", None)
+        if follow and path not in followed and not ts_ours(path):
+            followed.add(path)
+            todo.append(path)
+
+    def site(path, lines, line, kind):
+        text = lines[line - 1].strip() if 0 < line <= len(lines) else ""
+        sites.append({"path": path, "line": line, "kind": kind, "text": text,
+                      "sha256": hashlib.sha256(text.encode()).hexdigest()})
+
+    for top in TS_WHOLE_DIRS:
+        for path in walk(top):
+            whole(path, "whole file", top == "scripts" or ts_ci_file(path))
+    packages = {}
+    for path in walk("."):
+        name = os.path.basename(path)
+        if name == "package.json":
+            pj, w = read_json(os.path.join(tree, path))
+            if isinstance(pj, dict):
+                packages[path] = pj
+            elif path not in entries:
+                entries[path] = (f"cannot be read as JSON ({w or 'it is no object'})", None)
+        elif name == "bunfig.toml" and path not in entries:
+            try:
+                section = tomllib.loads(open(os.path.join(tree, path), encoding="utf-8").read()).get("test")
+            except (OSError, ValueError) as e:
+                entries[path] = (f"cannot be read as TOML ({e})", None)
+                continue
+            entries[path] = ("[test]" if section is not None else "no [test] section", sha256_json(section))
+    for path, pj in packages.items():
+        if path not in entries:
+            fields = {k: pj[k] for k in ("scripts", "workspaces") if k in pj}
+            entries[path] = (", ".join(sorted(fields)) or "no scripts or workspaces", sha256_json(fields))
+    for path, pj in packages.items():
+        scripts = pj.get("scripts")
+        for script in scripts.values() if isinstance(scripts, dict) else []:
+            for p in ts_named(tree, script, [os.path.dirname(path)]) if isinstance(script, str) else []:
+                whole(p, f"whole file, which {path}'s scripts name", ts_helper(p))
+    while todo:
+        path = todo.pop(0)
+        try:
+            text = open(os.path.join(tree, path), encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        lines = text.splitlines()
+        if path.endswith(TS_EXTENSIONS[:-1]):
+            bare = ts_blank(text)
+            for m in TS_DYNAMIC.finditer(bare):
+                site(path, lines, bare.count("\n", 0, m.start()) + 1, "a dynamic import or require of a computed path")
+            for m in TS_IMPORT.finditer(bare):
+                q = m.end()
+                end = bare.find(bare[q], q + 1)
+                found, _ = ts_resolve(tree, text[q + 1:end] if end > q else "", path, workspaces)
+                if found is None:
+                    site(path, lines, bare.count("\n", 0, q) + 1, "an import it cannot resolve")
+                for p in found or []:
+                    if "node_modules" not in p.split("/"):
+                        whole(p, f"whole file, which {path} imports", ts_helper(p))
+            found, runs = ts_process_sites(text, bare)
+            for line, kind in found:
+                site(path, lines, line, kind)
+            for p in ts_named(tree, "\n".join(runs), [".", os.path.dirname(path)]):
+                whole(p, f"whole file, which {path} runs", ts_helper(p))
+        elif ts_ci_file(path):
+            data, w = ts_yaml(tree, path)
+            if w:
+                why.append(f"{path}: {w}")
+                continue
+            at = 0
+            for step in ts_steps(data):
+                if isinstance(step.get("script"), str):
+                    p = os.path.normpath(os.path.join(os.path.dirname(path), step["script"]))
+                    if os.path.isfile(os.path.join(tree, p)):
+                        whole(p, f"whole file, which {path} runs", True)
+                    else:
+                        why.append(f"{path} runs {step['script']}, which is no file of the tree")
+                uses = step.get("uses")
+                if isinstance(uses, str) and uses.startswith("./"):
+                    d = os.path.normpath(uses)
+                    targets = [d] if ts_ci_file(d) else [os.path.join(d, f) for f in ("action.yml", "action.yaml")]
+                    targets = [p for p in targets if os.path.isfile(os.path.join(tree, p))]
+                    for p in targets:
+                        whole(p, f"whole file, which {path} uses", True)
+                    if not targets:
+                        why.append(f"{path} uses {uses}, which has no action.yml or workflow in the tree")
+                run = step.get("run")
+                if not isinstance(run, str):
+                    continue
+                body = [i for i, l in enumerate(run.splitlines()) if l.strip()]
+                head = next((k for k in range(at, len(lines)) if body and run.splitlines()[body[0]].strip() in lines[k]), at)
+                at = head + 1
+                run = re.sub(r"\$\{\{\s*github\.action_path\s*\}\}|\$\{?GITHUB_ACTION_PATH\}?", os.path.dirname(path), run)
+                shown = re.sub(r"\$\{\{[^}]*\}\}", "$EXPR", run)
+                found = ts_shell_sites(shown) if step["shell"].split()[0] in ("bash", "sh") else \
+                    [(shown.count("\n", 0, m.start()) + 1, "a pwsh call of a path given only when it runs")
+                     for m in TS_PWSH_CALL.finditer(shown)]
+                if "${{" in step["wd"]:
+                    found.append((body[0] + 1 if body else 1, "a working directory given only when it runs"))
+                for line, kind in found:
+                    site(path, lines, head + line - (body[0] if body else 0), kind)
+                for p in ts_named(tree, run, [step["wd"]]):
+                    whole(p, f"whole file, which {path} names", ts_helper(p))
+        elif ts_is_shell(path, text):
+            for line, kind in ts_shell_sites(text):
+                site(path, lines, line, kind)
+            for p in ts_named(tree, text, [".", os.path.dirname(path)]):
+                whole(p, f"whole file, which {path} names", ts_helper(p))
+    left = {}
+    for e in reviewed:
+        if isinstance(e.get("reaches"), list):
+            left.setdefault((e["path"], e["sha256"]), []).append(e)
+    for s in sorted(sites, key=lambda s: (s["path"], s["line"])):
+        match = left.get((s["path"], s["sha256"])) or [None]
+        e = match.pop(0)
+        s["reaches"], s["review"] = (e["reaches"], e.get("review", "")) if e else (None, "not reviewed")
+        for p in s["reaches"] or []:
+            whole(p, f"whole file, which the reviewed site {s['path']}:{s['line']} reaches", False)
+    return entries, why, sorted(sites, key=lambda s: (s["path"], s["line"]))
+
+
+def read_pin(path):
+    """The pin at PATH: ({"modes": [mode], "files": {path: sha256}, "sites": [entry]}, None), or (None, why)."""
+    pin, why = read_json(path)
+    name = os.path.basename(path)
+    if why:
+        return None, f"the pin {name} cannot be read ({why})"
+    modes = pin.get("modes") if isinstance(pin, dict) else None
+    files = pin.get("files") if isinstance(pin, dict) else None
+    sites = pin.get("sites", []) if isinstance(pin, dict) else None
+    if not (isinstance(modes, list) and modes and all(isinstance(m, str) for m in modes) and isinstance(files, list)
+            and all(isinstance(e, dict) and isinstance(e.get("path"), str) and isinstance(e.get("sha256"), str) for e in files)
+            and isinstance(sites, list)
+            and all(isinstance(e, dict) and isinstance(e.get("path"), str) and isinstance(e.get("sha256"), str)
+                    and (e.get("reaches") is None or isinstance(e.get("reaches"), list)) for e in sites)):
+        return None, f"the pin {name} holds no runner modes, files and sites it can read"
+    return {"modes": modes, "files": {e["path"]: e["sha256"] for e in files}, "sites": sites}, None
+
+
+def cmd_ts_drift_pin(tree, modes, path=TS_DRIFT_PIN):
+    """Writes the pin at PATH from TREE's CI surface (ts_surface) with MODES, the runner modes the
+    workflows run as whoever pins reads them there (no reader can tell them whole), or PATH's own modes
+    when none are given; each site keeps the review PATH holds for its file and text. One entry a line,
+    sorted by path, so that a re-pin's diff names each change. Stops, writing nothing, when a file of the
+    surface cannot be read; stops after writing when a site is not reviewed, for a person to read it and
+    fill in what it reaches and why, then pin again."""
+    pin, why = read_pin(path)
+    if not modes:
+        if why:
+            sys.exit(f"::error::no runner mode given, and {why}")
+        modes = pin["modes"]
+    entries, why, sites = ts_surface(tree, pin["sites"] if pin else ())
+    why += [f"{p}: {what}" for p, (what, sha) in sorted(entries.items()) if sha is None]
+    if why:
+        sys.exit("::error::the CI surface cannot be pinned: " + "; ".join(why))
+
+    def block(name, rows, last):
+        end = "" if last else ","
+        return [f'  "{name}": []{end}'] if not rows else \
+            [f'  "{name}": ['] + [f"    {r}," for r in rows[:-1]] + [f"    {rows[-1]}", f"  ]{end}"]
+
+    site_rows = [json.dumps({k: s[k] for k in ("path", "line", "kind", "text", "sha256", "reaches", "review")}, ensure_ascii=False)
+                 for s in sites]
+    rows = [json.dumps({"path": p, "pinned": what, "sha256": sha}, ensure_ascii=False) for p, (what, sha) in sorted(entries.items())]
+    lines = ["{", f'  "comment": {json.dumps(TS_PIN_COMMENT)},', f'  "modes": {json.dumps(list(modes))},']
+    lines += block("sites", site_rows, False) + block("files", rows, True) + ["}"]
+    open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    print(f"PIN {path}: {len(rows)} files, {len(sites)} sites; modes {', '.join(modes)}")
+    unreviewed = [f"{s['path']}:{s['line']}: {s['text']}" for s in sites if s["reaches"] is None]
+    if unreviewed:
+        sys.exit(f"::error::{len(unreviewed)} sites are not reviewed (fill in their reaches and review in {path}, then pin "
+                 "again): " + "; ".join(unreviewed))
+
+
+def ts_drift(tree, runner=ts_runner_output, pin_path=TS_DRIFT_PIN):
+    """The ts-native row's unit TS_DRIFT_UNIT. Each suite that a mode of upstream's runner the pin names
+    runs (RUNNER: its dry run in TREE) and no row runs (ts_suite_gaps) is a failure. A file of TREE's CI
+    surface (ts_surface) that differs from the pin, is new, is gone or cannot be read, or a site no one
+    has reviewed, makes the unit UNKNOWN, named, as does a dry run it cannot read whole, a unit it cannot
+    model or a pin it cannot read, unless a suite fails it; PASS names each suite it compared."""
+    start = time.monotonic()
+    unread, suites = [], []
+    selectors, why = ts_unit_selectors(TS_SMALL + TS_NATIVE)
+    if why:
+        unread.append(f"the TypeScript rows: {why}")
+    pin, pin_why = read_pin(pin_path)
+    entries, why, sites = ts_surface(tree, pin["sites"] if pin else ())
+    unread += why + ([pin_why] if pin_why else [])
+    pinned = pin["files"] if pin else {}
+    for path in sorted(set(entries) | set(pinned)):
+        what, sha = entries.get(path, (None, None))
+        if path in entries and sha is None:
+            unread.append(f"{path}: {what}")
+        elif pin is None:
+            continue
+        elif path not in entries:
+            unread.append(f"{path}, which the pin records, is no longer in the tree's CI surface")
+        elif path not in pinned:
+            unread.append(f"{path} ({what}) is new since the pin")
+        elif sha != pinned[path]:
+            unread.append(f"{path} ({what}) differs from the pin")
+    unread += [f"{s['path']}:{s['line']}: {s['kind']} that no one has reviewed: {s['text']}"
+               for s in sites if pin and s["reaches"] is None]
+    for mode in pin["modes"] if pin else []:
+        got, why = ts_runner_suites(*runner(tree, mode))
+        if why:
+            unread.append(f"{TS_RUNNER}'s --dry-run of {mode}: {why}")
+        else:
+            suites += [(mode, suite) for _, suite in got]
+    fails, groups, listed = [], {}, {}
+    for mode, suite in suites:
+        groups.setdefault(mode, []).append(ts_suite_name(suite))
+        for gap in ts_suite_gaps(tree, suite, selectors, listed) if selectors is not None else []:
+            f = f"upstream's {TS_RUNNER} {mode} runs {gap}, which no sami-checks row runs"
+            if f not in fails:
+                fails.append(f)
+    status = "FAIL" if fails else "UNKNOWN" if unread else "PASS"
+    compared = [f"{TS_RUNNER} {mode} ({len(s)}: {'; '.join(s[:12])}{f', and {len(s) - 12} more' if len(s) > 12 else ''})"
+                for mode, s in groups.items()]
+    note = "; ".join(([f"not read: {'; '.join(unread)}"] if unread else [])
+                     + ([f"each suite of the pinned modes is one a sami-checks row runs, and the {len(entries)} files and "
+                         f"{len(sites)} reviewed sites of the CI surface are as pinned"] if status == "PASS" else [])
+                     + ["compared " + "; ".join(compared) if compared else "nothing compared"])
+    return result("ts-native", TS_DRIFT_UNIT, "runner", status, 0, time.monotonic() - start, int(status == "PASS"), len(fails),
+                  failures=fails, note=note)
+
+
+def plant_ts(row, tree):
+    """The ts-small or ts-native row's plant (TS_PLANT_TEST) in each bun unit of the row: at the end of
+    the first test file its arguments name, else in a new file in the first directory they name (the
+    unit's own when they name none); for ts-native also TS_PLANT_PACKAGE, first in upstream's runner's
+    TS_PLANT_LIST. A place that is not there stops the job, so the control cannot pass quietly."""
+    for unit, d, _, args in TS_SMALL if row == "ts-small" else TS_NATIVE:
+        files = [a for a in args if BUN_TEST_FILE.search(a)]
+        if files:
+            path = os.path.normpath(os.path.join(d, files[0]))
+            p = os.path.join(tree, path)
+            if not os.path.isfile(p):
+                sys.exit(f"::error::{path}, the test file of the {row} unit {unit}, is not in the tree: no place for its plant")
+            body = open(p, encoding="utf-8").read()
+            body += ("" if body.endswith("\n") else "\n") + f"\n{TS_PLANT_IMPORT}\n{TS_PLANT_TEST}\n"
+        else:
+            where = os.path.normpath(os.path.join(d, *[a for a in args if not a.startswith("-")][:1]))
+            if not os.path.isdir(os.path.join(tree, where)):
+                sys.exit(f"::error::{where}, where the {row} unit {unit} looks for tests, is not in the tree: no place for its plant")
+            path = os.path.join(where, f"{TS_PLANT}.test.ts")
+            p = os.path.join(tree, path)
+            body = f"{TS_PLANT_IMPORT}\n\n{TS_PLANT_TEST}\n"
+        open(p, "w", encoding="utf-8").write(body)
+        print(f"PLANT {row}: {unit}: {path}:{body.count(chr(10))}: {TS_PLANT_TEST}")
+    if row == "ts-native":
+        p = os.path.join(tree, TS_RUNNER)
+        text = open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
+        m = re.search(rf"^[ \t]*const[ \t]+{TS_PLANT_LIST}\b[^=\n]*=[ \t]*\[", text, re.M)
+        if m is None:
+            sys.exit(f"::error::{TS_RUNNER} has no array {TS_PLANT_LIST} for the ts-native plant")
+        line = f'"{TS_PLANT_PACKAGE}",'
+        open(p, "w", encoding="utf-8").write(f"{text[:m.end()]}\n\t{line}{text[m.end():]}")
+        print(f"PLANT ts-native: {TS_DRIFT_UNIT}: {TS_RUNNER}:{text[:m.end()].count(chr(10)) + 2}: {line}")
+
+
 def cmd_plant(what, tree):
     """Puts a row's planted fault (PLANTS) in TREE and prints where."""
     if what == "rustfmt":
@@ -7284,6 +9082,8 @@ def cmd_plant(what, tree):
         return plant_builtins_lint(tree)
     if what == "bazel-lock":
         return plant_bazel_lock(tree)
+    if what in ("ts-small", "ts-native"):
+        return plant_ts(what, tree)
     path, text, _ = PLANTS[what]
     p = os.path.join(tree, path)
     lines = open(p, encoding="utf-8").read().split("\n")
@@ -7311,7 +9111,14 @@ def main(argv):
     elif c == "shard":
         cmd_shard(*a)
     elif c == "ts-small":
-        cmd_ts_small()
+        cmd_ts_units(TS_SMALL)
+    elif c == "ts-native":
+        cmd_ts_units(TS_NATIVE)
+    elif c == "ts-drift":
+        tree, = a
+        print(json.dumps(ts_drift(tree)))
+    elif c == "ts-drift-pin":
+        cmd_ts_drift_pin(a[0], a[1:])
     elif c == "libtest":
         print(json.dumps(parse_libtest(*a)))
     elif c == "nextest":
