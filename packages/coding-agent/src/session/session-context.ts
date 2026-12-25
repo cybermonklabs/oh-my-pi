@@ -42,7 +42,12 @@ import {
 	withoutLeftOutTurns,
 } from "./messages";
 import { coldRolloverRequestMark } from "./cold-message";
-import { copyCompactionSummaryEntry, type Journal, setCompactionSummaryEntry } from "./compaction-summary-entry";
+import {
+	compactionArchiveKey,
+	copyCompactionSummaryEntry,
+	type Journal,
+	setCompactionSummaryEntry,
+} from "./compaction-summary-entry";
 import {
 	CONTEXT_NOTES_ENTRY_TYPE,
 	contextNotesEntriesRead,
@@ -884,9 +889,16 @@ export function buildSessionContext(
 				historyRewriteAt,
 			},
 		);
-		// The archive's reader finds this compaction, in this journal, through the message or a copy that keeps its blocks.
+		// The archive's reader finds this compaction, in this journal, through the message or a copy that keeps its blocks,
+		// and tells from the archive its blocks were built from whether a patch has changed that archive since.
 		if (options?.journal !== undefined) {
-			setCompactionSummaryEntry(compactionSummaryMsg, { journal: options.journal, entryId: compaction.id });
+			// Blocks built with no resolver read every blob reference as a notice; so does the key.
+			const resolve = options.resolveFrameData ?? (() => undefined);
+			setCompactionSummaryEntry(compactionSummaryMsg, {
+				journal: options.journal,
+				entryId: compaction.id,
+				archive: compactionArchiveKey(compaction, resolve) ?? null,
+			});
 		}
 		// Agent context (non-transcript): summary first so the LLM sees the
 		// compacted context before recent messages.

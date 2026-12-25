@@ -32,6 +32,7 @@ import {
 	applyEntryPatches as applyStoredEntryPatches,
 	ENTRY_PATCH_CUSTOM_TYPE,
 	entryAcceptsPatch,
+	type EntryPatch as StoredEntryPatch,
 	isEntryPatchData,
 	isEntryPatchRecord,
 } from "@oh-my-pi/pi-utils/entry-patches";
@@ -84,7 +85,7 @@ import {
 } from "./cold-entry-policy";
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
-import type { Journal } from "./compaction-summary-entry";
+import { type Journal, noteArchiveWrite } from "./compaction-summary-entry";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -1625,6 +1626,9 @@ function findTailCut(records: readonly FileEntry[], sessionId: string): TailCut 
 	}
 }
 
+/** The operation a session read from its newest compaction on refuses once its resume record no longer holds. */
+const RESUME_RECORD_CHANGED = "read a resume record after its rules or clock changed";
+
 /**
  * The ids of the entries `entry` patches in place, as a load applies it: the targets of an `entry_patch` record and
  * of a `tool_result_prune` record; none for another entry, and none for a malformed record, which a load skips.
@@ -1633,6 +1637,29 @@ function patchedEntryIds(entry: FileEntry): string[] {
 	if (isEntryPatchRecord(entry))
 		return isEntryPatchData(entry.data) ? entry.data.patches.map(patch => patch.entryId) : [];
 	return toolResultPruneTargets(entry);
+}
+
+/** The fields `patch` sets, by name: `entry.<field>` on the entry, `message.<field>` on its message. */
+function patchedFields(patch: StoredEntryPatch): string[] {
+	const fields: string[] = [];
+	for (const [field, value] of Object.entries(patch.entry ?? {}))
+		if (value !== undefined) fields.push(`entry.${field}`);
+	for (const [field, value] of Object.entries(patch.message ?? {})) {
+		if (value !== undefined) fields.push(`message.${field}`);
+	}
+	return fields;
+}
+
+/** `patch` without the fields `gone` names ({@link patchedFields}), or `undefined` when it then sets none. */
+function patchWithout(patch: StoredEntryPatch, gone: ReadonlySet<string>): StoredEntryPatch | undefined {
+	const keep = (fields: object | undefined, place: string): object | undefined => {
+		const kept = Object.entries(fields ?? {}).filter(([field]) => !gone.has(`${place}.${field}`));
+		return kept.length > 0 ? Object.fromEntries(kept) : undefined;
+	};
+	const entry = keep(patch.entry, "entry");
+	const message = keep(patch.message, "message");
+	if (!entry && !message) return undefined;
+	return { entryId: patch.entryId, ...(entry ? { entry } : {}), ...(message ? { message } : {}) };
 }
 
 /**
@@ -3597,6 +3624,8 @@ export class SessionManager {
 		const targets = wholeTargetsOf(this.#index, hydrated);
 		const pruned = applyToolResultPrunes(kept, targets);
 		const patched = applyEntryPatches(kept, targets);
+		// Past the adopted records, this manager's entries not yet in the file: the append writes them after those.
+		if (found.extendsFrontier && patched) this.#trimUnwrittenPatches(kept, found.at + kept.length);
 		for (const target of hydrated) {
 			if (!convertToColdEntry(target, () => this.#openColdStore()))
 				resolveBlobRefsInEntriesSync([target], this.#blobs);
@@ -3611,6 +3640,38 @@ export class SessionManager {
 				sessionFile: this.#sessionFile,
 				adopted: kept.length,
 			});
+	}
+
+	/**
+	 * Takes the fields `foreign`, records another writer appended and that just applied, set on this manager's entries
+	 * out of this manager's own `entry_patch` records from `firstUnwritten` on, which are not yet in the file (a failed
+	 * write's among them) and which the append writes after them. Each local value was set before the foreign records
+	 * applied, so memory holds the foreign value; without this, the file would replay the local one over it. A record
+	 * left with no field holds `{ patches: [] }`, as a full rewrite writes every record.
+	 */
+	#trimUnwrittenPatches(foreign: readonly SessionEntry[], firstUnwritten: number): void {
+		const applied = new Set<string>();
+		for (const record of foreign) {
+			if (!isEntryPatchRecord(record) || !isEntryPatchData(record.data)) continue;
+			for (const patch of record.data.patches) {
+				const target = this.#index.get(patch.entryId);
+				if (!target || !entryAcceptsPatch(target, patch)) continue;
+				for (const field of patchedFields(patch)) applied.add(`${patch.entryId}\u0000${field}`);
+			}
+		}
+		for (let index = firstUnwritten; index < this.#entries.length; index++) {
+			const record = this.#entries[index]!;
+			if (!isEntryPatchRecord(record) || !isEntryPatchData(record.data)) continue;
+			let trimmed = false;
+			const patches = record.data.patches.flatMap(patch => {
+				const gone = patchedFields(patch).filter(field => applied.has(`${patch.entryId}\u0000${field}`));
+				if (gone.length === 0) return [patch];
+				trimmed = true;
+				const kept = patchWithout(patch, new Set(gone));
+				return kept ? [kept] : [];
+			});
+			if (trimmed) record.data = { patches };
+		}
 	}
 
 	/**
@@ -6311,6 +6372,8 @@ export class SessionManager {
 
 	/** Synchronous variant of {@link putBlob} for rebuild-only render paths. */
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
+		// A frame that names this blob reads as its image from now on, where it read as a notice before.
+		noteArchiveWrite();
 		return this.#blobs.putSync(data, options);
 	}
 
@@ -9613,10 +9676,7 @@ export class SessionManager {
 		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${records}`;
 		const branch = this.#index.branchView(false);
 		try {
-			const record = this.#history?.record;
-			if (record && (record.rules !== carryRulesDigest() || now < record.builtAt)) {
-				throw new SessionHistoryNotLoadedError("read a resume record after its rules or clock changed");
-			}
+			if (!this.#resumeRecordHolds(now)) throw new SessionHistoryNotLoadedError(RESUME_RECORD_CHANGED);
 			return this.#reducerReads.read(
 				reducer,
 				this.#entries,
@@ -11009,6 +11069,8 @@ export class SessionManager {
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.#bodyRevision++;
+		// An in-place update can change a snapcompact archive inside the objects an entry holds.
+		noteArchiveWrite();
 		if (!this.#persist || !this.#sessionFile) return;
 		// The file is written whole: the entries before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
@@ -11095,6 +11157,8 @@ export class SessionManager {
 		let writeSucceeded = false;
 		try {
 			for (const { target, patch } of changes) setPatchedFields(target, patch);
+			// A patch that passes an entry's own `preserveData` back keeps that object, changed in place.
+			if (changes.some(({ patch }) => patch.entry?.preserveData !== undefined)) noteArchiveWrite();
 			if (!rewrite) {
 				this.#bodyRevision++;
 				const record: CustomEntry = {
@@ -11118,6 +11182,40 @@ export class SessionManager {
 		} finally {
 			if (patchToken) this.#settlePatchWrite(patchToken, writeSucceeded);
 		}
+	}
+
+	/**
+	 * {@link patchEntries} for patches made from what the entries hold now, which another writer may replace at any
+	 * moment: first takes in the entries another writer appended to the session file (as the next append would), then
+	 * asks `prepare` for the patches, built from the entries as they now are (`undefined`: none). A record of another
+	 * writer taken in before this one is written still wins over it ({@link #trimUnwrittenPatches}). Resolves whether
+	 * patches were set.
+	 */
+	async patchEntriesWith(prepare: () => readonly EntryPatch[] | undefined): Promise<boolean> {
+		this.#takeInForeignAppends();
+		const patches = prepare();
+		if (!patches || patches.length === 0) return false;
+		await this.patchEntries(patches);
+		return true;
+	}
+
+	/**
+	 * Takes in, writing nothing, the entries another writer appended to the session file past this manager's frontier,
+	 * as the next append does first ({@link #frontierMatchingSessionFile}). Does nothing where that append would wait
+	 * or rewrite the file instead: a conflict recovery then takes them in.
+	 */
+	#takeInForeignAppends(): void {
+		const file = this.#sessionFile;
+		if (
+			!file ||
+			this.#sessionFileRelocating ||
+			this.#atomicRewriteFenceEpoch === this.#diskEpoch ||
+			this.#scopeLoad ||
+			this.#storage.isLoaded?.(file) === false
+		) {
+			return;
+		}
+		this.#frontierMatchingSessionFile();
 	}
 
 	/**
@@ -11323,6 +11421,39 @@ export class SessionManager {
 		const branch = this.#index.branchView(false);
 		const compactions = readCompactions(branch, this.#coldCutModel);
 		return this.#index.branchViewFrom(coldCutPathIndex(branch, compactions), compactions, this.#bodyRevision);
+	}
+
+	/**
+	 * The model the cut of a session read from its newest compaction on was last computed for, which
+	 * {@link getBranchFromCut} checks the model context's bound under; a context build for a model of another provider
+	 * or API sets it again. Compared by identity.
+	 */
+	get historyBoundModel(): Model | undefined {
+		return this.#coldCutModel;
+	}
+
+	/**
+	 * What a reader that keeps an answer it derived from the loaded entries compares to see that a read of the branch
+	 * from the cut ({@link getBranchFromCut}) would still read what that answer was derived from: the bodies' revision
+	 * and the digest of the reducer settings, which that read checks its stored states against.
+	 */
+	get historyBoundRevision(): string {
+		return `${this.#bodyRevision}:${sessionReducersDigest()}`;
+	}
+
+	/**
+	 * Refuses, as a reducer read does ({@link readReducer}), to read on in a session read from its newest compaction on
+	 * once its resume record no longer holds: the carry rules or the clock changed since it was built. A reader that
+	 * keeps an answer it derived from the loaded entries, reading no branch for it, checks this each time it uses it.
+	 */
+	checkResumeRecord(now = Date.now()): void {
+		if (!this.#resumeRecordHolds(now)) this.#fence(RESUME_RECORD_CHANGED);
+	}
+
+	/** Whether this session's resume record, if it has one, was built under the carry rules in force now and not after `now`. */
+	#resumeRecordHolds(now: number): boolean {
+		const record = this.#history?.record;
+		return !record || (record.rules === carryRulesDigest() && now >= record.builtAt);
 	}
 
 	/**
@@ -11534,6 +11665,7 @@ export class SessionManager {
 		if (!entry) throw new Error(`Entry ${id} not found`);
 		const wasCold = hydrateColdEntry(entry);
 		const result = update(entry);
+		if (entry.type === "compaction") noteArchiveWrite();
 		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
 		return result;
 	}
