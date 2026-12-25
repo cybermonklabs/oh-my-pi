@@ -13,21 +13,14 @@ set -euo pipefail
 
 case "$1" in
 setup)
-	if [ "$RUNNER_OS" = Windows ]; then
-		pc=$(cygpath -m "$RUNNER_TEMP")/pc
-		py=python
-		git config --global core.longpaths true
-	else
-		pc=$RUNNER_TEMP/pc
-		py=python3
-	fi
+	pc=$RUNNER_TEMP/pc
 	mkdir -p "$pc/out" "$pc/logs" "$pc/up" "$pc/results" "$pc/upload"
 	{
 		echo "PC=$pc"
-		echo "PY=$py"
+		echo "PY=python3"
 		echo "CARGO_TARGET_DIR=$pc/out/target"
 	} >> "$GITHUB_ENV"
-	echo "PC=$pc image=${ImageOS:-?}/${ImageVersion:-?} cpus=$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo "${NUMBER_OF_PROCESSORS:-?}")"
+	echo "PC=$pc image=${ImageOS:-?}/${ImageVersion:-?} cpus=$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo "?")"
 	;;
 checkout)
 	sha=$2

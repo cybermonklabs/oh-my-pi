@@ -295,7 +295,7 @@ jobs:
             echo "zsh=$(zsh --version 2> /dev/null || echo none)"
             echo "bash=$(bash --version | head -n 1)"
             echo "bash_path=$(command -v bash)"
-            echo "cpus=$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo "${NUMBER_OF_PROCESSORS:-?}")"
+            echo "cpus=$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo "?")"
             if [ "$RUNNER_OS" = macOS ]; then echo "kern.corefile=$(sysctl -n kern.corefile)"; fi
           } | tee "$PC/results/host.env"
       - name: Tests

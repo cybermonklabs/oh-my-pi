@@ -11,7 +11,7 @@
 #         -f commit=<sha> [-f rows=<row>,<row>...] [-f silent=<job name>] [-f plant=docs|changelog|rustfmt|membench|bazel-lock|ts-small|ts-native] [-f previous=<run id>]
 #     `rows` selects the rows the run runs: all (the default), or a comma list of the summary's row
 #     names (sc.py ROW_KEYS): set-runner, set-root, lib4, builtins, workspace, ts-small, ts-native,
-#     ts-ca, ts-sql, checkts, macos, windows, clippy, skipforms, gv-set-uid1000, gv-set-root,
+#     ts-ca, ts-sql, checkts, macos, clippy, skipforms, gv-set-uid1000, gv-set-root,
 #     gv-lib4-uid1000, gv-lib4-root, gv-builtins-uid1000, gv-builtins-root, gv-orphan-uid1000,
 #     gv-orphan-root, docs, changelog, rustfmt, membench, bazel-lock, subagent-memory, rust_test,
 #     rust_test_macos. A name that is no row fails the plan, which lists them.
@@ -79,16 +79,16 @@
 #     (.github/sami/rust-test-early-listings.sh), and rust-test-drift compares them with rust_test's
 #     own as soon as it ends. The summary has a row for each of the two jobs, read from that job's
 #     result; a drift fails rust_test's row.
-#   - macOS and Windows: platform-checks.yml (the fork's platform checks, a called workflow) builds
-#     omp-shell's tests once per platform on macos-15 and windows-2025 and runs them under nextest;
-#     the summary reads its own report (pc-report) as one unit per platform.
+#   - macOS: platform-checks.yml (the fork's platform checks, a called workflow) builds omp-shell's
+#     tests once on macos-15 and runs them under nextest; the summary reads its own report
+#     (pc-report) as one unit.
 #   - clippy: cargo clippy --tests --no-deps --keep-going --message-format=json -- --cap-lints warn of
 #     omp-shell, omp-vcs, omp-vfs, omp-xfs, omp-builtins and omp-natives, one unit per crate, then each
 #     crate again with an unused import planted as its control (.github/sami-checks/clippy.sh). A
 #     crate fails only on findings beyond .github/sami-checks/clippy-baseline.txt, the findings the
 #     release already has (the cut's rule, at no second build); its header says how to regenerate
-#     it. It lints Linux code only; code built only for macOS or Windows is compiled, not linted, in
-#     the platform rows. cargo builds no unit whose dependency did not compile, so each unit of a
+#     it. It lints Linux code only; code built only for macOS is compiled, not linted, in the macOS
+#     row. cargo builds no unit whose dependency did not compile, so each unit of a
 #     crate (its lib, bins and tests, from cargo metadata) that the log shows was not linted reads
 #     UNKNOWN, named; a finding the crate's run did read still fails it.
 #   - rustfmt: cargo fmt --all --check -v in each cargo workspace the gate builds, the root one and
@@ -1399,7 +1399,7 @@ jobs:
           if-no-files-found: warn
 
   platforms:
-    # macOS and Windows: the fork's platform checks, called on the candidate. Its report job's
+    # macOS: the fork's platform checks, called on the candidate. Its report job's
     # pc-report is what the summary reads.
     name: platforms
     needs: plan
@@ -1617,8 +1617,8 @@ jobs:
           SC_RUST_JOBS: "rust-test=${{ needs.rust-test.result }} rust-test-cold=${{ needs.rust-test-cold.result }} rust-test-drift=${{ needs.rust-test-drift.result }} rust-test-compare=${{ needs.rust-test-compare.result }} rust-test-macos=${{ needs.rust-test-macos.result }}"
         run: |
           mkdir -p "$SC/report" "$SC/results/sc-skip-lines" "$SC/build" "$SC/pc"
-          # The control `silent=platforms`: the platform results are not read, so both rows must be UNKNOWN.
-          # A run whose rows are neither platform's has no platform report to read.
+          # The control `silent=platforms`: the platform results are not read, so the macOS row must read UNKNOWN.
+          # A run that does not run the macOS row has no platform report to read.
           if [ -n "$SC_PLATFORMS" ] && [ "$SC_SILENT" != platforms ]; then
             python3 tool/.github/sami-checks/sc.py platforms "$SC/pc" "$SC/results/sc-res-platforms" ||
               echo "::error::the platform report reader failed, so the platform rows read UNKNOWN"
