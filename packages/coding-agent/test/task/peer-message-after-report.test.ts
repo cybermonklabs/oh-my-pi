@@ -24,7 +24,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 
@@ -154,7 +154,9 @@ async function startRun(options: {
 	cleanups.push(unregisterSink, () => authStorage.close());
 	// The peer has no session: what the subagent sends it lands on this bus waiter.
 	AgentRegistry.global().register({ id: PEER_ID, displayName: "peer", kind: "sub", session: null });
-	const peerInbox = IrcBus.global().wait(PEER_ID, { from: AGENT_ID }, 10_000);
+	const bus = IrcBus.global();
+	const peerInbox = bus.wait(PEER_ID, { from: AGENT_ID }, 0);
+	cleanups.push(() => bus.forgetAgent(PEER_ID));
 	const run = runSubprocess({
 		cwd,
 		artifactsDir,
@@ -192,7 +194,8 @@ async function startRun(options: {
 		artifactsDir,
 		delivered: () => deliveries.join("\n"),
 		deliveries,
-		peerReply: async () => (await peerInbox)?.body,
+		peerReply: async () =>
+			(await withTimeout(peerInbox, 10_000, "The peer did not receive the reporter's reply"))?.body,
 		mock,
 		/** Whether any request showed the model the peer's message. */
 		sawPeer: () => mock.calls.some(call => latestInput(call.context).includes(PEER_BODY)),

@@ -146,6 +146,12 @@ describe("write agent:// messaging", () => {
 		try {
 			const result = await new WriteTool(session).execute("early", { path: "agent://Queued", content: "use v2" });
 			expect(result.isError).toBeFalsy();
+			const jobId = result.details?.message?.jobId;
+			if (!jobId) throw new Error("Expected a queued message job");
+			const delivery = manager.getJob(jobId);
+			if (!delivery) throw new Error(`Expected message job ${jobId}`);
+			await delivery.promise;
+			expect(delivery.status).toBe("completed");
 			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject([{ to: "Queued" }]);
 			expect(IrcBus.global().take("Queued")).toMatchObject({ from: "Main", to: "Queued", body: "use v2" });
 		} finally {
