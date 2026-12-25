@@ -374,6 +374,9 @@ export function useKeptTurnSessions(): KeptTurnSessions {
 					"compaction.enabled": false,
 					"retry.baseDelayMs": 1,
 					"retry.maxRetries": MAX_RETRIES,
+					// These sessions are about what a kept turn leaves in the transcript, not how long a turn waits a
+					// rate limit out: bound the retry-later wait at the backoffs these cases expect.
+					"retry.retryAfterTotalWaitMs": MAX_RETRIES * 30_000,
 					"retry.maxDelayMs": MAX_DELAY_MS,
 					...options.settings,
 				}),

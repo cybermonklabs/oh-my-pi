@@ -93,9 +93,15 @@ export interface ServingModel {
 const RETRY_BACKOFF_MAX_DELAY_MS = 8_000;
 const RETRY_BACKOFF_JITTER_RATIO = 0.25;
 
-/** Exponential backoff for `attempt`, capped; the jitter policies below shape it. */
+/**
+ * Exponential backoff for `attempt`, capped; the jitter policies below shape it. A base of zero stays zero at
+ * every attempt: past attempt 1025 the doubling is `Infinity`, and `0 * Infinity` is `NaN`, which then defeated
+ * the provider's own header bump and poisoned the accumulated wait (OpenAI-family review, P3).
+ */
 function cappedRetryBackoffMs(baseDelayMs: number, attempt: number): number {
-	return Math.min(Math.max(0, baseDelayMs) * 2 ** Math.max(0, attempt - 1), RETRY_BACKOFF_MAX_DELAY_MS);
+	const base = Math.max(0, baseDelayMs);
+	if (base === 0) return 0;
+	return Math.min(base * 2 ** Math.max(0, attempt - 1), RETRY_BACKOFF_MAX_DELAY_MS);
 }
 
 /** Calculates capped exponential retry delay with downward jitter. */

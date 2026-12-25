@@ -1040,6 +1040,14 @@ export class TurnRecovery {
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
 	/**
+	 * How long this saga has already slept out failures that asked to be retried later
+	 * ({@link #asksToBeRetriedLater}), in ms: the waits it took, not the time that passed, so a slow provider
+	 * request or a wall-clock change spends none of the bound. Such a failure outlives `retry.maxRetries`, so time,
+	 * not an attempt count, is what bounds it: `retry.retryAfterTotalWaitMs`. Cleared with the saga
+	 * ({@link #takeRetrySaga}).
+	 */
+	#retryLaterWaitedMs = 0;
+	/**
 	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`): the
 	 * chain key that names it, and whether a turn on it has settled (gates the one-shot
 	 * `retry_fallback_succeeded`).
@@ -2024,6 +2032,28 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Whether `message` asks to be retried later: a rate limit (an HTTP 429 that is not a usage limit), or any
+	 * failure whose response stated a wait (`statedWaitMs`, from its `retry-after` header or the provider's own
+	 * hint). The provider is saying the request is fine and the moment is not, so the turn waits it out past
+	 * `retry.maxRetries`, until `retry.retryAfterTotalWaitMs`.
+	 *
+	 * Not a usage limit (a quota window has its own, far longer wait, under `retry.waitForUsageReset`), not a dead
+	 * account (`spent`: a billing cap or an empty prepaid balance, where no wait brings the money back), and not a
+	 * local `apiKey` command that produced no key: it writes its own `retry-after-ms=` into its text, and its cap
+	 * (`KEY_COMMAND_MAX_RETRIES`, three per turn in docs/models.md) is what bounds it, not a provider's pacing.
+	 */
+	#asksToBeRetriedLater(
+		message: AssistantMessage,
+		id: number,
+		statedWaitMs: number | undefined,
+		spent: boolean,
+	): boolean {
+		if (spent || AIError.is(id, AIError.Flag.UsageLimit)) return false;
+		if (isApiKeyCommandFailureMessage(message.errorMessage)) return false;
+		return this.#isRateLimit(message, id) || statedWaitMs !== undefined;
+	}
+
+	/**
 	 * Appends the reminder that continues `turn`, a failed turn kept in
 	 * context, to the live context: pick up where it stopped, `template` says
 	 * why. A hidden custom message, so the model gets it as a developer message
@@ -2430,6 +2460,7 @@ export class TurnRecovery {
 		this.#retryAttempt = 0;
 		this.#retriedTurn = undefined;
 		this.#attemptFailure = undefined;
+		this.#retryLaterWaitedMs = 0;
 		const pendingRetryErrors = this.#pendingRetryErrors;
 		this.#clearPendingRetryErrors();
 		const promise = this.#retryPromise;
@@ -4484,9 +4515,10 @@ export class TurnRecovery {
 	 *   is recorded and the next run's hook waits for the soonest cooldown within `retry.maxDelayMs`, or
 	 *   ends the turn with the retryable `model_cooldown` stop past it. Like a switch, it takes no
 	 *   same-model retry budget: the wait bound and the cooldowns end a saga whose models keep failing;
-	 * - `same`: none can serve now and sami's rule retries the failed model: rather than wait for a
-	 *   cooling one (`sameModelRetry`), or when no other route can serve at all (`retriesFailedRoute`,
-	 *   also for a rate limit that `retry.rateLimitWalksChain` walks): nothing is recorded, since the
+	 * - `same`: sami's rule retries the failed model: rather than wait for a cooling one
+	 *   (`sameModelRetry`), or because the policy will send to it again (`retriesFailedRoute`) and no
+	 *   other route can serve at all, or the only ones that could are cooling past `retry.maxDelayMs`,
+	 *   which is longer than this turn may wait for any one of them: nothing is recorded, since the
 	 *   guard would refuse that retry on a cooling route, and the policy retries the failed model;
 	 * - `end`: no other route can serve and none is cooling (or there is no other candidate at all), and
 	 *   no same-model retry follows: the walk found nothing, the cooldown is recorded, and the policy ends
@@ -4511,7 +4543,7 @@ export class TurnRecovery {
 		options: {
 			/** sami's rule takes another attempt on the failed route rather than wait for a cooling one. */
 			sameModelRetry: boolean;
-			/** sami's rule takes another attempt on the failed route when no other route can serve. */
+			/** Whether the policy will send to the failed route again ({@link TurnRecovery} `policySendsAgain`). */
 			retriesFailedRoute: boolean;
 			failure: RouteFailure;
 			refusalWalk: boolean;
@@ -4626,12 +4658,26 @@ export class TurnRecovery {
 				this.#retryWalkKeyless.add(formatModelStringWithRouting(candidate.model));
 			}
 		}
+		// Waiting for a cooling alternate stays the rule — `retry.rateLimitWalksChain`'s contract is that a rate
+		// limit reaches the chain after one request (bfe2b387), and rate-limit-failover.test.ts holds the release
+		// to it. What the two cases disagreed about is the SIZE of the wait: a route cooling 1.5s under the
+		// five-minute default is worth awaiting, while one cooling 120s against an 80s cap is a dead end, where
+		// awaiting it announced a continuation that ended `model_cooldown` before it sent and the attempt the
+		// policy had granted on the failed route would have been answered. So the failed route outranks a cooling
+		// alternate only when that alternate cools past the wait this turn may take.
+		const coolingUntilMs = answer.kind === "wait" || answer.kind === "blocked" ? answer.cooling.untilMs : undefined;
+		// The comparison describes the ALTERNATE, not the policy, so it is not gated on the policy: gated, a turn
+		// that will not send again stopped comparing at all and the ladder awaited a dead end, which then stood in
+		// the record as the reason the turn stopped — a cooling fallback — in place of the cumulative wait budget
+		// that actually ended it (OpenAI-family review, P2).
+		const coolsPastTheCap =
+			coolingUntilMs !== undefined && this.#waitCapMs() > 0 && coolingUntilMs - Date.now() > this.#waitCapMs();
 		const outcome: RouteAfterFailure =
 			answer.kind === "model"
 				? "switch"
 				: options.sameModelRetry
 					? "same"
-					: answer.kind !== "none"
+					: answer.kind !== "none" && !coolsPastTheCap
 						? "await"
 						: options.retriesFailedRoute
 							? "same"
@@ -4787,6 +4833,11 @@ export class TurnRecovery {
 			}),
 			details: { from: change.fromSelector, to: served.selector },
 		});
+	}
+
+	/** `retry.maxDelayMs`: the longest single wait this turn may take, and so the longest cooldown worth awaiting. */
+	#waitCapMs(): number {
+		return cfgRetry.get(this.#host.settings).maxDelayMs;
 	}
 
 	#parseRetryAfterMsFromError(errorMessage: string, headerRetryAfterMs: number | undefined): number | undefined {
@@ -5272,6 +5323,47 @@ export class TurnRecovery {
 		// Every category and shape of refusal takes this path. A model the walk has already
 		// left after a refusal is not asked again in the saga. There is nothing to wait out, so
 		// the retry goes at once.
+
+		// Whether this failure asks to be retried later: the chain consult below must know, or it cools the failing
+		// route as the turn's last one and the retry this policy then grants waits that cooldown out (OpenAI-family
+		// review of this commit, P1: a 429 with no Retry-After put the only route on a 300-second cooldown).
+		const retryLater = this.#asksToBeRetriedLater(
+			message,
+			id,
+			parsedRetryAfterMs,
+			billingCap || creditBalanceRejection,
+		);
+		// The wait this attempt would take, the figure the policy's own cap reads below.
+		const plannedDelayMs = Math.max(
+			usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
+				? parsedRetryAfterMs
+				: delayMs,
+			// The credit wait below never drops under its floor, so a cap below it ends the turn.
+			creditBalanceRejection ? AIError.CREDIT_BALANCE_BACKOFF_MS : 0,
+		);
+		// No branch below prohibits another send to the failed route: a refusal or an account-policy denial that
+		// only a switch recovers, a consult entered for a switch on an error the classifier would not retry, and a
+		// wait past the per-wait cap, which ends the turn instead of sleeping.
+		const sendNotProhibited =
+			!classifierRefusal &&
+			!accountPolicyDenial &&
+			!((options?.fireworksFastFallback || options?.hardErrorFallback) && !this.isRetryableError(message)) &&
+			!exceedsDelayCap(plannedDelayMs);
+		// The renewal the budget branch grants a retry-later failure. A wait of nothing is not a wait: a zero
+		// backoff would renew the attempt budget while adding nothing to the time budget, so neither bound could
+		// ever be reached.
+		const retryLaterRenewsBudget = retryLater && plannedDelayMs > 0;
+		const retryLaterWaitBudgetLeft =
+			retrySettings.retryAfterTotalWaitMs <= 0 || this.#retryLaterWaitedMs < retrySettings.retryAfterTotalWaitMs;
+		/**
+		 * The one answer to "will this policy send to this route again?", and the only thing the router's
+		 * same-route decision reads. Three reviews found three ways for the two to disagree — a spent attempt
+		 * budget the retry-later lane renews, a wait past the per-wait cap, a spent cumulative wait budget — each
+		 * of which cooled, or kept, a route against what the policy then did. Every branch below that prohibits
+		 * another send belongs in this one value, so the next one added cannot drift from it.
+		 */
+		const sendsAgainBeforeWaitBudget = sendNotProhibited && (!retryBudgetExhausted || retryLaterRenewsBudget);
+		const policySendsAgain = sendsAgainBeforeWaitBudget && (!retryLater || retryLaterWaitBudgetLeft);
 		let sameModelRefusalRetry = false;
 		if (classifierRefusal && currentSelector && !retryBudgetExhausted) {
 			const refusalKey = this.#refusalWalkKey(currentSelector);
@@ -5302,21 +5394,10 @@ export class TurnRecovery {
 			// instead: a spent budget, a refusal or account-policy denial, a
 			// hard-error or Fast-degrade consult the classifier would not retry, a
 			// wait past the fail-fast cap.
-			const sameModelRetryAvailable =
-				!retryBudgetExhausted &&
-				!classifierRefusal &&
-				!accountPolicyDenial &&
-				!((options?.fireworksFastFallback || options?.hardErrorFallback) && !this.isRetryableError(message)) &&
-				!exceedsDelayCap(
-					Math.max(
-						usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
-							? parsedRetryAfterMs
-							: delayMs,
-						// The credit wait below never drops under its floor, so a cap
-						// below it ends the turn: defer no fallback for that retry.
-						creditBalanceRejection ? AIError.CREDIT_BALANCE_BACKOFF_MS : 0,
-					),
-				);
+			// The same decision the router is given, with attempts left: what the chain consult defers for. As its
+			// own expression it carried a second opinion that three paths (`rateLimitHoldsModel`, the signer hold,
+			// `#routeAfterFailure`'s ladder) then read over the predicate (OpenAI-family review, P1).
+			const sameModelRetryAvailable = policySendsAgain && !retryBudgetExhausted;
 			// Deferring a chain candidate only pays when another attempt on this
 			// model can succeed: not when `sameModelRetryAvailable` says the turn
 			// ends instead, and not under `retry.rateLimitWalksChain` for a rate
@@ -5369,7 +5450,7 @@ export class TurnRecovery {
 				const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
 				routeAfterFailure = await this.#routeAfterFailure(message, currentModel, {
 					sameModelRetry: deferToSameModel && !retryBudgetExhausted,
-					retriesFailedRoute: sameModelRetryAvailable,
+					retriesFailedRoute: policySendsAgain,
 					// A classifier refusal cools the refused route like any failure that walks, for the fixed time.
 					failure: classifierRefusal
 						? { cause: "refusal", errorMessage }
@@ -5406,12 +5487,22 @@ export class TurnRecovery {
 			);
 		}
 
+		// A failure that asks to be retried later outlives the attempt budget: what bounds it is time
+		// (`retry.retryAfterTotalWaitMs`, checked below with the final delay in hand), not a count of attempts. The
+		// chain consult above still ran, so a route that can serve now is taken first; only when none could is the
+		// same model given another budget. Everything else ends here as before.
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
 			// provider's fail-fast cap or reset window.
 			this.#retryAttempt = 1;
 			delayMs = 0;
+			// The attempt budget renews on everything the decision holds except the wait budget, because the end
+			// that the wait budget causes is the terminal check below, which names it. The router is given the
+			// whole decision, so the route is already cooling while this renewal runs.
+		} else if (retryBudgetExhausted && sendsAgainBeforeWaitBudget && !switchedModel && !switchedCredential) {
+			this.#retryAttempt = 1;
+			this.#usageLimitFailedCredentialIds.clear();
 		} else if (retryBudgetExhausted) {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
@@ -5502,6 +5593,41 @@ export class TurnRecovery {
 				record: { terminalTurn: message },
 			}));
 			return false;
+		}
+
+		// The cumulative bound on a failure that asks to be retried later, the one thing that ends such a turn:
+		// `retry.retryAfterTotalWaitMs`, measured from this saga's first such wait. It counts the time already
+		// waited, not the wait about to be taken, so a stated wait longer than the whole bound is still taken once
+		// (what bounds a single wait is `retry.maxDelayMs`) and the turn never ends having waited for nothing. The
+		// failed turn keeps the provider's own status and text — a reader, and a parent reading a subagent's end,
+		// must still see the rate limit — and why the run stopped waiting rides with the saga's end and the kept
+		// failure.
+		if (retryLater && !switchedCredential && !switchedModel) {
+			const totalWaitMs = retrySettings.retryAfterTotalWaitMs;
+			const waitedMs = this.#retryLaterWaitedMs;
+			// The wait about to be taken joins the total once this attempt goes on, so the count is of waits slept.
+			if (totalWaitMs <= 0 || waitedMs < totalWaitMs) this.#retryLaterWaitedMs += Math.max(0, delayMs);
+			if (totalWaitMs > 0 && waitedMs >= totalWaitMs) {
+				const attempt = this.#retryAttempt;
+				const reason = `The provider asked this run to wait, and it has slept ${Math.round(waitedMs / 1000)}s waiting it out, past retry.retryAfterTotalWaitMs (${totalWaitMs}ms). The assignment did not fail.`;
+				// The terminal reason, over any note an earlier route refusal left: a parent reading the child's
+				// stderr must see why the run stopped waiting, not which credential the fallback lacked
+				// (OpenAI-family review of this commit, P2).
+				const unresolved = this.#unresolvedFailure;
+				if (unresolved?.error === message) unresolved.reason = reason;
+				await this.#closeOwned(policyActor, () => ({
+					end: {
+						success: false,
+						attempt,
+						finalError: `${reason} Original error: ${errorMessage}`,
+						kind: retryFailureKind(id),
+						resetAtMs: providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome),
+					},
+					// As the spent-budget end does: this terminal failure supersedes the attempts recorded before it.
+					record: { terminalTurn: message, retryErrors: { status: "superseded" } },
+				}));
+				return false;
+			}
 		}
 
 		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs }, attemptId);

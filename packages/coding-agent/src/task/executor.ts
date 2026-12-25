@@ -2733,6 +2733,12 @@ async function driveSessionToResult(
 		const failure = session.unresolvedRetryFailure;
 		return failure !== retryFailureAtStart ? failure : undefined;
 	};
+	/** Why the kept failure stopped the run, when `reply` is that failure: the terminal reason a parent reads. */
+	const keptFailureReason = (reply: { role: string } | undefined): string | undefined => {
+		const failure = session.unresolvedRetryFailure;
+		if (!failure?.reason || !reply) return undefined;
+		return failure.error === reply || session.isNewestReplyOf(failure) ? failure.reason : undefined;
+	};
 	const outrankingRetryFailure = () => {
 		if (driveDelivered()) return undefined;
 		const failure = taskRetryFailure();
@@ -2964,7 +2970,12 @@ async function driveSessionToResult(
 				}
 			} else if (outcomeReply.stopReason === "error") {
 				exitCode = 1;
-				error ??= attributeSubagentError(errorDisplayText(outcomeReply), outcomeReply);
+				// Why the run stopped rides with the kept failure (a wait budget reached, a route that refused it).
+				// A reply that IS that failure must carry it too, or the parent reads the provider error alone and
+				// cannot tell a child the gateway held from one that broke on its work (review of this commit, P2).
+				const keptReason = keptFailureReason(outcomeReply);
+				const attributedReply = attributeSubagentError(errorDisplayText(outcomeReply), outcomeReply);
+				error ??= keptReason ? `${attributedReply}\n${keptReason}` : attributedReply;
 			}
 		}
 
@@ -3735,10 +3746,22 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected
 			// into another agent's model context is noise, not signal.
-			const providerError =
+			// The wake relay reports the same two things a first run's result does: the provider's own error and,
+			// when the session kept one, why the run stopped (review of this commit, P2 — the relay sent the 429
+			// and `No answer was produced.` while the session held the wait-budget reason).
+			const wakeFailure = session.unresolvedRetryFailure;
+			const wakeReason =
+				wakeFailure?.reason &&
+				lastAssistant &&
+				(wakeFailure.error === lastAssistant || session.isNewestReplyOf(wakeFailure))
+					? wakeFailure.reason
+					: undefined;
+			const attributedWake =
 				lastAssistant?.stopReason === "error"
 					? attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant)
 					: undefined;
+			const providerError =
+				attributedWake === undefined ? undefined : wakeReason ? `${attributedWake}\n${wakeReason}` : attributedWake;
 			const thrown = providerError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
 			const error =
 				providerError ??

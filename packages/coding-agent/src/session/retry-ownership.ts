@@ -598,6 +598,13 @@ export class RetryOwnership {
 				// SAME ordinal as well as an older one. Reading only older ones here called that legitimate state a
 				// violation and logged it at ERROR, where log-derived monitors read it (Anthropic-family review,
 				// minor 3: the first rewrite was a De Morgan dual of the original and changed nothing).
+				// `<=`, not `<`, because `#releaseReady()` stops at the first woken park whose routine has not
+				// finished under a sort keyed only on the failure ordinal, so a same-ordinal unfinished park holds
+				// this one back too; the tie-break here is a property of that release loop, not of when check() runs.
+				// It is deliberately permissive: under a same-ordinal tie it cannot flag a genuinely unresumed ready
+				// park, which is the safe direction for an invariant that logs at ERROR. The assertion itself does
+				// depend on `check()` running in this same step, right after `#releaseReady()`: anywhere else a
+				// ready park legitimately awaits its release.
 				const heldBack = woken.some(
 					other => other !== park && !other.endDone && other.failureOrdinal <= park.failureOrdinal,
 				);

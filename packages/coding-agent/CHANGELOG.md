@@ -37,6 +37,7 @@
 
 ### Added
 
+- A turn the provider asks to retry later — a rate limit (an HTTP 429 that is not a usage limit), or any failure whose response stated a wait — now waits that wait out and sends again past `retry.maxRetries`, for a subagent's first request as for any later one, until the new `retry.retryAfterTotalWaitMs` (default 20 minutes, `0` to disable), when the run ends with the provider's own error and status and the reason names the bound
 - Set `session.captureProviderRequests: true` to keep screened HTTP and Responses WebSocket request bytes for replay, with a capture status on the assistant turn.
 - An extension can set `replaceSystemPromptPrefix` with a `before_agent_start` system prompt override. On prefix-bound Responses models, a changed override starts a fresh chain with the new policy and normal conversation history, without the previous chain's reasoning items.
 - Set `OMP_SESSION_STORAGE=module` and `OMP_SESSION_STORAGE_MODULE` to load a custom session storage provider from an absolute path or `file:` URL. The provider's host carries the running build's lease facilities (`SessionLeaseLostError`, `sessionLeaseId`, `sessionHeaderIdInPrefix`, `postmortem`), its local blob reader (`localBlob`), `storeUnavailable` (an error omp counts as a store outage, code `ERR_SESSION_STORE_UNAVAILABLE`), its `logger`, and `warnUser`, which the running mode shows as a warning (one given before a mode starts waits for it), so an external store can fence writers, reland blobs, ride out an outage and reach the user as the SQL store does.

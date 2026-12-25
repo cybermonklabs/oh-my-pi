@@ -150,6 +150,9 @@ describe("rate-limit retry: a rate limit reported inside the response stream", (
 				"compaction.enabled": false,
 				"retry.baseDelayMs": 1,
 				"retry.maxRetries": MAX_RETRIES,
+				// Which model a rate limit goes to, not how long a turn waits one out: bound the retry-later wait
+				// at the two 30-second backoffs these cases expect.
+				"retry.retryAfterTotalWaitMs": MAX_RETRIES * 30_000,
 				"retry.maxDelayMs": MAX_DELAY_MS,
 				"retry.fallbackChains": {
 					[`${PROVIDER}/${PRIMARY}`]: CHAIN.map(id => `${PROVIDER}/${id}`),
