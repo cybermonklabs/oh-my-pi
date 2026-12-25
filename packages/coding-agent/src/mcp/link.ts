@@ -11,6 +11,7 @@ import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
 	createMCPJsonRpcError,
+	MCPLocalTimeoutError,
 	MCPTransportError,
 	type MCPTransportKind,
 	normalizeMCPTransportError,
@@ -157,6 +158,7 @@ export class HostLink implements MCPTransport {
 	readonly #roots: () => MCPRoot[];
 	readonly #idleMs: number;
 	readonly #timeout: number | undefined;
+	readonly #timeoutOrigin = Symbol();
 	readonly #injectedAccess: McpHostAccess | undefined;
 	readonly #pending = new Map<string | number, PendingRequest>();
 	#spec: McpServerSpec;
@@ -419,14 +421,22 @@ export class HostLink implements MCPTransport {
 		});
 	}
 
+	/** Only this link's deadline can classify its initial connection as locally timed out. */
+	isLocalTimeout(error: unknown): error is MCPLocalTimeoutError {
+		return error instanceof MCPLocalTimeoutError && error.origin === this.#timeoutOrigin;
+	}
+
 	#timeoutError(limitMs: number): MCPTransportError {
-		return new MCPTransportError({
-			transport: this.#kind,
-			stage: "receive",
-			failure: "timeout",
-			message: `Request timeout after ${limitMs}ms`,
-			retryable: false,
-		});
+		return new MCPLocalTimeoutError(
+			{
+				transport: this.#kind,
+				stage: "receive",
+				failure: "timeout",
+				message: `Request timeout after ${limitMs}ms`,
+				retryable: false,
+			},
+			this.#timeoutOrigin,
+		);
 	}
 
 	/** Fail the requests in flight on `attached`, or on every attachment. */

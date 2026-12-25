@@ -182,6 +182,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- MCP servers now receive their startup retry when the local discovery deadline expires before the connection deadline, without retrying server-reported timeouts or cancelled connections.
 - The first subagent started after a restart no longer waits for a scan of its session tree before its session exists. Its prompt lists live peers and counts the known parked peers in its tree. History lookups and restore still discover parked agents on demand. A first message can now discover a parked recipient by a unique case-insensitive name.
 - A completed assistant reply stays in the journal when the user interrupts while its request capture settles. HTTP capture skips requests whose local send throws before accepting them.
 - Completed tool output is preserved when a session storage admission check throws synchronously.

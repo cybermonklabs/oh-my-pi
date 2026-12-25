@@ -15,7 +15,16 @@ import type { McpConnectionStatusEvent } from "@oh-my-pi/pi-coding-agent/mcp/sta
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPHttpServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { FakeHost, type FakeTunnel, type Message, paramsOf, settled, unauthorized } from "./link-fake-host";
+import { until } from "../helpers/fake-clock";
+import {
+	FakeHost,
+	type FakeTunnel,
+	type Message,
+	paramsOf,
+	selectInnerDiscoveryDeadlineFirst,
+	settled,
+	unauthorized,
+} from "./link-fake-host";
 
 const TIMEOUT_ENV = "OMP_MCP_TIMEOUT_MS";
 const SERVER = "srv";
@@ -68,6 +77,7 @@ describe("MCPManager on a scripted host", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		vi.useRealTimers();
 		await manager.disconnectAll();
 		removeSyncWithRetries(workDir);
 		if (savedTimeout === undefined) delete Bun.env[TIMEOUT_ENV];
@@ -249,29 +259,50 @@ describe("MCPManager on a scripted host", () => {
 	});
 
 	it("keeps a timed-out startup connect's retry in the startup until the refresh it starts is done", async () => {
-		// The first discovery never answers, so the startup connect times out and retries; the retry is answered.
+		const forcing = selectInnerDiscoveryDeadlineFirst();
 		const answered = answers["server/discover"];
 		let discovers = 0;
 		answers["server/discover"] = (message, tunnel) => (++discovers === 1 ? undefined : answered?.(message, tunnel));
-		// A real 50 ms connect timeout: the timeout is what starts the retry under test.
 		manager = discovering({ type: "http", url: URL, timeout: 50 });
 		const refreshing = Promise.withResolvers<string>();
 		const release = Promise.withResolvers<void>();
+		let retrying = false;
+		const outcome = Promise.withResolvers<{ connected: true } | { connected: false; error: string }>();
+		const stop = manager.addConnectionStatusListener(event => {
+			events.push(event);
+			if (event.type === "reconnecting") retrying = true;
+			if (event.type === "connected") outcome.resolve({ connected: true });
+			if (event.type === "failed" && retrying) outcome.resolve({ connected: false, error: event.error });
+		});
 		manager.setOnToolsChanged(async tools => {
 			const [tool] = tools;
 			if (!tool) return;
 			refreshing.resolve(tool.name);
 			await release.promise;
 		});
-		await manager.discoverAndConnect({ startup: true });
-
-		// The retry mounted the tools and settled; the owner's refresh it fired is still running: still the startup.
-		const name = await refreshing.promise;
-		await settled();
-		expect(manager.isStartupMount(name)).toBe(true);
-		release.resolve();
-		await settled();
-		expect(manager.isStartupMount(name)).toBe(false);
+		try {
+			const discovery = manager.discoverAndConnect({ startup: true });
+			await forcing.registered;
+			forcing.deliverInner();
+			const result = await discovery;
+			if (!retrying) throw new Error(`Startup timeout did not start a retry: ${result.errors.get(SERVER)}`);
+			const retry = await outcome.promise;
+			if (!retry.connected) throw new Error(`Startup timeout retry failed before owner refresh: ${retry.error}`);
+			const name = await refreshing.promise;
+			expect(forcing.innerDelivered).toBe(true);
+			expect(forcing.outerDelivered).toBe(false);
+			expect(discovers).toBe(2);
+			expect(manager.isStartupMount(name)).toBe(true);
+			release.resolve();
+			await manager.waitForStartup(0);
+			await until(() => !manager.isStartupMount(name), "startup ownership released after owner refresh");
+			expect(manager.isStartupMount(name)).toBe(false);
+		} finally {
+			release.resolve();
+			stop();
+			vi.restoreAllMocks();
+			vi.useRealTimers();
+		}
 	});
 
 	it("does not claim a server an earlier connect already brought up for the startup", async () => {
