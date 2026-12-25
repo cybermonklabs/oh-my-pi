@@ -77,18 +77,30 @@ pass=0
 fail=0
 skip=0
 
+# findings_out imports sc.py, whose bytecode takes about 0.4 s to compile:
+# compiled once, outside the tree, so that each case's python3 -B (which
+# writes no bytecode) reads it.
+PYTHONPYCACHEPREFIX="$scratch/pycache" python3 -m py_compile "$repo/.github/sami-checks/sc.py"
+
 # findings_out <file>: what a script wrote to its findings file (SAMI_FINDINGS,
 # .github/sami/findings.sh), for a case's message check: one `findings: ` line
-# per record, then `findings complete` when its end line is there (the script
-# looked at everything) or `findings cut short` when it is not. A script that
-# wrote no file at all prints `findings: none`, which is the summary's UNKNOWN.
+# per record, then what sc.py's own read_findings says of the file:
+# `findings complete` when it reads it whole, else `findings not whole: <why>`.
+# A script that wrote no file at all prints `findings: none`, which is the
+# summary's UNKNOWN too.
 findings_out() {
 	if [ ! -f "$1" ]; then
 		printf 'findings: none\n'
 		return 0
 	fi
 	sed 's/^/findings: /' "$1"
-	awk -F'\t' '$1 == "end" { end = 1 } END { print (end ? "findings complete" : "findings cut short") }' "$1"
+	PYTHONPYCACHEPREFIX="$scratch/pycache" python3 -B - "$repo/.github/sami-checks" "$1" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+from sc import read_findings
+why = read_findings(sys.argv[2])[1]
+print("findings complete" if why is None else f"findings not whole: {why}")
+EOF
 }
 
 # --- log writers; FMT is json or text ----------------------------------------
@@ -414,7 +426,8 @@ own_default() {
 # 5 after any run whose arguments hold this text), RAW_LIST (a
 # rust-test-known-raw-output.txt to use in place of KNOWN_RAW's),
 # SANCTIONED_LINE (a line written as it is after SANCTIONED's), NOT_MSG (a
-# regex the output must not match), FLAKY (known-failure lines whose reason
+# regex the output must not match), ONCE_MSG (a regex exactly one output
+# line must match), FLAKY (known-failure lines whose reason
 # is `flaky: a race`), MAIN_MUST_FLAKY (targets the main invocation must
 # give --flaky_test_attempts=^<target>$@3), IGNORED_OPT (rust-test-ignored.txt
 # lines whose reason is `opt: a sweep`), IGN_OPT_BODY (the stub's answer to
@@ -428,7 +441,12 @@ own_default() {
 # lines whose reason is `display: an X server`), DISPLAY_TESTS (test names
 # whose run fails unless DISPLAY names a live Xvfb of the case's), XVFB_MODE
 # (the Xvfb on PATH: ok, the default, serves until a signal ends it; fail
-# ends at once with no display; deaf ignores TERM), UNRUNNABLE
+# ends at once with no display; deaf ignores TERM), IGNORED_UINPUT
+# (rust-test-ignored.txt lines whose reason is `display: uinput: ...`),
+# UINPUT_TESTS (test names whose run fails unless the uinput stand-in is
+# writable), UINPUT_MODE (the uinput stand-in: ok, the default, or missing,
+# nodev, ro or noreset; see its stubs), IGNORED_LINE (a line written to
+# rust-test-ignored.txt as it is), UNRUNNABLE
 # (rust-test-unrunnable.txt lines, each citing an #[ignore]) and
 # UNRUNNABLE_LINE (a line written there as it is).
 run() {
@@ -453,6 +471,8 @@ run() {
 	list rust-test-ignored.txt "${IGNORED_RUN:-}" "why"
 	if [ -n "${IGNORED_OPT:-}" ]; then printf '%s\n' "$IGNORED_OPT" | while read -r a b; do printf '%s %s  opt: a sweep\n' "$a" "$b"; done >>"$w/repo/.github/sami/rust-test-ignored.txt"; fi
 	if [ -n "${IGNORED_DISPLAY:-}" ]; then printf '%s\n' "$IGNORED_DISPLAY" | while read -r a b; do printf '%s %s  display: an X server\n' "$a" "$b"; done >>"$w/repo/.github/sami/rust-test-ignored.txt"; fi
+	if [ -n "${IGNORED_UINPUT:-}" ]; then printf '%s\n' "$IGNORED_UINPUT" | while read -r a b; do printf '%s %s  display: uinput: an X server and /dev/uinput\n' "$a" "$b"; done >>"$w/repo/.github/sami/rust-test-ignored.txt"; fi
+	if [ -n "${IGNORED_LINE:-}" ]; then printf '%s\n' "$IGNORED_LINE" >>"$w/repo/.github/sami/rust-test-ignored.txt"; fi
 	list rust-test-ignored-root.txt "${IGNORED_ROOT:-}" "why"
 	{ echo '# header'; echo; [ -n "${CHILD_ENTRIES:-}" ] && printf '%s\n' "$CHILD_ENTRIES" | while read -r a b c; do [ -n "$a" ] && printf '%s %s  %s\n' "$a" "$b" "$c"; done; } >"$w/repo/.github/sami/rust-test-child-entries.txt"
 	list rust-test-macos.txt "${MACOS:-}" "macOS only"
@@ -503,6 +523,14 @@ display_live() { local p; [ -n "\$display" ] && p="\$(cat "\$W/xvfb/\${display#:
 display_fail() {
 	FMT=json
 	rt "\$OWN_TARGET" FAILED printf '{ "type": "suite", "event": "started", "test_count": 1 }\n{ "type": "test", "name": "%s", "event": "failed", "stdout": "no X server at DISPLAY [%s]" }\n{ "type": "suite", "event": "failed", "passed": 0, "failed": 1, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.0 }\n' "\$OWN_NAME" "\$display" >"\$bep"
+	exit 3
+}
+UINPUT_TESTS="${UINPUT_TESTS:-}"
+# uinput_fail: the run of a test of UINPUT_TESTS whose uinput stand-in was
+# not writable.
+uinput_fail() {
+	FMT=json
+	rt "\$OWN_TARGET" FAILED printf '{ "type": "suite", "event": "started", "test_count": 1 }\n{ "type": "test", "name": "%s", "event": "failed", "stdout": "no writable uinput device" }\n{ "type": "suite", "event": "failed", "passed": 0, "failed": 1, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.0 }\n' "\$OWN_NAME" >"\$bep"
 	exit 3
 }
 $(declare -f lt_pass lt_fail lt_out lt_ignored lt_partial lt_child_summary doc_pass doc_fail doc_run cfg summary metrics attempt unbuilt tpath bpath fakebin record_names target rt dt nt listed sanct query_names own_default)
@@ -622,6 +650,7 @@ else
 		own) $(printf '%s' "${OWN_BODY:-own_default}") ;;
 		ignored | ignored-display)
 			for t in \$DISPLAY_TESTS; do [ "\$t" != "\$OWN_NAME" ] || display_live || display_fail; done
+			for t in \$UINPUT_TESTS; do [ "\$t" != "\$OWN_NAME" ] || [ -w "\$W/dev/uinput" ] || uinput_fail; done
 			$(printf '%s' "${IGN_BODY:-own_default}")
 			;;
 		ignored-opt)
@@ -664,6 +693,71 @@ echo "\$n" >&"\$fd"
 exec sleep 600
 EOF
 	chmod +x "$w/bin/Xvfb"
+	# The uinput device a `display: uinput: ` run gets is a stand-in,
+	# $w/dev/uinput (RUST_TEST_UINPUT), read-only to the case's user until the
+	# setfacl stub grants it rw. UINPUT_MODE=missing: modprobe finds no module
+	# and there is no device; nodev: modprobe loads it and there is no device;
+	# ro: setfacl refuses; noreset: setfacl --set-file fails; nostat: the
+	# step's saved mode and owner (uinput.stat in its tmp) are gone after
+	# setfacl -m, as a lost snapshot file would be; noreadacl: the step's
+	# saved access list (uinput.acl) is unreadable to the case's user after
+	# setfacl -m (so a case run as root proves nothing). sudo runs its
+	# command as the case's user, its chown and chmod the stubs in $w/sudo,
+	# so that no case touches the real /dev; getfacl and setfacl keep the
+	# stand-in's access list in $w/dev/uinput.acl, as getfacl -p prints it.
+	# modprobe, getfacl, setfacl, chown and chmod each log the step's call in
+	# $w/uinput-calls.log (`uinput calls: ` after the step).
+	mkdir -p "$w/dev" "$w/sudo"
+	case "${UINPUT_MODE:-ok}" in
+		missing | nodev) ;;
+		*) : >"$w/dev/uinput" && chmod 0444 "$w/dev/uinput" ;;
+	esac
+	printf '#!/usr/bin/env bash\ncase "$1" in chown | chmod) set -- "%s/sudo/$1" "${@:2}" ;; esac\nexec "$@"\n' "$w" >"$w/bin/sudo"
+	cat >"$w/bin/modprobe" <<EOF
+#!/usr/bin/env bash
+[ "\$*" = uinput ] || { echo "stub: modprobe \$*" >&2; exit 2; }
+echo modprobe >>"$w/uinput-calls.log"
+[ "${UINPUT_MODE:-ok}" != missing ] || { echo "modprobe: FATAL: Module uinput not found in directory /lib/modules/stub" >&2; exit 1; }
+EOF
+	cat >"$w/bin/getfacl" <<EOF
+#!/usr/bin/env bash
+[ "\$*" = "--absolute-names -p $w/dev/uinput" ] || { echo "stub: getfacl \$*" >&2; exit 2; }
+[ -n "\${UINPUT_STUB_INNER:-}" ] || echo getfacl >>"$w/uinput-calls.log"
+[ -f "$w/dev/uinput.acl" ] || printf '# file: %s\n# owner: %s\n# group: %s\nuser::r--\ngroup::r--\nother::r--\n\n' "$w/dev/uinput" "\$(id -un)" "\$(id -gn)" >"$w/dev/uinput.acl"
+cat -- "$w/dev/uinput.acl"
+EOF
+	cat >"$w/bin/setfacl" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+	"-m u:\$(id -un):rw $w/dev/uinput")
+		echo "setfacl -m" >>"$w/uinput-calls.log"
+		[ "${UINPUT_MODE:-ok}" != ro ] || { echo "setfacl: $w/dev/uinput: Operation not supported" >&2; exit 1; }
+		UINPUT_STUB_INNER=1 getfacl --absolute-names -p "$w/dev/uinput" >/dev/null
+		printf 'user:%s:rw-\n' "\$(id -un)" >>"$w/dev/uinput.acl"
+		[ "${UINPUT_MODE:-ok}" != nostat ] || rm -f -- "$w/tmp/rust-test/uinput.stat"
+		[ "${UINPUT_MODE:-ok}" != noreadacl ] || chmod 0000 "$w/tmp/rust-test/uinput.acl"
+		chmod u+w "$w/dev/uinput" ;;
+	"--set-file=$w/tmp/"*" $w/dev/uinput")
+		echo "setfacl --set-file" >>"$w/uinput-calls.log"
+		[ "${UINPUT_MODE:-ok}" != noreset ] || { echo "setfacl: $w/dev/uinput: Operation not permitted" >&2; exit 1; }
+		cp -- "\${1#--set-file=}" "$w/dev/uinput.acl" ;;
+	*) echo "stub: setfacl \$*" >&2; exit 2 ;;
+esac
+EOF
+	# sudo chown: the stand-in's own owner (the only one a case's step can
+	# have saved), which it keeps. sudo chmod: a mode of the stand-in.
+	cat >"$w/sudo/chown" <<EOF
+#!/usr/bin/env bash
+[ "\$#" = 2 ] && [ "\$2" = "$w/dev/uinput" ] && [ "\$1" = "\$(stat -c %u:%g -- "$w/dev/uinput")" ] || { echo "stub: sudo chown \$*" >&2; exit 2; }
+echo chown >>"$w/uinput-calls.log"
+EOF
+	cat >"$w/sudo/chmod" <<EOF
+#!/usr/bin/env bash
+[ "\$#" = 2 ] && [ "\$2" = "$w/dev/uinput" ] || { echo "stub: sudo chmod \$*" >&2; exit 2; }
+echo chmod >>"$w/uinput-calls.log"
+exec $(command -v chmod) "\$1" "$w/dev/uinput"
+EOF
+	chmod +x "$w/bin/sudo" "$w/bin/modprobe" "$w/bin/getfacl" "$w/bin/setfacl" "$w/sudo/chown" "$w/sudo/chmod"
 	# The cargo workspaces: a rustup stub whose `run <channel> cargo` answers
 	# metadata and test from CARGO_MODE (pass, fail-lib, partial-test,
 	# meta-fail, empty, stderr-skip, stderr-skip-named, filtered, ignored,
@@ -787,7 +881,7 @@ EOF
 	out="$(cd "$w/repo" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" RUNNER_TEMP="$w/tmp" OMP_BAZEL_RC=/dev/null \
 		PI_VFS_TEST_KERNEL=linux \
 		RUST_TEST_PATH=/stub/rsync-ref/bin:/usr/bin:/bin RUST_TEST_TMPDIR="$w/reflink" PI_TEST_REAL_BASH=/stub/bash-ref/bin/bash PI_AST_REPO_CORPUS="$w/repo" RUST_TEST_OFFLINE_UNDER="$w/bin/offline" \
-		RUST_TEST_STICKY_FIFO="$fifo" GITHUB_STEP_SUMMARY="$w/summary.md" SAMI_FINDINGS="${FINDINGS_FILE:-$w/findings.tsv}" \
+		RUST_TEST_STICKY_FIFO="$fifo" RUST_TEST_UINPUT="$w/dev/uinput" GITHUB_STEP_SUMMARY="$w/summary.md" SAMI_FINDINGS="${FINDINGS_FILE:-$w/findings.tsv}" \
 		env ${only_env[@]+"${only_env[@]}"} bash --noprofile --norc -eo pipefail "$step" 2>&1)"
 	rc=$?
 	# An Xvfb the step started that outlived it, one `xvfb left running: `
@@ -802,6 +896,15 @@ EOF
 	done
 	if [ -f "$w/xvfb/outlived.txt" ]; then
 		out+=$'\n'"$(cat -- "$w/xvfb/outlived.txt")"
+	fi
+	# The uinput stand-in after the step: `uinput left changed: ` unless it is
+	# as the case made it (mode 444, no named user in its access list).
+	if [ -e "$w/dev/uinput" ] && { [ "$(stat -c %a -- "$w/dev/uinput")" != 444 ] || grep -q '^user:[^:]' "$w/dev/uinput.acl" 2>/dev/null; }; then
+		out+=$'\n'"uinput left changed: mode $(stat -c %a -- "$w/dev/uinput"), access list $(tr '\n' ' ' <"$w/dev/uinput.acl" 2>/dev/null)"
+	fi
+	# The uinput stubs' calls, in order, on one `uinput calls: ` line.
+	if [ -f "$w/uinput-calls.log" ]; then
+		out+=$'\n'"uinput calls: $(awk '{ printf "%s%s", s, $0; s = "; " }' "$w/uinput-calls.log")"
 	fi
 	# What the step leaves for the job beside its log: the step summary, and
 	# the cargo timing reports it copied for upload, each on lines of its own.
@@ -828,19 +931,21 @@ EOF
 	verdict "$name" "$want" "$rc" "$msg" "$out"
 }
 
-# verdict <name> <want> <rc> <message regex> <output>
+# verdict <name> <want> <rc> <message regex> <output>; NOT_MSG and ONCE_MSG
+# (see run) come from the environment.
 verdict() {
 	local name="$1" want="$2" rc="$3" msg="$4" out="$5" ok=1
 	if [ "$want" = 0 ] && [ "$rc" != 0 ]; then ok=0; fi
 	if [ "$want" != 0 ] && [ "$rc" = 0 ]; then ok=0; fi
 	if [ -n "$msg" ] && ! printf '%s\n' "$out" | grep -Eq -- "$msg"; then ok=0; fi
 	if [ -n "${NOT_MSG:-}" ] && printf '%s\n' "$out" | grep -Eq -- "$NOT_MSG"; then ok=0; fi
+	if [ -n "${ONCE_MSG:-}" ] && [ "$(printf '%s\n' "$out" | grep -cE -- "$ONCE_MSG")" != 1 ]; then ok=0; fi
 	if [ "$ok" = 1 ]; then
 		pass=$((pass + 1))
 		printf 'PASS %-44s exit=%s\n' "$name" "$rc"
 	else
 		fail=$((fail + 1))
-		printf 'FAIL %-44s exit=%s (want %s, msg /%s/%s)\n' "$name" "$rc" "$want" "$msg" "${NOT_MSG:+, not /$NOT_MSG/}"
+		printf 'FAIL %-44s exit=%s (want %s, msg /%s/%s%s)\n' "$name" "$rc" "$want" "$msg" "${NOT_MSG:+, not /$NOT_MSG/}" "${ONCE_MSG:+, once /$ONCE_MSG/}"
 		printf '%s\n' "$out" | grep -E '::error|::notice|stub:|Known|printed' | sed 's/^/    | /'
 	fi
 }
@@ -1163,7 +1268,25 @@ OPT_BUILD_BODY="metrics NaN >\"\$bep\"; exit 0" IGN_OPT_BODY="FMT=json; { RUN_S=
 # in (XV7); each such run gets its own (XV5). d::needs_display fails without
 # a live one of the case's, as XV2 shows with it on a plain line. An Xvfb
 # that gives no display fails the job once, naming the test (XV3); a cargo
-# target cannot be marked (XV6).
+# target cannot be marked (XV6). XV8-XV12: one whose reason starts
+# `display: uinput: ` also gets a writable uinput device for its run
+# (d::needs_uinput fails without one), put back after the run (XV8) and when
+# the job stops in it (XV9). No module, no device node, or a device still
+# not writable fails the job once and does not run the test (XV10-XV10c);
+# `uinput: ` other than right after `display: ` (XV11, XV11b), or on a cargo
+# target (XV12), stops the job. XV13-XV14: the device's mode, owner and
+# access list are saved once a job, before its first change, and every
+# restore puts that snapshot back. A restore whose setfacl --set-file fails
+# still puts back the owner and the mode (XV13), and fails the job once,
+# naming the access list it left (XV13c); no later uinput test runs (XV13b),
+# and the job's end tries again, before the end line of its findings
+# (XV13d). Two runs whose restores pass both run (XV14b), on one snapshot
+# (XV14). A snapshot a restore cannot read back is one error for that
+# restore, and the job goes on to its end (XV15); what can be read of it is
+# put back after the run and again at the job's end (XV15b). An access list
+# snapshot the runner's user cannot read is one it cannot read back: one
+# error after the run, and the job's end tries again (XV16), putting back
+# only the owner and the mode (XV16b).
 XVMAIN="{ $P; rt $D PASSED lt_ignored d::one d::needs_display; } >\"\$bep\"; exit 0"
 IGNORED_DISPLAY="$D d::needs_display" DISPLAY_TESTS=d::needs_display OWN_TESTS="d::one d::needs_display" NOT_MSG='::error|stub:|xvfb left running' run XV1-display-test-runs-with-its-own-xvfb 0 "^Ignored test with its own X server ran alone: $D d::needs_display \\(ok\\)\$" '' "$XVMAIN"
 IGNORED_DISPLAY="$D d::needs_display" DISPLAY_TESTS=d::needs_display OWN_TESTS="d::one d::needs_display" NOT_MSG='::error|stub:|xvfb left running' run XV1b-its-xvfb-ends-with-the-run 0 "^Ignored test with its own X server: $D d::needs_display ran with DISPLAY=:37; its Xvfb \\(pid [0-9]+\\) ended with the run\$" '' "$XVMAIN"
@@ -1175,15 +1298,48 @@ IGNORED_DISPLAY="$D d::needs_display
 $D d::needs_display_b" DISPLAY_TESTS="d::needs_display d::needs_display_b" OWN_TESTS="d::one d::needs_display d::needs_display_b" NOT_MSG='::error|stub:|xvfb left running' run XV5-each-display-test-gets-a-server-of-its-own 0 "^Ignored test with its own X server: $D d::needs_display_b ran with DISPLAY=:38; " '' "$XV5MAIN"
 CARGO_MODE=ignored IGNORED_DISPLAY="sdk/rust/demo:test:wire a::slow" run XV6-display-marker-on-a-cargo-target-stops 1 'sdk/rust/demo:test:wire a::slow is a cargo target, and `display: ` \(an X server of its own\) is for a Bazel one' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 IGN_BODY='exit 2' IGNORED_DISPLAY="$D d::needs_display" DISPLAY_TESTS=d::needs_display OWN_TESTS="d::one d::needs_display" NOT_MSG='stub:|xvfb left running' run XV7-a-run-the-job-stops-in-still-ends-its-xvfb 1 'bazel test exited 2' '' "$XVMAIN"
+XVUMAIN="{ $P; rt $D PASSED lt_ignored d::one d::needs_uinput; } >\"\$bep\"; exit 0"
+XVUNOT='stub:|runs in no invocation|has no one test log|ran nothing|no writable uinput device|xvfb left running|uinput left changed'
+IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG='::error|stub:|xvfb left running|uinput left changed' run XV8-uinput-test-runs-with-a-writable-device-put-back-after 0 "^Ignored test with its own X server: $D d::needs_uinput ran with DISPLAY=:37; its Xvfb \\(pid [0-9]+\\) ended with the run; [^ ]+/dev/uinput was writable by [^ ]+ for it, and is back as it was\$" '' "$XVUMAIN"
+IGN_BODY='exit 2' IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG='stub:|xvfb left running|uinput left changed' run XV9-a-run-the-job-stops-in-still-puts-the-device-back 1 'bazel test exited 2' '' "$XVUMAIN"
+XVUONCE="^::error title=Ignored test with its own X server::$D d::needs_uinput did not run: "
+UINPUT_MODE=missing IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG="$XVUNOT" ONCE_MSG="$XVUONCE" run XV10-no-uinput-module-fails-once-and-does-not-run 1 "$D d::needs_uinput did not run: [^ ]+/dev/uinput is not writable by [^ ]+: missing module \\(sudo modprobe uinput exited 1: modprobe: FATAL: Module uinput not found in directory /lib/modules/stub\\) and no device node at [^ ]+/dev/uinput" '' "$XVUMAIN"
+UINPUT_MODE=nodev IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG="$XVUNOT" ONCE_MSG="$XVUONCE" run XV10b-no-uinput-device-node-fails-once-and-does-not-run 1 "$D d::needs_uinput did not run: [^ ]+/dev/uinput is not writable by [^ ]+: no device node at [^ ]+/dev/uinput, though sudo modprobe uinput exited 0" '' "$XVUMAIN"
+UINPUT_MODE=ro IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG="$XVUNOT" ONCE_MSG="$XVUONCE" run XV10c-uinput-device-still-not-writable-fails-once-and-does-not-run 1 "$D d::needs_uinput did not run: [^ ]+/dev/uinput is not writable by [^ ]+: still not writable after sudo setfacl -m u:[^ ]+:rw [^ ]+/dev/uinput \\(exit 1: setfacl: [^ ]+/dev/uinput: Operation not supported\\); sudo modprobe uinput exited 0" '' "$XVUMAIN"
+IGNORED_LINE="$D d::needs_uinput  uinput: a device" OWN_TESTS="d::one d::needs_uinput" run XV11-uinput-marker-without-display-stops 1 "$D d::needs_uinput has \`uinput: \` other than right after \`display: \`, and the job gives /dev/uinput only to a \`display: uinput: \` run" '' "$XVUMAIN"
+IGNORED_LINE="$D d::needs_uinput  opt: uinput: a sweep" OWN_TESTS="d::one d::needs_uinput" run XV11b-uinput-marker-after-opt-stops 1 "$D d::needs_uinput has \`uinput: \` other than right after \`display: \`" '' "$XVUMAIN"
+CARGO_MODE=ignored IGNORED_UINPUT="sdk/rust/demo:test:wire a::slow" run XV12-uinput-marker-on-a-cargo-target-stops 1 'sdk/rust/demo:test:wire a::slow is a cargo target, and `display: uinput: ` \(an X server of its own and a writable /dev/uinput\) is for a Bazel one' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+XVU2MAIN="{ $P; rt $D PASSED printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 3 }\n{ \"type\": \"test\", \"name\": \"d::one\", \"event\": \"ok\" }\n{ \"type\": \"test\", \"name\": \"d::needs_uinput\", \"event\": \"ignored\" }\n{ \"type\": \"test\", \"name\": \"d::needs_uinput_b\", \"event\": \"ignored\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 2, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
+u2_run() {
+	IGNORED_UINPUT="$D d::needs_uinput
+$D d::needs_uinput_b" DISPLAY_TESTS="d::needs_uinput d::needs_uinput_b" UINPUT_TESTS="d::needs_uinput d::needs_uinput_b" OWN_TESTS="d::one d::needs_uinput d::needs_uinput_b" run "$@"
+}
+XVU2NOT='stub:|xvfb left running|runs in no invocation|has no one test log|no writable uinput device|findings not whole'
+XVUBACK="^::error title=Ignored test with its own X server::[^ ]+/dev/uinput is not back as it was before the job first changed it, "
+XVUACL=": access list \\[user::r-- group::r-- other::r-- user:[^ ]+:rw-\\], not \\[user::r-- group::r-- other::r--\\]\$"
+UINPUT_MODE=noreset NOT_MSG="$XVU2NOT" u2_run XV13-a-failed-restore-still-puts-back-owner-and-mode-and-is-tried-again 1 '^uinput calls: modprobe; getfacl; setfacl -m; setfacl --set-file; chown; chmod; getfacl; setfacl --set-file; chown; chmod; getfacl$' '' "$XVU2MAIN"
+UINPUT_MODE=noreset NOT_MSG="$XVU2NOT|ran with DISPLAY=:38" ONCE_MSG="^::error title=Ignored test with its own X server::$D d::needs_uinput_b did not run: " u2_run XV13b-after-a-failed-restore-a-later-uinput-test-does-not-run 1 "^::error title=Ignored test with its own X server::$D d::needs_uinput_b did not run: [^ ]+/dev/uinput is not back as it was after an earlier run \\(above\\), so no later run gets it\$" '' "$XVU2MAIN"
+UINPUT_MODE=noreset NOT_MSG="$XVU2NOT" ONCE_MSG="${XVUBACK}after " u2_run XV13c-a-failed-restore-names-what-still-differs 1 "${XVUBACK}after $D d::needs_uinput$XVUACL" '' "$XVU2MAIN"
+UINPUT_MODE=noreset NOT_MSG="$XVU2NOT" ONCE_MSG="${XVUBACK}at the end of the job: " u2_run XV13d-the-jobs-end-tries-a-failed-restore-again 1 "${XVUBACK}at the end of the job$XVUACL" '' "$XVU2MAIN"
+NOT_MSG='::error|stub:|xvfb left running|uinput left changed' u2_run XV14-two-uinput-runs-restore-one-snapshot 0 '^uinput calls: modprobe; getfacl; setfacl -m; setfacl --set-file; chown; chmod; getfacl; modprobe; setfacl -m; setfacl --set-file; chown; chmod; getfacl$' '' "$XVU2MAIN"
+NOT_MSG='::error|stub:|xvfb left running|uinput left changed' u2_run XV14b-a-second-uinput-run-after-a-good-restore-runs 0 "^Ignored test with its own X server: $D d::needs_uinput_b ran with DISPLAY=:38; its Xvfb \\(pid [0-9]+\\) ended with the run; [^ ]+/dev/uinput was writable by [^ ]+ for it, and is back as it was\$" '' "$XVU2MAIN"
+XVUMAYBE="^::error title=Ignored test with its own X server::[^ ]+/dev/uinput may not be back as it was before the job first changed it, "
+UINPUT_MODE=nostat IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG="$XVU2NOT" ONCE_MSG="${XVUMAYBE}after " run XV15-an-unreadable-snapshot-is-an-error-and-the-job-goes-on 1 "${XVUMAYBE}after $D d::needs_uinput: its snapshot \\([^ ]+/uinput\\.stat, [^ ]+/uinput\\.acl\\) could not be read, so only what could be read of it was put back, and nothing was checked\$" '' "$XVUMAIN"
+UINPUT_MODE=nostat IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG="$XVU2NOT" run XV15b-what-can-be-read-of-the-snapshot-is-put-back 1 '^uinput calls: modprobe; getfacl; setfacl -m; setfacl --set-file; setfacl --set-file$' '' "$XVUMAIN"
+UINPUT_MODE=noreadacl IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG="$XVU2NOT" ONCE_MSG="${XVUMAYBE}after " run XV16-an-unreadable-access-list-snapshot-is-an-error-and-is-tried-again 1 "${XVUMAYBE}at the end of the job: its snapshot \\([^ ]+/uinput\\.stat, [^ ]+/uinput\\.acl\\) could not be read, so only what could be read of it was put back, and nothing was checked\$" '' "$XVUMAIN"
+UINPUT_MODE=noreadacl IGNORED_UINPUT="$D d::needs_uinput" DISPLAY_TESTS=d::needs_uinput UINPUT_TESTS=d::needs_uinput OWN_TESTS="d::one d::needs_uinput" NOT_MSG="$XVU2NOT" run XV16b-only-the-owner-and-mode-of-an-unreadable-snapshot-are-put-back 1 '^uinput calls: modprobe; getfacl; setfacl -m; chown; chmod; chown; chmod$' '' "$XVUMAIN"
 # UR1-UR6: an #[ignore]d test no runner of this job can run
 # (rust-test-unrunnable.txt) is shown as not run on every run: a warning and
 # a step summary row each (UR1, UR1b). A line with no reason (UR2) or no
-# #[ignore] cited (UR2b) fails, as does one whose test is gone (UR3) or ran
-# (UR4), or that another list has a runner run (UR5, UR6).
+# #[ignore] cited (UR2b), or one cited in no form of the attribute (UR2c),
+# fails, as does one whose test is gone (UR3) or ran (UR4), or that another
+# list has a runner run (UR5, UR6); a bare #[ignore] is cited too (UR1c).
 UNRUNNABLE="$D d::needs_network" NOT_MSG='::error' run UR1-unrunnable-test-is-shown-not-run 0 "^::warning title=Rust test not run::$D d::needs_network is #\\[ignore\\]d and no runner of this job can run it, so it ran nowhere \\(.github/sami/rust-test-unrunnable.txt\\): needs a device no runner has" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 UNRUNNABLE="$D d::needs_network" NOT_MSG='::error' run UR1b-unrunnable-test-is-a-step-summary-row 0 "^summary: \\| \`$D\` \\| \`d::needs_network\` \\| needs a device no runner has: #\\[ignore = \"needs a device\"\\] \\(lib\\.rs:9\\) \\|\$" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 UNRUNNABLE_LINE="$D d::needs_network" run UR2-unrunnable-line-without-a-reason-fails 1 'rust-test-unrunnable.txt has a malformed line' '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 UNRUNNABLE_LINE="$D d::needs_network  needs a device no runner has" run UR2b-unrunnable-line-citing-no-ignore-fails 1 'rust-test-unrunnable.txt has a line whose why cites no #\[ignore\]' '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+UNRUNNABLE_LINE="$D d::needs_network  needs a device no runner has: #[ignored] (lib.rs:9)" run UR2c-unrunnable-line-citing-a-malformed-ignore-fails 1 'rust-test-unrunnable.txt has a line whose why cites no #\[ignore\]' '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+UNRUNNABLE_LINE="$D d::needs_network  needs a device no runner has: #[ignore] (lib.rs:9)" NOT_MSG='::error' run UR1c-unrunnable-line-citing-a-bare-ignore-is-shown-not-run 0 "^::warning title=Rust test not run::$D d::needs_network is #\\[ignore\\]d and no runner of this job can run it" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 UNRUNNABLE="$D d::gone" run UR3-unrunnable-line-of-a-gone-test-fails 1 "$D d::gone is in .github/sami/rust-test-unrunnable.txt but is no #\\[ignore\\]d test this job leaves unrun" '' "{ $P; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 0"
 UNRUNNABLE="$D d::one" run UR4-unrunnable-line-of-a-test-that-ran-fails 1 "$D d::one is in .github/sami/rust-test-unrunnable.txt but is no #\\[ignore\\]d test this job leaves unrun" '' "{ $P; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 0"
 UNRUNNABLE="$D d::needs_network" MACOS="$D d::needs_network" run UR5-unrunnable-line-of-a-test-the-macos-job-runs-fails 1 "$D d::needs_network is in .github/sami/rust-test-unrunnable.txt, and .github/sami/rust-test-macos.txt has a runner run it" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
@@ -1407,13 +1563,24 @@ JQ_FAIL='else $l end' NOT_MSG="lines outside libtest's record that" run J140-jq-
 JQ_FAIL='else $l end' NOT_MSG="lines outside libtest's record that" run J141-jq-error-on-a-cargo-log-fails-in-the-job-log 1 "^::error title=Rust tests::jq could not read .*/logs/cargo-[0-9]+\\.log to its end" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 # omp-natives' crash report, read with the committed raw-output list (or the
 # one RUST_TEST_RAW_LIST names): its lines count only in a log that holds the
-# report's first line, and a frame must look like one.
+# report's first line, and a frame must look like one. J143b: the report of
+# the panic the X11 remap unwind test raises on purpose, and the default
+# hook's lines libtest keeps as that test's output, pass with the committed
+# raw-output and known-output lists (or the ones RUST_TEST_RAW_LIST and
+# RUST_TEST_KNOWN_OUTPUT_LIST name).
 NAT=//crates/natives:pi_natives_test
 RAWLIST="${RUST_TEST_RAW_LIST:-$repo/.github/sami/rust-test-known-raw-output.txt}"
 crash_rec() { printf '{ "type": "suite", "event": "started", "test_count": 1 }\n{ "type": "test", "event": "started", "name": "vcs::tests::catch" }\n'; printf '%s\n' "$@"; printf '{ "type": "test", "name": "vcs::tests::catch", "event": "ok" }\n{ "type": "suite", "event": "ok", "passed": 1, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.1 }\n'; }
 CRASH="$(declare -f crash_rec)"
 REPORT="'omp-natives panic crash' 'omp-natives crash report written to /tmp/t/pi-natives-test-logs-7/native-panic-1-2.log' 'timestamp: 1763700000000 (unix ms)' 'pid:       4242' 'thread:    vcs::tests::catch_panic_converts_native_panics_into_backend_errors' 'module:    pi_natives_test (base 0x1000)' 'message:   valid name: Os { code: 2 }' 'location:  bazel-out/k8-fastbuild/bin/crates/natives/src/vcs.rs:40:9' 'raw_frames:' '   0: 0x1234 (pi_natives_test+0x234)' '   1: 0x5678' 'backtrace:' '   0: <std::backtrace::Backtrace>::create' '             at /rustc/f5cedb83a788ea9581097abc36a2a8503a7f541c/library/std/src/backtrace.rs:331:13' '   1: pi_natives::crash_handler::format_panic_report' '  13: __rust_try' '  39: <unknown>'"
 RAW_LIST=$RAWLIST NOT_MSG='::error' run J143-crash-report-passes 0 "Lines outside libtest's record: 17 distinct, 0 named by no entry" '' "$CRASH; { $P; rt $NAT PASSED crash_rec $REPORT; } >\"\$bep\"; exit 0"
+KOLIST="${RUST_TEST_KNOWN_OUTPUT_LIST:-$repo/.github/sami/rust-test-known-output.txt}"
+REMAP=desktop::linux::x11::input::remap_tests::remapped_text_restores_on_session_unwind_after_cancellation
+remap_rec() { printf '{ "type": "suite", "event": "started", "test_count": 1 }\n{ "type": "test", "event": "started", "name": "desktop::linux::x11::input::remap_tests::remapped_text_restores_on_session_unwind_after_cancellation" }\n'; printf '%s\n' "$@"; printf '{ "type": "test", "name": "desktop::linux::x11::input::remap_tests::remapped_text_restores_on_session_unwind_after_cancellation", "event": "ok", "stdout": "thread \\u0027desktop::linux::x11::input::remap_tests::remapped_text_restores_on_session_unwind_after_cancellation\\u0027 panicked at crates/natives/src/desktop/linux/x11/remap_tests.rs:418:3:\\nunwind the cancelled session\\n" }\n{ "type": "suite", "event": "ok", "passed": 1, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.1 }\n'; }
+REMAPCRASH="$(declare -f remap_rec)"
+REMAPREPORT="'omp-natives panic crash' 'omp-natives crash report written to /tmp/t/pi-natives-test-logs-7/native-panic-1-2.log' 'timestamp: 1763700000000 (unix ms)' 'pid:       4242' 'thread:    $REMAP' 'module:    pi_natives_test (base 0x1000)' 'message:   unwind the cancelled session' 'location:  bazel-out/k8-fastbuild/bin/crates/natives/src/desktop/linux/x11/remap_tests.rs:418:3' 'raw_frames:' '   0: 0x1234 (pi_natives_test+0x234)' 'backtrace:' '   0: std::panicking::begin_panic' '             at /rustc/f5cedb83a788ea9581097abc36a2a8503a7f541c/library/std/src/panicking.rs:1:2'"
+RAW_LIST=$RAWLIST KNOWN_OUTPUT="$PR p::summary
+$(awk -v n="$REMAP" '$2 == n { print $1, $2 }' "$KOLIST")" NOT_MSG='::error' run J143b-remap-unwind-panic-report-and-output-pass 0 "Lines outside libtest's record: 13 distinct, 0 named by no entry" '' "$REMAPCRASH; { $P; rt $NAT PASSED remap_rec $REMAPREPORT; } >\"\$bep\"; exit 0"
 RAW_LIST=$RAWLIST run J144-crash-frames-without-the-report-fail 1 "$NAT wrote 5 lines outside libtest's record that" '' "$CRASH; { $P; rt $NAT PASSED crash_rec 'module:    pi_natives_test (base 0x1000)' 'raw_frames:' '   0: 0x1234 (pi_natives_test+0x234)' '   4: std::panicking::begin_panic' '             at /rustc/f5cedb83a788ea9581097abc36a2a8503a7f541c/library/std/src/panicking.rs:1:2'; } >\"\$bep\"; exit 0"
 RAW_LIST=$RAWLIST run J145-word-frame-in-a-report-fails 1 "$NAT wrote 1 lines outside libtest's record that .*, the first:   3: unavailable" '' "$CRASH; { $P; rt $NAT PASSED crash_rec $REPORT '  3: unavailable'; } >\"\$bep\"; exit 0"
 RAW_LIST=$RAWLIST run J146-source-line-with-words-in-a-report-fails 1 "$NAT wrote 1 lines outside libtest's record that .*, the first: +at no port: nothing to test x.rs:1:1" '' "$CRASH; { $P; rt $NAT PASSED crash_rec $REPORT '             at no port: nothing to test x.rs:1:1'; } >\"\$bep\"; exit 0"
@@ -3553,12 +3720,15 @@ ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strfti
 # that found nothing writes the end line alone (F1), a failing one a record per
 # error (F2, F3), a step that stops writes that record and no end line, so its
 # unit reads UNKNOWN (F4), and a file the step cannot write is a warning that
-# changes no verdict (F5).
+# changes no verdict (F5). The file is read as sc.py reads it: one that held an
+# end line before the step's own is not whole (F3c).
 NOT_MSG='^findings: finding' run F1-findings-of-a-clean-run 0 '^findings: end	0$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 run F2-findings-of-a-failed-test 1 "^findings: finding	Rust test failed	$B x::k1 failed and is not in \\.github/sami/rust-test-known-failures\\.txt\$" '' "{ $P; rt $B FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"
 run F3-findings-end-counts-them 1 '^findings: end	2$' '' "{ $P; rt $B FAILED lt_fail x::k1 x::k2; } >\"\$bep\"; exit 3"
 run F3b-findings-complete-after-a-failed-run 1 '^findings complete$' '' "{ $P; rt $B FAILED lt_fail x::k1 x::k2; } >\"\$bep\"; exit 3"
-run F4-a-step-that-stops-writes-no-end-line 1 '^findings cut short$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 8"
+printf 'end\t0\n' >"$scratch/findings-ended.tsv"
+FINDINGS_FILE="$scratch/findings-ended.tsv" run F3c-an-end-line-before-the-last-is-not-whole 1 '^findings not whole: its end line is line 1 of 4, and it must be its last$' '' "{ $P; rt $B FAILED lt_fail x::k1 x::k2; } >\"\$bep\"; exit 3"
+run F4-a-step-that-stops-writes-no-end-line 1 '^findings not whole: the step stopped at its last finding \(Rust tests\), so what it would have found after it is not known$' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 8"
 run F4b-a-step-that-stops-records-where-it-stopped 1 "^findings: stop	Rust tests	bazel test exited 8 \\(main\\), which is neither a test nor a build failure\$" '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 8"
 FINDINGS_FILE=/sc-findings-in-no-directory/findings.tsv run F5-a-findings-file-that-cannot-be-written-changes-no-verdict 1 '^findings: none$' '' "{ $P; rt $B FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"
 FINDINGS_FILE=/sc-findings-in-no-directory/findings.tsv run F5b-and-says-so 1 '::warning title=Findings::/sc-findings-in-no-directory/findings\.tsv could not be written' '' "{ $P; rt $B FAILED lt_fail x::k1; } >\"\$bep\"; exit 3"

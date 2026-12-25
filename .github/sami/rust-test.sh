@@ -17,8 +17,10 @@
 #     .github/sami/rust-test-sanctioned-skips.txt names it;
 #   - an #[ignore]d test runs nowhere: each one is run alone with --ignored
 #     (.github/sami/rust-test-ignored.txt, a Bazel target or a cargo one; a
-#     Bazel one whose reason starts `opt: ` in a -c opt build, and one whose
-#     reason starts `display: ` with an Xvfb of its own named in DISPLAY; or
+#     Bazel one whose reason starts `opt: ` in a -c opt build, one whose
+#     reason starts `display: ` with an Xvfb of its own named in DISPLAY, and
+#     one whose reason starts `display: uinput: ` with a writable /dev/uinput
+#     too, put back after its run; or
 #     as root .github/sami/rust-test-ignored-root.txt), or is a child
 #     process's entry point that another test starts
 #     (.github/sami/rust-test-child-entries.txt, whose line names each
@@ -123,12 +125,14 @@
 #                       0666 FIFO of a third user in a world-writable sticky
 #                       directory root owns, with fs.protected_fifos at 1
 # and, for the macOS job, RUST_TEST_ONLY and RUST_TEST_CANARY (above). A
-# `display: ` test of rust-test-ignored.txt needs Xvfb on PATH. When
-# GITHUB_STEP_SUMMARY is set, the cargo tests' timings go there too, and so
-# does the table of the tests no runner of this job can run. When
-# SAMI_FINDINGS is set, each error annotation is also a line of that file
-# (.github/sami/findings.sh), and its last line says the script reached its
-# end, for sami-checks.yml's first-seen comparison.
+# `display: ` test of rust-test-ignored.txt needs Xvfb on PATH, and a
+# `display: uinput: ` one passwordless sudo with modprobe, getfacl, setfacl,
+# chown and chmod (RUST_TEST_UINPUT names the device when it is not
+# /dev/uinput). When GITHUB_STEP_SUMMARY is set, the cargo tests' timings go
+# there too, and so does the table of the tests no runner of this job can
+# run. When SAMI_FINDINGS is set, each error annotation is also a line of
+# that file (.github/sami/findings.sh), and its last line says the script
+# reached its end, for sami-checks.yml's first-seen comparison.
 # .github/sami/tests/run.sh runs this script against stubs of bazelisk and
 # rustup.
 set -euo pipefail
@@ -284,8 +288,9 @@ entries rust-test-macos.txt 2 macos.tsv
 entries rust-test-unrunnable.txt 2 unrunnable.tsv
 # A test no runner of this job can run (rust-test-unrunnable.txt) is never
 # run anywhere, so its line is all that says why: its why must cite the
-# #[ignore] that leaves it unrun (the attribute, `#[ignore`, and its
-# <file>.rs:<line>). unrunnable-why.tsv holds each line's why too.
+# #[ignore] that leaves it unrun, in one of the attribute's forms
+# (`#[ignore]` or `#[ignore = "<reason>"]`), and its <file>.rs:<line>.
+# unrunnable-why.tsv holds each line's why too.
 awk '
 	/^[[:space:]]*(#|$)/ { next }
 	{
@@ -297,8 +302,8 @@ awk '
 		j = index(rest, "  ")
 		why = substr(rest, j)
 		sub(/^ +/, "", why)
-		if (!index(why, "#[ignore") || why !~ /[A-Za-z0-9_.\/-]+\.rs:[0-9]+/) {
-			printf "%s:%d: a why that cites no #[ignore] (the attribute and its <file>.rs:<line>): %s\n", FILENAME, FNR, $0 > "/dev/stderr"
+		if (why !~ /#\[ignore( = "([^"\\]|\\.)*")?\]/ || why !~ /[A-Za-z0-9_.\/-]+\.rs:[0-9]+/) {
+			printf "%s:%d: a why that cites no #[ignore] (the attribute, #[ignore] or #[ignore = \"<reason>\"], and its <file>.rs:<line>): %s\n", FILENAME, FNR, $0 > "/dev/stderr"
 			bad = 1
 			next
 		}
@@ -369,10 +374,23 @@ sticky_word=refused_in_a_sticky_directory
 skip_flags+=(--test_arg=--skip --test_arg="$sticky_word")
 # .github/sami/rust-test-ignored.txt names Bazel targets (`//…`) and cargo
 # ones (`<directory>:<kind>:<name>`, as the cargo branch below labels them).
-# A Bazel one whose reason starts `opt: ` runs in a -c opt build, and one
-# whose reason starts `display: ` with an X server of its own (below).
+# A Bazel one whose reason starts `opt: ` runs in a -c opt build, one whose
+# reason starts `display: ` with an X server of its own, and one whose reason
+# starts `display: uinput: ` with a writable /dev/uinput as well (below).
+# The job gives the device only to such a run, so `uinput: ` anywhere else in
+# a reason's leading markers would leave the test without it: that stops the
+# job, as `display: ` on a cargo target does.
 marked rust-test-ignored.txt 'opt: ' >"$tmp/ignored-opt.tsv"
 marked rust-test-ignored.txt 'display: ' >"$tmp/ignored-display.tsv"
+marked rust-test-ignored.txt 'display: uinput: ' >"$tmp/ignored-uinput.tsv"
+awk '/^[[:space:]]*(#|$)/ { next }
+	{ i = index($0, " "); rest = substr($0, i + 1)
+	  j = index(rest, "  "); why = substr(rest, j); sub(/^ +/, "", why)
+	  match(why, /^([a-z]+: )*/)
+	  if (substr(why, 1, RLENGTH) ~ /(^| )uinput: / && index(why, "display: uinput: ") != 1) print substr($0, 1, i - 1) " " substr(rest, 1, j - 1) }' "$sami/rust-test-ignored.txt" >"$tmp/uinput-misplaced.txt"
+if [ -s "$tmp/uinput-misplaced.txt" ]; then
+	stop "$sami/rust-test-ignored.txt: $(head -n 1 "$tmp/uinput-misplaced.txt") has \`uinput: \` other than right after \`display: \`, and the job gives /dev/uinput only to a \`display: uinput: \` run"
+fi
 ignored_run=()
 ignored_opt=()
 ignored_display=()
@@ -391,6 +409,9 @@ while IFS=$'\t' read -r target name; do
 		*)
 			if grep -qxF -- "$target"$'\t'"$name" "$tmp/ignored-opt.tsv"; then
 				stop "$sami/rust-test-ignored.txt: $target $name is a cargo target, and \`opt: \` (a -c opt build) is for a Bazel one"
+			fi
+			if grep -qxF -- "$target"$'\t'"$name" "$tmp/ignored-uinput.tsv"; then
+				stop "$sami/rust-test-ignored.txt: $target $name is a cargo target, and \`display: uinput: \` (an X server of its own and a writable /dev/uinput) is for a Bazel one"
 			fi
 			if grep -qxF -- "$target"$'\t'"$name" "$tmp/ignored-display.tsv"; then
 				stop "$sami/rust-test-ignored.txt: $target $name is a cargo target, and \`display: \` (an X server of its own) is for a Bazel one"
@@ -734,6 +755,93 @@ xvfb_stop() {
 	kill -KILL "$xvfb_pid" 2>/dev/null || true
 	wait "$xvfb_pid" 2>/dev/null || true
 }
+# The uinput device of a `display: uinput: ` test's run (RUST_TEST_UINPUT,
+# /dev/uinput unless this script's own tests name a stand-in): omp-natives'
+# MPX tests open it as the runner's user to make the input devices whose
+# binding they test (mpx.rs:2279-2283), and without it they pass having
+# tested nothing. Its mode, owner and access list are saved once a job,
+# before its first change (uinput_saved), and every restore puts back that
+# one snapshot: one taken again before a later run could hold what an
+# earlier run left. uinput_changed is set from a change until a restore
+# whose check passes; while it is set, no later `display: uinput: ` test
+# gets the device, and the job's end (or the EXIT trap, on a stop) tries
+# again. uinput_open <target> <name>: loads the module, saves the snapshot
+# the first time, and gives the runner's user rw in the access list. An
+# error, and 1, when an earlier restore failed, or when the device is then
+# not writable by that user, naming what was tried and what was seen: the
+# test then does not run, and display-unstarted.tsv names it, as for an
+# Xvfb that gave no display.
+uinput_dev="${RUST_TEST_UINPUT:-/dev/uinput}"
+uinput_saved=""
+uinput_changed=""
+uinput_open() {
+	local user out rc=0 acl_rc=0 saw=""
+	user="$(id -un)"
+	if [ -n "$uinput_changed" ]; then
+		error "Ignored test with its own X server" "$1 $2 did not run: $uinput_dev is not back as it was after an earlier run (above), so no later run gets it"
+		printf '%s\t%s\n' "$1" "$2" >>"$tmp/display-unstarted.tsv"
+		return 1
+	fi
+	out="$(sudo modprobe uinput 2>&1)" || rc=$?
+	if [ ! -e "$uinput_dev" ]; then
+		if [ "$rc" != 0 ]; then
+			saw="missing module (sudo modprobe uinput exited $rc: $(printf '%s\n' "$out" | tail -n 1)) and no device node at $uinput_dev"
+		else
+			saw="no device node at $uinput_dev, though sudo modprobe uinput exited 0"
+		fi
+	elif [ -z "$uinput_saved" ] && ! { stat -c '%a %u:%g' "$uinput_dev" >"$tmp/uinput.stat" && sudo getfacl --absolute-names -p "$uinput_dev" >"$tmp/uinput.acl"; }; then
+		saw="its mode, owner or access list could not be read, so it could not be put back after the run"
+	else
+		uinput_saved="$tmp/uinput"
+		uinput_changed=1
+		out="$(sudo setfacl -m "u:$user:rw" "$uinput_dev" 2>&1)" || acl_rc=$?
+		if [ ! -w "$uinput_dev" ]; then
+			saw="still not writable after sudo setfacl -m u:$user:rw $uinput_dev (exit $acl_rc${out:+: $(printf '%s\n' "$out" | tail -n 1)}); sudo modprobe uinput exited $rc"
+		fi
+	fi
+	if [ -z "$saw" ]; then
+		return 0
+	fi
+	error "Ignored test with its own X server" "$1 $2 did not run: $uinput_dev is not writable by $user: $saw"
+	[ -z "$uinput_changed" ] || uinput_restore "after $1 $2"
+	printf '%s\t%s\n' "$1" "$2" >>"$tmp/display-unstarted.tsv"
+	return 1
+}
+# uinput_restore <when>: puts the snapshot's access list, owner and mode
+# back, each whatever became of the others, then checks all three. Sets
+# uinput_state to say whether they are back; when one is not, an error
+# naming what still differs, and uinput_changed stays set. A snapshot it
+# cannot read whole (a file of it gone, empty or unreadable) is an error too:
+# it puts back what it can read, checks nothing, and uinput_changed stays
+# set. Nothing it reads can end the step (set -e) before its error.
+uinput_restore() {
+	local mode="" owner="" acl="" now still=""
+	[ ! -s "$uinput_saved.stat" ] || [ ! -r "$uinput_saved.stat" ] || read -r mode owner <"$uinput_saved.stat" || true
+	[ ! -s "$uinput_saved.acl" ] || [ ! -r "$uinput_saved.acl" ] || acl="$uinput_saved.acl"
+	[ -z "$acl" ] || sudo setfacl --set-file="$acl" "$uinput_dev" || true
+	if [ -n "$owner" ]; then
+		sudo chown "$owner" "$uinput_dev" || true
+		sudo chmod "$mode" "$uinput_dev" || true
+	fi
+	if [ -z "$owner" ] || [ -z "$acl" ]; then
+		error "Ignored test with its own X server" "$uinput_dev may not be back as it was before the job first changed it, $1: its snapshot ($uinput_saved.stat, $uinput_saved.acl) could not be read, so only what could be read of it was put back, and nothing was checked"
+		uinput_state="may not be back as it was (above)"
+		return 0
+	fi
+	now="$(stat -c '%a %u:%g' "$uinput_dev" 2>&1)" || true
+	[ "$now" = "$mode $owner" ] || still="mode and owner $now, not $mode $owner"
+	sudo getfacl --absolute-names -p "$uinput_dev" >"$uinput_saved.now" 2>&1 || true
+	if ! cmp -s "$uinput_saved.now" "$acl"; then
+		still="${still:+$still; }access list [$(awk '!/^#/ && NF { printf "%s%s", s, $0; s = " " }' "$uinput_saved.now" || true)], not [$(awk '!/^#/ && NF { printf "%s%s", s, $0; s = " " }' "$acl" || true)]"
+	fi
+	if [ -z "$still" ]; then
+		uinput_changed=""
+		uinput_state="is back as it was"
+	else
+		error "Ignored test with its own X server" "$uinput_dev is not back as it was before the job first changed it, $1: $still"
+		uinput_state="is not back as it was (above)"
+	fi
+}
 
 if [ -z "$only" ]; then
 	bazel_test main "$tmpdir_under" "${skip_flags[@]}" "${flaky_flags[@]}" -- //crates/... "${not_roots[@]}"
@@ -780,22 +888,35 @@ if [ -z "$only" ]; then
 	# DISPLAY, and stopped when the run ends (on an exit inside the run too:
 	# bazel_test stops the job on a tool error). Out of the sandbox, it
 	# reaches the server's socket under /tmp/.X11-unix. An Xvfb missing from
-	# PATH ends at once, and xvfb_start says so.
+	# PATH ends at once, and xvfb_start says so. One whose reason starts
+	# `display: uinput: ` gets the uinput device too (uinput_open), put back
+	# when the run ends, on such an exit as well. The trap stays for the
+	# rest of the job: a device a failed restore left changed is tried again
+	# on any stop after this loop too.
 	xvfb_pid=""
-	trap '[ -z "$xvfb_pid" ] || xvfb_stop' EXIT
+	trap '[ -z "$xvfb_pid" ] || xvfb_stop; [ -z "$uinput_changed" ] || uinput_restore "at the end of the job"' EXIT
 	for i in "${!ignored_display[@]}"; do
 		IFS=$'\t' read -r target name <<<"${ignored_display[$i]}"
 		absent_entry "Ignored test with its own X server" "$sami/rust-test-ignored.txt" "$target" "$name" && continue
+		uinput=""
+		if grep -qxF -- "$target"$'\t'"$name" "$tmp/ignored-uinput.tsv"; then
+			uinput_open "$target" "$name" || continue
+			uinput="; $uinput_dev was writable by $(id -un) for it"
+		fi
 		if ! xvfb_start "$i" "$target" "$name"; then
 			xvfb_pid=""
+			[ -z "$uinput" ] || uinput_restore "after $target $name"
 			continue
 		fi
 		bazel_test "ignored-display-$i" "$tmpdir_under" --strategy=TestRunner=local --test_timeout=1200 --test_env=DISPLAY="$xvfb_display" --test_arg=--ignored --test_arg=--exact --test_arg="$name" -- "$target"
 		xvfb_stop
-		echo "Ignored test with its own X server: $target $name ran with DISPLAY=$xvfb_display; its Xvfb (pid $xvfb_pid) ended with the run"
+		if [ -n "$uinput" ]; then
+			uinput_restore "after $target $name"
+			uinput="$uinput, and $uinput_state"
+		fi
+		echo "Ignored test with its own X server: $target $name ran with DISPLAY=$xvfb_display; its Xvfb (pid $xvfb_pid) ended with the run$uinput"
 		xvfb_pid=""
 	done
-	trap - EXIT
 	# The same as root, out of the sandbox (linux-sandbox maps one uid), as
 	# the root targets run; last, since root's runs leave root's files in
 	# the target's test outputs.
@@ -897,7 +1018,8 @@ if [ -z "$only" ]; then
 		IFS=$'\t' read -r target name <<<"${ignored_run[$i]}"
 		check_alone "Ignored test" "ignored-$i" "$target" "$name"
 	done
-	# One whose Xvfb did not start did not run, and that error is said.
+	# One whose Xvfb did not start, or whose /dev/uinput was not writable or
+	# not back from an earlier run, did not run, and that error is said.
 	for i in "${!ignored_display[@]}"; do
 		IFS=$'\t' read -r target name <<<"${ignored_display[$i]}"
 		grep -qxF -- "$target"$'\t'"$name" "$tmp/display-unstarted.tsv" && continue
@@ -1961,7 +2083,8 @@ done
 # macOS job runs, or one no runner of this job can run
 # (rust-test-unrunnable.txt), which a warning and the step summary show as
 # not run on every run; any other fails the job (a `display: ` test whose
-# Xvfb did not start already did). A line of these three lists that names no
+# Xvfb did not start, or whose /dev/uinput was not writable or not back from
+# an earlier run, already did). A line of these three lists that names no
 # such test fails it too: remove the line.
 awk -F'\t' '$4 == "ok" || $4 == "failed" { print $1 "\t" $2 }' "$tmp/ran.tsv" | LC_ALL=C sort -u >"$tmp/ran-somewhere.tsv"
 awk -F'\t' '$4 == "ignored" { print $1 "\t" $2 }' "$tmp/ran.tsv" | LC_ALL=C sort -u | LC_ALL=C comm -23 - "$tmp/ran-somewhere.tsv" >"$tmp/ignored.tsv"
@@ -2037,5 +2160,11 @@ for binary in "${!listing_of[@]}"; do
 	printf '%s\t%s\n' "$binary" "$(basename "${listing_of[$binary]}")"
 done | LC_ALL=C sort >"$listings/index.tsv"
 echo "Listings for the drift check: $(count "$listings/index.tsv") binaries in $listings"
+# A uinput device a failed restore left changed gets its last try here,
+# before the end line, so that an error it gives is counted with the rest;
+# the EXIT trap gives it that try on a stop, and would write after the end
+# line here.
+trap - EXIT
+[ -z "$uinput_changed" ] || uinput_restore "at the end of the job"
 findings_end
 exit "$bad"

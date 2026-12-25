@@ -8,7 +8,16 @@
 # after every other Bazel invocation; the job log gives its build and test
 # seconds. A Bazel one whose why starts `display: ` needs an X server: it runs
 # with an Xvfb the job starts for that one run and names to it in DISPLAY,
-# and stops when the run ends.
+# and stops when the run ends. One whose why starts `display: uinput: ` also
+# needs a writable /dev/uinput: for that one run the job loads the module
+# (sudo modprobe uinput) and gives the runner's user rw in the device's
+# access list, and puts back its mode, owner and access list as the job
+# found them before it first changed the device; when the device is not
+# writable then, the job fails, naming what it tried and saw, and the test
+# does not run. When one is not back after a run, the job fails, naming
+# what differs, runs no later such test, and tries again at its end.
+# `uinput: ` anywhere else in a why's leading markers, or on a cargo target,
+# stops the job.
 # One per line: <target> <libtest test name>  <why it is #[ignore]d>.
 //crates/ast:ast_test block::tests::pruned_walk_matches_unpruned_on_full_repo_corpus  opt: a sweep of the whole repository (PI_AST_REPO_CORPUS); upstream runs it by hand in release builds, and in fastbuild it took 1,033.6 s of run 45516812533
 //crates/natives:pi_natives_test desktop::linux::x11::capture::tests::child_mapped_in_the_frame_by_another_client_waits_for_the_pixmap_read  starts its own Xvfb (#[ignore = "starts Xvfb"], capture.rs:2054; start_server, capture.rs:1488) and needs no DISPLAY: the runner image's xvfb package installs /usr/bin/Xvfb, on the PATH the job gives tests
@@ -52,6 +61,7 @@
 //crates/natives:pi_natives_test desktop::linux::x11::input::tests::xtest_keys_refuse_another_clients_keyboard_grab  starts its own Xvfb (#[ignore = "starts Xvfb"], input.rs:2218; start_server, input.rs:1618) and needs no DISPLAY: the runner image's xvfb package installs /usr/bin/Xvfb, on the PATH the job gives tests
 //crates/natives:pi_natives_test desktop::linux::x11::input::tests::xtest_text_types_through_a_neutral_keyboard_state  starts its own Xvfb (#[ignore = "starts Xvfb"], input.rs:2044; input.rs:2065) and needs no DISPLAY: the runner image's xvfb package installs /usr/bin/Xvfb, on the PATH the job gives tests, and setxkbmap (input.rs:2080), from x11-xkb-utils, which xvfb depends on
 //crates/natives:pi_natives_test desktop::linux::x11::mpx::tests::a_killed_holders_pair_is_parked_and_freed  display: #[ignore = "needs an isolated X server"] (mpx.rs:2149): it claims MPX pairs on the server DISPLAY names (display(), mpx.rs:1945, x11rb::connect(None)), and they stay there for later runs (its doc comment, mpx.rs:2147), so it gets a server of its own
+//crates/natives:pi_natives_test desktop::linux::x11::mpx::tests::a_server_that_never_binds_the_slave_gets_no_pair  display: uinput: #[ignore = "needs Xvfb and a writable /dev/uinput"] (mpx.rs:2283; its doc comment, mpx.rs:2279-2281): it watches the hierarchy of the server DISPLAY names (display(), mpx.rs:1945-1946), one without uinput hot-plug as Xvfb is, and asserts that Mpx::create fails there (mpx.rs:2294) once it has made its uinput pointer (mpx.rs:259); without a writable /dev/uinput, Mpx::create fails before it reaches the server and the test passes having tested nothing
 //crates/natives:pi_natives_test desktop::linux::x11::mpx::tests::a_teardown_timeout_does_not_publish_a_reusable_pair  display: #[ignore = "needs an isolated X server"] (mpx.rs:2014): it claims a pair on the server DISPLAY names (display(), mpx.rs:1945) and leaves an XTEST slave there until the server exits (mpx.rs:2026), so it gets a server of its own
 //crates/natives:pi_natives_test desktop::linux::x11::mpx::tests::the_pair_pool_refuses_growth_at_its_limit_but_reuses_a_released_pair  display: #[ignore = "needs an isolated X server"] (mpx.rs:1955): it adds master devices and fills the pair pool of the server DISPLAY names (display(), mpx.rs:1945), so it gets a server of its own
 //crates/natives:pi_natives_test desktop::linux::x11::mpx::tests::typing_deadline_bounds_busy_events_and_rejects_late_releases  display: #[ignore = "requires an isolated X11 display (run under xvfb-run)"] (mpx.rs:2720): typing_fixture (mpx.rs:2611) types through the keymap and XI focus of the Xvfb DISPLAY names, and holds one connection open, since Xvfb resets when its last client goes (mpx.rs:2612)
