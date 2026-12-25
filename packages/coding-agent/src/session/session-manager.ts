@@ -2565,11 +2565,16 @@ export class ForkSourceNotFoundError extends Error {
 	}
 }
 
-/** Result of reserving a launcher-chosen session id before publishing its session. */
+/**
+ * Result of reserving a launcher-chosen session id before publishing its session. `stored-elsewhere`: under a store's
+ * claim, before anything is published, another stored session holds the id where the lookup does not open it (a copy
+ * under another machine's sessions root). A store without claims reports that as `owned-elsewhere`.
+ */
 export type SessionIdCreation =
 	| { status: "created"; manager: SessionManager }
 	| { status: "held" }
-	| { status: "owned-elsewhere" };
+	| { status: "owned-elsewhere" }
+	| { status: "stored-elsewhere" };
 
 /**
  * A count of a transcript's entries toward its "unindexed" verdict: it has
@@ -14219,8 +14224,11 @@ export class SessionManager {
 	/**
 	 * Reserve a launcher-chosen id with a confirmed claim before creating its manager or breadcrumb.
 	 * Recheck the store under the claim: a launch that stored the id during the first lookup is resumed.
-	 * File sessions keep their normal lazy persistence. Indexed stores publish the header conditionally
-	 * now, so another machine finds it; stores without claims also check for a competing named header.
+	 * File sessions keep their normal lazy persistence. An indexed store is then checked, before anything
+	 * is published, for another stored session of the id that the lookup does not open (a copy under
+	 * another machine's sessions root): it refuses the id, where a new, empty session under it would
+	 * leave that conversation behind. Indexed stores then publish the header conditionally, so another
+	 * machine finds it; stores without claims also check for a competing named header.
 	 */
 	static async createWithSessionId(
 		cwd: string,
@@ -14241,6 +14249,14 @@ export class SessionManager {
 		let manager: SessionManager | undefined;
 		try {
 			if (await isHeld()) return { status: "held" };
+			// Nothing is written yet, so a refusal deletes nothing, and a read that fails fails the start before a second
+			// copy of the session exists. A claim excludes a launch racing for the id, so with one the session found is a
+			// stored copy; without one it can be that launch.
+			if (
+				storage.defersSyncPublish &&
+				(await SessionManager.#storedSessionNamesId(storage, sessionId, undefined, dir))
+			)
+				return { status: storage.claimSession ? "stored-elsewhere" : "owned-elsewhere" };
 			manager = new SessionManager(cwd, dir, true, storage);
 			manager.#suppressBreadcrumb = true;
 			manager.#resetToNewSession({ sessionId }, file);
@@ -14308,29 +14324,46 @@ export class SessionManager {
 
 	/**
 	 * Whether a stored session other than this one holds this session's id, read from the shared
-	 * store once this manager's own writes are durable there. A store with an id table reads the
-	 * files it names for the id and matches the id each file's header names (a row is a hint, so
-	 * each header is read before it counts), with no load of every path; any other store matches
-	 * the files named for the id among every path it holds, from a whole load.
+	 * store once this manager's own writes are durable there ({@link #storedSessionNamesId}).
 	 */
 	async #anotherSessionNamesThisId(): Promise<boolean> {
 		await this.#storage.drain(this.#sessionFile);
-		const own = this.#sessionFile ? path.resolve(this.#sessionFile) : undefined;
-		const id = sessionIdRowKey(this.#sessionId);
-		const rows = id === undefined ? undefined : await this.#storage.findPathsById?.(id);
+		return await SessionManager.#storedSessionNamesId(
+			this.#storage,
+			this.#sessionId,
+			this.#sessionFile,
+			this.#sessionDir,
+		);
+	}
+
+	/**
+	 * Whether a session stored at a path other than `own` holds `sessionId`. A store with an id table
+	 * reads the files it names for the id and matches the id each file's header names (a row is a hint,
+	 * so each header is read before it counts), with no load of every path; any other store matches the
+	 * files named for the id among every path it holds, from a whole load.
+	 */
+	static async #storedSessionNamesId(
+		storage: SessionStorage,
+		sessionId: string,
+		own: string | undefined,
+		sessionDir: string,
+	): Promise<boolean> {
+		const ownPath = own ? path.resolve(own) : undefined;
+		const id = sessionIdRowKey(sessionId);
+		const rows = id === undefined ? undefined : await storage.findPathsById?.(id);
 		if (rows) {
 			for (const row of rows) {
-				if (path.resolve(row.path) === own) continue;
-				const held = await readSessionHeaderId(row.path, this.#storage);
+				if (path.resolve(row.path) === ownPath) continue;
+				const held = await readSessionHeaderId(row.path, storage);
 				if (held !== undefined && sessionIdRowKey(held) === id) return true;
 			}
 			return false;
 		}
-		await this.#storage.refresh?.();
-		const suffix = `_${this.#sessionId}.jsonl`;
+		await storage.refresh?.();
+		const suffix = `_${sessionId}.jsonl`;
 		// Key-indexed stores match only `*`, `*.ext` and exact names, so the id is matched here.
-		const files = this.#storage.listAllSync?.() ?? this.#storage.listFilesSync(this.#sessionDir, "*.jsonl");
-		return files.some(file => file.endsWith(suffix) && path.resolve(file) !== own);
+		const files = storage.listAllSync?.() ?? storage.listFilesSync(sessionDir, "*.jsonl");
+		return files.some(file => file.endsWith(suffix) && path.resolve(file) !== ownPath);
 	}
 
 	/**

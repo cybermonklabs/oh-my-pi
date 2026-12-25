@@ -520,7 +520,10 @@ describe("omp --session-id", () => {
 			// The other project directories are judged through the id table, so no other directory is loaded for them.
 			const otherDirs = store.load.mock.calls.flatMap(([scope]) => scope.dirs ?? []).filter(d => d !== sessionDir);
 			expect(otherDirs, "no directory but the launch's was loaded").toEqual([]);
-			expect(store.ids, "one read before the claim, one in the check after it").toHaveBeenCalledTimes(2);
+			expect(
+				store.ids,
+				"one read before the claim, one in the check after it, one for another stored session of the id",
+			).toHaveBeenCalledTimes(3);
 			// The session ran no turn, so the advisor restore lists its transcripts from the index as it stands.
 			await startAgent(manager, dir);
 			// The store loads no row when it opens: the launch loads its session directory before the lookup, which then

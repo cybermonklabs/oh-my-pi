@@ -1912,9 +1912,15 @@ export interface SessionContinuation {
 	/**
 	 * Set when `session` is not a file `from` went on in: an older copy that
 	 * `from` continues (`earlier`), or a copy on another branch of the same
-	 * conversation (`other`). Only {@link findRecentSessionContinuation} sets it.
+	 * conversation (`other`). {@link findRecentSessionContinuation} sets it, and
+	 * {@link newestSessionCopy} sets `other` for a newer copy stored elsewhere.
 	 */
 	relation?: "earlier" | "other";
+	/**
+	 * Set when {@link newestSessionCopy} took `session`, a copy stored elsewhere, for its newer turn: the copy a resume
+	 * opened before copies elsewhere counted. `from` can be a file named for the id that now holds another session.
+	 */
+	insteadOf?: SessionInfo;
 	/**
 	 * Copies `from`'s conversation went on in, `from` and `session` included;
 	 * a copy left behind by one that went on after it does not count.
@@ -2639,7 +2645,10 @@ export async function newestSessionCopy(
 		opened: best.path,
 		copies: candidates.length,
 	});
-	return { session, continuation: { session, from: found.path, copies: 2, relation: "other" } };
+	return {
+		session,
+		continuation: { session, from: found.path, copies: 2, relation: "other", insteadOf: before.session },
+	};
 }
 
 /** {@link newestSessionCopy} of the session stored at `file`; `undefined` when `file` does not read as a session now. */
@@ -2662,7 +2671,13 @@ export async function newestContinuation(
 ): Promise<SessionContinuation> {
 	const newest = await newestSessionCopy(continuation.session, storage, { continuations: true });
 	if (newest.session === continuation.session) return continuation;
-	return { session: newest.session, from: continuation.from, copies: 2, relation: "other" };
+	return {
+		session: newest.session,
+		from: continuation.from,
+		copies: 2,
+		relation: "other",
+		insteadOf: continuation.session,
+	};
 }
 
 /**

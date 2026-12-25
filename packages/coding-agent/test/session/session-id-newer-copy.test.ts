@@ -25,6 +25,7 @@ import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/o
 import { createSessionManager, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { formatResumedInLaunchDirectoryNotice } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { getArchivedSessionsDir } from "@oh-my-pi/pi-coding-agent/session/session-archive";
@@ -179,30 +180,40 @@ async function withDefaultStorage<T>(storage: SessionStorage, fn: () => Promise<
 }
 
 /**
- * What `omp <argv>` started in `cwd` on `storage` opens: the session file, the user turns it holds, and the copies it
- * reported opening in place of the one found.
+ * What `omp <argv>` started in `cwd` on `storage` opens: the session file, the user turns it holds, the copies it
+ * reported opening in place of the one found, its other startup notices, and the directory the session runs in. No
+ * terminal can answer a question, as in a launch by a launcher.
  */
 async function launch(
 	argv: string[],
 	cwd: string,
 	storage: SessionStorage,
-): Promise<{ file: string | undefined; turns: number; reported: SessionContinuation[] }> {
+): Promise<{
+	file: string | undefined;
+	turns: number;
+	reported: SessionContinuation[];
+	notices: string[];
+	cwd: string;
+}> {
 	return await withDefaultStorage(storage, async () => {
 		const reported: SessionContinuation[] = [];
-		// Both copies' directories exist, so no launch asks to move a session.
+		const notices: string[] = [];
 		const manager = await createSessionManager(
 			parseArgs(argv),
 			cwd,
 			Settings.isolated({ "marketplace.autoUpdate": "off" }),
 			async () => "unavailable",
-			{ onSessionContinuation: continuation => reported.push(continuation) },
+			{
+				onSessionContinuation: continuation => reported.push(continuation),
+				onStartupNotice: message => notices.push(message),
+			},
 		);
 		if (!manager) throw new Error(`omp ${argv.join(" ")} opened no session`);
 		try {
 			const turns = await manager.withHistory(
 				() => manager.getEntries().filter(entry => entry.type === "message").length,
 			);
-			return { file: manager.getSessionFile(), turns, reported };
+			return { file: manager.getSessionFile(), turns, reported, notices, cwd: manager.getCwd() };
 		} finally {
 			await manager.close();
 		}
@@ -276,6 +287,39 @@ describe("3. omp --session-id <id> (and a launcher's recorded id)", () => {
 		expect((await launch(["--session-id", ID], cwd, storage)).file).toBe(other);
 	}, 30_000);
 
+	it("refuses an id whose only copy lies under another machine's sessions root, and stores no second copy", async () => {
+		// The lookup searches this machine's root only, so it finds no copy to open; a new session under the id would
+		// leave the stored conversation behind. A store that claims sessions refuses it as one that does not.
+		for (const claims of [false, true]) {
+			const client = new SQL(`sqlite://${tempDir.join(`sessions-claims-${claims}.db`)}`);
+			const storage = await SqlSessionStorage.create({ client, claims });
+			const cwd = madeDir(`role-foreign-only-${claims}`);
+			const other = podPath(FILE_NAME);
+			await store(storage, [[other, transcript(madeDir("pod-work"), NEWER_TURNS)]]);
+			const writes = [
+				vi.spyOn(storage, "writeText"),
+				vi.spyOn(storage, "writeTextAtomic"),
+				vi.spyOn(storage, "writeLinesAtomic"),
+			];
+			const deletes = vi.spyOn(storage, "deleteSessionWithArtifacts");
+			const outcome = await launch(["--session-id", ID], cwd, storage).then(
+				opened => `opened ${opened.file} with ${opened.turns} turns`,
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			expect(outcome, `claims: ${claims}`).toBe(`Session id ${ID} is already in use.`);
+			// Refused before anything is published: no second copy is written, so a failed check cannot leave one, and
+			// none is deleted, so the deletion's purge of the id's prompt history never runs.
+			const written = writes.reduce((count, spy) => count + spy.mock.calls.length, 0);
+			expect({ written, deleted: deletes.mock.calls.length }, `claims: ${claims}`).toEqual({
+				written: 0,
+				deleted: 0,
+			});
+			await storage.refresh?.();
+			const stored = ((await storage.findPathsById?.(ID)) ?? []).map(row => row.path);
+			expect(stored, `claims: ${claims}`).toEqual([other]);
+		}
+	}, 60_000);
+
 	it("opens the newer copy of the continuation that a file replaced under the id leads to", async () => {
 		const storage = await SqlSessionStorage.create({ client: new SQL("sqlite::memory:") });
 		const cwd = madeDir("role-unlisted");
@@ -292,6 +336,125 @@ describe("3. omp --session-id <id> (and a launcher's recorded id)", () => {
 		]);
 		expect((await launch(["--session-id", ID], cwd, storage)).file).toBe(podContinued);
 	}, 30_000);
+});
+
+describe("1 and 3. a newer copy whose directory does not exist on this machine", () => {
+	it("opens in the launch directory and says so, with no terminal to ask, and moves no copy", async () => {
+		for (const argv of [
+			["--resume", ID],
+			["--session-id", ID],
+		]) {
+			const storage = await SqlSessionStorage.create({ client: new SQL("sqlite::memory:") });
+			const cwd = madeDir(`role${argv[0]}`);
+			const local = path.join(await computeDefaultSessionDirAsync(cwd, storage), FILE_NAME);
+			const other = podPath(FILE_NAME);
+			// The pod ran the session in a directory this machine does not have.
+			const podCwd = tempDir.join("pod-only-work");
+			await store(storage, [
+				[other, transcript(podCwd, NEWER_TURNS)],
+				[local, transcript(cwd, OLDER_TURNS, {}, LOCAL_EXIT)],
+			]);
+			expect(fs.existsSync(podCwd)).toBe(false);
+			const opened = await launch(argv, cwd, storage);
+			expect({ file: opened.file, turns: opened.turns, cwd: opened.cwd }, argv[0]).toEqual({
+				file: other,
+				turns: NEWER_TURNS.length,
+				cwd,
+			});
+			expect(opened.notices, argv[0]).toEqual([formatResumedInLaunchDirectoryNotice(other, podCwd, cwd)]);
+			const stored = ((await storage.findPathsById?.(ID)) ?? []).map(row => row.path).sort();
+			expect(stored, argv[0]).toEqual([local, other].sort());
+		}
+	}, 60_000);
+
+	it("still asks to move it when the copy found records a missing directory too, and a decline opens nothing", async () => {
+		for (const argv of [
+			["--resume", ID],
+			["--session-id", ID],
+		]) {
+			const storage = await SqlSessionStorage.create({ client: new SQL("sqlite::memory:") });
+			// The launch directory holds no copy; the copy found is another project's, whose directory is gone too.
+			const cwd = madeDir(`role-both-gone${argv[0]}`);
+			const goneProject = tempDir.join("gone-project");
+			const found = path.join(getSessionsDir(), "--gone-project--", FILE_NAME);
+			const other = podPath(FILE_NAME);
+			const podCwd = tempDir.join("pod-only-work");
+			await store(storage, [
+				[other, transcript(podCwd, NEWER_TURNS)],
+				[found, transcript(goneProject, OLDER_TURNS, {}, LOCAL_EXIT)],
+			]);
+			expect([fs.existsSync(goneProject), fs.existsSync(podCwd)]).toEqual([false, false]);
+			const asked: string[] = [];
+			const notices: string[] = [];
+			const manager = await withDefaultStorage(storage, () =>
+				createSessionManager(
+					parseArgs(argv),
+					cwd,
+					Settings.isolated({ "marketplace.autoUpdate": "off" }),
+					async session => {
+						asked.push(session.path);
+						return "declined";
+					},
+					{ onStartupNotice: message => notices.push(message) },
+				),
+			);
+			await manager?.close();
+			expect({ opened: manager?.getSessionFile(), asked, notices }, argv[0]).toEqual({
+				opened: undefined,
+				asked: [other],
+				notices: [],
+			});
+		}
+	}, 60_000);
+
+	it("decides by the copy a resume opened before, not by a file named for the id that holds another session", async () => {
+		const cases = ["the file named for the id", "the local continuation"] as const;
+		for (const [index, gone] of cases.entries()) {
+			const storage = await SqlSessionStorage.create({ client: new SQL("sqlite::memory:") });
+			const cwd = madeDir(`role-replaced-${index}`);
+			// A `--session-dir` is shared across projects: a copy filed there is not filed under the launch directory.
+			const sessionDir = madeDir(`shared-sessions-${index}`);
+			const missing = tempDir.join(`gone-${index}`);
+			const podContinued = podPath(CONTINUED_NAME);
+			await store(storage, [
+				[podContinued, continued(tempDir.join("pod-only-work"), POD_CONTINUED)],
+				// The file named for the id now holds another session, so the lookup follows the id's continuation.
+				[
+					path.join(sessionDir, FILE_NAME),
+					transcript(gone === cases[0] ? missing : cwd, OLDER_TURNS.slice(0, 1), {
+						id: "01a2a57c-0190-7000-8000-000000000190",
+					}),
+				],
+				[
+					path.join(sessionDir, CONTINUED_NAME),
+					continued(gone === cases[1] ? missing : cwd, LOCAL_CONTINUED, LOCAL_EXIT),
+				],
+			]);
+			const asked: string[] = [];
+			const notices: string[] = [];
+			const manager = await withDefaultStorage(storage, () =>
+				createSessionManager(
+					parseArgs(["--session-id", ID, "--session-dir", sessionDir]),
+					cwd,
+					Settings.isolated({ "marketplace.autoUpdate": "off" }),
+					async session => {
+						asked.push(session.path);
+						return "declined";
+					},
+					{ onStartupNotice: message => notices.push(message) },
+				),
+			);
+			const opened = { file: manager?.getSessionFile(), cwd: manager?.getCwd() };
+			await manager?.close();
+			// The local continuation opened with no question before copies elsewhere counted, so the newer copy does too.
+			// When it would have asked, the newer copy asks.
+			expect({ ...opened, asked, notices: notices.length }, `missing directory: ${gone}`).toEqual(
+				gone === cases[0]
+					? { file: podContinued, cwd, asked: [], notices: 1 }
+					: { file: undefined, cwd: undefined, asked: [podContinued], notices: 0 },
+			);
+		}
+	}, 60_000);
 });
 
 describe("4. omp --fork <id>", () => {

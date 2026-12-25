@@ -95,3 +95,13 @@ export function formatSessionContinuationNotice(continuation: SessionContinuatio
 	}
 	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
 }
+
+/**
+ * Resume of a newer copy stored elsewhere (another machine's sessions root, another project's directory) whose
+ * recorded directory does not exist on this machine: the copy opens with the launch directory `cwd` as its directory,
+ * and is not moved.
+ */
+export function formatResumedInLaunchDirectoryNotice(sessionFile: string, recordedCwd: string, cwd: string): string {
+	const message = `Session ${shortenPath(sessionFile)} last ran in ${shortenPath(recordedCwd)}, which does not exist here; resuming it in ${shortenPath(cwd)}.`;
+	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
+}

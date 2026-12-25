@@ -244,7 +244,10 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 		const fresh = await createSessionManager(parseArgs(["--session-id", W]), w.roleCwd, settings);
 		try {
 			expect(fresh?.getSessionId()).toBe(W);
-			expect(ids, "one read before the claim, one in the check after it").toHaveBeenCalledTimes(2);
+			expect(
+				ids,
+				"one read before the claim, one in the check after it, one for another stored session of the id",
+			).toHaveBeenCalledTimes(3);
 		} finally {
 			await fresh?.close();
 		}
