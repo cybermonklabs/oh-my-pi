@@ -1,18 +1,31 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
 	callTool,
 	connectToServer,
 	disconnectServer,
 	type HostedMCPConnection,
 	listTools,
+	MCPConnectionTimeoutError,
 	type MCPConnectOptions,
 	subscribeToResources,
 	unsubscribeFromResources,
 } from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import { encodeHostError } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { type MCPElicitRequest, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import type { MCPElicitHandler } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { rejectionOf } from "../helpers/rejection";
-import { FakeHost, type FakeTunnel, type Message, metaOf, paramsOf, settled } from "./link-fake-host";
+import {
+	FakeHost,
+	type FakeTunnel,
+	type Message,
+	metaOf,
+	paramsOf,
+	REMOTE_SPEC,
+	selectInnerDiscoveryDeadlineFirst,
+	settled,
+} from "./link-fake-host";
 
 const TIMEOUT_ENV = "OMP_MCP_TIMEOUT_MS";
 const ROOTS = [{ uri: "file:///work/project", name: "project" }];
@@ -46,6 +59,8 @@ describe("modern MCP client operations", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
 		for (const connection of connections) await disconnectServer(connection);
 		if (savedTimeout === undefined) delete Bun.env[TIMEOUT_ENV];
 		else Bun.env[TIMEOUT_ENV] = savedTimeout;
@@ -451,5 +466,213 @@ describe("modern MCP client operations", () => {
 		expect(error).toMatchObject({ failure: "malformed_response" });
 		expect(String(error)).toContain("Unsupported MCP result type: task");
 		expect(host.tunnel.released).toBe(true);
+	});
+
+	describe("normalizes only a local initial discovery deadline", () => {
+		it("converts a local HostLink discovery timeout to MCPConnectionTimeoutError with the transport error as cause", async () => {
+			const forcing = selectInnerDiscoveryDeadlineFirst();
+			host.answer = () => {};
+			const caller = new AbortController();
+			const outcome = rejectionOf(
+				connectToServer(
+					"fixture",
+					{ type: "http", url: "https://mcp.example.test/mcp", timeout: 50 },
+					{ access: host, roots: () => ROOTS, signal: caller.signal },
+				),
+			);
+
+			await forcing.registered;
+			forcing.deliverInner();
+			const error = await outcome;
+			// A caller abort after the local deadline already settled must not change the connect outcome.
+			caller.abort(new Error("late caller abort"));
+
+			expect(forcing.innerDelivered).toBe(true);
+			expect(forcing.outerDelivered).toBe(false);
+			expect(error).toBeInstanceOf(MCPConnectionTimeoutError);
+			expect(error).toMatchObject({ serverName: "fixture", timeoutMs: 50 });
+			expect((error as Error).cause).toBeInstanceOf(MCPTransportError);
+			expect((error as Error).cause).toMatchObject({
+				transport: "http",
+				stage: "receive",
+				failure: "timeout",
+				retryable: false,
+				message: "Request timeout after 50ms",
+			});
+			expect(host.tunnel.released).toBe(true);
+		});
+
+		it("preserves local deadline provenance when discovery times out before reaching a full tunnel", async () => {
+			const forcing = selectInnerDiscoveryDeadlineFirst();
+			host.answer = (message, tunnel) => {
+				if (message.method === "omp/roots") tunnel.full = true;
+			};
+			const outcome = rejectionOf(
+				connectToServer(
+					"fixture",
+					{ type: "http", url: "https://mcp.example.test/mcp", timeout: 50 },
+					{ access: host, roots: () => ROOTS },
+				),
+			);
+
+			await forcing.registered;
+			forcing.deliverInner();
+			const error = await outcome;
+
+			expect(forcing.innerDelivered).toBe(true);
+			expect(forcing.outerDelivered).toBe(false);
+			expect(host.tunnel.sent.filter(message => message.method === "server/discover")).toEqual([]);
+			expect(error).toBeInstanceOf(MCPConnectionTimeoutError);
+			expect((error as Error).cause).toBeInstanceOf(MCPTransportError);
+			expect((error as Error).cause).toMatchObject({
+				failure: "timeout",
+				retryable: false,
+				message: "Request timeout after 50ms",
+			});
+		});
+
+		it("keeps an encoded host timeout on discovery as MCPTransportError", async () => {
+			vi.useFakeTimers();
+			const otherHost = new FakeHost();
+			const otherLink = new HostLink({
+				name: "other",
+				spec: REMOTE_SPEC,
+				instance: "other-manager",
+				roots: () => ROOTS,
+				idleMs: 1_000,
+				timeout: 50,
+				access: otherHost,
+			});
+			await otherLink.connect();
+			const localFailure = rejectionOf(otherLink.request("server/discover"));
+			vi.advanceTimersByTime(50);
+			const forwarded = await localFailure;
+			await otherLink.close();
+			if (!(forwarded instanceof MCPTransportError))
+				throw new Error("Local deadline did not produce a transport error");
+			host.answer = (message, tunnel) => {
+				if (message.method !== "server/discover") return;
+				queueMicrotask(() => tunnel.push({ id: message.id, error: encodeHostError(forwarded) }));
+			};
+
+			const error = await rejectionOf(
+				connectToServer(
+					"fixture",
+					{ type: "http", url: "https://mcp.example.test/mcp", timeout: 50 },
+					{ access: host, roots: () => ROOTS },
+				),
+			);
+
+			expect(error).toBeInstanceOf(MCPTransportError);
+			expect(error).not.toBeInstanceOf(MCPConnectionTimeoutError);
+			expect(otherLink.isLocalTimeout(error)).toBe(false);
+			expect(error).toMatchObject({
+				transport: "http",
+				stage: "receive",
+				failure: "timeout",
+				retryable: false,
+				message: "Request timeout after 50ms",
+			});
+		});
+
+		it("keeps a server JSON-RPC error with timeout wording as MCPTransportError", async () => {
+			host.answer = (message, tunnel) => {
+				if (message.method !== "server/discover") return;
+				queueMicrotask(() =>
+					tunnel.push({ id: message.id, error: { code: -32603, message: "Request timeout after 50ms" } }),
+				);
+			};
+
+			const error = await rejectionOf(
+				connectToServer(
+					"fixture",
+					{ type: "http", url: "https://mcp.example.test/mcp", timeout: 50 },
+					{ access: host, roots: () => ROOTS },
+				),
+			);
+
+			expect(error).toBeInstanceOf(MCPTransportError);
+			expect(error).not.toBeInstanceOf(MCPConnectionTimeoutError);
+			expect(error).toMatchObject({
+				failure: "json_rpc",
+				code: -32603,
+				rpc: { code: -32603, message: "Request timeout after 50ms" },
+			});
+		});
+
+		it("keeps a first-settled caller abort unchanged even when its reason is a timeout error from another link", async () => {
+			vi.useFakeTimers();
+			const otherHost = new FakeHost();
+			const otherLink = new HostLink({
+				name: "other",
+				spec: REMOTE_SPEC,
+				instance: "other-manager",
+				roots: () => ROOTS,
+				idleMs: 1_000,
+				timeout: 50,
+				access: otherHost,
+			});
+			await otherLink.connect();
+			const otherFailure = rejectionOf(otherLink.request("tools/call", { name: "hang" }));
+			vi.advanceTimersByTime(50);
+			const otherLocalTimeout = await otherFailure;
+			await otherLink.close();
+			expect(otherLocalTimeout).toBeInstanceOf(MCPTransportError);
+
+			const discoverSent = Promise.withResolvers<void>();
+			host.answer = message => {
+				if (message.method === "server/discover") discoverSent.resolve();
+			};
+			const caller = new AbortController();
+			const outcome = rejectionOf(
+				connectToServer(
+					"fixture",
+					{ type: "http", url: "https://mcp.example.test/mcp", timeout: 50 },
+					{ access: host, roots: () => ROOTS, signal: caller.signal },
+				),
+			);
+
+			await discoverSent.promise;
+			caller.abort(otherLocalTimeout);
+			const error = await outcome;
+			expect(error).toBe(otherLocalTimeout);
+			expect(error).not.toBeInstanceOf(MCPConnectionTimeoutError);
+		});
+
+		it("keeps non-timeout connect errors and timeout-disabled connects unchanged", async () => {
+			const attachError = new Error("host unreachable");
+			host.attachFailure = attachError;
+			const failedAttach = await rejectionOf(
+				connectToServer(
+					"fixture",
+					{ type: "http", url: "https://mcp.example.test/mcp", timeout: 50 },
+					{ access: host, roots: () => ROOTS },
+				),
+			);
+			expect(failedAttach).toBe(attachError);
+			expect(failedAttach).not.toBeInstanceOf(MCPConnectionTimeoutError);
+
+			host.attachFailure = undefined;
+			const forwarded = new MCPTransportError({
+				transport: "http",
+				stage: "receive",
+				failure: "timeout",
+				message: "Request timeout after 50ms",
+				retryable: false,
+			});
+			host.answer = (message, tunnel) => {
+				if (message.method !== "server/discover") return;
+				queueMicrotask(() => tunnel.push({ id: message.id, error: encodeHostError(forwarded) }));
+			};
+			const disabledTimeout = await rejectionOf(
+				connectToServer(
+					"fixture",
+					{ type: "http", url: "https://mcp.example.test/mcp", timeout: 0 },
+					{ access: host, roots: () => ROOTS },
+				),
+			);
+			expect(disabledTimeout).toBeInstanceOf(MCPTransportError);
+			expect(disabledTimeout).not.toBeInstanceOf(MCPConnectionTimeoutError);
+		});
 	});
 });

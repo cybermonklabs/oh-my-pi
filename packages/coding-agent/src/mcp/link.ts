@@ -9,7 +9,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { createMCPJsonRpcError, MCPTransportError, type MCPTransportKind } from "./errors";
+import { createMCPJsonRpcError, MCPLocalTimeoutError, MCPTransportError, type MCPTransportKind } from "./errors";
 import { mcpHostAccess } from "./host/access";
 import {
 	decodeHostError,
@@ -143,6 +143,7 @@ export class HostLink implements MCPTransport {
 	#lastId = 0;
 	#everAttached = false;
 	#closed = false;
+	readonly #timeoutOrigin = Symbol();
 
 	/** The link lost its attachment and could not take a new one. */
 	onClose?: () => void;
@@ -314,14 +315,22 @@ export class HostLink implements MCPTransport {
 		});
 	}
 
+	/** Only this link's deadline can classify its initial connection as locally timed out. */
+	isLocalTimeout(error: unknown): error is MCPLocalTimeoutError {
+		return error instanceof MCPLocalTimeoutError && error.origin === this.#timeoutOrigin;
+	}
+
 	#timeoutError(limitMs: number): MCPTransportError {
-		return new MCPTransportError({
-			transport: this.#kind,
-			stage: "receive",
-			failure: "timeout",
-			message: `Request timeout after ${limitMs}ms`,
-			retryable: false,
-		});
+		return new MCPLocalTimeoutError(
+			{
+				transport: this.#kind,
+				stage: "receive",
+				failure: "timeout",
+				message: `Request timeout after ${limitMs}ms`,
+				retryable: false,
+			},
+			this.#timeoutOrigin,
+		);
 	}
 
 	#failPending(error: MCPTransportError): void {

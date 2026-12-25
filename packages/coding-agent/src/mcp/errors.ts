@@ -89,6 +89,16 @@ export class MCPTransportError extends Error {
 	}
 }
 
+/** A deadline raised by one local link, not reconstructed from a host or server response. */
+export class MCPLocalTimeoutError extends MCPTransportError {
+	constructor(
+		options: MCPTransportErrorOptions,
+		readonly origin: symbol,
+	) {
+		super(options);
+	}
+}
+
 /** Why a stored MCP OAuth login can no longer authorize requests. */
 export type MCPOAuthLoginRequiredCause =
 	| { reason: "expired_without_refresh"; expires: number; missing: "refresh_token" | "token_endpoint" }

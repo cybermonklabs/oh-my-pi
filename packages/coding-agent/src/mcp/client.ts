@@ -360,8 +360,8 @@ export class MCPConnectionTimeoutError extends Error {
 	readonly serverName: string;
 	readonly timeoutMs: number;
 
-	constructor(serverName: string, timeoutMs: number) {
-		super(`Connection to MCP server "${serverName}" timed out after ${describeMCPTimeout(timeoutMs)}`);
+	constructor(serverName: string, timeoutMs: number, options?: ErrorOptions) {
+		super(`Connection to MCP server "${serverName}" timed out after ${describeMCPTimeout(timeoutMs)}`, options);
 		this.name = "MCPConnectionTimeoutError";
 		this.serverName = serverName;
 		this.timeoutMs = timeoutMs;
@@ -515,7 +515,9 @@ export async function connectToServer(
 		controller.abort(error);
 		listens.close();
 		void link.close();
-		throw error;
+		throw isMCPTimeoutEnabled(timeoutMs) && link.isLocalTimeout(error)
+			? new MCPConnectionTimeoutError(name, timeoutMs, { cause: error })
+			: error;
 	}
 }
 
