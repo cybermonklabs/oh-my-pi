@@ -14,7 +14,6 @@ mkdir -p "$res"
 case "$PC_PLATFORM" in
 	ubuntu) kernel=linux ;;
 	macos) kernel=darwin ;;
-	windows) kernel=windows ;;
 	*) kernel="" ;;
 esac
 export PI_VFS_TEST_KERNEL=$kernel
@@ -75,7 +74,7 @@ as_who() {
 if [ "$PC_WHO" = root ]; then
 	echo "uid=$(sudo id -u)" >> "$meta"
 else
-	echo "uid=$(id -u 2> /dev/null || echo "$USERNAME")" >> "$meta"
+	echo "uid=$(id -u)" >> "$meta"
 fi
 
 # The archive goes back where it was built ($PC/out/target), and the source at $PC/tree: the
@@ -101,8 +100,7 @@ junit=$PC/tree/target/nextest/platform-checks/junit.xml
 as_who rm -f "$junit"
 # The leg's deadline. nextest's global-timeout restarts with each stress repeat, so it cannot
 # bound a leg: a watchdog sends nextest SIGTERM 325 minutes in, and nextest stops its tests and
-# still writes its JUnit report before the job's limit (345 minutes) would kill it. (On
-# Windows the signal ends nextest at once, with no report; the leg then reads UNKNOWN.)
+# still writes its JUnit report before the job's limit (345 minutes) would kill it.
 fired=$PC/deadline-fired
 rm -f "$fired"
 s=$(date +%s)

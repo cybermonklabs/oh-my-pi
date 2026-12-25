@@ -61,7 +61,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
-RUNNERS = {"macos": "macos-15", "windows": "windows-2025", "ubuntu": "ubuntu-24.04"}
+RUNNERS = {"macos": "macos-15", "ubuntu": "ubuntu-24.04"}
 # A nextest filterset: names, regexes and operators only. No quotes, backticks, semicolons,
 # redirections or newlines: a public run shows its inputs, and the scripts pass this one on.
 FILTER_OK = re.compile(r"^[A-Za-z0-9_:/^$.*+?|&!=~(),#{}\[\] \\-]{1,500}$")
@@ -1293,7 +1293,7 @@ def image_selftest():
     import subprocess
 
     head, base, plant_tree = "h" * 40, "b" * 40, "p" * 40
-    old, new = "win25-vs2026/20261207.335.1", "win25-vs2026/20261213.340.1"
+    old, new = "macos15/20261130.0560.1", "macos15/20261207.0585.1"
 
     def run(build_image, legs, plant=False, crlf=False, build_extra="", plant_exit="0", base_extra=None):
         """legs: (tree, image or None for no image line, the kind of its one test or {test: kind},
@@ -1308,26 +1308,26 @@ def image_selftest():
 
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            build = root / "builds" / "pc-build-windows-head"
+            build = root / "builds" / "pc-build-macos-head"
             build.mkdir(parents=True)
             kv = {"exit": "0", "sha": head, "image": build_image, "seconds": "1", "rustc": "x"}
             if plant:
                 kv |= {"plant_tree": plant_tree} | ({} if plant_exit is None else {"plant_exit": plant_exit})
             record(build / "build.env", "".join(f"{k}={v}\n" for k, v in kv.items()) + build_extra)
-            builds = [{"platform": "windows", "tree": "head"}]
+            builds = [{"platform": "macos", "tree": "head"}]
             if base_extra is not None:
-                (root / "builds" / "pc-build-windows-base").mkdir()
-                record(root / "builds" / "pc-build-windows-base" / "build.env",
+                (root / "builds" / "pc-build-macos-base").mkdir()
+                record(root / "builds" / "pc-build-macos-base" / "build.env",
                        f"exit=0\nsha={base}\nimage={build_image}\nseconds=1\nrustc=x\n" + base_extra)
-                builds.append({"platform": "windows", "tree": "base"})
+                builds.append({"platform": "macos", "tree": "base"})
             parts = max(leg[3] if len(leg) > 3 else 1 for leg in legs)
             members = []
             for n, (tree, image, kinds, *rest) in enumerate(legs, 1):
                 kinds = kinds if isinstance(kinds, dict) else {"t::one": kinds}
-                f = root / "results" / f"pc-results-windows-{tree}-user-{n}"
+                f = root / "results" / f"pc-results-macos-{tree}-user-{n}"
                 f.mkdir(parents=True)
                 # The fields leg.sh writes, then any the row changes (None: not written), then more text.
-                fields = {"platform": "windows", "tree": tree, "who": "user", "leg": str(n), "offset": "0",
+                fields = {"platform": "macos", "tree": tree, "who": "user", "leg": str(n), "offset": "0",
                           "count": "1", "partition": f"{rest[0] if rest else 1}/{parts}", "list_exit": "0",
                           "image": image}
                 if len(rest) > 2 and isinstance(rest[2], str):
@@ -1339,7 +1339,7 @@ def image_selftest():
                 (f / "list.json").write_text(json.dumps({"rust-suites": {"omp-shell": {"testcases": {
                     t: {"ignored": False, "filter-match": {"status": "matches"}} for t in kinds}}}}), encoding="utf-8")
                 (f / "junit.xml").write_bytes(_junit([[("omp-shell", t, k) for t, k in kinds.items()]]))
-                members.append({"platform": "windows", "tree": tree, "who": "user", "leg": n, "offset": 0, "count": 1,
+                members.append({"platform": "macos", "tree": tree, "who": "user", "leg": n, "offset": 0, "count": 1,
                                 "partition": rest[0] if rest else 1, "partitions": parts})
             env = {"PC_REPEAT": "1", "PC_LEGS_JSON": json.dumps(members), "PC_HEAD": head,
                    "PC_BUILDS_JSON": json.dumps(builds),
@@ -1363,8 +1363,8 @@ def image_selftest():
 
     shown = "## The runner image changed inside one platform"
     unknown = "## Runner image records that name no full image"
-    unset_version, unset_both = "win25-vs2026/?", "?/?"
-    no_version, no_name = "win25-vs2026/", "/20261213.340.1"
+    unset_version, unset_both = "macos15/?", "?/?"
+    no_version, no_name = "macos15/", "/20261207.0585.1"
     rows = [
         # name, (exit, every text the summary must hold, none it may hold)
         ("one image, every verdict PASS", run(new, [("head", new, "pass")]),
@@ -1409,11 +1409,11 @@ def image_selftest():
              "Run conclusion: not PASS", unknown], ["PLANT CAUGHT"]),
         ("one full image and a record with no version, every verdict PASS",
          run(new, [("head", unset_version, "pass")]),
-         0, ["Run conclusion: PASS", unknown, f"- windows: `{unset_version}`."], [shown]),
+         0, ["Run conclusion: PASS", unknown, f"- macos: `{unset_version}`."], [shown]),
         ("two full images and a record with no version, every verdict PASS",
          run(new, [("head", old, {"t::x": "pass"}, 1), ("head", unset_version, {"t::y": "pass"}, 2)]),
-         0, ["Run conclusion: PASS", f"- windows: {old}, {new}. The trees", unknown,
-             f"- windows: `{unset_version}`."], []),
+         0, ["Run conclusion: PASS", f"- macos: {old}, {new}. The trees", unknown,
+             f"- macos: `{unset_version}`."], []),
         ("a plant caught on one image while another partition passed on another",
          run(new, [("head", old, {"t::x": "pass"}, 1), ("head", new, {"t::y": "pass"}, 2),
                    ("plant", old, {"t::x": "fail"}, 1), ("plant", new, {"t::y": "pass"}, 2)], plant=True),
@@ -1434,11 +1434,11 @@ def image_selftest():
     rows += [(f"a plant 'caught' where both legs recorded the malformed image {record!r}",
               run(new, [("head", record, "pass"), ("plant", record, "fail")], plant=True),
               1, [f"PLANT UNKNOWN: head ran on {record} and the plant on {record};", "Run conclusion: not PASS",
-                  unknown, f"- windows: `{record}`."], ["PLANT CAUGHT", shown])
-             for record in ("win25-vs2026//", "a/b/c", "win25-vs2026/2026121a.340.1", "../1")]
+                  unknown, f"- macos: `{record}`."], ["PLANT CAUGHT", shown])
+             for record in ("macos15//", "a/b/c", "macos15/2026120a.0585.1", "../1")]
     rows.append(("an empty build image record (a failed pc.py image), every verdict PASS",
                  run("", [("head", new, "pass")]),
-                 0, ["Run conclusion: PASS", unknown, "- windows: `?`.", "| 1 | - | ? | x |"], [shown]))
+                 0, ["Run conclusion: PASS", unknown, "- macos: `?`.", "| 1 | - | ? | x |"], [shown]))
     # A record is ASCII KEY=VALUE lines, read byte for byte: each line ends in LF, one CR is allowed
     # just before it (CRLF), the key is letters, digits and _, the value empty or printable ASCII
     # with no blank at either end, no key twice, `cancelled` only `deadline`. Anything else makes
@@ -1474,7 +1474,7 @@ def image_selftest():
     rows += [
         ("a cut leg whose deadline marker has a trailing blank, its one repeat passed",
          run(new, [("head", new, "pass", 1, "cancelled=deadline \n")]),
-         1, ["| windows | head | user | UNKNOWN", "meta.env is malformed", "the value of cancelled",
+         1, ["| macos | head | user | UNKNOWN", "meta.env is malformed", "the value of cancelled",
              "Run conclusion: not PASS"], ["Run conclusion: PASS"]),
     ]
     for name, extra in (("a line separator and another key after the deadline marker", "cancelled=deadline\u2028x=1\n"),
@@ -1482,7 +1482,7 @@ def image_selftest():
                         ("a zero-width space after the deadline marker", "cancelled=deadline\u200b\n"),
                         ("a deadline marker of another word", "cancelled=yes\n")):
         rows.append((f"a leg with {name}, its one repeat passed", run(new, [("head", new, "pass", 1, extra)]),
-                     1, ["| windows | head | user | UNKNOWN", "meta.env is malformed", "Run conclusion: not PASS"],
+                     1, ["| macos | head | user | UNKNOWN", "meta.env is malformed", "Run conclusion: not PASS"],
                      ["Run conclusion: PASS"]))
     rows += [
         ("a build record whose image ends in a vertical tab, every verdict PASS",
@@ -1490,17 +1490,17 @@ def image_selftest():
          1, ["build record is malformed", "the value of image", "Run conclusion: not PASS"], ["Run conclusion: PASS"]),
         ("a build record with a tab in another value, every leg passed: the verdict file reads UNKNOWN",
          run(new, [("head", new, "pass")], build_extra="nextest=left\tright\n"),
-         1, ["build record is malformed", "the value of nextest", "windows\thead\tuser\tUNKNOWN"],
-         ["windows\thead\tuser\tPASS", "Run conclusion: PASS"]),
+         1, ["build record is malformed", "the value of nextest", "macos\thead\tuser\tUNKNOWN"],
+         ["macos\thead\tuser\tPASS", "Run conclusion: PASS"]),
         ("a plant 'caught' where the head leg's record is malformed",
          run(old, [("head", new, "pass", 1, "junk\n"), ("plant", new, "fail")], plant=True),
          1, ["PLANT UNKNOWN", "meta.env is malformed", "Run conclusion: not PASS"], ["PLANT CAUGHT", "PLANT NOT CAUGHT"]),
         ("a plant 'caught' whose head build records the planted tree and no plant_exit",
          run(old, caught_pair, plant=True, plant_exit=None),
-         1, ["PLANT UNKNOWN", "windows\tplant\tuser\tUNKNOWN", "Run conclusion: not PASS"], ["PLANT CAUGHT"]),
+         1, ["PLANT UNKNOWN", "macos\tplant\tuser\tUNKNOWN", "Run conclusion: not PASS"], ["PLANT CAUGHT"]),
         ("a plant 'caught' whose head build records an empty plant_exit",
          run(old, caught_pair, plant=True, plant_exit=""),
-         1, ["PLANT UNKNOWN", "windows\tplant\tuser\tUNKNOWN", "Run conclusion: not PASS"], ["PLANT CAUGHT"]),
+         1, ["PLANT UNKNOWN", "macos\tplant\tuser\tUNKNOWN", "Run conclusion: not PASS"], ["PLANT CAUGHT"]),
         ("a head failure against a base whose build record is malformed",
          run(new, [("head", new, "fail"), ("base", new, "pass")], base_extra="nextest=a\tb\n"),
          1, ["base build is unusable", "head-only failures (fail at head, pass at base): UNKNOWN"],
@@ -1518,7 +1518,7 @@ def image_selftest():
                          ("count", "01"), ("count", "1_0"), ("count", None), ("partition", "2/1"), ("leg", "2")):
         rows.append((f"every verdict PASS on two images, a leg recording {field}={value!r}",
                      run(old, [("head", new, "pass", 1, "", {field: value})]),
-                     1, ["| windows | head | user | UNKNOWN", f"meta.env's {field} is", "windows\thead\tuser\tUNKNOWN"],
+                     1, ["| macos | head | user | UNKNOWN", f"meta.env's {field} is", "macos\thead\tuser\tUNKNOWN"],
                      ["Run conclusion: PASS"]))
     # The other writer of a leg record: the workflow's macOS bash 5 check, which stops a leg that has
     # no bash 5. The record its own lines write (taken from the workflow as they stand) must carry
@@ -1532,13 +1532,13 @@ def image_selftest():
         (Path(d) / "results").mkdir()
         why = "bash on PATH is /bin/bash, not /opt/homebrew/bin/bash (the Homebrew install failed or was skipped)"
         subprocess.run(["bash", "-c", f"set -u\nwhy='{why}'\n{{\n{m.group(1) if m else ''}}} > \"$PC/results/meta.env\"\n"],
-                       env={"PATH": os.environ.get("PATH", ""), "PC": d, "PC_PLATFORM": "windows", "PC_TREE": "head",
+                       env={"PATH": os.environ.get("PATH", ""), "PC": d, "PC_PLATFORM": "macos", "PC_TREE": "head",
                             "PC_WHO": "user", "PC_LEG": "1", "PC_OFFSET": "0", "PC_COUNT": "1", "PC_PARTITION": "1",
                             "PC_PARTITIONS": "1"}, capture_output=True, text=True)
         stopped = (Path(d) / "results" / "meta.env").read_text(encoding="utf-8") if m else ""
     rows.append(("a leg the bash 5 check stopped, with the record that check's lines write",
                  run(new, [("head", new, "pass", 1, "", stopped)]),
-                 1, ["| windows | head | user | UNKNOWN", "no bash 5 on this macOS leg: bash on PATH is /bin/bash",
+                 1, ["| macos | head | user | UNKNOWN", "no bash 5 on this macOS leg: bash on PATH is /bin/bash",
                      "Run conclusion: not PASS"], ["meta.env's", "Run conclusion: PASS"]))
     bad = 0
     for name, (code, text), want, has, lacks in rows:
@@ -1599,18 +1599,18 @@ def image_selftest():
                 bad |= not good
     # `pc.py verdict DIR` on a leg whose meta.env is malformed, or whose offset or count is no whole
     # number, reads UNKNOWN and says why, and never stops on the number.
-    for what, meta, says in (("a padded deadline marker", b"platform=windows\nlist_exit=0\ncancelled=deadline \n",
+    for what, meta, says in (("a padded deadline marker", b"platform=macos\nlist_exit=0\ncancelled=deadline \n",
                               "meta.env is malformed"),
-                             ("an empty count and a blank line", b"platform=windows\nlist_exit=0\ncount=\n\n",
+                             ("an empty count and a blank line", b"platform=macos\nlist_exit=0\ncount=\n\n",
                               "meta.env is malformed"),
-                             ("an empty count", b"platform=windows\nlist_exit=0\noffset=0\ncount=\n", "not a whole number"),
-                             ("a count of 0", b"platform=windows\nlist_exit=0\noffset=0\ncount=0\n", "not a whole number"),
-                             ("a count of -1", b"platform=windows\nlist_exit=0\noffset=0\ncount=-1\n", "not a whole number"),
-                             ("a count of +1", b"platform=windows\nlist_exit=0\noffset=0\ncount=+1\n", "not a whole number"),
-                             ("a count of 01", b"platform=windows\nlist_exit=0\noffset=0\ncount=01\n", "not a whole number"),
-                             ("a count of 1_0", b"platform=windows\nlist_exit=0\noffset=0\ncount=1_0\n", "not a whole number"),
-                             ("no count", b"platform=windows\nlist_exit=0\noffset=0\n", "not a whole number"),
-                             ("no offset", b"platform=windows\nlist_exit=0\ncount=1\n", "not a whole number")):
+                             ("an empty count", b"platform=macos\nlist_exit=0\noffset=0\ncount=\n", "not a whole number"),
+                             ("a count of 0", b"platform=macos\nlist_exit=0\noffset=0\ncount=0\n", "not a whole number"),
+                             ("a count of -1", b"platform=macos\nlist_exit=0\noffset=0\ncount=-1\n", "not a whole number"),
+                             ("a count of +1", b"platform=macos\nlist_exit=0\noffset=0\ncount=+1\n", "not a whole number"),
+                             ("a count of 01", b"platform=macos\nlist_exit=0\noffset=0\ncount=01\n", "not a whole number"),
+                             ("a count of 1_0", b"platform=macos\nlist_exit=0\noffset=0\ncount=1_0\n", "not a whole number"),
+                             ("no count", b"platform=macos\nlist_exit=0\noffset=0\n", "not a whole number"),
+                             ("no offset", b"platform=macos\nlist_exit=0\ncount=1\n", "not a whole number")):
         with tempfile.TemporaryDirectory() as d:
             leg = Path(d)
             (leg / "meta.env").write_bytes(meta)
