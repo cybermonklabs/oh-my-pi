@@ -924,6 +924,9 @@ async function rescopeHeadlessToCwd(runtime: SlashCommandRuntime, cwd: string): 
 	// Read before the reload, whose memory scope hooks can already tear the running backend down.
 	const memoryBefore = await memoryBeforeCwdMove(runtime.session);
 	await runtime.settings.reloadForCwd(cwd);
+	// An extension reducer's declaration can read these settings: admit the session's stored reader states again
+	// under them before the memory rebind below reads any.
+	await runtime.sessionManager.admitHistory();
 	const memoryWarning = await rebindMemoryBackendForCwd(runtime.session, memoryBefore);
 	if (memoryWarning) await runtime.output(memoryWarning);
 	clearClaudePluginRootsCache();

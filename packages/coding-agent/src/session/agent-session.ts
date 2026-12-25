@@ -5743,17 +5743,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * model option, RPC, the status line) show the requested model, so a choice of another route emits
 	 * `model_changed` once, also when the serving route stays (a run in flight, or a chain that keeps serving). The view
 	 * rebuild is skipped once a later selection supersedes this one, or `isCurrent` (a tagged input's) turns false.
+	 * `contextModel` is the model the installed context was read for, when that is not the serving route (a switch
+	 * builds the target's context for the model it then selects).
 	 */
 	async #setModelWithProviderSessionReset(
 		model: Model,
 		onModelSelected?: () => void,
 		isCurrent?: () => boolean,
+		contextModel: Model | undefined = this.model,
 	): Promise<void> {
 		if (!this.sessionManager.isHistoryLoaded()) {
-			await this.sessionManager.withHistory(() => this.#providerBoundary.readsOtherCompaction(this.model, model));
+			// Whether the context is built again for the route that will serve (`model`, or the next model of its
+			// chain while it cools), and the fit checks that choose that route, can need history before the cut.
+			await this.sessionManager.withHistory(() => {
+				this.#providerBoundary.readsOtherCompaction(contextModel, model);
+				this.#providerBoundary.readsOtherCompaction(contextModel, this.#likelyRouteFor(model).model);
+			});
 			if (isCurrent?.() === false) return;
 		}
-		const { revision, route } = this.#selectModelWithProviderSessionReset(model, onModelSelected);
+		const { revision, route } = this.#selectModelWithProviderSessionReset(model, onModelSelected, contextModel);
 		if (!route || revision !== this.#modelSelectionRevision || isCurrent?.() === false) return;
 		await this.#reconcileModelDependentState(route, isCurrent);
 	}
@@ -5763,11 +5771,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `onModelSelected` before any `model_changed` subscriber, and between runs points the agent at the route the next
 	 * run will most likely take ({@link #serveRequestedRoute}). Returns the selection's revision, which a later
 	 * selection moves, and that route, whose model-dependent view the caller rebuilds before the next request
-	 * (undefined while a run is in flight: that run keeps its route).
+	 * (undefined while a run is in flight: that run keeps its route). `contextModel`: as for
+	 * {@link #setModelWithProviderSessionReset}.
 	 */
 	#selectModelWithProviderSessionReset(
 		model: Model,
 		onModelSelected?: () => void,
+		contextModel?: Model,
 	): { revision: number; route: Model | undefined } {
 		const previous = this.#requestedModel;
 		const revision = ++this.#modelSelectionRevision;
@@ -5779,7 +5789,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recovery.onRequestedModelChanged(this.agent.state.isStreaming);
 		this.#noteStateWrite("retryFallback");
 		onModelSelected?.();
-		const served = this.#serveRequestedRoute(() => revision === this.#modelSelectionRevision);
+		const served = this.#serveRequestedRoute(() => revision === this.#modelSelectionRevision, contextModel);
 		if (
 			!served?.changed &&
 			(!previous || formatModelStringWithRouting(previous) !== formatModelStringWithRouting(model))
@@ -5796,7 +5806,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#likelyRoute(): RouteCandidate | undefined {
 		const requested = this.#requestedModel;
-		if (!requested) return undefined;
+		return requested && this.#likelyRouteFor(requested);
+	}
+
+	/** The route a run would most likely take for `requested` (`ModelRouter.chooseNow`), else `requested`. */
+	#likelyRouteFor(requested: Model): RouteCandidate {
 		const answer = this.#router.chooseNow(this.#recovery.routeRequest(requested));
 		return answer.kind === "model" ? answer.candidate : { model: requested };
 	}
@@ -5837,9 +5851,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The synchronous part of {@link #serveRequestedModel}: the switch to the likely route and its publication
 	 * ({@link #publishModelSwitch}), without the view rebuild. A run in flight or a model-return handoff leaves the
-	 * route for the next run's hook; undefined also when the session requests no model.
+	 * route for the next run's hook; undefined also when the session requests no model. `contextModel`: the model the
+	 * installed context was read for, when that is not the route serving until now.
 	 */
-	#serveRequestedRoute(isCurrent?: () => boolean): { model: Model; changed: boolean } | undefined {
+	#serveRequestedRoute(
+		isCurrent?: () => boolean,
+		contextModel?: Model,
+	): { model: Model; changed: boolean } | undefined {
 		if (this.agent.state.isStreaming || this.#hasPendingModelReturn()) return undefined;
 		const candidate = this.#likelyRoute();
 		if (!candidate) return undefined;
@@ -5847,7 +5865,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#requestedRoutePending = false;
 		this.agent.setModel(candidate.model);
 		this.#applyRouteLevel(this.#candidateLevel(candidate));
-		return { model: candidate.model, changed: this.#publishModelSwitch(currentModel, candidate.model, isCurrent) };
+		return {
+			model: candidate.model,
+			changed: this.#publishModelSwitch(currentModel, candidate.model, isCurrent, contextModel),
+		};
 	}
 
 	#hasPendingModelReturn(): boolean {
@@ -19281,9 +19302,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The synchronous part of {@link #followModelSwitch}: publishes the route switch (provider state, `model_changed`,
 	 * the context a model on another compaction boundary reads) before any subscriber awaits. `isCurrent` false (a
-	 * later selection superseded the one that made the switch) leaves the context to that selection.
+	 * later selection superseded the one that made the switch) leaves the context to that selection. `contextModel`:
+	 * the model the installed context was read for, when that is not `currentModel`.
 	 */
-	#publishModelSwitch(currentModel: Model | undefined, model: Model, isCurrent?: () => boolean): boolean {
+	#publishModelSwitch(
+		currentModel: Model | undefined,
+		model: Model,
+		isCurrent?: () => boolean,
+		contextModel?: Model,
+	): boolean {
 		const isChanging =
 			!currentModel || formatModelStringWithRouting(currentModel) !== formatModelStringWithRouting(model);
 		if (currentModel) {
@@ -19316,8 +19343,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// A model that cannot replay the latest provider-native compaction reads
 		// the history behind it instead (see `BuildSessionContextOptions.model`):
-		// rebuild the context whenever the two models stand on different boundaries.
-		if (isCurrent?.() !== false && isChanging && this.#providerBoundary.readsOtherCompaction(currentModel, model)) {
+		// rebuild the context whenever it was read for a model on another boundary.
+		const readFor = contextModel ?? currentModel;
+		if (
+			isCurrent?.() !== false &&
+			(isChanging || readFor !== currentModel) &&
+			this.#providerBoundary.readsOtherCompaction(readFor, model)
+		) {
 			this.agent.replaceMessages(this.buildDisplaySessionContext(model).messages);
 		}
 
@@ -20496,6 +20528,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (!(await options.onCwdChange(newCwd, previousSessionState.cwd))) {
 							throw SESSION_CWD_CHANGE_REJECTED;
 						}
+						// The host loaded the new project's settings, which an extension reducer's declaration can
+						// read: admit the stored states again under them.
+						await this.sessionManager.admitHistory();
 					} else if (path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
 						throw SESSION_CWD_CHANGE_REJECTED;
 					}
@@ -20512,13 +20547,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
-			// The context the model reads can start before the cut of a target read from its newest compaction on
-			// (a model that cannot replay that compaction reads an older one): the build reads that history if so.
-			let sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext());
 			// Resolve the target's model before announcing the switch, so an
 			// unrestorable one rolls back before any hook sees the target session.
+			// Its models are read without building its context, which is built once, below, for the model adopted.
 			const targetModelStrings = getRestorableSessionModels(
-				sessionContext.models,
+				this.sessionManager.getSessionModels(),
 				this.sessionManager.getLastModelChangeRole(),
 			);
 			// The target's routing inputs, as startup reads them from its transcript: the candidates its list gave
@@ -20566,18 +20599,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						? targetCandidates
 						: undefined;
 			}
-			// The first build was read by the departing model; rebuild it for the
-			// model this session is about to adopt when that one sizes the archive
-			// differently or stands on another compaction boundary.
-			if (
-				targetModel &&
-				(frameDataBytesBudget(targetModel) !== frameDataBytesBudget(this.model) ||
-					(await this.sessionManager.withHistory(() =>
-						this.#providerBoundary.readsOtherCompaction(targetModel, this.model),
-					)))
-			) {
-				sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(targetModel));
-			}
+			// The context the adopted model reads can start before the cut of a target read from its newest compaction
+			// on (a model that cannot replay that compaction reads an older one): the build reads that history if so.
+			// Built for the departing model instead, it could read history the adopted model does not need.
+			const contextModel = targetModel ?? this.model;
+			let sessionContext = await this.sessionManager.withHistory(() =>
+				this.buildDisplaySessionContext(contextModel),
+			);
 			const didReloadConversationChange =
 				previousSessionContext !== undefined &&
 				didSessionMessagesChange(previousSessionContext.messages, sessionContext.messages);
@@ -20623,7 +20651,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							currentModel.id !== targetModel.id ||
 							currentModel.api !== targetModel.api));
 				if (shouldResetProviderState) {
-					await this.#setModelWithProviderSessionReset(targetModel);
+					// The installed context was read for `contextModel`: it is built again only for a route on another
+					// compaction boundary.
+					await this.#setModelWithProviderSessionReset(targetModel, undefined, undefined, contextModel);
 				} else {
 					// A reload of this transcript on the route that serves it writes the requested model only: the
 					// router's route stays (its provider state too) until the next run's hook chooses again.

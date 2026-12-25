@@ -11124,6 +11124,14 @@ export class SessionManager {
 	}
 
 	/**
+	 * The model of each role on the current branch (`SessionContext.models`), read without building the context: a
+	 * session read from its newest compaction on reads no entry from before the cut for them.
+	 */
+	getSessionModels(): Record<string, string> {
+		return this.readReducer(modelContextReducer, { withoutMessages: true }).models;
+	}
+
+	/**
 	 * The newest model change on the current branch when it selected a model for
 	 * this session only (`temporary`, or a prewalk handoff); undefined when the
 	 * newest change assigned a role, was a retry fallback hop, or none was recorded.

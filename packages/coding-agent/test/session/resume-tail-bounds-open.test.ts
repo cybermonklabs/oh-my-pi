@@ -1,20 +1,35 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { canReplayRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
 	deterministic,
 	FOLDED_CARD_TYPE,
+	foldedCardsReducer,
 	FullReadStorage,
 	generateEveryKindSession,
 	type OpenedSession,
+	OPENAI_NATIVE_COMPACTION,
 	openAgentSession,
 	registerFoldedCards,
 	REOPEN_IDS,
@@ -272,5 +287,200 @@ describe("real bounded open on a session switch", () => {
 				registerFoldedCards();
 			}
 		}, 180_000);
+	}
+});
+
+/** Replays the generated session's OpenAI-native newest compaction (`canReplayRemoteCompaction`). */
+const GPT = bundledModel("openai", "gpt-5.4");
+/** Cannot replay it: its context starts at the older compaction, before the cut. */
+const CLAUDE = bundledModel("anthropic", "claude-sonnet-4-5");
+
+function bundledModel(provider: "openai" | "anthropic", id: string): Model {
+	const model = getBundledModel(provider, id);
+	if (!model) throw new Error(`Expected the bundled model ${provider}/${id}`);
+	return model;
+}
+
+/** Where the target of a switch below is stored: a SQL store holds the file's bytes under the file's own path. */
+const SWITCH_STORES = [
+	{ store: "file", url: "file" },
+	{ store: "sqlite", url: "sqlite" },
+	{ store: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
+] as const;
+
+const MODEL_SWITCHES = [
+	{
+		name: "the departing model replays the newest compaction and the adopted model does not",
+		newest: "unreplayable",
+		departing: GPT,
+		target: CLAUDE,
+		readsHistory: true,
+	},
+	{
+		name: "the adopted model replays the newest compaction and the departing model does not",
+		newest: "unreplayable",
+		departing: CLAUDE,
+		target: GPT,
+		readsHistory: false,
+	},
+	{
+		name: "the target's project gives an extension reducer other settings",
+		newest: "keeps",
+		departing: CLAUDE,
+		target: CLAUDE,
+		readsHistory: true,
+		projectSettings: true,
+	},
+] as const;
+
+/** Run-unique, read before any case fixes the clock. */
+const SWITCH_RUN = `${process.pid}_${Date.now().toString(36)}`;
+let switchTables = 0;
+
+/** A SQL store of a fresh table holding `bytes` at `key` as a long session stores them: two lines, then 64 KiB appends. */
+async function sqlStoreHolding(
+	store: "sqlite" | "postgres",
+	url: string,
+	dir: TempDir,
+	key: string,
+	bytes: Uint8Array,
+): Promise<{ storage: SqlSessionStorage; close: () => Promise<void> }> {
+	const table = `omp_switch_${SWITCH_RUN}_${switchTables++}`;
+	const client = new SQL(store === "sqlite" ? `sqlite:${dir.join(`${table}.sqlite`)}` : url);
+	const holder = await SqlSessionStorage.create({ client, table });
+	let head = 0;
+	for (let lines = 0; lines < 2; lines++) head = bytes.indexOf(0x0a, head) + 1;
+	await holder.writeText(key, Buffer.from(bytes.subarray(0, head)).toString("utf8"));
+	const writer = holder.openWriter(key);
+	for (let at = head; at < bytes.length;) {
+		const newline = bytes.indexOf(0x0a, Math.min(at + 64 * 1024, bytes.length) - 1);
+		const end = newline === -1 ? bytes.length : newline + 1;
+		await writer.append(Buffer.from(bytes.subarray(at, end)).toString("utf8"));
+		at = end;
+	}
+	await writer.close();
+	await holder.drain();
+	const storage = await SqlSessionStorage.create({ client, table });
+	return {
+		storage,
+		close: async () => {
+			await dropSessionStoreTables(client, table);
+			await client.end();
+		},
+	};
+}
+
+// If this regresses, a switch builds the target's context for the departing model and reads history before the
+// newest compaction's cut that the model it adopts does not need; or a switch to another project checks the target's
+// stored reader states before the host loads that project's settings, which an extension reducer's declaration reads.
+describe("real bounded open on a switch between models and projects", () => {
+	for (const row of MODEL_SWITCHES) {
+		for (const { store, url } of SWITCH_STORES) {
+			it.skipIf(!url)(
+				`gives the full read's context and reads history only where it needs it: ${row.name} (${store})`,
+				async () => {
+					using dir = TempDir.createSync("@omp-resume-bound-models-");
+					expect([GPT, CLAUDE].map(model => canReplayRemoteCompaction(OPENAI_NATIVE_COMPACTION, model))).toEqual([
+						true,
+						false,
+					]);
+					let settings = "the departing project's";
+					registerFoldedCards();
+					if ("projectSettings" in row) registerSessionReducer(foldedCardsReducer, { settings: () => settings });
+					const authStorage = await AuthStorage.create(":memory:");
+					try {
+						authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+						authStorage.keys.setRuntime("openai", "openai-test-key");
+						const modelRegistry = new ModelRegistry(authStorage);
+						const targetDir = "projectSettings" in row ? dir.join("target-project") : dir.path();
+						await fs.mkdir(targetDir, { recursive: true });
+						const undo = deterministic();
+						const fixture = await generateEveryKindSession(targetDir, { newest: row.newest });
+						undo();
+						// The model the target names: the switch restores it.
+						const undoAppend = deterministic(REOPEN_IDS / 2);
+						const writer = await SessionManager.open(fixture.file, targetDir, new FullReadStorage(), {
+							suppressBreadcrumb: true,
+						});
+						writer.appendModelChange(`${row.target.provider}/${row.target.id}`);
+						await writer.close();
+						undoAppend();
+						const bytes = await Bun.file(fixture.file).bytes();
+						const contexts: string[] = [];
+						for (const partial of [true, false]) {
+							settings = "the departing project's";
+							await Bun.write(fixture.file, partial ? bytes : withoutResumeRecords(bytes));
+							const sql =
+								partial && store !== "file"
+									? await sqlStoreHolding(store, url ?? "", dir, fixture.file, bytes)
+									: undefined;
+							const storage = sql?.storage ?? (partial ? new FileSessionStorage() : new FullReadStorage());
+							const reset = deterministic(REOPEN_IDS);
+							let session: AgentSession | undefined;
+							try {
+								const start = SessionManager.create(dir.path(), dir.join(`start-${partial}`), storage, {
+									suppressBreadcrumb: true,
+								});
+								start.appendModelChange(`${row.departing.provider}/${row.departing.id}`);
+								start.appendMessage(user("the session the switch leaves"));
+								await start.ensureOnDisk();
+								const startFile = start.getSessionFile()!;
+								await start.close();
+								session = new AgentSession({
+									agent: new Agent({
+										initialState: { model: row.departing, systemPrompt: ["Test"], tools: [], messages: [] },
+									}),
+									sessionManager: await SessionManager.open(startFile, dir.path(), storage, {
+										suppressBreadcrumb: true,
+									}),
+									settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+									modelRegistry,
+								});
+								const before = { ...SessionManager.transcriptLoads };
+								const switched = await session
+									.switchSession(fixture.file, {
+										// The host loads the target project's settings, as `settings.reloadForCwd` does.
+										onCwdChange: async () => {
+											settings = "the target project's";
+											return true;
+										},
+									})
+									.catch((error: unknown) => String(error));
+								const readsHistory = partial && row.readsHistory;
+								expect({
+									switched,
+									model: session.model && `${session.model.provider}/${session.model.id}`,
+									partial: SessionManager.transcriptLoads.partial - before.partial,
+									full: SessionManager.transcriptLoads.full - before.full,
+									history: SessionManager.transcriptLoads.history - before.history,
+									historyLoaded: session.sessionManager.isHistoryLoaded(),
+								}).toEqual({
+									switched: true,
+									model: `${row.target.provider}/${row.target.id}`,
+									partial: partial ? 1 : 0,
+									full: partial ? 0 : 1,
+									history: readsHistory ? 1 : 0,
+									historyLoaded: !partial || readsHistory,
+								});
+								contexts.push(JSON.stringify(session.messages));
+							} finally {
+								await session?.dispose();
+								await sql?.close();
+								reset();
+							}
+						}
+						expect(contexts[0]).toBe(contexts[1]);
+						// Claude's context of the OpenAI-native compaction starts at the older summary; GPT's at the newest.
+						if (row.newest === "unreplayable") {
+							expect(contexts[0]!.includes("summary one")).toBe(row.target === CLAUDE);
+						}
+					} finally {
+						authStorage.close();
+						registerFoldedCards();
+					}
+				},
+				180_000,
+			);
+		}
 	}
 });

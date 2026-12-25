@@ -257,6 +257,8 @@ function createRuntime() {
 			this._sessionName = name;
 			return true;
 		},
+		/** A fake session read whole: nothing to admit. */
+		async admitHistory() {},
 	};
 	return {
 		output,
