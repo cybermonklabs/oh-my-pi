@@ -46,6 +46,9 @@
  * - `{ op: "write", path, content }`: write `content` as the whole file at `path` through this process's store and
  *   drain it, so the answer comes once the store committed the write.
  *
+ * In `resume` and `switch`, a claim that hears it must wait for another holder also writes
+ * `the claim of <session id> waits for another holder` to stderr, as `LeaseProcess.claimWaits` reads it.
+ *
  * It closes its sessions and exits when stdin ends.
  */
 import * as path from "node:path";
@@ -158,7 +161,10 @@ async function startAgentSession(manager: SessionManager, cwd: string) {
 	return { session, events };
 }
 
-/** Observe the wait an open or switch asks its store for, and the id visible when that claim actually waits. */
+/**
+ * Observe the wait an open or switch asks its store for, and the id visible when that claim actually waits. A claim
+ * that waits says so on stderr at once, so a test can act on the wait while it lasts.
+ */
 function observeClaims(currentSessionId: () => string | undefined) {
 	const report: Pick<LeaseProcessReport, "waitedOn" | "claimWaitMs"> = {};
 	const acquire = storage.acquireSessionClaim;
@@ -169,6 +175,7 @@ function observeClaims(currentSessionId: () => string | undefined) {
 				...options,
 				onWait: holder => {
 					report.waitedOn ??= currentSessionId() ?? sessionId;
+					process.stderr.write(`the claim of ${sessionId} waits for another holder\n`);
 					options?.onWait?.(holder);
 				},
 			});
