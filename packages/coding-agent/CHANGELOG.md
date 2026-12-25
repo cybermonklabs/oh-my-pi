@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Finished bash runs no longer stay in memory for the whole session through retained transcript results
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

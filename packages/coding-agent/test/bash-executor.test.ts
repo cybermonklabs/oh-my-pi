@@ -11,6 +11,7 @@ import {
 	buildMinimizerOptions,
 	executeBash,
 	isPersistentShellCdCommand,
+	releaseShellSessions,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -24,9 +25,10 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { COLLECT_DEADLINE_MS, collected, liveAfterGc } from "./helpers/gc";
 
 // Matches the schema default for `tools.artifactHeadBytes` (20 KB) used by
 // OutputSink when bash-executor pulls settings via resolveOutputSinkHeadBytes.
@@ -111,24 +113,416 @@ describe("executeBash", () => {
 		}
 	});
 
-	it("publishes the same live native owner before each trace callback", async () => {
-		const snapshots: piNatives.RunTrace[] = [];
-		const result = await executeBash("printf 'attached-native\\n'", {
-			cwd: tempDir,
-			timeout: 5000,
+	interface NativeTraceCapture {
+		snapshots: { trace: ShellTrace; json: string }[];
+		owners: WeakRef<piNatives.RunTrace>[];
+		holder?: piNatives.RunTrace;
+		completed?: ShellVizPresentation;
+		failure?: unknown;
+		published: Promise<void>;
+		onTrace: (trace: ShellTrace) => void;
+	}
+
+	function captureNativeTrace(anySnapshot = false): NativeTraceCapture {
+		const published = Promise.withResolvers<void>();
+		const capture: NativeTraceCapture = {
+			snapshots: [],
+			owners: [],
+			published: published.promise,
 			onTrace: trace => {
-				const source = shellVisualization(trace);
-				if (!(source instanceof piNatives.RunTrace)) throw new Error("Expected the live native owner");
-				snapshots.push(source);
-				readShellPresentation(source, defaultShellVizPreferences(), trace);
+				try {
+					const source = shellVisualization(trace);
+					if (!(source instanceof piNatives.RunTrace)) throw new Error("Expected the live native owner");
+					if (capture.owners.length === 0) capture.owners.push(new WeakRef(source));
+					else expect(source).toBe(capture.owners[0]?.deref());
+					capture.snapshots.push({ trace, json: JSON.stringify(trace) });
+					const presentation = readShellPresentation(source, defaultShellVizPreferences(), trace);
+					if (trace.status !== undefined) capture.completed = presentation;
+					if (anySnapshot || trace.history?.some(event => event.kind === "Assign" && event.name === "trace_value"))
+						published.resolve();
+				} catch (error) {
+					capture.failure = error;
+					published.reject(error);
+				}
 			},
-		});
-		expect(snapshots.length).toBeGreaterThan(0);
-		expect(new Set(snapshots).size).toBe(1);
-		expect(result.trace).toBeDefined();
-		if (!result.trace) throw new Error("Expected final native trace");
-		expect(shellVisualization(result.trace)).toBe(snapshots[0]);
-	});
+		};
+		return capture;
+	}
+
+	async function beforeExecutionEnds<T>(ready: Promise<T>, execution: Promise<BashResult>): Promise<T> {
+		return Promise.race([
+			ready,
+			execution.then(() => {
+				throw new Error("Execution ended before the expected trace boundary");
+			}),
+		]);
+	}
+
+	function holdNativeTrace(capture: NativeTraceCapture): void {
+		const trace = capture.snapshots[0]?.trace;
+		if (!trace) throw new Error("Expected a published trace");
+		const owner = shellVisualization(trace);
+		if (!(owner instanceof piNatives.RunTrace)) throw new Error("Expected the original native owner");
+		capture.holder = owner;
+	}
+
+	function expectSnapshotReplay(
+		source: piNatives.RunTrace | piNatives.ShellVisualization,
+		trace: ShellTrace,
+		json: string,
+	): void {
+		const cursor =
+			(trace.history ?? []).findIndex(
+				event => event.kind === "Assign" && event.name === "trace_value" && event.value === "one",
+			) + 1;
+		if (cursor === 0) return;
+		const preferences = { ...defaultShellVizPreferences(), cursor };
+		const replay = readShellPresentation(source, preferences, trace);
+		expect(replay).toEqual(readShellPresentation(new piNatives.ShellVisualization(json), preferences, trace));
+		expect(replay.timeline.cursor).toBe(cursor);
+		expect(replay.output).toBe("");
+		expect(replay.watches.some(watch => watch.name === "trace_value" && watch.value === "one")).toBe(true);
+	}
+
+	async function checkAndDropNativeHolder(capture: NativeTraceCapture, completedStatus?: number): Promise<void> {
+		const holder = capture.holder;
+		if (!holder) throw new Error("Expected the independent native holder");
+		try {
+			expect(capture.failure).toBeUndefined();
+			expect(await liveAfterGc(capture.owners)).toBe(1);
+			for (const { trace, json } of capture.snapshots) {
+				expect(shellVisualization(trace)).toBe(holder);
+				expect(JSON.stringify(trace)).toBe(json);
+				if (completedStatus !== undefined) {
+					expect(readShellPresentation(holder, defaultShellVizPreferences(), trace)).toEqual(capture.completed);
+				}
+			}
+			if (completedStatus !== undefined) {
+				const final = capture.snapshots.at(-1);
+				if (!final) throw new Error("Expected a final snapshot");
+				expect(final.trace.status).toBe(completedStatus);
+				const preferences = defaultShellVizPreferences();
+				const live = readShellPresentation(holder, preferences, final.trace);
+				expect(live).toEqual(
+					readShellPresentation(new piNatives.ShellVisualization(final.json), preferences, final.trace),
+				);
+				expect(live).toMatchObject({ output: "one\ntwo\n", executing: false });
+				expect(live.watches.some(watch => watch.name === "trace_value" && watch.value === "two")).toBe(true);
+				expectSnapshotReplay(holder, final.trace, final.json);
+			}
+		} finally {
+			capture.holder = undefined;
+		}
+	}
+
+	function expectRetainedTracePresentation(capture: NativeTraceCapture, completedOutput = false): void {
+		expect(capture.failure).toBeUndefined();
+		for (const { trace, json } of capture.snapshots) {
+			expect(JSON.stringify(trace)).toBe(json);
+			const source = shellVisualization(trace);
+			if (!source) throw new Error("Expected retained trace visualization");
+			const preferences = defaultShellVizPreferences();
+			const presentation = readShellPresentation(source, preferences, trace);
+			expect(presentation).toEqual(
+				readShellPresentation(new piNatives.ShellVisualization(json), preferences, trace),
+			);
+			if (completedOutput && trace.status !== undefined) {
+				expect(presentation).toEqual(capture.completed);
+				expect(presentation).toMatchObject({ output: "one\ntwo\n", executing: false });
+				expect(presentation.watches.some(watch => watch.name === "trace_value" && watch.value === "two")).toBe(
+					true,
+				);
+			}
+			expectSnapshotReplay(source, trace, json);
+			expect(JSON.stringify(trace)).toBe(json);
+		}
+	}
+
+	async function completedNativeTrace(exitCode: number): Promise<NativeTraceCapture> {
+		const capture = captureNativeTrace();
+		const release = path.join(tempDir, "trace.release");
+		const controller = new AbortController();
+		const originalRun = piNatives.Shell.prototype.run;
+		let nativeRun: Promise<ShellRunResult> | undefined;
+		const runSpy = vi
+			.spyOn(piNatives.Shell.prototype, "run")
+			.mockImplementation(function (this: Shell, options, onChunk) {
+				nativeRun = originalRun.call(this, options, onChunk);
+				return nativeRun;
+			});
+		const run = executeBash(
+			`trace_value=one; printf '%s\\n' "$trace_value"; while [ ! -f ${shellQuote(release)} ]; do sleep ${KILL_POLL_SECONDS}; done; trace_value=two; printf '%s\\n' "$trace_value"; (exit ${exitCode})`,
+			{ cwd: tempDir, timeout: 5000, signal: controller.signal, onTrace: capture.onTrace },
+		);
+		try {
+			await beforeExecutionEnds(capture.published, run);
+			runSpy.mockClear();
+			runSpy.mockRestore();
+			expect(await liveAfterGc(capture.owners)).toBe(1);
+			expect(capture.snapshots[0]?.trace.status).toBeUndefined();
+			holdNativeTrace(capture);
+			await Bun.write(release, "");
+			const result = await run;
+			expect(result.exitCode).toBe(exitCode);
+			expect(result.output).toBe("one\ntwo\n");
+			expect(result.trace).toBe(capture.snapshots.at(-1)?.trace);
+			expect(result.trace?.status).toBe(exitCode);
+			expect(
+				capture.snapshots.some(
+					({ trace }) =>
+						trace !== result.trace &&
+						trace.status === undefined &&
+						trace.history?.some(
+							event => event.kind === "Assign" && event.name === "trace_value" && event.value === "one",
+						),
+				),
+			).toBe(true);
+			expect(capture.snapshots.length).toBeGreaterThan(1);
+		} finally {
+			controller.abort();
+			try {
+				await Bun.write(release, "");
+			} finally {
+				await Promise.allSettled([nativeRun, run]);
+				runSpy.mockClear();
+				runSpy.mockRestore();
+			}
+		}
+		return capture;
+	}
+
+	for (const [outcome, exitCode] of [
+		["success", 0],
+		["command failure", 7],
+	] as const) {
+		it(`publishes the same live native owner before each trace callback and releases settled snapshots (${outcome})`, async () => {
+			const capture = await completedNativeTrace(exitCode);
+			await checkAndDropNativeHolder(capture, exitCode);
+			const owner = capture.owners[0];
+			if (!owner) throw new Error("Expected native owner reference");
+			// Snapshot reads after collection keep both earlier and final keys reachable during the probe.
+			expect(await collected(owner, COLLECT_DEADLINE_MS)).toBe(true);
+			expectRetainedTracePresentation(capture, true);
+		}, 45_000);
+	}
+
+	type AbnormalTraceOutcome = "native rejection" | "cancel" | "timeout" | "detached cleanup";
+
+	async function delayedNativeTrace(outcome: AbnormalTraceOutcome): Promise<void> {
+		const capture = captureNativeTrace();
+		const blockerCapture = captureNativeTrace(true);
+		const completion = Promise.withResolvers<void>();
+		const blockerCompletion = Promise.withResolvers<void>();
+		const nativeCompleted = Promise.withResolvers<void>();
+		const timeoutArmed = Promise.withResolvers<void>();
+		const failure = new Error("native run rejected");
+		const sessionKey = `trace-lifetime:${tempDir}`;
+		const controller = new AbortController();
+		const blockerController = new AbortController();
+		const originalRun = piNatives.Shell.prototype.run;
+		const native: { run?: Promise<ShellRunResult>; fireTimeout?: () => void } = {};
+		let forked = false;
+		let blockerSettled = false;
+		let dispatched = 0;
+		const delayNativeResult = async (result: ShellRunResult): Promise<ShellRunResult> => {
+			nativeCompleted.resolve();
+			await completion.promise;
+			if (outcome === "native rejection") throw failure;
+			return result;
+		};
+		const delayBlockerResult = async (result: ShellRunResult): Promise<ShellRunResult> => {
+			await blockerCompletion.promise;
+			return result;
+		};
+		const runSpy = vi
+			.spyOn(piNatives.Shell.prototype, "run")
+			.mockImplementation(function (this: Shell, options, onChunk) {
+				const run = originalRun.call(this, options, onChunk);
+				if (outcome === "detached cleanup" && dispatched++ === 0) return run.then(delayBlockerResult);
+				native.run = run.then(delayNativeResult);
+				return native.run;
+			});
+		const realSetTimeout = globalThis.setTimeout;
+		const timeoutSpy =
+			outcome === "timeout"
+				? vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+						handler: () => void,
+						ms?: number,
+						...rest: unknown[]
+					) => {
+						const timer = realSetTimeout(handler, ms, ...rest);
+						if (ms === 6000) {
+							clearTimeout(timer);
+							native.fireTimeout = handler;
+							timeoutArmed.resolve();
+						}
+						return timer;
+					}) as typeof globalThis.setTimeout)
+				: undefined;
+		let blocker: Promise<BashResult> | undefined;
+		let execution: Promise<BashResult> | undefined;
+		try {
+			if (outcome === "detached cleanup") {
+				blocker = executeBash(":", {
+					cwd: tempDir,
+					timeout: 0,
+					sessionKey,
+					signal: blockerController.signal,
+					onTrace: blockerCapture.onTrace,
+				}).finally(() => {
+					blockerSettled = true;
+				});
+				await beforeExecutionEnds(blockerCapture.published, blocker);
+			}
+			execution = executeBash(
+				'trace_value=one; printf "%s\\n" "$trace_value"; trace_value=two; printf "%s\\n" "$trace_value"',
+				{
+					cwd: tempDir,
+					timeout: outcome === "timeout" ? 1000 : 0,
+					sessionKey,
+					signal: controller.signal,
+					onTrace: capture.onTrace,
+					onSessionShellBusy: () => {
+						forked = true;
+					},
+				},
+			);
+			await beforeExecutionEnds(nativeCompleted.promise, execution);
+			await beforeExecutionEnds(capture.published, execution);
+			expect(forked).toBe(outcome === "detached cleanup");
+			if (outcome === "detached cleanup") {
+				expect(capture.owners[0]?.deref()).not.toBe(blockerCapture.owners[0]?.deref());
+			}
+			// Spy arguments include options.trace; they must not reach a collection probe.
+			runSpy.mockClear();
+			runSpy.mockRestore();
+			if (outcome === "native rejection") {
+				expect(await liveAfterGc(capture.owners)).toBe(1);
+				holdNativeTrace(capture);
+				completion.resolve();
+				await expect(execution).rejects.toBe(failure);
+			} else {
+				if (outcome === "timeout") {
+					await beforeExecutionEnds(timeoutArmed.promise, execution);
+					if (!native.fireTimeout) throw new Error("Expected the executor timeout watchdog");
+					native.fireTimeout();
+					native.fireTimeout = undefined;
+					timeoutSpy?.mockClear();
+					timeoutSpy?.mockRestore();
+				} else controller.abort();
+				const finished = await execution;
+				expect(finished.cancelled).toBe(true);
+				expect(finished.timedOut === true).toBe(outcome === "timeout");
+				expect(finished.trace).toBe(capture.snapshots.at(-1)?.trace);
+				vi.restoreAllMocks();
+				expect(await liveAfterGc(capture.owners)).toBe(1);
+				holdNativeTrace(capture);
+				completion.resolve();
+				await native.run;
+			}
+			await checkAndDropNativeHolder(capture, 0);
+			const owner = capture.owners[0];
+			if (!owner) throw new Error("Expected native owner reference");
+			expect(await collected(owner, COLLECT_DEADLINE_MS)).toBe(true);
+			expectRetainedTracePresentation(capture, true);
+			if (blocker) {
+				expect(blockerSettled).toBe(false);
+				expect(await liveAfterGc(blockerCapture.owners)).toBe(1);
+				expect(blockerSettled).toBe(false);
+				expect(blockerCapture.failure).toBeUndefined();
+				blockerCompletion.resolve();
+				await blocker;
+				const blockerOwner = blockerCapture.owners[0];
+				if (!blockerOwner) throw new Error("Expected the overlapping blocker's native owner");
+				expect(await collected(blockerOwner, COLLECT_DEADLINE_MS)).toBe(true);
+				expectRetainedTracePresentation(blockerCapture);
+			}
+		} finally {
+			capture.holder = undefined;
+			completion.resolve();
+			blockerCompletion.resolve();
+			controller.abort();
+			blockerController.abort();
+			await Promise.allSettled([native.run, execution, blocker]);
+			timeoutSpy?.mockClear();
+			timeoutSpy?.mockRestore();
+			vi.restoreAllMocks();
+			releaseShellSessions(sessionKey);
+		}
+	}
+
+	for (const outcome of ["native rejection", "cancel", "timeout", "detached cleanup"] as const) {
+		it(
+			`keeps the native trace through the executor returned-promise boundary and releases snapshots (${outcome})`,
+			() => delayedNativeTrace(outcome),
+			45_000,
+		);
+	}
+
+	async function interruptedNativeTrace(outcome: "native cancel" | "native timeout"): Promise<NativeTraceCapture> {
+		const capture = captureNativeTrace();
+		const release = path.join(tempDir, "native-interruption.release");
+		const controller = new AbortController();
+		const originalRun = piNatives.Shell.prototype.run;
+		const native: { run?: Promise<ShellRunResult>; abort?: () => Promise<void> } = {};
+		const runSpy = vi
+			.spyOn(piNatives.Shell.prototype, "run")
+			.mockImplementation(function (this: Shell, options, onChunk) {
+				native.abort = this.abort.bind(this);
+				native.run = originalRun.call(this, options, onChunk);
+				return native.run;
+			});
+		const execution = executeBash(
+			`trace_value=one; printf '%s\\n' "$trace_value"; while [ ! -f ${shellQuote(release)} ]; do sleep ${KILL_POLL_SECONDS}; done; trace_value=two; printf '%s\\n' "$trace_value"`,
+			{
+				cwd: tempDir,
+				timeout: outcome === "native timeout" ? 2000 : 0,
+				signal: controller.signal,
+				onTrace: capture.onTrace,
+			},
+		);
+		try {
+			await beforeExecutionEnds(capture.published, execution);
+			runSpy.mockClear();
+			runSpy.mockRestore();
+			holdNativeTrace(capture);
+			if (outcome === "native cancel") {
+				if (!native.abort) throw new Error("Expected the real native cancellation handle");
+				await native.abort();
+				native.abort = undefined;
+			}
+			const result = await execution;
+			if (!native.run) throw new Error("Expected a real native run");
+			const nativeResult = await native.run;
+			expect(result.cancelled).toBe(true);
+			expect(result.timedOut === true).toBe(outcome === "native timeout");
+			expect(nativeResult.timedOut === true).toBe(outcome === "native timeout");
+			if (outcome === "native cancel") expect(nativeResult.cancelled).toBe(true);
+			expect(result.trace).toBe(capture.snapshots.at(-1)?.trace);
+		} finally {
+			controller.abort();
+			try {
+				await Bun.write(release, "");
+			} finally {
+				await Promise.allSettled([native.run, execution]);
+				native.abort = undefined;
+				runSpy.mockClear();
+				runSpy.mockRestore();
+			}
+		}
+		return capture;
+	}
+
+	for (const outcome of ["native cancel", "native timeout"] as const) {
+		it(`releases retained snapshots after actual in-flight interruption settles (${outcome})`, async () => {
+			const capture = await interruptedNativeTrace(outcome);
+			await checkAndDropNativeHolder(capture);
+			const owner = capture.owners[0];
+			if (!owner) throw new Error("Expected native owner reference");
+			expect(await collected(owner, COLLECT_DEADLINE_MS)).toBe(true);
+			expectRetainedTracePresentation(capture);
+		}, 45_000);
+	}
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
 		const result = await executeBash("v=$(printf '\\377'); : \"$v\"; echo done", {

@@ -128,6 +128,24 @@ describe("bash visualization playback", () => {
 		}
 	});
 
+	it("defers stored trace restoration until visualization is enabled", () => {
+		setChatTranscriptDisplayPreferences({ shellVisualization: false });
+		try {
+			const trace = completedTrace();
+			const script = trace.script;
+			trace.script = script.slice(0, -4);
+			const component = tool(trace);
+			expect(findPresentation(component.describe(context))).toBeUndefined();
+			expect(Bun.stripANSI(component.render(100).join("\n"))).toContain("final output");
+			trace.script = script;
+			setChatTranscriptDisplayPreferences({ shellVisualization: true });
+			component.invalidate();
+			expect(presentation(component).output).toBe("final output");
+		} finally {
+			setChatTranscriptDisplayPreferences({ shellVisualization: true });
+		}
+	});
+
 	it("renders a saved trace the engine cannot restore as plain command and output", () => {
 		// A tool_result hook rewrote `script`; unit byte offsets now point past its end.
 		const trace = { ...completedTrace(), script: nativeTrace.script.slice(0, -4) };

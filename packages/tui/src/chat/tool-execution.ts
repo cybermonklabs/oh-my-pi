@@ -1,6 +1,11 @@
 import { RunTrace } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace, type ShellVizPreferences, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
-import { defaultShellVizPreferences, readShellPresentation, shellVisualization } from "../tools/shell-viz";
+import {
+	attachedShellVisualization,
+	defaultShellVizPreferences,
+	readShellPresentation,
+	shellVisualization,
+} from "../tools/shell-viz";
 import { changeShellVizPreferences, shellVizEventAction } from "../tools/shell-trace";
 import { ShellVisualizer } from "../apps/shell-visualizer";
 import { chatTranscriptDisplayPreferences } from "./display-preferences";
@@ -402,6 +407,7 @@ export class ToolExecutionComponent extends Container {
 	#shellPresentation: ShellVizPresentation | undefined;
 	#shellPresentationKey: string | undefined;
 	#shellTrace: ShellTrace | undefined;
+	#shellRun: RunTrace | undefined;
 	#shellTraceDetails: unknown;
 	#shellReplayTimer: NodeJS.Timeout | undefined;
 	#shellReplayAt = 0;
@@ -634,6 +640,7 @@ export class ToolExecutionComponent extends Container {
 			};
 		}
 		this.#shellTrace = next;
+		this.#shellRun = next ? attachedShellVisualization(next) : undefined;
 		if (next?.historyTruncated && this.#shellPreferences.cursor === 0 && this.#shellReplayPositioned) {
 			this.#shellReplayNs = Math.max(this.#shellReplayNs, next.history?.[0]?.t_ns ?? 0);
 		}
@@ -654,7 +661,7 @@ export class ToolExecutionComponent extends Container {
 		const key = `${this.#resultVersion}|${this.#displayInputVersion}`;
 		if (this.#shellPresentation && key === this.#shellPresentationKey) return this.#shellPresentation;
 		const source = this.#shellTrace
-			? shellVisualization(this.#shellTrace)
+			? (this.#shellRun ?? shellVisualization(this.#shellTrace))
 			: (this.#shellPendingTrace ??= new RunTrace(script));
 		// An unrestorable stored trace renders like visualization-off: plain command and output.
 		if (!source) {
@@ -1179,6 +1186,8 @@ export class ToolExecutionComponent extends Container {
 		this.#shellInspector?.hide();
 		this.#shellInspector = undefined;
 		this.stopAnimation();
+		this.#shellRun = undefined;
+		this.#shellPendingTrace = undefined;
 		super.dispose();
 	}
 

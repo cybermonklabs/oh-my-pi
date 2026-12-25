@@ -11,12 +11,17 @@ import type {
 
 /** Native live-run or restored-trace owner; the UI never holds shell syntax. */
 export type ShellVisualizationSource = RunTrace | ShellVisualization;
-/** Each snapshot's native owner; `null` marks one the engine rejected, so it is not restored again per paint. */
-const visualizations = new WeakMap<ShellTrace, ShellVisualizationSource | null>();
+/** Snapshot retention must not retain a live run; restored traces and rejection results are cached per snapshot. */
+const visualizations = new WeakMap<ShellTrace, WeakRef<RunTrace> | ShellVisualization | null>();
 
-/** Bind the immutable snapshot before publishing it; live paints borrow the actual run. */
+/** Live paints must borrow the actual run rather than restoring an earlier snapshot. */
 export function attachShellTrace(snapshot: ShellTrace, trace: RunTrace): void {
-	visualizations.set(snapshot, trace);
+	visualizations.set(snapshot, new WeakRef(trace));
+}
+
+export function attachedShellVisualization(snapshot: ShellTrace): RunTrace | undefined {
+	const cached = visualizations.get(snapshot);
+	return cached instanceof WeakRef ? cached.deref() : undefined;
 }
 
 /**
@@ -25,7 +30,8 @@ export function attachShellTrace(snapshot: ShellTrace, trace: RunTrace): void {
  * `script`); callers then render the plain command and output.
  */
 export function shellVisualization(snapshot: ShellTrace): ShellVisualizationSource | undefined {
-	let visualization = visualizations.get(snapshot);
+	const cached = visualizations.get(snapshot);
+	let visualization = cached instanceof WeakRef ? cached.deref() : cached;
 	if (visualization === undefined) {
 		try {
 			visualization = new ShellVisualization(JSON.stringify(snapshot));
