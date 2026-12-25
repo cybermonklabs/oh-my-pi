@@ -460,10 +460,16 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			]);
 		}
 		// Only a session a warm revive can follow records the rosters its prompt renders; a warm revive starts from
-		// those its transcript records for the base it replays.
+		// those its transcript records for the base it replays. The records can sit before the newest compaction's
+		// cut, which a reopened transcript of a MiB or more was read from: the read loads the entries before it.
 		const rosters =
 			cache && spec.prompt.ircEnabled
-				? recordedIrcRosters(sessionManager.getEntries(), revive?.cache ? (held.state?.systemPrompt ?? []) : [])
+				? await sessionManager.withHistory(() =>
+						recordedIrcRosters(
+							sessionManager.getEntries(),
+							revive?.cache ? (held.state?.systemPrompt ?? []) : [],
+						),
+					)
 				: undefined;
 		// The base a warm revive replays shows the peer roster of the park, which the transcript records beside it.
 		// One that records none of them (a transcript written before rosters were recorded) would replay a roster no
