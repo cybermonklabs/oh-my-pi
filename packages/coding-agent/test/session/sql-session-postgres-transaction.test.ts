@@ -2160,7 +2160,8 @@ const OPERATIONS = {
 			[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "write"],
 			[LOCK_BLOBS_EXCLUSIVE, "write"],
 			[REFERENCED, "write"],
-			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
+			// No blob delete: a delete keeps the rows no reference names and records them (see #keepOrphans). This
+			// fake has no kept table, so the record is skipped and the blobs are kept all the same.
 		],
 	},
 	move: {

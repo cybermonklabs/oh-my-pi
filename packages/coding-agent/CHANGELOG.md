@@ -132,6 +132,7 @@
 
 ### Fixed
 
+- Deleting a session on SQL session storage, and a rename that overwrites one, no longer delete the blob rows no reference row names: a blob a surviving transcript still names in its bytes, with no reference row of its own, was deleted and the survivor showed the image as missing. Those blobs are kept, with the parts of a parted one, and recorded in the new optional `<table>_kept` table; only `omp gc --blobs --apply`, which reads transcript content, deletes a blob row, and it drops the records of what it deletes (INFRA-3570, INFRA-9191)
 - A subagent whose first transcript write to PostgreSQL session storage fails (the server ending the transaction for idleness, SQLSTATE 25P03, or any other error of the store's database or client) now starts and runs, told that its writes failed, instead of ending with only `PostgresError: terminating connection due to idle-in-transaction timeout`; a transaction the server ended for idleness runs once more on a new connection (INFRA-9126)
 - Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).
 - PostgreSQL-backed sessions keep their ID when a write's lease check times out. The next persistence attempt checks ownership again before saving pending entries or edits.

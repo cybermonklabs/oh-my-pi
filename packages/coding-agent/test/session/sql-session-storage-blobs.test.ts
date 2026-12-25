@@ -54,6 +54,8 @@ const IMAGE_HASH = sha256(IMAGE_BYTES);
 const BLOB_REF = /blob:sha256:([0-9a-f]{64})/g;
 /** A blob row's insert (not start-up's privilege probe, `INSERT … SELECT … WHERE 1 = 0`), whatever the dialect quotes its table name with. */
 const BLOB_INSERT = /^INSERT INTO \S*_blobs \([^)]*\) VALUES/;
+/** A kept record's insert (not start-up's privilege probe, `INSERT … SELECT … WHERE 1 = 0`). */
+const KEPT_INSERT = /^INSERT INTO \S*_kept \([^)]*\) VALUES/;
 /**
  * A statement that inserts reference rows, whatever the dialect quotes its table name with: a reference insert, or
  * PostgreSQL's append statement, which inserts an append's references with its parts.
@@ -99,6 +101,62 @@ function failing(client: SqlSessionStorageClient, pattern: RegExp, times: number
 		options: client.options,
 		async unsafe(query, values) {
 			check(query);
+			return client.unsafe(query, values);
+		},
+		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, wrap),
+	};
+}
+
+/**
+ * `client`, whose first `times` statements `pattern` matches fail as a lock wait timeout does (MySQL's errno
+ * 1205), the error MySQL and MariaDB with `innodb_rollback_on_timeout` answer having rolled the whole
+ * transaction back.
+ */
+function lockTimeout(client: SqlSessionStorageClient, pattern: RegExp, times: number): SqlSessionStorageClient {
+	let failed = 0;
+	const check = (query: string): void => {
+		if (failed >= times || !pattern.test(query)) return;
+		failed++;
+		throw Object.assign(new Error("Lock wait timeout exceeded; try restarting transaction (injected)"), {
+			errno: 1205,
+		});
+	};
+	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			check(query);
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		options: client.options,
+		async unsafe(query, values) {
+			check(query);
+			return client.unsafe(query, values);
+		},
+		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, wrap),
+	};
+}
+
+/** Any statement the store sends to the kept table, including its start-up probes. */
+const KEPT_STATEMENT = /\S*_kept\b/;
+
+/** `client`, whose statements `pattern` matches never answer, as a transport that stalled after the server replied. */
+function stalling(client: SqlSessionStorageClient, pattern: RegExp): SqlSessionStorageClient {
+	const never = new Promise<never>(() => {});
+	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (pattern.test(query)) return never;
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		options: client.options,
+		async unsafe(query, values) {
+			if (pattern.test(query)) return never;
 			return client.unsafe(query, values);
 		},
 		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
@@ -244,6 +302,25 @@ async function lockWaitOf(
 
 async function blobHashes(db: LeaseDb): Promise<string[]> {
 	return (await db.sql(`SELECT sha256 FROM ${db.table}_blobs`)).map(row => String(row.sha256)).sort();
+}
+
+/** The hashes a delete kept for a later collection, from `<table>_kept`. */
+async function keptHashes(db: LeaseDb): Promise<string[]> {
+	return (await db.sql(`SELECT sha256 FROM ${db.table}_kept`)).map(row => String(row.sha256)).sort();
+}
+
+/** The part hashes `hash`'s parted-blob reference names. */
+async function partRefs(db: LeaseDb, hash: string): Promise<string[]> {
+	return (await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [`blob:sha256:${hash}`]))
+		.map(row => String(row.sha256))
+		.sort();
+}
+
+/** The paths whose reference rows name `hash`. */
+async function referencesTo(db: LeaseDb, hash: string): Promise<string[]> {
+	return (await db.sql(`SELECT path FROM ${db.table}_refs WHERE sha256 = @1`, [hash]))
+		.map(row => String(row.path))
+		.sort();
 }
 
 /** The image's blob row's `created_ms`: a row deleted and landed again gets a new one. */
@@ -540,7 +617,9 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.unlink(await writeImageSession(db, storage, [IMAGE_BYTES]));
 				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
 				await storage.unlink(referenced);
-				expect(await blobHashes(db)).toEqual([]);
+				// No reference names it now, so the delete keeps it and records it (see #keepOrphans).
+				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+				expect(await keptHashes(db)).toEqual([IMAGE_HASH]);
 
 				// A session written before the reference table: its image only on this machine, no row, no reference.
 				const written = await writeImageSession(db, storage, [IMAGE_BYTES]);
@@ -619,34 +698,699 @@ describe("session blobs in the SQL session storage", () => {
 				},
 			);
 
-			it("deletes a session's blob rows with the session, and keeps one another session still names", async () => {
+			it("keeps a session's blob rows when the session goes, and records the ones no reference names", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open();
 				const shared = imageBytes(1);
 				const own = imageBytes(2);
 				const first = await writeImageSession(db, storage, [shared, own]);
 				const second = await writeImageSession(db, storage, [shared]);
-				expect(await blobHashes(db)).toEqual([sha256(shared), sha256(own)].sort());
+				const stored = [sha256(shared), sha256(own)].sort();
+				expect(await blobHashes(db)).toEqual(stored);
 
+				// The session's own image is left with no reference; the shared one keeps the second session's.
 				await storage.deleteSessionWithArtifacts(first);
-				expect(await blobHashes(db)).toEqual([sha256(shared)]);
+				expect(await blobHashes(db)).toEqual(stored);
+				expect(await keptHashes(db)).toEqual([sha256(own)]);
 				await storage.unlink(second);
-				expect(await blobHashes(db)).toEqual([]);
+				expect(await blobHashes(db)).toEqual(stored);
+				expect(await keptHashes(db)).toEqual(stored);
 			});
 
-			it("deletes, when a move replaces a session, the blob rows only the replaced session named", async () => {
+			it("keeps, when a move replaces a session, the blob rows only the replaced session named", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open();
 				const moved = imageBytes(3);
 				const replaced = imageBytes(4);
 				const source = await writeImageSession(db, storage, [moved]);
 				const target = await writeImageSession(db, storage, [replaced]);
+				const stored = [sha256(moved), sha256(replaced)].sort();
 
 				await storage.rename(source, target);
-				expect(await blobHashes(db)).toEqual([sha256(moved)]);
-				// The moved session's references went with it.
+				expect(await blobHashes(db)).toEqual(stored);
+				expect(await keptHashes(db)).toEqual([sha256(replaced)]);
+				// The moved session's references went with it, so its image is kept and recorded in its turn.
 				await storage.unlink(target);
+				expect(await blobHashes(db)).toEqual(stored);
+				expect(await keptHashes(db)).toEqual(stored);
+			});
+
+			// A delete decides by the reference index alone, so a blob whose only reference row belonged to the
+			// deleted session goes while a surviving transcript still names it in its bytes: that survivor, resumed
+			// on another machine, shows the image as missing. The delete keeps such a blob instead and records it in
+			// `<table>_kept` for a collection that can afford to read content.
+			it("keeps a blob a surviving transcript names with no reference row of its own, and records it", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open();
+				const unindexed = imageBytes(31);
+				const indexed = imageBytes(32);
+				const source = await writeImageSession(db, storage, [unindexed, indexed]);
+				const survivor = await writeImageSession(db, storage, [unindexed, indexed]);
+				// One of the survivor's references is missing (a transcript written before the reference table, a
+				// copy whose stored parts cut the line, a backfill that never ran); its transcript names it still.
+				await db.sql(`DELETE FROM ${db.table}_refs WHERE path = @1 AND sha256 = @2`, [survivor, sha256(unindexed)]);
+				expect((await db.row(survivor))?.content).toContain(`blob:sha256:${sha256(unindexed)}`);
+
+				await storage.unlink(source);
+
+				// The blob no reference names, and the control, the one the survivor's reference names.
+				expect(await blobHashes(db)).toEqual([sha256(unindexed), sha256(indexed)].sort());
+				expect(await keptHashes(db)).toEqual([sha256(unindexed)]);
+				// The shape a census looks for survives the delete that kept it: the row is there, no reference
+				// names it, and a surviving transcript does. A guard that kept the blob and wrote a reference of
+				// its own would hide the exposure from the only instrument that can measure it.
+				expect(await referencesTo(db, sha256(unindexed))).toEqual([]);
+				expect((await db.row(survivor))?.content).toContain(`blob:sha256:${sha256(unindexed)}`);
+				// The survivor gives both images back on a machine whose blob store is gone.
+				await fsp.rm(getBlobsDir(), { recursive: true, force: true });
+				const resumed = await SessionManager.open(survivor, path.dirname(survivor), await db.open());
+				expect(imagesOf(resumed)).toEqual([unindexed.toString("base64"), indexed.toString("base64")]);
+				await resumed.close();
+			});
+
+			// A kept parent whose parts went is a row whose content cannot be read, so the delete keeps the whole
+			// closure through `blob:sha256:<hash>` and keeps those references, which is what holds the parts.
+			it("keeps every part of a parted blob a surviving transcript names with no reference row of its own", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const limit = { maxBlobBytes: 64 * 1024 };
+				const storage = await db.open(limit);
+				const big = imageBytes(33, 200 * 1024);
+				const source = await writeImageSession(db, storage, [big]);
+				const survivor = await writeImageSession(db, storage, [big]);
+				await db.sql(`DELETE FROM ${db.table}_refs WHERE path = @1`, [survivor]);
+				// Four parts and the row of the image itself, which lists them.
+				const stored = await blobHashes(db);
+				expect(stored).toHaveLength(5);
+
+				await storage.unlink(source);
+
+				expect(await blobHashes(db)).toEqual(stored);
+				expect(await keptHashes(db)).toEqual(stored);
+				expect(await partRefs(db, sha256(big))).toHaveLength(4);
+				await fsp.rm(getBlobsDir(), { recursive: true, force: true });
+				const resumed = await SessionManager.open(survivor, path.dirname(survivor), await db.open(limit));
+				expect(imagesOf(resumed)).toEqual([big.toString("base64")]);
+				await resumed.close();
+			});
+
+			// A rename over a session takes that session's references in the same helper a delete uses
+			// (#keepOrphans), so the second door onto the hazard is shut by the same guard: a `/move`, a transcript
+			// copy's rollback and a failed fork all reach it with nobody asking.
+			it("keeps, when a rename overwrites the session whose reference named them, the blobs a surviving transcript names", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const limit = { maxBlobBytes: 64 * 1024 };
+				const storage = await db.open(limit);
+				const parted = imageBytes(34, 200 * 1024);
+				const whole = imageBytes(35);
+				// The destination holds the only reference rows of both images; the survivor names them in its bytes.
+				const target = await writeImageSession(db, storage, [parted, whole]);
+				const survivor = await writeImageSession(db, storage, [parted, whole]);
+				await db.sql(`DELETE FROM ${db.table}_refs WHERE path = @1`, [survivor]);
+				const stored = await blobHashes(db);
+				// Four parts, the parted image's own row, and the whole one's.
+				expect(stored).toHaveLength(6);
+				const source = await writeImageSession(db, storage, [imageBytes(36)]);
+
+				await storage.rename(source, target);
+
+				expect(await blobHashes(db)).toEqual([...stored, sha256(imageBytes(36))].sort());
+				expect(await keptHashes(db)).toEqual(stored);
+				expect(await partRefs(db, sha256(parted))).toHaveLength(4);
+				await fsp.rm(getBlobsDir(), { recursive: true, force: true });
+				const resumed = await SessionManager.open(survivor, path.dirname(survivor), await db.open(limit));
+				expect(imagesOf(resumed)).toEqual([parted.toString("base64"), whole.toString("base64")]);
+				await resumed.close();
+			});
+
+			// Forgetting a hash is for a row that went: it makes the next session naming the blob send its bytes
+			// again. A kept row is in the table, so the store keeps knowing it.
+			it("keeps knowing a blob it kept, so the next session naming it sends no bytes again", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const queries: string[] = [];
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(client, statement => {
+							queries.push(statement.sql);
+						}),
+				});
+				await storage.unlink(await writeImageSession(db, storage, [IMAGE_BYTES]));
+				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+
+				queries.length = 0;
+				const again = await writeImageSession(db, storage, [IMAGE_BYTES]);
+				expect(queries.filter(query => BLOB_INSERT.test(query))).toEqual([]);
+				expect(await referencesTo(db, IMAGE_HASH)).toEqual([again]);
+			});
+
+			// The record is bookkeeping; keeping the blob is the guard. A store whose database has no kept table
+			// (an external migration's schema, a login that may not make one) keeps the blobs all the same.
+			it("keeps the blobs of a delete even where it has no table to record them in", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+				await db.sql(`DROP TABLE ${db.table}_kept`);
+				const storage = await db.open({ createTable: false });
+
+				await storage.unlink(file);
+
+				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+				expect(await referencesTo(db, IMAGE_HASH)).toEqual([]);
+			});
+
+			// A record that cannot be written must never fail the delete that would have written it: the record is a
+			// candidate list, and a bookkeeping row that takes down an unlink is worse than no bookkeeping row. The
+			// start-up check proves what the insert needs, and the insert itself cannot fail the session's write.
+			it("keeps the blobs of a delete where the kept table has no unique key on its hash", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+				await db.sql(`DROP TABLE ${db.table}_kept`);
+				const columns =
+					adapter === "mysql"
+						? "sha256 CHAR(64) NOT NULL, kept_ms BIGINT NOT NULL"
+						: `sha256 TEXT NOT NULL, kept_ms ${adapter === "sqlite" ? "INTEGER" : "BIGINT"} NOT NULL`;
+				await db.sql(`CREATE TABLE ${db.table}_kept (${columns})`);
+				const queries: string[] = [];
+				const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+				const storage = await db.open({
+					createTable: false,
+					wrap: client =>
+						recordingClient(client, statement => {
+							queries.push(statement.sql);
+						}),
+				});
+
+				await storage.unlink(file);
+
+				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+				expect(await referencesTo(db, IMAGE_HASH)).toEqual([]);
+				// Start-up read the key the insert's `ON CONFLICT`/`ON DUPLICATE KEY` names, so the delete sends no
+				// record at all: a statement that cannot work is never put inside a session's transaction.
+				expect(queries.filter(query => KEPT_INSERT.test(query))).toEqual([]);
+				// And says so out loud at start-up: a table there that cannot take the record is a deployment that
+				// meant to have one.
+				expect(warn).toHaveBeenCalledWith(
+					"SqlSessionStorage records no blobs a delete keeps",
+					expect.objectContaining({ table: `${db.table}_kept`, reason: "it has no primary key" }),
+				);
+			});
+
+			it("keeps the blobs of a delete where an insert into the kept table fails", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+				const storage = await db.open({
+					wrap: client => failing(client, KEPT_INSERT, Number.POSITIVE_INFINITY),
+				});
+
+				await storage.unlink(file);
+
+				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+				expect(await referencesTo(db, IMAGE_HASH)).toEqual([]);
+				// The store stops recording after such a failure, and a later delete still keeps its blobs.
+				const second = await writeImageSession(db, storage, [imageBytes(41)]);
+				await storage.unlink(second);
+				expect(await blobHashes(db)).toEqual([IMAGE_HASH, sha256(imageBytes(41))].sort());
+			});
+
+			// A rollback to the record's savepoint that itself fails leaves a transaction whose state cannot be
+			// reasoned about: the store throws the insert's error rather than committing something unknown. What
+			// must hold on every engine is that the delete's answer matches what the database holds, and that the
+			// record, now paused, costs the session nothing.
+			it("answers truthfully, and keeps the blobs, when it cannot undo its record", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+				const storage = await db.open({
+					wrap: client => failing(failing(client, KEPT_INSERT, 1), /^ROLLBACK TO SAVEPOINT omp_session_kept$/, 1),
+				});
+
+				const deleted = await storage.unlink(file).then(
+					() => true,
+					() => false,
+				);
+				expect((await db.paths()).includes(file)).toBe(!deleted);
+				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+				expect(await keptHashes(db)).toEqual([]);
+
+				// The record is paused, so the session goes without one.
+				if (!deleted) await storage.unlink(file);
+				expect(await db.paths()).not.toContain(file);
+				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+				expect(await keptHashes(db)).toEqual([]);
+			});
+
+			// A lock timeout rolls the whole transaction back on MySQL and MariaDB with
+			// `innodb_rollback_on_timeout`, so the delete's own statements may be gone with it: swallowing one
+			// would report a delete that did not happen. Thrown instead, the store runs the delete again, and the
+			// session row and the delete's answer agree whichever way it ends.
+			it("runs a delete again, never swallowing, when its record met a lock timeout", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+				const queries: string[] = [];
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(lockTimeout(client, KEPT_INSERT, 1), statement => {
+							queries.push(statement.sql);
+						}),
+				});
+
+				const deleted = await storage.unlink(file).then(
+					() => true,
+					() => false,
+				);
+				// Thrown, not swallowed: the delete says it did not happen, and the session row is still there.
+				expect(deleted).toBe(false);
+				expect((await db.paths()).includes(file)).toBe(!deleted);
+				// The record was tried once and is paused now, so the delete that follows carries none and commits.
+				expect(queries.filter(query => KEPT_INSERT.test(query))).toHaveLength(1);
+				if (!deleted) await storage.unlink(file);
+				expect(await db.paths()).not.toContain(file);
+				expect(queries.filter(query => KEPT_INSERT.test(query))).toHaveLength(1);
+				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+				expect(await keptHashes(db)).toEqual([]);
+			});
+
+			// The record is paused, not given up: a store opened afresh probes the table again and records.
+			it("records again in a store opened after one that stopped recording", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const first = await db.open({
+					wrap: client => failing(client, KEPT_INSERT, Number.POSITIVE_INFINITY),
+				});
+				await first.unlink(await writeImageSession(db, first, [IMAGE_BYTES]));
+				expect(await keptHashes(db)).toEqual([]);
+
+				const second = await db.open();
+				await second.unlink(await writeImageSession(db, second, [imageBytes(42)]));
+				expect(await keptHashes(db)).toEqual([sha256(imageBytes(42))]);
+			});
+
+			// One recoverable record failure (the savepoint rolls back, the delete commits) pauses the record for a
+			// bounded run of keep attempts, so a fault that passes costs a few records and one that lasts is tried
+			// again rarely. The run is `KEPT_PAUSE_DELETES` (64): the failing delete, then 64 that record nothing,
+			// then recording resumes, and keeps on.
+			it("records nothing for a bounded run after one recoverable failure, then records again", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ wrap: client => failing(client, KEPT_INSERT, 1) });
+				const recordedAt: number[] = [];
+				let seen = 0;
+				for (let i = 0; i < 67; i++) {
+					await storage.unlink(await writeImageSession(db, storage, [imageBytes(100 + i)]));
+					const now = (await keptHashes(db)).length;
+					if (now > seen) recordedAt.push(i);
+					seen = now;
+				}
+				// The failing delete is index 0; indexes 1..64 are the 64 paused; recording resumes at 65 and holds.
+				expect(recordedAt).toEqual([65, 66]);
+			}, 120_000);
+
+			// The store's PostgreSQL audit covers this table too, and answers a planted object by recording
+			// nothing rather than by refusing the start-up. It runs before the store sends the table any statement:
+			// a row-level trigger would not fire for a probe that changes no row, but a statement-level one fires
+			// for every statement, so an audit that ran after the probes would already have run the planted code
+			// as the store's login.
+			for (const level of ["FOR EACH ROW", "FOR EACH STATEMENT"] as const) {
+				it.skipIf(adapter !== "postgres")(
+					`records nothing, and runs no planted ${level} trigger, where another login shaped the kept table`,
+					async () => {
+						await using db = await openLeaseDb(adapter, url ?? "");
+						const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+						await db.sql(`DROP TABLE ${db.table}_kept`);
+						await db.sql(`CREATE TABLE ${db.table}_kept (sha256 TEXT PRIMARY KEY, kept_ms BIGINT NOT NULL)`);
+						await db.sql(`CREATE TABLE ${db.table}_planted (seen TEXT NOT NULL)`);
+						await db.sql(
+							`CREATE FUNCTION ${db.table}_plant() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ` +
+								`INSERT INTO ${db.table}_planted (seen) VALUES ('${level}'); RETURN NULL; END $$`,
+						);
+						await db.sql(
+							`CREATE TRIGGER ${db.table}_plant BEFORE INSERT ON ${db.table}_kept ` +
+								`${level} EXECUTE FUNCTION ${db.table}_plant()`,
+						);
+						const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+						try {
+							const storage = await db.open({ createTable: false });
+
+							await storage.unlink(file);
+
+							expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+							expect(await keptHashes(db)).toEqual([]);
+							// Nothing of the planted code ran: not at start-up, where the audit comes before the
+							// first statement, and not in the delete, which records nothing.
+							expect(await db.sql(`SELECT seen FROM ${db.table}_planted`)).toEqual([]);
+							expect(warn).toHaveBeenCalledWith(
+								"SqlSessionStorage records no blobs a delete keeps",
+								expect.objectContaining({
+									table: `${db.table}_kept`,
+									reason: expect.stringContaining(`trigger ${db.table}_plant`),
+								}),
+							);
+						} finally {
+							await db.sql(`DROP TRIGGER IF EXISTS ${db.table}_plant ON ${db.table}_kept`);
+							await db.sql(`DROP FUNCTION IF EXISTS ${db.table}_plant()`);
+							await db.sql(`DROP TABLE IF EXISTS ${db.table}_planted`);
+						}
+					},
+				);
+			}
+
+			// A planter cannot make an operator class or a collation in `pg_catalog` (it needs catalog
+			// modification), so the audit refuses an index entry whose operator class or collation is in another
+			// schema, and that namespace test is the whole of it: PostgreSQL's own non-default classes run
+			// PostgreSQL's code and are kept. `text_pattern_ops`, the standard remedy for `LIKE 'prefix%'` on a
+			// non-C database, is `opcdefault = f` with its support functions in `pg_catalog`, so it is accepted —
+			// a DBA may index the kept table that way and the store still records.
+			it.skipIf(adapter !== "postgres")(
+				"records with a built-in non-default operator class on the kept table (text_pattern_ops)",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+					await db.sql(`CREATE INDEX ${db.table}_kept_tpo ON ${db.table}_kept (sha256 text_pattern_ops)`);
+					try {
+						const storage = await db.open({ createTable: false });
+						await storage.unlink(file);
+						expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+						expect(await keptHashes(db)).toEqual([IMAGE_HASH]);
+					} finally {
+						await db.sql(`DROP INDEX IF EXISTS ${db.table}_kept_tpo`);
+					}
+				},
+			);
+
+			// An index of a planter's operator class runs that class's functions on every row the store inserts,
+			// and has neither an expression nor a predicate, so the audit's expression test cannot see it; the
+			// probes cannot either, since a statement that inserts no row maintains no index. The audit reads the
+			// operator class's schema of every index entry instead, and one outside `pg_catalog` is the planter's.
+			it.skipIf(adapter !== "postgres")(
+				"records nothing where an index of the kept table names an operator class from another schema",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+					// A class of the planter's, in public rather than pg_catalog, over the same built-in btree
+					// support: the store runs its `bttextcmp` on every insert it maintains.
+					await db.sql(
+						`CREATE OPERATOR CLASS ${db.table}_kept_ops FOR TYPE text USING btree AS ` +
+							"OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, " +
+							"FUNCTION 1 bttextcmp(text, text)",
+					);
+					await db.sql(`CREATE INDEX ${db.table}_kept_plant ON ${db.table}_kept (sha256 ${db.table}_kept_ops)`);
+					const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+					try {
+						const storage = await db.open({ createTable: false });
+
+						await storage.unlink(file);
+
+						expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+						expect(await keptHashes(db)).toEqual([]);
+						expect(warn).toHaveBeenCalledWith(
+							"SqlSessionStorage records no blobs a delete keeps",
+							expect.objectContaining({
+								table: `${db.table}_kept`,
+								reason: expect.stringContaining(`${db.table}_kept_plant on an operator class`),
+							}),
+						);
+					} finally {
+						await db.sql(`DROP INDEX IF EXISTS ${db.table}_kept_plant`);
+						await db.sql(`DROP OPERATOR CLASS IF EXISTS ${db.table}_kept_ops USING btree`);
+					}
+				},
+			);
+
+			// A server-side bound does not bound a client waiting for an answer: a reply lost after the server
+			// finished, or a stalled transport, would hold a start-up that is otherwise ready. The store's own
+			// bound ends that wait and runs without the record. PostgreSQL only: on SQLite a statement that never
+			// answers holds that database's one call queue, and on MySQL the client's connection, so the bound
+			// frees the start-up there and the write after it waits all the same.
+			it.skipIf(adapter !== "postgres")(
+				"starts without the record when the kept table's own statements never answer",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+					const started = performance.now();
+					const storage = await db.open({ wrap: client => stalling(client, KEPT_STATEMENT) });
+					const opened = performance.now() - started;
+
+					await storage.unlink(file);
+
+					expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+					expect(await keptHashes(db)).toEqual([]);
+					// The bound is 10 s; what this proves is that start-up ended on its own, not that it was quick.
+					expect(opened).toBeLessThan(30_000);
+				},
+				60_000,
+			);
+
+			// A lock another client holds on the kept table must not hang a start-up: each probe bounds its wait,
+			// and a timeout reads as "cannot write it".
+			it.skipIf(adapter !== "postgres")(
+				"starts, and deletes, while another client holds the kept table locked",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+					const holder = new SQL(db.dsn);
+					const locked = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const held = holder.transaction(async transaction => {
+						await transaction.unsafe(`LOCK TABLE ${db.table}_kept IN ACCESS EXCLUSIVE MODE`);
+						locked.resolve();
+						await release.promise;
+					});
+					held.catch((err: unknown) => locked.reject(err));
+					try {
+						await locked.promise;
+						const started = performance.now();
+						const storage = await db.open({ createTable: false });
+						const opened = performance.now() - started;
+						await storage.unlink(file);
+						expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+						// The probe's own `lock_timeout` ends the wait, well inside the whole start-up's 10 s bound:
+						// without it the store would hold the lock's full wait and only the outer bound would free it.
+						expect(opened).toBeLessThan(8_000);
+					} finally {
+						release.resolve();
+						await held.catch(() => undefined);
+						await holder.end();
+					}
+					expect(await keptHashes(db)).toEqual([]);
+				},
+				30_000,
+			);
+
+			// The kept open is optional, so it must not hold a connection the rest of the store needs past its own
+			// bound. On MySQL and MariaDB the kept table's statements wait on a METADATA lock, whose wait is
+			// `lock_wait_timeout` (a day on MariaDB and a year on MySQL by default), not `innodb_lock_wait_timeout`
+			// — measured: with the lock held, the store's probe shows as `Waiting for table metadata lock` and the
+			// reserved connection's 2 s `lock_wait_timeout` is what ends it. On a pooled connection, at a pool of
+			// one, the open's 10 s cutoff released the step while its statement kept the only connection, and
+			// everything after queued behind it for that whole wait. The open now runs on a connection of its own,
+			// bounded there and closed when it ends, so at one connection the store opens and deletes with the
+			// table locked.
+			it.skipIf(adapter !== "mysql")(
+				"opens and deletes at a one-connection pool while another client holds the kept table locked",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+					const holder = new SQL(db.dsn);
+					const held = await holder.reserve();
+					const client = new SQL({ url: db.dsn, max: 1 });
+					try {
+						await held.unsafe(`LOCK TABLES ${db.table}_kept WRITE`);
+						const started = performance.now();
+						const storage = await SqlSessionStorage.create({
+							client,
+							table: db.table,
+							leaseTable: db.leaseTable,
+							createTable: false,
+							claims: false,
+						});
+						await storage.refresh();
+						const opened = performance.now() - started;
+						await storage.unlink(file);
+						// Inside the open's own 10 s bound: the reserved connection's 2 s `lock_wait_timeout` ends the
+						// wait, and the one pooled connection is free for the delete. Measured on MariaDB 11.8: the
+						// open takes about 2.1 s here and the delete 0.6 s, where the pooled shape waits on the
+						// server's `lock_wait_timeout` and never returns.
+						expect(opened).toBeLessThan(10_000);
+						// Only the blob table, which this lock does not hold. A read of `<table>_kept` would wait on
+						// the same metadata lock as the store's probe did, so the case would measure itself.
+						expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+					} finally {
+						await held.unsafe("UNLOCK TABLES").catch(() => undefined);
+						held.release();
+						await holder.end();
+						await client.end();
+					}
+					// The lock is gone, so the kept table can be read: the open recorded nothing, since its probe
+					// could not write the table.
+					expect(await keptHashes(db)).toEqual([]);
+				},
+				60_000,
+			);
+
+			// The record's insert ends `ON CONFLICT (sha256) DO NOTHING`, whose conflict check reads the table, so
+			// it needs SELECT as well as INSERT on PostgreSQL. The probe carries that same clause, so a login
+			// without SELECT is found at start-up and the warning names what the statement needs, rather than the
+			// delete meeting it.
+			it.skipIf(adapter !== "postgres")(
+				"records nothing where the login may insert into the kept table but not read it",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+					const role = `kept_writer_${process.pid}`;
+					const others =
+						`${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ` +
+						`${db.table}_ids, ${db.leaseTable}`;
+					await db.sql(`CREATE ROLE ${role} LOGIN`);
+					const client = new SQL(Object.assign(new URL(db.dsn), { username: role }).toString());
+					const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+					try {
+						await db.sql(`GRANT USAGE ON SCHEMA public TO ${role}`);
+						await db.sql(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${others} TO ${role}`);
+						await db.sql(`GRANT INSERT, DELETE ON ${db.table}_kept TO ${role}`);
+						const storage = await SqlSessionStorage.create({
+							client,
+							table: db.table,
+							createTable: false,
+							claims: false,
+						});
+						await storage.refresh();
+						await storage.unlink(file);
+						expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+						expect(await keptHashes(db)).toEqual([]);
+						expect(warn).toHaveBeenCalledWith(
+							"SqlSessionStorage records no blobs a delete keeps",
+							expect.objectContaining({
+								table: `${db.table}_kept`,
+								reason: expect.stringContaining("cannot INSERT or SELECT on it"),
+							}),
+						);
+						// With SELECT as well, the same store's next delete records.
+						await db.sql(`GRANT SELECT ON ${db.table}_kept TO ${role}`);
+						const granted = await SqlSessionStorage.create({
+							client,
+							table: db.table,
+							createTable: false,
+							claims: false,
+						});
+						await granted.refresh();
+						await granted.unlink(await writeImageSession(db, granted, [imageBytes(43)]));
+						expect(await keptHashes(db)).toEqual([sha256(imageBytes(43))]);
+					} finally {
+						await client.end();
+						await db.sql(`REVOKE ALL ON ${others}, ${db.table}_kept FROM ${role}`);
+						await db.sql(`REVOKE ALL ON SCHEMA public FROM ${role}`);
+						await db.sql(`DROP ROLE IF EXISTS ${role}`);
+					}
+				},
+			);
+
+			it.skipIf(adapter !== "postgres")(
+				"keeps the blobs of a delete where the login may not write the kept table",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+					const role = `kept_reader_${process.pid}`;
+					const others =
+						`${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ` +
+						`${db.table}_ids, ${db.leaseTable}`;
+					await db.sql(`CREATE ROLE ${role} LOGIN`);
+					const queries: string[] = [];
+					const raw = new SQL(Object.assign(new URL(db.dsn), { username: role }).toString());
+					const client = recordingClient(raw, statement => {
+						queries.push(statement.sql);
+					});
+					try {
+						await db.sql(`GRANT USAGE ON SCHEMA public TO ${role}`);
+						await db.sql(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${others} TO ${role}`);
+						await db.sql(`GRANT SELECT ON ${db.table}_kept TO ${role}`);
+						const storage = await SqlSessionStorage.create({
+							client,
+							table: db.table,
+							createTable: false,
+							claims: false,
+						});
+						await storage.refresh();
+						queries.length = 0;
+						await storage.unlink(file);
+						expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+						expect(await referencesTo(db, IMAGE_HASH)).toEqual([]);
+						// Start-up proved the privileges the insert needs, so the delete sends no record.
+						expect(queries.filter(query => KEPT_INSERT.test(query))).toEqual([]);
+					} finally {
+						await raw.end();
+						await db.sql(`REVOKE ALL ON ${others}, ${db.table}_kept FROM ${role}`);
+						await db.sql(`REVOKE ALL ON SCHEMA public FROM ${role}`);
+						await db.sql(`DROP ROLE IF EXISTS ${role}`);
+					}
+				},
+			);
+
+			// MySQL and MariaDB insert the record with `ON DUPLICATE KEY UPDATE`, which needs UPDATE as well.
+			it.skipIf(adapter !== "mysql")(
+				"keeps the blobs of a delete where the login may not update the kept table",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
+					const user = `kept_now_${process.pid}`;
+					const secret = Bun.randomUUIDv7();
+					// For the host the server sees for this client: see sql-session-lease-fixture.ts.
+					const [seen] = (await db.sql("SELECT SUBSTRING_INDEX(USER(), '@', -1) AS host")) as Array<{
+						host: string;
+					}>;
+					const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
+					const others = [
+						db.table,
+						`${db.table}_parts`,
+						`${db.table}_blobs`,
+						`${db.table}_refs`,
+						`${db.table}_ids`,
+						db.leaseTable,
+					];
+					await db.sql(`CREATE USER ${account} IDENTIFIED BY '${secret}'`);
+					const dsn = new URL(db.dsn);
+					dsn.username = user;
+					dsn.password = secret;
+					const queries: string[] = [];
+					const raw = new SQL(dsn.toString());
+					const client = recordingClient(raw, statement => {
+						queries.push(statement.sql);
+					});
+					try {
+						for (const table of others) {
+							await db.sql(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${account}`);
+						}
+						await db.sql(`GRANT SELECT, INSERT, DELETE ON ${db.table}_kept TO ${account}`);
+						const storage = await SqlSessionStorage.create({
+							client,
+							table: db.table,
+							leaseTable: db.leaseTable,
+							createTable: false,
+							claims: false,
+						});
+						await storage.refresh();
+						queries.length = 0;
+						await storage.unlink(file);
+						expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+						expect(await referencesTo(db, IMAGE_HASH)).toEqual([]);
+						// Start-up proved the UPDATE the `ON DUPLICATE KEY UPDATE` needs, so the delete sends no record.
+						expect(queries.filter(query => KEPT_INSERT.test(query))).toEqual([]);
+					} finally {
+						await raw.end();
+						await db.sql(`DROP USER IF EXISTS ${account}`);
+					}
+				},
+			);
+
+			// The collection is `omp gc --blobs --apply`, which reads transcript content before it deletes. What it
+			// collects leaves no record behind, so the kept table stays a list of rows that are there.
+			it("drops the record of a kept blob when the sweep collects it", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open();
+				await storage.unlink(await writeImageSession(db, storage, [IMAGE_BYTES]));
+				expect(await keptHashes(db)).toEqual([IMAGE_HASH]);
+
+				expect(await storage.blobTier.sweep(new Set(), Date.now() + 60_000, true)).toEqual({
+					candidates: 1,
+					deleted: 1,
+					bytes: IMAGE_BYTES.byteLength,
+				});
 				expect(await blobHashes(db)).toEqual([]);
+				expect(await keptHashes(db)).toEqual([]);
 			});
 
 			it("sweeps, for omp gc, the rows no session names, after dropping the references of sessions that are gone", async () => {
@@ -691,7 +1435,7 @@ describe("session blobs in the SQL session storage", () => {
 				expect(refs).toEqual([sha256(referenced)]);
 			});
 
-			it("stores a blob larger than one row takes in parts, gives it back whole, and deletes the parts with it", async () => {
+			it("stores a blob larger than one row takes in parts, gives it back whole, and keeps the parts with it", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const big = imageBytes(5, 200 * 1024);
 				const limit = { maxBlobBytes: 64 * 1024 };
@@ -706,7 +1450,9 @@ describe("session blobs in the SQL session storage", () => {
 				expect(imagesOf(resumed)).toEqual([big.toString("base64")]);
 				await resumed.close();
 				await storage.unlink(file);
-				expect(await blobHashes(db)).toEqual([]);
+				// The whole closure is kept and recorded: a parent without its parts is a row no read can use.
+				expect(await keptHashes(db)).toEqual(await blobHashes(db));
+				expect(await blobHashes(db)).toHaveLength(5);
 			});
 
 			it("never stores local bytes that do not hash to their key, and rewrites a wrong row from the right bytes only", async () => {
@@ -1263,9 +2009,10 @@ describe("session blobs in the SQL session storage", () => {
 						}
 						await Promise.all([flushing, removing]);
 						// On PostgreSQL the append statement locks the blob's row and inserts the reference together: a
-						// write paused before it holds no blob row, so the remover takes the blob, and the write lands it
-						// again (a new row) and runs its statement once more.
-						const landsAgain = adapter === "postgres" && when === "before";
+						// write paused before it holds no blob row, so the remover does not wait for it. The remover keeps
+						// that row instead of deleting it (see #keepOrphans), so the write finds it where it left it: it
+						// lands no new row and runs its statement once, where before the guard it did both twice.
+						const removerFirst = adapter === "postgres" && when === "before";
 						expect({
 							first,
 							blobs: await blobHashes(db),
@@ -1273,10 +2020,10 @@ describe("session blobs in the SQL session storage", () => {
 							referenceInserts: queries.filter(query => REF_INSERT.test(query)).length,
 							removerReferenceDeletes: removerQueries.filter(query => REF_DELETE.test(query)).length,
 						}).toEqual({
-							first: landsAgain ? "removed" : "waiting for the write",
+							first: removerFirst ? "removed" : "waiting for the write",
 							blobs: [IMAGE_HASH],
-							landedAgain: landsAgain,
-							referenceInserts: landsAgain ? 2 : 1,
+							landedAgain: false,
+							referenceInserts: 1,
 							removerReferenceDeletes: 1,
 						});
 						expect((await db.row(manager.getSessionFile() ?? ""))?.content ?? "").toContain(IMAGE_HASH);
@@ -1287,11 +2034,12 @@ describe("session blobs in the SQL session storage", () => {
 
 			// Two deletes, at once, of two sessions that name one blob. The first is paused before it locks the
 			// blob's row; the second then runs whole. Each locks the blob's row before it deletes a reference or
-			// looks for a remaining one, so the second takes the row, drops its own reference, sees the first's, keeps
-			// the row and commits, and the first then drops its reference and the row. Out of that order (a
-			// delete's references deleted before its blob locks), on MySQL and MariaDB the first holds its deleted
-			// reference's index entry, the second's look for a remaining reference waits on it while holding the
-			// blob's row, and the first then waits for that row: a deadlock.
+			// looks for a remaining one, so the second takes the row (sees the first's reference, keeps the row) and
+			// commits, and the first then drops its own reference. The row is kept since neither delete would collect
+			// it; what this measures is the ordering under the same lock. Out of that order (a delete's references
+			// deleted before its blob locks), on MySQL and MariaDB the first holds its deleted reference's index
+			// entry, the second's look for a remaining reference waits on it while holding the blob's row, and the
+			// first then waits for that row: a deadlock.
 			it.skipIf(adapter === "sqlite")(
 				"deletes at once two sessions that name one blob, with no deadlock or retry",
 				async () => {
@@ -1331,7 +2079,7 @@ describe("session blobs in the SQL session storage", () => {
 						paths: await db.paths(),
 						blobs: await blobHashes(db),
 						refs: await db.sql(`SELECT path FROM ${db.table}_refs`),
-					}).toEqual({ early: "deleted", deadlocks: [], paths: [], blobs: [], refs: [] });
+					}).toEqual({ early: "deleted", deadlocks: [], paths: [], blobs: [IMAGE_HASH], refs: [] });
 				},
 			);
 
@@ -1402,11 +2150,12 @@ describe("session blobs in the SQL session storage", () => {
 			// A full write that stops naming a blob: session P named T and is rewritten to name only U; session Q
 			// also names T, sorts just before P, and is deleted while P's write is paused after it deleted its
 			// references. The write read those references first and locked T's row too, so the delete waits for
-			// the write's commit and then takes T with its last reference. With U before T, the write's insert of
-			// (P, U) falls in the gap the delete's reference delete would lock (on MySQL and MariaDB, the
-			// deadlock of a write that locks only U's row); with U after T, the control, it does not.
+			// the write's commit and then finds T with no reference left: it keeps the row and records it (see
+			// #keepOrphans). With U before T, the write's insert of (P, U) falls in the gap the delete's reference
+			// delete would lock (on MySQL and MariaDB, the deadlock of a write that locks only U's row); with U after
+			// T, the control, it does not.
 			for (const order of ["before", "after"] as const) {
-				it(`drops, with no deadlock or retry, the row of a blob a full write stops naming, when a delete of another session naming it meets the write (U sorts ${order} T)`, async () => {
+				it(`keeps and records, with no deadlock or retry, the row of a blob a full write stops naming, when a delete of another session naming it meets the write (U sorts ${order} T)`, async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const removerQueries: string[] = [];
 					const storage = await db.open({
@@ -1474,13 +2223,14 @@ describe("session blobs in the SQL session storage", () => {
 						removerReferenceDeletes: removerQueries.filter(query => REF_DELETE.test(query)).length,
 					}).toEqual({
 						first: "waiting for the write",
-						blobs: [sha256(kept)],
+						blobs: [sha256(kept), sha256(dropped)].sort(),
 						created,
 						refs: [[p, sha256(kept)]],
 						writerReferenceDeletes: 1,
 						writerReferenceInserts: 1,
 						removerReferenceDeletes: 1,
 					});
+					expect(await keptHashes(db)).toEqual([sha256(dropped)]);
 				});
 			}
 
@@ -2474,7 +3224,9 @@ describe("session blobs in the SQL session storage", () => {
 				},
 			);
 
-			it("lands again, from this machine's blob store, a blob a delete took while a write naming it waited", async () => {
+			// A session delete takes no blob row any more (see #keepOrphans), so the row a write can find gone is
+			// one the operator's sweep took: `omp gc --blobs --apply`.
+			it("lands again, from this machine's blob store, a blob the sweep took while a write naming it waited", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				let gate: GatedClient | undefined;
 				const storage = await db.open({
@@ -2483,7 +3235,8 @@ describe("session blobs in the SQL session storage", () => {
 						return gate.client;
 					},
 				});
-				const deleted = await writeImageSession(db, storage, [IMAGE_BYTES]);
+				// A session that named the image and went: its reference rows went with it, and the row was kept.
+				await storage.unlink(await writeImageSession(db, storage, [IMAGE_BYTES]));
 				const writer = await db.open();
 				const manager = SessionManager.create(db.dir.join("project"), db.dir.join("sessions"), writer);
 				manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
@@ -2493,15 +3246,15 @@ describe("session blobs in the SQL session storage", () => {
 				await writer.blobTier.sizes([IMAGE_HASH]);
 
 				gate?.close();
-				const deleting = storage.unlink(deleted);
+				const deleting = storage.blobTier.sweep(new Set(), Date.now() + 60_000, true);
 				let flushing: Promise<void> | undefined;
 				try {
-					// The delete took the row and has not committed.
+					// The sweep took the row and has not committed.
 					const held = await Promise.race([gate?.paused().then(() => true), deleting.then(() => false)]);
 					expect(held).toBe(true);
 					manager.appendMessage(imageTurn("the same image"));
 					flushing = manager.flush();
-					// A real wait: the write must reach its lock on the row before the delete commits.
+					// A real wait: the write must reach its lock on the row before the sweep commits.
 					await Bun.sleep(500);
 				} finally {
 					gate?.open();
