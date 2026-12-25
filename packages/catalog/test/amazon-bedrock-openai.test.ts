@@ -18,7 +18,9 @@ test("seeds a usable Responses roster but does not bundle account-scoped discove
 	const defaultId = DEFAULT_MODEL_PER_PROVIDER[mantle];
 	expect(seeds.map(model => model.id)).toContain(defaultId);
 	for (const model of seeds) expect(model).toMatchObject({ provider: mantle, api: "openai-responses", baseUrl });
-	expect(PROVIDER_DESCRIPTORS.find(descriptor => descriptor.providerId === mantle)?.catalogDiscovery).toBeUndefined();
+	const descriptor = PROVIDER_DESCRIPTORS.find(descriptor => descriptor.providerId === mantle);
+	expect(descriptor).toMatchObject({ dynamicModelsAuthoritative: true });
+	expect(descriptor?.catalogDiscovery).toBeUndefined();
 });
 
 test("uses the regional account roster instead of keeping inaccessible bundled models", async () => {
@@ -35,6 +37,7 @@ test("uses the regional account roster instead of keeping inaccessible bundled m
 	const { models, stale } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
 	expect(stale).toBe(false);
 	expect(requests).toEqual(["https://bedrock-mantle.eu-west-2.api.aws/v1/models"]);
+	expect(await options.fetchDynamicModels?.()).toHaveLength(2);
 	expect(models.map(model => model.id).sort()).toEqual([luna, preview]);
 	expect(models.find(model => model.id === luna)).toMatchObject({
 		api: "openai-responses",
