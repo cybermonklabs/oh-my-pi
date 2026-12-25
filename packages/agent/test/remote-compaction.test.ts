@@ -3215,7 +3215,12 @@ describe("Amazon Bedrock OpenAI routes", () => {
 		const { fetch, requests } = recordFetch();
 
 		await withEnv(
-			{ PI_PROXY_COMPACTION_PROXY_TEST: "http://proxy.example.test:8080" },
+			{
+				PI_PROXY_COMPACTION_PROXY_TEST: "http://proxy.example.test:8080",
+				// A machine that reaches AWS directly names its hosts in NO_PROXY, which wins over any proxy.
+				NO_PROXY: undefined,
+				no_proxy: undefined,
+			},
 			() => compactBothProtocols(model, "test-key", fetch),
 			__resetProxyCache,
 		);

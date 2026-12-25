@@ -7901,7 +7901,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
 					getToolContext: toolCall => toolContextStore.getContext(toolCall),
-					streamFn: primaryStreamFn,
+					streamFn: (streamModel, context, streamOptions) =>
+						primaryStreamFn(streamModel, context, {
+							...streamOptions,
+							beforeDispatch: session.confirmedDurabilityHold(
+								streamOptions?.signal,
+								streamOptions?.beforeDispatch,
+							),
+						}),
 					transformToolCallArguments,
 					prepareToolExecutionArguments,
 					transformToolResult,

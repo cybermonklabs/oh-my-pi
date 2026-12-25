@@ -14,7 +14,7 @@ import { pathToFileURL } from "node:url";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionDurabilityUnsupportedError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	isSessionStoreOutage,
@@ -218,6 +218,35 @@ describe("resolveSessionStorage", () => {
 		expect((await SessionManager.list("/cwd", "/sessions/proj")).map(session => session.path)).toEqual([file]);
 		expect(new FileSessionStorage().existsSync(file)).toBe(false);
 	});
+
+	it.each([
+		{ claim: "undefined", confirms: false },
+		{ claim: "false", confirms: true },
+	])(
+		"confirms rows on a module's store only if it says a confirmed write lasts (volatile: $claim)",
+		async ({ claim, confirms }) => {
+			const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "durability.mjs");
+			await Bun.write(
+				modulePath,
+				`
+			export default ({ MemorySessionStorage }) => new (class extends MemorySessionStorage {
+				volatile = ${claim};
+				async syncDurable() {}
+			})();
+		`,
+			);
+			const storage = await resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+			});
+			const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+			expect(manager.confirmsRows).toBe(confirms);
+			const confirmed = manager.appendEntryConfirmed(manager.getJournalBinding(), "effect");
+			if (confirms) expect((await confirmed).entryId).toBe(manager.getEntries().at(-1)!.id);
+			else await expect(confirmed).rejects.toBeInstanceOf(SessionDurabilityUnsupportedError);
+			await manager.close();
+		},
+	);
 
 	it("refuses a provider without an environment module path rather than falling back to files", async () => {
 		const error = await rejection(

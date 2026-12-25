@@ -19,6 +19,7 @@ import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { syncDirectory } from "../utils/atomic-file";
 import type { SessionBlobTier } from "./blob-store";
 import type {
 	SessionStorageChunk,
@@ -784,6 +785,21 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 }
 
 export interface SessionStorage {
+	/**
+	 * Whether a write the store has confirmed can still be lost: `true` when it lives in this process's memory only, or
+	 * its server answers before it has persisted the write. Its sessions run either way. A row of theirs is durable only
+	 * where this is `false`: a store that says nothing, as one from a module can, gives no proof.
+	 */
+	readonly volatile?: boolean;
+	/** Non-secret kind label for user-facing notices (e.g. "session file", "SQL session store"). */
+	readonly storeLabel?: string;
+	/**
+	 * Resolve once what `path` holds survives a power loss: file storage syncs the file and the directory that
+	 * publishes it. A {@link defersSyncPublish} backend omits it, since {@link confirmWrites} already waits for the
+	 * store's commit. Sessions on a persistent store with neither run as usual, and `SessionManager` refuses to confirm
+	 * a row of theirs.
+	 */
+	syncDurable?(path: string): Promise<void>;
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
 	/**
@@ -2274,6 +2290,20 @@ async function* readFileWindow(path: string, fromByte: number, limit: number): A
 
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
+	readonly storeLabel = "session file";
+	readonly volatile: boolean = false;
+
+	async syncDurable(fpath: string): Promise<void> {
+		const target = await fsp.realpath(fpath);
+		// Windows syncs only through a writable handle.
+		const file = await fsp.open(target, "r+");
+		try {
+			await file.sync();
+		} finally {
+			await file.close();
+		}
+		await syncDirectory(path.dirname(target));
+	}
 
 	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
@@ -3750,6 +3780,9 @@ function memoryFileNotFound(path: string): FsError {
 }
 
 export class MemorySessionStorage implements SessionStorage {
+	/** Nothing here outlives the process. */
+	readonly volatile = true;
+
 	// Each path keeps appended string chunks plus cumulative UTF-8 byte offsets.
 	// Full reads materialize the chunks into one string chunk, so repeated reads
 	// do not re-join stale history. Later appends still stay O(1) by pushing

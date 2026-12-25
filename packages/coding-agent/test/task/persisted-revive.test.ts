@@ -173,6 +173,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 	const trackedReplies: Promise<void>[] = [];
 	const session = {
 		...createSessionDefaults(),
+		sessionManager: SessionManager.inMemory(),
 		getAgentId: () => "persisted-restricted",
 		setActiveToolsByName: async (names: string[]) => {
 			activeToolNames.push(names);

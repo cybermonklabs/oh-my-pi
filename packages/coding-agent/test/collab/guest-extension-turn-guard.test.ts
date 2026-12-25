@@ -21,9 +21,9 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, type ConfirmedMessageOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -45,25 +45,16 @@ describe("collab guest extension turn guard", () => {
 		tempDir.removeSync();
 	});
 
-	it("refuses extension-initiated turns triggered by a mirrored agent_end, and allows them after leaving", async () => {
+	/** A guest's session with one extension, whose actions the interactive host binds. */
+	async function joinAsGuest(
+		sessionManager: SessionManager,
+		register: (pi: ExtensionAPI) => void,
+		respond: () => Promise<void> = async () => {},
+	) {
 		const modelRegistry = new ModelRegistry(authStorage);
-		const sessionManager = SessionManager.inMemory(tempDir.path());
 		const runtime = new ExtensionRuntime();
-
-		// One-shot reaction per mirrored settle: the extension's own local turn
-		// (after leaving) emits an agent_end too and must not re-trigger.
-		let onAgentEnd: ((pi: ExtensionAPI) => void) | undefined;
-		let handled = Promise.withResolvers<void>();
 		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("agent_end", () => {
-					const react = onAgentEnd;
-					onAgentEnd = undefined;
-					if (!react) return;
-					react(pi);
-					handled.resolve();
-				});
-			},
+			register,
 			tempDir.path(),
 			new EventBus(),
 			runtime,
@@ -71,7 +62,14 @@ describe("collab guest extension turn guard", () => {
 		);
 		const runner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
 
-		const mock = createMockModel({ provider: "openai", id: "gpt-test", handler: () => ({ content: ["ok"] }) });
+		const mock = createMockModel({
+			provider: "openai",
+			id: "gpt-test",
+			handler: async () => {
+				await respond();
+				return { content: ["ok"] };
+			},
+		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
@@ -103,6 +101,26 @@ describe("collab guest extension turn guard", () => {
 			setToolUIContext: () => {},
 		} as unknown as InteractiveModeContext;
 		await new ExtensionUiController(ctx).initHooksAndCustomTools();
+		return { agentSession, runner, ctx, mock, statuses, errors };
+	}
+
+	it("refuses extension-initiated turns triggered by a mirrored agent_end, and allows them after leaving", async () => {
+		// One-shot reaction per mirrored settle: the extension's own local turn
+		// (after leaving) emits an agent_end too and must not re-trigger.
+		let onAgentEnd: ((pi: ExtensionAPI) => void) | undefined;
+		let handled = Promise.withResolvers<void>();
+		const { agentSession, runner, ctx, mock, statuses, errors } = await joinAsGuest(
+			SessionManager.inMemory(tempDir.path()),
+			pi => {
+				pi.on("agent_end", () => {
+					const react = onAgentEnd;
+					onAgentEnd = undefined;
+					if (!react) return;
+					react(pi);
+					handled.resolve();
+				});
+			},
+		);
 
 		const mirror = new GuestLifecycleEmitter();
 		const mirrorHostRun = async (): Promise<void> => {
@@ -149,5 +167,76 @@ describe("collab guest extension turn guard", () => {
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(mock.calls[0].context.messages)).toContain("EXECUTE_PLAN");
 		expect(errors).toEqual([]);
+	});
+
+	it("starts no turn for a confirmed card whose options ask for one after the send", async () => {
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		let api: ExtensionAPI | undefined;
+		const { agentSession, mock, errors } = await joinAsGuest(sessionManager, pi => {
+			api = pi;
+		});
+		if (!api?.sendMessageConfirmed) throw new Error("Expected the host to wire sendMessageConfirmed");
+		const options: ConfirmedMessageOptions = { binding: sessionManager.getJournalBinding() };
+		const receipt = api.sendMessageConfirmed({ customType: "card", content: "CARD", display: false }, options);
+		Object.assign(options, { triggerTurn: true });
+		await receipt.durable;
+		await agentSession.waitForAdmittedSubmissions();
+		await agentSession.waitForIdle();
+
+		expect(mock.calls).toHaveLength(0);
+		expect(JSON.stringify(agentSession.messages)).toContain("CARD");
+		expect(errors).toEqual([]);
+	});
+
+	it("takes a guest's confirmed row that is kept out of context, whatever its options ask", async () => {
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		let api: ExtensionAPI | undefined;
+		const { agentSession, mock, statuses, errors } = await joinAsGuest(sessionManager, pi => {
+			api = pi;
+		});
+		if (!api?.sendMessageConfirmed) throw new Error("Expected the host to wire sendMessageConfirmed");
+		const row = { customType: "card", content: "HIDDEN", display: false, excludeFromContext: true };
+		await api.sendMessageConfirmed(row, { binding: sessionManager.getJournalBinding(), triggerTurn: true }).durable;
+		await agentSession.waitForIdle();
+		expect(mock.calls).toHaveLength(0);
+		expect(statuses).toEqual([]);
+		expect(errors).toEqual([]);
+	});
+
+	it("shows no error for a confirmed card that Esc takes back, and one for a card it can no longer confirm", async () => {
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		let api: ExtensionAPI | undefined;
+		const requested = Promise.withResolvers<void>();
+		const answered = Promise.withResolvers<void>();
+		const { agentSession, ctx, errors } = await joinAsGuest(
+			sessionManager,
+			pi => {
+				api = pi;
+			},
+			() => {
+				requested.resolve();
+				return answered.promise;
+			},
+		);
+		Object.assign(ctx, { collabGuest: undefined });
+		authStorage.keys.setRuntime("openai", "test-key");
+		if (!api?.sendMessageConfirmed) throw new Error("Expected the host to wire sendMessageConfirmed");
+		const binding = sessionManager.getJournalBinding();
+		const running = agentSession.prompt("a turn that Esc ends");
+		await requested.promise;
+		const card = { customType: "card", content: "CARD", display: true };
+		const receipt = api.sendMessageConfirmed(card, { binding, deliverAs: "steer", triggerTurn: true });
+		await receipt.admitted;
+		const aborted = agentSession.abort({ reason: USER_INTERRUPT_LABEL });
+		answered.resolve();
+		await aborted;
+		await running;
+		await agentSession.waitForIdle();
+		await expect(receipt.durable).rejects.toThrow();
+		expect(errors).toEqual([]);
+
+		await agentSession.newSession();
+		await expect(api.sendMessageConfirmed(card, { binding }).durable).rejects.toThrow("no longer written here");
+		expect(errors).toHaveLength(1);
 	});
 });
