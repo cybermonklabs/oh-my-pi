@@ -36,6 +36,7 @@ const ISOLATED_DIR_ENV_KEYS = [
 	"PI_CODING_AGENT_DIR",
 	"OMP_CONFIG_DIR",
 	"PI_CONFIG_DIR",
+	"OMP_CONFIG_ROOT",
 ] as const;
 const ORIGINAL_DIR_ENV = new Map(ISOLATED_DIR_ENV_KEYS.map(key => [key, process.env[key] ?? Bun.env[key]]));
 const realConfigDir = path.join(REAL_HOMEDIR, getConfigDirName());
