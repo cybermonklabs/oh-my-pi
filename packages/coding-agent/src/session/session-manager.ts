@@ -83,6 +83,7 @@ import {
 } from "./cold-entry-policy";
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
+import type { Journal } from "./compaction-summary-entry";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -1225,6 +1226,8 @@ interface SessionManagerStateSnapshot {
 	entries: SessionEntry[];
 	storedLines: ReadonlyMap<string, StoredSessionLine>;
 	provenance: JournalProvenance;
+	/** The journal a compaction summary's link names ({@link SessionManager.getJournal}). */
+	journal: Journal;
 	provenanceWholeRevision: number;
 	provenancePatchRevision: number;
 	provenanceInvalid: boolean;
@@ -2395,6 +2398,8 @@ export class SessionManager {
 	 * across moves, rollbacks, same-journal reloads, and reclaims, and replaced for a new or unrelated journal.
 	 */
 	#journalProvenance: JournalProvenance = createJournalProvenance();
+	/** The journal this manager holds, for a compaction summary's link to its compaction ({@link getJournal}). */
+	#journal: Journal = {};
 	/** The shared cell's `wholeRevision` at which this manager's journal view was established or refreshed. */
 	#provenanceWholeRevision = 0;
 	/** The shared cell's `patchRevision` at which this manager's journal view was established or refreshed. */
@@ -3246,6 +3251,8 @@ export class SessionManager {
 		this.#sessionClaim?.release?.();
 		this.#sessionClaim = undefined;
 		this.#sessionFile = next;
+		// The parent's copy holds a copy of this transcript, which this manager goes on in.
+		this.#journal = { copiedFrom: this.#journal };
 		this.#heldAdoptionFile = undefined;
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: next };
 		// The parent's copy holds this transcript's durable bytes; the publish replaces them.
@@ -3881,6 +3888,8 @@ export class SessionManager {
 		if (recordLeft) this.#recordLeftSession(previousSessionId, from);
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		// The sibling is a fork of the journal left behind.
+		this.#journal = { copiedFrom: this.#journal };
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(
 			place?.dir ?? path.dirname(from),
@@ -5890,6 +5899,7 @@ export class SessionManager {
 		this.#history = undefined;
 		this.#historyLoad = undefined;
 		this.#resetJournalProvenance();
+		this.#journal = {};
 		this.#index.clear();
 		this.#resetColdCut(undefined, false);
 		this.#fileIsCurrent = false;
@@ -6313,6 +6323,7 @@ export class SessionManager {
 			entries: [...this.#entries],
 			storedLines: new Map(this.#storedLines),
 			provenance: cell,
+			journal: this.#journal,
 			provenanceWholeRevision,
 			provenancePatchRevision,
 			provenanceInvalid,
@@ -6409,6 +6420,7 @@ export class SessionManager {
 		this.#storedLines = new Map(snapshot.storedLines);
 		// Replace (never merge) provenance cell and per-entry provenance classes from the snapshot.
 		this.#journalProvenance = snapshot.provenance;
+		this.#journal = snapshot.journal;
 		this.#provenanceWholeRevision = snapshot.provenanceWholeRevision;
 		this.#provenancePatchRevision = snapshot.provenancePatchRevision;
 		this.#provenanceInvalid = snapshot.provenanceInvalid;
@@ -6716,10 +6728,12 @@ export class SessionManager {
 			wholeRevision: this.#journalProvenance.wholeRevision,
 			patchRevision: this.#journalProvenance.patchRevision,
 			quiescent: this.#journalProvenance.activeWholeWrites === 0 && this.#journalProvenance.activePatches === 0,
+			// Read with the cell: a write during the load can move this manager to a sibling, another journal.
+			journal: this.#journal,
 		};
 		const peerCellsBeforeRead = new Map<
 			string,
-			{ cell: JournalProvenance; wholeRevision: number; patchRevision: number; quiescent: boolean }
+			{ cell: JournalProvenance; wholeRevision: number; patchRevision: number; quiescent: boolean; journal: Journal }
 		>();
 		let resolvedSessionFile: string;
 		let loaded: LoadedTranscript | undefined;
@@ -6770,6 +6784,7 @@ export class SessionManager {
 						wholeRevision: peerCell.wholeRevision,
 						patchRevision: peerCell.patchRevision,
 						quiescent: peerCell.activeWholeWrites === 0 && peerCell.activePatches === 0,
+						journal: liveClone.#journal,
 					});
 				}
 			}
@@ -6927,10 +6942,15 @@ export class SessionManager {
 				cell.wholeRevision === retainedRead.wholeRevision &&
 				cell.patchRevision === retainedRead.patchRevision;
 			this.#resetJournalProvenance(cell, !quiescentAcrossRead);
+			// A reload of this journal keeps the identity it had before the load; one reclaimed from the clone it was
+			// handed to takes the clone's.
+			this.#journal = retainedRead.journal;
 		} else if (lateReclaimedClone) {
 			this.#resetJournalProvenance(lateReclaimedClone.#journalProvenance, true);
+			this.#journal = lateReclaimedClone.#journal;
 		} else {
 			this.#resetJournalProvenance();
+			this.#journal = {};
 		}
 		this.#adoptLoadedTranscript(header, loaded);
 		SessionManager.transcriptLoads[loaded.history ? "partial" : "full"]++;
@@ -8054,6 +8074,8 @@ export class SessionManager {
 		this.#artifactManagerSessionFile = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#resetJournalProvenance();
+		// The fork is another journal that holds the same entries under the same ids.
+		this.#journal = { copiedFrom: this.#journal };
 
 		await this.#rewriteAtomically();
 		this.#notifySessionFileChanged(oldSessionFile);
@@ -10009,6 +10031,17 @@ export class SessionManager {
 	}
 
 	/**
+	 * The journal this manager holds, which a compaction summary's link to its compaction names: kept through a move,
+	 * a rename and a reload of this journal, and shared with a clone it is handed to, and new for another one, even a
+	 * copy under the same header id. A copy this manager goes on in (a fork, a branch, a move off a file another
+	 * process writes, a subagent's transcript following its parent's copy) names the journal it was copied from
+	 * ({@link Journal.copiedFrom}).
+	 */
+	getJournal(): Journal {
+		return this.#journal;
+	}
+
+	/**
 	 * The order mark of the latest session this manager left, 0 before any: what
 	 * {@link getLeftSessions} counts from.
 	 */
@@ -11226,7 +11259,11 @@ export class SessionManager {
 		// the ones it leaves behind go cold once the context no longer holds them.
 		const boundary = this.#staleColdBoundary(options);
 		if (boundary) this.#applyColdBoundary(boundary, "hydrate");
-		const buildOptions = { resolveFrameData: (data: string) => this.resolveFrameData(data), ...options };
+		const buildOptions = {
+			resolveFrameData: (data: string) => this.resolveFrameData(data),
+			journal: this.getJournal(),
+			...options,
+		};
 		const context = options?.transcript
 			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 					...buildOptions,
@@ -11680,6 +11717,8 @@ export class SessionManager {
 		this.#hasTitleSlot = true;
 		this.#reindexEntries();
 		this.#resetJournalProvenance();
+		// The branch is another journal that holds entries of this one under the same ids.
+		this.#journal = { copiedFrom: this.#journal };
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
 		this.#forceFileCreation = this.#persist;

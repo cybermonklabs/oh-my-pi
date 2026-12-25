@@ -114,6 +114,14 @@ import {
 	resolveMethodSettings,
 	resolveSpeculationMethod,
 } from "./compaction-methods";
+import {
+	type CompactionSummaryLink,
+	compactionSummaryEntry,
+	copyCompactionSummaryEntry,
+	type Journal,
+	journalCopiedFrom,
+	setCompactionSummaryEntry,
+} from "./compaction-summary-entry";
 import type { EntryPatch } from "./entry-patches";
 import {
 	assistantTurnDelivered,
@@ -773,11 +781,25 @@ export class SessionMaintenance {
 	/** Each archive's text view for readers without image input, keyed by reader, model and text budget
 	 *  (`null`: the original already reads as text). */
 	readonly #withoutFramesViews = new WeakMap<CompactionEntry, Map<string, snapcompact.ArchiveView | null>>();
-	/** The compaction entry behind each archive summary message, once found. */
-	readonly #summaryEntries = new WeakMap<CompactionSummaryMessage, CompactionEntry>();
-	/** Whether each legendless archive summary message may replay reasoning ({@link #mayReplayThinking}), or the
-	 *  branch view on which no archive backed it. */
-	readonly #replaysThinking = new WeakMap<CompactionSummaryMessage, boolean | readonly SessionEntry[]>();
+	/** The compaction entry behind each archive summary message, once found, and the link it was found by. */
+	readonly #summaryEntries = new WeakMap<
+		CompactionSummaryMessage,
+		{ link: CompactionSummaryLink; entry: CompactionEntry }
+	>();
+	/** Whether each legendless archive summary message whose archive was found may replay reasoning
+	 *  ({@link #mayReplayThinking}), and the link the archive was found by. */
+	readonly #replaysThinking = new WeakMap<
+		CompactionSummaryMessage,
+		{ link: CompactionSummaryLink; replays: boolean }
+	>();
+	/** The link, branch array and body revision on which no archive backed each summary message
+	 *  ({@link #backingArchiveEntry}). The branch is held weakly: the manager owns the branch it reads, and a summary
+	 *  kept alive after the branch is left (the {@link #summaryScans} record of the array a reset empties in place
+	 *  holds it as `first`) must not keep that branch alive. */
+	readonly #archiveMisses = new WeakMap<
+		CompactionSummaryMessage,
+		{ link: CompactionSummaryLink; branch: WeakRef<readonly SessionEntry[]>; bodyRevision: number }
+	>();
 	/** Reader copies that read an archive as text in place of its frames. */
 	readonly #textCopies = new WeakSet<AgentMessage>();
 	/** Reader copies of archive summary messages keyed by the original message, then by {@link ArchiveReader.key},
@@ -788,10 +810,18 @@ export class SessionMaintenance {
 	>();
 	/** The original summary message behind each reader copy, restored for readers that read the original. */
 	readonly #originalSummaries = new WeakMap<AgentMessage, CompactionSummaryMessage>();
-	/** How far each live message list was scanned for summaries to swap, and for which kind of reader. */
+	/** The journal the live summaries were last moved to ({@link followJournalCopy}). */
+	#followedJournal: Journal | undefined;
+	/** The agent's message array once they were: one installed since (`replaceMessages` installs a new array; an
+	 *  append grows the same one) can hold summaries a context built before the follow linked to the old journal.
+	 *  Held weakly, so history a compaction replaced is not kept alive by this mark. */
+	#followedMessages: WeakRef<readonly AgentMessage[]> | undefined;
+	/** The copy each summary gave way to when the conversation followed a copy of its journal ({@link #copiedSummary}). */
+	readonly #copiedSummaries = new WeakMap<AgentMessage, CompactionSummaryMessage>();
+	/** How far each live message list was scanned for summaries to swap, for which kind of reader, in which journal. */
 	readonly #summaryScans = new WeakMap<
 		readonly AgentMessage[],
-		{ key: string; length: number; first: AgentMessage | undefined }
+		{ key: string; journal: Journal; length: number; first: AgentMessage | undefined }
 	>();
 	/**
 	 * Tool calls before the latest compaction boundary, kept across the prune and
@@ -891,12 +921,14 @@ export class SessionMaintenance {
 		return this.#host.agent.tokenizer;
 	}
 
-	/** Frame budget, blob resolution and reading model that rebuild a branch's context as the live session sends it. */
+	/** Frame budget, blob resolution, reading model and journal that rebuild a branch's context as the live session
+	 *  sends it. */
 	get #contextBuildOptions(): BuildSessionContextOptions {
 		return {
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model),
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
 			model: this.#model,
+			journal: this.#host.sessionManager.getJournal(),
 		};
 	}
 
@@ -3931,6 +3963,7 @@ export class SessionMaintenance {
 				if (message && message.role !== "assistant" && !isReplyLeftOut(message)) {
 					const marked: AgentMessage & ReplyLeftOutCarrier = { ...message };
 					markReplyLeftOut(marked);
+					copyCompactionSummaryEntry(marked, message);
 					this.#host.agent.replaceMessages(messages.with(index, marked));
 				}
 			}
@@ -5390,6 +5423,13 @@ export class SessionMaintenance {
 	async renderArchiveForModel(activeMessages?: AgentMessage[], isCurrent?: () => boolean): Promise<void> {
 		const model = this.#model;
 		if (!model) return;
+		this.followJournalCopy();
+		const journal = this.#host.sessionManager.getJournal();
+		// A run's own copy of the messages, taken before the journal was copied, follows the copy too; the scan below
+		// then reads it whole again, so the swapped summaries it held are swapped again from the copy's entries.
+		if (activeMessages && journal.copiedFrom && this.#summaryScans.get(activeMessages)?.journal !== journal) {
+			this.#followJournalCopyIn(activeMessages, journal);
+		}
 		const reader = archiveReader(model);
 		// The views a scan swapped in were fitted to this model's window (#viewWithoutFrames).
 		const scanKey = `${reader.key}|${model.provider}/${model.id}|${this.#archiveTextBudget(model)}`;
@@ -5399,7 +5439,7 @@ export class SessionMaintenance {
 		const scanned = lists.map(list => list.length);
 		const replacements = await this.#summaryReplacements(
 			model,
-			...lists.map(list => list.slice(this.#summaryScanStart(list, scanKey))),
+			...lists.map(list => list.slice(this.#summaryScanStart(list, scanKey, journal))),
 		);
 		if (isCurrent?.() === false) return;
 		if (replacements.size > 0) {
@@ -5420,15 +5460,17 @@ export class SessionMaintenance {
 			}
 		}
 		lists.forEach((list, index) => {
-			this.#summaryScans.set(list, { key: scanKey, length: scanned[index]!, first: list[0] });
+			this.#summaryScans.set(list, { key: scanKey, journal, length: scanned[index]!, first: list[0] });
 		});
 	}
 
-	/** Where a scan of `list` for summaries to swap starts: past the prefix already
-	 *  scanned for the same reader and budget, unless the list was cleared or refilled. */
-	#summaryScanStart(list: readonly AgentMessage[], scanKey: string): number {
+	/** Where a scan of `list` for summaries to swap starts: past the prefix already scanned for the same reader, budget
+	 *  and journal, unless the list was cleared or refilled. */
+	#summaryScanStart(list: readonly AgentMessage[], scanKey: string, journal: Journal): number {
 		const scan = this.#summaryScans.get(list);
-		return scan?.key === scanKey && scan.first === list[0] && scan.length <= list.length ? scan.length : 0;
+		return scan?.key === scanKey && scan.journal === journal && scan.first === list[0] && scan.length <= list.length
+			? scan.length
+			: 0;
 	}
 
 	/**
@@ -5465,24 +5507,113 @@ export class SessionMaintenance {
 	/**
 	 * Whether `message` may replay reasoning: its summary declares `¶think:` scopes, or the archive behind it
 	 * keeps them ({@link snapcompact.archiveIncludesThinking}). Decided once per message; a summary no archive
-	 * backs is looked up again only once the branch changes.
+	 * backs is looked up again only once the branch changes ({@link #backingArchiveEntry}). Archive blocks with no
+	 * archive found behind them (a copy that lost which compaction made it) may hold reasoning too.
 	 */
 	#mayReplayThinking(message: CompactionSummaryMessage): boolean {
 		if (snapcompact.summaryIncludesThinking(message.summary)) return true;
 		if (!mayHoldArchive(message)) return false;
+		const link = this.#journalLink(message);
 		const known = this.#replaysThinking.get(message);
-		if (typeof known === "boolean") return known;
-		const branch = this.#host.sessionManager.getBranchFromCut();
-		if (known === branch) return false;
-		const entry = this.#archiveEntry(message, branch);
+		if (known && known.link === link) return known.replays;
+		const entry = this.#backingArchiveEntry(message);
 		const archive = entry && snapcompact.getPreservedArchive(entry.preserveData);
-		if (!archive) {
-			this.#replaysThinking.set(message, branch);
-			return false;
-		}
+		if (!archive || !link) return message.blocks !== undefined || message.images !== undefined;
 		const replays = snapcompact.archiveIncludesThinking(message.summary, archive);
-		this.#replaysThinking.set(message, replays);
+		this.#replaysThinking.set(message, { link, replays });
 		return replays;
+	}
+
+	/**
+	 * The compaction `message` was made from, when it is in the journal this session holds
+	 * ({@link SessionManager.getJournal}). A link to another journal counts as none: a summary held from before a fork
+	 * names the parent, while the fork holds the entries under the same ids and can rewrite them.
+	 */
+	#journalLink(message: CompactionSummaryMessage): CompactionSummaryLink | undefined {
+		const link = compactionSummaryEntry(message);
+		return link?.journal === this.#host.sessionManager.getJournal() ? link : undefined;
+	}
+
+	/**
+	 * The compaction entry whose snapcompact archive `message` was built from, on the branch as far as the manager holds
+	 * it ({@link SessionManager.getLoadedBranch}). A miss holds while that array and `bodyRevision` do: the manager
+	 * replaces the array when the leaf leaves the branch, the history is read again, an insert does not extend the leaf
+	 * (a late usage entry) or a caller detaches it, each costing one more lookup, and bumps the revision when an entry
+	 * changes in place (a patch can add an archive). A session read from its newest compaction on reads the branch
+	 * from the cut first on every call, so the manager checks the model context's bound there each time.
+	 */
+	#backingArchiveEntry(message: CompactionSummaryMessage): CompactionEntry | undefined {
+		const manager = this.#host.sessionManager;
+		if (!manager.isHistoryLoaded()) manager.getBranchFromCut();
+		const link = this.#journalLink(message);
+		if (!link) return undefined;
+		const branch = manager.getLoadedBranch();
+		const bodyRevision = manager.bodyRevision;
+		const miss = this.#archiveMisses.get(message);
+		if (miss?.link === link && miss.branch.deref() === branch && miss.bodyRevision === bodyRevision) {
+			return undefined;
+		}
+		const entry = this.#archiveEntry(message, branch, link);
+		if (!entry) this.#archiveMisses.set(message, { link, branch: new WeakRef(branch), bodyRevision });
+		return entry;
+	}
+
+	/**
+	 * The conversation goes on in a copy of its journal (a fork, a branch, a move off a file another process writes, a
+	 * subagent transcript following its parent's copy), which holds the entries under the same ids: each live summary
+	 * made in a journal this one was copied from gives way to a new copy of its original, with its own blocks, linked
+	 * to this journal ({@link #copiedSummary}). An object held from before, the summary or a copy of it, keeps naming
+	 * the journal it came from, which reads as no link here. Runs when the conversation follows the copy, on every
+	 * persistence notice (a child-follow names no moved-off session), and before each model call
+	 * ({@link renderArchiveForModel}); it does its work again only when the journal or the agent's message array is
+	 * not the one it last followed in, so messages installed since (a switch whose context was built before the follow)
+	 * are moved too.
+	 */
+	followJournalCopy(): void {
+		const journal = this.#host.sessionManager.getJournal();
+		const agent = this.#host.agent;
+		if (journal === this.#followedJournal && agent.state.messages === this.#followedMessages?.deref()) return;
+		this.#followedJournal = journal;
+		if (journal.copiedFrom) {
+			const messages = agent.state.messages;
+			const moved = messages.map(message => this.#copiedSummary(message, journal) ?? message);
+			if (moved.some((message, index) => message !== messages[index])) agent.replaceMessages(moved);
+		}
+		this.#followedMessages = new WeakRef(agent.state.messages);
+	}
+
+	/** `list`, a run's own copy of the messages, with its summaries moved as the live ones are, in place. */
+	#followJournalCopyIn(list: AgentMessage[], journal: Journal): void {
+		let changed = false;
+		list.forEach((message, index) => {
+			const moved = this.#copiedSummary(message, journal);
+			if (!moved) return;
+			list[index] = moved;
+			changed = true;
+		});
+		if (changed) invalidateConvertToLlmArrayCache(list);
+	}
+
+	/**
+	 * The copy of `message`, a summary made in a journal `journal` was copied from, that names `journal`: its original's
+	 * content, its own marks, its own blocks array. One per summary, so the session's messages and a run's copy of them
+	 * get the same object; `undefined` for any other message.
+	 */
+	#copiedSummary(message: AgentMessage, journal: Journal): CompactionSummaryMessage | undefined {
+		if (message.role !== "compactionSummary") return undefined;
+		const known = this.#copiedSummaries.get(message);
+		if (known && compactionSummaryEntry(known)?.journal === journal) return known;
+		const original = this.#originalSummaries.get(message) ?? message;
+		const link = compactionSummaryEntry(original);
+		if (!link || !journalCopiedFrom(journal, link.journal)) return undefined;
+		const copy: CompactionSummaryMessage = { ...message, summary: original.summary };
+		if (original.blocks) copy.blocks = original.blocks.slice();
+		else delete copy.blocks;
+		if (original.images) copy.images = original.images.slice();
+		else delete copy.images;
+		setCompactionSummaryEntry(copy, { journal, entryId: link.entryId });
+		this.#copiedSummaries.set(message, copy);
+		return copy;
 	}
 
 	/**
@@ -5519,18 +5650,24 @@ export class SessionMaintenance {
 		return read ?? messages;
 	}
 
-	/** The compaction entry among `entries` whose snapcompact archive `message` was built from. */
-	#archiveEntry(message: CompactionSummaryMessage, entries: readonly SessionEntry[]): CompactionEntry | undefined {
+	/**
+	 * The compaction entry among `entries` that `message` was made from ({@link compactionSummaryEntry}), when the link
+	 * names this session's journal and the entry holds a snapcompact archive. The walk reads only ids, which a cold
+	 * entry keeps in memory; text and time would not do, since two compactions can share both.
+	 */
+	#archiveEntry(
+		message: CompactionSummaryMessage,
+		entries: readonly SessionEntry[],
+		link: CompactionSummaryLink | undefined = this.#journalLink(message),
+	): CompactionEntry | undefined {
+		if (!link) return undefined;
 		const cached = this.#summaryEntries.get(message);
-		if (cached) return cached;
-		const entry = entries.findLast(
-			(entry): entry is CompactionEntry =>
-				entry.type === "compaction" &&
-				entry.summary === message.summary &&
-				new Date(entry.timestamp).getTime() === message.timestamp &&
-				snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
-		);
-		if (entry) this.#summaryEntries.set(message, entry);
+		if (cached?.link === link) return cached.entry;
+		const entry = entries.findLast(entry => entry.id === link.entryId);
+		if (entry?.type !== "compaction" || snapcompact.getPreservedArchive(entry.preserveData) === undefined) {
+			return undefined;
+		}
+		this.#summaryEntries.set(message, { link, entry });
 		return entry;
 	}
 
@@ -5540,15 +5677,20 @@ export class SessionMaintenance {
 		model: Model,
 		reader: ArchiveReader,
 	): Promise<CompactionSummaryMessage> {
-		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchFromCut());
+		const entry = this.#backingArchiveEntry(message);
 		let view: snapcompact.ArchiveView | undefined;
 		if (entry) {
 			view = reader.withoutFrames
 				? this.#viewWithoutFrames(entry, reader, model)
 				: await this.#viewWithoutThinking(entry, model);
-		} else if (reader.excludeThinking && snapcompact.summaryIncludesThinking(message.summary)) {
-			// No archive behind it (e.g. archive text a summarizer folded into a plain
-			// summary): scrub the summary text itself and keep no blocks.
+		} else if (
+			reader.excludeThinking &&
+			(snapcompact.summaryIncludesThinking(message.summary) ||
+				message.blocks !== undefined ||
+				message.images !== undefined)
+		) {
+			// No archive found behind it (archive text a summarizer folded into a plain summary, or a copy that lost
+			// which compaction made it): scrub the summary text itself and keep no blocks, which may hold reasoning.
 			view = {
 				summary: snapcompact.textWithoutThinking(message.summary),
 				archive: { frames: [], totalChars: 0, truncatedChars: 0 },
@@ -5580,6 +5722,8 @@ export class SessionMaintenance {
 		};
 		cache.set(reader.key, { view, message: readerMessage });
 		this.#originalSummaries.set(readerMessage, message);
+		// A copy of it made later (a Retry that drops a turn it carries) still names the compaction.
+		copyCompactionSummaryEntry(readerMessage, message);
 		if (reader.withoutFrames) this.#textCopies.add(readerMessage);
 		return readerMessage;
 	}
@@ -5659,6 +5803,7 @@ export class SessionMaintenance {
 	 * render fails, the text-only form without frames is read instead.
 	 */
 	async #renderViewWithoutThinking(entry: CompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
+		const journal = this.#host.sessionManager.getJournal();
 		const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
 		const details = entry.details as Partial<snapcompact.CompactionDetails> | undefined;
 		// The stored variant, the original when it carries no reasoning, else the
@@ -5688,6 +5833,8 @@ export class SessionMaintenance {
 			});
 			return readableView();
 		}
+		// A session that took up another journal while the render ran holds another entry under this id.
+		if (this.#host.sessionManager.getJournal() !== journal) return view;
 		const preserveData = entry.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
 		try {

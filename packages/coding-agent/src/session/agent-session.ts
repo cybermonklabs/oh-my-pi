@@ -4701,11 +4701,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}),
 		);
 		// A move off a file another process writes copies the transcript into a sibling under a new id, which the
-		// conversation goes on in, as on every other copy.
+		// conversation goes on in, as on every other copy. A subagent transcript that follows its parent's copy names no
+		// moved-off id: its summaries follow the copy's journal here too, so a side request before the next model call
+		// reads them linked to it.
 		this.addDisposer(
 			this.sessionManager.onPersistenceNotice(notice => {
 				const from = this.sessionManager.movedOffSessionId(notice);
 				if (from) this.#followSessionCopy(from);
+				this.#maintenance.followJournalCopy();
 			}),
 		);
 		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed. The gate is
@@ -18449,6 +18452,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				forkResult = await this.sessionManager.fork();
 			} catch (error) {
 				this.#bash.finishSessionTransition(bashTransition, false);
+				// A fork whose file failed to publish has still taken up the copy's journal, which this conversation
+				// goes on in.
+				this.#maintenance.followJournalCopy();
 				throw error;
 			}
 			if (!forkResult) {
@@ -20962,10 +20968,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * (a whole-session fork, a fork or branch at an entry, a `/btw` branch, a move off a file another process writes):
 	 * every copy path follows it the same way. The records of a change the prompt withholds follow it
 	 * ({@link SessionTools.followTranscriptCopy}), and, where `imageDrops` holds the image drops the session
-	 * recorded before a copy of part of it, those of the conversations the copy holds ({@link carryImageDrops}).
+	 * recorded before a copy of part of it, those of the conversations the copy holds ({@link carryImageDrops}). The
+	 * conversation's compaction summaries are linked to the copy's journal ({@link SessionMaintenance.followJournalCopy}).
 	 */
 	#followSessionCopy(fromSessionId: string, imageDrops?: ReadonlyMap<string, RecordedImageDrop>): void {
 		this.#tools.followTranscriptCopy(fromSessionId);
+		this.#maintenance.followJournalCopy();
 		if (imageDrops && imageDrops.size > 0) {
 			const messages = this.#providerBoundary.buildDisplaySessionContext(this.model).messages;
 			carryImageDrops(this.sessionManager, imageDrops, convertToLlm(messages));

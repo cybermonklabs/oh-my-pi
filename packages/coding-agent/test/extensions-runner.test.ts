@@ -1170,6 +1170,30 @@ describe("ExtensionRunner", () => {
 			expect(isPerCallContextMessage(copied)).toBe(false);
 		});
 
+		// A rebuilt compaction summary knows the compaction it was made from beside it, not on it, so a handler's
+		// structured copy of it, which keeps none of the message's own tags, still compares equal.
+		it("keeps a handler's structured copy of a rebuilt compaction summary in the cached prefix", async () => {
+			fs.writeFileSync(
+				path.join(extensionsDir, "context-structured-copy.ts"),
+				`export default pi => pi.on("context", event => ({ messages: event.messages.map(message => structuredClone(message)) }));`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const keptId = sessionManager.appendMessage({ role: "user", content: "kept turn", timestamp: 1 });
+			sessionManager.appendCompaction("Earlier work.", undefined, keptId, 100);
+			const history = sessionManager.buildSessionContext().messages;
+			expect(history.map(message => message.role)).toEqual(["compactionSummary", "user"]);
+
+			const projected = await runner.emitContext(history);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+		});
+
 		const readToolResult = (details: unknown): ToolResultMessage => ({
 			role: "toolResult",
 			toolCallId: "call-1",
