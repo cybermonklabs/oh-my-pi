@@ -1664,6 +1664,8 @@ describe("ACP agent", () => {
 		await child.ensureOnDisk();
 		await child.flush();
 		await child.close();
+		// The restart: no manager here still writes the stored session, so its load is not a second writer.
+		await stored.sessionManager.close();
 
 		try {
 			await loadSession(harness, stored.sessionId);
