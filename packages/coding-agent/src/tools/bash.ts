@@ -49,7 +49,7 @@ import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
-import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
+import { BASH_SESSION_ENV, bashSessionTag, beginSessionRun } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { InternalUrlRouter } from "../internal-urls";
@@ -2009,15 +2009,22 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			ran.cwd === undefined
 				? details
 				: { ...details, cwd: ran.cwd, ...(ran.cdSeparator ? { cdSeparator: ran.cdSeparator } : {}) };
-		const result = await this.#execute(
-			toolCallId,
-			input,
-			ran,
-			signal,
-			onUpdate && (update => onUpdate({ ...update, details: stamp(update.details) })),
-			ctx,
-		);
-		return { ...result, details: stamp(result.details) };
+		// A call can start a process under the session's tag on any of its paths (a shell run, a pty, a
+		// service), so it counts as a session run in flight for its whole length (session-processes.ts).
+		const callEnded = beginSessionRun();
+		try {
+			const result = await this.#execute(
+				toolCallId,
+				input,
+				ran,
+				signal,
+				onUpdate && (update => onUpdate({ ...update, details: stamp(update.details) })),
+				ctx,
+			);
+			return { ...result, details: stamp(result.details) };
+		} finally {
+			callEnded();
+		}
 	}
 
 	async #execute(

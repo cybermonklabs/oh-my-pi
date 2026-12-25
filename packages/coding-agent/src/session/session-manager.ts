@@ -36,6 +36,7 @@ import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { noteMintedSessionId } from "../exec/session-processes";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { isSettingsInitialized, Settings } from "../config/settings";
@@ -293,7 +294,7 @@ type StoredTranscriptState =
 
 /** A fresh session id. */
 export function mintSessionId(): string {
-	return Bun.randomUUIDv7();
+	return noteMintedSessionId(Bun.randomUUIDv7());
 }
 
 /**
