@@ -14,6 +14,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { SessionStorage } from "../session/session-storage";
+import { mintSessionInstanceId } from "../session/session-instance";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
 
@@ -114,6 +115,34 @@ export interface AgentRef {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones (launch is {@link createdAt}). */
 	lifecycle?: AgentRunLifecycle;
+	/**
+	 * Session-instance id of the endpoint this record names (see `session/session-instance.ts`): the live
+	 * session's while one is attached, and the parked endpoint's after it detaches, which a revive of this
+	 * exact record hands to the session it builds. Read it through {@link refInstanceId}. Absent only on a
+	 * ref no registry minted.
+	 */
+	instanceId?: string;
+}
+
+/**
+ * On a ref copied across threads (a worker's snapshot of main's record): the instance `refInstanceId` computed on
+ * main when that copy was taken, in the same call as the lookup that returned it. See {@link refInstanceId}.
+ */
+export const kCapturedInstance = Symbol("agent-registry.captured-instance");
+
+/**
+ * The session-instance id `ref` names now: its live session's, else the one the record keeps. A killed
+ * record names its own id, not its session's, whose endpoint the kill retired. A snapshot copied from another
+ * thread names the instance captured with it ({@link kCapturedInstance}): reading its live session handle would be
+ * a second call to the session's home thread, after the lookup, and could see a later conversation.
+ */
+export function refInstanceId(ref: AgentRef | undefined): string | undefined {
+	if (ref && kCapturedInstance in ref) {
+		const captured = ref[kCapturedInstance];
+		return typeof captured === "string" ? captured : undefined;
+	}
+	if (ref?.status === "aborted") return ref.instanceId;
+	return ref?.session?.instanceId ?? ref?.instanceId;
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
@@ -343,6 +372,11 @@ export interface RegisterInput {
 	 * from a `registered` listener) writes its tombstone where the transcript is.
 	 */
 	storage?: SessionStorage;
+	/**
+	 * Session-instance id of the endpoint the new record names: the one minted for the session being
+	 * built for it. Omitted, the live session's, else a new one.
+	 */
+	instanceId?: string;
 }
 
 /** Public surface of the process-global agent registry, implemented locally on main and by a proxy in workers. */
@@ -486,6 +520,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.activity = input.activity;
 		ref.history = historyAsKept(input.history, ref);
 		ref.lifecycle = input.lifecycle;
+		ref.instanceId = input.instanceId ?? input.session?.instanceId ?? mintSessionInstanceId();
 		// Before the ref is published. Test doubles and remote proxies may carry no session manager.
 		recordRefSessionStorage(ref, input.session?.sessionManager?.getStorage?.() ?? input.storage);
 		this.#refs.set(ref.id, ref);
@@ -549,6 +584,8 @@ export class AgentRegistry implements AgentRegistryApi {
 				createdAt: current.createdAt,
 				history: current.history,
 				storage: refSessionStorage(current),
+				// Reopening this exact record is a deliberate revival of its endpoint, as a revive of a parked one is.
+				instanceId: current.instanceId,
 			},
 			agentAncestors(this, current),
 		);
@@ -599,6 +636,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (ref.status === status) return true;
 		const leftRunning = ref.status === "running";
 		ref.status = status;
+		// A kill retires the endpoint: a send addressed to it before the kill reaches nothing, while the killed
+		// record gets an id of its own, which `reopen` hands on when a send revives this exact record.
+		if (status === "aborted") ref.instanceId = mintSessionInstanceId();
 		// Activity describes current work; it is meaningless once the agent
 		// leaves `running`, so drop it to avoid showing stale work in rosters.
 		if (status !== "running") ref.activity = undefined;
@@ -733,6 +773,8 @@ export class AgentRegistry implements AgentRegistryApi {
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = session;
+		// A test double or a mirror that has not heard from its home yet keeps the record's id.
+		ref.instanceId = session.instanceId ?? ref.instanceId;
 		recordRefSessionStorage(ref, session.sessionManager?.getStorage?.());
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
@@ -748,6 +790,8 @@ export class AgentRegistry implements AgentRegistryApi {
 	detachSession(id: string, expected?: AgentRefExpectation): boolean {
 		const ref = this.#refs.get(id);
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
+		// The record goes on naming the endpoint that parked, for a revive of it; a killed one keeps its own.
+		if (ref.status !== "aborted") ref.instanceId = ref.session?.instanceId ?? ref.instanceId;
 		ref.session = null;
 		return true;
 	}

@@ -51,6 +51,8 @@ export function discardRecordReceipts(records: readonly AgentMessage[], error: E
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
 	readonly #parentSteers = new WeakSet<AgentMessage>();
+	/** The session instance each parent steer's message came from (its `fromInstance`, captured at the send). */
+	readonly #parentSteerInstances = new WeakMap<AgentMessage, string>();
 	/** A subagent's records from anyone but its parent: answered in their own turn, never by
 	 *  extending a finished one (whose text is the subagent's result). */
 	readonly #peerMessages = new WeakSet<AgentMessage>();
@@ -76,6 +78,11 @@ export class IrcBridge {
 	/** Identifies a consumed user-role steer as an actual parent IRC request, not another agent-authored steer. */
 	isParentSteer(message: AgentMessage): boolean {
 		return this.#parentSteers.has(message);
+	}
+
+	/** The session instance of the parent conversation that sent the steer `message`, when its message named one. */
+	parentSteerInstance(message: AgentMessage): string | undefined {
+		return this.#parentSteerInstances.get(message);
 	}
 
 	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
@@ -315,6 +322,8 @@ export class IrcBridge {
 				from: msg.from,
 				message: msg.body,
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
+				// A wake-turn relay answering this record goes to this session instance of the sender only.
+				...(msg.fromInstance ? { fromInstance: msg.fromInstance } : {}),
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
@@ -336,6 +345,7 @@ export class IrcBridge {
 					steering: true,
 				};
 				this.#parentSteers.add(steer);
+				if (msg.fromInstance) this.#parentSteerInstances.set(steer, msg.fromInstance);
 				this.#host.agent.steer(steer);
 			} else {
 				if (quiet) this.#quietRecords.add(record);

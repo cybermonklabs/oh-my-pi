@@ -8,7 +8,7 @@ import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
@@ -993,7 +993,8 @@ describe("IRC", () => {
 			customType: "irc:incoming",
 			content: "status?",
 			display: true,
-			details: { id, from, message: "status?", ...extra },
+			// A real send records the sender's session instance on the record it delivers; the relay answers it.
+			details: { id, from, message: "status?", fromInstance: refInstanceId(registry.get(from)), ...extra },
 			attribution: "agent",
 			timestamp: Date.now(),
 		});

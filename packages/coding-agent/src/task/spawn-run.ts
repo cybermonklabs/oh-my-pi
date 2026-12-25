@@ -39,6 +39,12 @@ export interface SpawnRunBody {
 /** Launch-time identity an adopter checks: the pre-claimed agent id and whether the run is job-detached. */
 export interface SpawnIdentity {
 	agentId?: string;
+	/**
+	 * Session-instance id the run's agent session starts with, fixed when the run is created, before it starts
+	 * (`session/session-instance.ts`): the job that adopts the run carries it, so a result bound to a conversation
+	 * is bound to that session and no later agent of the same id.
+	 */
+	agentInstanceId?: string;
 	detached: boolean;
 }
 

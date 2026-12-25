@@ -10,6 +10,7 @@ import type {
 	AgentReleaseOptions,
 	ColdReviveOptions,
 	LiveAgentTarget,
+	LiveTargetOptions,
 } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
@@ -88,7 +89,10 @@ export type AgentLifecycleProtocol = {
 	park: RpcMethod<[id: string], void>;
 	/** A `coldRevive` factory crosses as a callback into the thread that supplied it. */
 	ensureLive: RpcMethod<[id: string, coldRevive?: ColdReviveOptions], AgentSessionHandle>;
-	ensureLiveTarget: RpcMethod<[id: string, coldRevive?: ColdReviveOptions], LiveAgentTarget>;
+	ensureLiveTarget: RpcMethod<
+		[id: string, coldRevive?: ColdReviveOptions, options?: LiveTargetOptions],
+		LiveAgentTarget
+	>;
 	release: RpcMethod<[id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions], boolean>;
 	releaseUnder: RpcMethod<[ancestorId: string, options?: AgentLifecycleDisposeOptions], void>;
 };
@@ -96,7 +100,7 @@ export type AgentLifecycleProtocol = {
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
 	send: RpcMethod<[msg: IrcSend, signal?: AbortSignal], IrcDeliveryReceipt>;
-	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
+	sentSince: RpcMethod<[from: string, to: string, sinceTs: number, toInstance?: string], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
 	trackQueuedSend: RpcMethod<
 		[from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions],
@@ -114,9 +118,9 @@ export type IrcBusProtocol = {
 		],
 		IrcMessage | null
 	>;
-	take: RpcMethod<[agentId: string, from?: string], IrcMessage | undefined>;
+	take: RpcMethod<[agentId: string, from?: string, instanceId?: string], IrcMessage | undefined>;
 	unreadCount: RpcMethod<[agentId: string], number>;
-	recordReply: RpcMethod<[from: string, to: string], void>;
+	recordReply: RpcMethod<[from: string, to: string, toInstance?: string], void>;
 	forgetAgent: RpcMethod<[agentId: string], void>;
 	/** Returns a sync release, which main also runs if the worker dies first. */
 	holdSentMarks: RpcMethod<[agentId: string], () => void>;

@@ -231,6 +231,8 @@ const OPTION_COMPARES = {
 	resolveServiceTierByFamily: "data",
 	onFirstChatDispatch: "data",
 	awaitingAssignment: "flag",
+	// The launch's own session-instance id: a revive takes its parked record's instead.
+	instanceId: "data",
 } satisfies Record<keyof CreateAgentSessionOptions, Compare>;
 
 type OptionName = keyof typeof OPTION_COMPARES;

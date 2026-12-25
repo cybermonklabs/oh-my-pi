@@ -32,7 +32,7 @@ import {
 	sessionFileBelongsToRoot,
 	settledRosterRevision,
 } from "../registry/persisted-agents";
-import { enqueueSend, executeSend, isIrcEnabled } from "../irc/messaging";
+import { enqueueSend, executeSend, isIrcEnabled, type ResolvedRecipient, resolvedRecipient } from "../irc/messaging";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
@@ -197,13 +197,17 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
+		// The record this one lookup returns is the address: the name is not looked up again for the send.
+		const resolved: ResolvedRecipient | null = to === "all" ? null : (resolvedRecipient(registry.get(to)) ?? null);
 		const deps = {
 			registry,
 			senderId,
+			// Read from the sending session itself, never from whatever holds the sender's name.
+			senderInstanceId: session.getAgentSession?.()?.instanceId,
 			sessionFileHint: session.getSessionFile?.(),
 			storage: sessionTreeStorage(session),
 		};
-		const params = { to, message: content, progress };
+		const params = { to, message: content, progress, ...(to === "all" ? {} : { resolved }) };
 		const result = session.asyncJobManager
 			? enqueueSend(session.asyncJobManager, deps, params)
 			: await executeSend(deps, params);

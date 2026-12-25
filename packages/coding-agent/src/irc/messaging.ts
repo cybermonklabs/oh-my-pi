@@ -3,13 +3,18 @@ import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc"
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { Settings } from "../config/settings";
-import { agentAncestors, type AgentRegistryApi } from "../registry/agent-registry";
+import { type AgentRef, agentAncestors, type AgentRegistryApi, refInstanceId } from "../registry/agent-registry";
 import {
+	addressedRecord,
 	ensurePersistedRoster,
 	lookOnceMore,
 	resolveRosterRoot,
+	type RestoredRecord,
+	restoredRosterRecord,
 	rosterRestorePending,
+	sessionFileBelongsToRoot,
 } from "../registry/persisted-agents";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
 import { IrcBus } from "./bus";
@@ -33,13 +38,19 @@ export function formatIncoming(msg: IrcMessage): string {
 	return `[${msg.id}] ${msg.from}${replyTag}${progressTag}: ${msg.body}`;
 }
 
-/** Takes every message buffered in `senderId`'s session inbox before automatic injection; with `ifAny`, none unless one satisfies it. */
+/**
+ * Takes every message buffered in the caller's own session inbox before automatic injection; with `ifAny`, none
+ * unless one satisfies it. `self` is the calling session's handle: its inbox is drained, never whichever session
+ * holds `senderId`'s name now, so a replacement that took the name is neither read out nor emptied. Falls back to
+ * the name only when no handle is given.
+ */
 export function drainPendingInbox(
 	registry: AgentRegistryApi,
 	senderId: string,
+	self?: AgentSessionHandle,
 	ifAny?: (msg: IrcMessage) => boolean,
 ): IrcMessage[] {
-	const session = registry.get(senderId)?.session;
+	const session = self ?? registry.get(senderId)?.session;
 	return typeof session?.drainPendingIrcInboxMessages === "function"
 		? session.drainPendingIrcInboxMessages(senderId, ifAny ? { ifAny } : undefined)
 		: [];
@@ -56,6 +67,8 @@ export function messageResult(senderId: string, waited: IrcMessage[]): AgentTool
 interface SendContext {
 	registry: AgentRegistryApi;
 	senderId: string;
+	/** Session-instance id of the sending session, read from that session itself (`AgentSession.instanceId`). */
+	senderInstanceId?: string;
 	sessionFileHint?: string | null;
 	storage?: SessionStorage;
 }
@@ -64,12 +77,116 @@ interface SendParams {
 	to: string;
 	message: string;
 	progress?: boolean;
+	/**
+	 * What the caller's own lookup of `to` returned where the send started (`null`: no holder), read right after
+	 * that lookup ({@link resolvedRecipient}); the send's address takes it as it is: the name is looked up once.
+	 * Omitted, the address looks it up itself.
+	 */
+	resolved?: ResolvedRecipient | null;
 }
 
 interface SendOrder {
 	sequence: number;
-	targets: string[];
 	signal: AbortSignal;
+}
+
+/**
+ * Where a send is addressed, recorded once where it starts (on the sender's thread, before any await): its
+ * legs, the sender's session-instance id, and the instance each leg's name resolved to. A leg missing from
+ * `toInstances` was not addressed then: no holder, or a parked transcript of another session tree.
+ */
+interface SendAddress {
+	targets: string[];
+	fromInstance?: string;
+	toInstances: ReadonlyMap<string, string>;
+}
+
+/**
+ * A record as one lookup returned it, with what a send's address needs, read in that same step: a later read
+ * could see another conversation (a worker's copy of a record is refreshed in place by any later lookup of it,
+ * and a session handle's id is live).
+ */
+export interface ResolvedRecipient {
+	ref: AgentRef;
+	instanceId: string | undefined;
+	live: boolean;
+	sessionFile: string | null;
+}
+
+/** {@link ResolvedRecipient} of `ref`, read now: call it right after the lookup that returned `ref`. */
+export function resolvedRecipient(ref: AgentRef | undefined): ResolvedRecipient | undefined {
+	if (!ref) return undefined;
+	return { ref, instanceId: refInstanceId(ref), live: ref.session !== null, sessionFile: ref.sessionFile };
+}
+
+/** The root transcript of the sender's session tree, which the message job's discovery scans; none when it runs none. */
+async function senderRoot({ registry, sessionFileHint, storage }: SendContext): Promise<string | undefined> {
+	if (!sessionFileHint) return undefined;
+	try {
+		return await resolveRosterRoot(registry, sessionFileHint, storage);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The session instance `resolved` addresses for a send from the session tree of `root`: none without a record,
+ * and none for a record with no live session (parked or killed) whose transcript is outside that tree: the send
+ * must not reopen or revive another tree's agent, and the discovery of the sender's own tree may replace a
+ * parked one. A live agent of another tree that holds the name is addressed: it is the holder the sender sees,
+ * and admission binds the message to that exact session instance.
+ */
+function addressOf(registry: AgentRegistryApi, name: string, resolved: ResolvedRecipient | undefined, root?: string) {
+	if (!resolved) return undefined;
+	const { ref, live, sessionFile } = resolved;
+	if (root && !live && sessionFile && !sessionFileBelongsToRoot(sessionFile, root)) return undefined;
+	// A parked record whose journal a session here runs names that session (the origin's own repair).
+	const repaired = live ? ref : addressedRecord(registry, name, ref);
+	return repaired === ref ? resolved.instanceId : refInstanceId(repaired);
+}
+
+/**
+ * The live agent `name` is bound to as the journal that agent runs, when that journal is in the session tree of
+ * `root`. Only the roster scan and the journal repair bind a name to another agent's journal; a record
+ * registered under the name itself (a replacement) is no binding.
+ */
+function journalBinding(registry: AgentRegistryApi, name: string, root: string): RestoredRecord | undefined {
+	const bound = registry.get(name);
+	if (!bound?.session || bound.id === name || !bound.sessionFile) return undefined;
+	if (!sessionFileBelongsToRoot(bound.sessionFile, root)) return undefined;
+	return { ref: bound, instanceId: refInstanceId(bound) };
+}
+
+/** Record a send's address: see {@link SendAddress}. Each name is looked up once, or taken as the caller resolved it. */
+async function captureAddress(deps: SendContext, params: SendParams): Promise<SendAddress> {
+	const { registry, senderId, senderInstanceId } = deps;
+	const to = params.to.trim();
+	const toInstances = new Map<string, string>();
+	// Each leg is read right after its lookup, before any other registry call (the root below makes some).
+	const legs: Array<[string, ResolvedRecipient | undefined]> =
+		to === "all"
+			? registry.listVisibleTo(senderId).map(ref => [ref.id, resolvedRecipient(ref)])
+			: [[to, params.resolved !== undefined ? (params.resolved ?? undefined) : resolvedRecipient(registry.get(to))]];
+	// Only a record with no live session is tested against the sender's tree, so the root (a roster call of its
+	// own) is resolved only when one of the legs is such a record: a send to a live peer waits for nothing.
+	const needsRoot = legs.some(([, resolved]) => resolved && !resolved.live && resolved.sessionFile);
+	const root = needsRoot ? await senderRoot(deps) : undefined;
+	for (const [target, resolved] of legs) {
+		const instance = addressOf(registry, target, resolved, root);
+		if (instance !== undefined) toInstances.set(target, instance);
+	}
+	return { targets: legs.map(([target]) => target), fromInstance: senderInstanceId, toInstances };
+}
+
+/**
+ * The receipt of a leg the send could not address: nothing was delivered. A name no record holds at all keeps
+ * the wording a lookup of it gives ("Unknown agent"), so a caller still learns which of the two it is.
+ */
+function unaddressedReceipt(registry: AgentRegistryApi, to: string): IrcDeliveryReceipt {
+	const error = registry.get(to)
+		? `${to} is not running: no agent had that name for this session when the message was sent, and none of this session's own agents has it now; nothing was delivered.`
+		: `Unknown agent "${to}" — no agent had that name for this session when the message was sent, and none of this session's own agents has it now; nothing was delivered. If a transcript exists, read history://${to}.`;
+	return { to, outcome: "failed", error };
 }
 
 /** Reserve routing order before a remote manager can start the job body. */
@@ -89,6 +206,9 @@ export function enqueueSend(
 	let jobId: string;
 	const broadcast = to === "all";
 	try {
+		// The address is recorded here, on the sender's thread: its legs and their instances are read before the
+		// first await inside, so nothing that takes a name after this call can become the recipient.
+		const address = captureAddress(deps, params);
 		const targets = broadcast ? registry.listVisibleTo(from).map(ref => ref.id) : [to];
 		const lookupRoot =
 			!broadcast && sessionFileHint && storage && !(storage instanceof FileSessionStorage) && !registry.get(to)
@@ -104,7 +224,7 @@ export function enqueueSend(
 			broadcast ? "Broadcast message" : `Message to ${to}`,
 			async ({ signal }) => {
 				try {
-					const result = await deliverSend(deps, params, { sequence, targets, signal });
+					const result = await deliverSend(deps, params, await address, { sequence, signal });
 					const text = result.content.find(part => part.type === "text")?.text ?? "Message delivery failed.";
 					if (result.isError || result.details?.receipts?.some(receipt => receipt.outcome === "failed")) {
 						throw new Error(text);
@@ -136,7 +256,7 @@ export async function executeSend(
 	deps: SendContext,
 	params: SendParams,
 ): Promise<AgentToolResult<CoordinationDetails>> {
-	return validateSend(deps, params) ?? (await deliverSend(deps, params));
+	return validateSend(deps, params) ?? (await deliverSend(deps, params, await captureAddress(deps, params)));
 }
 
 function validateSend(deps: SendContext, params: SendParams): AgentToolResult<CoordinationDetails> | undefined {
@@ -161,16 +281,21 @@ function validateSend(deps: SendContext, params: SendParams): AgentToolResult<Co
 async function deliverSend(
 	{ registry, senderId, sessionFileHint, storage }: SendContext,
 	params: SendParams,
+	address: SendAddress,
 	order?: SendOrder,
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const to = params.to.trim();
 	const isBroadcast = to === "all";
 	order?.signal.throwIfAborted();
 	// Restore parked recipients only when needed; never delay delivery to a live peer.
+	// A send its origin could not address asks the discovery of its own tree even when the name now routes to a
+	// live agent: another caller's scan may have bound it meanwhile, and only that scan's result may address it.
+	const unaddressed = !isBroadcast && !address.toInstances.has(to);
+	let discoveredRoot: string | undefined;
 	if (!isBroadcast && sessionFileHint) {
 		const recipient = registry.get(to);
-		if (!recipient || recipient.status === "parked") {
-			const root = await ensurePersistedRoster(registry, sessionFileHint, storage);
+		if (unaddressed || !recipient || recipient.status === "parked") {
+			const root = (discoveredRoot = await ensurePersistedRoster(registry, sessionFileHint, storage));
 			// The recipient's ref is what delivery needs: a miss waits until the
 			// roster covers every writer change from before this send, so an
 			// agent that just ended is offered as parked.
@@ -187,10 +312,28 @@ async function deliverSend(
 	}
 
 	order?.signal.throwIfAborted();
-	const targets = order?.targets ?? (isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to]);
+	const { targets, fromInstance } = address;
+	const toInstances = new Map(address.toInstances);
+	// A name the send could not address where it started (no holder, or a record of another tree without a live
+	// session) is addressed now only to what the discovery of the sender's own tree put under it: the record that
+	// root's roster scan registered or bound the name to, with the instance read when the scan did so, or a
+	// binding of the name to a running journal of that tree. Never a record that took the name meanwhile (a
+	// replacement on the same journal included) or one of another tree. One the send already addressed keeps that
+	// instance, also if the discovery replaced its record.
+	if (!isBroadcast && !toInstances.has(to) && discoveredRoot) {
+		const found = restoredRosterRecord(registry, discoveredRoot, to) ?? journalBinding(registry, to, discoveredRoot);
+		if (found) {
+			// A parked record whose journal a session here now runs names that session (the lifecycle's repair).
+			const repaired = found.ref.session ? found.ref : addressedRecord(registry, to, found.ref);
+			const instance = repaired === found.ref ? found.instanceId : refInstanceId(repaired);
+			if (instance !== undefined) toInstances.set(to, instance);
+		}
+	}
 	const bus = IrcBus.global();
 	const receipts = await Promise.all(
 		targets.map(async (target): Promise<IrcDeliveryReceipt> => {
+			const toInstance = toInstances.get(target);
+			if (toInstance === undefined) return unaddressedReceipt(registry, target);
 			try {
 				return await bus.send(
 					{
@@ -198,6 +341,8 @@ async function deliverSend(
 						to: target,
 						body: params.message,
 						sequence: order?.sequence,
+						...(fromInstance !== undefined ? { fromInstance } : {}),
+						...(toInstance !== undefined ? { toInstance } : {}),
 						...(isBroadcast ? { broadcast: true } : {}),
 						...(params.progress ? { progress: true } : {}),
 					},

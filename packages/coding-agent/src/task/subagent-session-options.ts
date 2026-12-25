@@ -316,6 +316,8 @@ export interface SubagentLaunchInputs {
 	onFirstChatDispatch?: () => void;
 	/** The spawn's effort hint where it starts on no model: session creation maps it onto the model it settles on. */
 	taskEffort: TaskEffort | undefined;
+	/** Session-instance id the spawn's session starts with, fixed by its launch before it started. */
+	instanceId?: string;
 	/** The spawning session's view of the MCP manager, which the subagent's own view starts from. */
 	mcpToolScope: MCPToolScope | undefined;
 	/** The cache a warm revive of this subagent will hold; undefined where none can (a one-shot run, a seance consult). */
@@ -458,6 +460,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			resolveServiceTierByFamily: launch?.resolveServiceTierByFamily,
 			onFirstChatDispatch: launch?.onFirstChatDispatch,
 			taskEffort: launch?.taskEffort,
+			...(launch?.instanceId ? { instanceId: launch.instanceId } : {}),
 			// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 			awaitingAssignment: launch !== undefined,
 			systemPrompt: subagentSystemPrompt(inputs, sessionManager, held, launch?.workPoolYieldItems, live.seance),

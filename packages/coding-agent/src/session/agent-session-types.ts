@@ -470,6 +470,12 @@ export interface AgentSessionConfig {
 	asyncJobManager?: AsyncJobManagerApi;
 	/** Registry identity used for IRC routing. */
 	agentId?: string;
+	/**
+	 * Session-instance id the session starts with (`session/session-instance.ts`): the one its registry
+	 * record was pre-registered with, which a revive of that exact parked record carries over. Omitted, the
+	 * session mints one.
+	 */
+	instanceId?: string;
 	/** Whether this is a top-level or subagent session. */
 	agentKind?: "main" | "sub";
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */

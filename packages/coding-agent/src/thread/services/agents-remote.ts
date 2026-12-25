@@ -26,6 +26,7 @@ import {
 	type AgentReviveState,
 	type ColdReviveOptions,
 	type LiveAgentTarget,
+	type LiveTargetOptions,
 	type PersistedSubagentReviverFactory,
 	runReviver,
 	WarmReviveInputsMissingError,
@@ -363,8 +364,8 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 		return this.#remote.call("ensureLive", id, coldRevive);
 	}
 
-	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
-		return this.#remote.call("ensureLiveTarget", id, coldRevive);
+	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions, options?: LiveTargetOptions): Promise<LiveAgentTarget> {
+		return this.#remote.call("ensureLiveTarget", id, coldRevive, options);
 	}
 
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean> {
@@ -393,8 +394,8 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.call("send", msg, signal);
 	}
 
-	sentSince(from: string, to: string, sinceTs: number): boolean {
-		return this.#remote.callSync("sentSince", from, to, sinceTs);
+	sentSince(from: string, to: string, sinceTs: number, toInstance?: string): boolean {
+		return this.#remote.callSync("sentSince", from, to, sinceTs, toInstance);
 	}
 
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
@@ -423,16 +424,16 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.call("wait", agentId, filter, timeoutMs, signal, options);
 	}
 
-	take(agentId: string, from?: string): IrcMessage | undefined {
-		return this.#remote.callSync("take", agentId, from);
+	take(agentId: string, from?: string, instanceId?: string): IrcMessage | undefined {
+		return this.#remote.callSync("take", agentId, from, instanceId);
 	}
 
 	unreadCount(agentId: string): number {
 		return this.#remote.callSync("unreadCount", agentId);
 	}
 
-	recordReply(from: string, to: string): void {
-		this.#remote.notify("recordReply", from, to);
+	recordReply(from: string, to: string, toInstance?: string): void {
+		this.#remote.notify("recordReply", from, to, toInstance);
 	}
 
 	forgetAgent(agentId: string): void {
