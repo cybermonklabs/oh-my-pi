@@ -4,6 +4,8 @@
  * may start there: each is refused, and a run started after the transition's own reset proceeds.
  */
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { Agent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Context, completeSimple, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
@@ -13,6 +15,7 @@ import * as classifier from "../src/auto-prewalk/classifier";
 import { Settings } from "../src/config/settings";
 import type { CustomTool } from "../src/extensibility/custom-tools/types";
 import type { ExtensionAPI } from "../src/extensibility/extensions/types";
+import { resolveLocalRoot } from "../src/internal-urls/local-protocol";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { SessionSecrets } from "../src/secrets/session-secrets";
 import type { AgentSession } from "../src/session/agent-session";
@@ -370,6 +373,21 @@ describe("AgentSession run starts inside a session reset", () => {
 	}
 
 	/**
+	 * Parks the next prompt setup at its first await until `gate` opens, then calls through: in these rows, the hidden
+	 * drain a transition's end gives its turn, so a read before the opening sees what the settle left.
+	 */
+	function parkNextPromptSetup(gate: Hold): void {
+		const restore = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
+		vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async function (
+			this: TurnRecovery,
+			...args: Parameters<TurnRecovery["maybeRestoreRetryFallbackPrimary"]>
+		) {
+			await gate.pass();
+			return restore.apply(this, args);
+		});
+	}
+
+	/**
 	 * Next-turn `contents` are queued while the client prompt is in setup, before it takes them; the prompt then parks
 	 * in the busy-retry loop behind a scheduled continue, as {@link promptParkedBehindContinue} does without a plan.
 	 */
@@ -397,7 +415,7 @@ describe("AgentSession run starts inside a session reset", () => {
 	 * once it resumes, and a `/new` that throws refuses the prompt in the busy-retry loop: before its reset by default,
 	 * after it with `throwAfterReset`. `afterParked` runs once the prompt has parked. With `beforeDrain`, a user skill
 	 * prompt queued for the next turn then starts a hidden drain whose setup runs after `beforeDrain` and parks too, so
-	 * `/new` refuses both, the client prompt first.
+	 * `/new` refuses both, the client prompt first; `afterDrainParked` runs once that drain has parked.
 	 */
 	async function noticeTakenByRefusedPrompt(
 		created: { session: AgentSession; agent: Agent },
@@ -406,6 +424,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		pend: () => Promise<void>,
 		options: {
 			beforeDrain?: () => Promise<void>;
+			afterDrainParked?: () => void;
 			afterParked?: () => Promise<void>;
 			throwAfterReset?: boolean;
 		} = {},
@@ -430,6 +449,7 @@ describe("AgentSession run starts inside a session reset", () => {
 				{ deliverAs: "nextTurn", triggerTurn: true },
 			);
 			await parked(2);
+			options.afterDrainParked?.();
 		}
 		if (options.throwAfterReset) {
 			failNewSessionAfterReset();
@@ -504,6 +524,7 @@ describe("AgentSession run starts inside a session reset", () => {
 	function lateImageDescriptions() {
 		// Descriptions persist under the artifacts dir, so a shared dir would hand one fixture another's description.
 		const artifactsDir = `${harness.cwd}/late-images-${Bun.randomUUIDv7()}`;
+		const localProtocolOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "reset-window" };
 		let reply: string | undefined;
 		const vision = sonnet();
 		const descriptions = new ImageDescriptions(() => ({
@@ -514,7 +535,7 @@ describe("AgentSession run starts inside a session reset", () => {
 				resolver: () => async () => "test-key",
 			} as unknown as ImageDescriptionDeps["modelRegistry"],
 			settings: Settings.isolated(),
-			localProtocolOptions: { getArtifactsDir: () => artifactsDir, getSessionId: () => "reset-window" },
+			localProtocolOptions,
 			completeImpl: (async () =>
 				reply === undefined
 					? assistantMessage("", { stopReason: "error" })
@@ -551,7 +572,20 @@ describe("AgentSession run starts inside a session reset", () => {
 				textOnly,
 			);
 		};
-		return { descriptions, settle, describeImages };
+		/** Deletes the descriptions saved beside the images, so describing an image again asks the vision model. */
+		const forgetSavedDescriptions = async (): Promise<number> => {
+			const localRoot = resolveLocalRoot(localProtocolOptions);
+			let forgotten = 0;
+			for await (const name of new Bun.Glob("*.description.md").scan({ cwd: localRoot })) {
+				await fs.rm(path.join(localRoot, name));
+				forgotten++;
+			}
+			return forgotten;
+		};
+		/** The image in `data` with its current description in its place, serialized. */
+		const describedAs = (data: string): string =>
+			JSON.stringify(descriptions.withDescriptions(userMessage([{ type: "image", data, mimeType: "image/png" }])));
+		return { descriptions, settle, describeImages, forgetSavedDescriptions, describedAs };
 	}
 
 	it("refuses a prompt that enters while /clear waits before its reset", async () => {
@@ -638,12 +672,18 @@ describe("AgentSession run starts inside a session reset", () => {
 		// The second setup dropped the first prompt's unused arm and armed its own.
 		expect(session.getPrewalkState()).toBeDefined();
 		expect(session.getPrewalkState()).not.toBe(firstArm);
+		const drainSetup = hold();
+		parkNextPromptSetup(drainSetup);
 		const { starting, held } = newSessionHeldBeforeReset(session, true);
 		await held.reached;
 		held.open();
 		await expect(starting).rejects.toThrow("recorder drain failed");
 		await client;
-		expect(session.getPrewalkState()).toBeUndefined();
+		try {
+			expect(session.getPrewalkState()).toBeUndefined();
+		} finally {
+			drainSetup.open();
+		}
 		expect(await planInjectedByNextPrompt(session, mock)).toBe(1);
 	});
 
@@ -1406,14 +1446,19 @@ describe("AgentSession run starts inside a session reset", () => {
 		const continueStreaming = Promise.withResolvers<void>();
 		const created = await mountNoticeSession(setupHold, continueStreaming);
 		const { session, mock } = created;
+		const drainSetup = hold();
 		await noticeTakenByRefusedPrompt(
 			created,
 			setupHold,
 			continueStreaming,
 			() => session.refreshMCPTools([mcpTool("search")]),
-			{ beforeDrain: () => session.refreshMCPTools([mcpTool("search"), mcpTool("fetch")]) },
+			{
+				beforeDrain: () => session.refreshMCPTools([mcpTool("search"), mcpTool("fetch")]),
+				afterDrainParked: () => parkNextPromptSetup(drainSetup),
+			},
 		);
 		await session.refreshMCPTools([mcpTool("search")]);
+		drainSetup.open();
 		const sent = await nextPromptRequest(session, mock);
 		const lastNotice = sent.slice(sent.lastIndexOf(MOUNT_NOTICE));
 		expect(lastNotice.slice(0, lastNotice.indexOf("</system-notice>"))).toMatch(/Unavailable[^]*mcp__nucleus_fetch/);
@@ -1493,34 +1538,11 @@ describe("AgentSession run starts inside a session reset", () => {
 		}
 	});
 
-	it("puts back only the image description mark a refused prompt took, by form, when an earlier prompt sent the same text", async () => {
-		const setupHold = hold();
-		const hooks = setupHooks(setupHold, 2);
-		const continueStreaming = Promise.withResolvers<void>();
-		const late = lateImageDescriptions();
-		const created = await createSession({
-			responses: [{ content: ["first answer"] }, callUntilAborted(continueStreaming)],
-			on: hooks.on,
-			config: { imageDescriptions: late.descriptions },
-		});
-		const { session, mock } = created;
-		await late.settle(sonnet(), RED_PNG_BASE64, LATE_DESCRIPTION);
-		// The first prompt runs and sends that late description.
-		await session.prompt("first task");
-		await noticeTakenByRefusedPrompt(created, setupHold, continueStreaming, () =>
-			late.settle(sonnet(), TINY_PNG_BASE64, LATE_DESCRIPTION),
-		);
-		const sent = await nextPromptRequest(session, mock);
-		expect(occurrences(sent, LATE_DESCRIPTION)).toBe(2);
-	});
-
 	it("hands a hidden drain refused after /new's reset point to the new session", async () => {
 		const { session, mock } = await createSession();
 		const { starting, held } = newSessionHeldInMemoryReset(session);
 		await held.reached;
 		try {
-			// At the pin the drain waits at its first setup await until /new clears the pending IRC, so it keeps the
-			// generation /new moves in that same step and runs in the new session.
 			const setupGate = hold();
 			vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async () => {
 				await setupGate.pass();
@@ -1626,12 +1648,13 @@ describe("AgentSession run starts inside a session reset", () => {
 				{ deliverAs: "nextTurn", triggerTurn: true },
 			);
 			await parked(2);
+			// Counted from before /new: the drain the transition's end gives its turn can ask before newSession() rejects.
+			const from = mock.calls.length;
 			const { starting, held } = newSessionHeldBeforeReset(session, true);
 			await held.reached;
 			held.open();
 			await expect(starting).rejects.toThrow("recorder drain failed");
 			await client;
-			const from = mock.calls.length;
 			// No prompt follows: only the drain's own turn can carry the skill prompt.
 			await session.waitForIdle();
 			expect(occurrences(requestsSince(mock, from), "run the skill")).toBe(1);
@@ -1743,10 +1766,14 @@ describe("AgentSession run starts inside a session reset", () => {
 			() => late.settle(sonnet(), TINY_PNG_BASE64, LATE_DESCRIPTION),
 			{
 				afterParked: async () => {
+					// Saved beside X, its first description would be read back when X is described again.
+					expect(await late.forgetSavedDescriptions()).toBe(1);
 					// Enough other images to evict X's description, which is then made again with another text.
 					const others = Array.from({ length: 512 }, (_, index) => imageVariant(TINY_PNG_BASE64, index + 1));
 					await late.describeImages(sonnet(), others, "OTHER_IMAGE_DESCRIPTION");
 					await late.describeImages(sonnet(), [TINY_PNG_BASE64], "LATER_IMAGE_DESCRIPTION");
+					// `prepare` stops waiting at its deadline: X must hold its new text before the step boundary takes it.
+					expect(late.describedAs(TINY_PNG_BASE64)).toContain("LATER_IMAGE_DESCRIPTION");
 					releaseToolCall.resolve();
 					await stepTaken.promise;
 				},

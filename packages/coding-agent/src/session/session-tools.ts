@@ -411,7 +411,8 @@ const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], 
 
 /**
  * The delivery marks a prompt's one-shot notices move when taken: the roster notice's and the mount notice's. The
- * other prompt notices are derived from the transcript, so a prompt that never sent them derives them again.
+ * other prompt notices are derived from the transcript, so a prompt that never sent them derives them again. Held by
+ * reference, not copied: {@link SessionTools.restoreNoticeMarks} tells a mark a take left alone by its identity.
  */
 export interface NoticeMarks {
 	readonly rosterAdvertised: ToolRosterNoticeDetails;

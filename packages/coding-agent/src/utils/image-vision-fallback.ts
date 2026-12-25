@@ -568,15 +568,23 @@ export class ImageDescriptions {
 	 * so the model gets them without rewriting the message the image was sent in.
 	 */
 	takeLateDescriptions(model: Model<Api>): string[] {
-		return this.takeLateDescriptionsWithUndo(model).descriptions;
+		return this.#takeLate(model);
 	}
 
-	/** {@link takeLateDescriptions}, keeping what the take marked so a prompt that never sent them can undo it. */
-	takeLateDescriptionsWithUndo(model: Model<Api>): LateDescriptionTake {
+	/**
+	 * {@link takeLateDescriptions}, keeping what the take marked so a prompt that never sent them can undo it;
+	 * `undefined` when nothing was late.
+	 */
+	takeLateDescriptionsWithUndo(model: Model<Api>): LateDescriptionTake | undefined {
+		const marks: AnnouncedMark[] = [];
+		const late = this.#takeLate(model, marks);
+		return late.length > 0 ? new LateDescriptionTake(late, marks) : undefined;
+	}
+
+	#takeLate(model: Model<Api>, marks?: AnnouncedMark[]): string[] {
 		const epoch = this.#getDeps().sentFormEpoch?.(model) ?? 0;
 		const prefix = sentFormPrefix(model);
 		const late: string[] = [];
-		const marks: AnnouncedMark[] = [];
 		for (const key of this.#sentForms.keys()) {
 			if (!key.startsWith(prefix)) continue;
 			const sent = this.#sentForms.peek(key);
@@ -585,11 +593,11 @@ export class ImageDescriptions {
 			const text = entry?.text;
 			// Only a real description is news; another failure note is not.
 			if (entry?.outcome !== "described" || text === undefined || text === sent.announced) continue;
-			marks.push({ form: sent, before: sent.announced, set: text });
+			marks?.push({ form: sent, before: sent.announced, set: text });
 			sent.announced = text;
 			late.push(text);
 		}
-		return new LateDescriptionTake(late, marks);
+		return late;
 	}
 
 	/**

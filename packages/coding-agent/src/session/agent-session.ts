@@ -906,6 +906,21 @@ interface ResetStashEntry {
 	readonly assignmentWaitClearedAt?: number;
 }
 
+/** What a prompt's setup took from the next-turn queue, for the stash entry of a reset window that refused it. */
+function setupTakeEntry(
+	callerTaken: readonly CustomMessage[] | undefined,
+	setupTaken: readonly CustomMessage[],
+	assignmentWaitClearedAt: number | undefined,
+): Omit<ResetStashEntry, "resetPointStamp"> {
+	if (!callerTaken?.length) return { nextTurnMessages: setupTaken, ircRecords: [], assignmentWaitClearedAt };
+	return {
+		nextTurnMessages: [...callerTaken, ...setupTaken],
+		ircRecords: [],
+		hiddenDrain: true,
+		assignmentWaitClearedAt,
+	};
+}
+
 /**
  * One `/clear` or `/new` window's hold on the session's reset-window count. `close()` lowers the count on its first
  * call only, so the transition can close it at its exemption point and still dispose it on every exit.
@@ -8214,23 +8229,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * hidden notice: the messages the images rode keep their bytes (see `ImageDescriptions`).
 	 */
 	#takeImageDescriptionNotice(): CustomMessage | undefined {
-		return this.#takeLateImageDescriptions()?.notice;
+		const model = this.model;
+		const late = model ? this.#imageDescriptions?.takeLateDescriptions(model) : undefined;
+		if (!late || late.length === 0) return undefined;
+		return this.#imageDescriptionNotice(late);
 	}
 
 	/** {@link #takeImageDescriptionNotice} with its take, which a prompt a reset window refuses can undo. */
 	#takeLateImageDescriptions(): { notice: CustomMessage; take: LateDescriptionTake } | undefined {
 		const model = this.model;
 		const take = model ? this.#imageDescriptions?.takeLateDescriptionsWithUndo(model) : undefined;
-		if (!take || take.descriptions.length === 0) return undefined;
-		const notice: CustomMessage = {
+		return take && { notice: this.#imageDescriptionNotice(take.descriptions), take };
+	}
+
+	#imageDescriptionNotice(descriptions: readonly string[]): CustomMessage {
+		return {
 			role: "custom",
 			customType: IMAGE_DESCRIPTION_NOTICE_MESSAGE_TYPE,
-			content: prompt.render(imageDescriptionNoticePrompt, { descriptions: take.descriptions.join("\n\n") }),
+			content: prompt.render(imageDescriptionNoticePrompt, { descriptions: descriptions.join("\n\n") }),
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
-		return { notice, take };
 	}
 
 	/**
@@ -8496,6 +8516,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Keeps what a refused run starter took until the last open reset window closes. */
 	#stashRefused(entry: Omit<ResetStashEntry, "resetPointStamp">): void {
 		this.#resetStash.push({ ...entry, resetPointStamp: this.#resetPointStamp });
+	}
+
+	/**
+	 * A prompt setup's check after its next-turn take, behind the generation check: a stale generation means a newer
+	 * abort superseded the prompt, and what it took goes with that abort. The window refuses alone while `abort()` waits
+	 * for a project move, before it moves the generation; what the setup took then waits in the window's stash.
+	 */
+	#refuseSetupInResetWindow(
+		callerTaken: readonly CustomMessage[] | undefined,
+		setupTaken: readonly CustomMessage[],
+		assignmentWaitClearedAt: number | undefined,
+	): boolean {
+		if (this.#resetWindowDepth === 0) return false;
+		this.#stashRefused(setupTakeEntry(callerTaken, setupTaken, assignmentWaitClearedAt));
+		return true;
 	}
 
 	/**
@@ -12437,7 +12472,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			followUpBatch?: PromptFollowUps;
 			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
 			clientOwned?: boolean;
-			/** Next-turn messages the caller took for this prompt: a reset window that refuses it gives them back. */
+			/**
+			 * Next-turn messages the caller took for this prompt: a reset window that refuses it holds them until it
+			 * closes, then puts them back unless the conversation they were queued for was replaced meanwhile.
+			 */
 			takenNextTurnMessages?: readonly CustomMessage[];
 		},
 	): Promise<boolean | CostCapRefusal> {
@@ -12578,21 +12616,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				messages.push(msg);
 			}
 			this.#pendingNextTurnMessages = [];
-			// A check the window fails alone stashes what this setup took: `abort()` is waiting for a project move and has
-			// not moved the generation yet. A stale generation means a newer abort superseded this prompt, and what it took
-			// goes with that abort.
-			const callerTaken = options?.takenNextTurnMessages ?? [];
-			const setupTake = {
-				nextTurnMessages: [...callerTaken, ...nextTurnMessages],
-				ircRecords: [],
-				hiddenDrain: callerTaken.length > 0 ? (true as const) : undefined,
-				assignmentWaitClearedAt,
-			};
-			const refusedByResetWindow = (): boolean => {
-				if (this.#resetWindowDepth === 0) return false;
-				this.#stashRefused(setupTake);
-				return true;
-			};
+			const callerTaken = options?.takenNextTurnMessages;
 
 			// Auto-read @filepath mentions
 			const fileMentions = extractFileMentions(expandedText);
@@ -12669,12 +12693,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (imageDescriptions?.describesFor(requestModel)) {
 				await imageDescriptions.prepare([...this.messages, ...messages], requestModel, setupAbort.signal);
 			}
-			if (this.#promptGeneration !== generation || refusedByResetWindow()) {
+			if (
+				this.#promptGeneration !== generation ||
+				this.#refuseSetupInResetWindow(callerTaken, nextTurnMessages, assignmentWaitClearedAt)
+			) {
 				return false;
 			}
 			if (autoParallel) {
 				const plan = await autoParallel;
-				if (this.#promptGeneration !== generation || refusedByResetWindow()) {
+				if (
+					this.#promptGeneration !== generation ||
+					this.#refuseSetupInResetWindow(callerTaken, nextTurnMessages, assignmentWaitClearedAt)
+				) {
 					return false;
 				}
 				const hint = this.#autoParallel.apply(plan);
@@ -12683,7 +12713,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let autoArm: Prewalk | undefined;
 			if (autoPrewalk) {
 				const decision = await autoPrewalk.decision;
-				if (this.#promptGeneration !== generation || refusedByResetWindow()) {
+				if (
+					this.#promptGeneration !== generation ||
+					this.#refuseSetupInResetWindow(callerTaken, nextTurnMessages, assignmentWaitClearedAt)
+				) {
 					return false;
 				}
 				// Synchronous from here to dispatch, so the arm travels with this task.
@@ -12804,7 +12837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// `/new` opened its window while this prompt waited behind another run. What its setup took waits in
 					// the window's stash until the window closes.
 					this.#stashRefused({
-						...setupTake,
+						...setupTakeEntry(callerTaken, nextTurnMessages, assignmentWaitClearedAt),
 						noticeMarks: { before: noticeMarks, after: takenNoticeMarks },
 						lateImages: lateImageDescriptions?.take,
 						planSetupGeneration: setupGeneration,
@@ -18399,8 +18432,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
-			// Persisted once the switch can no longer roll back, below.
 			stampBeforeSwitch = this.#passResetPoint();
+			// Persisted once the switch can no longer roll back, below.
 			this.agent.replaceMessages(sessionContext.messages);
 			this.#reseedTokenRate();
 			this.#advisors.resetSessionState({ preserveCost: true });
