@@ -85,11 +85,19 @@ async function launch(
 async function start(env: Record<string, string>, screen?: HostOptions["screen"]) {
 	const stdin = new Stdin();
 	const writes: string[] = [];
+	const out = () => writes.join("");
+	let onFence: (() => void) | undefined;
+	const write = (data: string): void => {
+		writes.push(data);
+		if (onFence && out().endsWith("\x1b[c")) {
+			onFence();
+			onFence = undefined;
+		}
+	};
 	const surface = createSurface(() => ({ main: <text>hello there</text> }));
-	const host = await launch(surface, stdin, { env, screen, write: data => void writes.push(data) });
+	const host = await launch(surface, stdin, { env, screen, write });
 	let changes = 0;
 	host.onChange(() => changes++);
-	const out = () => writes.join("");
 	return {
 		host,
 		out,
@@ -98,6 +106,12 @@ async function start(env: Record<string, string>, screen?: HostOptions["screen"]
 		feed: (data: string) => stdin.emit("data", Buffer.from(data)),
 		raw: () => stdin.isRaw,
 		changes: () => changes,
+		/** Resolves at the next write that leaves the output ending in a DA1 query: the fence a hand-back on Tern sends. */
+		fenced: (): Promise<void> => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			onFence = resolve;
+			return promise;
+		},
 	};
 }
 
@@ -152,7 +166,9 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		expect(h.sent("o")).toBe(2);
 		expect(h.raw()).toBe(true);
 		h.feed(HELLO_REPLY + DA1.repeat(3));
+		const fenced = h.fenced();
 		const stopped = h.host.stop();
+		await fenced;
 		expect(h.sent("x")).toBe(2);
 		expect(h.out().endsWith("\x1b[c")).toBe(true);
 		h.feed(DA1);
