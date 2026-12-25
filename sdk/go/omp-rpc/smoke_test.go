@@ -71,7 +71,8 @@ func startServer(t *testing.T, root, agentDir string, args []string, options ...
 	defer cancel()
 	cmd := exec.Command("bun", append([]string{"packages/coding-agent/src/cli.ts", "--mode", "rpc", "--no-session"}, args...)...)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+agentDir)
+	// The edit mode decides how a read prints, as TestSmokeModel asserts.
+	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+agentDir, "PI_EDIT_VARIANT=hashline")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	client, err := Start(ctx, cmd, options...)
@@ -326,7 +327,9 @@ func TestSmokeModel(t *testing.T) {
 	uriMu.Lock()
 	reads := slices.Clone(uriReads)
 	uriMu.Unlock()
-	if deref(turn.AssistantText) != "tool said: 1:note body" || !slices.Contains(reads, "notes://today") {
+	// A writable host URI is text `edit` can patch, so its read opens with the
+	// snapshot header that names it; 2F7C is the content tag of "note body".
+	if deref(turn.AssistantText) != "tool said: [notes://today#2F7C]\n1:note body" || !slices.Contains(reads, "notes://today") {
 		t.Fatalf("read_uri: text=%q reads=%v", deref(turn.AssistantText), reads)
 	}
 	t.Logf("read_uri: assistant=%q reads=%v", *turn.AssistantText, reads)
