@@ -196,6 +196,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 	const result: AsyncJobRegisterOptions = {
 		id: options?.id,
 		ownerId: options?.ownerId,
+		messageFailureOwners: options?.messageFailureOwners,
 		agentId: options?.agentId,
 		onProgress: options?.onProgress,
 		queued: options?.queued,
@@ -293,7 +294,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		getRunningJobs: (manager, filter) => toJobWires(manager.getRunningJobs(filter)),
 		getRecentJobs: (manager, limit, filter) => toJobWires(manager.getRecentJobs(limit, filter)),
 		getAllJobs: (manager, filter) => toJobWires(manager.getAllJobs(filter)),
-		backgroundJob: (manager, jobId) => manager.backgroundJob(jobId),
+		backgroundJob: (manager, jobId, options) => manager.backgroundJob(jobId, options),
 		releaseForegroundJob: (manager, jobId) => manager.releaseForegroundJob(jobId),
 		getDeliveryState: (manager, filter) => manager.getDeliveryState(filter),
 		hasPendingDeliveries: (manager, filter) => manager.hasPendingDeliveries(filter),

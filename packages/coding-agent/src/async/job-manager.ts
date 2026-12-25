@@ -51,7 +51,7 @@ const DEFAULT_MAX_RUNNING_JOBS = 15;
 export const ASYNC_JOB_MANAGER_SHUTDOWN_REASON = Symbol("AsyncJobManager shutdown");
 
 /** Kind of work a managed job runs; drives job-row badges and delivery labels. */
-export type AsyncJobType = "bash" | "task" | "eval";
+export type AsyncJobType = "bash" | "task" | "eval" | "message";
 
 /** Settled job-body payload: delivery text plus its parsed structured output. */
 export interface AsyncJobRunResult {
@@ -59,6 +59,8 @@ export interface AsyncJobRunResult {
 	structured?: StructuredSubagentOutput;
 	/** See {@link AsyncJob.agentOutputPublished}. */
 	agentOutputPublished?: boolean;
+	/** Keep a successful result available to inspectors without pushing it. */
+	silent?: boolean;
 }
 
 /**
@@ -247,6 +249,11 @@ export interface AsyncJobManagerOptions {
 	consumedResultEvictionMs?: number;
 }
 
+interface MessageDeliveryOwner {
+	ownerId: string;
+	sink: AsyncJobDeliverySink;
+}
+
 interface AsyncJobDelivery {
 	jobId: string;
 	text: string;
@@ -254,6 +261,7 @@ interface AsyncJobDelivery {
 	nextAttemptAt: number;
 	lastError?: string;
 	ownerId?: string;
+	messageOwners?: readonly MessageDeliveryOwner[];
 	promise?: Promise<void>;
 	/**
 	 * Job-body metadata a sink needs to render the delivered result,
@@ -295,6 +303,7 @@ export interface AsyncJobRegisterOptions {
 	id?: string;
 	/** Registry id of the agent that owns this job; used to scope cancelAll. */
 	ownerId?: string;
+	messageFailureOwners?: readonly string[];
 	/** Registry id of the subagent this job runs; see {@link AsyncJob.agentId}. */
 	agentId?: string;
 	onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
@@ -331,6 +340,11 @@ export interface AsyncJobRunContext {
 
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
 export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJobRunResult>;
+
+export interface AsyncJobBackgroundOptions {
+	/** Refuse promotion once the job has settled or is already visible. */
+	onlyIfRunningInForeground: boolean;
+}
 
 /**
  * The job surface sessions, tools and subagents use on their root's manager.
@@ -369,7 +383,7 @@ export interface AsyncJobManagerApi {
 	/** Every background job row. */
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[];
 	/** Promote a foreground-backed job to a background job; false for unknown ids. */
-	backgroundJob(jobId: string): boolean;
+	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean;
 	/** Drop a foreground-backed job whose result the foreground call already returned. */
 	releaseForegroundJob(jobId: string): void;
 	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState;
@@ -439,6 +453,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #discardListeners = new WeakMap<AsyncJob, () => void>();
 	#nextAutoId = 1;
 	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
+	readonly #messageOwners = new WeakMap<AsyncJob, readonly MessageDeliveryOwner[]>();
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #maxRunningJobsOption: AsyncJobManagerOptions["maxRunningJobs"];
 	readonly #retentionMs: number;
@@ -535,7 +550,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (existing.status === "running" && !existing.queued) activeCount++;
 		}
 		const maxRunningJobs = this.#maxRunningJobs;
-		if (activeCount >= maxRunningJobs) {
+		// A running job may need a peer's reply before it can give up its slot.
+		if (activeCount >= maxRunningJobs && (type !== "message" || options?.queued !== true)) {
 			throw new Error(
 				`Background job limit reached (${maxRunningJobs}). Wait for running jobs to finish or cancel one.`,
 			);
@@ -562,6 +578,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
 		};
+		if (type === "message" && options?.ownerId !== undefined) {
+			const owners: MessageDeliveryOwner[] = [];
+			for (const ownerId of new Set([options.ownerId, ...(options.messageFailureOwners ?? [])])) {
+				const sink = this.#deliverySinks.get(ownerId);
+				if (sink) owners.push({ ownerId, sink });
+			}
+			this.#messageOwners.set(job, owners);
+		}
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
 			job.progressText = text;
@@ -599,7 +623,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					job.status = "completed";
 					job.resultText = text;
 					this.#recordAgentReply(job);
-					this.#enqueueDelivery(id, text);
+					if (typeof outcome !== "string" && outcome.silent) this.#suppressedDeliveries.add(id);
+					else this.#enqueueDelivery(id, text);
 				}
 			} catch (error) {
 				job.endTime = Date.now();
@@ -660,7 +685,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 		this.#jobs.set(id, job);
 		this.#recordAgentReply(job);
-		this.#enqueueDelivery(id, result.text);
+		if (result.silent) this.#suppressedDeliveries.add(id);
+		else this.#enqueueDelivery(id, result.text);
 		this.#scheduleEviction(id);
 		return id;
 	}
@@ -727,11 +753,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Promote a foreground-backed job to a real background job: it becomes
 	 * visible to listings and its completion is delivered (re-enqueued when it
-	 * already settled during the foreground wait). Returns false for unknown ids.
+	 * already settled during the foreground wait). Check eligibility on this
+	 * row because a worker's snapshot can become stale before promotion.
 	 */
-	backgroundJob(jobId: string): boolean {
+	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean {
 		const job = this.#jobs.get(jobId);
 		if (!job) return false;
+		if (options?.onlyIfRunningInForeground && (job.status !== "running" || !job.foreground)) return false;
 		if (!job.foreground) return true;
 		job.foreground = undefined;
 		// A release that came first no longer discards the row once its run settles.
@@ -875,7 +903,35 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * tombstone) a subagent interrupted purely by process shutdown.
 	 */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
+		if (filter?.ownerId !== undefined) this.#handoffMessageJobs(filter.ownerId);
 		this.#cancelJobs(filter, reason);
+	}
+
+	#handoffMessageJobs(ownerId: string): void {
+		for (const job of this.#jobs.values()) {
+			if (job.ownerId !== ownerId || (job.status !== "running" && job.status !== "failed")) continue;
+			const owners = this.#messageOwners.get(job);
+			if (!owners) continue;
+			const remaining = owners.slice(owners.findIndex(owner => owner.ownerId === ownerId) + 1);
+			const fallback = this.#liveMessageOwner(remaining);
+			if (!fallback) continue;
+			// A notice whose attempt already started remains bound to that sink.
+			if (this.isJobResultConsumed(job.id) || this.#inFlightDeliveries.some(delivery => delivery.jobId === job.id)) {
+				continue;
+			}
+			job.ownerId = fallback.ownerId;
+			const route = remaining.slice(remaining.indexOf(fallback));
+			this.#messageOwners.set(job, route);
+			for (const delivery of this.#deliveries) {
+				if (delivery.jobId !== job.id) continue;
+				delivery.ownerId = fallback.ownerId;
+				delivery.messageOwners = route;
+			}
+		}
+	}
+
+	#liveMessageOwner(owners: readonly MessageDeliveryOwner[] | undefined): MessageDeliveryOwner | undefined {
+		return owners?.find(owner => this.#deliverySinks.get(owner.ownerId) === owner.sink);
 	}
 
 	#cancelJobs(filter?: AsyncJobFilter, reason?: unknown): void {
@@ -1400,12 +1456,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			return;
 		}
 		const job = this.#jobs.get(jobId);
+		const messageOwners = job ? this.#messageOwners.get(job) : undefined;
+		const messageOwner = this.#liveMessageOwner(messageOwners);
+		if (job && messageOwner) job.ownerId = messageOwner.ownerId;
 		this.#queueDelivery({
 			jobId,
 			text,
 			attempt: 0,
 			nextAttemptAt: Date.now(),
 			ownerId: job?.ownerId,
+			messageOwners,
 			jobSnapshot: job
 				? {
 						type: job.type,
@@ -1480,7 +1540,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	#deliverDelivery(delivery: AsyncJobDelivery): Promise<void> {
-		const sink = this.#resolveDeliverySink(delivery.ownerId);
+		const messageOwner = this.#liveMessageOwner(delivery.messageOwners);
+		const sink =
+			delivery.messageOwners === undefined ? this.#resolveDeliverySink(delivery.ownerId) : messageOwner?.sink;
+		if (messageOwner) {
+			delivery.ownerId = messageOwner.ownerId;
+			delivery.messageOwners = [messageOwner];
+			const job = this.#jobs.get(delivery.jobId);
+			if (job) {
+				job.ownerId = messageOwner.ownerId;
+				this.#messageOwners.set(job, delivery.messageOwners);
+			}
+		}
 		if (!sink) {
 			// Dead-letter: owned delivery with no live sink (session disposed or
 			// parked), or unowned delivery with no default sink. Drop it — the

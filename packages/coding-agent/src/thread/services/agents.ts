@@ -432,9 +432,13 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
-		send: (bus, msg) => bus.send(msg),
+		send: (bus, msg, signal) => bus.send(msg, signal ? AbortSignal.any([signal, bridge.exited.signal]) : undefined),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
+		trackQueuedSend: (bus, from, targets, settled, options) => bus.trackQueuedSend(from, targets, settled, options),
+		pendingReplyDeliveries: (bus, from, to, sinceTs) => bus.pendingReplyDeliveries(from, to, sinceTs),
+		onQueuedSendSettled: (bus, to, listener) =>
+			bridge.forward(listener, forward => bus.onQueuedSendSettled(to, forward)),
 		// A wait parked by a dead worker must not swallow the next message for its agent.
 		wait: (bus, agentId, filter, timeoutMs, signal, options) =>
 			bus.wait(

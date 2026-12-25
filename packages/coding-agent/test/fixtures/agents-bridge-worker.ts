@@ -1,6 +1,6 @@
 /**
  * Subagent worker entry for the agents-bridge tests: the real link wiring of
- * `subagent-worker-entry` with only the identity and agents services, plus a
+ * `subagent-worker-entry` with the identity, agents and async job services, plus a
  * probe service that hands the test functions driving real `AgentSession`s
  * homed on this worker.
  */
@@ -8,6 +8,7 @@ import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { AsyncJobManagerApi } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
@@ -24,7 +25,9 @@ import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
+import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { WriteTool } from "../../src/tools/write";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
 export interface PeerReport {
@@ -41,7 +44,7 @@ export interface PeerReport {
 export interface AgentsProbe {
 	threadId(): Promise<string>;
 	/** Build a real session (mock model) and register it as `id` in the (remote) registry. */
-	open(id: string, options: { sessionFile?: string; gated?: boolean }): Promise<string>;
+	open(id: string, options: { sessionFile?: string; gated?: boolean; parentId?: string }): Promise<string>;
 	/** Run a prompt on the local session to completion. */
 	prompt(id: string, text: string): Promise<void>;
 	/** Let gated model calls answer. */
@@ -50,6 +53,8 @@ export interface AgentsProbe {
 	rewriteInterior(id: string, text: string): Promise<void>;
 	/** Custom message types of the local session's transcript. */
 	localCustomTypes(id: string): Promise<string[]>;
+	writePeer(manager: AsyncJobManagerApi, from: string, to: string, body: string): Promise<string | undefined>;
+	registerPeerNoticeSink(manager: AsyncJobManagerApi, ownerId: string): Promise<void>;
 	/** Keep the current ref object for `id`. */
 	grab(id: string): Promise<number>;
 	/** CAS `setStatus` with the grabbed ref, then with a fresh one. */
@@ -197,6 +202,7 @@ const probe: AgentsProbe = {
 			kind: "sub",
 			session,
 			sessionFile: options.sessionFile ?? null,
+			parentId: options.parentId,
 			status: "idle",
 		});
 		registry.syncSessionStatus(id, session);
@@ -220,6 +226,25 @@ const probe: AgentsProbe = {
 	},
 	localCustomTypes: async id =>
 		local(id).messages.flatMap(message => (message.role === "custom" ? [message.customType] : [])),
+	writePeer: async (manager, from, to, body) => {
+		const session = local(from);
+		const write = new WriteTool({
+			cwd: session.sessionManager.getCwd(),
+			hasUI: false,
+			settings: session.settings,
+			taskDepth: 1,
+			agentRegistry: AgentRegistry.global(),
+			asyncJobManager: manager,
+			getAgentId: () => from,
+			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+			getSessionSpawns: () => null,
+		});
+		const result = await write.execute(`peer-${to}`, { path: `agent://${to}`, content: body });
+		return result.details?.message?.jobId;
+	},
+	registerPeerNoticeSink: async (manager, ownerId) => {
+		manager.registerDeliverySink(ownerId, () => {});
+	},
 	grab: async id => {
 		const ref = AgentRegistry.global().get(id);
 		if (!ref) throw new Error(`no ref ${id}`);
@@ -391,7 +416,12 @@ const probeService: ThreadService = {
 	},
 };
 
-const services: readonly ThreadService[] = [identityThreadService, agentsThreadService, probeService];
+const services: readonly ThreadService[] = [
+	identityThreadService,
+	agentsThreadService,
+	asyncJobsThreadService,
+	probeService,
+];
 
 function isInit(value: unknown): value is SubagentWorkerInit {
 	return (

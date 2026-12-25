@@ -530,6 +530,103 @@ async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
 	}
 }
 
+function peerJournalId(name: string): string | undefined {
+	if (
+		path.basename(name) !== name ||
+		!name.endsWith(".jsonl") ||
+		name.includes(".bak") ||
+		isAdvisorTranscriptName(name)
+	) {
+		return undefined;
+	}
+	return name.slice(0, -".jsonl".length);
+}
+
+export function samePersistedPeer(
+	firstId: string,
+	secondId: string,
+	firstJournal: string | null,
+	secondJournal: string | null,
+): boolean {
+	return (
+		firstId === secondId ||
+		(firstJournal !== null && secondJournal !== null && isSameJournalFile(firstJournal, secondJournal))
+	);
+}
+
+async function namedJournalEntries(root: string, name: string): Promise<string[]> {
+	const candidates: string[] = [];
+	const directories = [root];
+	while (directories.length > 0) {
+		const dir = directories.pop()!;
+		const entries = await localDirEntries(dir);
+		const stems = new Set<string>();
+		for (const entry of entries) {
+			if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+			const stem = peerJournalId(entry.name);
+			if (stem === undefined) continue;
+			stems.add(stem);
+			if (stem === name) candidates.push(path.join(dir, entry.name));
+		}
+		// The roster follows directories belonging to an actual child journal.
+		for (const entry of entries) {
+			if (entry.isDirectory() && stems.has(entry.name)) directories.push(path.join(dir, entry.name));
+		}
+	}
+	return candidates;
+}
+
+export type PersistedJournalAliasMatch = (journal: string) => Promise<boolean>;
+
+async function localArtifactRoot(hint: string): Promise<string> {
+	let journal = path.resolve(hint);
+	for (;;) {
+		const parent = path.resolve(`${path.dirname(journal)}.jsonl`);
+		if (parent === journal) break;
+		try {
+			if (!(await fs.promises.stat(parent)).isFile()) break;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") break;
+			throw error;
+		}
+		journal = parent;
+	}
+	return journal.slice(0, -".jsonl".length);
+}
+
+/** Probe possible aliases without waiting for roster discovery to bind the name. */
+export function persistedJournalAliasMatcher(
+	hint: string,
+	name: string,
+	lookupRoot?: () => Promise<string | undefined>,
+): PersistedJournalAliasMatch | undefined {
+	const filename = `${name}.jsonl`;
+	if (!hint.endsWith(".jsonl") || peerJournalId(filename) !== name) return undefined;
+	let root: Promise<string> | undefined;
+	let candidates: Promise<string[]> | undefined;
+	return async journal => {
+		const file = path.resolve(journal);
+		const sameName = path.basename(file) === filename;
+		const onDisk = fs.existsSync(file);
+		if (!sameName && !onDisk) return false;
+		// Roster discovery cannot bind a different-name copy of a locally held journal to its live writer.
+		if (lookupRoot && !sameName && sessionJournalLiveness(file) === "copy") return false;
+		// Indexed roots can still contain materialized journals with physical aliases.
+		root ??= lookupRoot
+			? lookupRoot().then(stored =>
+					stored ? path.resolve(stored).slice(0, -".jsonl".length) : localArtifactRoot(hint),
+				)
+			: localArtifactRoot(hint);
+		const artifactRoot = await root;
+		if (sameName && file.startsWith(`${artifactRoot}${path.sep}`)) return true;
+		if (!onDisk) return false;
+		if (isSameJournalFile(path.join(artifactRoot, filename), file)) return true;
+		candidates ??= namedJournalEntries(artifactRoot, name);
+		return (await candidates).some(entry => isSameJournalFile(entry, file));
+	};
+}
+
 /**
  * The few records a roster row needs: a subagent's first `session_init`,
  * which normally precedes its conversation, or an advisor's header (its
@@ -1897,10 +1994,8 @@ async function registerPersistedSubagentsFromDir(
 		sessionFile: string,
 		liveness: LiveJournalHolder,
 	): Promise<void> => {
-		// Advisor transcripts are observability-only and never peers, so a
-		// live one is simply not listed.
-		if (isAdvisorTranscriptName(entryName)) return;
-		const liveId = entryName.slice(0, -".jsonl".length);
+		const liveId = peerJournalId(entryName);
+		if (liveId === undefined) return;
 		let live: AgentRef | undefined;
 		if (liveness === "here") {
 			for (const ref of registry.list()) {
