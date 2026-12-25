@@ -2534,6 +2534,43 @@ export class SessionExclusiveStopError extends Error {
 	}
 }
 
+/** What an `OMP_SESSION_EXCLUSIVE=1` stop knows of its cause when it starts. */
+interface ExclusiveStopDetail {
+	/** The holder the caller already knows: a refused claim's, as its wait heard it while that holder's lease was live. */
+	holder?: SessionClaimHolder;
+	/** The reason in words, in place of the reason's default. */
+	why?: string;
+	/**
+	 * Set when a claim the storage refused stops the session: whether its final attempt was locked out (see
+	 * `SessionAcquireOptions.onLockedOut`).
+	 */
+	refusedClaim?: { lockedOut: boolean };
+}
+
+/**
+ * The cause an `OMP_SESSION_EXCLUSIVE=1` stop prints after `Session <id> stops (<reason>): `, from `why`, the
+ * holder its lease row names (`holder`, `undefined` when the stop found none: no row, or a read that failed or
+ * timed out, which the text does not tell apart) and, for a refused claim, how its final attempt ended. Database
+ * lock contention on the final attempt is reported whatever the row says, and a holder whose heartbeat expired is
+ * never called one that holds the lease: when `why` is the reason's default wording (`defaultWhy`), which claims a
+ * live holder, an expired holder gets a neutral reason instead; a specific reason (a takeover) is kept. `lastSeen`
+ * marks a holder the claim's wait heard because the stop could not read the row.
+ */
+export function exclusiveStopText(
+	why: string,
+	holder: SessionClaimHolder | undefined,
+	options: { refusedClaim?: { lockedOut: boolean }; lastSeen?: boolean; defaultWhy?: boolean } = {},
+): string {
+	const row = holder
+		? `host ${holder.host}, pid ${holder.pid}${holder.expired ? ", whose heartbeat has expired" : ""}${options.lastSeen ? ", as last seen while waiting" : ""}`
+		: undefined;
+	const names = row ? `its lease row names ${row}` : "the stop could not name its lease's holder";
+	if (options.refusedClaim?.lockedOut) return `database lock contention blocked its final claim attempt; ${names}`;
+	if (options.refusedClaim && (!holder || holder.expired)) return `its claim was refused; ${names}`;
+	if (options.defaultWhy && holder?.expired) return `this process does not hold its lease (${row})`;
+	return row ? `${why} (${row})` : why;
+}
+
 /**
  * No row of the session can be confirmed: it is in memory, or its persistent storage says nothing about durability.
  * The session runs as usual; only confirmations are refused.
@@ -3559,7 +3596,7 @@ export class SessionManager {
 	 * storage without `acquireSessionClaim` answers `held`.
 	 */
 	async #holdClaim(
-		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } = {},
+		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void; onLockedOut?: () => void } = {},
 	): Promise<"held" | "refused" | "superseded"> {
 		const sessionFile = this.#sessionFile;
 		if (!this.#storage.acquireSessionClaim || !this.#persist || !sessionFile) return "held";
@@ -3604,11 +3641,15 @@ export class SessionManager {
 		if (this.#released) return;
 		if (!this.#storage.acquireSessionClaim) return this.#waitForOpenFileClaim(options);
 		let holder: SessionClaimHolder | undefined;
+		let lockedOut = false;
 		const outcome = await this.#holdClaim({
 			waitMs: options.waitMs,
 			onWait: found => {
 				holder = found;
 				options.onWait?.(found);
+			},
+			onLockedOut: () => {
+				lockedOut = true;
 			},
 		});
 		if (outcome === "refused") {
@@ -3622,7 +3663,11 @@ export class SessionManager {
 				// A close, a switch or a write's move off the file during the read leaves nothing to move here.
 				if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
 			}
-			this.#moveOffSessionFile("open-elsewhere", { holder, why: "another omp process holds its lease" });
+			this.#moveOffSessionFile("open-elsewhere", {
+				holder,
+				why: "another omp process holds its lease",
+				refusedClaim: { lockedOut },
+			});
 		} else if (outcome === "held") {
 			await this.#reloadIfWrittenElsewhere();
 		}
@@ -3951,17 +3996,17 @@ export class SessionManager {
 	 * Stop this `OMP_SESSION_EXCLUSIVE=1` session instead of moving it to
 	 * another id: seal it, so nothing more is written anywhere, and end the
 	 * process non-zero, naming the reason and, for a lease, its holder's host
-	 * and pid. The launcher that named the session restarts it under the
-	 * same id. The holder is looked up for at most
-	 * {@link EXCLUSIVE_STOP_HOLDER_LOOKUP_MS}: a database that stopped
-	 * answering must not keep a sealed session's process alive. Until the
-	 * process ends, a flush or close that finds an entry storage does not hold
-	 * rejects with the stop instead of reporting it saved.
+	 * and pid ({@link exclusiveStopText}). The launcher that named the session
+	 * restarts it under the same id. The holder is read from the lease row as
+	 * it stands for at most {@link EXCLUSIVE_STOP_HOLDER_LOOKUP_MS}: a database
+	 * that stopped answering must not keep a sealed session's process alive.
+	 * A refused claim's stop reads it again even when the claim's wait heard a
+	 * holder, whose lease may have expired since; when that read gives nothing,
+	 * the stop names the holder the wait heard, as last seen. Until the
+	 * process ends, a flush or close that finds an entry storage does not
+	 * hold rejects with the stop instead of reporting it saved.
 	 */
-	#stopExclusive(
-		reason: SessionPersistenceNotice["reason"],
-		detail: { holder?: SessionClaimHolder; why?: string },
-	): void {
+	#stopExclusive(reason: SessionPersistenceNotice["reason"], detail: ExclusiveStopDetail): void {
 		if (this.#exclusiveStop) return;
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
@@ -3982,17 +4027,21 @@ export class SessionManager {
 		void (async () => {
 			try {
 				const lookup =
-					detail.holder === undefined && reason === "open-elsewhere"
+					reason === "open-elsewhere" && (detail.holder === undefined || detail.refusedClaim)
 						? this.#storage.sessionClaimHolder?.(this.#leaseId())
 						: undefined;
-				const holder =
-					detail.holder ??
-					(lookup &&
-						(await Promise.race([
-							lookup.catch(() => undefined),
-							Bun.sleep(EXCLUSIVE_STOP_HOLDER_LOOKUP_MS).then(() => undefined),
-						])));
-				const by = holder ? ` (host ${holder.host}, pid ${holder.pid})` : "";
+				const read =
+					lookup &&
+					(await Promise.race([
+						lookup.catch(() => undefined),
+						Bun.sleep(EXCLUSIVE_STOP_HOLDER_LOOKUP_MS).then(() => undefined),
+					]));
+				const holder = read ?? detail.holder;
+				const text = exclusiveStopText(why, holder, {
+					refusedClaim: detail.refusedClaim,
+					lastSeen: !read && detail.holder !== undefined && detail.refusedClaim !== undefined,
+					defaultWhy: detail.why === undefined,
+				});
 				logger.error("Session stops: OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id", {
 					sessionId,
 					sessionFile,
@@ -4000,7 +4049,7 @@ export class SessionManager {
 					holder,
 				});
 				process.stderr.write(
-					`Session ${sessionId} stops (${reason}): ${why}${by}. OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id.\n`,
+					`Session ${sessionId} stops (${reason}): ${text}. OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id.\n`,
 				);
 			} finally {
 				announced.resolve();
@@ -4542,7 +4591,7 @@ export class SessionManager {
 	 */
 	#moveOffSessionFile(
 		reason: SessionPersistenceNotice["reason"],
-		detail: { holder?: SessionClaimHolder; why?: string } = {},
+		detail: ExclusiveStopDetail = {},
 		place?: { dir: string; parentSession: string },
 		{ recordLeft = true }: { recordLeft?: boolean } = {},
 	): string | undefined {
@@ -7693,14 +7742,19 @@ export class SessionManager {
 		// the switch's duplicate slot go.
 		const rereads = this.#rereadsItsOwnSession(sessionId, key);
 		let holder: SessionClaimHolder | undefined;
+		let lockedOut = false;
 		let release: (() => void) | null;
 		for (;;) {
 			holder = undefined;
+			lockedOut = false;
 			release = await storage.acquireSessionClaim(sessionId, key, {
 				waitMs: claim.waitMs,
 				onWait: found => {
 					holder = found;
 					claim.onWait?.(found);
+				},
+				onLockedOut: () => {
+					lockedOut = true;
 				},
 				writer: true,
 				handover: rereads || this.#reclaimsJournalHandedToClone(sessionId, key),
@@ -7716,7 +7770,7 @@ export class SessionManager {
 		// The claim is this call's until the load adopts it with the id: every other way out lets it go, a throw, a
 		// file that holds another session by then, or one emptied since its header was read (a new session starts
 		// there, under an id of its own).
-		const claimed = { sessionId, release, holder, adopted: false };
+		const claimed = { sessionId, release, holder, lockedOut, adopted: false };
 		try {
 			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads });
 		} finally {
@@ -7896,6 +7950,8 @@ export class SessionManager {
 				sessionId: string;
 				release: (() => void) | null;
 				holder: SessionClaimHolder | undefined;
+				/** Whether the storage reported the claim's final attempt locked out (`onLockedOut`). */
+				lockedOut: boolean;
 				adopted: boolean;
 			};
 			/**
@@ -8242,7 +8298,11 @@ export class SessionManager {
 				else {
 					this.#moveOffSessionFile(
 						"open-elsewhere",
-						{ holder: claimed.holder, why: "another omp process holds its lease" },
+						{
+							holder: claimed.holder,
+							why: "another omp process holds its lease",
+							refusedClaim: { lockedOut: claimed.lockedOut },
+						},
 						undefined,
 						{ recordLeft: false },
 					);

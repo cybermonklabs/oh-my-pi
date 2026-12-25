@@ -166,9 +166,14 @@ export interface LeaseDb extends AsyncDisposable {
 	/**
 	 * Lock `sessionId`'s lease row `FOR UPDATE` in a transaction of another
 	 * connection, held until the returned function runs, as a slow or stuck
-	 * client would.
+	 * client would. With `withinMs` the row lock is tried, not waited for
+	 * (`NOWAIT`), and the setup is bounded: a row locked elsewhere fails it at
+	 * once, and a setup with no answer within `withinMs` fails at that bound.
+	 * A failed setup closes its client at once. `NOWAIT` covers the row lock
+	 * only: a statement that waits for a table lock can stay on the server
+	 * after the close.
 	 */
-	lockLeaseRow(sessionId: string): Promise<() => Promise<void>>;
+	lockLeaseRow(sessionId: string, withinMs?: number): Promise<() => Promise<void>>;
 	/** Drop the fixture's tables and close its clients; narrows AsyncDisposable's PromiseLike to Promise. */
 	[Symbol.asyncDispose](): Promise<void>;
 	/**
@@ -277,24 +282,39 @@ export async function openLeaseDb(
 			const listed = new Set((await sql(query)).map(row => Number(row.port)));
 			return ports.filter(port => listed.has(port));
 		},
-		async lockLeaseRow(sessionId) {
+		async lockLeaseRow(sessionId, withinMs) {
 			const locker = leaseClient(dsn, durable);
 			const locked = Promise.withResolvers<void>();
 			const unlock = Promise.withResolvers<void>();
 			const held = mysqlTestClient(locker, isolation).transaction(async transaction => {
 				await transaction.unsafe(
-					`SELECT holder FROM ${leaseTable} WHERE session_id = ${placeholder(1)} FOR UPDATE`,
+					`SELECT holder FROM ${leaseTable} WHERE session_id = ${placeholder(1)} FOR UPDATE${withinMs === undefined ? "" : " NOWAIT"}`,
 					[sessionId],
 				);
 				locked.resolve();
 				await unlock.promise;
 			});
 			held.catch((err: unknown) => locked.reject(err));
-			try {
-				await locked.promise;
-			} catch (error) {
-				await endLeaseClient(locker);
-				throw error;
+			if (withinMs === undefined) {
+				try {
+					await locked.promise;
+				} catch (error) {
+					await endLeaseClient(locker);
+					throw error;
+				}
+			} else {
+				try {
+					await withTimeout(
+						locked.promise,
+						withinMs,
+						`the lease row of ${sessionId} was not locked within ${withinMs} ms`,
+					);
+				} catch (error) {
+					unlock.resolve();
+					await locker.close({ timeout: 0 });
+					liveClients.delete(locker);
+					throw error;
+				}
 			}
 			return async () => {
 				unlock.resolve();
