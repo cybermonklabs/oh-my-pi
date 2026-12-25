@@ -6,6 +6,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "@oh-my-pi/pi-coding-agent/async";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
@@ -203,6 +204,11 @@ describe("createAgentSession session storage isolation", () => {
 			const replacement = registry.get("reused-worker");
 			expect(replacement).not.toBe(corpse);
 			expect(replacement?.session).toBe(session);
+			// A fresh spawn is another session instance than the record it reclaimed.
+			expect(corpse.instanceId).toBeString();
+			expect(session.instanceId).toBeString();
+			expect(session.instanceId).not.toBe(corpse.instanceId);
+			expect(replacement?.instanceId).toBe(session.instanceId);
 		} finally {
 			await session?.dispose();
 			await lifecycle.dispose();
@@ -226,6 +232,10 @@ describe("createAgentSession session storage isolation", () => {
 			sessionFile,
 			status: "parked",
 		});
+		// The id of the endpoint that parked, which the revive must carry over (attaching the session would
+		// otherwise overwrite it).
+		const parkedInstance = parked.instanceId;
+		expect(parkedInstance).toBeString();
 		const { session } = await createAgentSession(
 			options({
 				agentDir: undefined,
@@ -237,10 +247,61 @@ describe("createAgentSession session storage isolation", () => {
 		try {
 			expect(registry.get("revived-worker")).toBe(parked);
 			expect(parked).toMatchObject({ status: "running", session, sessionFile });
+			// The revive of this exact parked record carries its session instance over.
+			expect(parkedInstance).toBe(session.instanceId);
+			expect(parked.instanceId).toBe(parkedInstance);
 		} finally {
 			await session.dispose();
 		}
 		expect(registry.get("revived-worker")).toBeUndefined();
+	});
+
+	it("starts a fresh spawn's session with the instance id its launch fixed before any job holds it", async () => {
+		// If this regresses, a run launched before its task job registers mints another id, and messages held for
+		// the launch (addressed to the launch's id) never reach its session.
+		const { options } = setup();
+		const registry = new AgentRegistry();
+		const { session } = await createAgentSession(
+			options({
+				...subagent(registry, "early-worker", "early worker"),
+				expectedAgentRef: null,
+				instanceId: "early-launch-1",
+			}),
+		);
+		try {
+			expect(session.instanceId).toBe("early-launch-1");
+			expect(registry.get("early-worker")?.instanceId).toBe("early-launch-1");
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("starts a fresh spawn's session with the instance id its queued launch job fixed", async () => {
+		const { options } = setup();
+		const registry = new AgentRegistry();
+		const jobs = new AsyncJobManager({});
+		const start = Promise.withResolvers<string>();
+		jobs.register("task", "launched-worker", () => start.promise, {
+			id: "launched-worker",
+			agentId: "launched-worker",
+			queued: true,
+			agentInstanceId: "launch-instance-1",
+		});
+		const { session } = await createAgentSession(
+			options({
+				...subagent(registry, "launched-worker", "launched worker"),
+				asyncJobManager: jobs,
+				expectedAgentRef: null,
+			}),
+		);
+		try {
+			expect(session.instanceId).toBe("launch-instance-1");
+			expect(registry.get("launched-worker")?.instanceId).toBe("launch-instance-1");
+		} finally {
+			await session.dispose();
+			start.resolve("done");
+			await jobs.dispose();
+		}
 	});
 
 	it("suspends the exact Vibe owner scope before global lifecycle teardown", async () => {

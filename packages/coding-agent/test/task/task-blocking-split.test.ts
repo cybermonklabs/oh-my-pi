@@ -159,4 +159,31 @@ describe("task per-item blocking split", () => {
 		expect(result.details?.async?.state).toBe("failed");
 		expect(manager.getJob("WorkerThree")).toBeUndefined();
 	});
+
+	it("fixes a background spawn's session-instance id at launch: its job and its run carry the same one", async () => {
+		// If this regresses, a spawn waiting for its slot has no instance id on its job, so a message sent to it while
+		// it starts has no address and is refused, or its session starts with another id than the one held mail carries.
+		mockDiscovery(agents);
+		const launched = Promise.withResolvers<string | undefined>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async ({ id, agent, agentInstanceId }) => {
+			launched.resolve(agentInstanceId);
+			await release.promise;
+			return taskResult(id, agent.name);
+		});
+		const manager = createManager();
+		const tool = await createTool(manager);
+		const executing = tool.execute("tc-launch-id", {
+			context: "ctx",
+			tasks: [{ name: "WorkerFour", agent: "task", task: "Build." }],
+		});
+		try {
+			const instance = await launched.promise;
+			expect(instance).toBeString();
+			expect(manager.getJob("WorkerFour")?.agentInstanceId).toBe(instance);
+		} finally {
+			release.resolve();
+			await executing;
+		}
+	});
 });

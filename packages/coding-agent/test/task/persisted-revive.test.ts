@@ -34,6 +34,7 @@ import {
 	AgentRegistry,
 	qualifyPersistedAgentId,
 	type RegisterInput,
+	refInstanceId,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -333,15 +334,22 @@ async function expectReadBlocked(session: AgentSession, blockedPath: string, rea
 	await expect(read.execute("denied", { path: blockedPath })).rejects.toThrow(reason);
 }
 
-const wakeRecord = (from: string): CustomMessage => ({
-	role: "custom",
-	customType: "irc:incoming",
-	content: "send me the full table",
-	display: true,
-	details: { id: "irc-42", from, message: "send me the full table" },
-	attribution: "agent",
-	timestamp: Date.now(),
-});
+/**
+ * A wake record as the IrcBridge writes it: it names the session instance of the sender's message, which the
+ * bus records from the sender's registry record (none for a sender without one).
+ */
+const wakeRecord = (from: string): CustomMessage => {
+	const fromInstance = refInstanceId(AgentRegistry.global().get(from));
+	return {
+		role: "custom",
+		customType: "irc:incoming",
+		content: "send me the full table",
+		display: true,
+		details: { id: "irc-42", from, message: "send me the full table", ...(fromInstance ? { fromInstance } : {}) },
+		attribution: "agent",
+		timestamp: Date.now(),
+	};
+};
 
 /** Registers Main and the parked ref, then cold-revives it with the real wake monitor. */
 async function reviveRegistered(eventBus?: EventBus): Promise<{ ref: AgentRef; handle: RevivedSessionHandle }> {

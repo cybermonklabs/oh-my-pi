@@ -197,11 +197,23 @@ export interface AsyncJob {
 	 */
 	ownerId?: string;
 	/**
+	 * Session-instance id of the owner conversation this job's result is for (`session/session-instance.ts`):
+	 * only a delivery sink registered with that instance takes it ({@link DeliverySinkOptions.instanceId}), never
+	 * a newer holder of the owner's name. Unset, the owner's name decides.
+	 */
+	ownerInstanceId?: string;
+	/**
 	 * Registry id of the subagent this job runs (task/tan/vibe jobs). Lets
 	 * job-view code link a job row to its AgentRegistry ref even when the job
 	 * id differs from the agent id (vibe turn jobs, tan clones).
 	 */
 	agentId?: string;
+	/**
+	 * Session-instance id the launch this job runs minted for its agent before the agent's session exists
+	 * (`session/session-instance.ts`): its session starts with it, so a message held for the launch while it
+	 * waits for a slot reaches that session and no later agent of the same id.
+	 */
+	agentInstanceId?: string;
 	/**
 	 * Whether this job's turn published the agent's `<agentId>.md` output. A
 	 * follow-up turn that neither yielded nor produced a message result writes
@@ -266,6 +278,33 @@ export interface AsyncJobProcess {
 /** Delivery callback for a settled job's result text. */
 export type AsyncJobDeliverySink = (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
 
+/** How a delivery sink names the conversation it delivers into; see {@link AsyncJobManagerApi.registerDeliverySink}. */
+export interface DeliverySinkOptions {
+	/** The session-instance id of the conversation the sink delivers into now (read at each delivery). */
+	instanceId?: () => string | undefined;
+}
+
+/** Options of an already-settled job's delivery (`publishCompleted`, `publishFailed`). */
+export interface PublishSettledOptions {
+	id?: string;
+	ownerId?: string;
+	/** See {@link AsyncJob.ownerInstanceId}. */
+	ownerInstanceId?: string;
+	agentId?: string;
+}
+
+/**
+ * Whether a sink that delivers into instance `sinkInstance` may take `job`: a job bound to an owner instance
+ * goes to that instance only. A sink that names no instance takes it (its own side checks, if any).
+ */
+export function sinkTakesJob(
+	job: Pick<AsyncJob, "ownerInstanceId"> | undefined,
+	sinkInstance: (() => string | undefined) | undefined,
+): boolean {
+	if (job?.ownerInstanceId === undefined || sinkInstance === undefined) return true;
+	return sinkInstance() === job.ownerInstanceId;
+}
+
 export interface AsyncJobManagerOptions {
 	/**
 	 * Delivery sink for UNOWNED completions (jobs registered without an
@@ -318,6 +357,11 @@ interface AsyncJobDelivery {
 	nextAttemptAt: number;
 	lastError?: string;
 	ownerId?: string;
+	/**
+	 * The job's {@link AsyncJob.ownerInstanceId}, taken when the delivery was queued: a retry after the job row was
+	 * evicted still goes only to that owner instance.
+	 */
+	ownerInstanceId?: string;
 	messageOwners?: readonly MessageDeliveryOwner[];
 	promise?: Promise<void>;
 	/**
@@ -362,10 +406,14 @@ export interface AsyncJobRegisterOptions {
 	slug?: string;
 	/** Registry id of the agent that owns this job; used to scope cancelAll. */
 	ownerId?: string;
+	/** See {@link AsyncJob.ownerInstanceId}. */
+	ownerInstanceId?: string;
 	/** Ancestors that may receive a message failure after its sender's sink closes. */
 	messageFailureOwners?: readonly string[];
 	/** Registry id of the subagent this job runs; see {@link AsyncJob.agentId}. */
 	agentId?: string;
+	/** See {@link AsyncJob.agentInstanceId}. */
+	agentInstanceId?: string;
 	onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	/** Register the job in queued state; see {@link AsyncJob.queued}. */
 	queued?: boolean;
@@ -431,15 +479,10 @@ export interface AsyncJobManagerApi {
 		type: AsyncJobType,
 		label: string,
 		result: AsyncJobRunResult,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: PublishSettledOptions,
 	): string;
 	/** Deliver an already-failed result without consuming a running-job slot. */
-	publishFailed(
-		type: AsyncJobType,
-		label: string,
-		errorText: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string;
+	publishFailed(type: AsyncJobType, label: string, errorText: string, options: PublishSettledOptions): string;
 	/**
 	 * Cancel one running job, aborting it with `reason`; a filter whose owner does not
 	 * match reads as not-found.
@@ -481,8 +524,11 @@ export interface AsyncJobManagerApi {
 	/** Records of evicted jobs matching the filter, most recently evicted first. */
 	getEvictedJobs(filter?: AsyncJobFilter): EvictedJob[];
 	waitForAll(): Promise<void>;
-	/** Route completions of jobs owned by `ownerId` to `sink`; returns the unregister. */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void;
+	/**
+	 * Route completions of jobs owned by `ownerId` to `sink`; returns the unregister. With `options.instanceId`,
+	 * a job bound to another owner instance ({@link AsyncJob.ownerInstanceId}) is not handed to it.
+	 */
+	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void;
 	/** Wait until every job owned by `ownerId` settled; false when `timeoutMs` elapses first. */
 	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean>;
 	/** Cancel every job owned by `ownerId`, aborting each with `reason`, then wait until `deadlineAt`. */
@@ -563,6 +609,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Session-wide ids already exposed on background/settled jobs; auto slugs never recycle these. */
 	readonly #usedAutoIds = new Set<string>();
 	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
+	/** The instance each sink delivers into, for sinks registered with one ({@link DeliverySinkOptions.instanceId}). */
+	readonly #sinkInstances = new WeakMap<AsyncJobDeliverySink, () => string | undefined>();
 	readonly #messageOwners = new WeakMap<AsyncJob, readonly MessageDeliveryOwner[]>();
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #maxRunningJobsOption: AsyncJobManagerOptions["maxRunningJobs"];
@@ -716,7 +764,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			abortController,
 			promise: Promise.resolve(),
 			ownerId: options?.ownerId,
+			...(options?.ownerInstanceId ? { ownerInstanceId: options.ownerInstanceId } : {}),
 			agentId: options?.agentId,
+			...(options?.agentInstanceId ? { agentInstanceId: options.agentInstanceId } : {}),
 			process: options?.process,
 			widgetInputs: options?.widgetInputs,
 			queued: options?.queued === true,
@@ -813,7 +863,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		type: AsyncJobType,
 		label: string,
 		result: AsyncJobRunResult,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: PublishSettledOptions,
 	): string {
 		if (this.#disposed) throw new Error("Async job manager is disposed");
 		return this.#publishSettled(
@@ -834,12 +884,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * Deliver an already-failed result through the normal owner-scoped job
 	 * queue without consuming a running-job slot.
 	 */
-	publishFailed(
-		type: AsyncJobType,
-		label: string,
-		errorText: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
-	): string {
+	publishFailed(type: AsyncJobType, label: string, errorText: string, options: PublishSettledOptions): string {
 		return this.#publishSettled(type, label, options, { status: "failed", errorText }, errorText);
 	}
 
@@ -847,7 +892,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#publishSettled(
 		type: AsyncJobType,
 		label: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: PublishSettledOptions,
 		settled: Pick<AsyncJob, "status" | "resultText" | "errorText" | "structured" | "agentOutputPublished">,
 		deliveryText: string | undefined,
 	): string {
@@ -862,6 +907,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
 			ownerId: options.ownerId,
+			...(options.ownerInstanceId ? { ownerInstanceId: options.ownerInstanceId } : {}),
 			agentId: options.agentId,
 			...settled,
 		};
@@ -881,7 +927,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * a reply `wait` must not keep reporting as owed.
 	 */
 	#recordAgentReply(job: AsyncJob): void {
-		if (job.agentId !== undefined && job.ownerId !== undefined) IrcBus.recordReply(job.agentId, job.ownerId);
+		// The reply counts toward the owner instance the job's result was for, not every conversation of the name.
+		if (job.agentId !== undefined && job.ownerId !== undefined) {
+			IrcBus.recordReply(job.agentId, job.ownerId, job.ownerInstanceId);
+		}
 	}
 
 	/**
@@ -1182,8 +1231,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * mapping only while it still points at `sink`, so a revived session's fresh
 	 * registration survives its parked predecessor's late cleanup.
 	 */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void {
+	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void {
 		this.#deliverySinks.set(ownerId, sink);
+		if (options?.instanceId) this.#sinkInstances.set(sink, options.instanceId);
 		return () => {
 			if (this.#deliverySinks.get(ownerId) === sink) this.#deliverySinks.delete(ownerId);
 		};
@@ -1707,6 +1757,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			attempt: 0,
 			nextAttemptAt: Date.now(),
 			ownerId: job?.ownerId,
+			...(job?.ownerInstanceId ? { ownerInstanceId: job.ownerInstanceId } : {}),
 			messageOwners,
 			jobSnapshot: job
 				? {
@@ -1794,6 +1845,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				job.ownerId = messageOwner.ownerId;
 				this.#messageOwners.set(job, delivery.messageOwners);
 			}
+		}
+		// The owner instance the delivery carries from its queueing: also after the job row was evicted.
+		if (sink && !sinkTakesJob(delivery, this.#sinkInstances.get(sink))) {
+			// The owner's name now belongs to another conversation than the one this result is for: it is not
+			// handed to that one. The job row keeps the result until retention eviction.
+			logger.warn("Async job delivery refused: the owner's name holds another session instance", {
+				jobId: delivery.jobId,
+				ownerId: delivery.ownerId,
+			});
+			delivery.promise = Promise.resolve();
+			this.#notifyDeliverySettled(delivery);
+			return delivery.promise;
 		}
 		if (!sink) {
 			// Dead-letter: owned delivery with no live sink (session disposed or
@@ -1900,6 +1963,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			agentId: snapshot.agentId,
 			agentOutputPublished: snapshot.agentOutputPublished,
 			latestDetails: snapshot.latestDetails,
+			...(delivery.ownerId !== undefined ? { ownerId: delivery.ownerId } : {}),
+			...(delivery.ownerInstanceId ? { ownerInstanceId: delivery.ownerInstanceId } : {}),
 		};
 	}
 

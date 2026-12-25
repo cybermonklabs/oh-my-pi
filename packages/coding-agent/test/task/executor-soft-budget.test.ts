@@ -8,7 +8,7 @@ import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import type { RpcSubagentFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
@@ -81,13 +81,18 @@ function scoutSession(onPrompt: (fake: FakeSession, index: number) => unknown, o
 	return Object.assign(fake, { wakeObserver: () => observer });
 }
 
+/**
+ * A wake record as the IrcBridge writes it: it names the session instance of the sender's message, which the
+ * bus records from the sender's registry record (none for a sender without one).
+ */
 function ircRecord(from: string, body: string, id: string, timestamp = Date.now()): CustomMessage {
+	const fromInstance = refInstanceId(AgentRegistry.global().get(from));
 	return {
 		role: "custom",
 		customType: "irc:incoming",
 		content: body,
 		display: true,
-		details: { id, from, message: body },
+		details: { id, from, message: body, ...(fromInstance ? { fromInstance } : {}) },
 		attribution: "agent",
 		timestamp,
 	};

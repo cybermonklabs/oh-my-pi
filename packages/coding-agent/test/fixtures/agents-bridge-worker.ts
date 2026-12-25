@@ -66,7 +66,17 @@ export interface AgentsProbe {
 	localSpend(id: string): Promise<{ aiu: AiuTotals | undefined; extensionRoots: EffectiveExtensionRoots }>;
 	/** Run a prompt and report the actual model and effort passed to its provider. */
 	prompt(id: string, text: string): Promise<ProviderSelection | undefined>;
-	writePeer(manager: AsyncJobManagerApi, from: string, to: string, body: string): Promise<string | undefined>;
+	/**
+	 * Write `agent://<to>` from `from`. With `fileGate`, the write blocks (on the worker thread) when it asks for the
+	 * sender's transcript, which it does right after its one lookup of `to`, until slot 0 of the buffer is non-zero.
+	 */
+	writePeer(
+		manager: AsyncJobManagerApi,
+		from: string,
+		to: string,
+		body: string,
+		fileGate?: SharedArrayBuffer,
+	): Promise<string | undefined>;
 	registerPeerNoticeSink(manager: AsyncJobManagerApi, ownerId: string): Promise<void>;
 	/** Emit a tool call on a specific session, even after another session takes its id. */
 	toolCall(key: string, toolName: string): Promise<void>;
@@ -146,6 +156,10 @@ export interface AgentsProbe {
 	 * `to`'s run sees (from its descendant), not a peer's that waits for a turn of its own.
 	 */
 	inRunFrom(to: string, from: string): Promise<boolean>;
+	/** Session-instance id of the local session of `id`. */
+	instanceId(id: string): Promise<string | undefined>;
+	/** Start a new conversation on the local session of `id` (`/new`). */
+	renew(id: string): Promise<void>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -258,7 +272,7 @@ const probe: AgentsProbe = {
 		await local(id).prompt(text);
 		return selections.get(id);
 	},
-	writePeer: async (manager, from, to, body) => {
+	writePeer: async (manager, from, to, body, fileGate) => {
 		const session = local(from);
 		const write = new WriteTool({
 			cwd: session.sessionManager.getCwd(),
@@ -268,8 +282,14 @@ const probe: AgentsProbe = {
 			agentRegistry: AgentRegistry.global(),
 			asyncJobManager: manager,
 			getAgentId: () => from,
-			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+			getSessionFile: () => {
+				if (fileGate && Atomics.wait(new Int32Array(fileGate), 0, 0, 10_000) === "timed-out") {
+					throw new Error("file gate timed out");
+				}
+				return session.sessionManager.getSessionFile() ?? null;
+			},
 			getSessionSpawns: () => null,
+			getAgentSession: () => session,
 		});
 		const result = await write.execute(`peer-${to}`, { path: `agent://${to}`, content: body });
 		return result.details?.message?.jobId;
@@ -455,6 +475,10 @@ const probe: AgentsProbe = {
 		const bridge = new IrcBridge(host);
 		await bridge.deliver({ id: "probe", from, to, body: "question?", ts: 1 });
 		return bridge.drainPending({ keepPeerMessages: true }).length === 1;
+	},
+	instanceId: async id => local(id).instanceId,
+	renew: async id => {
+		await local(id).newSession();
 	},
 };
 

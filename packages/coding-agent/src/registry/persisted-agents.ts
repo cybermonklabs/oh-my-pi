@@ -12,7 +12,7 @@ import {
 } from "../session/session-storage";
 import { RpcClosedError } from "../thread/rpc";
 import { findRemoteSession } from "../thread/session-directory";
-import { type AgentRef, type AgentRegistryApi, MAIN_AGENT_ID } from "./agent-registry";
+import { type AgentRef, type AgentRegistryApi, MAIN_AGENT_ID, refInstanceId } from "./agent-registry";
 
 /** Where the live agent loop that holds a transcript's journal runs. */
 export type LiveJournalHolder = Exclude<SessionJournalLiveness, "free">;
@@ -52,6 +52,45 @@ export function findAttachedJournalRef(
 		}
 	}
 	return undefined;
+}
+
+/**
+ * When a session in this process runs the journal `sessionFile` of the record `id` (a pane resumed on a
+ * subagent's transcript), the name means that session's agent: drop the dead record, bind the name to the
+ * live agent, and return its ref. A journal held in another process, or a copy of a live one, has no agent
+ * to name here (undefined).
+ */
+export function bindRunningJournalName(
+	registry: AgentRegistryApi,
+	id: string,
+	sessionFile: string,
+	holder: LiveJournalHolder,
+): AgentRef | undefined {
+	const live = findAttachedJournalRef(registry, sessionFile, holder);
+	if (!live?.session || !live.sessionFile || live.id === id) return undefined;
+	const stale = registry.get(id);
+	if (stale && !stale.session && stale.sessionFile && isSameJournalFile(stale.sessionFile, sessionFile)) {
+		registry.unregister(id, stale);
+	}
+	registry.bindLiveName(id, live.id, live.sessionFile);
+	return live;
+}
+
+/**
+ * The record a send to `name` is addressed to: `ref`, the caller's one lookup of the name (made here when
+ * omitted). A parked record whose journal a session in this process runs is first repaired to name that
+ * session (the repair the lifecycle would make on delivery), so the send is addressed to the session instance
+ * that is really there.
+ */
+export function addressedRecord(
+	registry: AgentRegistryApi,
+	name: string,
+	ref: AgentRef | undefined = registry.get(name),
+): AgentRef | undefined {
+	if (!ref || ref.session || !ref.sessionFile || ref.kind === "advisor" || ref.status === "aborted") return ref;
+	const holder = sessionJournalLiveness(ref.sessionFile);
+	if (holder === "free") return ref;
+	return bindRunningJournalName(registry, ref.id, ref.sessionFile, holder) ?? ref;
 }
 
 /** Registry spelling of a live peer's journal entry. */
@@ -215,6 +254,11 @@ export interface PersistedScanOptions {
 	suppressed?: Map<string, string>;
 	/** Observe refs already registered from a different root whose transcript is also present in this root. */
 	onCopiedRef?: (ref: AgentRef) => void;
+	/**
+	 * Observe each record the scan put under a name: the parked or killed record it registered (as returned by the
+	 * registration, not a later lookup), or the live agent it bound a running journal's name to.
+	 */
+	onRestored?: (id: string, ref: AgentRef) => void;
 }
 
 /**
@@ -262,6 +306,12 @@ interface PersistedRosterLatch {
 	 * for the rest of this process's life — long after that pane exited.
 	 */
 	suppressed: Map<string, string>;
+	/**
+	 * The record this root's scan put under each name (see {@link PersistedScanOptions.onRestored}), with the
+	 * session instance it named when the scan put it there: what a send that waited for discovery may address,
+	 * instead of whatever holds the name when it looks again.
+	 */
+	restored: Map<string, RestoredRecord>;
 }
 
 interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
@@ -470,6 +520,7 @@ export async function ensurePersistedRoster(
 		settled: false,
 		owned: new Map(),
 		suppressed: new Map(),
+		restored: new Map(),
 	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scan = tail.then(() =>
@@ -477,6 +528,7 @@ export async function ensurePersistedRoster(
 			hydrateHistory: false,
 			owned: latch.owned,
 			suppressed: latch.suppressed,
+			onRestored: (id, ref) => latch.restored.set(id, { ref, instanceId: refInstanceId(ref) }),
 			storage,
 		}),
 	);
@@ -507,6 +559,26 @@ export async function ensurePersistedRoster(
 	latches.set(root, latch);
 	await latch.pending;
 	return root;
+}
+
+/** A record a roster scan put under a name, and the session instance it named then. */
+export interface RestoredRecord {
+	ref: AgentRef;
+	instanceId: string | undefined;
+}
+
+/**
+ * The record the latest roster scan of `root` put under `name`: the discovery's own result, which a send that waited
+ * for discovery addresses. Undefined when that scan put nothing under the name.
+ */
+export function restoredRosterRecord(
+	registry: AgentRegistryApi,
+	root: string,
+	name: string,
+): RestoredRecord | undefined {
+	// The latches live on the registry object itself, as `ensurePersistedRoster` keeps them.
+	const taggedRegistry: RegistryWithPersistedRosterLatches = registry;
+	return taggedRegistry[kPersistedRosterLatches]?.get(root)?.restored.get(name);
 }
 
 /**

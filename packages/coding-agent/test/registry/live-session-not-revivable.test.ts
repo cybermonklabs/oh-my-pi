@@ -19,7 +19,11 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import {
+	ensurePersistedRoster,
+	registerPersistedSubagents,
+	restoredRosterRecord,
+} from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -504,6 +508,339 @@ describe("a session this process is running is not a revivable transcript", () =
 		// and the name answers for the agent that received the message.
 		expect(registry.list().map(ref => ref.id)).toEqual([MAIN_AGENT_ID]);
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+	});
+
+	it.each([false, true])(
+		"addresses a write to a stale record of the running session's transcript to that session (/new before delivery: %p)",
+		async renew => {
+			// If this regresses, the write is addressed to the stale record: the lifecycle then hands the message
+			// to the pane that runs the transcript, whose session is another instance, and the first message is
+			// refused; or, once addressed to the pane, a pane that started another conversation still gets it.
+			using tempDir = TempDir.createSync("@omp-live-session-addressed-");
+			const tree = await buildTree(tempDir);
+			const pane = await createSessionOn(tree.laneFile, tree.dir, { agentId: MAIN_AGENT_ID });
+			spyOn(pane.agent, "prompt").mockResolvedValue(undefined);
+			const toPane: string[] = [];
+			const unsubscribe = pane.subscribe(event => {
+				if (event.type !== "irc_message") return;
+				const body = (event.message.details as { message?: unknown } | undefined)?.message;
+				if (typeof body === "string") toPane.push(body);
+			});
+			// What a scan that ran before this process took the journal leaves behind.
+			registry.register({
+				id: "Lane",
+				displayName: "Lane",
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: null,
+				sessionFile: tree.laneFile,
+				status: "parked",
+			});
+			const manager = new AsyncJobManager({});
+			const notices: string[] = [];
+			manager.registerDeliverySink("Worker", (_jobId, text) => {
+				notices.push(text);
+			});
+			const gate = Promise.withResolvers<void>();
+			const registerJob = manager.register.bind(manager);
+			spyOn(manager, "register").mockImplementation((type, label, run, options) =>
+				registerJob(
+					type,
+					label,
+					async context => {
+						await gate.promise;
+						return run(context);
+					},
+					options,
+				),
+			);
+			try {
+				const write = new WriteTool({
+					cwd: tree.dir,
+					hasUI: false,
+					settings: Settings.isolated(),
+					agentRegistry: registry,
+					asyncJobManager: manager,
+					getAgentId: () => "Worker",
+					getSessionFile: () => null,
+					getSessionSpawns: () => null,
+				});
+				const result = await write.execute("to-lane", { path: "agent://Lane", content: "ping" });
+				const jobId = result.details?.message?.jobId;
+				if (!jobId) throw new Error("The write must queue a job");
+				// Addressing the write repaired the registry: the name means the session running the transcript.
+				expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+				if (renew) await pane.newSession();
+				gate.resolve();
+				await manager.waitForAll();
+				await manager.drainDeliveries();
+				expect({ toPane, status: manager.getJob(jobId)?.status, revived }).toEqual(
+					renew
+						? { toPane: [], status: "failed", revived: [] }
+						: { toPane: ["ping"], status: "completed", revived: [] },
+				);
+				expect(notices).toHaveLength(renew ? 1 : 0);
+			} finally {
+				gate.resolve();
+				unsubscribe();
+				await manager.dispose();
+			}
+		},
+	);
+
+	it("addresses a write that found no holder to the running journal another caller's scan bound meanwhile", async () => {
+		// If this regresses, the message job sees the name routing to a live agent and skips its own discovery, so a
+		// write its origin could not address is refused, though its own tree's scan bound the name to that agent.
+		using tempDir = TempDir.createSync("@omp-concurrent-alias-");
+		const tree = await buildTree(tempDir);
+		const pane = await createSessionOn(tree.laneFile, tree.dir, { agentId: MAIN_AGENT_ID });
+		spyOn(pane.agent, "prompt").mockResolvedValue(undefined);
+		const toPane: string[] = [];
+		const unsubscribe = pane.subscribe(event => {
+			if (event.type !== "irc_message") return;
+			const body = (event.message.details as { message?: unknown } | undefined)?.message;
+			if (typeof body === "string") toPane.push(body);
+		});
+		expect(registry.get("Lane")).toBeUndefined();
+		const manager = new AsyncJobManager({});
+		const gate = Promise.withResolvers<void>();
+		const registerJob = manager.register.bind(manager);
+		spyOn(manager, "register").mockImplementation((type, label, run, options) =>
+			registerJob(
+				type,
+				label,
+				async context => {
+					await gate.promise;
+					return run(context);
+				},
+				options,
+			),
+		);
+		try {
+			const write = new WriteTool({
+				cwd: tree.dir,
+				hasUI: false,
+				settings: Settings.isolated(),
+				agentRegistry: registry,
+				asyncJobManager: manager,
+				getAgentId: () => "Worker",
+				getSessionFile: () => tree.rootFile,
+				getSessionSpawns: () => null,
+			});
+			const result = await write.execute("to-lane", { path: "agent://Lane", content: "ping" });
+			const jobId = result.details?.message?.jobId;
+			if (!jobId) throw new Error("The write must queue a job");
+			// Another caller's scan of the same tree binds the name to the session running the journal.
+			await ensurePersistedRoster(registry, tree.rootFile);
+			expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+			const scanned = restoredRosterRecord(registry, tree.rootFile, "Lane");
+			expect(scanned?.instanceId).toBe(pane.instanceId);
+			gate.resolve();
+			await manager.waitForAll();
+			expect({ toPane, status: manager.getJob(jobId)?.status, revived }).toEqual({
+				toPane: ["ping"],
+				status: "completed",
+				revived: [],
+			});
+			// The write used that scan's result as it stood: its own discovery reused the settled scan, not a new one.
+			expect(restoredRosterRecord(registry, tree.rootFile, "Lane")).toBe(scanned);
+		} finally {
+			gate.resolve();
+			unsubscribe();
+			await manager.dispose();
+		}
+	});
+
+	it("keeps no scan result for a running journal whose name another record holds, and addresses nothing there", async () => {
+		// If this regresses, the scan records the running journal under a name it could not bind (another tree's
+		// record holds it), and a write that waited for discovery is addressed to that session, though the name
+		// leads elsewhere.
+		using tempDir = TempDir.createSync("@omp-refused-alias-");
+		const tree = await buildTree(tempDir);
+		const foreignLane = await writeTranscript(path.join(tempDir.path(), "foreign"), "Lane", tempDir.path());
+		const pane = await createSessionOn(tree.laneFile, tree.dir, { agentId: MAIN_AGENT_ID });
+		spyOn(pane.agent, "prompt").mockResolvedValue(undefined);
+		const toPane: string[] = [];
+		const unsubscribe = pane.subscribe(event => {
+			if (event.type === "irc_message") toPane.push("delivered");
+		});
+		// Another tree's parked record holds the name of the journal the pane runs.
+		registry.register({
+			id: "Lane",
+			displayName: "Lane",
+			kind: "sub",
+			session: null,
+			sessionFile: foreignLane,
+			status: "parked",
+		});
+		const manager = new AsyncJobManager({});
+		try {
+			const write = new WriteTool({
+				cwd: tree.dir,
+				hasUI: false,
+				settings: Settings.isolated(),
+				agentRegistry: registry,
+				asyncJobManager: manager,
+				getAgentId: () => "Worker",
+				getSessionFile: () => tree.rootFile,
+				getSessionSpawns: () => null,
+			});
+			const result = await write.execute("to-lane", { path: "agent://Lane", content: "ping" });
+			const jobId = result.details?.message?.jobId;
+			if (!jobId) throw new Error("The write must queue a job");
+			await manager.waitForAll();
+			expect(registry.get("Lane")?.sessionFile).toBe(foreignLane);
+			expect(restoredRosterRecord(registry, tree.rootFile, "Lane")).toBeUndefined();
+			expect({ toPane, status: manager.getJob(jobId)?.status, revived }).toEqual({
+				toPane: [],
+				status: "failed",
+				revived: [],
+			});
+		} finally {
+			unsubscribe();
+			await manager.dispose();
+		}
+	});
+
+	it.each(["own parked", "foreign parked", "replace discovered"] as const)(
+		"addresses the first write through the sender tree's actual roster scan (%s)",
+		async mode => {
+			// If this regresses, the write that waited for discovery looks the name up again after the scan, and an
+			// agent that took the name on the same journal meanwhile (the replacement) is treated as the discovered
+			// record; or a parked record of another tree is reopened. (Reviewer probe shape.)
+			using tmp = TempDir.createSync("@omp-own-roster-");
+			const tree = await buildTree(tmp);
+			const foreignRoot = await writeTranscript(tmp.path(), "foreign", tmp.path());
+			const foreignPath = await writeTranscript(path.join(tmp.path(), "foreign"), "Parked", tmp.path());
+			const root = await createSessionOn(tree.rootFile, tmp.path(), { agentId: MAIN_AGENT_ID });
+			const own = makeFakeSession();
+			const replacement = makeFakeSession();
+			const pathsRevived: string[] = [];
+			const discovered: AgentRef[] = [];
+			let later: AgentRef | undefined;
+			if (mode !== "replace discovered") {
+				await ensurePersistedRoster(registry, mode === "own parked" ? tree.rootFile : foreignRoot);
+				expect(registry.get("Parked")?.sessionFile).toBe(mode === "own parked" ? tree.parkedFile : foreignPath);
+			} else {
+				const prior = registry.get("Parked");
+				if (prior) registry.unregister("Parked", prior);
+				expect(registry.get("Parked")).toBeUndefined();
+			}
+			lifecycle.setPersistedSubagentReviverFactory(
+				async ref => async () => {
+					pathsRevived.push(ref.sessionFile ?? "fileless");
+					return own.session;
+				},
+				() => 0,
+			);
+			const stop = registry.onChange(event => {
+				const ref = event.type === "registered" ? event.ref : undefined;
+				if (!ref || ref.id !== "Parked" || ref.sessionFile !== tree.parkedFile || ref.session) return;
+				discovered.push(ref);
+				if (mode === "replace discovered") {
+					later = registry.register({
+						id: "Parked",
+						displayName: "Parked",
+						kind: "sub",
+						status: "idle",
+						session: replacement.session,
+						sessionFile: tree.parkedFile,
+					});
+				}
+			});
+			const manager = new AsyncJobManager({});
+			try {
+				const tool = new WriteTool({
+					cwd: tmp.path(),
+					settings: Settings.isolated(),
+					hasUI: false,
+					agentRegistry: registry,
+					asyncJobManager: manager,
+					getAgentId: () => MAIN_AGENT_ID,
+					getAgentSession: () => root,
+					getSessionFile: () => tree.rootFile,
+					getSessionSpawns: () => null,
+				});
+				const response = await tool.execute("own-parked", {
+					path: "agent://Parked",
+					content: "for the discovered subagent",
+				});
+				const jobId = response.details?.message?.jobId;
+				if (!jobId) throw new Error("write did not return a job id");
+				await manager.waitForAll();
+				if (mode !== "own parked") expect(discovered).toHaveLength(1);
+				if (mode === "replace discovered") {
+					expect(later?.instanceId).toBeString();
+					expect(later?.instanceId).not.toBe(discovered[0]?.instanceId);
+				}
+				expect({
+					status: manager.getJob(jobId)?.status,
+					pathsRevived,
+					own: own.delivered.map(message => message.body),
+					replacement: replacement.delivered.map(message => message.body),
+				}).toEqual(
+					mode === "replace discovered"
+						? { status: "failed", pathsRevived: [], own: [], replacement: [] }
+						: {
+								status: "completed",
+								pathsRevived: [tree.parkedFile],
+								own: ["for the discovered subagent"],
+								replacement: [],
+							},
+				);
+			} finally {
+				stop();
+				await manager.dispose();
+				await root.dispose();
+			}
+		},
+	);
+
+	it("refuses a write to a name only another tree's parked transcript holds, reviving nothing", async () => {
+		// If this regresses, the write that found no address in its own tree takes whatever holds the name after its
+		// discovery (a parked transcript of another tree) and revives it.
+		using tmp = TempDir.createSync("@omp-foreign-only-");
+		const tree = await buildTree(tmp);
+		const foreignRoot = await writeTranscript(tmp.path(), "foreign", tmp.path());
+		const foreignPath = await writeTranscript(path.join(tmp.path(), "foreign"), "Stranger", tmp.path());
+		const root = await createSessionOn(tree.rootFile, tmp.path(), { agentId: MAIN_AGENT_ID });
+		await ensurePersistedRoster(registry, foreignRoot);
+		expect(registry.get("Stranger")?.sessionFile).toBe(foreignPath);
+		const stranger = makeFakeSession();
+		const pathsRevived: string[] = [];
+		lifecycle.setPersistedSubagentReviverFactory(
+			async ref => async () => {
+				pathsRevived.push(ref.sessionFile ?? "fileless");
+				return stranger.session;
+			},
+			() => 0,
+		);
+		const manager = new AsyncJobManager({});
+		try {
+			const tool = new WriteTool({
+				cwd: tmp.path(),
+				settings: Settings.isolated(),
+				hasUI: false,
+				agentRegistry: registry,
+				asyncJobManager: manager,
+				getAgentId: () => MAIN_AGENT_ID,
+				getAgentSession: () => root,
+				getSessionFile: () => tree.rootFile,
+				getSessionSpawns: () => null,
+			});
+			const response = await tool.execute("to-stranger", { path: "agent://Stranger", content: "not for you" });
+			const jobId = response.details?.message?.jobId;
+			if (!jobId) throw new Error("write did not return a job id");
+			await manager.waitForAll();
+			expect({
+				status: manager.getJob(jobId)?.status,
+				pathsRevived,
+				delivered: stranger.delivered.map(message => message.body),
+			}).toEqual({ status: "failed", pathsRevived: [], delivered: [] });
+		} finally {
+			await manager.dispose();
+			await root.dispose();
+		}
 	});
 
 	it("still revives a parked subagent no session here is running", async () => {

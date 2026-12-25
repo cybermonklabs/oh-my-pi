@@ -6,6 +6,8 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManager } from "../../src/async/job-manager";
+import type { AsyncJobWire } from "../../src/thread/services/async-jobs-protocol";
+import { RemoteAsyncJobManager } from "../../src/thread/services/async-jobs-remote";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { collectGarbage } from "../helpers/heap-snapshot";
 import { rejectionMessage, rejectionOf } from "../helpers/rejection";
@@ -329,3 +331,42 @@ it("keeps a silent result from a worker available without pushing it to its owne
 	expect(manager.getJob(silent)).toMatchObject({ status: "completed", resultText: "silent result" });
 	expect(notices).toEqual(["normal result"]);
 }, 30_000);
+
+it("hands a worker's delivery sink only the jobs bound to the conversation it names", () => {
+	// If this regresses, the sink of a worker-homed session takes a job result bound to another conversation of its
+	// name (a wake answer for the agent that held the name before it): main hands worker sinks every owned job, so
+	// this check, on the sink's own thread, is the only one.
+	let deliver: ((jobId: string, text: string, job?: AsyncJobWire) => unknown) | undefined;
+	const remote = {
+		callSync: (method: string, ...args: unknown[]) => {
+			if (method === "registerDeliverySink") deliver = args[1] as typeof deliver;
+			return () => {};
+		},
+	};
+	const manager = new RemoteAsyncJobManager(
+		remote as unknown as ConstructorParameters<typeof RemoteAsyncJobManager>[0],
+	);
+	const delivered: string[] = [];
+	manager.registerDeliverySink(
+		"Worker",
+		(_jobId, text) => {
+			delivered.push(text);
+		},
+		{ instanceId: () => "current-conversation" },
+	);
+	const wire = (id: string, ownerInstanceId?: string): AsyncJobWire =>
+		({
+			id,
+			type: "task",
+			label: id,
+			status: "completed",
+			startTime: 0,
+			ownerId: "Worker",
+			registrationId: 1,
+			...(ownerInstanceId ? { ownerInstanceId } : {}),
+		}) as unknown as AsyncJobWire;
+	deliver?.("old", "for the conversation the name held before", wire("old", "earlier-conversation"));
+	deliver?.("own", "for this conversation", wire("own", "current-conversation"));
+	deliver?.("unbound", "for the name", wire("unbound"));
+	expect(delivered).toEqual(["for this conversation", "for the name"]);
+});

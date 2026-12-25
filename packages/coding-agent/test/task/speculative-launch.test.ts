@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -162,6 +163,25 @@ describe("task speculative launch", () => {
 		await manager.getJob("Beta")!.promise;
 		expect(manager.getJob("Alpha")!.status).toBe("completed");
 		expect(manager.getJob("Beta")!.status).toBe("completed");
+	});
+
+	it("gives the job that adopts a spawn started while its call streamed the instance id that spawn's run fixed", async () => {
+		// If this regresses, a spawn launched before its job exists fixes no instance id (or the adopting job does
+		// not carry it), so a message sent to it while it starts has no address or misses its session.
+		const { tool, manager, session } = await openSession();
+		session.update(toolCall, alphaClosed);
+		await spawn("Alpha").started.promise;
+		session.finalize({ toolCall, args });
+		await spawn("Beta").started.promise;
+		await tool.execute(toolCall.id, args);
+		const calls = (executorModule.runSubprocess as unknown as { mock: { calls: [ExecutorOptions][] } }).mock.calls;
+		const run = calls.find(([options]) => options.id === "Alpha")?.[0];
+		expect(run?.agentInstanceId).toBeString();
+		expect(manager.getJob("Alpha")?.agentInstanceId).toBe(run?.agentInstanceId);
+		spawn("Alpha").release.resolve();
+		spawn("Beta").release.resolve();
+		await manager.getJob("Alpha")!.promise;
+		await manager.getJob("Beta")!.promise;
 	});
 
 	it("adopts an empty model placeholder without changing the submitted arguments", async () => {

@@ -250,6 +250,8 @@ const OPTION_COMPARES = {
 	// Passed by the spawn's first build only.
 	resolveServiceTierByFamily: "data",
 	onFirstChatDispatch: "data",
+	// The launch's fixed session-instance id; a revive takes its parked record's (`expectedAgentRef`).
+	instanceId: "data",
 	awaitingAssignment: "flag",
 } satisfies Record<keyof CreateAgentSessionOptions, Compare>;
 

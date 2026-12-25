@@ -33,7 +33,8 @@ import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination
 import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
-import { AgentRegistry, isResumable } from "../registry/agent-registry";
+import { AgentRegistry, isResumable, refInstanceId } from "../registry/agent-registry";
+import { mintSessionInstanceId } from "../session/session-instance";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
@@ -1078,8 +1079,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		agentId?: string;
 		detached: boolean;
 		acceptedModelAlias?: AcceptedModelAlias;
+		/** Session-instance id the spawn's session starts with: its job's when a job launches it, else minted here. */
+		agentInstanceId?: string;
 	}): SpawnRun {
 		const { agentId } = spawn;
+		// Fixed before the run starts, so a job that adopts the run, and the messages held for it, carry it.
+		const agentInstanceId = spawn.agentInstanceId ?? (agentId ? mintSessionInstanceId() : undefined);
 		const onWakeJob =
 			spawn.detached && agentId ? (update: WakeJobUpdate) => this.#wakeJobSinks.get(agentId)?.(update) : undefined;
 		return new SpawnRun(
@@ -1099,8 +1104,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					onWakeJob,
 					spawn.spawnCallId,
 					spawn.acceptedModelAlias,
+					agentInstanceId,
 				),
-			{ agentId, detached: spawn.detached },
+			{ agentId, detached: spawn.detached, ...(agentInstanceId ? { agentInstanceId } : {}) },
 			agentId ? () => this.#retireDiscarded(agentId) : undefined,
 		);
 	}
@@ -1741,6 +1747,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
+		// The session-instance id this launch's agent starts with, fixed before its session exists so a message held
+		// for the spawn while it waits for a slot is addressed to it: the adopted run's own, else one this job's run
+		// takes when it launches.
+		const agentInstanceId = run ? run.identity.agentInstanceId : mintSessionInstanceId();
 		const jobId = manager.register(
 			"task",
 			agentId,
@@ -1795,6 +1805,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId,
 					detached: true,
 					acceptedModelAlias,
+					agentInstanceId,
 				}));
 				activeRun.attach({
 					signal: runSignal,
@@ -1908,6 +1919,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			{
 				id: agentId,
 				agentId,
+				...(agentInstanceId ? { agentInstanceId } : {}),
 				queued: true,
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				widgetInputs: createTaskWidgetInputs({
@@ -1924,12 +1936,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		);
 		// A spawn that ends without ever registering its agent (cancelled while
 		// queued, or failed before its session opened) never takes the messages
-		// held for it; drop them so none reach a later agent of the same id.
+		// held for it; drop them. Those addressed to this launch's id reach no
+		// other agent; without one, a later agent of the same id would take them.
 		const dropHeld = () => {
-			if (AgentRegistry.global().get(agentId)) return;
+			const holder = AgentRegistry.global().get(agentId);
+			if (agentInstanceId === undefined ? holder : refInstanceId(holder) === agentInstanceId) return;
 			const bus = IrcBus.existing();
-			let held = bus?.take(agentId);
-			while (held) held = bus?.take(agentId);
+			let held = bus?.take(agentId, undefined, agentInstanceId);
+			while (held) held = bus?.take(agentId, undefined, agentInstanceId);
 		};
 		void manager.getJob(jobId)?.promise.then(dropHeld, dropHeld);
 		return jobId;
@@ -2102,6 +2116,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		onWakeJob?: (update: WakeJobUpdate) => void,
 		spawnCallId: string = toolCallId,
 		acceptedModelAlias?: AcceptedModelAlias,
+		agentInstanceId?: string,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
@@ -2131,7 +2146,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...(evalToolDescriptors ? { customTools: createEvalCustomTools(this.session, evalToolDescriptors) } : {}),
 				// `name` is the spawn handle: keep it for id allocation when this
 				// path did not pre-reserve one. Do not treat it as a HUD description.
-				identity: { id: preAllocatedId, label: params.name },
+				identity: {
+					id: preAllocatedId,
+					label: params.name,
+					...(agentInstanceId ? { instanceId: agentInstanceId } : {}),
+				},
 				index: spawnIndex,
 				parentToolCallId: toolCallId,
 				spawnCallId,

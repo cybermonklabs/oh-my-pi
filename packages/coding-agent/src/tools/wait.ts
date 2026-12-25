@@ -7,7 +7,7 @@ import {
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
 import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
-import { IrcBus } from "../irc/bus";
+import { IrcBus, type IrcWaitFilter } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
@@ -20,6 +20,7 @@ import { hasLiveOwnedService, listServicesTolerant, waitForOwnedServiceCompletio
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { PromptCacheEntry } from "../session/cache-warmer";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { stalledWaiters } from "../session/stalled-waiters";
 import { RpcTimeoutError } from "../thread/rpc";
 import type { IrcMessage } from "../irc/irc-types";
@@ -83,9 +84,21 @@ interface IdleStreak {
 	waitedMs: number;
 }
 
+/** `jobs` without those bound to another session instance than `self`'s (`AsyncJob.ownerInstanceId`). */
+function forCallerInstance<T extends { ownerInstanceId?: string }>(
+	jobs: T[],
+	self: AgentSessionHandle | undefined,
+): T[] {
+	const instanceId = self?.instanceId;
+	if (instanceId === undefined) return jobs;
+	return jobs.filter(job => job.ownerInstanceId === undefined || job.ownerInstanceId === instanceId);
+}
+
 interface WaitMessaging {
 	registry: AgentRegistryApi;
 	senderId: string;
+	/** The caller's own session: its mail goes there, never to whichever session holds the caller's name now. */
+	self?: AgentSessionHandle;
 }
 
 /**
@@ -101,11 +114,16 @@ interface WaitMessaging {
  * bus waiter before a message sent right after the call can slip past it.
  */
 function handOffMail(messaging: WaitMessaging, woke?: IrcMessage): Promise<void> | undefined {
-	const inbox = messaging.registry.get(messaging.senderId)?.session;
+	const inbox = messaging.self ?? messaging.registry.get(messaging.senderId)?.session;
 	if (!inbox) return undefined;
 	const bus = IrcBus.global();
 	const mail = woke ? [woke] : [];
-	for (let msg = bus.take(messaging.senderId); msg; msg = bus.take(messaging.senderId)) mail.push(msg);
+	// Mail addressed to another instance of the caller's name stays; the session checks what it gets again.
+	const instanceId = inbox.instanceId;
+	for (let msg = bus.take(messaging.senderId, undefined, instanceId); msg;) {
+		mail.push(msg);
+		msg = bus.take(messaging.senderId, undefined, instanceId);
+	}
 	if (mail.length === 0) return inbox.hasIrcInterrupts() ? Promise.resolve() : undefined;
 	// Bus ids are snowflakes: they order messages sent within one millisecond.
 	mail.sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -392,7 +410,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		this.#idle = undefined;
 		const registry = this.session.agentRegistry;
 		const senderId = this.session.getAgentId?.() ?? undefined;
-		const messaging = registry && senderId ? { registry, senderId } : undefined;
+		const messaging =
+			registry && senderId ? { registry, senderId, self: this.session.getAgentSession?.() } : undefined;
 		// Stamped once at entry, before any await: a job already settled here
 		// was not handed over by this call (#16052).
 		const callStartedAt = Date.now();
@@ -444,11 +463,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				return interruptedResult();
 			}
 		}
-		const jobs = manager?.getRunningJobs({ ownerId: senderId }) ?? [];
+		// A job bound to another conversation of the caller's name (a wake answer for an agent that held it before) is
+		// not this caller's to wait on or read.
+		const self = messaging?.self;
+		const jobs = forCallerInstance(manager?.getRunningJobs({ ownerId: senderId }) ?? [], self);
 		// An accepted completion whose delivery has not reached the transcript
 		// yet (queued, parked on the yield queue, or skipped while an earlier
 		// wait watched it) is exactly what this wait is for: return it now.
-		const undelivered = manager ? undeliveredJobs(manager, senderId) : [];
+		const undelivered = manager ? forCallerInstance(undeliveredJobs(manager, senderId), self) : [];
 		if (manager && undelivered.length > 0) {
 			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
 				startedAtMs: callStartedAt,
@@ -544,11 +566,25 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// Only the parent can end this wait, and the caller asked it nothing.
 		const parentOnly = asked.length === 1 && asked[0] === initialReplies?.parent;
 		const busAbort = new AbortController();
+		// The caller's own session takes a message that ends the wait before the bus reports it delivered, under
+		// the instance id it had when the wait started; the messages it took need no second hand-off.
+		const self = messaging?.self;
+		const admitted = new Set<string>();
+		const ownInstance: Pick<IrcWaitFilter, "instanceId" | "admit"> = self
+			? {
+					instanceId: self.instanceId,
+					admit: async msg => {
+						const delivery = await self.deliverIrcMessage(msg);
+						if (delivery !== "refused") admitted.add(msg.id);
+						return delivery;
+					},
+				}
+			: {};
 		// Only `busAbort` can reject this leg, and it fires once the wait has settled.
 		// Without a session to hand it to, a message the leg took would be lost.
 		const busLeg = messaging?.registry.get(messaging.senderId)?.session
 			? IrcBus.global()
-					.wait(messaging.senderId, { directOnly: true, repliesFrom: asked }, 0, busAbort.signal)
+					.wait(messaging.senderId, { directOnly: true, repliesFrom: asked, ...ownInstance }, 0, busAbort.signal)
 					.catch(() => null)
 			: undefined;
 		// A reply wait re-checks whether an agent asked can still answer on
@@ -670,7 +706,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			// deliverable, whereas a lost message cannot be recovered from the bus.
 			const message = await busLeg;
 			if (message && messaging) {
-				await handOffMail(messaging, message);
+				// A message the caller's session already admitted ended the wait: only mailbox mail is left.
+				await handOffMail(messaging, admitted.has(message.id) ? undefined : message);
 				return interruptedResult();
 			}
 			if (signal?.aborted) {

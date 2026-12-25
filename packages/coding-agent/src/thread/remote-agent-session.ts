@@ -43,7 +43,7 @@ import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import { AUTO_THINKING } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { IrcMessage } from "../irc/irc-types";
+import type { IrcMessage, IrcSessionDelivery } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { TodoPhase } from "../tools/details/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
@@ -162,6 +162,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		servingModel: undefined,
 		thinkingLevel: undefined,
 		sessionFile: undefined,
+		instanceId: undefined,
 		sessionId: "",
 		cwd: "",
 		artifactsDir: null,
@@ -539,6 +540,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get sessionFile(): string | undefined {
 		return this.#state.sessionFile;
+	}
+
+	get instanceId(): string | undefined {
+		return this.#state.instanceId;
 	}
 
 	get model(): Model | undefined {
@@ -1002,7 +1007,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
-	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
 		return this.#command("deliverIrcMessage", msg);
 	}
 

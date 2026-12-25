@@ -931,6 +931,7 @@ describe("handleRpcCancelSubagent", () => {
 			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			isParentIrcSteer: () => false,
+			parentIrcSteerInstance: () => undefined,
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
 		} as unknown as AgentSession;

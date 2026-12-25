@@ -6,7 +6,7 @@ import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncNotifyEntry } from "@oh-my-pi/pi-coding-agent/session/async-notify";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
@@ -766,7 +766,13 @@ describe("IRC", () => {
 				} as unknown as AgentLifecycleApi;
 				const readdressing = new IrcBus(registry, lifecycle);
 
-				const receipt = await readdressing.send({ from: "0-Main", to: "0-Transcript", body: "which codeword?" });
+				// Addressed, as an origin's journal repair addresses it, to the session instance running the transcript.
+				const receipt = await readdressing.send({
+					from: "0-Main",
+					to: "0-Transcript",
+					body: "which codeword?",
+					toInstance: refInstanceId(registry.get("0-Running")),
+				});
 				expect(receipt).toMatchObject({ to: "0-Running", outcome: "injected" });
 
 				expect(readdressing.sentSince("0-Main", "0-Running", 0)).toBe(true);
@@ -855,15 +861,19 @@ describe("IRC", () => {
 			};
 		}
 
-		const incoming = (id: string, from: string, extra: Record<string, unknown> = {}): CustomMessage => ({
-			role: "custom",
-			customType: "irc:incoming",
-			content: "status?",
-			display: true,
-			details: { id, from, message: "status?", ...extra },
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
+		/** A wake record as the IrcBridge writes it: it names the sender's session instance, as every delivered message does. */
+		const incoming = (id: string, from: string, extra: Record<string, unknown> = {}): CustomMessage => {
+			const fromInstance = refInstanceId(registry.get(from));
+			return {
+				role: "custom",
+				customType: "irc:incoming",
+				content: "status?",
+				display: true,
+				details: { id, from, message: "status?", ...(fromInstance ? { fromInstance } : {}), ...extra },
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+		};
 
 		/** The parent's job manager plus every result text delivered to `Main`. */
 		function parentJobs() {

@@ -4,6 +4,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
+import { mintSessionInstanceId } from "../session/session-instance";
 import { borrowEvalToolKernels, createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
 import {
 	buildStructuredSubagentRecoveryHint,
@@ -221,6 +222,9 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		// On disk before the job starts: until its result is handed over, the owner still waits on it.
 		await recordEvalAgentJobs(options.session, [id], "owed");
+		// The session-instance id the agent's session starts with, fixed before its job can wait for a slot: a message
+		// sent to the agent while it starts is addressed to it (held for the launch, taken only by that session).
+		const agentInstanceId = mintSessionInstanceId();
 		manager.register(
 			"task",
 			id,
@@ -237,7 +241,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
 						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
-						identity: { id, label: parsed.label },
+						identity: { id, label: parsed.label, instanceId: agentInstanceId },
 						...(isolation ? { isolation } : {}),
 						...(customTools ? { customTools } : {}),
 						retainArtifacts: true,
@@ -261,7 +265,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 					releaseKernels();
 				}
 			},
-			{ id, agentId: id, ownerId },
+			{ id, agentId: id, agentInstanceId, ownerId },
 		);
 		return { id, agent: policy.agentName };
 	} catch (error) {

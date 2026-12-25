@@ -1143,3 +1143,242 @@ describe("steer_subagent to a worker-homed subagent idle between turns", () => {
 		expect(live).toEqual({ roster: 0, registry: 0, shutdown: 0 });
 	}, 60_000);
 });
+
+describe("IRC messages across workers reach only the session instance their send addressed", () => {
+	/** Bodies of the IRC messages `session` admitted. */
+	function admitted(session: AgentSession): string[] {
+		const bodies: string[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type !== "irc_message") return;
+			const message = event.message.details as { message?: unknown } | undefined;
+			if (typeof message?.message === "string") bodies.push(message.message);
+		});
+		cleanups.push(unsubscribe);
+		return bodies;
+	}
+
+	/** Hold every message job `manager` starts until the returned release. */
+	function gateMessageJobs(manager: AsyncJobManager): () => void {
+		const gate = Promise.withResolvers<void>();
+		const register = manager.register.bind(manager);
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) =>
+			register(
+				type,
+				label,
+				type === "message"
+					? async context => {
+							await gate.promise;
+							return run(context);
+						}
+					: run,
+				options,
+			),
+		);
+		return gate.resolve;
+	}
+
+	it.each([false, true])(
+		"refuses a worker's write when another tree's agent takes the name before the job runs (swap: %p)",
+		async swap => {
+			// If this regresses, the worker's write is addressed by name, and whichever agent holds the name when
+			// main's bus takes the send receives the body: the agent of another tree that took it meanwhile.
+			const { probe } = await startWorker();
+			await probe.open("Sender", {});
+			const manager = new AsyncJobManager({});
+			cleanups.push(() => manager.dispose());
+			const notices: string[] = [];
+			manager.registerDeliverySink("Sender", (_jobId, text) => {
+				notices.push(text);
+			});
+			const registry = AgentRegistry.global();
+			const a = await mainSession("Worker");
+			const b = await mainSession("Worker");
+			const toA = admitted(a);
+			const toB = admitted(b);
+			registry.register({ id: "Worker", displayName: "Worker", kind: "sub", session: a, status: "idle" });
+			const release = gateMessageJobs(manager);
+			const jobId = await probe.writePeer(manager, "Sender", "Worker", "for A");
+			if (!jobId) throw new Error("The write must return a job ID");
+			if (swap) registry.register({ id: "Worker", displayName: "Worker", kind: "sub", session: b, status: "idle" });
+			release();
+			await manager.waitForAll();
+			await manager.drainDeliveries();
+			expect({ toA, toB, status: manager.getJob(jobId)?.status }).toEqual(
+				swap ? { toA: [], toB: [], status: "failed" } : { toA: ["for A"], toB: [], status: "completed" },
+			);
+			if (swap) expect(notices.join("\n")).toContain("no longer the agent session this message was addressed to");
+		},
+		60_000,
+	);
+
+	it("refuses, on the worker that runs it, a message for the conversation a worker-homed session left", async () => {
+		// If this regresses, the check runs on main against a mirror that has not heard of the worker's `/new`, or
+		// not at all, and the old conversation's message lands in the new one.
+		const { probe } = await startWorker();
+		await probe.open("W1", {});
+		const before = await probe.instanceId("W1");
+		await probe.renew("W1");
+		const after = await probe.instanceId("W1");
+		expect(before).toBeString();
+		expect(after).toBeString();
+		expect(after).not.toBe(before);
+		const bus = IrcBus.global();
+
+		const stale = await bus.send({ from: "Main", to: "W1", body: "for the old conversation", toInstance: before });
+		expect(stale.outcome).toBe("failed");
+		expect(stale.error).toContain("no longer the agent session");
+		expect(await probe.localCustomTypes("W1")).not.toContain("irc:incoming");
+
+		const current = await bus.send({ from: "Main", to: "W1", body: "for the new one", toInstance: after });
+		expect(["injected", "woken"]).toContain(current.outcome);
+		await waitFor(async () => (await probe.localCustomTypes("W1")).includes("irc:incoming"));
+	}, 60_000);
+
+	it.each([false, true])(
+		"takes the record a worker's own lookup returned when another tree's agent takes the name right after it (swap: %p)",
+		async swap => {
+			// If this regresses, the worker looks the name up a second time (another call to main) to address the
+			// write, and the agent that took the name between the two calls gets the body.
+			const { probe } = await startWorker();
+			await probe.open("Sender", {});
+			const manager = new AsyncJobManager({});
+			cleanups.push(() => manager.dispose());
+			const registry = AgentRegistry.global();
+			const a = await mainSession("Worker");
+			const b = await mainSession("Worker");
+			const toA = admitted(a);
+			const toB = admitted(b);
+			registry.register({ id: "Worker", displayName: "Worker", kind: "sub", session: a, status: "idle" });
+			const get = registry.get.bind(registry);
+			let lookups = 0;
+			vi.spyOn(registry, "get").mockImplementation(id => {
+				const ref = get(id);
+				if (id === "Worker" && lookups++ === 0 && swap) {
+					registry.register({ id: "Worker", displayName: "Worker", kind: "sub", session: b, status: "idle" });
+				}
+				return ref;
+			});
+			const jobId = await probe.writePeer(manager, "Sender", "Worker", "only for A");
+			if (!jobId) throw new Error("The write must return a job ID");
+			await manager.waitForAll();
+			await manager.drainDeliveries();
+			expect({ toA, toB, status: manager.getJob(jobId)?.status }).toEqual(
+				swap ? { toA: [], toB: [], status: "failed" } : { toA: ["only for A"], toB: [], status: "completed" },
+			);
+		},
+		60_000,
+	);
+
+	it.each([false, true])(
+		"addresses a worker's write to the instance its one lookup saw, when the recipient renews right after (renew: %p)",
+		async renew => {
+			// If this regresses, the worker reads the recipient's instance a second time (a later call to main through
+			// its copy of the record), after the recipient's /new, and the old conversation's message lands in the
+			// new one. (Reviewer probe shape: the write is held right after its lookup.)
+			const { probe } = await startWorker();
+			await probe.open("Sender", {});
+			const registry = AgentRegistry.global();
+			const recipient = await mainSession("Worker");
+			const bodies = admitted(recipient);
+			const first = registry.register({
+				id: "Worker",
+				displayName: "Worker",
+				kind: "sub",
+				session: recipient,
+				status: "idle",
+			});
+			const original = recipient.instanceId;
+			const selected = Promise.withResolvers<string | undefined>();
+			const get = registry.get.bind(registry);
+			let seen = false;
+			vi.spyOn(registry, "get").mockImplementation(id => {
+				const ref = get(id);
+				if (id === "Worker" && !seen && ref === first) {
+					seen = true;
+					selected.resolve(ref.session?.instanceId);
+				}
+				return ref;
+			});
+			const gate = new SharedArrayBuffer(4);
+			const open = () => {
+				Atomics.store(new Int32Array(gate), 0, 1);
+				Atomics.notify(new Int32Array(gate), 0);
+			};
+			const manager = new AsyncJobManager({});
+			cleanups.push(() => manager.dispose());
+			const call = probe.writePeer(manager, "Sender", "Worker", "for the old conversation", gate);
+			try {
+				const notQueried = call.then(() => {
+					throw new Error("the write did not look Worker up");
+				});
+				expect(await Promise.race([selected.promise, notQueried])).toBe(original);
+				if (renew) {
+					expect(await recipient.newSession()).toBe(true);
+					expect(recipient.instanceId).not.toBe(original);
+					expect(get("Worker")?.session).toBe(recipient);
+				}
+				open();
+				const jobId = await call;
+				if (!jobId) throw new Error("The write must return a job ID");
+				await manager.waitForAll();
+				expect({ status: manager.getJob(jobId)?.status, bodies }).toEqual(
+					renew ? { status: "failed", bodies: [] } : { status: "completed", bodies: ["for the old conversation"] },
+				);
+			} finally {
+				open();
+				await call.catch(() => {});
+			}
+		},
+		60_000,
+	);
+
+	it.each([false, true])(
+		"addresses a write from a worker sender with a transcript to the instance its lookup saw (renew: %p)",
+		async renew => {
+			// If this regresses, the address is read from the worker's copy of the recipient's record when the send is
+			// addressed; resolving the sender's transcript tree looks Main up again, which refreshes that copy in place
+			// with Main's new conversation, and the old conversation's message lands in it.
+			const { probe } = await startWorker();
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-sender-"));
+			cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+			await probe.open("Sender", { sessionDir: dir });
+			const registry = AgentRegistry.global();
+			const recipient = await mainSession("Main");
+			const bodies = admitted(recipient);
+			registry.register({ id: "Main", displayName: "Main", kind: "main", session: recipient, status: "idle" });
+			const original = recipient.instanceId;
+			const get = registry.get.bind(registry);
+			const selected = Promise.withResolvers<void>();
+			vi.spyOn(registry, "get").mockImplementation(id => {
+				if (id === "Main") selected.resolve();
+				return get(id);
+			});
+			const gate = new SharedArrayBuffer(4);
+			const open = () => {
+				Atomics.store(new Int32Array(gate), 0, 1);
+				Atomics.notify(new Int32Array(gate), 0);
+			};
+			const manager = new AsyncJobManager({});
+			cleanups.push(() => manager.dispose());
+			const call = probe.writePeer(manager, "Sender", "Main", "for the old conversation", gate);
+			try {
+				await selected.promise;
+				if (renew) {
+					expect(await recipient.newSession()).toBe(true);
+					expect(recipient.instanceId).not.toBe(original);
+				}
+				open();
+				const jobId = await call;
+				if (!jobId) throw new Error("The write must return a job ID");
+				await manager.waitForAll();
+				expect({ status: manager.getJob(jobId)?.status, bodies }).toEqual(
+					renew ? { status: "failed", bodies: [] } : { status: "completed", bodies: ["for the old conversation"] },
+				);
+			} finally {
+				open();
+				await call.catch(() => {});
+			}
+		},
+		60_000,
+	);
+});

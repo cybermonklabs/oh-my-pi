@@ -35,7 +35,22 @@ export interface IrcMessage {
 	 * so the recipient's `wait` keeps waiting for the actual reply.
 	 */
 	progress?: boolean;
+	/**
+	 * Session-instance id of the sender's conversation, taken from the sender's own session where the send
+	 * started (`session/session-instance.ts`). A wake-turn relay answering this message goes to it, never to
+	 * whoever holds the sender's name later.
+	 */
+	fromInstance?: string;
+	/**
+	 * Session-instance id the recipient's name resolved to where the send started. Only an endpoint whose
+	 * own id is this one admits the message; undefined only when the name had no holder yet (a spawn
+	 * whose session has not registered), and then the name decides.
+	 */
+	toInstance?: string;
 }
+
+/** What a recipient session did with a message: queued it into a turn, woke for it, or refused it as addressed to another instance. */
+export type IrcSessionDelivery = "injected" | "woken" | "refused";
 
 /** Delivery outcome for one peer recipient. */
 export interface IrcDeliveryReceipt {

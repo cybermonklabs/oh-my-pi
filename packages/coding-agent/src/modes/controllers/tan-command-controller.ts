@@ -17,7 +17,9 @@ import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE, buildTitleDriftTurns } from "../.
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
+import { mintSessionInstanceId } from "../../session/session-instance";
 import { followMCPTools, type ObservedSubagentRun, observeSubagentRun, recordMCPToolGrants } from "../../task/executor";
+import { IrcBus } from "../../irc/bus";
 import { createSubagentSettings } from "../../task/subagent-settings";
 import { generateTaskName } from "../../task/name-generator";
 import { AgentOutputManager } from "../../task/output-manager";
@@ -317,6 +319,9 @@ export class TanCommandController {
 			cloneManager.appendCustomEntry(TAN_FORK_BOUNDARY_CUSTOM_TYPE, cloneManager.getSessionId());
 			forkedClone = cloneManager;
 
+			// The session-instance id the clone's session starts with, fixed before its job can wait for a slot: a
+			// message sent to the clone while it starts is addressed to it and held for it.
+			const agentInstanceId = mintSessionInstanceId();
 			jobId = manager.register(
 				"task",
 				label,
@@ -373,6 +378,7 @@ export class TanCommandController {
 								syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 								enableLsp,
 								agentId: cloneId,
+								instanceId: agentInstanceId,
 								agentDisplayName: TAN_AGENT.name,
 								parentTaskPrefix: cloneId,
 								tanFork: true,
@@ -394,6 +400,11 @@ export class TanCommandController {
 							});
 							clone = created.session;
 							await clone.setActiveToolPresentation(toolNames, mountedToolNames);
+							// Messages held while the clone started, as a task spawn's are: only those addressed to the
+							// instance its launch fixed (or to the name alone), and the session checks each again.
+							const bus = IrcBus.existing();
+							const take = () => bus?.take(cloneId, undefined, agentInstanceId);
+							for (let held = take(); held; held = take()) await clone.deliverIrcMessage(held);
 						} catch (error) {
 							mcpFollower?.dispose();
 							throw error;
@@ -560,7 +571,7 @@ export class TanCommandController {
 						}
 					}
 				},
-				{ ownerId, agentId: cloneId, request: trimmedWork },
+				{ ownerId, agentId: cloneId, agentInstanceId, request: trimmedWork },
 			);
 		} catch (error) {
 			await removeCloneSession(cloneFile, forkedClone, parentStorage);

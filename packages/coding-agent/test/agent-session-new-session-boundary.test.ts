@@ -265,6 +265,56 @@ describe("AgentSession.newSession boundary", () => {
 		expect(session.messages).toEqual([{ role: "user", content: "source", timestamp: 1 }]);
 	});
 
+	it("refuses IRC messages after a /new nested in a switch until the switch has rolled back", async () => {
+		// If this regresses, the nested /new ends the one shared refusal while the switch around it can still roll
+		// back: the message lands, and the rollback carries it into the restored conversation.
+		const { session, sessionManager, agent } = await createHarness();
+		const target = await createHarness();
+		sessionManager.appendMessage({ role: "user", content: "source", timestamp: 1 });
+		agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		target.sessionManager.appendMessage({ role: "user", content: "target", timestamp: 2 });
+		await target.sessionManager.ensureOnDisk();
+		await target.sessionManager.flush();
+		const targetFile = target.sessionManager.getSessionFile();
+		if (!targetFile) throw new Error("Expected persisted target session");
+		const original = session.instanceId;
+		const failure = new Error("settings adoption failed");
+		let during: string | undefined;
+		// The first call adopts the target's directory; the rollback's call restores the original one.
+		let firstCwdChange = true;
+		const outcome = await session
+			.switchSession(targetFile, {
+				onCwdChange: async () => {
+					if (!firstCwdChange) return true;
+					firstCwdChange = false;
+					await session.newSession();
+					during = await session.deliverIrcMessage({
+						id: "nested",
+						from: "Peer",
+						to: "Main",
+						body: "while the switch can still roll back",
+						ts: 1,
+						toInstance: session.instanceId,
+					});
+					throw failure;
+				},
+			})
+			.catch((error: unknown) => error);
+		expect(during).toBe("refused");
+		expect(outcome).toBe(failure);
+		// The restored conversation is the original one again: it keeps its id and receives what is addressed to it.
+		expect(session.instanceId).toBe(original);
+		const after = await session.deliverIrcMessage({
+			id: "after",
+			from: "Peer",
+			to: "Main",
+			body: "for the restored conversation",
+			ts: 2,
+			toInstance: original,
+		});
+		expect(["injected", "woken"]).toContain(after);
+	});
+
 	it("keeps the outer transition pending after an awaited reset finishes inside its hook", async () => {
 		const hook = gate();
 		const { session } = await createHarness(pi =>

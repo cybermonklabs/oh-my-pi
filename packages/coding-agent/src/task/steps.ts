@@ -15,6 +15,9 @@
  */
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
+import { mintSessionInstanceId } from "../session/session-instance";
+import { AgentRegistry, refInstanceId } from "../registry/agent-registry";
+import { addressedRecord } from "../registry/persisted-agents";
 import stepTemplate from "../prompts/system/subagent-step.md" with { type: "text" };
 import stepReportTemplate from "../prompts/system/subagent-step-report.md" with { type: "text" };
 import stepsBriefTemplate from "../prompts/system/subagent-steps-brief.md" with { type: "text" };
@@ -99,6 +102,25 @@ export function renderStepsBrief(steps: readonly string[]): string {
 export interface StepReportRoute {
 	from: string;
 	to: string;
+	/** The child's session instance. */
+	fromInstance?: string;
+	/** The spawner's session instance when the drive started: the reports go to that conversation only. */
+	toInstance: string;
+}
+
+/**
+ * The route of a stepped child's reports, both ends' session instances read now, as its drive starts. A spawner
+ * no record names then gets an id no session has: its reports reach nobody, never an agent that takes the name
+ * later (the bus would otherwise address a report that names no instance as it enters).
+ */
+export function stepReportRoute(childId: string, child: { instanceId?: string }, spawnerId: string): StepReportRoute {
+	const toInstance = refInstanceId(addressedRecord(AgentRegistry.global(), spawnerId)) ?? mintSessionInstanceId();
+	return {
+		from: childId,
+		to: spawnerId,
+		...(child.instanceId !== undefined ? { fromInstance: child.instanceId } : {}),
+		toInstance,
+	};
 }
 
 /**

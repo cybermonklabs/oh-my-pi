@@ -17,7 +17,8 @@ import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/i
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { type AgentRef, AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as stepsModule from "@oh-my-pi/pi-coding-agent/task/steps";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
@@ -172,6 +173,8 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 			trackIrcReply: () => {},
 			hasIrcInterrupts: () => false,
 			isParentIrcSteer: (message: AgentMessage) => parentSteers.has(message),
+			// A steer of this harness names no sender instance.
+			parentIrcSteerInstance: () => undefined,
 			asyncJobManager: options?.asyncJobManager,
 		},
 	});
@@ -205,13 +208,18 @@ function idleChild(harness: SessionHarness, artifactsDir?: string, outputSchema?
 	return observer;
 }
 
+/**
+ * A wake record as the IrcBridge writes it: it names the session instance of the sender's message, which the
+ * bus records from the sender's registry record (none for a sender without one).
+ */
 function ircRecord(from: string, body: string, id = `msg-${from}`): AgentMessage {
+	const fromInstance = refInstanceId(AgentRegistry.global().get(from));
 	return {
 		role: "custom",
 		customType: "irc:incoming",
 		content: body,
 		display: false,
-		details: { id, from, message: body },
+		details: { id, from, message: body, ...(fromInstance ? { fromInstance } : {}) },
 		attribution: "agent",
 		timestamp: Date.now(),
 	} as unknown as AgentMessage;
@@ -358,6 +366,43 @@ describe("runSubprocess result acceptance", () => {
 				.exitCode,
 		).toBe(0);
 		expectTerminalized();
+	});
+
+	it("addresses a follow-up turn's step reports to the parent conversation as the turn starts", async () => {
+		// If this regresses, a follow-up turn's step reports go by the parent's name, to whatever holds it when each
+		// report enters the bus.
+		const harness = createHarness();
+		const parentSession = { instanceId: "parent-conversation-1" } as unknown as AgentSession;
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "main",
+			session: parentSession,
+			status: "idle",
+		});
+		AgentRegistry.global().register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Parent",
+			session: harness.session,
+			status: "running",
+		});
+		// The route the drive sends each step report on, built once as the turn starts.
+		const route = vi.spyOn(stepsModule, "stepReportRoute");
+		await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: taskAgent,
+			message: "continue",
+			storeMaskCwd: "/tmp",
+			steps: { prompts: ["STEP-ONE", "STEP-TWO"], sent: 1 },
+		});
+		expect(route).toHaveBeenCalledTimes(1);
+		expect(route.mock.results[0]?.value).toMatchObject({
+			from: AGENT_ID,
+			to: "Parent",
+			toInstance: "parent-conversation-1",
+		});
 	});
 
 	it("keeps a follow-up active in the observer when the wake that won its prompt race reports after going idle", async () => {

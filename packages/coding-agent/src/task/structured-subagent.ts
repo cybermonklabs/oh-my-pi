@@ -123,6 +123,8 @@ export interface StructuredSubagentIdentity {
 	id?: string;
 	/** Stable user-facing label used when allocating a new id. */
 	label?: string;
+	/** Session-instance id the spawn's session starts with, fixed by its launch (`session/session-instance.ts`). */
+	instanceId?: string;
 }
 
 /** One normalized child invocation. */
@@ -875,6 +877,7 @@ function buildExecutorOptions(
 		spawnCallId: request.spawnCallId,
 		detached: request.detached,
 		id,
+		...(request.identity?.instanceId ? { agentInstanceId: request.identity.instanceId } : {}),
 		taskDepth: session.taskDepth ?? 0,
 		invokedAt: request.invokedAt,
 		acquiredAt: request.acquiredAt,

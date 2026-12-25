@@ -92,8 +92,10 @@ import {
 	AgentRegistry,
 	type AgentRegistryApi,
 	OUTPUT_FILE_EXTENSION,
+	refInstanceId,
 	SESSION_FILE_EXTENSION,
 } from "../registry/agent-registry";
+import { parsePeerAddress } from "../irc/mesh-protocol";
 import { type CreateAgentSessionOptions, discoverAuthStorage } from "../sdk";
 import { type SessionStoreMask, settingsStoreMask } from "../secrets/session-store-mask";
 import {
@@ -160,7 +162,7 @@ import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
-import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
+import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport, stepReportRoute } from "./steps";
 import {
 	evalToolDescriptor,
 	persistedSpawnSpec,
@@ -502,6 +504,11 @@ export interface ExecutorOptions {
 	description?: string;
 	index: number;
 	id: string;
+	/**
+	 * Session-instance id the spawn's session starts with, fixed by its launch before it started
+	 * (`session/session-instance.ts`); omitted, the session's creation fixes it.
+	 */
+	agentInstanceId?: string;
 	/**
 	 * Token of the launch reservation of {@link id} the caller holds (the isolation runner's; see
 	 * {@link AgentRegistryApi.reserveLaunch}). The run confirms it instead of reserving the id, and leaves its release
@@ -3877,6 +3884,11 @@ export interface IrcWakeTurnMonitorOptions {
 interface WakeSource {
 	from: string;
 	messageId?: string;
+	/**
+	 * Session-instance id the sender's message came from (the record's `fromInstance`): the relay answers that
+	 * instance only. Undefined on a record without it, or for a waker no record names.
+	 */
+	fromInstance?: string;
 }
 
 function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
@@ -3885,7 +3897,11 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 		if (record.role !== "custom") continue;
 		const details = record.details && typeof record.details === "object" ? record.details : undefined;
 		const from = details ? Reflect.get(details, "from") : undefined;
-		if (typeof from !== "string" || from === selfId || sources.some(source => source.from === from)) continue;
+		if (typeof from !== "string" || from === selfId) continue;
+		const instance = details ? Reflect.get(details, "fromInstance") : undefined;
+		const fromInstance = typeof instance === "string" ? instance : undefined;
+		// Two agents that held one name in turn are two wakers, each owed its own answer.
+		if (sources.some(source => source.from === from && source.fromInstance === fromInstance)) continue;
 		// Automated wake-turn relays are answers, not wake sources: relaying one
 		// back would ping-pong two idle peers forever. A broadcast leg is not one
 		// either: it asks no one in particular, so relaying every woken peer's
@@ -3899,7 +3915,11 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 		)
 			continue;
 		const messageId = details ? Reflect.get(details, "id") : undefined;
-		sources.push({ from, messageId: typeof messageId === "string" ? messageId : undefined });
+		sources.push({
+			from,
+			messageId: typeof messageId === "string" ? messageId : undefined,
+			...(fromInstance !== undefined ? { fromInstance } : {}),
+		});
 	}
 	return sources;
 }
@@ -3932,18 +3952,34 @@ async function relayWakeTurnOutput(args: {
 	jobOwnerId: string | undefined;
 	/** Parent that still needs a failure notice when no job could carry it. */
 	failureOwnerId: string | undefined;
+	/** The owner conversation that failure notice is for (see the wake monitor's `ownerResultInstance`). */
+	failureOwnerInstance: string | undefined;
+	/** Session-instance id of the woken session, read when its turn started: the relay's sender. */
+	fromInstance: string | undefined;
 	deferReply: (reply: Promise<void>) => void;
 }): Promise<void> {
 	const bus = IrcBus.global();
 	const sources = wakeSources(args.records, args.id);
 	if (args.failureOwnerId && !sources.some(source => source.from === args.failureOwnerId)) {
-		sources.push({ from: args.failureOwnerId });
+		// No record names this parent's instance: the notice goes to the owner conversation the wake monitor chose.
+		const fromInstance = args.failureOwnerInstance;
+		sources.push({ from: args.failureOwnerId, ...(fromInstance !== undefined ? { fromInstance } : {}) });
 	}
 	if (sources.length === 0) return;
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
-		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
+		// The relay answers the session instance the waker's message came from. A record that does not say
+		// which one names nobody for sure: nothing is sent. Another omp process's agent has no ids here.
+		if (source.fromInstance === undefined && parsePeerAddress(source.from) === undefined) {
+			logger.warn("IRC wake-turn relay not sent: the waking message names no sender instance", {
+				from: args.id,
+				to: source.from,
+			});
+			continue;
+		}
+		// Only a message to the waker's own instance answered it: one to a later holder of its name did not.
+		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime, source.fromInstance);
 		if (alreadyMessaged && !failed) continue;
 		const pending = pendingMessageDeliveries(AgentRegistry.global(), args.id, args.turnStartTime, source.from);
 		// A failed wake needs its notice even if its explicit message is still queued.
@@ -3957,6 +3993,8 @@ async function relayWakeTurnOutput(args: {
 				replyTo: source.messageId,
 				wakeRelay: true,
 				sequence,
+				...(args.fromInstance !== undefined ? { fromInstance: args.fromInstance } : {}),
+				...(source.fromInstance !== undefined ? { toInstance: source.fromInstance } : {}),
 			});
 			if (receipt.outcome === "failed") {
 				logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
@@ -3971,7 +4009,7 @@ async function relayWakeTurnOutput(args: {
 		const sequence = bus.trackQueuedSend(args.id, [source.from], settled.promise);
 		const fallback = Promise.all(pending)
 			.then(async () => {
-				if (!bus.sentSince(args.id, source.from, args.turnStartTime)) await send(sequence);
+				if (!bus.sentSince(args.id, source.from, args.turnStartTime, source.fromInstance)) await send(sequence);
 			})
 			.catch(error => {
 				logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
@@ -4227,6 +4265,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				.filter(Boolean)
 				.join("\n\n") || "IRC follow-up";
 		const turnStartTime = Date.now();
+		// The session instance this turn answers from, read now: the relay's sender.
+		const wokenInstance = session.instanceId;
 		const relay = Promise.withResolvers<void>();
 		session.trackIrcReply(relay.promise);
 		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
@@ -4236,17 +4276,33 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// after its steer is consumed. Otherwise only an accepted yield registers
 		// a job, before the ref goes idle.
 		const ownerId = AgentRegistry.global().get(id)?.parentId;
-		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
+		// The owner conversation this turn answers: the one the owner's name holds as the wake starts. In a batch
+		// that also holds records from a conversation the owner has left, the record of this one decides.
+		const ownerInstance = ownerId ? refInstanceId(AgentRegistry.global().get(ownerId)) : undefined;
+		const ownerSources = wakeSources(records, id).filter(source => source.from === ownerId);
+		const ownerSource = ownerSources.find(source => source.fromInstance === ownerInstance) ?? ownerSources[0];
+		const ownerWoken = ownerSource !== undefined;
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
 		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
 		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
+		// The owner conversation a parent steer consumed mid-turn came from (captured at its send): set before the
+		// steer registers the job.
+		let steerInstance: string | undefined;
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
 			const manager = session.asyncJobManager;
 			if (!ownerId || !manager) return;
+			// The job's result goes to the owner conversation it is for, bound by instance: the one whose message
+			// woke the turn or whose steer joined it, or the owner as the job registers (an accepted yield nobody
+			// asked for). When the owner's name no longer holds the one that asked, the answer goes by IRC to the
+			// instance that asked, which refuses it.
+			const asked = ownerSource?.fromInstance ?? steerInstance;
+			const current = refInstanceId(AgentRegistry.global().get(ownerId));
+			if (asked !== undefined && asked !== current) return;
+			const ownerInstanceId = asked ?? current;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
 			try {
 				manager.register(
@@ -4283,6 +4339,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						id,
 						agentId: id,
 						ownerId,
+						...(ownerInstanceId !== undefined ? { ownerInstanceId } : {}),
 						widgetInputs: createTaskWidgetInputs({
 							manager,
 							agentId: id,
@@ -4335,6 +4392,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const unsubscribeParentSteer = session.subscribe(event => {
 			if (event.type !== "message_end" || !session.isParentIrcSteer(event.message)) return;
 			ownerPrompted = true;
+			steerInstance = session.parentIrcSteerInstance(event.message);
 			registerWakeJob();
 		});
 		// A focused-session user prompt is the operator driving this agent (#14428):
@@ -4459,10 +4517,26 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// enqueue its delivery without reserving an execution slot.
 				const messageResult =
 					(userPrompted || ownerPrompted) && !usesYield(options.outputSchema) && result?.outputPath !== undefined;
+				// The owner conversation a result that bypasses the wake job is for: the one whose message woke the
+				// turn or whose steer joined it (a message that named no instance stays unbound), else the owner as the
+				// result is published (an operator prompt or a failure nobody asked about starts its own send here).
+				const ownerResultInstance = ownerSource
+					? ownerSource.fromInstance
+					: ownerPrompted
+						? steerInstance
+						: ownerId
+							? refInstanceId(AgentRegistry.global().get(ownerId))
+							: undefined;
+				const ownerBinding = ownerResultInstance !== undefined ? { ownerInstanceId: ownerResultInstance } : {};
 				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
-						session.asyncJobManager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId });
+						session.asyncJobManager.publishCompleted(
+							"task",
+							id,
+							{ text },
+							{ id, agentId: id, ownerId, ...ownerBinding },
+						);
 					} catch (error) {
 						logger.warn("User-resumed subagent result delivery failed", {
 							id,
@@ -4503,7 +4577,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						result,
 						turnText,
 						abortReason,
-						alreadyMessaged: ownerId !== undefined && IrcBus.global().sentSince(id, ownerId, turnStartTime),
+						alreadyMessaged:
+							ownerId !== undefined &&
+							IrcBus.global().sentSince(id, ownerId, turnStartTime, ownerResultInstance),
 						messagePending:
 							ownerId !== undefined && queuedSendSince(AgentRegistry.global(), id, ownerId, turnStartTime),
 					});
@@ -4513,7 +4589,12 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					} else if (ownerId && session.asyncJobManager) {
 						// No execution slot is needed to report a turn that already stopped.
 						try {
-							session.asyncJobManager.publishFailed("task", id, text, { id, agentId: id, ownerId });
+							session.asyncJobManager.publishFailed("task", id, text, {
+								id,
+								agentId: id,
+								ownerId,
+								...ownerBinding,
+							});
 							notifiedOwnerId = ownerId;
 						} catch (error) {
 							logger.warn("Subagent failure delivery failed", { id, error: String(error) });
@@ -4538,6 +4619,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						finalizeError,
 						jobOwnerId: notifiedOwnerId,
 						failureOwnerId: unanswered && !notifiedOwnerId ? ownerId : undefined,
+						failureOwnerInstance: ownerResultInstance,
+						fromInstance: wokenInstance,
 						deferReply: reply => {
 							deferredReplies.push(reply);
 						},
@@ -4930,7 +5013,8 @@ async function driveFollowUpTurn(
 				structured,
 				restore: options.restore,
 				steps: options.steps,
-				stepReports: parentId ? { from: id, to: parentId } : undefined,
+				// Addressed to the parent conversation as this turn starts, as a first run's are.
+				stepReports: parentId ? stepReportRoute(id, session, parentId) : undefined,
 				// Isolated agents get no follow-up turns: their workspace is gone after the run.
 				pendingJobs: pendingJobsPolicy(session.settings, parentId, false),
 				restoreSkipped: options.restoreSkipped,
@@ -5852,6 +5936,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const launch: SubagentLaunchInputs = {
 				settings: subagentSettings,
 				workPoolYieldItems: options.workPoolYieldItems ?? [],
+				...(options.agentInstanceId ? { instanceId: options.agentInstanceId } : {}),
 				// A revived session restores the tier history it persisted (including
 				// tiers a provider rejected or an extension changed since spawn); only
 				// the fresh spawn resolves the per-agent override.
@@ -5909,7 +5994,10 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					if (options.rootSessionId !== undefined)
 						registry.setHistory(id, { rootSessionId: options.rootSessionId });
 					const bus = IrcBus.existing();
-					for (let parked = bus?.take(id); parked; parked = bus?.take(id)) await created.deliverIrcMessage(parked);
+					// Messages held while the spawn waited: only those addressed to this session's instance (the id its
+					// launch fixed) or to the name alone, and the session checks each again.
+					const take = () => bus?.take(id, undefined, created.instanceId);
+					for (let parked = take(); parked; parked = take()) await created.deliverIrcMessage(parked);
 					const runRef = registry.get(id);
 					if (runRef) {
 						// Agent Hub kills bypass this run's caller signal: lifecycle.release()
@@ -6160,7 +6248,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					solutionSpace: options.solutionSpace,
 					structured,
 					steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
-					stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
+					stepReports: options.parentAgentId ? stepReportRoute(id, session, options.parentAgentId) : undefined,
 					pendingJobs,
 				});
 				// Acceptance boundary (#11079): the run's final result is settled, so

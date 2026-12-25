@@ -296,6 +296,8 @@ it("orders a shared-journal alias with its live peer while a separate broadcast 
 		session: null,
 		sessionFile: "/tmp/Live.jsonl",
 		status: "parked",
+		// The transcript the live peer runs: a send to its name addresses that peer's session instance.
+		instanceId: registry.get("Live")?.instanceId,
 	});
 	const ensureLive = lifecycle.ensureLiveTarget.bind(lifecycle);
 	const revival = vi.spyOn(lifecycle, "ensureLiveTarget").mockImplementation(async (id, options) => {

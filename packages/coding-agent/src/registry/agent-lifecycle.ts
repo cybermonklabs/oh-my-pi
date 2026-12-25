@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
-import { isSameJournalFile, sessionJournalLiveness } from "../session/session-storage";
+import { sessionJournalLiveness } from "../session/session-storage";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
 	type AgentRef,
@@ -37,12 +37,13 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 	type RegistryEvent,
+	refInstanceId,
 	refSessionStorage,
 } from "./agent-registry";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getAgentTombstonePath } from "./agent-tombstone";
 import {
-	findAttachedJournalRef,
+	bindRunningJournalName,
 	type LiveJournalHolder,
 	liveJournalRefusal,
 	suppressedTranscriptNote,
@@ -63,6 +64,15 @@ export interface LiveAgentTarget {
 	agentId: string;
 	/** Whether getting there rebuilt a parked transcript into a new session. */
 	revived: boolean;
+}
+
+/** Options of {@link AgentLifecycleApi.ensureLiveTarget}. */
+export interface LiveTargetOptions {
+	/**
+	 * Session-instance id the request is addressed to (an IRC send's `toInstance`). A parked or killed record
+	 * whose id differs is not reopened or revived: the request fails, having touched nothing.
+	 */
+	instanceId?: string;
 }
 
 /**
@@ -320,8 +330,11 @@ export interface AgentLifecycleApi {
 	park(id: string): Promise<void>;
 	/** Return the live session, reviving it if parked or killed (with `coldRevive` over the global factory when given). */
 	ensureLive(id: string, coldRevive?: ColdReviveOptions): Promise<AgentSessionHandle>;
-	/** {@link ensureLive}, with the id the request reached and whether a transcript was rebuilt. */
-	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget>;
+	/**
+	 * {@link ensureLive}, with the id the request reached and whether a transcript was rebuilt; with
+	 * `options.instanceId`, only for the record of that session instance.
+	 */
+	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions, options?: LiveTargetOptions): Promise<LiveAgentTarget>;
 	/** Dispose if live and drop timers; `tombstone` keeps a terminal `aborted` row. */
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
 	/** Tear down every adopted agent at the process exit, as `options` says. */
@@ -733,14 +746,29 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * an agent registered under another id (the transcript a pane is running
 	 * is that pane's session, not a peer of it), and a caller that reports
 	 * delivery needs the id that actually received it and whether a transcript
-	 * was rebuilt to get there.
+	 * was rebuilt to get there. With `options.instanceId`, a parked or killed
+	 * record of another session instance is left as it is and the request fails;
+	 * from this first read on, every step is bound to the record object it read.
 	 */
-	async ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
+	async ensureLiveTarget(
+		id: string,
+		coldRevive?: ColdReviveOptions,
+		options?: LiveTargetOptions,
+	): Promise<LiveAgentTarget> {
 		let ref = this.#registry.get(id);
 		if (!ref) {
 			throw new Error(
 				suppressedTranscriptNote(id) ??
 					`Unknown agent "${id}" — it was never registered or has been released. If a transcript exists, read history://${id}.`,
+			);
+		}
+		if (
+			options?.instanceId !== undefined &&
+			(ref.status === "aborted" || !ref.session) &&
+			refInstanceId(ref) !== options.instanceId
+		) {
+			throw new Error(
+				`"${id}" is no longer the agent session this request was addressed to; nothing was reopened or revived.`,
 			);
 		}
 		// Lifecycle maps are keyed by the registered agent, not its transcript name.
@@ -814,13 +842,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * instead of forking the agent.
 	 */
 	#liveJournalTarget(id: string, sessionFile: string, holder: LiveJournalHolder): LiveAgentTarget {
-		const live = findAttachedJournalRef(this.#registry, sessionFile, holder);
-		if (live?.session && live.sessionFile && live.id !== id) {
-			const stale = this.#registry.get(id);
-			if (stale && !stale.session && stale.sessionFile && isSameJournalFile(stale.sessionFile, sessionFile)) {
-				this.#registry.unregister(id, stale);
-			}
-			this.#registry.bindLiveName(id, live.id, live.sessionFile);
+		const live = bindRunningJournalName(this.#registry, id, sessionFile, holder);
+		if (live?.session) {
 			logger.debug("Resolved a live session's transcript to the agent running it", { id, agentId: live.id });
 			return { session: live.session, agentId: live.id, revived: false };
 		}

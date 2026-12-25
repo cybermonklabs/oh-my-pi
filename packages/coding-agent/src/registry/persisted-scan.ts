@@ -600,6 +600,7 @@ export async function scanPersistedSubagents(
 		options.rootParentId !== undefined,
 		options.suppressed,
 		options.onCopiedRef,
+		options.onRestored,
 	);
 	if (!hydrateHistory || !shouldContinue()) return;
 	let nextTranscript = 0;
@@ -676,6 +677,7 @@ async function registerPersistedSubagentsFromDir(
 	scoped: boolean,
 	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
+	onRestored?: (id: string, ref: AgentRef) => void,
 ): Promise<void> {
 	if (!shouldContinue()) return;
 	const names = storage
@@ -705,6 +707,7 @@ async function registerPersistedSubagentsFromDir(
 			scoped,
 			suppressed,
 			onCopiedRef,
+			onRestored,
 		);
 	};
 	const recordExistingTranscript = async (ref: AgentRef, sessionFile: string): Promise<void> => {
@@ -715,6 +718,8 @@ async function registerPersistedSubagentsFromDir(
 			registry.setHistory(ref.id, { rootSessionId: rootId }, sessionFile);
 		}
 		owned?.set(ref.id, sessionFile);
+		// Confirmed as this root's own transcript: the scan's result for the name, as a registration is.
+		onRestored?.(ref.id, ref);
 		transcripts.push({
 			id: ref.id,
 			sessionFile,
@@ -737,6 +742,8 @@ async function registerPersistedSubagentsFromDir(
 			if (live.id === id && live.sessionFile === sessionFile) {
 				await recordExistingTranscript(live, sessionFile);
 			} else {
+				// The name now means the live agent only if the binding took (no real holder occupies it).
+				let bound = live.id === id;
 				if (live.id !== id) {
 					const phantom = registry.get(id);
 					if (
@@ -747,9 +754,10 @@ async function registerPersistedSubagentsFromDir(
 					) {
 						registry.unregister(id, phantom);
 					}
-					registry.bindLiveName(id, live.id, live.sessionFile);
+					bound = registry.bindLiveName(id, live.id, live.sessionFile);
 				}
 				owned?.set(id, live.sessionFile);
+				if (bound) onRestored?.(id, live);
 			}
 		} else if (liveness === "here") {
 			// An opening revive or a disposing park already owns this transition.
@@ -934,9 +942,12 @@ async function registerPersistedSubagentsFromDir(
 					storage,
 				};
 				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
-				if (vacated && registry.registerIfAvailable(input, null)) {
+				const registered = vacated ? registry.registerIfAvailable(input, null) : undefined;
+				if (registered) {
 					const ref = registry.get(id);
 					owned?.set(id, sessionFile);
+					// The record this scan put under the name, as registered: not whatever holds the name later.
+					onRestored?.(id, registered);
 					transcripts.push({
 						id,
 						sessionFile,

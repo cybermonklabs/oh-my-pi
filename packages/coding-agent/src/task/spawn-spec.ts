@@ -399,6 +399,8 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	agentName: "S",
 	agentRegistry: "N",
 	expectedAgentRef: "L",
+	// The launch's fixed session-instance id: never stored (a revive takes its parked record's).
+	instanceId: "L",
 	parentTaskPrefix: "S",
 	asyncJobManager: "L",
 	jobWidgetAuthor: "N",

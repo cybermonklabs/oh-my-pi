@@ -35,7 +35,10 @@ import type {
 	AsyncJobRunContext,
 	AsyncJobRunResult,
 	AsyncJobType,
+	DeliverySinkOptions,
+	PublishSettledOptions,
 } from "../../async/job-manager";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import { type RemoteObject, remoteClass } from "../rpc";
 import {
@@ -134,6 +137,8 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
 	readonly agentId?: string;
+	readonly agentInstanceId?: string;
+	readonly ownerInstanceId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -158,6 +163,8 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;
 		this.agentId = wire.agentId;
+		this.agentInstanceId = wire.agentInstanceId;
+		this.ownerInstanceId = wire.ownerInstanceId;
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
@@ -323,6 +330,8 @@ export class RemoteAsyncJobManager
 			ownerId: options?.ownerId,
 			messageFailureOwners: options?.messageFailureOwners,
 			agentId: options?.agentId,
+			agentInstanceId: options?.agentInstanceId,
+			ownerInstanceId: options?.ownerInstanceId,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
 			foreground: options?.foreground,
@@ -340,7 +349,7 @@ export class RemoteAsyncJobManager
 		type: AsyncJobType,
 		label: string,
 		result: AsyncJobRunResult,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: PublishSettledOptions,
 	): string {
 		const id = this.#remote.callSync("publishCompleted", type, label, result, options);
 		this.#dropLocal(id);
@@ -376,11 +385,22 @@ export class RemoteAsyncJobManager
 		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
 	}
 
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void {
+	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void {
 		return localUnsubscribe(
-			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) =>
-				sink(jobId, text, job ? this.#row(job) : undefined),
-			),
+			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) => {
+				const row = job ? this.#row(job) : undefined;
+				// The instance check runs here, on the sink's own thread, where its conversation is known: a job
+				// bound to an owner instance goes to that instance only (`sinkTakesJob` in the job manager).
+				const sinkInstance = options?.instanceId;
+				if (row?.ownerInstanceId !== undefined && sinkInstance && sinkInstance() !== row.ownerInstanceId) {
+					logger.warn("Async job delivery refused: the owner's name holds another session instance", {
+						jobId,
+						ownerId,
+					});
+					return;
+				}
+				return sink(jobId, text, row);
+			}),
 		);
 	}
 

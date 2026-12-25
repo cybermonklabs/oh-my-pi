@@ -115,6 +115,7 @@
 
 ### Fixed
 
+- A message to another agent, and an automatic reply to one, now reaches only the agent session it was addressed to: never another tree's agent that took the name, a re-spawned or killed one, or the same agent after `/new`, which refuse it and tell the sender.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

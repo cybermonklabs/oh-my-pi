@@ -18,6 +18,7 @@ import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
@@ -325,6 +326,7 @@ describe("TanCommandController", () => {
 		expect(harness.register).toHaveBeenCalledWith("task", "/tan write the release note", expect.any(Function), {
 			ownerId: MAIN_AGENT_ID,
 			agentId: expect.any(String) as unknown as string,
+			agentInstanceId: expect.any(String) as unknown as string,
 			request: "write the release note",
 		});
 		expect(harness.sequence).toEqual(["register", "sendCustomMessage"]);
@@ -406,6 +408,34 @@ describe("TanCommandController", () => {
 		expect(resolveLocalRoot(opts)).toBe(path.join(tan.harness.parentArtifactsDir, "local"));
 		// Keyed off the session-manager id (not `session.sessionId`), matching the parent's local:// writes.
 		expect(opts.getSessionId?.()).toBe("parent-local-session");
+	});
+
+	it("fixes the clone's session-instance id at launch and hands the clone only the mail held for that id", async () => {
+		// If this regresses, a /tan launch fixes no id, so a message sent to the clone while it starts has no address
+		// and is refused (where the queued-send head held it); or the clone takes mail held for another agent of its
+		// name, or none at all.
+		IrcBus.resetGlobalForTests();
+		try {
+			const tan = await dispatch("chase the tangent");
+			const registered = tan.harness.register.mock.calls[0]?.[3]?.agentInstanceId;
+			const cloneId = tan.harness.agentId;
+			if (typeof registered !== "string" || !cloneId) throw new Error("the launch fixed no instance id");
+			const bus = IrcBus.global();
+			bus.park({ from: "Main", to: cloneId, body: "for another agent of the name", toInstance: "someone-else" });
+			bus.park({ from: "Main", to: cloneId, body: "for this clone", toInstance: registered });
+			const delivered: string[] = [];
+			Object.assign(tan.clone, {
+				deliverIrcMessage: async (message: { body: string }) => {
+					delivered.push(message.body);
+					return "injected";
+				},
+			});
+			await tan.run();
+			expect(tan.created()?.instanceId).toBe(registered);
+			expect(delivered).toEqual(["for this clone"]);
+		} finally {
+			IrcBus.resetGlobalForTests();
+		}
 	});
 
 	describe("while its run awaits descendant work", () => {

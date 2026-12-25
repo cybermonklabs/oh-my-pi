@@ -17,7 +17,7 @@
  * equals nothing, so a stale expectation fails every CAS.
  */
 import type { AgentRef } from "../../registry/agent-registry";
-import { AgentRegistry, isMintedAgentRef } from "../../registry/agent-registry";
+import { AgentRegistry, isMintedAgentRef, kCapturedInstance, refInstanceId } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { currentThreadId, isMainThread, isThreadId, type ThreadId } from "../identity";
 import { PeerAgentSession, peerAgentSession } from "../peer-agent-session";
@@ -108,6 +108,7 @@ interface RefSnapshot {
 	readonly activity: AgentRef["activity"];
 	readonly history: AgentRef["history"];
 	readonly lifecycle: AgentRef["lifecycle"];
+	readonly instanceId: AgentRef["instanceId"];
 }
 
 /** Worker → main: which ref generation the worker means. */
@@ -164,6 +165,9 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			activity: ref.activity,
 			history: ref.history,
 			lifecycle: ref.lifecycle,
+			// The instance the record names now, read on main in this same call: a worker addresses by this
+			// value, never by a later read of the session handle.
+			instanceId: refInstanceId(ref),
 		}) satisfies RefSnapshot,
 	decode: data => {
 		if (!isRefIdentity(data)) throw new Error("Malformed agent ref identity");
@@ -182,6 +186,11 @@ function isWorkerRef(value: unknown): value is AgentRef {
 	return typeof value === "object" && value !== null && Reflect.get(value, kWorkerRef) === true;
 }
 
+/** Record on a worker's copy of a ref the instance main captured with it (see `refInstanceId`). */
+function captureInstance(ref: AgentRef, instanceId: string | undefined): void {
+	Object.defineProperty(ref, kCapturedInstance, { value: instanceId, writable: true, configurable: true });
+}
+
 /** Copy every snapshot field onto `ref` (generation and ancestors are fixed per object). */
 function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.displayName = snapshot.displayName;
@@ -196,6 +205,8 @@ function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.activity = snapshot.activity;
 	ref.history = snapshot.history;
 	ref.lifecycle = snapshot.lifecycle;
+	ref.instanceId = snapshot.instanceId;
+	captureInstance(ref, snapshot.instanceId);
 	return ref;
 }
 
@@ -210,6 +221,7 @@ const workerRefCodec: RpcCodec<AgentRef> = {
 		if (known) return refresh(known, data);
 		const ref: AgentRef = { ...data };
 		Object.defineProperty(ref, kWorkerRef, { value: true });
+		captureInstance(ref, data.instanceId);
 		workerRefs.set(slot, new WeakRef(ref));
 		workerRefFinalizer.register(ref, slot);
 		return ref;

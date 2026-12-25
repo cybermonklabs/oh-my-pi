@@ -12,6 +12,9 @@ import { cfgTaskIsolationEnabled } from "@oh-my-pi/pi-coding-agent/task/settings
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 
 const managers = new Set<AsyncJobManager>();
 
@@ -144,5 +147,52 @@ describe("runEvalAgent turn budget", () => {
 		await runStructuredSubagent({ session, invocationKind: "task", assignment: "do work", agent: "task" });
 
 		expect(recordEvalSubagentUsage).not.toHaveBeenCalled();
+	});
+});
+
+describe("a message to an eval agent() that has not started", () => {
+	afterEach(() => {
+		IrcBus.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	it("is held for the session its launch fixed, not refused", async () => {
+		// If this regresses, the eval launch fixes no session-instance id, so a message sent to the agent while it
+		// starts has no address and is refused, where the queued-send head held it.
+		IrcBus.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		const session = createBudgetSession(SessionManager.inMemory());
+		const manager = session.asyncJobManager;
+		if (!manager) throw new Error("the session needs its job manager");
+		mockTaskAgent();
+		const launched = Promise.withResolvers<string | undefined>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => {
+			launched.resolve(options.agentInstanceId);
+			await release.promise;
+			return createResult(1);
+		});
+		const handle = await runEvalAgent({ prompt: "do work", agent: "task" }, { session });
+		try {
+			const instance = await launched.promise;
+			expect(instance).toBeString();
+			expect(manager.getJob(handle.id)?.agentInstanceId).toBe(instance);
+			const write = new WriteTool({
+				...session,
+				hasUI: false,
+				agentRegistry: AgentRegistry.global(),
+				getAgentId: () => "Main",
+			} as ToolSession);
+			const result = await write.execute("early", { path: `agent://${handle.id}`, content: "use v2" });
+			expect(result.isError).toBeFalsy();
+			const jobId = result.details?.message?.jobId;
+			if (!jobId) throw new Error("The write must queue a message job");
+			await manager.getJob(jobId)?.promise;
+			const bus = IrcBus.global();
+			expect(bus.take(handle.id, undefined, "a-later-agent")).toBeUndefined();
+			expect(bus.take(handle.id, undefined, instance)).toMatchObject({ body: "use v2", toInstance: instance });
+		} finally {
+			release.resolve();
+		}
 	});
 });

@@ -134,11 +134,15 @@ describe("write agent:// messaging", () => {
 	});
 
 	it("holds a message for a spawned agent that has not started yet, counting it as sent", async () => {
+		// If this regresses, a message to an agent whose launch has fixed its session's id but not yet opened the
+		// session is refused, or held for any later agent of that id.
 		const manager = new AsyncJobManager({});
 		const start = Promise.withResolvers<string>();
+		// As every launcher registers its job: with the id the agent's session will start with.
 		manager.register("task", "Queued", async () => start.promise, {
 			id: "Queued",
 			agentId: "Queued",
+			agentInstanceId: "queued-launch",
 			ownerId: "Main",
 			queued: true,
 		});
@@ -146,8 +150,50 @@ describe("write agent:// messaging", () => {
 		try {
 			const result = await new WriteTool(session).execute("early", { path: "agent://Queued", content: "use v2" });
 			expect(result.isError).toBeFalsy();
+			const jobId = result.details?.message?.jobId;
+			if (!jobId) throw new Error("The write must queue a message job");
+			// The send is delivered by its job: wait for that job, not the queued spawn.
+			await manager.getJob(jobId)?.promise;
+			expect(manager.getJob(jobId)?.status).toBe("completed");
 			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject([{ to: "Queued" }]);
-			expect(IrcBus.global().take("Queued")).toMatchObject({ from: "Main", to: "Queued", body: "use v2" });
+			expect(IrcBus.global().take("Queued", undefined, "a-later-agent")).toBeUndefined();
+			expect(IrcBus.global().take("Queued", undefined, "queued-launch")).toMatchObject({
+				from: "Main",
+				to: "Queued",
+				body: "use v2",
+				toInstance: "queued-launch",
+			});
+		} finally {
+			start.resolve("done");
+			await manager.dispose();
+		}
+	});
+
+	it("holds a message for a starting agent whose launch job has another id, as a /tan clone's does", async () => {
+		// If this regresses, the send looks the starting launch up by the agent's name as a job id only, finds no job
+		// for an agent whose job id differs, and refuses the message.
+		const manager = new AsyncJobManager({});
+		const start = Promise.withResolvers<string>();
+		manager.register("task", "a tangent", async () => start.promise, {
+			agentId: "Clone",
+			agentInstanceId: "clone-launch",
+			ownerId: "Main",
+		});
+		expect(manager.getJob("Clone")).toBeUndefined();
+		const session = { ...makeSession(), asyncJobManager: manager } as ToolSession;
+		try {
+			const result = await new WriteTool(session).execute("early", {
+				path: "agent://Clone",
+				content: "also check B",
+			});
+			const jobId = result.details?.message?.jobId;
+			if (!jobId) throw new Error("The write must queue a message job");
+			await manager.getJob(jobId)?.promise;
+			expect(manager.getJob(jobId)?.status).toBe("completed");
+			expect(IrcBus.global().take("Clone", undefined, "clone-launch")).toMatchObject({
+				body: "also check B",
+				toInstance: "clone-launch",
+			});
 		} finally {
 			start.resolve("done");
 			await manager.dispose();

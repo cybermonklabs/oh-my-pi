@@ -27,7 +27,13 @@ import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import { enqueueSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
+import {
+	enqueueSend,
+	isSessionIrcEnabled,
+	isSubagentToolSession,
+	type ResolvedRecipient,
+	resolvedRecipient,
+} from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
@@ -262,17 +268,32 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
  * The registered agent a message to `named` means: the id itself when
  * registered (or `all`), the sender's parent for `parent`, else the one agent
  * whose id matches ignoring case. Anything else stays as named, and delivery
- * reports it unknown.
+ * reports it unknown. `resolved` is what that one lookup returned, read right
+ * after it, which a send's address takes as it is (the name is not looked up
+ * again, and the record's instance is not read again).
  */
-function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
-	if (named === "all" || registry.get(named)) return named;
+function resolveRecipientRecord(
+	registry: AgentRegistryApi,
+	senderId: string,
+	named: string,
+): { id: string; resolved: ResolvedRecipient | undefined } {
+	if (named === "all") return { id: named, resolved: undefined };
+	const exact = resolvedRecipient(registry.get(named));
+	if (exact) return { id: named, resolved: exact };
 	if (named.toLowerCase() === "parent") {
 		const parentId = registry.get(senderId)?.parentId;
-		if (parentId) return parentId;
+		if (parentId) return { id: parentId, resolved: resolvedRecipient(registry.get(parentId)) };
 	}
 	const lower = named.toLowerCase();
 	const [match, ...others] = registry.list().filter(ref => ref.kind !== "advisor" && ref.id.toLowerCase() === lower);
-	return match && others.length === 0 ? match.id : named;
+	return match && others.length === 0
+		? { id: match.id, resolved: resolvedRecipient(match) }
+		: { id: named, resolved: undefined };
+}
+
+/** {@link resolveRecipientRecord}'s id. */
+function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
+	return resolveRecipientRecord(registry, senderId, named).id;
 }
 
 /** Find the live caller or one of its own direct children; a reused id never grants ownership. */
@@ -440,14 +461,23 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
-		const to = remote ? named : resolveRecipient(registry, senderId, named);
+		const recipient = remote ? undefined : resolveRecipientRecord(registry, senderId, named);
+		const to = recipient?.id ?? named;
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		const result = enqueueSend(
 			session.asyncJobManager,
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), storage: sessionTreeStorage(session) },
-			{ to, message: content, progress, remote },
+			{
+				registry,
+				senderId,
+				// Read from the sending session itself, never from whatever holds the sender's name.
+				senderInstanceId: session.getAgentSession?.()?.instanceId,
+				sessionFileHint: session.getSessionFile?.(),
+				storage: sessionTreeStorage(session),
+			},
+			// The record the lookup above returned is the address: the name is looked up once.
+			{ to, message: content, progress, remote, ...(recipient ? { resolved: recipient.resolved ?? null } : {}) },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
 		const message = result.details;

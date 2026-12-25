@@ -1001,3 +1001,55 @@ describe("AsyncJobManager", () => {
 		expect(manager.getEvictedJobs().map(record => record.id)).not.toContain("bg_1");
 	});
 });
+
+test.each([false, true])(
+	"keeps the owner instance on a bound delivery's retry after eviction (replaced: %p)",
+	async replace => {
+		// If this regresses, a retry after the job row was evicted rebuilds the row without its owner instance, and the
+		// sink that took the owner's name for another conversation receives the result. (Reviewer probe shape.)
+		const manager = new AsyncJobManager({ retentionMs: 25 });
+		const toA: string[] = [];
+		const toB: string[] = [];
+		const first = Promise.withResolvers<{ instance: string | undefined; text: string }>();
+		const retriedRows: Array<string | undefined> = [];
+		let attempts = 0;
+		manager.registerDeliverySink(
+			"Main",
+			(_id, text, row) => {
+				if (++attempts === 1) {
+					first.resolve({ instance: row?.ownerInstanceId, text });
+					throw new Error("first delivery failed");
+				}
+				retriedRows.push(row?.ownerInstanceId);
+				toA.push(text);
+			},
+			{ instanceId: () => "instance-A" },
+		);
+		try {
+			const jobId = manager.register("task", "wake result", async () => "only for the original parent", {
+				ownerId: "Main",
+				ownerInstanceId: "instance-A",
+			});
+			expect(await first.promise).toEqual({ instance: "instance-A", text: "only for the original parent" });
+			await manager.waitForAll();
+			await waitForJobEviction(manager, jobId);
+			expect(manager.getJob(jobId)).toBeUndefined();
+			expect(manager.isDeliveryPending(jobId)).toBe(true);
+			if (replace) {
+				manager.registerDeliverySink(
+					"Main",
+					(_id, text) => {
+						toB.push(text);
+					},
+					{ instanceId: () => "instance-B" },
+				);
+			}
+			expect(await manager.drainDeliveries({ timeoutMs: 2500 })).toBe(true);
+			expect({ toA, toB }).toEqual({ toA: replace ? [] : ["only for the original parent"], toB: [] });
+			// The row the retry rebuilt after eviction still names the owner instance.
+			expect(retriedRows).toEqual(replace ? [] : ["instance-A"]);
+		} finally {
+			await manager.dispose();
+		}
+	},
+);

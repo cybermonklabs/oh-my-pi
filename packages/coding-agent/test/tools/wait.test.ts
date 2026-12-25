@@ -309,6 +309,31 @@ describe("wait", () => {
 		expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "completed" });
 	});
 
+	// Fake timers freeze the settle window, as above: both jobs settle before the wait returns.
+	test("does not wait on or return a job bound to another conversation of the caller's name", async () => {
+		// If this regresses, the wait of the agent that holds the name now blocks on, and reads, a job result bound
+		// to the conversation it replaced (a wake answer for the agent that held the name before).
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const earlier = Promise.withResolvers<string>();
+		const bound = manager.register("task", "for-the-earlier-conversation", async () => earlier.promise, {
+			ownerId: "Main",
+			ownerInstanceId: "earlier-conversation",
+		});
+		const own = runningJob(manager, "own");
+		const self = { instanceId: "current-conversation", hasIrcInterrupts: () => false };
+		const waiting = new WaitTool(session(manager, "Main", false, { getAgentSession: () => self } as never)).execute(
+			"wait-bound",
+			{},
+		);
+		earlier.resolve("the earlier conversation's answer");
+		await flushMicrotasks();
+		own.resolve("own build");
+		const jobs = (await waiting).details?.jobs ?? [];
+		expect(jobs.map(job => job.id)).toEqual([own.id]);
+		expect(jobs.some(job => job.id === bound)).toBe(false);
+	});
+
 	test("a job still running past the settle window does not hold the settled one back", async () => {
 		vi.useFakeTimers();
 		const manager = quietManager();
