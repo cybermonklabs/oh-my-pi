@@ -61,6 +61,8 @@ export interface SubSessionScope {
 /** Read-only discovery scope and malformed-transcript reporting for child collectors. */
 export interface CollectSubSessionsOptions extends SubSessionScope {
 	onUnreadable?: UnreadableSubSessionHandler;
+	/** Receives the key and the stored path of each transcript collected: the path the storage listed and read. */
+	onCollected?: (key: string, file: string) => void;
 }
 
 /**
@@ -100,6 +102,7 @@ export async function collectSubSessions(
 				aborted: found.aborted,
 				malformedRecords,
 			};
+			options.onCollected?.(found.key, found.file);
 		} else if (invalidHeader) {
 			options.onUnreadable?.(found.key);
 		}
