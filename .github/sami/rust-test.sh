@@ -17,12 +17,17 @@
 #     .github/sami/rust-test-sanctioned-skips.txt names it;
 #   - an #[ignore]d test runs nowhere: each one is run alone with --ignored
 #     (.github/sami/rust-test-ignored.txt, a Bazel target or a cargo one; a
-#     Bazel one whose reason starts `opt: ` in a -c opt build; or
+#     Bazel one whose reason starts `opt: ` in a -c opt build, and one whose
+#     reason starts `display: ` with an Xvfb of its own named in DISPLAY; or
 #     as root .github/sami/rust-test-ignored-root.txt), or is a child
 #     process's entry point that another test starts
 #     (.github/sami/rust-test-child-entries.txt, whose line names each
 #     starting test, and fails when one of them is no test of the binary),
-#     or runs in the macOS job (.github/sami/rust-test-macos.txt);
+#     or runs in the macOS job (.github/sami/rust-test-macos.txt), or no
+#     runner of this job can run it (.github/sami/rust-test-unrunnable.txt,
+#     whose line must cite its #[ignore]; each is shown as not run on every
+#     run, and a line fails when its test ran, is gone, or is on a list that
+#     has a runner run it);
 #   (An ```ignore doc block is not a test: upstream marks it so that rustdoc
 #   never runs it. It counts neither as run nor against the job; the step
 #   prints how many there are and where.)
@@ -117,8 +122,10 @@
 #   RUST_TEST_STICKY_FIFO  (when a sticky-directory FIFO test is in the tree) a
 #                       0666 FIFO of a third user in a world-writable sticky
 #                       directory root owns, with fs.protected_fifos at 1
-# and, for the macOS job, RUST_TEST_ONLY and RUST_TEST_CANARY (above). When
-# GITHUB_STEP_SUMMARY is set, the cargo tests' timings go there too. When
+# and, for the macOS job, RUST_TEST_ONLY and RUST_TEST_CANARY (above). A
+# `display: ` test of rust-test-ignored.txt needs Xvfb on PATH. When
+# GITHUB_STEP_SUMMARY is set, the cargo tests' timings go there too, and so
+# does the table of the tests no runner of this job can run. When
 # SAMI_FINDINGS is set, each error annotation is also a line of that file
 # (.github/sami/findings.sh), and its last line says the script reached its
 # end, for sami-checks.yml's first-seen comparison.
@@ -274,6 +281,31 @@ awk '
 	END { exit bad }' "$sami/rust-test-child-entries.txt" >"$tmp/child-parents.tsv" ||
 	stop "$sami/rust-test-child-entries.txt has a line without its parent tests or its reason (above)"
 entries rust-test-macos.txt 2 macos.tsv
+entries rust-test-unrunnable.txt 2 unrunnable.tsv
+# A test no runner of this job can run (rust-test-unrunnable.txt) is never
+# run anywhere, so its line is all that says why: its why must cite the
+# #[ignore] that leaves it unrun (the attribute, `#[ignore`, and its
+# <file>.rs:<line>). unrunnable-why.tsv holds each line's why too.
+awk '
+	/^[[:space:]]*(#|$)/ { next }
+	{
+		line = $0
+		sub(/[[:space:]]+$/, "", line)
+		i = index(line, " ")
+		target = substr(line, 1, i - 1)
+		rest = substr(line, i + 1)
+		j = index(rest, "  ")
+		why = substr(rest, j)
+		sub(/^ +/, "", why)
+		if (!index(why, "#[ignore") || why !~ /[A-Za-z0-9_.\/-]+\.rs:[0-9]+/) {
+			printf "%s:%d: a why that cites no #[ignore] (the attribute and its <file>.rs:<line>): %s\n", FILENAME, FNR, $0 > "/dev/stderr"
+			bad = 1
+			next
+		}
+		print target "\t" substr(rest, 1, j - 1) "\t" why
+	}
+	END { exit bad }' "$sami/rust-test-unrunnable.txt" >"$tmp/unrunnable-why.tsv" ||
+	stop "$sami/rust-test-unrunnable.txt has a line whose why cites no #[ignore] (above)"
 if [ -n "$only" ]; then
 	list_entries "$only" 2 >"$tmp/only.tsv" || stop "$only has a malformed line (above)"
 	[ -s "$tmp/only.tsv" ] || stop "$only names no test"
@@ -337,16 +369,21 @@ sticky_word=refused_in_a_sticky_directory
 skip_flags+=(--test_arg=--skip --test_arg="$sticky_word")
 # .github/sami/rust-test-ignored.txt names Bazel targets (`//…`) and cargo
 # ones (`<directory>:<kind>:<name>`, as the cargo branch below labels them).
-# A Bazel one whose reason starts `opt: ` runs in a -c opt build (below).
+# A Bazel one whose reason starts `opt: ` runs in a -c opt build, and one
+# whose reason starts `display: ` with an X server of its own (below).
 marked rust-test-ignored.txt 'opt: ' >"$tmp/ignored-opt.tsv"
+marked rust-test-ignored.txt 'display: ' >"$tmp/ignored-display.tsv"
 ignored_run=()
 ignored_opt=()
+ignored_display=()
 ignored_cargo=()
 while IFS=$'\t' read -r target name; do
 	case "$target" in
 		//*)
 			if grep -qxF -- "$target"$'\t'"$name" "$tmp/ignored-opt.tsv"; then
 				ignored_opt+=("$target"$'\t'"$name")
+			elif grep -qxF -- "$target"$'\t'"$name" "$tmp/ignored-display.tsv"; then
+				ignored_display+=("$target"$'\t'"$name")
 			else
 				ignored_run+=("$target"$'\t'"$name")
 			fi
@@ -354,6 +391,9 @@ while IFS=$'\t' read -r target name; do
 		*)
 			if grep -qxF -- "$target"$'\t'"$name" "$tmp/ignored-opt.tsv"; then
 				stop "$sami/rust-test-ignored.txt: $target $name is a cargo target, and \`opt: \` (a -c opt build) is for a Bazel one"
+			fi
+			if grep -qxF -- "$target"$'\t'"$name" "$tmp/ignored-display.tsv"; then
+				stop "$sami/rust-test-ignored.txt: $target $name is a cargo target, and \`display: \` (an X server of its own) is for a Bazel one"
 			fi
 			ignored_cargo+=("$target"$'\t'"$name")
 			;;
@@ -420,8 +460,9 @@ bep_rows() {
 # The rows of every log, one per line, tab-separated: target, rule, status,
 # kind (passed, failed or none), the log's copy, the test binary beside the
 # original log (bin/ for testlogs/), and the invocation (main, root, own-<n>,
-# ignored-<n>, ignored-root-<n>, sticky-user-<n>, sticky-root-<n>,
-# root-alone-<n>, ignored-opt-<n>, only-<n>, cargo or ignored-cargo-<n>). An
+# ignored-<n>, ignored-display-<n>, ignored-root-<n>, sticky-user-<n>,
+# sticky-root-<n>, root-alone-<n>, ignored-opt-<n>, only-<n>, cargo or
+# ignored-cargo-<n>). An
 # empty field is `-`: bash's read joins adjacent tabs.
 rows="$tmp/rows.tsv"
 : >"$tmp/unbuilt.txt"
@@ -648,6 +689,52 @@ check_alone() {
 	echo "$title ran alone: $target $name ($event)"
 }
 
+# The X server of a `display: ` test's run: an Xvfb started for that one run
+# alone, so that no test meets another's windows, devices or server grabs.
+# xvfb_start <n> <target> <name>: starts it for the n-th such test; Xvfb
+# picks a free display and writes its number to -displayfd once it takes
+# connections. Sets xvfb_pid and xvfb_display (`:<number>`); an error, and 1,
+# when the server ends or gives no number within 30 s: the test then does
+# not run, and display-unstarted.tsv names it, so that no check below says
+# that again in other words.
+: >"$tmp/display-unstarted.tsv"
+xvfb_start() {
+	local number="$tmp/xvfb-$1.display" log="$tmp/xvfb-$1.log" waited=0
+	: >"$number"
+	Xvfb -displayfd 3 -screen 0 1280x1024x24 -nolisten tcp 3>"$number" </dev/null >"$log" 2>&1 &
+	xvfb_pid=$!
+	while ! grep -qx '[0-9][0-9]*' "$number"; do
+		if ! xvfb_running || [ "$waited" -ge 300 ]; then
+			error "Ignored test with its own X server" "$2 $3 did not run: its Xvfb gave no display within 30 s (its last line: $(tail -n 1 "$log" || true))"
+			xvfb_stop
+			printf '%s\t%s\n' "$2" "$3" >>"$tmp/display-unstarted.tsv"
+			return 1
+		fi
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+	xvfb_display=":$(cat "$number")"
+}
+# xvfb_running: xvfb_pid has not ended. A child that ended is a zombie until
+# it is reaped, and kill -0 still finds a zombie, so this reads its state.
+xvfb_running() {
+	local state
+	state="$(sed -n 's/^.*) \([A-Za-z]\).*/\1/p' "/proc/$xvfb_pid/stat" 2>/dev/null)" || return 1
+	[ -n "$state" ] && [ "$state" != Z ] && [ "$state" != X ]
+}
+# xvfb_stop: ends xvfb_pid (TERM, then KILL after 5 s) and reaps it, so that
+# no server outlives the run it was started for.
+xvfb_stop() {
+	local waited=0
+	kill -TERM "$xvfb_pid" 2>/dev/null || true
+	while xvfb_running && [ "$waited" -lt 50 ]; do
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+	kill -KILL "$xvfb_pid" 2>/dev/null || true
+	wait "$xvfb_pid" 2>/dev/null || true
+}
+
 if [ -z "$only" ]; then
 	bazel_test main "$tmpdir_under" "${skip_flags[@]}" "${flaky_flags[@]}" -- //crates/... "${not_roots[@]}"
 	if [ "${#roots[@]}" -gt 0 ]; then
@@ -687,6 +774,28 @@ if [ -z "$only" ]; then
 		absent_entry "Ignored test" "$sami/rust-test-ignored.txt" "$target" "$name" && continue
 		bazel_test "ignored-$i" "$tmpdir_under" --strategy=TestRunner=local --test_timeout=1200 --test_arg=--ignored --test_arg=--exact --test_arg="$name" -- "$target"
 	done
+	# Each #[ignore]d test whose reason starts `display: ` needs an X server
+	# (omp-natives' X11 tests connect to the one DISPLAY names): alone, as
+	# the ones above, with an Xvfb started for its run and named to it in
+	# DISPLAY, and stopped when the run ends (on an exit inside the run too:
+	# bazel_test stops the job on a tool error). Out of the sandbox, it
+	# reaches the server's socket under /tmp/.X11-unix. An Xvfb missing from
+	# PATH ends at once, and xvfb_start says so.
+	xvfb_pid=""
+	trap '[ -z "$xvfb_pid" ] || xvfb_stop' EXIT
+	for i in "${!ignored_display[@]}"; do
+		IFS=$'\t' read -r target name <<<"${ignored_display[$i]}"
+		absent_entry "Ignored test with its own X server" "$sami/rust-test-ignored.txt" "$target" "$name" && continue
+		if ! xvfb_start "$i" "$target" "$name"; then
+			xvfb_pid=""
+			continue
+		fi
+		bazel_test "ignored-display-$i" "$tmpdir_under" --strategy=TestRunner=local --test_timeout=1200 --test_env=DISPLAY="$xvfb_display" --test_arg=--ignored --test_arg=--exact --test_arg="$name" -- "$target"
+		xvfb_stop
+		echo "Ignored test with its own X server: $target $name ran with DISPLAY=$xvfb_display; its Xvfb (pid $xvfb_pid) ended with the run"
+		xvfb_pid=""
+	done
+	trap - EXIT
 	# The same as root, out of the sandbox (linux-sandbox maps one uid), as
 	# the root targets run; last, since root's runs leave root's files in
 	# the target's test outputs.
@@ -787,6 +896,12 @@ if [ -z "$only" ]; then
 	for i in "${!ignored_run[@]}"; do
 		IFS=$'\t' read -r target name <<<"${ignored_run[$i]}"
 		check_alone "Ignored test" "ignored-$i" "$target" "$name"
+	done
+	# One whose Xvfb did not start did not run, and that error is said.
+	for i in "${!ignored_display[@]}"; do
+		IFS=$'\t' read -r target name <<<"${ignored_display[$i]}"
+		grep -qxF -- "$target"$'\t'"$name" "$tmp/display-unstarted.tsv" && continue
+		check_alone "Ignored test with its own X server" "ignored-display-$i" "$target" "$name"
 	done
 	for i in "${!ignored_opt[@]}"; do
 		IFS=$'\t' read -r target name <<<"${ignored_opt[$i]}"
@@ -1821,23 +1936,32 @@ for entry in "${root_alone[@]}"; do
 	check_skip "Root test" "$sami/rust-test-root-alone.txt" "$target" "$name"
 done
 # An #[ignore]d test that no invocation ran (one that ran with --ignored is
-# not one): a child process's entry point another test starts, or a test the
-# macOS job runs; any other fails the job. A line of either list that names
-# no such test fails it too: remove the line.
+# not one): a child process's entry point another test starts, a test the
+# macOS job runs, or one no runner of this job can run
+# (rust-test-unrunnable.txt), which a warning and the step summary show as
+# not run on every run; any other fails the job (a `display: ` test whose
+# Xvfb did not start already did). A line of these three lists that names no
+# such test fails it too: remove the line.
 awk -F'\t' '$4 == "ok" || $4 == "failed" { print $1 "\t" $2 }' "$tmp/ran.tsv" | LC_ALL=C sort -u >"$tmp/ran-somewhere.tsv"
 awk -F'\t' '$4 == "ignored" { print $1 "\t" $2 }' "$tmp/ran.tsv" | LC_ALL=C sort -u | LC_ALL=C comm -23 - "$tmp/ran-somewhere.tsv" >"$tmp/ignored.tsv"
 LC_ALL=C sort -u -o "$tmp/child-entries.tsv" "$tmp/child-entries.tsv"
 LC_ALL=C sort -u -o "$tmp/macos.tsv" "$tmp/macos.tsv"
+LC_ALL=C sort -u -o "$tmp/unrunnable.tsv" "$tmp/unrunnable.tsv"
+: >"$tmp/not-run.tsv"
 while IFS=$'\t' read -r binary name; do
 	if grep -qxF -- "$binary"$'\t'"$name" "$tmp/child-entries.tsv"; then
 		echo "Ignored here, a child process's entry point another test starts: $binary $name"
 	elif grep -qxF -- "$binary"$'\t'"$name" "$tmp/macos.tsv"; then
 		echo "Ignored here, run by the macOS job: $binary $name"
-	else
-		error "Rust test skips" "$binary $name is #[ignore]d and runs in no invocation: run it ($sami/rust-test-ignored.txt, or rust-test-ignored-root.txt as root), or name it in rust-test-child-entries.txt or rust-test-macos.txt"
+	elif grep -qxF -- "$binary"$'\t'"$name" "$tmp/unrunnable.tsv"; then
+		why="$(awk -F'\t' -v b="$binary" -v n="$name" '$1 == b && $2 == n { print $3; exit }' "$tmp/unrunnable-why.tsv")"
+		echo "::warning title=Rust test not run::$binary $name is #[ignore]d and no runner of this job can run it, so it ran nowhere ($sami/rust-test-unrunnable.txt): $why"
+		printf '%s\t%s\t%s\n' "$binary" "$name" "$why" >>"$tmp/not-run.tsv"
+	elif ! grep -qxF -- "$binary"$'\t'"$name" "$tmp/display-unstarted.tsv"; then
+		error "Rust test skips" "$binary $name is #[ignore]d and runs in no invocation: run it ($sami/rust-test-ignored.txt, or rust-test-ignored-root.txt as root), name it in rust-test-child-entries.txt or rust-test-macos.txt, or, if no runner of this job can run it, in rust-test-unrunnable.txt"
 	fi
 done <"$tmp/ignored.tsv"
-for list in child-entries macos; do
+for list in child-entries macos unrunnable; do
 	while IFS=$'\t' read -r binary name; do
 		if did_not_build "$binary"; then
 			echo "::notice title=Rust test skips::UNKNOWN: $binary did not build, so whether $name, which $sami/rust-test-$list.txt names, is still an #[ignore]d test is not known (the build failure fails the job)"
@@ -1846,6 +1970,28 @@ for list in child-entries macos; do
 		fi
 	done < <(LC_ALL=C comm -13 "$tmp/ignored.tsv" "$tmp/$list.tsv")
 done
+# A test of rust-test-unrunnable.txt that another list has a runner run (the
+# Linux job alone, the macOS job, or inside the test that starts it) is no
+# test that never runs: one of the two lines is wrong.
+for list in ignored-run:rust-test-ignored.txt ignored-root:rust-test-ignored-root.txt child-entries:rust-test-child-entries.txt macos:rust-test-macos.txt; do
+	while IFS=$'\t' read -r binary name; do
+		error "Rust test not run" "$binary $name is in $sami/rust-test-unrunnable.txt, and $sami/${list#*:} has a runner run it: remove the line that is wrong"
+	done < <(LC_ALL=C sort -u "$tmp/${list%%:*}.tsv" | LC_ALL=C comm -12 "$tmp/unrunnable.tsv" -)
+done
+if [ -s "$tmp/not-run.tsv" ]; then
+	echo "Tests no runner of this job can run, not run: $(count "$tmp/not-run.tsv")"
+	if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+		# shellcheck disable=SC2016 # the backquotes are Markdown's code marks
+		{
+			echo
+			echo "### Rust tests not run: no runner of this job can run them ($sami/rust-test-unrunnable.txt)"
+			echo
+			echo '| target | test | why it never runs |'
+			echo '| --- | --- | --- |'
+			awk -F'\t' '{ gsub(/\|/, "\\|", $3); printf "| `%s` | `%s` | %s |\n", $1, $2, $3 }' "$tmp/not-run.tsv"
+		} >>"$GITHUB_STEP_SUMMARY" || echo "::warning title=Rust test not run::could not write the step summary"
+	fi
+fi
 # Each parent a child entry names is a test of the child's binary: a parent
 # renamed or deleted fails here, before the child silently runs nowhere. A
 # binary that did not build, or whose listing could not be read, is not

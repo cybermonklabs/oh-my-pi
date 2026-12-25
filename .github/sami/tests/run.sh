@@ -423,8 +423,14 @@ own_default() {
 # event log with a wall time of 98765 ms), NO_KERNEL (`1`: the step runs with
 # no PI_VFS_TEST_KERNEL, which every other case sets to linux), DOC_RUN
 # (shell text the first doctest of a doctest target runs: what it prints at
-# run time; doc_run) and DOC_COMPILE (lines rustdoc writes on its stderr after
-# each doctest, as its compile messages).
+# run time; doc_run), DOC_COMPILE (lines rustdoc writes on its stderr after
+# each doctest, as its compile messages), IGNORED_DISPLAY (rust-test-ignored.txt
+# lines whose reason is `display: an X server`), DISPLAY_TESTS (test names
+# whose run fails unless DISPLAY names a live Xvfb of the case's), XVFB_MODE
+# (the Xvfb on PATH: ok, the default, serves until a signal ends it; fail
+# ends at once with no display; deaf ignores TERM), UNRUNNABLE
+# (rust-test-unrunnable.txt lines, each citing an #[ignore]) and
+# UNRUNNABLE_LINE (a line written there as it is).
 run() {
 	local name="$1" want="$2" msg="$3" entries="$4" body="$5"
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
@@ -446,9 +452,12 @@ run() {
 	list rust-test-root-alone.txt "${ROOT_ALONE:-}" "why"
 	list rust-test-ignored.txt "${IGNORED_RUN:-}" "why"
 	if [ -n "${IGNORED_OPT:-}" ]; then printf '%s\n' "$IGNORED_OPT" | while read -r a b; do printf '%s %s  opt: a sweep\n' "$a" "$b"; done >>"$w/repo/.github/sami/rust-test-ignored.txt"; fi
+	if [ -n "${IGNORED_DISPLAY:-}" ]; then printf '%s\n' "$IGNORED_DISPLAY" | while read -r a b; do printf '%s %s  display: an X server\n' "$a" "$b"; done >>"$w/repo/.github/sami/rust-test-ignored.txt"; fi
 	list rust-test-ignored-root.txt "${IGNORED_ROOT:-}" "why"
 	{ echo '# header'; echo; [ -n "${CHILD_ENTRIES:-}" ] && printf '%s\n' "$CHILD_ENTRIES" | while read -r a b c; do [ -n "$a" ] && printf '%s %s  %s\n' "$a" "$b" "$c"; done; } >"$w/repo/.github/sami/rust-test-child-entries.txt"
 	list rust-test-macos.txt "${MACOS:-}" "macOS only"
+	list rust-test-unrunnable.txt "${UNRUNNABLE:-}" 'needs a device no runner has: #[ignore = "needs a device"] (lib.rs:9)'
+	if [ -n "${UNRUNNABLE_LINE:-}" ]; then printf '%s\n' "$UNRUNNABLE_LINE" >>"$w/repo/.github/sami/rust-test-unrunnable.txt"; fi
 	if [ -n "${RAW_LIST:-}" ]; then
 		cp -- "$RAW_LIST" "$w/repo/.github/sami/rust-test-known-raw-output.txt"
 	else
@@ -484,6 +493,15 @@ W="$w"
 logs="$w/logs"
 OWN_TESTS="${OWN_TESTS:-}"
 OWN_PRINTS="${OWN_PRINTS:-}"
+DISPLAY_TESTS="${DISPLAY_TESTS:-}"
+# display_live: DISPLAY names an Xvfb of the case's that still serves.
+display_live() { local p; [ -n "\$display" ] && p="\$(cat "\$W/xvfb/\${display#:}.pid" 2>/dev/null)" && [ -n "\$p" ] && kill -0 "\$p" 2>/dev/null; }
+# display_fail: the run of a test of DISPLAY_TESTS that reached no X server.
+display_fail() {
+	FMT=json
+	rt "\$OWN_TARGET" FAILED printf '{ "type": "suite", "event": "started", "test_count": 1 }\n{ "type": "test", "name": "%s", "event": "failed", "stdout": "no X server at DISPLAY [%s]" }\n{ "type": "suite", "event": "failed", "passed": 0, "failed": 1, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.0 }\n' "\$OWN_NAME" "\$display" >"\$bep"
+	exit 3
+}
 $(declare -f lt_pass lt_fail lt_out lt_ignored lt_partial lt_child_summary doc_pass doc_fail doc_run cfg summary metrics attempt unbuilt tpath bpath fakebin record_names target rt dt nt listed sanct query_names own_default)
 args=("\$@")
 if [ "\${args[0]#--bazelrc=}" != "\${args[0]}" ]; then args=("\${args[@]:1}"); fi
@@ -511,13 +529,14 @@ if [ "\${args[0]}" = query ]; then
 	exit "\$rc"
 fi
 case "\${args[0]}" in test | build) ;; *) echo "stub: bazelisk \${args[*]}" >&2; exit 2 ;; esac
-bep="" under="" names=() targets=() ignored=0 fifo=""
+bep="" under="" names=() targets=() ignored=0 fifo="" display=""
 for ((i = 0; i < \${#args[@]}; i++)); do
 	case "\${args[i]}" in
 		--build_event_json_file=*) bep="\${args[i]#*=}" ;;
 		--run_under=*) under="\${args[i]#*=}" ;;
 		--test_arg=--ignored) ignored=1 ;;
 		--test_env=PI_TEST_STICKY_FIFO=*) fifo="\${args[i]#*=*=}" ;;
+		--test_env=DISPLAY=*) display="\${args[i]#*=*=}" ;;
 		--test_arg=--exact)
 			for ((j = i + 1; j < \${#args[@]}; j++)); do
 				case "\${args[j]}" in --test_arg=-*) break ;; --test_arg=*) names+=("\${args[j]#--test_arg=}") ;; *) break ;; esac
@@ -532,6 +551,7 @@ case "\$under" in sudo*) inv=root ;; esac
 if [ "\${#names[@]}" -gt 0 ]; then
 	if [ "\$ignored" = 1 ]; then
 		[ "\$inv" = root ] && inv=ignored-root || inv=ignored
+		[ -z "\$display" ] || [ "\$inv" != ignored ] || inv=ignored-display
 	elif [ "\$inv" = root ]; then
 		inv=sticky-root
 	elif [ -n "\$fifo" ]; then
@@ -573,8 +593,9 @@ if [ "${LEGACY:-0}" != 1 ]; then
 	[ "\$inv" != sticky-user ] || [ "\$fifo" = "\$RUST_TEST_STICKY_FIFO" ] || { echo "stub: bazel test (\$inv) gives PI_TEST_STICKY_FIFO=[\$fifo], not [\$RUST_TEST_STICKY_FIFO]" >&2; exit 2; }
 	[ "\$inv" = sticky-user ] || [ -z "\$fifo" ] || { echo "stub: bazel test (\$inv) gives PI_TEST_STICKY_FIFO" >&2; exit 2; }
 fi
-case "\$inv" in ignored | ignored-root | ignored-opt | opt-build) has --test_timeout=1200 ;; esac
-case "\$inv" in ignored-root | sticky-user | sticky-root | ignored-opt | opt-build) has --strategy=TestRunner=local ;; esac
+case "\$inv" in ignored | ignored-display | ignored-root | ignored-opt | opt-build) has --test_timeout=1200 ;; esac
+case "\$inv" in ignored-display | ignored-root | sticky-user | sticky-root | ignored-opt | opt-build) has --strategy=TestRunner=local ;; esac
+[ "\$inv" = ignored-display ] || [ -z "\$display" ] || { echo "stub: bazel test (\$inv) gives DISPLAY" >&2; exit 2; }
 if [ "\$inv" = main ]; then
 	[ "\${targets[0]:-}" = //crates/... ] || { echo "stub: main run's targets are [\${targets[*]}]" >&2; exit 2; }
 	for r in ${ROOTS:-}; do has "-\$r"; done
@@ -591,7 +612,10 @@ else
 	OWN_NAMES=("\${names[@]}") OWN_NAME="\${names[0]}" OWN_TARGET="\${targets[0]}"
 	case "\$inv" in
 		own) $(printf '%s' "${OWN_BODY:-own_default}") ;;
-		ignored) $(printf '%s' "${IGN_BODY:-own_default}") ;;
+		ignored | ignored-display)
+			for t in \$DISPLAY_TESTS; do [ "\$t" != "\$OWN_NAME" ] || display_live || display_fail; done
+			$(printf '%s' "${IGN_BODY:-own_default}")
+			;;
 		ignored-opt)
 			grep -qxF -- "\$OWN_TARGET" "\$W/opt-built.txt" 2>/dev/null || { echo "stub: bazel test (ignored-opt) of \$OWN_TARGET, with no -c opt bazel build of it before" >&2; exit 2; }
 			$(printf '%s' "${IGN_OPT_BODY:-own_default}")
@@ -606,6 +630,32 @@ for a in "\${args[@]}"; do [ "\$a" = --test_arg=--format=json ] && FMT=json; don
 $body
 EOF
 	chmod +x "$w/bin/bazelisk"
+	# The Xvfb a `display: ` test's run gets: it writes the next display number
+	# from 37 to its -displayfd, records its pid as $w/xvfb/<number>.pid, and
+	# serves until a signal ends it. XVFB_MODE=fail: it ends at once with no
+	# number; deaf: it ignores TERM, and after 20 s says it outlived it and
+	# ends, so that a run that waits for it without a KILL shows.
+	cat >"$w/bin/Xvfb" <<EOF
+#!/usr/bin/env bash
+fd=""
+while [ \$# -gt 0 ]; do case "\$1" in -displayfd) fd="\$2"; shift ;; esac; shift; done
+[ "${XVFB_MODE:-ok}" != fail ] || { echo "(EE) no screens found" >&2; exit 1; }
+[ -n "\$fd" ] || { echo "stub: Xvfb without -displayfd" >&2; exit 2; }
+mkdir -p "$w/xvfb"
+n=\$((37 + \$(find "$w/xvfb" -name '*.pid' | wc -l)))
+echo \$\$ >"$w/xvfb/\$n.pid"
+if [ "${XVFB_MODE:-ok}" = deaf ]; then
+	trap '' TERM
+	echo "\$n" >&"\$fd"
+	mkfifo "$w/xvfb/\$n.fifo"
+	read -r -t 20 _ <>"$w/xvfb/\$n.fifo"
+	echo "xvfb outlived its TERM: display :\$n" >>"$w/xvfb/outlived.txt"
+	exit 0
+fi
+echo "\$n" >&"\$fd"
+exec sleep 600
+EOF
+	chmod +x "$w/bin/Xvfb"
 	# The cargo workspaces: a rustup stub whose `run <channel> cargo` answers
 	# metadata and test from CARGO_MODE (pass, fail-lib, partial-test,
 	# meta-fail, empty, stderr-skip, stderr-skip-named, filtered, ignored,
@@ -732,6 +782,19 @@ EOF
 		RUST_TEST_STICKY_FIFO="$fifo" GITHUB_STEP_SUMMARY="$w/summary.md" SAMI_FINDINGS="${FINDINGS_FILE:-$w/findings.tsv}" \
 		env ${only_env[@]+"${only_env[@]}"} bash --noprofile --norc -eo pipefail "$step" 2>&1)"
 	rc=$?
+	# An Xvfb the step started that outlived it, one `xvfb left running: `
+	# line each (and ended here, so that no case leaves one).
+	local pidfile
+	for pidfile in "$w"/xvfb/*.pid; do
+		[ -f "$pidfile" ] || continue
+		if kill -0 "$(cat -- "$pidfile")" 2>/dev/null; then
+			out+=$'\n'"xvfb left running: display :$(basename -- "$pidfile" .pid), pid $(cat -- "$pidfile")"
+			kill -KILL "$(cat -- "$pidfile")" 2>/dev/null || true
+		fi
+	done
+	if [ -f "$w/xvfb/outlived.txt" ]; then
+		out+=$'\n'"$(cat -- "$w/xvfb/outlived.txt")"
+	fi
 	# What the step leaves for the job beside its log: the step summary, and
 	# the cargo timing reports it copied for upload, each on lines of its own.
 	if [ -f "$w/summary.md" ]; then
@@ -1082,6 +1145,38 @@ IGNORED_ROOT="$A a::cycle" NOT_MSG='stub:|::error' KNOWN_OUTPUT="$OKNOWN" IGNORE
 # of 0 or more (jq 1.6 reads "NaN" as a number) reads UNKNOWN, not 0.0, and
 # the verdict stays the test's.
 OPT_BUILD_BODY="metrics NaN >\"\$bep\"; exit 0" IGN_OPT_BODY="FMT=json; { RUN_S=-1 FILTERED=1 rt $A PASSED lt_out $SW 'full corpus: 8661 files, 69288 comparisons\\n'; metrics 1e999; } >\"\$bep\"; exit 0" NOT_MSG='::error' o_run O11-opt-malformed-timings-read-unknown 0 "compilation mode opt; build UNKNOWN s \\(bazel build, exit 0\\), test UNKNOWN s \\(bazel test; the test binary's run UNKNOWN s\\)\$" '' "$OMAIN"
+
+# XV1-XV7: an #[ignore]d test whose reason starts `display: ` runs alone with
+# an Xvfb started for its run and named to it in DISPLAY, which ends with the
+# run (XV1, XV1b), even one that ignores TERM (XV4) and a run the job stops
+# in (XV7); each such run gets its own (XV5). d::needs_display fails without
+# a live one of the case's, as XV2 shows with it on a plain line. An Xvfb
+# that gives no display fails the job once, naming the test (XV3); a cargo
+# target cannot be marked (XV6).
+XVMAIN="{ $P; rt $D PASSED lt_ignored d::one d::needs_display; } >\"\$bep\"; exit 0"
+IGNORED_DISPLAY="$D d::needs_display" DISPLAY_TESTS=d::needs_display OWN_TESTS="d::one d::needs_display" NOT_MSG='::error|stub:|xvfb left running' run XV1-display-test-runs-with-its-own-xvfb 0 "^Ignored test with its own X server ran alone: $D d::needs_display \\(ok\\)\$" '' "$XVMAIN"
+IGNORED_DISPLAY="$D d::needs_display" DISPLAY_TESTS=d::needs_display OWN_TESTS="d::one d::needs_display" NOT_MSG='::error|stub:|xvfb left running' run XV1b-its-xvfb-ends-with-the-run 0 "^Ignored test with its own X server: $D d::needs_display ran with DISPLAY=:37; its Xvfb \\(pid [0-9]+\\) ended with the run\$" '' "$XVMAIN"
+IGNORED_RUN="$D d::needs_display" DISPLAY_TESTS=d::needs_display OWN_TESTS="d::one d::needs_display" NOT_MSG='stub:' run XV2-display-test-without-its-xvfb-fails 1 "$D d::needs_display failed and is not in" '' "$XVMAIN"
+XVFB_MODE=fail IGNORED_DISPLAY="$D d::needs_display" DISPLAY_TESTS=d::needs_display OWN_TESTS="d::one d::needs_display" NOT_MSG='stub:|runs in no invocation|has no one test log|xvfb left running' run XV3-xvfb-that-gives-no-display-fails 1 "$D d::needs_display did not run: its Xvfb gave no display within 30 s \\(its last line: \\(EE\\) no screens found\\)" '' "$XVMAIN"
+XVFB_MODE=deaf IGNORED_DISPLAY="$D d::needs_display" DISPLAY_TESTS=d::needs_display OWN_TESTS="d::one d::needs_display" NOT_MSG='::error|stub:|xvfb left running|xvfb outlived' run XV4-xvfb-that-ignores-term-is-killed 0 "ran with DISPLAY=:37; its Xvfb \\(pid [0-9]+\\) ended with the run\$" '' "$XVMAIN"
+XV5MAIN="{ $P; rt $D PASSED printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 3 }\n{ \"type\": \"test\", \"name\": \"d::one\", \"event\": \"ok\" }\n{ \"type\": \"test\", \"name\": \"d::needs_display\", \"event\": \"ignored\" }\n{ \"type\": \"test\", \"name\": \"d::needs_display_b\", \"event\": \"ignored\" }\n{ \"type\": \"suite\", \"event\": \"ok\", \"passed\": 1, \"failed\": 0, \"ignored\": 2, \"measured\": 0, \"filtered_out\": 0, \"exec_time\": 0.1 }\n'; } >\"\$bep\"; exit 0"
+IGNORED_DISPLAY="$D d::needs_display
+$D d::needs_display_b" DISPLAY_TESTS="d::needs_display d::needs_display_b" OWN_TESTS="d::one d::needs_display d::needs_display_b" NOT_MSG='::error|stub:|xvfb left running' run XV5-each-display-test-gets-a-server-of-its-own 0 "^Ignored test with its own X server: $D d::needs_display_b ran with DISPLAY=:38; " '' "$XV5MAIN"
+CARGO_MODE=ignored IGNORED_DISPLAY="sdk/rust/demo:test:wire a::slow" run XV6-display-marker-on-a-cargo-target-stops 1 'sdk/rust/demo:test:wire a::slow is a cargo target, and `display: ` \(an X server of its own\) is for a Bazel one' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
+IGN_BODY='exit 2' IGNORED_DISPLAY="$D d::needs_display" DISPLAY_TESTS=d::needs_display OWN_TESTS="d::one d::needs_display" NOT_MSG='stub:|xvfb left running' run XV7-a-run-the-job-stops-in-still-ends-its-xvfb 1 'bazel test exited 2' '' "$XVMAIN"
+# UR1-UR6: an #[ignore]d test no runner of this job can run
+# (rust-test-unrunnable.txt) is shown as not run on every run: a warning and
+# a step summary row each (UR1, UR1b). A line with no reason (UR2) or no
+# #[ignore] cited (UR2b) fails, as does one whose test is gone (UR3) or ran
+# (UR4), or that another list has a runner run (UR5, UR6).
+UNRUNNABLE="$D d::needs_network" NOT_MSG='::error' run UR1-unrunnable-test-is-shown-not-run 0 "^::warning title=Rust test not run::$D d::needs_network is #\\[ignore\\]d and no runner of this job can run it, so it ran nowhere \\(.github/sami/rust-test-unrunnable.txt\\): needs a device no runner has" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+UNRUNNABLE="$D d::needs_network" NOT_MSG='::error' run UR1b-unrunnable-test-is-a-step-summary-row 0 "^summary: \\| \`$D\` \\| \`d::needs_network\` \\| needs a device no runner has: #\\[ignore = \"needs a device\"\\] \\(lib\\.rs:9\\) \\|\$" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+UNRUNNABLE_LINE="$D d::needs_network" run UR2-unrunnable-line-without-a-reason-fails 1 'rust-test-unrunnable.txt has a malformed line' '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+UNRUNNABLE_LINE="$D d::needs_network  needs a device no runner has" run UR2b-unrunnable-line-citing-no-ignore-fails 1 'rust-test-unrunnable.txt has a line whose why cites no #\[ignore\]' '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+UNRUNNABLE="$D d::gone" run UR3-unrunnable-line-of-a-gone-test-fails 1 "$D d::gone is in .github/sami/rust-test-unrunnable.txt but is no #\\[ignore\\]d test this job leaves unrun" '' "{ $P; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 0"
+UNRUNNABLE="$D d::one" run UR4-unrunnable-line-of-a-test-that-ran-fails 1 "$D d::one is in .github/sami/rust-test-unrunnable.txt but is no #\\[ignore\\]d test this job leaves unrun" '' "{ $P; rt $D PASSED lt_pass d::one; } >\"\$bep\"; exit 0"
+UNRUNNABLE="$D d::needs_network" MACOS="$D d::needs_network" run UR5-unrunnable-line-of-a-test-the-macos-job-runs-fails 1 "$D d::needs_network is in .github/sami/rust-test-unrunnable.txt, and .github/sami/rust-test-macos.txt has a runner run it" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
+UNRUNNABLE="$D d::needs_network" IGNORED_RUN="$D d::needs_network" OWN_TESTS="d::one d::needs_network" run UR6-unrunnable-line-of-a-test-run-alone-fails 1 "$D d::needs_network is in .github/sami/rust-test-unrunnable.txt, and .github/sami/rust-test-ignored.txt has a runner run it" '' "{ $P; $IGN; } >\"\$bep\"; exit 0"
 
 # TT: each test attempt's run time, from the build event log's testResult
 # events (Bazel's own summary names only the targets that did not pass): the
