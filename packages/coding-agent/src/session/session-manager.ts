@@ -319,6 +319,15 @@ export function isSessionExclusive(): boolean {
  */
 const sessionMoveOffs = new Map<string, { to: string; copied: Promise<void> }>();
 
+/** A background copy of one session's artifacts into another's (see `SessionManager.#pendingArtifactCopy`). */
+interface PendingArtifactCopy {
+	readonly sessionFile: string;
+	/** The session file whose artifacts are copied. */
+	readonly source: string;
+	readonly done: Promise<void>;
+	settled: boolean;
+}
+
 /** How long a subagent transcript whose parent's lease is lost waits for the parent to go on in a sibling. */
 const PARENT_MOVE_WAIT_MS = 1000;
 
@@ -2093,7 +2102,7 @@ export class SessionManager {
 	 * The background artifact copy a move or branch to `sessionFile` started (see
 	 * {@link #moveOffSessionFile}, {@link createBranchedSession}). Never rejects.
 	 */
-	#pendingArtifactCopy: { sessionFile: string; done: Promise<void> } | undefined;
+	#pendingArtifactCopy: PendingArtifactCopy | undefined;
 
 	private constructor(
 		cwd: string,
@@ -3331,6 +3340,21 @@ export class SessionManager {
 		return true;
 	}
 
+	/** Start copying `source`'s artifacts into `sessionFile` in the background, as {@link #pendingArtifactCopy}. */
+	#startArtifactCopy(source: string, sessionFile: string): PendingArtifactCopy {
+		const copy: PendingArtifactCopy = {
+			sessionFile,
+			source,
+			done: copySessionArtifacts(source, sessionFile, this.#storage),
+			settled: false,
+		};
+		void copy.done.then(() => {
+			copy.settled = true;
+		});
+		this.#pendingArtifactCopy = copy;
+		return copy;
+	}
+
 	/**
 	 * Leave `#sessionFile` untouched and continue as a fresh session in a
 	 * sibling file: a fork. It gets a new session id whose header names the
@@ -3406,8 +3430,8 @@ export class SessionManager {
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
-		this.#pendingArtifactCopy = { sessionFile: to, done: copySessionArtifacts(from, to, this.#storage) };
-		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
+		const copy = this.#startArtifactCopy(from, to);
+		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: copy.done });
 		this.#movedOffFrom.add(path.resolve(from));
 		this.#rememberBreadcrumb(this.#cwd, to);
 		this.#claimSession();
@@ -8051,6 +8075,15 @@ export class SessionManager {
 	}
 
 	/**
+	 * The session file whose artifacts a move or branch is still copying into this session's, undefined once that
+	 * copy settled or when there is none. Reads state; waits on nothing.
+	 */
+	pendingArtifactCopySource(): string | undefined {
+		const copy = this.#pendingArtifactCopy;
+		return copy && !copy.settled && copy.sessionFile === this.#sessionFile ? copy.source : undefined;
+	}
+
+	/**
 	 * Whether a disk failure is latched: the session file stopped being written,
 	 * and the failed entry and any later ones live only in memory.
 	 */
@@ -9493,12 +9526,7 @@ export class SessionManager {
 
 		this.#sessionFile = newSessionFile;
 		this.#durable = undefined;
-		if (options?.copyArtifacts && sourceSessionFile) {
-			this.#pendingArtifactCopy = {
-				sessionFile: newSessionFile,
-				done: copySessionArtifacts(sourceSessionFile, newSessionFile, this.#storage),
-			};
-		}
+		if (options?.copyArtifacts && sourceSessionFile) this.#startArtifactCopy(sourceSessionFile, newSessionFile);
 		this.#expectedDiskSize = null;
 		this.#oversizedLines = new Set();
 		this.#rewriteSynchronously();

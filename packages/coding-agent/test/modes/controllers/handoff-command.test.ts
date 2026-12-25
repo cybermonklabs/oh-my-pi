@@ -118,24 +118,51 @@ it("runs /handoff from the live composer and keeps the reply on the compacted tr
 	expect(h.manager.getBranch().findLast(entry => entry.type === "compaction")).toMatchObject({ method: "handoff" });
 });
 
-it("shows an idle /handoff in the status row and steps beside a turn that starts", async () => {
+it("shows an idle /handoff in the status row and commits it before a prompt sent meanwhile starts", async () => {
 	await using h = await startHarness();
+	const host = h.terminal.frame.shell.host!;
+	// The screen once it shows `text`: read now, then at each frame presented after, so a frame drawn before the
+	// wait began is not missed. A screen that never shows it fails the case at Bun's limit.
+	const showing = async (text: string): Promise<string> => {
+		const now = h.screen();
+		if (now.includes(text)) return now;
+		const shown = Promise.withResolvers<string>();
+		const stopWatching = host.onFrame(() => {
+			const screen = h.screen();
+			if (screen.includes(text)) shown.resolve(screen);
+		});
+		host.requestFrame();
+		try {
+			return await shown.promise;
+		} finally {
+			stopWatching();
+		}
+	};
 	h.terminal.type("/handoff");
 	h.terminal.press("enter");
 	await h.handoffStarted.promise;
-	await h.shows(IDLE_ROW);
+	await showing(IDLE_ROW);
 
+	let turnStarted = false;
+	void h.liveStarted.promise.then(() => {
+		turnStarted = true;
+	});
+	const committed = Promise.withResolvers<boolean>();
+	const unsubscribe = h.session.subscribe(event => {
+		if (event.type === "manual_compaction_end" && event.result) committed.resolve(turnStarted);
+	});
 	const livePrompt = h.session.prompt("Keep working on the report");
+	h.handoffResponse.resolve({ content: ["## Goal\nFinish the report"] });
+	// Catches a lost hold only when the turn would reach the model before the commit.
+	expect(await committed.promise).toBe(false);
+	unsubscribe();
 	await h.liveStarted.promise;
-	await h.shows("Working", HUD_ROW);
-	expect(h.screen()).not.toContain(IDLE_ROW);
-
 	h.liveResponse.resolve({ content: ["The report finished"] });
 	await livePrompt;
-	await h.shows(IDLE_ROW);
-	expect(h.screen()).not.toContain(HUD_ROW);
 
-	h.handoffResponse.resolve({ content: ["## Goal\nFinish the report"] });
-	await h.shows("Compaction complete");
-	expect(h.screen()).not.toContain("Compacting context in the background");
+	// The transcript takes the reply from the session's events on a dispatch chain of its own, which can
+	// still be running once the prompt settles.
+	const screen = await showing("The report finished");
+	expect(screen).toContain("Compaction complete");
+	expect(screen).not.toContain("Compacting context in the background");
 });
