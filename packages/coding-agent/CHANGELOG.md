@@ -29,6 +29,7 @@
 
 ### Added
 
+- `OMP_AUTH_BROKER_TOKEN_FILE` accepts a private JSON file with the broker URL and bearer, without exporting the bearer. For bearers at least eight characters long, with the corresponding masking enabled, transcript masking, provider obfuscation and terminal-stream redaction protect the bare bearer across rotations, including previous values, at the next masking boundary after the value is read or observed.
 - Print events, TTSR checks, extension rewrites, ACP approval comparisons and HTML exports handle deeply nested tool arguments.
 - Persistence rebuilds retain the first value read from each getter, including reentrant writes, and preserve encrypted compaction items only in provider replay slots.
 - Side-question history keeps Date and Map values alongside deeply nested JSON.

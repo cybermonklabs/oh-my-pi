@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { readAuthBrokerFileBearers } from "./auth-broker-file-secret";
 import { collectEnvSecretValues } from "./env-secrets";
 import { type NamedSecretEntry, type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CREDENTIAL_PATTERNS } from "./patterns";
@@ -193,13 +194,16 @@ export async function loadSecrets(
 	return [...globalEntries.filter(e => !projectContents.has(e.content)), ...projectEntries];
 }
 
-/** Collect environment variable values that look like secrets. */
+/** Collect secret environment values, including observed broker credential-file bearers. */
 export function collectEnvSecrets(): SecretEntry[] {
-	return collectEnvSecretValues(process.env).map(({ value }) => ({
+	const secrets = collectEnvSecretValues(process.env).map(({ value }): SecretEntry => ({
 		type: "plain",
 		content: value,
 		mode: "obfuscate",
 	}));
+	for (const bearer of readAuthBrokerFileBearers())
+		secrets.push({ type: "plain", content: bearer, mode: "obfuscate" });
+	return secrets;
 }
 
 /**
@@ -263,7 +267,11 @@ export async function buildSecretObfuscator({
 	}
 
 	if (entries.length === 0 && !namedSecrets?.length) return undefined;
-	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
+	const obfuscator = new SecretObfuscator(
+		entries,
+		placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)),
+		includeScanner ? readAuthBrokerFileBearers : undefined,
+	);
 	for (const entry of namedSecrets ?? []) obfuscator.registerNamedSecret(entry.id, entry.value, entry);
 	return obfuscator;
 }

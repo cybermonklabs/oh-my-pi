@@ -414,8 +414,14 @@ export class SecretObfuscator {
 	 */
 	#key: string | undefined;
 	#keyProvider: (() => string) | undefined;
+	readonly #readPlainSecrets: (() => Iterable<string>) | undefined;
 
-	constructor(entries: SecretEntry[], key: string | (() => string) = defaultPlaceholderKey()) {
+	constructor(
+		entries: SecretEntry[],
+		key: string | (() => string) = defaultPlaceholderKey(),
+		readPlainSecrets?: () => Iterable<string>,
+	) {
+		this.#readPlainSecrets = readPlainSecrets;
 		if (typeof key === "function") {
 			this.#keyProvider = key;
 		} else {
@@ -742,6 +748,26 @@ export class SecretObfuscator {
 		return this.#hasConfiguredSecrets || this.#namedSecrets.size > 0;
 	}
 
+	/** Rotation must not expose credentials already present in this session's history. */
+	#refreshPlainSecret(): void {
+		if (!this.#obfuscating || this.#readPlainSecrets === undefined) return;
+		const pending = new Set<string>();
+		for (const secret of this.#readPlainSecrets()) {
+			if (
+				secret.length < MIN_OBFUSCATE_SECRET_LEN ||
+				this.#plainMappings.has(secret) ||
+				this.#replaceMappings.has(secret)
+			)
+				continue;
+			this.#configuredSecretValues.add(secret);
+			pending.add(secret);
+		}
+		for (const secret of pending) {
+			this.#plainMappings.set(secret, this.#createPlaceholder(secret));
+			this.#hasConfiguredSecrets = true;
+		}
+	}
+
 	/** Whether outbound text is currently obfuscated: secrets exist and obfuscation is switched on. */
 	obfuscates(): boolean {
 		return (this.#obfuscating || this.#forcingOutputRedaction) && this.hasSecrets();
@@ -778,9 +804,10 @@ export class SecretObfuscator {
 	 * A caller may therefore show any part of the redacted prefix, however much
 	 * replacements shrink it. Text past the cut stays unredacted and mints
 	 * nothing; the answer is `text.length` when no shorter prefix qualifies.
-	 * Mints no placeholders.
+	 * Mints no placeholders other than those a credential-file refresh registers.
 	 */
 	redactionPrefixEnd(text: string, limit: number, sharedRegexSecretValues?: ReadonlySet<string>): number {
+		if (!this.#inBatch) this.#refreshPlainSecret();
 		if (!this.obfuscates() || text.length <= limit) return text.length;
 		const fullMatches = this.#regexMatches(text);
 		const spans = fullMatches.map((match): [number, number] => [match.start, match.end]);
@@ -916,6 +943,7 @@ export class SecretObfuscator {
 	 * Inside a {@link batch}, the result is reused while the registry and the shared values are unchanged.
 	 */
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string {
+		if (!this.#inBatch) this.#refreshPlainSecret();
 		if (!this.obfuscates()) return text;
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
 		if (!this.#inBatch) return this.#obfuscateNow(text, sharedValues);
@@ -1043,6 +1071,7 @@ export class SecretObfuscator {
 	 */
 	batch<T>(run: () => T): T {
 		if (this.#inBatch) return run();
+		this.#refreshPlainSecret();
 		this.#inBatch = true;
 		this.#batchCount++;
 		try {

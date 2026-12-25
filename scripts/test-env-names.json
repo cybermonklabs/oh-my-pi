@@ -773,6 +773,9 @@
 	"packages/coding-agent/src/modes/warp-events.ts": [
 		"WARP_CLI_AGENT_PROTOCOL_VERSION"
 	],
+	"packages/coding-agent/src/session/auth-broker-config.ts": [
+		"OMP_AUTH_BROKER_TOKEN_FILE"
+	],
 	"packages/coding-agent/src/session/runtime-identity.ts": [
 		"OMP_BUILD_LABEL"
 	],

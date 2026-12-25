@@ -45,6 +45,18 @@ export function isSecretFileEnvName(name: string): boolean {
 	return name.endsWith("_FILE") && !NON_SECRET_FILE_ENV_NAMES.test(name);
 }
 
+export function authBrokerFileBearer(text: string): string | undefined {
+	try {
+		const config: unknown = JSON.parse(text);
+		if (config && typeof config === "object" && "token" in config && typeof config.token === "string") {
+			return config.token.length >= MIN_ENV_VALUE_LENGTH ? config.token : undefined;
+		}
+	} catch {
+		// A parser error can quote the credential. Never preserve it.
+	}
+	return undefined;
+}
+
 /** Collect environment values that look like secrets, deduplicated by value (the first variable wins). */
 export function collectEnvSecretValues(env: Env): EnvSecretValue[] {
 	const values: EnvSecretValue[] = [];
