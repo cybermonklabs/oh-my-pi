@@ -1081,6 +1081,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			: toolNames.some(name => toolReadsSkillUris(tools.get(name))) ||
 				mountedCommands.some(entry => toolReadsSkillUris(tools.get(entry.name)));
 	const hasSkillUriAccess = hasSkillReader && skills.length > 0;
+	const promptTools = [...new Set([...toolNames, ...mountedCommands.map(mounted => mounted.name)])];
 	const schemeHost: SchemeHost = {
 		skillUriAccess: hasSkillUriAccess,
 		ruleCount: rules?.length ?? 0,
@@ -1091,6 +1092,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		crossInstanceAgents,
 		subagent,
 		agentMessaging,
+		tools: promptTools,
 	};
 	const filteredSkills = renderSkillDescriptions(
 		hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [],
@@ -1137,7 +1139,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		systemPromptCustomization: effectiveSystemPromptCustomization,
 		customPrompt: resolvedCustomPrompt,
 		appendPrompt: resolvedAppendPrompt ?? "",
-		tools: [...new Set([...toolNames, ...mountedCommands.map(mounted => mounted.name)])],
+		tools: promptTools,
 		toolInfo,
 		toolInventory,
 		inlineToolDescriptors,

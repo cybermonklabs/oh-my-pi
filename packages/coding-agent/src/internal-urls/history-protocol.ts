@@ -21,7 +21,7 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { prompt, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
@@ -69,6 +69,7 @@ import type {
 	InternalUrl,
 	ProtocolHandler,
 	ResolveContext,
+	SchemeHost,
 	SchemeSpec,
 	UrlCompletion,
 } from "./types";
@@ -527,8 +528,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	readonly scheme = "history";
 	readonly spec: SchemeSpec = { backing: "virtual", selectors: "lines", immutable: false, linkable: true };
 
-	promptDoc(): string {
-		return historyPromptDoc.trim();
+	/** Names `read` and `grep` only for a session that has them; without a host, neither. */
+	promptDoc(host?: SchemeHost): string {
+		return prompt.render(historyPromptDoc, { tools: host?.tools ?? [] }).trim();
 	}
 
 	/**
