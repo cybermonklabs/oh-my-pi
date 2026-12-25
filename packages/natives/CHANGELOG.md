@@ -173,6 +173,8 @@
 - Fixed omp on Linux making every file lock on the machine wait (about 10 ms each with many omp processes running, which stalled startup for minutes): the SQLite lock shim no longer reads `/proc/locks` when a connection takes its first lock on a file.
 - Fixed timed-out or aborted `glob`, `grep`, `fuzzyFind`, `astGrep` and `astEdit` calls continuing to walk the tree in the background when their walks occupied every filesystem worker, pinning CPUs, holding the path of every entry walked, and stalling every later filesystem call in the process. A walk now gives up its worker once per coop budget of directories, ends at its next directory once its call is cancelled, and keeps in memory only the paths it returns or still has to walk
 - zsh: on a Unix terminal, reading `$PENDING` while the line editor waits for a key no longer keeps the editor from waking when the key arrives.
+- On macOS, a process that another user owns, such as `sudo`, no longer hides the processes above and below it: `processInfo()` answers for it, and `killProcessFamily()` and the end of a bash command now reach what was started through `sudo`, as on Linux.
+- On macOS, the bash tool's `kill <pid>` failed with `cannot read process N` for every process but the shell's own jobs, when omp ran below `sudo` or in a terminal window that starts its shell through `login`; it now works there and still refuses the shell's ancestors
 
 ## [19.4.8] - 2026-12-07
 

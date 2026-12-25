@@ -10,6 +10,8 @@
 # One per line: <target> <libtest test name>  <why it is #[ignore]d>.
 //crates/ast:ast_test block::tests::pruned_walk_matches_unpruned_on_full_repo_corpus  opt: a sweep of the whole repository (PI_AST_REPO_CORPUS); upstream runs it by hand in release builds, and in fastbuild it took 1,033.6 s of run 45516812533
 //crates/natives:pi_natives_test pty::zombie_repro_tests::cancelled_pty_sessions_do_not_leak_zombies  a storm of cancelled pty sessions that counts the test process's zombies, so no other test's children may be counted
+//crates/shell:shell_test shell::tests::process_control::kill_builtin_below_root_reaches_others_but_no_ancestor  needs sudo without a password, which the sandbox refuses
+//crates/shell:shell_test sys::proc::tests::parents_are_read_up_through_sudo  needs sudo without a password, which the sandbox refuses
 //crates/vcs:vcs_integration_tests_tests/worktree_add_failure_test an_add_into_an_empty_directory_someone_else_owns_succeeds  needs an empty directory another user owns that the test user can write: the job makes one as root (PI_VCS_TEST_FOREIGN_EMPTY_DIR)
 //crates/vcs:vcs_test git::mutate::tests::reclaim_refuses_a_tree_holding_a_mount_point  needs a mount point inside a directory the test user owns: the job mounts a tmpfs there as root (PI_VCS_TEST_MOUNT_POINT)
 //crates/vcs:vcs_test git::mutate::tests::reclaim_refuses_a_tree_holding_a_mounted_file  needs a file bind-mounted inside a directory the test user owns: the job mounts one as root (PI_VCS_TEST_MOUNTED_FILE)

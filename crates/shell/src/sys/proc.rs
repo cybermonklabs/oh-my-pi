@@ -533,6 +533,7 @@ mod sys {
 	use std::{ffi::CStr, io, mem, ptr};
 
 	use bstr::BString;
+	use omp_builtins::proc_sys;
 
 	use super::{ProcInfo, ProcState};
 
@@ -587,34 +588,64 @@ mod sys {
 	}
 
 	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
-		let bi = bsdinfo(pid)?;
-		// SAFETY: plain syscall without pointer arguments.
-		let sid = unsafe { libc::getsid(pid) };
+		let bi = match bsdinfo(pid) {
+			// The kernel keeps this record of another user's process from us.
+			// Such a process still links ours to their ancestors.
+			Err(refused) if refused.raw_os_error() == Some(libc::EPERM) => {
+				return read_any_users(pid).ok_or(refused);
+			},
+			read => read?,
+		};
 		let name = c_name(&bi.pbi_name);
 		let name = if name.is_empty() {
 			c_name(&bi.pbi_comm)
 		} else {
 			name
 		};
-		let state = match bi.pbi_status {
+		Ok(ProcInfo {
+			pid,
+			ppid: bi.pbi_ppid as i32,
+			pgid: bi.pbi_pgid as i32,
+			sid: session(pid),
+			state: state(bi.pbi_status),
+			name: BString::from(name),
+			start: start(bi.pbi_start_tvsec, bi.pbi_start_tvusec),
+		})
+	}
+
+	/// `pid` from the record that is open to every user, with the same start
+	/// time as in the full one; the name is cut to 16 bytes.
+	fn read_any_users(pid: i32) -> Option<ProcInfo> {
+		let record = proc_sys::kinfo_proc(pid)?;
+		let (seconds, micros) = record.start_time()?;
+		Some(ProcInfo {
+			pid,
+			ppid: record.ppid(),
+			pgid: record.pgid(),
+			sid: session(pid),
+			state: state(record.status()),
+			name: BString::from(record.comm()),
+			start: start(seconds, micros),
+		})
+	}
+
+	fn session(pid: i32) -> i32 {
+		// SAFETY: plain syscall without pointer arguments.
+		unsafe { libc::getsid(pid) }
+	}
+
+	const fn state(status: u32) -> ProcState {
+		match status {
 			2 => ProcState::Running,  // SRUN
 			3 => ProcState::Sleeping, // SSLEEP
 			4 => ProcState::Stopped,  // SSTOP
 			5 => ProcState::Zombie,   // SZOMB
 			_ => ProcState::Other,
-		};
-		Ok(ProcInfo {
-			pid,
-			ppid: bi.pbi_ppid as i32,
-			pgid: bi.pbi_pgid as i32,
-			sid,
-			state,
-			name: BString::from(name),
-			start: bi
-				.pbi_start_tvsec
-				.saturating_mul(1_000_000)
-				.saturating_add(bi.pbi_start_tvusec),
-		})
+		}
+	}
+
+	const fn start(seconds: u64, micros: u64) -> u64 {
+		seconds.saturating_mul(1_000_000).saturating_add(micros)
 	}
 
 	pub fn now() -> io::Result<u64> {
@@ -652,6 +683,105 @@ mod tests {
 		command.arg(crate::testkit::child::LIFETIME.as_secs().to_string());
 		crate::testkit::child::dies_with_this_process(&mut command);
 		command
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn launchd_is_read_though_it_is_roots() {
+		let launchd = info(1).expect("no record of launchd");
+		assert_eq!((launchd.ppid, launchd.name.as_slice()), (0, &b"launchd"[..]));
+		assert_ne!(launchd.start, 0, "launchd's start time");
+	}
+
+	/// A service owns what runs below its `sudo`, and only the parents tell.
+	/// Each start time is checked too, since it pins a signal to its target.
+	#[test]
+	#[cfg_attr(
+		not(target_os = "macos"),
+		ignore = "needs `sudo` without a password; macOS alone hides records of other users"
+	)]
+	fn parents_are_read_up_through_sudo() {
+		use std::{
+			io::BufRead as _,
+			process::{Command, Stdio},
+		};
+
+		/// Owner, parent, group and start of `pid`, which `ps` reads whoever
+		/// owns it.
+		fn ps(pid: i32) -> (u32, i32, i32, String) {
+			let out = Command::new("ps")
+				.args(["-o", "uid=", "-o", "ppid=", "-o", "pgid=", "-o", "lstart=", "-p"])
+				.arg(pid.to_string())
+				.envs([("LC_ALL", "C"), ("TZ", "UTC")])
+				.output()
+				.expect("start ps");
+			let row = String::from_utf8_lossy(&out.stdout);
+			let row: Vec<&str> = row.split_whitespace().collect();
+			let [uid, ppid, pgid, started @ ..] = row.as_slice() else {
+				panic!("ps has no process {pid}: {out:?}");
+			};
+			let number = |field: &str| field.parse().expect("a number from ps");
+			(uid.parse().expect("a uid"), number(ppid), number(pgid), started.join(" "))
+		}
+
+		let mut service = match crate::testkit::child::below_sudo() {
+			Ok(service) => service,
+			Err(why) => {
+				eprintln!("parents_are_read_up_through_sudo: skipped: {why}");
+				return;
+			},
+		};
+		// The last process reads to the end of a pipe that only this test holds
+		// open, so the chain ends with the test, however that ends.
+		let mut service = service
+			.args(["sh", "-c", "echo $$; read -r _"])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut line = String::new();
+		std::io::BufReader::new(service.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		let mut pid: i32 = line
+			.trim()
+			.parse()
+			.unwrap_or_else(|_| panic!("the process below sudo gave no pid: {line:?}"));
+
+		let table = list().unwrap();
+		let mut owners = Vec::new();
+		let mut child_start = u64::MAX;
+		loop {
+			let (uid, ppid, pgid, started) = ps(pid);
+			let p = table
+				.iter()
+				.find(|p| p.pid == pid)
+				.unwrap_or_else(|| panic!("no record of process {pid}, of uid {uid}"));
+			assert_eq!((p.ppid, p.pgid), (ppid, pgid), "parent and group of process {pid}");
+			assert!(matches!(p.state, ProcState::Running | ProcState::Sleeping), "{p:?}");
+			assert!(p.start > 0 && p.start <= child_start, "{p:?} starts after {child_start}");
+			// Linux counts from the boot, in ticks, which no date gives exactly.
+			if cfg!(target_os = "macos") {
+				let date = Command::new("date")
+					.args(["-u", "-r", &(p.start / 1_000_000).to_string(), "+%a %b %e %T %Y"])
+					.env("LC_ALL", "C")
+					.output()
+					.expect("start date");
+				let date = String::from_utf8_lossy(&date.stdout);
+				let date: Vec<&str> = date.split_whitespace().collect();
+				assert_eq!(date.join(" "), started, "start of process {pid}");
+			}
+			if uid == 0 {
+				assert_eq!(p.name, "sudo");
+			}
+			owners.push(uid);
+			if pid == service.id() as i32 {
+				break;
+			}
+			(pid, child_start) = (p.ppid, p.start);
+		}
+		assert!(owners.contains(&0), "no process of root's in the chain: {owners:?}");
+		service.wait().unwrap();
 	}
 
 	/// A count from `proc_listallpids` is one only above 0: libproc gives 0
