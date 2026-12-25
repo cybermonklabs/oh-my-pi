@@ -128,6 +128,7 @@ function createMockSession(
 		},
 		trackIrcReply: () => {},
 		isParentIrcSteer: () => false,
+		clearEditSnapshots: () => {},
 		deliverIrcMessage: async msg => {
 			const record: CustomMessage = {
 				role: "custom",

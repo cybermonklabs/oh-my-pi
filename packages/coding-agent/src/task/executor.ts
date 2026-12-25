@@ -3654,6 +3654,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// outcome: while the turn's end is processed below, the idle ref is
 			// not a subagent between two turns of a run a host can still reach.
 			AgentRegistry.global().markRunEnded(id, session);
+			// Its reads' snapshots go with the run; a later turn reads again before it edits.
+			session.clearEditSnapshots();
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
 			const lastAssistant = session.getLastAssistantMessage();
@@ -4228,6 +4230,7 @@ async function driveFollowUpTurn(
 		} finally {
 			// Every outcome ends the run's drive, a thrown one included.
 			AgentRegistry.global().markRunEnded(id, session);
+			session.clearEditSnapshots();
 			try {
 				await untilAborted(AbortSignal.timeout(5000), () => monitor.waitForActiveSessionAbort());
 			} catch {
@@ -5356,6 +5359,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				// or resumable run stays idle and holds its session through the
 				// cleanup below without being between two turns.
 				AgentRegistry.global().markRunEnded(id, session);
+				session.clearEditSnapshots();
 			}
 			exitCode = outcome.exitCode;
 			error = outcome.error;

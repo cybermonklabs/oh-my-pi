@@ -17,6 +17,7 @@ export function createSessionDefaults() {
 		setIrcWakeTurnObserver: () => {},
 		holdIrcWakes: () => () => {},
 		isParentIrcSteer: () => false,
+		clearEditSnapshots: () => {},
 		isAdvisorActive: () => false,
 		subscribeRunState: () => () => {},
 		addDisposer: () => {},

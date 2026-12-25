@@ -16,8 +16,10 @@ pub const DEFAULT_MAX_PATHS: usize = 256;
 pub const DEFAULT_MAX_VERSIONS_PER_PATH: usize = 4;
 /// Global ceiling on retained snapshot allocations, measured in estimated
 /// bytes. Hash-map buckets, allocator rounding, and caller-held snapshots are
-/// outside this budget.
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// outside this budget. Every session has its own store, and one process can
+/// host many sessions (a lead and its subagents), so this is paid per live
+/// session.
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Files larger than this are never snapshotted from disk.
 pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Consecutive identical no-ops before the guard escalates.
@@ -665,6 +667,20 @@ mod tests {
 		assert!(store.retained_bytes() > one);
 		store.clear();
 		assert_eq!(store.retained_bytes(), 0);
+	}
+
+	#[test]
+	fn default_store_holds_at_most_sixteen_mib() {
+		// Each in-process subagent has its own store, so the default ceiling is
+		// paid once per live session.
+		let store = EditStore::new();
+		let megabyte = "x".repeat(1024 * 1024);
+		for index in 0..17 {
+			store.record(Path::new(&format!("file-{index}")), &megabyte, None);
+		}
+		assert!(store.head(Path::new("file-0")).is_none());
+		assert!(store.head(Path::new("file-16")).is_some());
+		assert!(store.retained_bytes() <= 16 * 1024 * 1024);
 	}
 
 	#[test]

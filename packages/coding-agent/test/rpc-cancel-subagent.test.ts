@@ -957,6 +957,7 @@ describe("handleRpcCancelSubagent", () => {
 			holdIrcWakes: () => () => {},
 			trackIrcReply: () => {},
 			isParentIrcSteer: () => false,
+			clearEditSnapshots: () => {},
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
 		} as unknown as AgentSession;

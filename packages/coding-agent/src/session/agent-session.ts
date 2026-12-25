@@ -168,7 +168,7 @@ import { buildServiceTierByFamily, isServiceTierForFamily, serviceTierSettingToT
 import { combine, type SettingChange, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
-import { getEditStore } from "../edit/store";
+import { type EditStoreOwner, getEditStore } from "../edit/store";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import type { EvalPreludeDefinition } from "../eval/preludes";
@@ -1598,6 +1598,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#disposers: Array<() => void> = [];
 	/** Releases registered via {@link addRetainedMemoryRelease}; every post-dispose memory release runs them all. */
 	#retainedMemoryReleases: Array<() => void> = [];
+	/** Tool sessions whose read-snapshot stores {@link clearEditSnapshots} empties beside this session's own. */
+	#editSnapshotOwners: EditStoreOwner[] = [];
 	/** Idle recap and idle compaction, once the owner opts in via {@link enableIdleMaintenance}. */
 	#idleMaintenance: IdleMaintenance | undefined;
 	/** Last (enable, providerId) tuple resolved by `#syncAppendOnlyContext` — used to skip no-op invalidations. */
@@ -4842,6 +4844,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	addRetainedMemoryRelease(release: () => void): void {
 		this.#retainedMemoryReleases.push(release);
+	}
+
+	/** Registers a tool session whose read-snapshot store {@link clearEditSnapshots} empties too. */
+	addEditSnapshotOwner(owner: EditStoreOwner): void {
+		this.#editSnapshotOwners.push(owner);
+	}
+
+	/**
+	 * Empty this session's read-snapshot stores, so a subagent whose run ended holds none while it idles. Emptied,
+	 * not closed: a later turn's reads record again, and an edit of a file read in an earlier run reads it first.
+	 */
+	clearEditSnapshots(): void {
+		this.editStore?.clear();
+		for (const owner of this.#editSnapshotOwners) owner.editStore?.clear();
 	}
 
 	/**
@@ -10475,7 +10491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Close this session's edit stores after the terminal dispose flush, on every dispose path. */
 	#releaseEditSnapshots(): void {
-		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
+		// Native snapshots (up to 16 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
 		// Closed, and created closed when no call made one yet, so a call still in
 		// flight records nothing.
