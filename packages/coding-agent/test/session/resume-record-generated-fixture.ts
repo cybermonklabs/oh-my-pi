@@ -81,14 +81,14 @@ const DAY = 24 * 60 * 60 * 1000;
  * and the entry stamp beside it then come from one clock, as in a live session, and times grow with the step.
  */
 const stepTime = (step: number): number => Date.now() + step * 1000;
-const UNRULED = "review2.fuzz.unruled";
-const UNRULED_MESSAGE = "review2.fuzz.unruled-message";
-const KEYED = "review2.fuzz.keyed";
-const AGED = "review2.fuzz.aged";
+const UNRULED = "generated.fuzz.unruled";
+const UNRULED_MESSAGE = "generated.fuzz.unruled-message";
+const KEYED = "generated.fuzz.keyed";
+const AGED = "generated.fuzz.aged";
 registerCarryRule(KEYED, "newest-on-path", { key: "peer" });
 registerCarryRule(AGED, "all", { maxAgeMs: 3 * DAY });
 /** A custom tool's results, which its extension carries the newest of. */
-const TOOL = "review2.fuzz.tool";
+const TOOL = "generated.fuzz.tool";
 registerCarryRule(TOOL, "newest");
 /** A message relay's and a phase tracker's kinds, with no rule declared. */
 const RELAY = relayKinds("fuzz-relay-");
@@ -781,7 +781,7 @@ function usageOf(entries: readonly SessionEntry[]) {
 }
 
 /** An extension's fallback restore walk, through its reducer. */
-const FALLBACK_REDUCER = fallbackRestoreReducer("review2.fuzz.fallback", fallbackRestore);
+const FALLBACK_REDUCER = fallbackRestoreReducer("generated.fuzz.fallback", fallbackRestore);
 registerSessionReducer(FALLBACK_REDUCER);
 /** Reads that the record could not serve (the typed error), by `readersAt` key, over the generated sessions. */
 const fenceHits = new Map<string, number>();

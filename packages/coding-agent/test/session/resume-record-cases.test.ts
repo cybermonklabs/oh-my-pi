@@ -89,9 +89,9 @@ const NATIVE_KEPT_NONE = { anthropicCompaction: { provider: "anthropic", content
 
 // Rules and reducers declared before any record is built: a record is read only under the ones it was built under.
 /** A custom message kind that bounds the usage window (it took a `limit` before reducers; no reader reads it). */
-const CARD = "r3.card";
+const CARD = "cases.card";
 registerCarryRule(CARD, "none");
-const TOOL_PATH = "r3.tool.path";
+const TOOL_PATH = "cases.tool.path";
 registerCarryRule(TOOL_PATH, "newest-on-path");
 const seqOf = (value: unknown): number[] =>
 	isRecord(value)
@@ -102,16 +102,16 @@ const seqOf = (value: unknown): number[] =>
 				: []
 		: [];
 /** Sequences whose answer depends on the order of their entries (each once a carry rule's `fold`), and its reducer. */
-const SEQ = "r3.seq";
+const SEQ = "cases.seq";
 const SEQ_REDUCER = sequenceReducer(SEQ, SEQ, "file", seqOf);
 registerCarryRule(SEQ, "none");
 registerSessionReducer(SEQ_REDUCER);
-const SEQ_PATH = "r3.seq.path";
+const SEQ_PATH = "cases.seq.path";
 const SEQ_PATH_REDUCER = sequenceReducer(SEQ_PATH, SEQ_PATH, "path", seqOf);
 registerCarryRule(SEQ_PATH, "none");
 registerSessionReducer(SEQ_PATH_REDUCER);
 /** The sequence of a kind, read only while its newest entry is under 72 hours old. */
-const AGED_FOLD = "r3.aged.fold";
+const AGED_FOLD = "cases.aged.fold";
 const AGED_FOLD_REDUCER: SessionReducer<{ seq: number[]; newest: number | null }, number[]> = {
 	id: AGED_FOLD,
 	version: 1,
@@ -129,7 +129,7 @@ const AGED_FOLD_REDUCER: SessionReducer<{ seq: number[]; newest: number | null }
 registerCarryRule(AGED_FOLD, "none");
 registerSessionReducer(AGED_FOLD_REDUCER);
 /** The newest four entries of a kind still in force (once a `limit` with an `untilField`): the reducer keeps those in force. */
-const LIMITED = "r3.limited";
+const LIMITED = "cases.limited";
 const LIMITED_REDUCER: SessionReducer<{ entries: { n: number; untilMs: number }[] }, number[]> = {
 	id: LIMITED,
 	version: 1,
@@ -151,11 +151,11 @@ const LIMITED_REDUCER: SessionReducer<{ entries: { n: number; untilMs: number }[
 };
 registerCarryRule(LIMITED, "none");
 registerSessionReducer(LIMITED_REDUCER);
-const UNTIL = "r3.until";
+const UNTIL = "cases.until";
 registerCarryRule(UNTIL, "all", { untilField: "untilMs" });
-const AGED = "r3.aged";
+const AGED = "cases.aged";
 registerCarryRule(AGED, "all", { maxAgeMs: HOUR });
-const BIG = "r3.big";
+const BIG = "cases.big";
 
 function view(session: SessionManager, compactionId: string) {
 	const all = session.getEntries();
@@ -750,8 +750,8 @@ describe("P-C context after a compaction right after /clear", () => {
 
 describe("P-E rules registered or changed between compactions (last: they change the digest)", () => {
 	it("E1 a rule whose helper changed in the extension's next build keeps its own text", async () => {
-		const TYPE = "r3.helper";
-		using dir = TempDir.createSync("@r3-e1-");
+		const TYPE = "cases.helper";
+		using dir = TempDir.createSync("@resume-record-cases-e1-");
 		/** Loads the extension's build `name`, whose rule's `accepts` calls `helper` and has the same text in every build. */
 		const load = async (name: string, helper: string) => {
 			const file = path.join(dir.path(), name, "extension.ts");
@@ -789,7 +789,7 @@ describe("P-E rules registered or changed between compactions (last: they change
 		expect(newest(v.resumed)).toEqual(newest(v.all));
 	});
 	it("E2 a rule registered between two compactions", () => {
-		const TYPE = "r3.late";
+		const TYPE = "cases.late";
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
 		s.appendCustomEntry(TYPE, { peer: "a", n: 1 });

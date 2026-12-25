@@ -144,7 +144,7 @@ describe("the real open path: a whole session file against its resume record", (
 	});
 
 	it("appends the same entries at open and sends the same first request after a turn of parallel tool calls was compacted mid-way and killed", async () => {
-		using tempDir = TempDir.createSync("@r3-e2e-");
+		using tempDir = TempDir.createSync("@resume-record-sdk-open-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-opus-5-5");

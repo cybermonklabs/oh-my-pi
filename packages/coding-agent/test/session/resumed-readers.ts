@@ -1,6 +1,6 @@
 /**
- * The core readers at open over a resume, as the generated-session tests (`zz-r3-fuzz.test.ts`,
- * `resume-record-review2-fable-fuzz.test.ts`) compare them with a full read: each from its session reducer, read from
+ * The core readers at open over a resume, as the generated-session tests (`resume-record-sequence-fuzz.test.ts`,
+ * `resume-record-generated-fuzz.test.ts`) compare them with a full read: each from its session reducer, read from
  * one compaction's record plus the entries from its cut on, in the shape those tests' `readersAt` gives. A read past
  * what the record retains throws `SessionHistoryNotLoadedError`; it is reported as {@link FENCED}, not as an answer.
  */

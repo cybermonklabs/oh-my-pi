@@ -87,7 +87,7 @@ function builtAnew(s: SessionManager, compaction: CompactionEntry, now: number) 
 	});
 }
 
-const TOOL = "rv5_fold_tool";
+const TOOL = "resumed_reads_fold_tool";
 const seq = (e: SessionEntry): number[] => {
 	if (e.type !== "message" || e.message.role !== "toolResult" || e.message.toolName !== TOOL) return [];
 	const details = e.message.details;
@@ -96,7 +96,7 @@ const seq = (e: SessionEntry): number[] => {
 };
 /** F1's fold, declared as the reducer API asks: a reducer over every result of the tool, on every branch. */
 const toolFold: SessionReducer<{ seq: number[] }, number[]> = {
-	id: "rv5.tool-fold",
+	id: "resumed-reads.tool-fold",
 	version: 1,
 	scope: "file",
 	retains: "every value of the tool's results",
@@ -160,7 +160,7 @@ describe("resumed reads match full reads: folds, newest rules, exits, turn total
 	});
 
 	it("F2 multi-key newest rule with an expiry: a third record built on the previous one, and the reader on its copies", () => {
-		const kind = "rv5.multikey";
+		const kind = "resumed-reads.multikey";
 		type Data = { keys?: string[]; value: number; until?: number };
 		const data = (e: SessionEntry): Data => (e.type === "custom" ? (e.data as Data) : { value: 0 });
 		registerCarryRule(kind, { rule: "newest", key: e => data(e).keys, untilField: "until" });
@@ -294,7 +294,7 @@ describe("resumed reads match full reads: folds, newest rules, exits, turn total
 });
 
 describe("resumed reads match full reads: newest-until holders and a changed carry rule", () => {
-	const KIND = "rv4.holder.newest-until";
+	const KIND = "resumed-reads.holder-newest-until";
 	registerCarryRule(KIND, { rule: "newest", key: "k", untilField: "until" });
 	const START = Date.parse("2026-12-01T00:00:00.000Z");
 	const payload = (entry: SessionEntry): Record<string, unknown> | undefined =>
@@ -362,8 +362,8 @@ describe("resumed reads match full reads: newest-until holders and a changed car
 		const validV2 = (entry: SessionEntry) =>
 			entry.type === "custom" &&
 			((entry.data as { ok?: boolean }).ok === true || (entry.data as { v2?: boolean }).v2 === true);
-		using dir = TempDir.createSync("@rv5-hash-bind-");
-		const type = "rv5.hash.bind";
+		using dir = TempDir.createSync("@resume-record-hash-bind-");
+		const type = "resumed-reads.hash-bind";
 		const file = path.join(dir.path(), "live", "extension.ts");
 		const fresh = path.join(dir.path(), "fresh", "extension.ts");
 		await Bun.write(file, ENTRY(type, V1));

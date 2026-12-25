@@ -1,7 +1,7 @@
 /**
  * Each core session reducer, and the branch-time reducer an extension declares (`session-reducers-extension.ts`),
- * against the reader it replaces, on the two committed generators of generated sessions (`zz-r3-fuzz.test.ts`,
- * `resume-record-review2-fable-fuzz.test.ts`), both recall modes. At every compaction, and at the end for every
+ * against the reader it replaces, on the two committed generators of sessions (`resume-record-sequence-fuzz.test.ts`,
+ * `resume-record-generated-fuzz.test.ts`), both recall modes. At every compaction, and at the end for every
  * compaction still on the leaf's path, each reducer's answer for each of its queries is read three ways
  * (`compareRecordReads`): folded from `init()` over every entry, which must equal the reader over the whole session;
  * from the record the session wrote (built on the previous record) plus the entries from the cut on; and from a record

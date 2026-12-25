@@ -1,3 +1,12 @@
+/**
+ * The sequence generator of `resume-record-sequence-fixture.ts` over 400 seeds each way: at every compaction the
+ * record the session wrote (built on the previous one) must equal one built from every entry, and every core reader
+ * over a resume from that record must equal a full read. Its generator adds to the one
+ * `resume-record-generated-fuzz.test.ts` drives: a streaming batch of parallel tool calls with start markers and
+ * some results, tool results under a path rule, order-dependent sequences, `/clear` and a signal exit. The last case
+ * takes generated sessions through the real SDK open path and compares the first provider request of a whole open
+ * with one that starts from the newest record on the leaf's path.
+ */
 import { describe, expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -53,13 +62,13 @@ interface PromptRead {
 
 describe("generated sessions through the SDK", () => {
 	it("opens whole and from the newest record on the leaf's path with the same first request", async () => {
-		const first = Number(process.env.R3_FIRST ?? 1);
-		const last = Number(process.env.R3_LAST ?? 40);
+		const first = Number(process.env.SDK_SEED_FIRST ?? 1);
+		const last = Number(process.env.SDK_SEED_LAST ?? 40);
 		const found: string[] = [];
 		let compared = 0;
 		let withPlan = 0;
 		for (let seed = first; seed <= last; seed++) {
-			using tempDir = TempDir.createSync("@r3-e2e-fuzz-");
+			using tempDir = TempDir.createSync("@resume-record-sdk-open-fuzz-");
 			await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 			const r = seeded(seed);
 			const s = SessionManager.inMemory();

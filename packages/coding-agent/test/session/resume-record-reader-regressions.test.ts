@@ -56,10 +56,10 @@ import { tokenTotals } from "./resumed-readers";
 const NOW = Date.now();
 const HOUR = 60 * 60 * 1000;
 /** An extension's record of one peer: the newest for a peer is the one in force, until `untilMs`. */
-const FOLLOW_TYPE = "review2.follow";
+const FOLLOW_TYPE = "regressions.follow";
 registerCarryRule(FOLLOW_TYPE, "newest", { key: "peer", untilField: "untilMs" });
 /** An extension's ledger: every record counts until its `untilMs`. */
-const LEDGER_TYPE = "review2.ledger";
+const LEDGER_TYPE = "regressions.ledger";
 registerCarryRule(LEDGER_TYPE, "all", { untilField: "untilMs" });
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -426,7 +426,7 @@ describe("resume records: extension rules", () => {
 	});
 
 	it("gives no reader a record that was built under other rules than the ones declared now", () => {
-		const kind = "review2.rule-change";
+		const kind = "regressions.rule-change";
 		registerCarryRule(kind, "newest");
 		const s = SessionManager.inMemory();
 		s.appendCustomEntry(kind, { value: 1 });
@@ -446,7 +446,7 @@ describe("resume records: replication", () => {
 	it("sends a collab guest no copy of an entry the host does not replicate", () => {
 		const s = SessionManager.inMemory();
 		// `custom` entries are extension and runtime state: the host sends guests none but the context notebook.
-		s.appendCustomEntry("review2.extension-state", { secret: "state-the-host-keeps-from-guests" });
+		s.appendCustomEntry("regressions.extension-state", { secret: "state-the-host-keeps-from-guests" });
 		s.appendSessionInit({ systemPrompt: ["the-host's-system-prompt"], task: "task", tools: ["read"] });
 		const c = s.getEntry(s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100)) as CompactionEntry;
 		// collab/host.ts sends each wire entry, a compaction among them, as this JSON.
@@ -457,11 +457,11 @@ describe("resume records: replication", () => {
 
 describe("resume records: a full rewrite after compaction", () => {
 	it("leaves out the record of a compaction whose earlier entry a patch changed, so a resume reads every entry", async () => {
-		using dir = TempDir.createSync("@omp-resume-record-review2-");
+		using dir = TempDir.createSync("@omp-resume-record-regressions-");
 		const storage = new FileSessionStorage();
 		const s = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
-		const note = s.appendCustomMessageEntry("review2.note", "old content", true);
+		const note = s.appendCustomMessageEntry("regressions.note", "old content", true);
 		s.appendMessage(user("turn one"));
 		s.appendMessage(assistant());
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
@@ -511,11 +511,11 @@ describe("resume records: expiry and fork isolation", () => {
 	});
 
 	it("refuses the source's records in a fork, and a fork's next record is built from every entry", async () => {
-		using dir = TempDir.createSync("@omp-resume-record-review2-");
+		using dir = TempDir.createSync("@omp-resume-record-regressions-");
 		const storage = new FileSessionStorage();
 		const s = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
-		s.appendCustomEntry("review2.state", { n: 1 });
+		s.appendCustomEntry("regressions.state", { n: 1 });
 		s.appendMessage(user("turn one"));
 		s.appendMessage(assistant());
 		const c1 = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
@@ -615,7 +615,7 @@ async function openProbe(file: string, prepare?: ProbePreparation): Promise<unkn
 
 describe("resume records: isolated open probe", () => {
 	it("gives the same model context for a native compaction with a replay-through entry", async () => {
-		using dir = TempDir.createSync("@omp-resume-record-review2-");
+		using dir = TempDir.createSync("@omp-resume-record-regressions-");
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
 		s.appendMessage(user("first request"));

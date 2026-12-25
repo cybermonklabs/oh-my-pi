@@ -1,3 +1,9 @@
+/**
+ * A resume reads an extension's folded sequences and its entries with an end as a full read does: a native
+ * compaction's replay-through entry is folded once when the kind's newest entry lies on another branch, a fresh entry
+ * makes values readable again after the fold's own age rule hid them, and an end that passes between the compaction
+ * and the resume is applied at the resume's time, not at the compaction's.
+ */
 import { afterEach, expect, it, setSystemTime } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
@@ -24,12 +30,12 @@ const seqOf = (value: unknown): number[] =>
 				: []
 		: [];
 /** A sequence an extension folds over its entries of every branch: once a carry rule's `fold`, now its reducer. */
-const ORDER = "sol.r3.fold-named";
+const ORDER = "fold-expiry.fold-named";
 const ORDER_REDUCER = sequenceReducer(ORDER, ORDER, "file", seqOf);
 registerCarryRule(ORDER, "none");
 registerSessionReducer(ORDER_REDUCER);
 /** The same sequence, read only while its newest entry is under 72 hours old. */
-const AGE = "sol.r3.fold-aged";
+const AGE = "fold-expiry.fold-aged";
 const AGE_REDUCER: SessionReducer<{ seq: number[]; newest: number | null }, number[]> = {
 	id: AGE,
 	version: 1,
@@ -46,7 +52,7 @@ const AGE_REDUCER: SessionReducer<{ seq: number[]; newest: number | null }, numb
 };
 registerCarryRule(AGE, "none");
 registerSessionReducer(AGE_REDUCER);
-const EXPIRY = "sol.r3.expiry";
+const EXPIRY = "fold-expiry.expiry";
 registerCarryRule(EXPIRY, "all", { untilField: "untilMs", maxAgeMs: HOUR });
 
 function read(s: SessionManager, id: string) {

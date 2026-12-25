@@ -98,14 +98,14 @@ const DAY = 24 * 60 * 60 * 1000;
  * and the entry stamp beside it then come from one clock, as in a live session, and times grow with the step.
  */
 const stepTime = (step: number): number => Date.now() + step * 1000;
-const UNRULED = "review2.fuzz.unruled";
-const UNRULED_MESSAGE = "review2.fuzz.unruled-message";
-const KEYED = "review2.fuzz.keyed";
-const AGED = "review2.fuzz.aged";
+const UNRULED = "sequence.fuzz.unruled";
+const UNRULED_MESSAGE = "sequence.fuzz.unruled-message";
+const KEYED = "sequence.fuzz.keyed";
+const AGED = "sequence.fuzz.aged";
 registerCarryRule(KEYED, "newest-on-path", { key: "peer" });
 registerCarryRule(AGED, "all", { maxAgeMs: 3 * DAY });
 /** A custom tool's results, which its extension carries the newest of. */
-const TOOL = "review2.fuzz.tool";
+const TOOL = "sequence.fuzz.tool";
 registerCarryRule(TOOL, "newest");
 /**
  * A tool whose newest result on the path its extension carries, and one whose last three results on the
