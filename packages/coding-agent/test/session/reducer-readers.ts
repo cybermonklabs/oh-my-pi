@@ -24,7 +24,10 @@ import {
 	unfinishedAppendOf,
 } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
 import { sliceLastTurnsByUserBoundary } from "@oh-my-pi/pi-coding-agent/hindsight/content";
-import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
+import {
+	memoryTranscriptBoundSteps,
+	memoryTranscriptReducer,
+} from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import {
 	findUnfinishedRecord,
 	fromCodes,
@@ -97,6 +100,7 @@ import {
 	SessionEntryIndex,
 	type SessionManager,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { loadSessionReducers } from "@oh-my-pi/pi-coding-agent/session/session-reducer-loaders";
 import {
 	type AnySessionReducer,
 	entriesStreamReader,
@@ -107,6 +111,7 @@ import {
 	type SessionEntryReader,
 	type SessionReducer,
 	type SessionReducerWindowCache,
+	setCoreBoundSteps,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
 	promptDigestOfEntry,
@@ -857,6 +862,26 @@ export function recordTail(
 export function entriesReader(entries: readonly SessionEntry[]): SessionEntryReader {
 	const byId = new Map(entries.map(entry => [entry.id, entry]));
 	return ids => ids.map(id => byId.get(id));
+}
+
+/**
+ * `build()`, and for each bound of {@link memoryTranscriptReducer} while it runs whether the state it bounded was folded
+ * on from a record's state: a record built on the previous record, not from every entry. A record's fold runs the
+ * bound's steps (`setCoreBoundSteps`), so the steps are what is watched.
+ */
+export function memoryTranscriptBoundsOnRecord<T>(build: () => T): { value: T; onRecord: boolean[] } {
+	// Loaded first, so that the core registration of the steps cannot replace the watch while `build()` runs.
+	loadSessionReducers();
+	const onRecord: boolean[] = [];
+	setCoreBoundSteps(memoryTranscriptReducer, function* (state) {
+		onRecord.push(state.cutOrder !== undefined);
+		return yield* memoryTranscriptBoundSteps(state);
+	});
+	try {
+		return { value: build(), onRecord };
+	} finally {
+		setCoreBoundSteps(memoryTranscriptReducer, memoryTranscriptBoundSteps);
+	}
 }
 
 /**

@@ -1,8 +1,19 @@
 import { ts } from "ts-morph";
+import { COMPACTION_FINAL_SECTION_SEAMS, transformCompactionFinalSection } from "./compaction-final-section-transform";
 import type { ReplaySwitchControl } from "./controls";
 
 /** How rewritten product code reaches the observer the process preload installs. */
 const hook = "globalThis[Symbol.for('omp.resume-replay.observer')]";
+
+/**
+ * pi-ai's stream module, whose ordinary `streamDispatch` path sends the model requests the replay's child attributes;
+ * a direct remote compaction request does not pass it, nor does a request `streamSimpleRequest` sends itself for the
+ * providers and apis the routing rules refuse (`replayUndispatched`).
+ */
+const AI_STREAM_MODULE = "/ai/src/stream.ts";
+
+/** The modules the child's preload rewrites as they load: Oh My Pi's own sources and pi-ai's stream module. */
+export const TRANSFORMED_SOURCES = /^[^?]*\/(?:coding-agent\/src\/[^?]*|ai\/src\/stream)\.ts(?:\?.*)?$/;
 
 /**
  * The seams each product module must hold for the observer to record what the check names, by module. A rewrite of
@@ -10,9 +21,28 @@ const hook = "globalThis[Symbol.for('omp.resume-replay.observer')]";
  * the record.
  */
 const REQUIRED_SEAMS: Readonly<Record<string, readonly string[]>> = {
-	"session/session-manager.ts": ["entry-fence", "admission-guard", "reducer-guard", "tail-rule", "tail-size"],
+	"session/session-manager.ts": [
+		"entry-fence",
+		"admission-guard",
+		"reducer-guard",
+		"tail-rule",
+		"tail-size",
+		"compaction-id",
+		"compaction-id-built",
+		"entry-recorded",
+		...COMPACTION_FINAL_SECTION_SEAMS["session/session-manager.ts"]!,
+		"candidate-prepared-attachment",
+	],
+	"session/resume-record.ts": [
+		"candidate-steps",
+		"candidate-end",
+		"candidate-attachment",
+		...COMPACTION_FINAL_SECTION_SEAMS["session/resume-record.ts"]!,
+	],
+	"session/session-reducers.ts": COMPACTION_FINAL_SECTION_SEAMS["session/session-reducers.ts"]!,
 	"hindsight/client.ts": ["client-fetch"],
 	"hindsight/state.ts": ["retain-warning"],
+	"extensibility/skill-descriptions.ts": ["skill-description-request"],
 };
 
 /** The seams a control's change needs, by the module it changes. */
@@ -51,9 +81,11 @@ export function transformSource(
 	options: { control: ReplaySwitchControl | ""; smoke: boolean },
 ): string {
 	const { control, smoke } = options;
+	const compaction = transformCompactionFinalSection(source, file);
+	source = compaction.source;
 	const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 	const edits: Insertion[] = [];
-	const seams = new Set<string>();
+	const seams = new Set<string>(compaction.seams);
 	// Basenames repeat (src/eval/state.ts beside src/hindsight/state.ts), so a module is named by its directory too.
 	const moduleName = file.split("/").slice(-2).join("/");
 	const insert = (start: number, text: string): void => {
@@ -70,6 +102,24 @@ export function transformSource(
 		for (let ancestor = node.parent; ancestor; ancestor = ancestor.parent) if (test(ancestor)) return true;
 		return false;
 	};
+	// `this` is the instance, and a private name parses, only in a class member's own body or an arrow function in it.
+	const ownerOf = (node: ts.Node): ts.Node | undefined => {
+		for (let ancestor = node.parent; ancestor; ancestor = ancestor.parent)
+			if (
+				!ts.isArrowFunction(ancestor) &&
+				(ts.isFunctionLike(ancestor) ||
+					ts.isPropertyDeclaration(ancestor) ||
+					ts.isClassStaticBlockDeclaration(ancestor))
+			)
+				return ancestor;
+		return undefined;
+	};
+	const inClassMember = (node: ts.Node): boolean => {
+		const owner = ownerOf(node);
+		return owner !== undefined && ts.isClassLike(owner.parent);
+	};
+	// The functions outside a class that build a new entry's literal, which their callers give a fixed id.
+	const entryHelpers = new Set<string>();
 	const inFunction =
 		(name: string) =>
 		(ancestor: ts.Node): boolean =>
@@ -194,16 +244,23 @@ export function transformSource(
 				seams.add("retain-warning");
 			}
 		}
-		// pi-envoy runs a request's readers again once its branch read's history load has completed: the observer
-		// records that run as an operation naming the load, which the comparison's reader pairing reads.
 		if (
-			moduleName === "src/session-answers-context.ts" &&
-			ts.isCallExpression(node) &&
-			node.getText(parsed) === "reading.then(() => withAnswersContext(messages, request, older, earlier))"
+			moduleName === "session/session-manager.ts" &&
+			ts.isExpressionStatement(node) &&
+			node.expression.getText(parsed) === "this.#entries.push(entry)" &&
+			inClassMember(node)
 		) {
-			const again = node.arguments[0]!;
-			insert(again.getStart(parsed), `()=>${hook}.rerun(reading,`);
-			insert(again.end, ")");
+			const inserted = ts.isBlock(node.parent)
+				? node.parent.statements.find(statement => statement.pos === node.end)
+				: undefined;
+			if (
+				inserted &&
+				ts.isExpressionStatement(inserted) &&
+				inserted.expression.getText(parsed) === `${hook}.compactionInserted(entry.type)`
+			)
+				insert(inserted.end, `\n${hook}.recorded(this,entry);\n`);
+			else insert(node.end, `\n${hook}.recorded(this,entry);\n`);
+			seams.add("entry-recorded");
 		}
 		if (
 			ts.isExpressionStatement(node) &&
@@ -222,12 +279,49 @@ export function transformSource(
 				else insert(node.end, `\n${hook}.committed(chunk,startSize);\n`);
 			}
 		}
-		if (ts.isFunctionDeclaration(node) && node.name?.text === "buildResumeRecordCandidate" && node.body) {
-			insert(node.body.statements.pos, `\n${hook}.candidateBegin(source);\n`);
+		if (
+			moduleName === "session/resume-record.ts" &&
+			ts.isFunctionDeclaration(node) &&
+			node.name?.text === "holdResumeRecord" &&
+			node.body
+		) {
+			insert(node.body.end - 1, `\n${hook}.prepareCandidateRecord(compaction,record);\n`);
+			seams.add("candidate-attachment");
+		}
+		if (
+			moduleName === "session/session-manager.ts" &&
+			ts.isBinaryExpression(node) &&
+			node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+			node.left.getText(parsed) === "draft.resume" &&
+			node.right.getText(parsed) === "record" &&
+			within(node, inFunction("appendCompactionBuilt"))
+		) {
+			insert(node.getStart(parsed), `(${hook}.attachPreparedCandidateRecord(draft,record),`);
+			insert(node.end, ")");
+			seams.add("candidate-prepared-attachment");
+		}
+		// A record's build runs as steps, which the full way's manager runs across turns of the event loop: the observer
+		// runs each step under the build's operation, and the record the steps return ends it.
+		if (
+			moduleName === "session/resume-record.ts" &&
+			ts.isFunctionDeclaration(node) &&
+			node.asteriskToken &&
+			node.name?.text === "resumeRecordCandidateSteps" &&
+			node.body
+		) {
+			const source = node.parameters[0]?.name.getText(parsed);
+			insert(node.body.getStart(parsed) + 1, `\nreturn yield* ${hook}.candidateSteps(${source},(function*(){`);
+			insert(node.body.end - 1, "\n})());\n");
+			seams.add("candidate-steps");
+			const declaresBase = node.body.statements.some(
+				statement =>
+					ts.isVariableStatement(statement) &&
+					statement.declarationList.declarations.some(declaration => declaration.name.getText(parsed) === "base"),
+			);
 			for (const statement of node.body.statements)
-				if (ts.isReturnStatement(statement) && statement.expression?.getText(parsed) === "record") {
-					insert(statement.expression.getStart(parsed), `${hook}.candidate(`);
-					insert(statement.expression.end, ",source,base)");
+				if (declaresBase && ts.isReturnStatement(statement) && statement.expression?.getText(parsed) === "record") {
+					wrap(statement.expression, `yield* ${hook}.candidate(`, `,${source},base)`);
+					seams.add("candidate-end");
 				}
 		}
 		// Each claim a manager takes is a new `#sessionClaim` object: its assignment is the acquisition.
@@ -257,8 +351,54 @@ export function transformSource(
 						property.initializer.getText(parsed) === "generateId(this.#takenIds())",
 			)
 		) {
-			insert(node.getStart(parsed), `${hook}.entryId(`);
-			insert(node.end, ",this.#takenIds())");
+			if (inClassMember(node)) {
+				insert(node.getStart(parsed), `${hook}.entryId(`);
+				insert(node.end, ",this.#takenIds())");
+			} else {
+				const owner = ownerOf(node);
+				entryHelpers.add(owner && ts.isFunctionDeclaration(owner) ? (owner.name?.text ?? "") : "");
+			}
+		}
+		// `compactionEntry` builds a compaction from the tree fields its caller passes. Called with fresh ones, the
+		// compaction takes its fixed id there.
+		if (
+			moduleName === "session/session-manager.ts" &&
+			ts.isCallExpression(node) &&
+			node.expression.getText(parsed) === "compactionEntry" &&
+			node.arguments[0]?.getText(parsed) === "this.#freshEntryFields()" &&
+			inClassMember(node)
+		) {
+			wrap(node, `${hook}.entryId(`, ",this.#takenIds())");
+			seams.add("compaction-id");
+		}
+		// A compaction whose record is built before it is appended takes its id at the call: the record can name it,
+		// and the draft and the appended entry both reuse it. That draw is its one fixed id.
+		if (
+			moduleName === "session/session-manager.ts" &&
+			ts.isVariableDeclaration(node) &&
+			ts.isIdentifier(node.name) &&
+			node.initializer?.getText(parsed) === "generateId(this.#takenIds())" &&
+			inClassMember(node)
+		) {
+			const name = node.name.text;
+			const reused = calls(ownerOf(node), "compactionEntry").some(call => {
+				const fresh = (call as ts.CallExpression).arguments[0];
+				return (
+					fresh !== undefined &&
+					ts.isObjectLiteralExpression(fresh) &&
+					fresh.properties.some(property =>
+						ts.isShorthandPropertyAssignment(property)
+							? name === "id" && property.name.text === "id"
+							: ts.isPropertyAssignment(property) &&
+								property.name.getText(parsed) === "id" &&
+								property.initializer.getText(parsed) === name,
+					)
+				);
+			});
+			if (reused) {
+				wrap(node.initializer, `${hook}.entryId({type:"compaction",id:`, "},this.#takenIds()).id");
+				seams.add("compaction-id-built");
+			}
 		}
 		if (
 			moduleName === "config/model-registry.ts" &&
@@ -277,6 +417,33 @@ export function transformSource(
 		) {
 			insert(node.getStart(parsed), `${hook}.discovering(${node.arguments[0].getText(parsed)}.providerId,()=>`);
 			insert(node.end, ")");
+		}
+		// Every routed provider sends to the one stand-in address, so each model request is dispatched under its model.
+		if (
+			file.endsWith(AI_STREAM_MODULE) &&
+			ts.isCallExpression(node) &&
+			node.expression.getText(parsed) === "streamDispatch" &&
+			node.arguments[0]
+		) {
+			wrap(node, `${hook}.modelCall(${node.arguments[0].getText(parsed)},()=>`, ")");
+			seams.add("model-call");
+		}
+		// The compressor's request can reach the stand-in after the turn began, so it carries its own cause.
+		if (
+			moduleName === "extensibility/skill-descriptions.ts" &&
+			ts.isCallExpression(node) &&
+			node.expression.getText(parsed) === "instrumentedCompleteSimple" &&
+			node.arguments[3] &&
+			ts.isObjectLiteralExpression(node.arguments[3]) &&
+			node.arguments[3].properties.some(
+				property =>
+					ts.isPropertyAssignment(property) &&
+					property.name.getText(parsed) === "oneshotKind" &&
+					property.initializer.getText(parsed) === '"skill_description"',
+			)
+		) {
+			wrap(node, `${hook}.skillDescriptionRequest(()=>`, ")");
+			seams.add("skill-description-request");
 		}
 		if (
 			ts.isFunctionDeclaration(node) &&
@@ -473,12 +640,18 @@ export function transformSource(
 		ts.forEachChild(node, walk);
 	};
 	walk(parsed);
-	if (file.includes("/coding-agent/src/"))
+	if (file.includes("/coding-agent/src/")) {
 		for (const seam of [
 			...(REQUIRED_SEAMS[moduleName] ?? []),
 			...((control !== "" && CONTROL_SEAMS[control]?.[moduleName]) || []),
 		])
 			if (!seams.has(seam)) throw new Error(`replay-transform-seam-missing:${moduleName}:${seam}`);
+		for (const helper of entryHelpers)
+			if (helper !== "compactionEntry")
+				throw new Error(`replay-transform-seam-missing:${moduleName}:entry-id:${helper || "anonymous"}`);
+	}
+	if (file.endsWith(AI_STREAM_MODULE) && !seams.has("model-call"))
+		throw new Error(`replay-transform-seam-missing:${AI_STREAM_MODULE}:model-call`);
 	const appendices: Record<string, string> = {
 		"session/session-history-error.ts": `${hook}.setErrorType(SessionHistoryNotLoadedError);`,
 		"session/session-manager.ts": `${hook}.instrumentClass(SessionManager,'SessionManager');${hook}.instrumentOpen(SessionManager);`,

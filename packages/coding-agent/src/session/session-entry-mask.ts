@@ -48,6 +48,8 @@
  * - KR15: a compaction's resume record: its session id, carry-rules digest, store-mask rule identity, cut entry's id, id set's bits and
  *   reducer states whole (each state is folded from the entries as their stored lines hold them, so already masked,
  *   and compressed), and each copy it holds by the rules of the entry it copies, so a copy and its entry are stored alike.
+ *   A record left out for its size: every string of the compaction's mark (`resumeLeftOut`) whole, as a later
+ *   compaction copies the mark only while its digests match the ones it builds under.
  */
 import { isBoxedPrimitive } from "node:util/types";
 import {
@@ -134,7 +136,8 @@ type PositionName =
 	| "btwImage"
 	| "resumeRecord"
 	| "resumeCarried"
-	| "resumeIds";
+	| "resumeIds"
+	| "resumeLeftOut";
 
 /**
  * What the masker keeps in a plain object at one position, each field by the shape it declares.
@@ -189,10 +192,10 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				model_change: { strings: ["model", "role"] },
 				/** KR3: a tier per provider family; a scalar `serviceTier` is masked. */
 				service_tier_change: { objects: { serviceTier: "serviceTier" } },
-				/** KR3. `summary`, `shortSummary`, `warning` and `details` are masked; KR15: its resume record. */
+				/** KR3. `summary`, `shortSummary`, `warning` and `details` are masked; KR15: its resume record or size mark. */
 				compaction: {
 					strings: ["firstKeptEntryId", "method", "providerReplayThroughEntryId"],
-					objects: { preserveData: "preserveData", resume: "resumeRecord" },
+					objects: { preserveData: "preserveData", resume: "resumeRecord", resumeLeftOut: "resumeLeftOut" },
 				},
 				/** KR3. `summary` and `details` are masked. */
 				branch_summary: { strings: ["fromId"] },
@@ -265,6 +268,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	resumeCarried: { objects: { entry: "entry" } },
 	/** KR15: a resume record's id set, whose bits a mask must not change. */
 	resumeIds: { strings: ["bits"] },
+	/** KR15: `compaction.resumeLeftOut`, the mark of a record left out for its size. */
+	resumeLeftOut: { strings: ["reason", "sessionId", "rules", "reducers", "host", "cause", "compactionId"] },
 	/** KR8, KR9: the slots of `compaction.preserveData` that replay provider state; any other slot is masked. */
 	preserveData: {
 		objects: {

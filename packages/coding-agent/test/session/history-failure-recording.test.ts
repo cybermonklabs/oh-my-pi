@@ -63,7 +63,9 @@ describe("a session manager's own history-guard failures", () => {
 		const sink = captureHistoryFailureSink();
 		let error: unknown;
 		try {
-			error = await swallowed(() => readMemoryTranscript(opened!.manager, { recallTurns: 200 }));
+			error = await swallowed(() =>
+				readMemoryTranscript(opened!.manager, { recallTurns: 200 }, undefined, "caller"),
+			);
 			opened.manager.flushHistoryFailures();
 		} finally {
 			sink.restore();

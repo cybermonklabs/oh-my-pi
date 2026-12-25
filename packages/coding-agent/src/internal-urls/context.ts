@@ -11,6 +11,9 @@ import type { ResolveContext, WriteContext } from "./types";
 
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 
+/** The `SessionManager.historyFallbacks` reason of a `history://current/full` read: the whole branch from its root. */
+const CURRENT_FULL_BRANCH = "read the whole branch for history://current/full";
+
 /**
  * The session's `local://` mapping: its pinned {@link LocalProtocolOptions}
  * (subagents and multi-session hosts pin a parent/foreign root) or else its own
@@ -48,7 +51,19 @@ export function sessionResolveContext(
 		sessionFile: session.getSessionFile() ?? undefined,
 		storage: sessionTreeStorage(session),
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
-		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
+		getSessionBranch: async () => {
+			const manager = getExperimentalContextSession(session);
+			if (manager.isHistoryLoaded?.() === false) {
+				const sessionId = manager.getSessionId?.();
+				await manager.loadHistory(CURRENT_FULL_BRANCH);
+				if (session.sessionManager !== manager || manager.getSessionId?.() !== sessionId) {
+					throw new Error(
+						"The session changed while its older entries were read; history://current/full did nothing.",
+					);
+				}
+			}
+			return manager.getBranch();
+		},
 		sessionId: session.sessionManager?.getSessionId?.() ?? session.getSessionId?.() ?? undefined,
 		agentRegistry: session.agentRegistry,
 		localProtocolOptions: contextLocalProtocolOptions(session),

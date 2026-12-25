@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../../../src/config/settings";
 import { loadExtensions } from "../../../src/extensibility/extensions/loader";
 import { appendDocumentId, persistAppendClaim, persistAppendMarker } from "../../../src/hindsight/append-entry";
@@ -24,14 +23,18 @@ import type {
 	ReplayLine,
 	ReplayManifest,
 	ReplayProcessInput,
+	ReplayProcessResult,
 	ReplayStop,
 } from "./contracts";
 import { loadPlugins } from "./common";
 import { REPLAY_CONTROLS, type ReplayControlName, replayControl, replayRunIdentity, replaySwitch } from "./controls";
 import { replayDiscoveryOverlay } from "./discovery-overlay";
-import type { ReplaySpawn } from "./network-guard";
+import { checkReplayModels } from "./models-routing";
+import { headResolution } from "./models-routing-fixture";
+import { REPLAY_MODEL_BASE_URL, REPLAY_MODEL_STANDIN_AUTH, type ReplaySpawn } from "./network-guard";
 import { digest } from "./process-observer";
 import {
+	failedCompactionProof,
 	proveReplayCompaction,
 	readReplayEvents,
 	replayCompactionPlan,
@@ -232,8 +235,23 @@ export async function syntheticReplayManifest(
 	if (loaded.errors.length || loaded.extensions.length !== plugins.length)
 		throw new Error("smoke-actual-plugins-not-loaded");
 	registerCarryRule("test.memory-window-padding", "none");
-	const model = getBundledModel("anthropic", "claude-opus-5-5");
+	// The routed models.yml sends the recorded provider to the stand-in; the stop's descriptor is the head's resolution.
+	const modelsConfigFile = path.join(root, "models.yml");
+	const routed = { providers: { anthropic: { baseUrl: REPLAY_MODEL_BASE_URL, apiKey: REPLAY_MODEL_STANDIN_AUTH } } };
+	await Bun.write(modelsConfigFile, Bun.YAML.stringify(routed));
+	const modelsConfig = await Bun.file(modelsConfigFile).bytes();
+	const model = headResolution(path.join(root, "head-models"), routed, {
+		provider: "anthropic",
+		id: "claude-opus-5-5",
+	});
 	if (!model) throw new Error("smoke-model-unavailable");
+	await checkReplayModels({
+		bytes: modelsConfig,
+		dir: fs.mkdtempSync(path.join(root, "models-check-")),
+		settingsFile,
+		roleSettingsFile,
+		models: new Map([[`${model.provider}/${model.id}`, model]]),
+	});
 	const scope = JSON.stringify(["hindsight", "http://hindsight.replay.invalid", "replay", ["project:legion"]]);
 	const sessions = path.join(root, "seed-sessions");
 	const { manager, kept } = exported
@@ -296,7 +314,6 @@ export async function syntheticReplayManifest(
 		walk: walk.walk,
 		position,
 		cards: 0,
-		answersLine: null,
 		comparison: true,
 		// As stop selection names it (stop-selection.ts): the append then has to stream the stretch the open left out.
 		selectionReasons:
@@ -337,6 +354,8 @@ export async function syntheticReplayManifest(
 		pluginEntries: plugins,
 		recallAnswerFile,
 		recallAnswerDigest: digest(await Bun.file(recallAnswerFile).bytes()),
+		modelsConfigFile,
+		modelsConfigDigest: digest(modelsConfig),
 		stops: [stop],
 		comparisonStops: [1],
 		exactRefusals: {},
@@ -350,7 +369,8 @@ export async function syntheticReplayManifest(
 	return { manifest, file };
 }
 
-// Each smoke test runs two processes in its own timeout; a child gets this much of it to report ready.
+// Each smoke test runs two or three processes in its own timeout; a child gets this much of it, from its spawn, to
+// report ready, run its turn and settle.
 const SMOKE_READY_TIMEOUT_MS = 60_000;
 // A turn's listener answers wait at most this long for the turn's first model completion request.
 const SMOKE_LISTENER_HOLD_MS = 20_000;
@@ -414,6 +434,7 @@ async function smokeReplay(
 		const processed: ReplayVerdictRun[] = [];
 		for (const [index, { way, dir, control: planted }] of ways.entries()) {
 			const processDir = path.join(root, dir);
+			const resultFile = path.join(processDir, "result.json");
 			const services = await startReplayServices({
 				runDir: dir === "baseline" ? path.join(root, "baseline-services") : root,
 				legionRoot,
@@ -423,6 +444,7 @@ async function smokeReplay(
 				way,
 				postgres,
 			});
+			let result: ReplayProcessResult | undefined;
 			try {
 				const input: ReplayProcessInput = {
 					version: 1,
@@ -437,7 +459,7 @@ async function smokeReplay(
 					partLayoutFile: postgres ? path.join(processDir, "part-layout.json") : null,
 					eventsFile: path.join(processDir, "events.jsonl"),
 					writesFile: path.join(processDir, "writes.jsonl"),
-					resultFile: path.join(processDir, "result.json"),
+					resultFile,
 					servicesFile: services.file,
 					recallTextFile: manifest.recallAnswerFile,
 					fixedIdSeed: 0x100000,
@@ -451,7 +473,7 @@ async function smokeReplay(
 					listenerHoldMs: SMOKE_LISTENER_HOLD_MS,
 					diagnose: replayDiagnose(),
 				};
-				const result = await runReplayProcess(input);
+				result = await runReplayProcess(input);
 				const events = readReplayEvents(result.eventsFile);
 				const accounting = await accountReplay({
 					manifest,
@@ -479,21 +501,18 @@ async function smokeReplay(
 					noProxy: false,
 				});
 			} finally {
-				await services.stop();
+				// The host writes receipts until it exits, so its evidence is read after `stop`, and the way's kept
+				// result.json is written again to hold what the verdict reads.
+				const evidence = await services.stop();
+				if (result) {
+					result.services = evidence;
+					await Bun.write(resultFile, JSON.stringify(result));
+				}
 			}
 		}
 		const runs = processed.slice(0, 2);
 		const baselineRuns = switched ? [processed[2]!, processed[1]!] : runs;
-		const failedPlan = choice?.failure
-			? {
-					stop: stop.k,
-					failures: [choice.failure],
-					entryFile: null,
-					recordFile: null,
-					entryDigest: null,
-					recordDigest: null,
-				}
-			: null;
+		const failedPlan = choice?.failure ? failedCompactionProof(stop.k, [choice.failure]) : null;
 		const prove = async (proved: ReplayVerdictRun[], proofControl?: "stored-byte") =>
 			failedPlan
 				? [failedPlan]

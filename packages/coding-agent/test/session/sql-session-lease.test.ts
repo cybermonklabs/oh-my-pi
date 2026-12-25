@@ -25,6 +25,7 @@ import {
 import { SQL } from "bun";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 import {
+	DB_NOW,
 	type GatedClient,
 	gatedClient,
 	LEASE_BACKENDS,
@@ -622,7 +623,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const validityMs = lease.expiryMs - lease.heartbeatMs;
 			const answerDelayMs = 5000;
 			let delaying = false;
-			const heartbeat = new RegExp(`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
+			const heartbeat = new RegExp(`(?:^|; )UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
 			// The heartbeat reaches the database at once; only its answer is late.
 			const lateAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 				const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
@@ -670,16 +671,16 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			for (const release of releases) release?.();
 		}, 30_000);
 
-		it("keeps its claim when its own heartbeat's answer is slow: on PostgreSQL the server ends the stalled heartbeat before the fence gives up; on MySQL the heartbeat runs outside a transaction and holds no lock", async () => {
+		it("keeps its claim, and its next fenced write lands, while its own heartbeat's answer comes back 4 s late", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const lease = { expiryMs: 20_000, heartbeatMs: 500 };
 			const answerDelayMs = 4000;
 			let delaying = false;
 			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
 			// Each heartbeat reaches the database at once; its answer comes back 4 s later, as on a slow network.
-			// On PostgreSQL the server's idle_in_transaction_session_timeout (500 ms) ends the backend before the
-			// 4 s delay, freeing the row lock. On MySQL the heartbeat is two autocommit statements, so the row
-			// lock is freed at once and the delay is network-only.
+			// On PostgreSQL the heartbeat's one query ends with its COMMIT, so its row lock is gone before the
+			// answer starts back. On MySQL the heartbeat is two autocommit statements, so the row lock is freed
+			// at once and the delay is network-only.
 			const slowAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 				const slow = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
@@ -715,12 +716,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 30_000);
 		it.skipIf(adapter !== "postgres")(
-			"keeps its claim when a heartbeat is stalled after UPDATE before COMMIT: the server frees its row lock inside the fence",
+			"keeps its claim while a heartbeat's call is held right after its one query answered: that beat committed, holds no lease-row lock, and a fenced write lands inside its fence",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const lease = { expiryMs: 20_000, heartbeatMs: 300 };
 				let gate: GatedClient | undefined;
-				const heartbeat = new RegExp(`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
+				const heartbeat = new RegExp(`(?:^|; )UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
 				const storage = await db.open({
 					lease,
 					wrap: client => {
@@ -733,62 +734,99 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const release = await storage.acquireSessionClaim?.(ID, file);
 				await storage.writeText(file, transcript(ID, "before"));
 				await storage.drain();
+				const heartbeatAt = async () =>
+					Number(
+						(await db.sql(`SELECT heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [ID]))[0]
+							?.heartbeat_at,
+					);
+				const before = await heartbeatAt();
 
-				// This pauses the transaction after UPDATE, before Bun.SQL can send COMMIT. Real timers are necessary:
-				// PostgreSQL's server-side idle-in-transaction clock and the fence's lock timeout are the behavior under test.
+				// This holds the heartbeat's call right after its answer came back, before the store reads it. Real timers
+				// are necessary: the fence's lock timeout is the behavior under test.
 				gate.close();
 				await gate.paused();
-				const started = performance.now();
+				let committed: boolean;
+				let rowLockFree: boolean;
 				let outcome: string;
+				let elapsedMs: number;
 				try {
-					outcome = await storage.writeText(file, transcript(ID, "while the heartbeat cannot commit")).then(
+					committed = (await heartbeatAt()) > before;
+					// Another connection's NOWAIT lock of the lease row is refused while a transaction holds it.
+					rowLockFree = await db
+						.sql(`SELECT holder FROM ${db.leaseTable} WHERE session_id = @1 FOR UPDATE NOWAIT`, [ID])
+						.then(
+							() => true,
+							(error: unknown) => {
+								if (error instanceof Error && "errno" in error && error.errno === "55P03") return false;
+								throw error;
+							},
+						);
+					const started = performance.now();
+					outcome = await storage.writeText(file, transcript(ID, "while the heartbeat is held")).then(
 						() => "written",
 						(error: unknown) => String(error),
 					);
+					elapsedMs = performance.now() - started;
 				} finally {
 					gate.open();
 				}
-				const elapsedMs = performance.now() - started;
 
 				expect({
-					outcome: outcome!,
+					committed,
+					rowLockFree,
+					outcome,
 					finishedInsideFence: elapsedMs < 2000,
 					lost: storage.sessionClaimLost?.(ID),
-				}).toEqual({ outcome: "written", finishedInsideFence: true, lost: false });
+				}).toEqual({
+					committed: true,
+					rowLockFree: true,
+					outcome: "written",
+					finishedInsideFence: true,
+					lost: false,
+				});
 				release?.();
 				await storage.drain();
 			},
 			30_000,
 		);
 		it.skipIf(adapter !== "postgres")(
-			"keeps a claim when the server ends a heartbeat transaction and refreshes it on a new backend",
+			"keeps a claim when the server ends the backend a heartbeat's one query runs on, refreshes nothing with that beat, and refreshes it on a new backend",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const lease = { expiryMs: 20_000, heartbeatMs: 1000 };
-				const heartbeat = new RegExp(`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
-				// The heartbeat's own bounds, which only a heartbeat sends, after its opening and read-only check.
-				const heartbeatBounds =
-					/^SET LOCAL lock_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+$/;
+				const heartbeat = new RegExp(`(?:^|; )UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
+				const heartbeatAt = async () =>
+					Number(
+						(await db.sql(`SELECT heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [ID]))[0]
+							?.heartbeat_at,
+					);
 				const heartbeatPids: number[] = [];
 				let recordBeats = false;
-				let pauseNextHeartbeat = false;
-				const heartbeatPaused = Promise.withResolvers<void>();
-				const heartbeatGate = Promise.withResolvers<void>();
+				let endNextBeat = false;
+				let afterEndedBeat: number | undefined;
 				const trace = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
-						const result = await executor.unsafe(query, values);
-						if (recordBeats && heartbeatBounds.test(query)) {
-							const [row] = (await executor.unsafe("SELECT pg_backend_pid() AS pid")) as Array<{
-								pid: number | string;
-							}>;
-							heartbeatPids.push(Number(row?.pid));
+						if (!recordBeats || !heartbeat.test(query)) return executor.unsafe(query, values);
+						const [row] = (await executor.unsafe("SELECT pg_backend_pid() AS pid")) as Array<{
+							pid: number | string;
+						}>;
+						const pid = Number(row?.pid);
+						heartbeatPids.push(pid);
+						if (!endNextBeat) return executor.unsafe(query, values);
+						endNextBeat = false;
+						// The server ends the backend under the heartbeat, as a restart or `pg_terminate_backend` does.
+						await db.sql("SELECT pg_catalog.pg_terminate_backend(@1)", [pid]);
+						await until(
+							async () =>
+								(await db.sql("SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid = @1", [pid])).length === 0,
+							5000,
+							{ what: "the server to end the heartbeat's backend" },
+						);
+						try {
+							return await executor.unsafe(query, values);
+						} finally {
+							afterEndedBeat = await heartbeatAt();
 						}
-						if (pauseNextHeartbeat && heartbeat.test(query)) {
-							pauseNextHeartbeat = false;
-							heartbeatPaused.resolve();
-							await heartbeatGate.promise;
-						}
-						return result;
 					},
 				});
 				const storage = await db.open({
@@ -805,36 +843,36 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const release = await storage.acquireSessionClaim?.(ID, file);
 				await storage.writeText(file, transcript(ID, "before"));
 				await storage.drain();
-				const heartbeatAt = async () =>
-					Number(
-						(await db.sql(`SELECT heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [ID]))[0]
-							?.heartbeat_at,
-					);
 				const before = await heartbeatAt();
 
-				// PostgreSQL's real idle-in-transaction clock, not a fake timer, ends the first beat after UPDATE.
+				endNextBeat = true;
 				recordBeats = true;
-				pauseNextHeartbeat = true;
-				await heartbeatPaused.promise;
-				await Bun.sleep(lease.heartbeatMs);
-				heartbeatGate.resolve();
-				await until(async () => heartbeatPids.length >= 2 && (await heartbeatAt()) > before, lease.heartbeatMs * 5);
+				const beatsBy = performance.now() + lease.heartbeatMs * 5;
+				await until(
+					async () => (heartbeatPids.length >= 2 && (await heartbeatAt()) > before) || performance.now() > beatsBy,
+					lease.heartbeatMs * 6,
+				);
 				recordBeats = false;
 				const secondHeartbeatAt = await heartbeatAt();
-				await storage.writeText(file, transcript(ID, "after the server-ended beat"));
+				const written = await storage.writeText(file, transcript(ID, "after the server-ended beat")).then(
+					() => "written",
+					(error: unknown) => String(error),
+				);
 
 				expect({
-					held: storage.sessionClaimLost?.(ID),
+					lost: storage.sessionClaimLost?.(ID),
+					endedBeatRefreshed: afterEndedBeat === undefined || afterEndedBeat > before,
 					newBackend: heartbeatPids[0] !== heartbeatPids.at(-1),
 					secondBeatLanded: secondHeartbeatAt > before,
+					written,
 					fencedWriteLanded: (await db.row(file))?.content === transcript(ID, "after the server-ended beat"),
-					heartbeatAtSecondBeat: (await heartbeatAt()) === secondHeartbeatAt,
 				}).toEqual({
-					held: false,
+					lost: false,
+					endedBeatRefreshed: false,
 					newBackend: true,
 					secondBeatLanded: true,
+					written: "written",
 					fencedWriteLanded: true,
-					heartbeatAtSecondBeat: true,
 				});
 				release?.();
 				await storage.drain();
@@ -842,7 +880,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			30_000,
 		);
 		it.skipIf(adapter !== "postgres")(
-			"sends a heartbeat as five messages on one connection: opening, read-only check, both bounds in one, update, COMMIT",
+			"sends a heartbeat as one simple query on one connection: opening, read-only check, lock bound, the update with the holder token and session id written in, COMMIT",
 			async () => {
 				const proxy = TcpProxy.for(url ?? "");
 				const wire = proxy.recordPostgres();
@@ -854,46 +892,40 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						...PG_CONDITIONAL_PARAMETERS,
 					]);
 					const present = new Set(rows.map(row => String(row.name)));
-					const heartbeat = new RegExp(
-						`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = .* RETURNING session_id$`,
-					);
+					const heartbeat = new RegExp(`(?:^|; )UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = `);
 					const lease = { expiryMs: 20_000, heartbeatMs: 500 };
 					const storage = await db.open({ dsn: proxy.urlFor(url ?? ""), lease });
 					const file = sessionFile(db);
 					const release = await storage.acquireSessionClaim?.(ID, file);
 					await storage.writeText(file, transcript(ID, "before"));
 					await storage.drain();
+					const [row] = await db.leases(ID);
 					const beforeCount = wire.statements.length;
 					// Real timer: the heartbeat fires on the store's interval and the wire records the actual protocol.
 					await Bun.sleep(lease.heartbeatMs * 2);
 					release?.();
 					await storage.drain();
-					// The heartbeat's transaction: on its UPDATE's connection, from the nearest opening before it to
-					// the nearest COMMIT after it.
 					const afterSetup = wire.statements.slice(beforeCount);
 					const beat = afterSetup.find(s => heartbeat.test(s.sql));
 					if (!beat) throw new Error("no heartbeat UPDATE found on the wire");
-					const connStmts = afterSetup.filter(s => s.connection === beat.connection);
-					const beatIdx = connStmts.indexOf(beat);
-					const openingIdx = connStmts.findLastIndex((s, i) => i < beatIdx && /^BEGIN\b/.test(s.sql));
-					const commitIdx = connStmts.findIndex((s, i) => i > beatIdx && s.sql === "COMMIT");
-					const tx = connStmts.slice(
-						openingIdx === -1 ? beatIdx : openingIdx,
-						commitIdx === -1 ? undefined : commitIdx + 1,
+					const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+					const opening = pgOpening("write", present, postgresWriteIdleCapMs(lease));
+					const readOnlyCheck =
+						"SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' THEN 'omp_read_only_default' ELSE '0' END " +
+						"AS integer) FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only'";
+					const oneQuery = new RegExp(
+						`^${literal(`${opening}; ${readOnlyCheck}; SET LOCAL lock_timeout = 500; `)}` +
+							`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = ${literal(DB_NOW.postgres)} ` +
+							`WHERE holder = '${row?.holder}' AND session_id IN \\('${ID}'\\) RETURNING session_id; COMMIT$`,
 					);
-					expect(tx.map(({ protocol, sql }) => ({ protocol, sql }))).toEqual([
-						{ protocol: "query", sql: pgOpening("write", present, postgresWriteIdleCapMs(lease)) },
-						{
-							protocol: "query",
-							sql: "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'",
-						},
-						{
-							protocol: "query",
-							sql: "SET LOCAL lock_timeout = 500; SET LOCAL idle_in_transaction_session_timeout = 500",
-						},
-						{ protocol: "execute", sql: expect.stringMatching(heartbeat) },
-						{ protocol: "query", sql: "COMMIT" },
-					]);
+					// Nothing more of that transaction follows on its connection: its own COMMIT ended it.
+					const onConnection = afterSetup.filter(s => s.connection === beat.connection);
+					const next = onConnection[onConnection.indexOf(beat) + 1];
+					expect({
+						protocol: beat.protocol,
+						sql: beat.sql,
+						nextOpensAnother: next === undefined || /^BEGIN\b/.test(next.sql),
+					}).toEqual({ protocol: "query", sql: expect.stringMatching(oneQuery), nextOpensAnother: true });
 				} finally {
 					proxy.stop();
 				}

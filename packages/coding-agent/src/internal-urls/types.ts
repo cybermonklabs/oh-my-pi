@@ -298,11 +298,11 @@ export interface ResolveContext {
 	 */
 	experimentalContextManagement?: boolean;
 	/**
-	 * Current live branch owned by the caller's session. `history://current/full`
-	 * uses only this callback; it never falls back to a registry entry, session
-	 * file, or on-disk transcript.
+	 * Current live branch owned by the caller's session, from its root: a session read from its newest compaction on
+	 * reads its older entries first, and rejects where the session changed during that read. `history://current/full`
+	 * uses only this callback; it never falls back to a registry entry, session file, or on-disk transcript.
 	 */
-	getSessionBranch?: () => readonly SessionEntry[];
+	getSessionBranch?: () => Promise<readonly SessionEntry[]>;
 	/**
 	 * Calling session's `local://` root mapping. When present, the local-protocol
 	 * handler resolves the URL against THIS session's artifacts dir instead of

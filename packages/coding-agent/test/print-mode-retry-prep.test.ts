@@ -59,6 +59,7 @@ function createMockSession(): { session: AgentSession; spies: RetryPrepSpies } {
 		subscribe: () => () => {},
 		prompt: spies.prompt,
 		retry: spies.retry,
+		holdRecoveryWait: () => () => {},
 		refreshMCPTools: spies.refreshMCPTools,
 		waitForIdle: spies.waitForIdle,
 		disableStopTimeTodoReminders: () => {},

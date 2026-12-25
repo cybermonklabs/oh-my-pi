@@ -39,7 +39,7 @@ export async function rolloverWriter(): Promise<RolloverWriter> {
 				{ "compaction.experimentalContextManagement": true },
 			);
 			// An idle rollover: the writer's own, with no headroom warning patched into the compaction after it.
-			await maintenance.runAutoCompaction("idle", false);
+			await maintenance.runAutoCompaction("idle", false, { owner: "maintenance" });
 			return session
 				.getEntries()
 				.slice(before)

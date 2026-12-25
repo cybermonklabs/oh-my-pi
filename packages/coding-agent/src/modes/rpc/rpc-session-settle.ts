@@ -164,7 +164,9 @@ export class RpcSessionSettleWatcher {
 	#recheckAfter(wait: SettleInputWait): void {
 		if (this.#armedWaits.has(wait)) return;
 		this.#armedWaits.add(wait);
-		const cleared = this.#session[wait]();
+		// The watcher only sequences behind the session's work and writes no outcome of it, so its settle is no waiter.
+		const cleared =
+			wait === "settleAsyncWork" ? this.#session.settleAsyncWork({ waiter: "none" }) : this.#session[wait]();
 		void cleared
 			.catch(error => logger.warn("RPC session settle wait failed", { wait, error: String(error) }))
 			.finally(() => {
@@ -202,11 +204,12 @@ export class RpcSessionSettleWatcher {
 					await waitForSessionSettlement(this.#session, {
 						isCurrent: () => this.#active,
 						scheduledTurn: this.#scheduledTurn,
+						waiter: "none",
 					});
 				}
 			} while (this.#recheck);
 			// No await from here to the frame, so no hold can open in between.
-			if (this.#holds > 0 || !this.#active) return;
+			if (this.#holds > 0 || !this.#active || this.#session.isDisposed) return;
 			if (this.#session.isSessionTransitioning || !isSessionSettled(this.#session, this.#scheduledTurn)) {
 				this.#armBusyWaits();
 				return;

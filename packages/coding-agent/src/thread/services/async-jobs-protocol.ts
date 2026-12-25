@@ -123,8 +123,12 @@ export interface WireRunContext {
 /** A worker job body as main calls it. */
 export type WireJobRun = (ctx: WireRunContext) => Promise<string | AsyncJobRunResult>;
 
-/** A worker delivery sink as main calls it. */
-export type WireDeliverySink = (jobId: string, text: string, job?: AsyncJobWire) => void | Promise<void>;
+/** A worker delivery sink as main calls it; its answer is the {@link AsyncJobDeliverySink}'s. */
+export type WireDeliverySink = (
+	jobId: string,
+	text: string,
+	job?: AsyncJobWire,
+) => void | boolean | "suppressed" | Promise<void | boolean | "suppressed">;
 
 /** Remote-object protocol of kind {@link ASYNC_JOB_MANAGER_KIND}; sync methods are served synchronously on main. */
 export type AsyncJobManagerProtocol = {

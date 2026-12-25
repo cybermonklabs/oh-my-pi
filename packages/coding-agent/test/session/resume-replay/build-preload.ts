@@ -51,6 +51,17 @@ const transforms = new Map<string, (source: string) => string>([
 	],
 ]);
 
+/**
+ * A module this plugin loads resolves its imports past the host's specifier shim (`installLegacyPiSpecifierShim`),
+ * which answers every other plugin module's host-package imports from the host, as a compiled host's rewrite does. The
+ * Legion tree does not install `@oh-my-pi/pi-coding-agent`, so the rewritten entry takes the shim's own answers here:
+ * its parse finds the import specifiers, its package list and remaps choose them, and every other byte stays.
+ */
+async function hostPackageImports(source: string, importerPath: string): Promise<string> {
+	const shim = await import(path.join(root, "extensibility/plugins/legacy-pi-compat.ts"));
+	return shim.__rewriteLegacyPiHostImportsForTests(source, importerPath);
+}
+
 Bun.plugin({
 	name: "replay-build-real-writers",
 	target: "bun",
@@ -68,8 +79,12 @@ Bun.plugin({
 				const anchor = "if (capabilityClaim !== undefined)";
 				if (source.split(anchor).length !== 2)
 					throw new Error("Replay build cannot identify capability scheduling");
+				const rewritten = await hostPackageImports(
+					source.replace(anchor, "if (capabilityClaim !== undefined && false)"),
+					file,
+				);
 				return {
-					contents: `${source.replace(anchor, "if (capabilityClaim !== undefined && false)")}\nsetLegionCapabilityHostForTests(() => new Proxy({}, { get() { throw new Error("Replay build refused capability probe"); } }));\n`,
+					contents: `${rewritten}\nsetLegionCapabilityHostForTests(() => new Proxy({}, { get() { throw new Error("Replay build refused capability probe"); } }));\n`,
 					loader: "ts",
 				};
 			},

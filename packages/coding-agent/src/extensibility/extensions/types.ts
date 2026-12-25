@@ -2336,10 +2336,14 @@ export interface ExtensionAPI {
 	/**
 	 * Register an open-time reader as a session reducer, whose bounded state each compaction's resume record stores.
 	 * Ids belong to this extension's resolved module path, or for a host's inline factory to that factory's
-	 * process-local identity; another owner cannot replace one. The same prepared extension may rebind it across
-	 * sessions and threads, and a child session in the same process may rebind the same inline factory. The owner
-	 * joins the record digest, so loading the same module from another path, or an inline factory in a new process,
-	 * refuses each earlier record whole: every reducer then reads complete history.
+	 * process-local identity; another owner cannot replace one, and its registration throws a
+	 * `SessionReducerOwnershipError` (`code` `"SESSION_REDUCER_OWNED"`). Another owner that hands the very reducer object
+	 * already registered under the id joins that registration as it stands: a plugin's second copy reads its first
+	 * copy's reducers. The same prepared extension may rebind it across sessions and threads, and a child session in
+	 * the same process may rebind the same inline factory. Each binding's hooks are admitted as reading only the
+	 * reducers that binding registered or joined. The owner joins the record digest, so loading the same module from
+	 * another path, or an inline factory in a new process, refuses each earlier record whole: every reducer then reads
+	 * complete history.
 	 * Read it through `ctx.sessionManager.readReducer(reducer, query)`.
 	 */
 	registerSessionReducer<State, Answer, Query = void>(

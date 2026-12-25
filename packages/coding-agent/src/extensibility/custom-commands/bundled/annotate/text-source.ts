@@ -8,6 +8,9 @@ import type { TextReviewSource } from "@oh-my-pi/pi-tui/overlays/annotation-type
 
 export type AnnotationSourceKind = "code-review" | "last" | "session" | "file" | "prompt" | "draft";
 
+/** The `SessionManager.historyFallbacks` reason of the annotation picker's read of the entries before the cut. */
+const ANNOTATION_PICKER_WHOLE_BRANCH = "read the whole branch for the annotation picker";
+
 export const ANNOTATION_SOURCE_CHOICES = [
 	{
 		kind: "code-review",
@@ -123,6 +126,17 @@ export async function selectSessionTextReviewSource(
 	ctx: CustomCommandContext,
 	options?: { autoSelect?: "latest-assistant" },
 ): Promise<TextReviewSource | undefined> {
+	// The picker lists the whole branch, and the latest reply can lie before the newest compaction's cut: those entries
+	// are read first.
+	const manager = ctx.sessionManager;
+	if (manager.isHistoryLoaded?.() === false) {
+		const sessionId = manager.getSessionId();
+		await manager.loadHistory(ANNOTATION_PICKER_WHOLE_BRANCH);
+		if (ctx.sessionManager !== manager || manager.getSessionId() !== sessionId) {
+			ctx.ui.notify("The session changed while its older entries were read; the annotation did nothing.", "error");
+			return undefined;
+		}
+	}
 	const branch = ctx.sessionManager.getBranch();
 	if (options?.autoSelect === "latest-assistant") {
 		const source = latestAssistantTextReviewSource(branch, ctx.sessionManager.getSessionId());

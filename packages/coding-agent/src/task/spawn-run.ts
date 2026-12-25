@@ -12,6 +12,7 @@ import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agen
 import type { TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
+import { markHandled } from "../tools/run-scope";
 import { TOOLS_SOURCE_LABEL } from "./widget-inputs";
 
 /** Wall-clock stamps a spawn reports to the executor: call time and permit time. */
@@ -34,8 +35,11 @@ export interface SpawnRunBody {
 	onArtifactsRetained: (cleanup: () => Promise<void>) => void;
 	/** The run's {@link SpawnRun.tools} tap. */
 	tools: TextTap;
-	/** Aborts when the run is discarded ({@link SpawnRun.discard}): nothing reads its result. */
-	resultDropped: AbortSignal;
+	/**
+	 * Resolves true once an owner adopts the run ({@link SpawnRun.attach}), which reads its result, and false once the
+	 * run is discarded ({@link SpawnRun.discard}), whose result nothing reads.
+	 */
+	resultTaken: Promise<boolean>;
 }
 
 /** Launch-time identity an adopter checks: the pre-claimed agent id and whether the run is job-detached. */
@@ -49,16 +53,22 @@ export interface SpawnRunOwner {
 	signal?: AbortSignal;
 	onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
+	/**
+	 * Whether the result reaches its reader, where the adopter only passes it on: a background job's outcome is taken
+	 * once the job manager delivers it. An adopter that reads the result itself omits it.
+	 */
+	resultTaken?: Promise<boolean>;
 }
 
 export class SpawnRun {
 	readonly #controller = new AbortController();
-	readonly #dropped = new AbortController();
+	readonly #taken = Promise.withResolvers<boolean>();
 	#onUpdate: AgentToolUpdateCallback<TaskToolDetails> | undefined;
 	#lastUpdate: AgentToolResult<TaskToolDetails> | undefined;
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
 	#retainedCleanup: (() => Promise<void>) | undefined;
 	#discarded = false;
+	#attached = false;
 	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
 	 * source of its job widget; closed once the run settles.
@@ -76,6 +86,9 @@ export class SpawnRun {
 		readonly identity: SpawnIdentity,
 	) {
 		const invokedAt = Date.now();
+		// The body may end before its run reads this answer (a subagent setup that fails before the executor starts),
+		// and an owner's answer can reject later (a worker link that closed). The run that reads it still sees that.
+		markHandled(this.#taken.promise);
 		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
 		this.result = this.started.then(async timing => {
 			try {
@@ -92,7 +105,7 @@ export class SpawnRun {
 						else this.#retainedCleanup = cleanup;
 					},
 					tools: this.tools,
-					resultDropped: this.#dropped.signal,
+					resultTaken: this.#taken.promise,
 				});
 			} finally {
 				permit.release();
@@ -105,27 +118,50 @@ export class SpawnRun {
 		void this.result.then(closeTools, closeTools);
 	}
 
-	/** Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it. */
+	/**
+	 * Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it. The run counts as
+	 * taken only once that is done: an owner callback that throws while it is handed the buffered progress or artifacts
+	 * gets no reader, so the run is discarded and the throw goes on to the caller.
+	 */
 	attach(owner: SpawnRunOwner): void {
 		const signal = owner.signal;
-		if (signal?.aborted) this.#controller.abort(signal.reason);
-		else if (signal) {
-			const onAbort = () => this.#controller.abort(signal.reason);
-			signal.addEventListener("abort", onAbort, { once: true });
-			// The owner signal can outlive the run (a session- or job-scoped signal that never
-			// aborts); drop the listener once the run settles so the signal does not pin it.
-			const detach = () => signal.removeEventListener("abort", onAbort);
-			void this.result.then(detach, detach);
+		let detach: (() => void) | undefined;
+		try {
+			if (signal?.aborted) this.#controller.abort(signal.reason);
+			else if (signal) {
+				const onAbort = () => this.#controller.abort(signal.reason);
+				signal.addEventListener("abort", onAbort, { once: true });
+				// The owner signal can outlive the run (a session- or job-scoped signal that never
+				// aborts); drop the listener once the run settles so the signal does not pin it.
+				const removeListener = () => signal.removeEventListener("abort", onAbort);
+				detach = removeListener;
+				void this.result.then(removeListener, removeListener);
+			}
+			this.#onUpdate = owner.onUpdate;
+			if (this.#lastUpdate) void owner.onUpdate?.(this.#lastUpdate);
+			this.#onArtifactsRetained = owner.onArtifactsRetained;
+			const retained = this.#retainedCleanup;
+			this.#retainedCleanup = undefined;
+			if (retained) {
+				if (!owner.onArtifactsRetained) void retained();
+				else {
+					try {
+						owner.onArtifactsRetained(retained);
+					} catch (error) {
+						void retained();
+						throw error;
+					}
+				}
+			}
+		} catch (error) {
+			detach?.();
+			this.#onUpdate = undefined;
+			this.#onArtifactsRetained = undefined;
+			this.discard("task call failed while it attached its speculative launch");
+			throw error;
 		}
-		this.#onUpdate = owner.onUpdate;
-		if (this.#lastUpdate) void owner.onUpdate?.(this.#lastUpdate);
-		this.#onArtifactsRetained = owner.onArtifactsRetained;
-		const retained = this.#retainedCleanup;
-		this.#retainedCleanup = undefined;
-		if (retained) {
-			if (owner.onArtifactsRetained) owner.onArtifactsRetained(retained);
-			else void retained();
-		}
+		this.#attached = true;
+		this.#taken.resolve(owner.resultTaken ?? true);
 	}
 
 	/**
@@ -136,10 +172,15 @@ export class SpawnRun {
 	 */
 	discard(reason: string, abortReason: unknown = new Error(reason)): void {
 		this.#discarded = true;
-		this.#dropped.abort(reason);
+		this.#taken.resolve(false);
 		this.#controller.abort(abortReason);
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;
 		if (retained) void retained();
+	}
+
+	/** {@link discard}, unless an owner attached the run or it was discarded already. */
+	discardUnattached(reason: string): void {
+		if (!this.#attached && !this.#discarded) this.discard(reason);
 	}
 }

@@ -12,6 +12,7 @@ import type {
 	SqlSessionStorageTransaction,
 } from "../../../src/session/sql-session-storage";
 import type { DataRowField } from "../../helpers/postgres-counting-proxy";
+import { isSessionReducerRead } from "../session-read-methods";
 import type {
 	ByteRange,
 	OpenEvent,
@@ -19,6 +20,7 @@ import type {
 	ReplayEventBase,
 	ReplayLine,
 	ReplayManifest,
+	ReplayModelCaller,
 	ReplayOperationSnapshot,
 	ReplayPartLayout,
 	ReplayPhase,
@@ -26,6 +28,7 @@ import type {
 	ReplayStop,
 	RequestEvent,
 } from "./contracts";
+import { CompactionFinalSectionTripwire } from "./compaction-final-section-tripwire";
 import { confined, replayErrorRecord } from "./services";
 
 type EventFields = ReplayEvent extends infer Event
@@ -38,14 +41,35 @@ interface Context {
 	operation: number;
 	parentOperation?: number;
 	phase: ReplayPhase;
+	operationName?: string;
 	reducer?: string;
 	readId?: number;
 	causeErrorId?: number;
 	appendEpoch?: number;
 	purpose?: ReplayOperationSnapshot["purpose"];
 	guard?: "clock" | "digest";
-	/** The history loads begun within a caused context, shared by reference with the operations under it. */
-	loads?: number[];
+}
+
+interface CandidateSource {
+	holdsEveryEntry?: boolean;
+	entries?: readonly SessionEntry[];
+	sessionId?: string;
+	compaction?: { id: string; firstKeptEntryId?: string };
+}
+
+interface CandidateReservation {
+	file: string;
+	key: string;
+	source: CandidateSource;
+	record: ResumeRecord;
+}
+
+interface FiledCandidateSource {
+	sourceFile: string;
+	sourceSha256: string;
+	inputEntryCount: number;
+	wallMs: number;
+	activeMs: number;
 }
 interface ManagerSnapshot {
 	history: {
@@ -231,11 +255,10 @@ export class ReplayObserver {
 	readonly #catalogCaller = new AsyncLocalStorage<string>();
 	readonly #discoveryProvider = new AsyncLocalStorage<string>();
 	readonly #started = performance.now();
-	readonly #errors = new WeakMap<object, number>();
+	/** Each typed error's id, and the reducer of the read that first threw it, which a rethrow outside that read keeps. */
+	readonly #errors = new WeakMap<object, { id: number; reducer: string | undefined }>();
 	readonly #claims = new WeakMap<object, number>();
 	readonly #loads = new WeakMap<object, { id: number; promise: unknown }>();
-	/** What each caused call returned (a read waiting on its history load), and the loads begun within it. */
-	readonly #causedLoads = new WeakMap<object, number[]>();
 	readonly #wrapped = new WeakSet<object>();
 	readonly #minted = new Set<string>();
 	readonly #mintedSuffixes = new Set<string>();
@@ -250,6 +273,10 @@ export class ReplayObserver {
 	readonly #appendStreams = new WeakSet<object>();
 	/** Set while the product's Hindsight client sends a request. */
 	readonly #hindsightClient = new AsyncLocalStorage<true>();
+	/** Set while the head's transport dispatches a model request: the model it dispatches for. */
+	readonly #modelCaller = new AsyncLocalStorage<ReplayModelCaller>();
+	/** Set while the skill-description compressor sends its background request. */
+	readonly #skillDescription = new AsyncLocalStorage<true>();
 	/** Every scope this process's Hindsight has retained under. */
 	readonly #scopes = new Set<string>();
 	/** Every target the network guard refused, in order. */
@@ -257,15 +284,31 @@ export class ReplayObserver {
 	/** Stream mismatches by error id, with the context they were thrown in, until the fallback read they cause begins. */
 	readonly #unansweredMismatches = new Map<number, Context | undefined>();
 	readonly #entryKinds = new Map<string, number>();
+	readonly #unrecordedCompactions = new Set<string>();
 	readonly #joinFile: string;
 	readonly #layout: ReplayPartLayout;
+	/**
+	 * The parts each reserved connection's transaction appended, by reservation, until its COMMIT answers COMMIT. Its
+	 * statements see them, as PostgreSQL shows a transaction its own rows; no other does. A transaction PostgreSQL ended
+	 * (idle past its timeout, or aborted, so its COMMIT answers ROLLBACK) stored none, and a later append may land other
+	 * bytes at the same start.
+	 */
+	readonly #pendingParts = new Map<number, ReplayPartLayout["parts"]>();
 	readonly #requests = new Map<number, ByteRange | null>();
 	readonly #written = new Set<string>();
 	readonly #parameterNames = new Map<string, readonly string[]>();
 	readonly #pendingWrites = new Map<number, { entry: SessionEntry; line: string }>();
-	#candidateOperation: Context | undefined;
+	readonly #candidateSources = new WeakSet<object>();
+	readonly #filedCandidateSources = new WeakMap<object, FiledCandidateSource>();
 	#phase: ReplayPhase = "open";
-	#fullFoldRecordFile: string | undefined;
+	readonly #reservedRecords = new Map<string, CandidateReservation>();
+	readonly #attachedRecords = new Map<string, CandidateReservation>();
+	readonly #candidateRecords = new WeakMap<ResumeRecord, CandidateReservation>();
+	readonly #preparedCandidates = new WeakMap<
+		ResumeRecord,
+		{ original: ResumeRecord; reserved: CandidateReservation | undefined }
+	>();
+	readonly #recordedRecords = new Map<string, CandidateReservation>();
 	#nextOperation = 0;
 	#nextError = 0;
 	#nextClaim = 0;
@@ -296,6 +339,9 @@ export class ReplayObserver {
 	#openRefusal: OpenEvent["cause"] | undefined;
 	#probeOperation: number | undefined;
 	#nextUuidV7 = 0;
+	readonly #compactionTripwire = new CompactionFinalSectionTripwire(label => {
+		this.emit({ kind: "status", name: "compaction-final-section-callback", ok: false, detail: label });
+	});
 
 	constructor(input: ReplayProcessInput, manifest: ReplayManifest) {
 		this.input = input;
@@ -318,6 +364,13 @@ export class ReplayObserver {
 			confined(input.runDir, file);
 			fs.writeFileSync(file, "", { mode: 0o600 });
 		}
+		// Events count `elapsedMs` from `#started`; its wall-clock time lets a receipt's events be matched to what else
+		// ran on the machine.
+		fs.writeFileSync(
+			path.join(input.processDir, "clock.json"),
+			JSON.stringify({ originEpochMs: performance.timeOrigin + this.#started }),
+			{ mode: 0o600 },
+		);
 		this.context.enterWith({ operation: ++this.#nextOperation, phase: "open", purpose: "lookup-header" });
 		this.emit({
 			kind: "operation",
@@ -338,12 +391,16 @@ export class ReplayObserver {
 			parentOperation: context?.parentOperation,
 			appendEpoch: context?.appendEpoch,
 			guard: context?.guard,
-			elapsedMs: performance.now() - this.#started,
+			elapsedMs: this.#elapsedMs(),
 			rssBytes: process.memoryUsage().rss,
 			...fields,
 		} as ReplayEvent;
 		fs.appendFileSync(this.input.eventsFile, `${JSON.stringify(event)}\n`);
 		return event;
+	}
+
+	#elapsedMs(): number {
+		return performance.now() - this.#started;
 	}
 
 	snapshot(name: string, value: unknown): string {
@@ -373,110 +430,59 @@ export class ReplayObserver {
 	thrown(error: unknown, caller: string): unknown {
 		if (this.#observing || !this.#typedError || !(error instanceof this.#typedError)) return error;
 		const object = error as Error;
-		let id = this.#errors.get(object);
-		if (!id) {
-			id = ++this.#nextError;
-			this.#errors.set(object, id);
+		let known = this.#errors.get(object);
+		if (!known) {
+			known = { id: ++this.#nextError, reducer: this.context.getStore()?.reducer };
+			this.#errors.set(object, known);
 		}
 		if (caller === "observer-boundary") return error;
-		const context = this.context.getStore();
 		const fence = this.#fenceEntry;
 		this.#fenceEntry = undefined;
 		this.emit({
 			kind: "throw",
-			errorId: id,
+			errorId: known.id,
 			caller: fence?.caller ?? caller,
-			reducer: context?.reducer,
+			reducer: known.reducer,
 			reason: digest(object.message),
 			...(fence && { entryId: fence.id, entryLocation: this.#entryLocation(fence.id) }),
 		});
 		fs.appendFileSync(
 			path.join(this.input.processDir, "thrown.jsonl"),
-			`${JSON.stringify({ errorId: id, ...replayErrorRecord(object, this.input.diagnose) })}\n`,
+			`${JSON.stringify({ errorId: known.id, ...replayErrorRecord(object, this.input.diagnose) })}\n`,
 			{ mode: 0o600 },
 		);
 		return error;
 	}
 
 	cause(error: unknown): number | undefined {
-		return error && typeof error === "object" ? this.#errors.get(error) : undefined;
+		return error && typeof error === "object" ? this.#errors.get(error)?.id : undefined;
 	}
 
 	caused<T>(error: unknown, invoke: () => T): T {
 		const parent = this.context.getStore();
-		const loads: number[] = [];
-		const value = this.context.run(
+		return this.context.run(
 			{
 				...parent,
 				operation: parent?.operation ?? 0,
 				phase: parent?.phase ?? this.#phase,
 				causeErrorId: this.cause(error),
 				guard: this.#guardOf(error) ?? parent?.guard,
-				loads,
 			},
 			invoke,
 		);
-		if (value !== null && typeof value === "object") this.#causedLoads.set(value, loads);
-		return value;
-	}
-
-	/**
-	 * pi-envoy's run of a request's readers again once the read before it, `after`, has completed: an operation naming
-	 * the history loads that read began, which the readers it runs again sit under.
-	 */
-	rerun<T>(after: unknown, invoke: () => T): T {
-		const parent = this.context.getStore();
-		const context: Context = {
-			...parent,
-			parentOperation: parentOf(parent),
-			operation: ++this.#nextOperation,
-			phase:
-				parent?.phase === "compaction" || parent?.phase === "retain"
-					? parent.phase
-					: this.#turn
-						? "turn"
-						: (parent?.phase ?? this.#phase),
-			loads: undefined,
-		};
-		const loads = after !== null && typeof after === "object" ? this.#causedLoads.get(after) : undefined;
-		return this.context.run(context, () => {
-			this.emit({
-				kind: "operation",
-				point: "begin",
-				name: "pi-envoy.rerun",
-				rerunLoads: [...(loads ?? [])],
-				snapshotFile: this.snapshot("operation", {
-					state: null,
-					appendEpoch: context.appendEpoch,
-					purpose: context.purpose ?? "other",
-				}),
-			});
-			const end = (): void => void this.emit({ kind: "operation", point: "end", name: "pi-envoy.rerun" });
-			let value: T;
-			try {
-				value = invoke();
-			} catch (error) {
-				end();
-				throw error;
-			}
-			if (value instanceof Promise) return value.finally(end) as T;
-			end();
-			return value;
-		});
 	}
 
 	call(target: unknown, name: string, args: unknown[], invoke: () => unknown): unknown {
 		const parent = this.context.getStore();
 		const reducer = args[0] && typeof args[0] === "object" ? Reflect.get(args[0], "id") : undefined;
-		const isReader =
-			/SessionManager\.(readReducer|readReducerWindow|readReducerBranchFallback)$/.test(name) &&
-			typeof reducer === "string";
+		const isReader = name.startsWith("SessionManager.") && isSessionReducerRead(name) && typeof reducer === "string";
 		const retain = name === "HindsightSessionState.maybeRetainOnAgentEnd";
 		const maintenance = name === "SessionMaintenance.runAutoCompaction" && args[0] === "threshold";
 		const context: Context = {
 			...parent,
 			parentOperation: parentOf(parent),
 			operation: ++this.#nextOperation,
+			operationName: name,
 			phase: maintenance
 				? "compaction"
 				: retain
@@ -561,7 +567,6 @@ export class ReplayObserver {
 				const history = manager.__replaySnapshot().history;
 				if (history && !this.#adopted.has(target))
 					this.#adopted.set(target, { recordId: history.compactionId, cutId: history.cutEntry.id });
-				context.loads?.push(load.id);
 				this.emit({
 					kind: "load",
 					point: load.promise ? "join" : "begin",
@@ -640,6 +645,35 @@ export class ReplayObserver {
 				return failed(error);
 			}
 		});
+	}
+
+	compactionFinalSection(enter: boolean): void {
+		if (enter) this.#compactionTripwire.enter();
+		else this.#compactionTripwire.leave();
+	}
+
+	compactionPayload<T>(value: T): T {
+		return this.#compactionTripwire.payload(value, "payload");
+	}
+
+	compactionJournalEntry<T extends { type: string; customType?: string; data?: unknown }>(entry: T): T {
+		return this.#compactionTripwire.journalEntry(entry);
+	}
+
+	compactionInserted(type: string): void {
+		if (type === "compaction") this.#compactionTripwire.inserted();
+	}
+
+	compactionSettings<T>(id: string, read: () => T): T {
+		return this.#compactionTripwire.settings(id, read);
+	}
+
+	compactionSerialization<T>(value: T, label: string): T {
+		return this.#compactionTripwire.serialization(value, label);
+	}
+
+	compactionExposed<T>(value: T): T {
+		return this.#compactionTripwire.expose(value);
 	}
 
 	instrumentClass(type: { prototype: object }, label: string, methods?: readonly string[]): void {
@@ -961,29 +995,94 @@ export class ReplayObserver {
 						requested: read ? (observer.#requests.get(read) ?? null) : null,
 					};
 					fs.appendFileSync(observer.#joinFile, `${JSON.stringify(join)}\n`);
+					const ends = /^(?:COMMIT|ROLLBACK)\s*$/i.test(query);
 					let rows: SqlSessionStorageResult;
+					const sentMs = observer.#elapsedMs();
 					try {
 						rows = await connection.unsafe(sql, sent);
 					} catch (error) {
-						observer.consumeSql(join, query, sent ?? [], undefined);
+						if (ends) observer.#pendingParts.delete(reservation);
+						if (!observer.#unsent(join, error, sentMs))
+							observer.consumeSql(join, query, sent ?? [], undefined, sentMs);
 						throw error;
 					}
-					observer.consumeSql(join, query, sent ?? [], rows);
+					observer.consumeSql(join, query, sent ?? [], rows, sentMs);
+					if (ends) observer.#endTransaction(reservation, /^COMMIT/i.test(query) && rows.command === "COMMIT");
 					observer.reconcileRows(reservation, current, rows);
 					if (observer.input.control === "page-repeat" && /^SELECT start_offset,/i.test(query)) {
 						const repeated = ++ordinal;
 						fs.appendFileSync(observer.#joinFile, `${JSON.stringify({ ...join, ordinal: repeated })}\n`);
+						const repeatSentMs = observer.#elapsedMs();
 						const discarded = await connection.unsafe(query, values);
-						observer.consumeSql({ ...join, ordinal: repeated }, query, values ?? [], discarded);
+						observer.consumeSql({ ...join, ordinal: repeated }, query, values ?? [], discarded, repeatSentMs);
 						observer.reconcileRows(reservation, repeated, discarded);
 					}
-					if (/\bomp_session_leases\b/i.test(query) && /^UPDATE/i.test(query)) observer.claim("heartbeat");
+					// The heartbeat's UPDATE is a message of its own, or one statement of a query that opens its transaction.
+					if (/(?:^|; )UPDATE (?:"[^"]+"\.)?omp_session_leases SET heartbeat_at = /.test(query))
+						observer.claim("heartbeat");
 					return fromZero ? fromZero.rows(rows) : rows;
 				};
 				const wrapped: SqlSessionStorageTransaction = { unsafe: execute };
-				return { ...wrapped, release: () => connection.release(), close: () => connection.close() };
+				return {
+					...wrapped,
+					release: () => {
+						observer.#pendingParts.delete(reservation);
+						return connection.release();
+					},
+					close: () => {
+						observer.#pendingParts.delete(reservation);
+						return connection.close();
+					},
+				};
 			},
 		};
+	}
+
+	#endTransaction(reservation: number, committed: boolean): void {
+		const parts = this.#pendingParts.get(reservation) ?? [];
+		this.#pendingParts.delete(reservation);
+		if (!committed) return;
+		for (const part of parts) {
+			const previous = this.#layout.parts.find(
+				item => item.path === part.path && item.start === part.start && item.source === "part",
+			);
+			if (previous && (previous.bytes !== part.bytes || previous.digest !== part.digest))
+				throw new Error("replay-committed-part-rewritten");
+			if (!previous) this.#layout.parts.push(part);
+		}
+	}
+
+	/**
+	 * Whether `join`'s statement failed in the client before it reached the server, recorded as `sql-unsent`: no wire
+	 * receipt names the statement, and the error is the client's closed-connection error or the FATAL with which
+	 * PostgreSQL ended the connection (25P03, a transaction idle past its timeout; 57P01, a terminated backend), which
+	 * Bun's reserved connection gives each later statement there. The store must get that error rather than a missing
+	 * receipt's: what it does with the connection follows from the error it gets.
+	 */
+	#unsent(join: SqlJoin, error: unknown, sentMs: number): boolean {
+		if (!(error instanceof Error)) return false;
+		// Bun keeps a server error's SQLSTATE in `errno`, where the store reads it.
+		const sqlstate = Reflect.get(error, "errno");
+		const ended =
+			Reflect.get(error, "code") === "ERR_POSTGRES_CONNECTION_CLOSED" ||
+			(Reflect.get(error, "severity") === "FATAL" && (sqlstate === "25P03" || sqlstate === "57P01"));
+		if (!ended || fs.existsSync(this.#receiptFile(join))) return false;
+		this.emit(
+			{
+				kind: "status",
+				name: "sql-unsent",
+				ok: false,
+				digest: join.sqlDigest,
+				detail: `${join.reservation}-${join.ordinal}`,
+				sentMs,
+			},
+			join.context,
+		);
+		return true;
+	}
+
+	#receiptFile(join: SqlJoin): string {
+		return path.join(this.input.processDir, "wire", `${join.reservation}-${join.ordinal}.jsonl`);
 	}
 
 	/** A statement's bound values as its join record keeps them: no bound text or bytes but the path, only their digests. */
@@ -1170,8 +1269,8 @@ export class ReplayObserver {
 	 * Gives a new session entry a fixed id from its kind (type and custom type) and its ordinal among this process's
 	 * entries of that kind, in place of the id its fields were drawn with from the sequential stream. The two ways of
 	 * a stop draw different numbers of other ids before an entry, so only this keeps their entries' ids equal. The
-	 * drawn id is referenced nowhere yet: the product builds it inside the entry's own object literal. An id the
-	 * session or the stored id filter holds, or one the stream minted, takes the next attempt.
+	 * transform fixes the id before any draft, reservation or record can refer to it. An id the session or the stored
+	 * id filter holds, or one the stream minted, takes the next attempt.
 	 */
 	entryId<T extends { id: string; type: string; customType?: string }>(
 		entry: T,
@@ -1186,8 +1285,30 @@ export class ReplayObserver {
 			const id = digest(`${this.input.fixedIdSeed}:${kind}:${ordinal}:${attempt}`).slice(0, 8);
 			if (taken.has(id) || held(id) || this.#minted.has(id) || this.#mintedSuffixes.has(id)) continue;
 			entry.id = this.mint(id);
+			if (this.input.way === "full" && entry.type === "compaction") this.#unrecordedCompactions.add(entry.id);
 			return entry;
 		}
+	}
+
+	// A batched write can become durable after the build started even when the manager recorded it before the
+	// snapshot. Keep the recording point separate so delayed durability cannot look like an interleaved append.
+	recorded(manager: Pick<ObservedManager, "getSessionId">, entry: SessionEntry): void {
+		if (entry.type === "compaction") {
+			this.#unrecordedCompactions.delete(entry.id);
+			const key = JSON.stringify([manager.getSessionId(), entry.id]);
+			const reserved = this.#attachedRecords.get(key);
+			if (reserved) {
+				this.#attachedRecords.delete(key);
+				this.#recordedRecords.set(key, reserved);
+			}
+		}
+		this.emit({
+			kind: "entry-recorded",
+			sessionId: manager.getSessionId(),
+			entryId: entry.id,
+			entryType: entry.type === "custom" ? entry.customType : entry.type,
+			operationName: this.context.getStore()?.operationName ?? "unknown",
+		});
 	}
 
 	committed(chunk: string, at: number): void {
@@ -1223,8 +1344,9 @@ export class ReplayObserver {
 	}
 
 	written(entry: SessionEntry, line: string): void {
-		if (this.#written.has(entry.id)) return;
-		this.#written.add(entry.id);
+		const identity = entry.type === "compaction" ? JSON.stringify([entry.resume?.sessionId, entry.id]) : entry.id;
+		if (this.#written.has(identity)) return;
+		this.#written.add(identity);
 		// A new entry must not reuse an id the resumed prefix holds; the fixed ids only skip what the id filter may hold.
 		if (this.#prefixStarts.has(entry.id))
 			this.emit({ kind: "status", name: "entry-id-collision", ok: false, digest: digest(entry.id) });
@@ -1284,14 +1406,16 @@ export class ReplayObserver {
 		});
 		fs.appendFileSync(this.input.writesFile, `${JSON.stringify({ file, stored, partLayoutFile })}\n`);
 		if (entry.type === "compaction" && this.#maintenance) {
-			const fullFold = this.#fullFoldRecordFile;
-			if (fullFold) fs.writeFileSync(fullFold, JSON.stringify(entry.resume ?? null), { mode: 0o600 });
-			const recordFile = fullFold ?? this.snapshot("compaction-record", entry.resume ?? null);
+			const key = JSON.stringify([entry.resume?.sessionId, entry.id]);
+			const reserved = this.#recordedRecords.get(key);
+			if (reserved) fs.writeFileSync(reserved.file, JSON.stringify(entry.resume ?? null), { mode: 0o600 });
+			const recordFile = reserved?.file ?? this.snapshot("compaction-record", entry.resume ?? null);
+			this.#recordedRecords.delete(key);
 			this.compaction("written", {
 				entryFile: file,
 				recordFile,
 				buildAt: entry.resume?.builtAt,
-				fullFoldRecordFile: fullFold,
+				fullFoldRecordFile: reserved?.file,
 			});
 		}
 	}
@@ -1408,7 +1532,8 @@ export class ReplayObserver {
 				requestKind === "bank-config" &&
 				operation !== undefined &&
 				operation === this.#probeOperation,
-			turnOwned: this.#turn,
+			turnOwned: this.turnOwnsRequest(),
+			startedBy: this.#skillDescription.getStore() === true ? ("skill-description" as const) : undefined,
 			client:
 				service === "hindsight" && this.#hindsightClient.getStore() === true
 					? ("real-hindsight" as const)
@@ -1416,6 +1541,7 @@ export class ReplayObserver {
 			method,
 			pathDigest: digest(target),
 			targetFile: this.raw("request-target", target),
+			dispatched: service === "model" ? this.#modelCaller.getStore() : undefined,
 		};
 		this.emit({ ...fields, point: "sent", connectionOpened: opened(true) });
 		return {
@@ -1500,9 +1626,13 @@ export class ReplayObserver {
 		this.#phase = "turn";
 	}
 
-	/** Whether the run's turn has begun: a model request from then on is the turn's, not a startup one-shot's. */
-	get turnStarted(): boolean {
-		return this.#turn;
+	/**
+	 * Whether a request sent now is the turn's: the turn has begun and the request is not one the skill-description
+	 * compressor sends in the background. The compressor's work outlives the open by its own awaits (a compression
+	 * slot, the credential, the pause gate), so it can reach the stand-in after the turn began.
+	 */
+	turnOwnsRequest(): boolean {
+		return this.#turn && this.#skillDescription.getStore() !== true;
 	}
 
 	/**
@@ -1635,54 +1765,97 @@ export class ReplayObserver {
 		this.#unansweredMismatches.clear();
 	}
 
-	candidate(
-		record: ResumeRecord,
-		source: { holdsEveryEntry?: boolean; entries: readonly SessionEntry[] },
-		base: unknown,
-	): ResumeRecord {
+	*candidate(record: ResumeRecord, source: CandidateSource, base: unknown): Generator<void, ResumeRecord, undefined> {
 		if (this.input.way !== "full" || source.holdsEveryEntry === false || base !== undefined) {
 			this.emit({ kind: "operation", point: "end", name: "buildResumeRecordCandidate" });
-			if (this.#candidateOperation) this.context.enterWith(this.#candidateOperation);
 			return record;
 		}
+		yield* this.#fileCandidateSource(source);
 		// The record this build produced, as the compaction entry stores it: the writer adds the memory transcript's
 		// proofs after the build, so this reserved file is filled from the entry when it is written (`written`).
 		const recordFile = path.join(this.input.processDir, "snapshots", `${++this.#nextSnapshot}-full-fold-record.json`);
-		this.#fullFoldRecordFile = recordFile;
-		const sourceFile = path.join(
-			this.input.processDir,
-			"snapshots",
-			`${++this.#nextSnapshot}-full-fold-source.jsonl`,
-		);
-		const fd = fs.openSync(sourceFile, "w", 0o600);
-		const hash = new Bun.CryptoHasher("sha256");
-		try {
-			for (const entry of source.entries) {
-				const line = `${JSON.stringify(entry)}\n`;
-				fs.writeSync(fd, line);
-				hash.update(line);
-			}
-		} finally {
-			fs.closeSync(fd);
-		}
+		if (source.sessionId !== record.sessionId || !source.compaction)
+			throw new Error("replay-candidate-compaction-identity-missing");
+		const key = JSON.stringify([source.sessionId, source.compaction.id]);
+		fs.writeFileSync(recordFile, "null", { mode: 0o600 });
+		const reserved = { file: recordFile, key, source, record };
+		this.#reservedRecords.set(key, reserved);
+		const buildOperation = this.context.getStore()?.operation;
+		this.#candidateRecords.set(record, reserved);
+		const filed = this.#filedCandidateSources.get(source);
+		if (!filed) throw new Error("replay-full-fold-source-unfiled");
 		const snapshotFile = this.snapshot("full-fold-proof", {
 			recordFile,
+			sessionId: source.sessionId,
+			compactionId: source.compaction.id,
+			buildOperation,
+			sourceCutEntryId: record.cutEntryId,
 			buildAt: record.builtAt,
 			holdsEveryEntry: true,
 			baseRecordId: null,
-			inputEntryCount: source.entries.length,
-			sourceFile,
-			sourceSha256: hash.digest("hex"),
+			inputEntryCount: filed.inputEntryCount,
+			sourceFile: filed.sourceFile,
+			sourceSha256: filed.sourceSha256,
 		});
 		this.emit({
 			kind: "operation",
 			point: "end",
 			name: "buildResumeRecordCandidate",
 			reason: "full-fold",
+			sessionId: source.sessionId,
+			compactionId: source.compaction.id,
 			snapshotFile,
 		});
-		if (this.#candidateOperation) this.context.enterWith(this.#candidateOperation);
 		return record;
+	}
+
+	prepareCandidateRecord(compaction: { id?: string; resume?: ResumeRecord }, record: ResumeRecord): void {
+		if (!compaction.resume) throw new Error("replay-candidate-prepared-record-missing");
+		this.#preparedCandidates.set(compaction.resume, {
+			original: record,
+			reserved: this.#candidateRecords.get(record),
+		});
+		if (typeof compaction.id === "string") this.attachCandidateRecord({ id: compaction.id }, record);
+	}
+
+	attachPreparedCandidateRecord(compaction: { id: string }, record: ResumeRecord): void {
+		const prepared = this.#preparedCandidates.get(record);
+		if (!prepared) throw new Error("replay-candidate-preparation-missing");
+		if (prepared.reserved && this.#candidateRecords.get(prepared.original) !== prepared.reserved)
+			throw new Error("replay-candidate-preparation-identity-mismatch");
+		this.attachCandidateRecord(compaction, prepared.original);
+		this.#preparedCandidates.delete(record);
+	}
+
+	attachCandidateRecord(compaction: { id: string }, record: ResumeRecord): void {
+		const reserved = this.#candidateRecords.get(record);
+		if (!reserved) return;
+		const key = JSON.stringify([record.sessionId, compaction.id]);
+		if (
+			key !== reserved.key ||
+			reserved.record !== record ||
+			reserved.source.compaction?.id !== compaction.id ||
+			this.#reservedRecords.get(key) !== reserved
+		)
+			throw new Error("replay-candidate-compaction-identity-mismatch");
+		this.#reservedRecords.delete(key);
+		this.#attachedRecords.set(key, reserved);
+	}
+
+	finishCandidateRecords(): void {
+		for (const reserved of [
+			...this.#reservedRecords.values(),
+			...this.#attachedRecords.values(),
+			...this.#recordedRecords.values(),
+		])
+			fs.writeFileSync(reserved.file, "null", { mode: 0o600 });
+		this.#reservedRecords.clear();
+		this.#attachedRecords.clear();
+		this.#recordedRecords.clear();
+		if ((this.#entryKinds.get('["compaction",null]') ?? 0) > 1)
+			for (const id of this.#unrecordedCompactions)
+				this.emit({ kind: "status", name: "compaction-attempt-unrecorded", ok: false, detail: id });
+		this.#unrecordedCompactions.clear();
 	}
 
 	raw(name: string, value: string | Uint8Array): string {
@@ -1720,6 +1893,23 @@ export class ReplayObserver {
 
 	discoveryProvider(): string | undefined {
 		return this.#discoveryProvider.getStore();
+	}
+
+	/**
+	 * Runs the head's transport dispatch of one model request under the model it dispatches for, so the request the
+	 * stand-in receives names its caller: every routed provider sends to the same address.
+	 */
+	modelCall<T>(model: { provider: string; id: string; api: string }, run: () => T): T {
+		return this.#modelCaller.run({ provider: model.provider, model: model.id, api: model.api }, run);
+	}
+
+	modelCaller(): ReplayModelCaller | undefined {
+		return this.#modelCaller.getStore();
+	}
+
+	/** Runs the skill-description compressor's request, so the requests it makes count as background ones. */
+	skillDescriptionRequest<T>(run: () => T): T {
+		return this.#skillDescription.run(true, run);
 	}
 
 	purpose(purpose: ReplayOperationSnapshot["purpose"]): void {
@@ -1763,20 +1953,128 @@ export class ReplayObserver {
 		this.#parameterNames.set(sql, names);
 	}
 
-	candidateBegin(_source: unknown): void {
+	// Filing stays under the product's snapshot/change watch. A later pre-cut mutation supersedes the attempt;
+	// no mutable entry is revisited after the product accepts the record.
+	*#fileCandidateSource(source: CandidateSource): Generator<void, void, undefined> {
+		const entries = source.entries;
+		if (!entries) return;
+		const sourceFile = path.join(
+			this.input.processDir,
+			"snapshots",
+			`${++this.#nextSnapshot}-full-fold-source.jsonl`,
+		);
+		fs.mkdirSync(path.dirname(sourceFile), { recursive: true, mode: 0o700 });
 		const parent = this.context.getStore();
-		this.#candidateOperation = parent;
-		this.context.enterWith({
+		const context: Context = {
 			...parent,
 			operation: ++this.#nextOperation,
 			parentOperation: parentOf(parent),
 			phase: parent?.phase ?? "compaction",
-		});
-		this.emit({ kind: "operation", point: "begin", name: "buildResumeRecordCandidate" });
+		};
+		const started = performance.now();
+		let activeMs = 0;
+		const count = entries.length;
+		const hash = new Bun.CryptoHasher("sha256");
+		this.emit({ kind: "operation", point: "begin", name: "replay.full-fold-evidence" }, context);
+		fs.writeFileSync(sourceFile, "", { mode: 0o600 });
+		for (let index = 0; index < count; index++) {
+			const activeAt = performance.now();
+			const line = `${JSON.stringify(entries[index])}\n`;
+			fs.appendFileSync(sourceFile, line, { mode: 0o600 });
+			hash.update(line);
+			activeMs += performance.now() - activeAt;
+			yield;
+		}
+		const filed = {
+			sourceFile,
+			sourceSha256: hash.digest("hex"),
+			inputEntryCount: count,
+			wallMs: performance.now() - started,
+			activeMs,
+		};
+		this.#filedCandidateSources.set(source, filed);
+		this.emit(
+			{
+				kind: "operation",
+				point: "end",
+				name: "replay.full-fold-evidence",
+				snapshotFile: this.snapshot("full-fold-evidence", { state: null, ...filed }),
+			},
+			context,
+		);
 	}
 
-	consumeSql(join: SqlJoin, sql: string, values: readonly unknown[], rows: SqlSessionStorageResult | undefined): void {
-		const receiptFile = path.join(this.input.processDir, "wire", `${join.reservation}-${join.ordinal}.jsonl`);
+	/**
+	 * Runs a resume record's build, `source`'s, as its steps come, each under the build's own operation. The full way's
+	 * manager runs the steps across turns of the event loop, and other operations run between them: entering the
+	 * build's context for good would leave the caller's continuation, and its writes, under the build. A build that
+	 * starts again from every entry within its own steps is still this one. A refusal of the history type ends the
+	 * operation with its error; any other throw leaves the record out, which fails no way, so it ends nothing.
+	 */
+	*candidateSteps<T>(source: CandidateSource, steps: Generator<void, T, undefined>): Generator<void, T, undefined> {
+		if (this.#candidateSources.has(source)) return yield* steps;
+		const parent = this.context.getStore();
+		const context: Context = {
+			...parent,
+			operation: ++this.#nextOperation,
+			parentOperation: parentOf(parent),
+			phase: parent?.phase ?? "compaction",
+		};
+		this.#candidateSources.add(source);
+		// A rebuild supersedes only the previous attempt for this compaction. Other compactions can already be
+		// attached but still waiting for a batched store's durable write.
+		const key = source.compaction && JSON.stringify([source.sessionId, source.compaction.id]);
+		const superseded = key ? this.#reservedRecords.get(key) : undefined;
+		if (superseded) {
+			fs.writeFileSync(superseded.file, "null", { mode: 0o600 });
+			this.#reservedRecords.delete(key!);
+		}
+		this.emit(
+			{
+				kind: "operation",
+				point: "begin",
+				name: "buildResumeRecordCandidate",
+				sessionId: source.sessionId,
+				compactionId: source.compaction?.id,
+				firstKeptEntryId: source.compaction?.firstKeptEntryId,
+			},
+			context,
+		);
+		try {
+			for (;;) {
+				const step = this.context.run(context, () => steps.next());
+				if (step.done) return step.value;
+				yield;
+			}
+		} catch (error) {
+			this.thrown(error, "observer-boundary");
+			const errorId = this.cause(error);
+			if (errorId !== undefined)
+				this.emit(
+					{
+						kind: "operation",
+						point: "error",
+						name: "buildResumeRecordCandidate",
+						reducer: context.reducer,
+						errorId,
+					},
+					context,
+				);
+			throw error;
+		} finally {
+			this.#candidateSources.delete(source);
+			this.#filedCandidateSources.delete(source);
+		}
+	}
+
+	consumeSql(
+		join: SqlJoin,
+		sql: string,
+		values: readonly unknown[],
+		rows: SqlSessionStorageResult | undefined,
+		sentMs: number,
+	): void {
+		const receiptFile = this.#receiptFile(join);
 		if (!fs.existsSync(receiptFile)) throw new Error("replay-wire-receipt-missing");
 		const receipts = fs
 			.readFileSync(receiptFile, "utf8")
@@ -1825,6 +2123,7 @@ export class ReplayObserver {
 		let cursor = bounds.offset ?? 0;
 		let rowIndex = 0;
 		const actualRows: unknown[] = rows && rows.length && rows.every(Array.isArray) ? rows.flat() : (rows ?? []);
+		const visible = [...this.#layout.parts, ...(this.#pendingParts.get(join.reservation) ?? [])];
 		for (const receipt of receipts) {
 			const decoded = new Map((receipt.fields ?? []).map(field => [field.name, field]));
 			const pathValue = decoded.get("path")?.value;
@@ -1847,6 +2146,7 @@ export class ReplayObserver {
 				path: file,
 				row: receipt.row,
 				bounds,
+				...(receipt.point === "statement" && { sentMs }),
 			};
 			// A blob's content lies in no transcript range: its row is posted by the content's digest and bytes alone.
 			if (kind === "readBlobs") {
@@ -1867,7 +2167,7 @@ export class ReplayObserver {
 				if (receipt.point === "row") rowIndex++;
 				continue;
 			}
-			const rangeParts = this.#layout.parts
+			const rangeParts = visible
 				.filter(
 					part =>
 						part.path === file &&
@@ -1885,7 +2185,7 @@ export class ReplayObserver {
 					: (rangePart?.source ?? (kind === "readChunksStart" || rowKind === 0 ? "session-content" : "part"));
 			const physical =
 				rangePart ??
-				this.#layout.parts.find(
+				visible.find(
 					part => part.path === file && part.source === source && (start === undefined || part.start === start),
 				);
 			const payloads: {
@@ -1944,12 +2244,9 @@ export class ReplayObserver {
 					source: "part" as const,
 				};
 				if (part.bytes === 0) return;
-				const previous = this.#layout.parts.find(
-					item => item.path === part.path && item.start === part.start && item.source === "part",
-				);
-				if (previous && (previous.bytes !== part.bytes || previous.digest !== part.digest))
-					throw new Error("replay-committed-part-rewritten");
-				if (!previous) this.#layout.parts.push(part);
+				const appended = this.#pendingParts.get(join.reservation);
+				if (appended) appended.push(part);
+				else this.#pendingParts.set(join.reservation, [part]);
 			};
 			if (landed !== undefined)
 				for (let index = 0; bindings[`o${index}`] !== undefined; index++) {

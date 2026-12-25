@@ -5,12 +5,13 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
 import { isHindsightAppendEntryData, persistAppendClaim } from "../../../src/hindsight/append-entry";
 import { HindsightApi } from "../../../src/hindsight/client";
 import { loadHindsightConfig } from "../../../src/hindsight/config";
+import * as memoryTranscript from "../../../src/hindsight/memory-transcript";
 import { HindsightSessionState } from "../../../src/hindsight/state";
 import { toCodes } from "../../../src/hindsight/retain-entry";
 import { AgentSession } from "../../../src/session/agent-session";
@@ -19,9 +20,9 @@ import { registerCarryRule } from "../../../src/session/cold-entry-policy";
 import { coreSessionReducers } from "../../../src/session/core-reducers";
 import { applyEntryPatches } from "../../../src/session/entry-patches";
 import { RESUME_RECORD_MAX_BYTES } from "../../../src/session/resume-record";
-import type { CompactionEntry, SessionEntry, SessionHeader } from "../../../src/session/session-entries";
+import type { CompactionEntry, ResumeRecord, SessionEntry, SessionHeader } from "../../../src/session/session-entries";
 import { SessionManager } from "../../../src/session/session-manager";
-import type { AnySessionReducer } from "../../../src/session/session-reducers";
+import { type AnySessionReducer, encodeReducerState } from "../../../src/session/session-reducers";
 import { FileSessionStorage } from "../../../src/session/session-storage";
 import { applyToolResultPrunes } from "../../../src/session/tool-result-prunes";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
@@ -34,9 +35,20 @@ import {
 } from "./build-writer";
 import { assertUnderRunDir, guardNetwork, guardRss, loadPlugins, maxRssMiB, netViolations, PLUGINS } from "./common";
 import { replayDiagnose, replayErrorRecord } from "./services";
-import { heldReplayRecord, ReplayBuildStop, writeReplayBuildReceipt } from "./control-evidence";
+import {
+	heldReplayRecord,
+	ReplayBuildStop,
+	type ReplayReadLimit,
+	type ReplayReadLimitDrop,
+	readWorkCopy,
+	writeReplayBuildReceipt,
+} from "./control-evidence";
 import type { ReplayLine, ReplayManifest, ReplayRole, ReplayStop } from "./contracts";
+import { type ReplayWritersGate, replayControl, replayWritersGate } from "./controls";
 import { replayDiscoveryOverlay } from "./discovery-overlay";
+import { assertReplayModelsRouted, checkReplayModels } from "./models-routing";
+import { headResolution } from "./models-routing-fixture";
+import { REPLAY_MODEL_BASE_URL, REPLAY_MODEL_STANDIN_AUTH } from "./network-guard";
 import { ReplayPositionOracle, replayCodeUnits, replayScopeRecord } from "./position-oracle";
 import { scanReplayFile, validateReplayPrefix } from "./prefix-storage";
 import { replayEligibility, type ReplayMutation, selectReplayStops } from "./stop-selection";
@@ -53,6 +65,8 @@ export interface ReplayBuildInput {
 	roleSettingsFile: string;
 	role: ReplayRole;
 	modelsBySelector: Record<string, Model>;
+	/** The recorded models.yml declaration routed to the model stand-in (models-routing.ts), which each child gets. */
+	modelsConfigFile: string;
 	recallAnswerFile: string;
 	markerApprovalDigest?: string;
 }
@@ -118,23 +132,41 @@ export function countExactRefusals(
 	return restores;
 }
 
+/** The memory transcript's warning where it writes a compaction without a record because its ranges pass one read. */
+const READ_LIMIT_WARNING = "Compaction written without its resume record: memory ranges exceed the physical read limit";
+
 /**
- * Records each `logger.warn` the build makes into `file`, under the stop `k()` names, and its message's digest into
- * `digests`. A warning's message and context can quote session data (Hindsight's contexts carry the error's text), so
- * `file` holds its name, code and digest, and its message and context only under OMP_TEST_REPLAY_DIAGNOSE=1. Returns
- * the spy's restore.
+ * Records each `logger.warn` the build makes into `file`, under the compaction `k()` names, and its message's digest
+ * into `digests`. A warning's message and context can quote session data (Hindsight's contexts carry the error's text),
+ * so `file` holds its name, code and digest, and its message and context only under OMP_TEST_REPLAY_DIAGNOSE=1. Of the
+ * memory transcript's read-limit warning it also keeps the context's bytes and limit, numbers only, in `file` and in
+ * `readLimits` by `k()`, which the build's gate takes (control-evidence.ts `heldReplayRecord`). Returns the spy's
+ * restore.
  */
-export function recordReplayBuildWarnings(file: string, k: () => number, digests: string[]): () => void {
+export function recordReplayBuildWarnings(
+	file: string,
+	k: () => number,
+	digests: string[],
+	readLimits: Map<number, ReplayReadLimit>,
+): () => void {
 	const diagnose = replayDiagnose();
 	fs.writeFileSync(file, "", { mode: 0o600 });
 	const warning = spyOn(logger, "warn").mockImplementation((message: string, context?: unknown) => {
 		const record = replayErrorRecord(message, false);
 		digests.push(record.messageDigest);
+		const readLimit =
+			message === READ_LIMIT_WARNING &&
+			isRecord(context) &&
+			typeof context.bytes === "number" &&
+			typeof context.limit === "number"
+				? { bytes: context.bytes, limit: context.limit }
+				: undefined;
+		if (readLimit) readLimits.set(k(), readLimit);
 		const detail = diagnose && {
 			message,
 			context: context === undefined ? null : (stringifyDeepJson(context) ?? String(context)),
 		};
-		fs.appendFileSync(file, `${JSON.stringify({ k: k(), ...record, ...detail })}\n`);
+		fs.appendFileSync(file, `${JSON.stringify({ k: k(), ...record, ...(readLimit && { readLimit }), ...detail })}\n`);
 	});
 	return () => warning.mockRestore();
 }
@@ -153,10 +185,19 @@ export function replayResumeClock(
 		? { resumeAt: cooldownEnd + 1000, cooldownMovedFrom: minute }
 		: { resumeAt: minute, cooldownMovedFrom: null };
 }
-export async function buildReplayManifest(input: ReplayBuildInput): Promise<ReplayManifest> {
+/**
+ * Builds `input`'s working copy and its manifest, gating each compaction's record (control-evidence.ts
+ * `heldReplayRecord`), and pushes into `readLimitDrops` each compaction a fork-commit control's build carries past for
+ * the memory transcript's read limit.
+ */
+export async function buildReplayManifest(
+	input: ReplayBuildInput,
+	readLimitDrops: ReplayReadLimitDrop[] = [],
+): Promise<ReplayManifest> {
 	const purpose = input.purpose ?? "acceptance";
 	if (purpose === "acceptance" && process.env.OMP_TEST_REPLAY_SYNTHETIC === "1")
 		throw new Error("Acceptance replay refuses synthetic carry rules");
+	const control = replayControl(process.env.OMP_TEST_REPLAY_CONTROL);
 	for (const file of [
 		input.source,
 		input.work,
@@ -165,6 +206,7 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 		input.settingsFile,
 		input.roleSettingsFile,
 		input.recallAnswerFile,
+		input.modelsConfigFile,
 	]) {
 		const relative = path.relative(path.resolve(input.runDir), path.resolve(file));
 		if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
@@ -197,6 +239,8 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 	const recallAnswer = await Bun.file(input.recallAnswerFile).text();
 	if (!recallAnswer) throw new Error("Replay recall answer must not be empty");
 	const recallAnswerDigest = new Bun.CryptoHasher("sha256").update(recallAnswer).digest("hex");
+	const modelsConfig = await Bun.file(input.modelsConfigFile).bytes();
+	const modelsConfigDigest = new Bun.CryptoHasher("sha256").update(modelsConfig).digest("hex");
 	const first = scanReplayFile(input.source);
 	let prefixBytes = 0;
 	let header: SessionHeader | undefined;
@@ -220,6 +264,7 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 		throw new Error("Replay source header became unavailable");
 	await Bun.write(input.work, prefix);
 	const plugins = await loadPlugins(input.cwd);
+	assertReplayModelsRouted(Bun.YAML.parse(new TextDecoder().decode(modelsConfig)), plugins.customApis);
 	const manager = await SessionManager.open(
 		input.work,
 		path.join(input.agentDir, "sessions"),
@@ -233,16 +278,19 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 	const byId = new Map<string, SessionEntry>();
 	const physicalById = new Map<string, ReplayLine>();
 	const stops: ReplayStop[] = [];
+	// Each selector a model change or a stop names, with its descriptor: the routed models.yml must resolve to each.
+	const namedModels = new Map<string, Model>();
 	const mutations: ReplayMutation[] = [];
 	const unresolvedMutations = new Map<string, { mutation: ReplayMutation; index: number }[]>();
 	const forwardMutations = new Map<string, SessionEntry[]>();
 	const users: number[] = [];
 	const exactRefusals: Record<string, number> = {};
 	const restores: (() => void)[] = [];
+	// The compactions the build has gated, held or carried past: a carried one makes no stop but takes its number.
+	let compactions = 0;
 	let building = 0;
 	let activeModel: Model | undefined;
 	let cooldownEnd = 0;
-	let answersLine: ReplayLine | null = null;
 	let markerBytes = 0;
 	let largestMarkerBytes = 0;
 	let state: HindsightSessionState | undefined;
@@ -250,11 +298,13 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 	let auth: AuthStorage | undefined;
 	let recordedMarker: SessionEntry | undefined;
 	const warningDigests: string[] = [];
+	const readLimits = new Map<number, ReplayReadLimit>();
 	restores.push(
 		recordReplayBuildWarnings(
 			path.join(input.runDir, "build-warnings.jsonl"),
-			() => stops.length + 1,
+			() => compactions + 1,
 			warningDigests,
+			readLimits,
 		),
 	);
 	restores.push(
@@ -297,6 +347,7 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 			if (recorded.type === "model_change") {
 				const model = input.modelsBySelector[recorded.model];
 				if (!model) throw new Error(`Replay lacks recorded model capabilities at entry ${physical.line.index}`);
+				namedModels.set(recorded.model, model);
 				activeModel = model;
 			}
 			if (!activeModel && recorded.type === "message" && recorded.message.role === "assistant")
@@ -317,7 +368,7 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 			const started = performance.now();
 			const refusalBefore = Object.values(exactRefusals).reduce((sum, count) => sum + count, 0);
 			if (recorded.type === "compaction") {
-				building = stops.length + 1;
+				building = compactions + 1;
 				setReplayBuildFields(manager, recorded);
 				manager.appendCompaction(
 					recorded.summary,
@@ -416,12 +467,6 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 			oracle.step(written, line);
 			if (
 				written.type === "custom" &&
-				written.customType === "envoy-answers-sent" &&
-				Reflect.get(Object(written.data), "snapshot") !== undefined
-			)
-				answersLine = line;
-			if (
-				written.type === "custom" &&
 				(written.customType === "hindsight_append" || written.customType === "hindsight_append_pending")
 			) {
 				markerBytes += line.bytes;
@@ -472,7 +517,14 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 						warningDigests: warningDigests.splice(0),
 					}),
 				);
-				const record = heldReplayRecord(building, written, refusals);
+				const held = heldReplayRecord(building, written, refusals, control, readLimits.get(building));
+				if ("limit" in held) {
+					readLimitDrops.push(held);
+					compactions = building;
+					building = 0;
+					continue;
+				}
+				const record = held;
 				const branch = written.parentId === null ? [] : manager.getBranch(written.parentId);
 				const through = written.providerReplayThroughEntryId
 					? branch.findIndex(entry => entry.id === written.providerReplayThroughEntryId)
@@ -491,6 +543,7 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 				const selector = `${served.message.provider}/${served.message.model}`;
 				const model = input.modelsBySelector[selector];
 				if (!model) throw new ReplayStopModelError(building, selector);
+				namedModels.set(selector, model);
 				const replayThrough = through === -1 ? null : physicalById.get(written.providerReplayThroughEntryId!);
 				if (replayThrough === undefined)
 					throw new Error(`Replay compaction ${building} lacks its recorded replay-through entry`);
@@ -528,7 +581,6 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 					walk: eligibility.walk,
 					position: oracle.snapshot(scope),
 					cards,
-					answersLine,
 					comparison: false,
 					selectionReasons: [],
 					model,
@@ -543,10 +595,18 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 					idSetBytes: jsonBytes(record.ids),
 					cardTimesBytes: jsonBytes(record.reducers.states["pi-envoy.card-times"]),
 				});
+				compactions = building;
 				building = 0;
 				guardRss("replay record reconstruction");
 			}
 		}
+		await checkReplayModels({
+			bytes: modelsConfig,
+			dir: fs.mkdtempSync(path.join(input.runDir, "models-check-")),
+			settingsFile: input.settingsFile,
+			roleSettingsFile: input.roleSettingsFile,
+			models: namedModels,
+		});
 		const chosen =
 			purpose === "smoke"
 				? stops.map(stop => ({
@@ -557,10 +617,7 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 				: selectReplayStops(stops, users);
 		if (purpose === "smoke" && chosen.filter(stop => stop.comparison).length !== 1)
 			throw new Error("Replay smoke requires exactly one eligible comparison stop");
-		const workHash = new Bun.CryptoHasher("sha256");
-		for (const physical of scanReplayFile(input.work)) workHash.update(physical.raw);
-		const sha256 = workHash.digest("hex");
-		const bytes = fs.statSync(input.work).size;
+		const { sha256, bytes } = readWorkCopy(input.work, { checkLines: true });
 		const linesFile = `${input.work}.lines.jsonl`;
 		await Bun.write(linesFile, lines.map(line => JSON.stringify(line)).join("\n") + "\n");
 		const manifest: ReplayManifest = {
@@ -579,6 +636,8 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 			pluginEntries: [...PLUGINS],
 			recallAnswerFile: input.recallAnswerFile,
 			recallAnswerDigest,
+			modelsConfigFile: input.modelsConfigFile,
+			modelsConfigDigest,
 			stops: chosen,
 			comparisonStops: chosen.filter(stop => stop.comparison).map(stop => stop.k),
 			userEntryIndexes: users,
@@ -621,15 +680,21 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 }
 
 /**
- * Builds `input`'s working copy and writes the build's receipt (control-evidence.ts), whether the build finished or
+ * Builds `input`'s working copy and writes the build's receipt (control-evidence.ts) with what the writers gate came to
+ * (`writersGate`) and the compactions the build carried past for their read limit, whether the build finished or
  * stopped, so a control's left-out records come from the build that left them out. A stop's message can quote session
  * data: build-error.txt holds its name, code and digest, and its text only under OMP_TEST_REPLAY_DIAGNOSE=1; the error
  * thrown carries the digest.
  */
-export async function buildReplayWorkingCopy(input: ReplayBuildInput, legionRoot: string): Promise<ReplayManifest> {
+export async function buildReplayWorkingCopy(
+	input: ReplayBuildInput,
+	legionRoot: string,
+	writersGate: ReplayWritersGate,
+): Promise<ReplayManifest> {
 	let outcome: { manifest: ReplayManifest } | { error: unknown };
+	const readLimitDrops: ReplayReadLimitDrop[] = [];
 	try {
-		outcome = { manifest: await buildReplayManifest(input) };
+		outcome = { manifest: await buildReplayManifest(input, readLimitDrops) };
 	} catch (error) {
 		outcome = { error };
 		fs.writeFileSync(
@@ -643,6 +708,8 @@ export async function buildReplayWorkingCopy(input: ReplayBuildInput, legionRoot
 		source: input.expected,
 		work: input.work,
 		legionRoot,
+		writersGate,
+		readLimitDrops,
 		outcome,
 	});
 	if ("error" in outcome)
@@ -656,6 +723,11 @@ const EXPORT = process.env.OMP_TEST_REPLAY_FILE;
 it.skipIf(!EXPORT)(
 	"builds the working copy",
 	async () => {
+		// run.sh hands on what the writers' own test came to before this build (controls.ts `replayWritersGate`).
+		const writersGate = replayWritersGate(
+			replayControl(process.env.OMP_TEST_REPLAY_CONTROL),
+			process.env.OMP_TEST_REPLAY_WRITERS_GATE,
+		);
 		guardNetwork();
 		const file = process.env.OMP_TEST_REPLAY_INPUT;
 		if (!file) throw new Error("OMP_TEST_REPLAY_INPUT must name the external recorded replay inputs");
@@ -689,7 +761,7 @@ it.skipIf(!EXPORT)(
 			throw new Error("Replay requires recorded append memory settings, every turn with no overlap");
 		const legionRoot = process.env.OMP_TEST_REPLAY_LEGION_ROOT;
 		if (!legionRoot) throw new Error("OMP_TEST_REPLAY_LEGION_ROOT must name the plugins' Legion tree");
-		await buildReplayWorkingCopy(input, legionRoot);
+		await buildReplayWorkingCopy(input, legionRoot, writersGate);
 		if (netViolations.length > 0) throw new Error(`Replay build refused ${netViolations.length} network operations`);
 	},
 	2_900_000,
@@ -972,7 +1044,7 @@ const SYNTHETIC_SCOPE = JSON.stringify(["hindsight", "http://bank.invalid", "syn
 /** A custom entry type whose `all` carry rule keeps every copy in force, so 270 KB of it passes the record's cap. */
 const OVER_CAP_TYPE = "replay-build.over-cap";
 
-it("stops the build at a record left out for its size and names its cause in the build's receipt", async () => {
+it("stops the build at a record left out for its size and names its cause in the build's receipt, also on a cut copy", async () => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-left-out-"));
 	scratch.push(directory);
 	resetSettingsForTest();
@@ -994,7 +1066,7 @@ it("stops the build at a record left out for its size and names its cause in the
 		if (compaction?.type !== "compaction") throw new Error("Writer persisted another entry kind");
 		let stopped: unknown;
 		try {
-			heldReplayRecord(1, compaction, 0);
+			heldReplayRecord(1, compaction, 0, "");
 		} catch (error) {
 			stopped = error;
 		}
@@ -1007,20 +1079,44 @@ it("stops the build at a record left out for its size and names its cause in the
 			source: { bytes: 1, entries: 1, sha256: "0".repeat(64) },
 			work,
 			legionRoot: directory,
+			writersGate: "passed",
+			readLimitDrops: [{ k: 3, bytes: 17, limit: 16 }],
 			outcome: { error: stopped },
 		});
 		expect(receipt).toMatchObject({
+			writersGate: "passed",
 			failure: "record-left-out-copies",
 			manifestDigest: null,
 			work: { bytes: bytes.length, sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") },
-			records: { compactions: 1, records: 0, leftOut: { copies: 1 }, firstLeftOut: 1 },
+			records: { compactions: 1, records: 0, unmarked: [], leftOut: { copies: 1 }, firstLeftOut: 1 },
+			readLimitDrops: [{ k: 3, bytes: 17, limit: 16 }],
 		});
 		expect(await Bun.file(path.join(directory, "build-receipt.json")).json()).toEqual(receipt);
+		// A failed append whose rollbacks also failed leaves its partial line; the receipt still reads the copy.
+		const cut = Buffer.concat([bytes, Buffer.from('{"type":"message","id":"cut')]);
+		await Bun.write(work, cut);
+		expect(
+			await writeReplayBuildReceipt({
+				runDir: directory,
+				source: { bytes: 1, entries: 1, sha256: "0".repeat(64) },
+				work,
+				legionRoot: directory,
+				writersGate: "skipped",
+				readLimitDrops: [],
+				outcome: { error: stopped },
+			}),
+		).toMatchObject({
+			writersGate: "skipped",
+			failure: "record-left-out-copies",
+			work: { bytes: cut.length, sha256: new Bun.CryptoHasher("sha256").update(cut).digest("hex") },
+			records: { compactions: 1, records: 0, leftOut: { copies: 1 }, firstLeftOut: 1 },
+			readLimitDrops: [],
+		});
 	} finally {
 		await manager.close();
 		resetSettingsForTest();
 	}
-});
+}, 60_000);
 
 it("writes the build's receipt when the build stops before its working copy, with the stop's digest only", async () => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-build-stop-"));
@@ -1042,21 +1138,26 @@ it("writes the build's receipt when the build stops before its working copy, wit
 		roleSettingsFile: path.join(directory, "role.json"),
 		role: { role: "implementer", issue: null, tree: null, project: "infra", controller: false },
 		modelsBySelector: {},
+		modelsConfigFile: path.join(directory, "models.yml"),
 		recallAnswerFile: path.join(directory, "recall.txt"),
 	} satisfies ReplayBuildInput;
-	await expect(buildReplayWorkingCopy(input, directory)).rejects.toThrow(/^Replay build failed: sha256=[0-9a-f]{64}$/);
+	await expect(buildReplayWorkingCopy(input, directory, "passed")).rejects.toThrow(
+		/^Replay build failed: sha256=[0-9a-f]{64}$/,
+	);
 	expect(await Bun.file(path.join(directory, "build-receipt.json")).json()).toMatchObject({
+		writersGate: "passed",
 		failure: "build-failed",
 		source: expected,
 		work: null,
 		records: null,
 		manifestDigest: null,
+		readLimitDrops: [],
 	});
 	// Without OMP_TEST_REPLAY_DIAGNOSE the stop's text stays out of the run directory: its name, code and digest only.
 	const recorded = await Bun.file(path.join(directory, "build-error.txt")).json();
 	expect(Object.keys(recorded).sort()).toEqual(["code", "messageDigest", "name"]);
 	expect(recorded.messageDigest).toMatch(/^[0-9a-f]{64}$/);
-});
+}, 60_000);
 
 // Hindsight's warnings carry the error's text in their context (`error: String(err)`), which can quote session data.
 it("keeps a build warning's name, code and digest, and its text and context only under the diagnose switch", () => {
@@ -1071,7 +1172,7 @@ it("keeps a build warning's name, code and digest, and its text and context only
 		if (diagnose === undefined) delete process.env.OMP_TEST_REPLAY_DIAGNOSE;
 		else process.env.OMP_TEST_REPLAY_DIAGNOSE = diagnose;
 		const digests: string[] = [];
-		const restore = recordReplayBuildWarnings(file, () => 2, digests);
+		const restore = recordReplayBuildWarnings(file, () => 2, digests, new Map());
 		try {
 			logger.warn(message, context);
 		} finally {
@@ -1098,6 +1199,60 @@ it("keeps a build warning's name, code and digest, and its text and context only
 	}
 });
 
+it("takes the memory transcript's read-limit warning at its compaction by its bytes and limit alone, without the diagnose switch", () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-read-limit-"));
+	scratch.push(directory);
+	const file = path.join(directory, "build-warnings.jsonl");
+	const piece = 9 * 1024 * 1024;
+	const state = {
+		...memoryTranscript.memoryTranscriptReducer.init(),
+		items: { a: { order: 0, digest: "a".repeat(64) }, b: { order: 1, digest: "b".repeat(64) } },
+	};
+	const record = {
+		cutEntryId: "recorded-cut-entry",
+		reducers: { digest: "d", states: { [memoryTranscript.memoryTranscriptReducer.id]: encodeReducerState(state) } },
+	} as unknown as ResumeRecord;
+	const lines: Record<string, { start: number; bytes: number }> = {
+		a: { start: 0, bytes: piece },
+		b: { start: piece, bytes: piece },
+		"recorded-cut-entry": { start: 2 * piece, bytes: 1 },
+	};
+	const readLimits = new Map<number, ReplayReadLimit>();
+	const previous = process.env.OMP_TEST_REPLAY_DIAGNOSE;
+	delete process.env.OMP_TEST_REPLAY_DIAGNOSE;
+	let k = 5;
+	const restore = recordReplayBuildWarnings(file, () => k, [], readLimits);
+	try {
+		expect(memoryTranscript.sealMemoryTranscriptRanges(record, id => lines[id], true)).toBeUndefined();
+		k = 6;
+		logger.warn("Compaction written without its resume record: a named memory line has no stored provenance", {
+			bytes: 2 * piece,
+			limit: 1,
+		});
+		logger.warn("Compaction written without its resume record: memory ranges exceed the physical read limit", {
+			bytes: String(2 * piece),
+			limit: 1,
+		});
+	} finally {
+		restore();
+		if (previous !== undefined) process.env.OMP_TEST_REPLAY_DIAGNOSE = previous;
+	}
+	const readLimit = { bytes: 2 * piece, limit: memoryTranscript.MEMORY_TRANSCRIPT_RANGE_LIMIT };
+	expect([...readLimits]).toEqual([[5, readLimit]]);
+	const recorded = fs.readFileSync(file, "utf8");
+	expect(recorded).not.toContain("recorded-cut-entry");
+	expect(
+		recorded
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line)),
+	).toEqual([
+		{ k: 5, name: "Error", code: null, messageDigest: expect.any(String), readLimit },
+		{ k: 6, name: "Error", code: null, messageDigest: expect.any(String) },
+		{ k: 6, name: "Error", code: null, messageDigest: expect.any(String) },
+	]);
+});
+
 it("counts exactness refusals only while a compaction is built, and stops the build at a refused record", () => {
 	const reducer = { id: "test.exact", exact: (state: unknown) => state === "exact" };
 	const refusals: Record<string, number> = {};
@@ -1113,7 +1268,7 @@ it("counts exactness refusals only while a compaction is built, and stops the bu
 		for (const restore of restores) restore();
 	}
 	const compaction = { type: "compaction", id: "c", resume: { ids: { count: 0, bits: "" } } } as CompactionEntry;
-	expect(() => heldReplayRecord(1, compaction, 1)).toThrow(
+	expect(() => heldReplayRecord(1, compaction, 1, "")).toThrow(
 		expect.objectContaining({ code: "record-exact-refusal", k: 1 }),
 	);
 });
@@ -1129,14 +1284,16 @@ it("opens a stop a minute after its compaction, or a second after a recorded coo
  * A 1.6 MB session with one compaction for an infra role. Its model change names `recorded` while `served` answers
  * the turn the compaction follows, as a fallback route does without writing a model change. Its one Hindsight claim
  * and marker come before the compaction, or after it, as a session's first marker can. With `overCapCopy`, a copy kept
- * in force (`OVER_CAP_TYPE`) before the cut takes the compaction's record past its cap.
+ * in force (`OVER_CAP_TYPE`) takes past its cap the record of the compaction whose cut it comes before: the first, or a
+ * second compaction after a second turn (`second`). Its models.yml routes both models' providers to the stand-in, and
+ * each model's descriptor is the head's resolution of that file.
  */
 async function syntheticBuildInput(
 	recorded: Model,
 	served: Model,
-	markerAfterCompaction = false,
-	overCapCopy = false,
+	options: { markerAfterCompaction?: boolean; overCapCopy?: "first" | "second" } = {},
 ): Promise<{ input: ReplayBuildInput; reply: string }> {
+	const { markerAfterCompaction = false, overCapCopy } = options;
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-build-"));
 	scratch.push(directory);
 	const cwd = path.join(directory, "legion");
@@ -1163,6 +1320,22 @@ async function syntheticBuildInput(
 	await Bun.write(settingsFile, JSON.stringify(settings));
 	await Bun.write(roleSettingsFile, "{}");
 	await Bun.write(recallAnswerFile, "Synthetic answer absent from the recorded fixture.");
+	const modelsConfigFile = path.join(directory, "models.yml");
+	const routed = {
+		providers: Object.fromEntries(
+			[recorded.provider, served.provider].map(provider => [
+				provider,
+				{ baseUrl: REPLAY_MODEL_BASE_URL, apiKey: REPLAY_MODEL_STANDIN_AUTH },
+			]),
+		),
+	};
+	await Bun.write(modelsConfigFile, Bun.YAML.stringify(routed));
+	const modelsBySelector: Record<string, Model> = {};
+	for (const model of [recorded, served]) {
+		const descriptor = headResolution(path.join(directory, `head-${model.provider}`), routed, model);
+		if (!descriptor) throw new Error("Synthetic routed fixture model is unresolved");
+		modelsBySelector[`${model.provider}/${model.id}`] = descriptor;
+	}
 	resetSettingsForTest();
 	await Settings.init({ cwd, agentDir, inMemory: true, overrides: settings });
 	const clock = Date.parse("2026-01-03T00:00:00.000Z");
@@ -1177,7 +1350,7 @@ async function syntheticBuildInput(
 		await manager.ensureOnDisk();
 		for (let index = 0; index < 4; index++)
 			manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
-		if (overCapCopy) manager.appendCustomEntry(OVER_CAP_TYPE, { body: "x".repeat(270_000) });
+		if (overCapCopy === "first") manager.appendCustomEntry(OVER_CAP_TYPE, { body: "x".repeat(270_000) });
 		const position = manager.appendMessage({
 			role: "user",
 			content: "Synthetic recorded question.",
@@ -1230,6 +1403,16 @@ async function syntheticBuildInput(
 		reply = manager.appendMessage(answer);
 		manager.appendCompaction("Synthetic summary.", undefined, kept, 100);
 		if (markerAfterCompaction) recordMarker();
+		if (overCapCopy === "second") {
+			manager.appendCustomEntry(OVER_CAP_TYPE, { body: "x".repeat(270_000) });
+			const keptAgain = manager.appendMessage({
+				role: "user",
+				content: "Synthetic second question.",
+				timestamp: clock,
+			});
+			manager.appendMessage({ ...answer });
+			manager.appendCompaction("Synthetic second summary.", undefined, keptAgain, 100);
+		}
 		await manager.flush();
 		source = manager.getSessionFile();
 	} finally {
@@ -1251,10 +1434,8 @@ async function syntheticBuildInput(
 			settingsFile,
 			roleSettingsFile,
 			role: { role: "implementer", issue: "REPLAY-1", tree: "REPLAY-1", project: "infra", controller: false },
-			modelsBySelector: {
-				[`${recorded.provider}/${recorded.id}`]: recorded,
-				[`${served.provider}/${served.id}`]: served,
-			},
+			modelsBySelector,
+			modelsConfigFile,
 			recallAnswerFile,
 		},
 	};
@@ -1294,10 +1475,11 @@ it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")
 		const servedSelector = `${served.provider}/${served.id}`;
 		try {
 			const { input, reply } = await syntheticBuildInput(recorded, served);
+			const descriptor = input.modelsBySelector[servedSelector];
 			const missing = await buildReplayManifest({
 				...input,
 				work: path.join(input.runDir, "missing.jsonl"),
-				modelsBySelector: { [recordedSelector]: recorded },
+				modelsBySelector: { [recordedSelector]: input.modelsBySelector[recordedSelector]! },
 			}).then(
 				() => undefined,
 				(error: unknown) => error,
@@ -1307,13 +1489,62 @@ it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")
 			const manifest = await buildReplayManifest(input);
 			const replyLine = [...scanReplayFile(input.source)].find(record => record.line.id === reply)!.line;
 			expect(manifest.stops).toHaveLength(1);
-			expect(manifest.stops[0]!.model).toBe(served);
+			expect(manifest.stops[0]!.model).toBe(descriptor);
 			expect(manifest.stops[0]!.modelSource).toEqual({
 				entryId: reply,
 				index: replyLine.index,
 				selector: servedSelector,
-				descriptorSha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(served)).digest("hex"),
+				descriptorSha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(descriptor)).digest("hex"),
 			});
+			const routed = await Bun.file(input.modelsConfigFile).bytes();
+			expect(manifest).toMatchObject({
+				modelsConfigFile: input.modelsConfigFile,
+				modelsConfigDigest: new Bun.CryptoHasher("sha256").update(routed).digest("hex"),
+			});
+		} finally {
+			setSystemTime();
+			resetSettingsForTest();
+		}
+	},
+	60_000,
+);
+
+it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")(
+	"refuses a models file with headers, and a served model the routed file resolves unlike its descriptor",
+	async () => {
+		const recorded = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const served = getBundledModel("openai", "gpt-4o-mini");
+		if (!recorded || !served) throw new Error("Synthetic routing fixture models are unavailable");
+		const servedSelector = `${served.provider}/${served.id}`;
+		try {
+			const { input } = await syntheticBuildInput(recorded, served);
+			const routed = Bun.YAML.parse(await Bun.file(input.modelsConfigFile).text()) as {
+				providers: Record<string, Record<string, unknown>>;
+			};
+			const headed = path.join(input.runDir, "headed-models.yml");
+			await Bun.write(
+				headed,
+				Bun.YAML.stringify({
+					providers: {
+						...routed.providers,
+						openai: { ...routed.providers.openai, headers: { "x-litellm-tags": "recorded" } },
+					},
+				}),
+			);
+			const refusal = (work: string, change: Partial<ReplayBuildInput>) =>
+				buildReplayManifest({ ...input, work: path.join(input.runDir, work), ...change }).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			expect(await refusal("headed.jsonl", { modelsConfigFile: headed })).toMatchObject({
+				code: "replay-models-headers",
+				at: "providers.openai.headers",
+			});
+			expect(
+				await refusal("bundled.jsonl", {
+					modelsBySelector: { ...input.modelsBySelector, [servedSelector]: served },
+				}),
+			).toMatchObject({ code: "replay-models-selector-mismatch", at: servedSelector });
 		} finally {
 			setSystemTime();
 			resetSettingsForTest();
@@ -1328,7 +1559,7 @@ it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Synthetic first-marker fixture model is unavailable");
 		try {
-			const { input } = await syntheticBuildInput(model, model, true);
+			const { input } = await syntheticBuildInput(model, model, { markerAfterCompaction: true });
 			const manifest = await buildReplayManifest(input);
 			expect(manifest.scope).toBe(SYNTHETIC_SCOPE);
 			expect(manifest.stops).toHaveLength(1);
@@ -1354,8 +1585,8 @@ it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")
 		if (!model) throw new Error("Synthetic left-out fixture model is unavailable");
 		try {
 			registerCarryRule(OVER_CAP_TYPE, "all");
-			const { input } = await syntheticBuildInput(model, model, false, true);
-			await expect(buildReplayWorkingCopy(input, input.runDir)).rejects.toThrow(
+			const { input } = await syntheticBuildInput(model, model, { overCapCopy: "first" });
+			await expect(buildReplayWorkingCopy(input, input.runDir, "passed")).rejects.toThrow(
 				/^Replay build failed: sha256=[0-9a-f]{64}$/,
 			);
 			expect(await Bun.file(path.join(input.runDir, "build-receipt.json")).json()).toMatchObject({
@@ -1370,4 +1601,73 @@ it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")
 		}
 	},
 	60_000,
+);
+
+it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")(
+	"carries a fork-commit control's build alone past a compaction written without a record for its read limit",
+	async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Synthetic read-limit fixture model is unavailable");
+		const readLimit = { bytes: 16_843_479, limit: 16_777_216 };
+		const previous = process.env.OMP_TEST_REPLAY_CONTROL;
+		/** The build under `control` whose first compaction's memory ranges pass the read limit. */
+		const build = async (control: string) => {
+			process.env.OMP_TEST_REPLAY_CONTROL = control;
+			const { input } = await syntheticBuildInput(model, model, { overCapCopy: "second" });
+			let cutEntryId = "";
+			const seal = spyOn(memoryTranscript, "sealMemoryTranscriptRanges").mockImplementationOnce(record => {
+				cutEntryId = record.cutEntryId;
+				logger.warn("Compaction written without its resume record: memory ranges exceed the physical read limit", {
+					...readLimit,
+					cutEntryId,
+				});
+				return undefined;
+			});
+			try {
+				await expect(buildReplayWorkingCopy(input, input.runDir, "passed")).rejects.toThrow(
+					/^Replay build failed: sha256=[0-9a-f]{64}$/,
+				);
+			} finally {
+				seal.mockRestore();
+			}
+			const warnings = fs.readFileSync(path.join(input.runDir, "build-warnings.jsonl"), "utf8");
+			expect(cutEntryId).not.toBe("");
+			expect(warnings).not.toContain(cutEntryId);
+			const logged: { k: number; readLimit?: unknown }[] = warnings
+				.trim()
+				.split("\n")
+				.map(line => JSON.parse(line));
+			return {
+				receipt: await Bun.file(path.join(input.runDir, "build-receipt.json")).json(),
+				readLimits: logged.filter(warning => warning.readLimit),
+				compactions: [...new Set(logged.map(warning => warning.k))],
+			};
+		};
+		try {
+			registerCarryRule(OVER_CAP_TYPE, "all");
+			const carried = await build("memory-transcript-17195b0b");
+			expect(carried.readLimits).toEqual([expect.objectContaining({ k: 1, readLimit })]);
+			// The second compaction takes its own number, though the first made no stop: its left-out warning names it.
+			expect(carried.compactions).toEqual([1, 2]);
+			expect(carried.receipt).toMatchObject({
+				failure: "record-left-out-copies",
+				records: { compactions: 2, records: 0, unmarked: [1], leftOut: { copies: 1 }, firstLeftOut: 2 },
+				readLimitDrops: [{ k: 1, ...readLimit }],
+			});
+			const stopped = await build("");
+			expect(stopped.readLimits).toEqual([expect.objectContaining({ k: 1, readLimit })]);
+			expect(stopped.compactions).toEqual([1]);
+			expect(stopped.receipt).toMatchObject({
+				failure: "record-not-whole",
+				records: { compactions: 1, records: 0, unmarked: [1], leftOut: {}, firstLeftOut: null },
+				readLimitDrops: [],
+			});
+		} finally {
+			if (previous === undefined) delete process.env.OMP_TEST_REPLAY_CONTROL;
+			else process.env.OMP_TEST_REPLAY_CONTROL = previous;
+			setSystemTime();
+			resetSettingsForTest();
+		}
+	},
+	120_000,
 );

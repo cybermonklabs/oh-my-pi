@@ -128,6 +128,7 @@ import { type RolloverWriter, rolloverWriter } from "./composition-rollover";
 import { entriesReader } from "./reducer-readers";
 import { ReplayDoubtOracle } from "./resume-replay/doubt-oracle";
 import { ReplayPositionOracle, replayScopeRecord } from "./resume-replay/position-oracle";
+import { PLUGIN_REDUCERS as REGISTERED_PLUGIN_REDUCERS } from "./resume-replay/plugin-size-fixture";
 import { openFullReference } from "./resume-tail-fixture";
 import { FENCED, onlyRecordOf, type ResumedView, resumedRead } from "./resumed-readers";
 
@@ -437,15 +438,14 @@ const PLUGIN_REDUCERS = [
 	"pi-envoy.replay-ledger",
 	"pi-envoy.held-notices",
 	"pi-envoy.consumer-state",
-	"pi-envoy.answers",
 	"pi-legion.workspace-notices",
-	"pi-legion.controller-records",
+	"pi-legion.trial-journal",
 ];
 const HOUR = 3_600_000;
-/** How every list of people's answers a request sends begins (`SESSION_ANSWERS_MARKER` of envoy-client). */
+/** How every answers list an older pi-envoy's request wrote begins (`SESSION_ANSWERS_MARKER` of envoy-client). */
 const ANSWERS_MARKER =
 	"[Dispatch: what people wrote to this session in the last 72 hours, newest first, word for word. Reference, not a new request.]";
-/** How the controller's re-read of its records begins (`REREAD_MARKER` of pi-legion). */
+/** How every controller re-read an older pi-legion wrote begins (its `REREAD_MARKER`). */
 const REREAD_MARKER = "Legion runtime: your job and your open records";
 
 /** What the build of the compaction being written folded on: the previous record's states, and whether it composed. */
@@ -721,7 +721,9 @@ interface PluginCases {
 	restarts: number;
 	/** Hours or days with no entry, as a pod waits for its next message. */
 	idleGaps: number;
+	/** Answers lists as an older pi-envoy's requests wrote them: the head's plugins read none and carry none. */
 	answersRecords: number;
+	/** Controller re-reads as an older pi-legion's requests wrote them: the head's plugins read none and carry none. */
 	controllerRereads: number;
 	heldNotices: number;
 	handedNotices: number;
@@ -754,14 +756,14 @@ interface PluginCases {
 	handedPastBound: number;
 	/** More than 16 workspace notices before the cut: `pi-legion.workspace-notices` keeps the newest 16. */
 	workspaceNoticesPastBound: number;
+	/** More than 16 trial records on the branch before the cut: `pi-legion.trial-journal` keeps the newest 16 keys. */
+	trialRecordsPastBound: number;
 	/** Delivery ledgers restored from a resume over a record and compared with one restored from every entry. */
 	ledgerRestores: number;
 	/** Frames those ledgers answered only once their omissions loaded every entry. */
 	ledgerFramesWaited: number;
 	/** Of those, frames no entry names that hit a dropped slice's filter. */
 	absentFramesWaited: number;
-	/** Compactions after more than the 256 answers targets the answers state keeps. */
-	targetsPastBound: number;
 }
 
 /** A record or a written card's frame in a delivery ledger snapshot (`LedgerSnapshot` of envoy-client). */
@@ -843,10 +845,10 @@ function noPluginCases(): PluginCases {
 		cardsPast72Hours: 0,
 		handedPastBound: 0,
 		workspaceNoticesPastBound: 0,
+		trialRecordsPastBound: 0,
 		ledgerRestores: 0,
 		ledgerFramesWaited: 0,
 		absentFramesWaited: 0,
-		targetsPastBound: 0,
 	};
 }
 
@@ -1166,11 +1168,16 @@ function onUncappedRecords(
  * before its message, and a request at times records a clock difference measured later for an earlier card; a
  * restart, after an idle gap or between runs, writes a workspace notice, a held stream notice that a later request
  * hands, at times one handed before, and a replay of the missed cards that at times shows again a card of the last 72
- * hours, often one whose event or card id a bound dropped; requests write answers lists and controller re-reads
- * anchored to the newest message; each user turn records its origin; one session in eight is a long chat, and one
- * other in fifty a flood of cards in replays days apart, one of them thousands of cards long. At each compaction and at
- * the head, a delivery ledger restored from a resume over the newest record must answer every frame as one restored
- * from every entry, with a frame no entry names that hits a dropped slice's filter where the omissions are dense.
+ * hours, often one whose event or card id a bound dropped; requests write controller re-reads and answers lists as
+ * older plugins wrote them, anchored to the newest message; each user turn records its origin; one session in eight is
+ * a long chat, and one
+ * other in fifty a flood of cards in replays days apart, one of them thousands of cards long. One session in eight, by
+ * draws of a stream of its own, runs under a Legion trial as its root or as a Task child: a request journals each
+ * `experiments` record of the process's launch that the branch does not journal yet, and at times one it journals
+ * already, and a restart at times launches another trial, at times one of more than 16 experiments. At each compaction
+ * and at the head, a delivery ledger restored from a resume over the newest record must answer every frame as one
+ * restored from every entry, with a frame no entry names that hits a dropped slice's filter where the omissions are
+ * dense.
  * Without `plugins` none of these entries is written and no choice is drawn for them.
  * At each compaction every bounded reducer's bound is applied to its state folded from every entry before the cut, and
  * counted where it drops something, and the keys it dropped are kept to count the later entries that touch them again;
@@ -1250,6 +1257,50 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		const held: string[] = [];
 		const handed: { id: string; notice: string }[] = [];
 		const workspace: { id: string; notice: string }[] = [];
+		// The trial's choices come from a stream of their own: a session without a trial writes nothing of one and draws
+		// from `next` as it would without trials, and no session of `CARD_READS_REGRESSION_SEEDS` runs one, so each keeps
+		// the card-reads case it was chosen for. Two trials in three are a root's, which journals its arms, the others a
+		// Task child's, which journals its root's arms marked verified.
+		const trialNext = seeded(~seed);
+		const trialRoll = plugins ? trialNext() : 1;
+		const trialRole = trialRoll < 1 / 12 ? "root" : trialRoll < 1 / 8 ? "child" : undefined;
+		let trialLaunches = 0;
+		// The `experiments` records of the process's launch, which a request journals where the branch does not yet.
+		let trialRecords: unknown[] = [];
+		// Each `experiments` entry written, by its record's JSON, and each record journaled, by its JSON.
+		const trialJournal: { id: string; text: string }[] = [];
+		const journaledRecords = new Map<string, unknown>();
+		/**
+		 * A launch of the pod's process under a trial, as `readLaunchTrialPrompt` reads it: one arm of each of one or two
+		 * experiments, the reader refusing a second arm of one, and in one launch in ten of 17 to 24 experiments, past the
+		 * 16 records `pi-legion.trial-journal` keeps. A Task child marks its root's arms verified under the root's session,
+		 * or, one launch in three where its lineage is lost, journals the unverified record, which names the root at times.
+		 */
+		const launchTrial = () => {
+			const launch = ++trialLaunches;
+			const rootSessionId = `ses_trial_root_${seed}_${launch}`;
+			if (trialRole === "child" && trialNext() < 0.3) {
+				const live = { issueKey: null, ancestry: "unverified", ...(trialNext() < 0.5 && { rootSessionId }) };
+				trialRecords = [{ v: 1, live }];
+				return;
+			}
+			const count = trialNext() < 0.1 ? 17 + Math.floor(trialNext() * 8) : 1 + Math.floor(trialNext() * 2);
+			const arms = Array.from({ length: count }, (_, experiment) => ({
+				v: 1,
+				live: {
+					experiment: `experiment-${seed}-${launch}-${experiment}`,
+					arm: experiment % 2 === 0 ? "old" : "new",
+					issueKey: `POD-${seed}`,
+					intendedText: `Instructions of experiment ${experiment} of launch ${launch}.`,
+					surface: "system_prompt",
+				},
+			}));
+			trialRecords =
+				trialRole === "root"
+					? arms
+					: arms.map(record => ({ ...record, live: { ...record.live, rootSessionId, ancestry: "verified" } }));
+		};
+		if (trialRole !== undefined) launchTrial();
 		// One session in six spends on side calls past the two buckets of 1,024 origins a usage state keeps, and one in
 		// seven appends to a bank that refuses most writes, whose person writes every few dozen entries, so a document's
 		// refusals pass the 16 a state keeps.
@@ -1741,13 +1792,15 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			}
 		};
 		/**
-		 * A restart of the pod's process: its workspace notice, a recreated stream's held notice, at times one a request
-		 * handed before, and new resume point, and the replay of the cards it missed, one at times shown again. A flooded
-		 * session's third restart replays thousands of cards within minutes, as a pod back from a long outage does.
+		 * A restart of the pod's process: at times a launch under another trial, its workspace notice, a recreated
+		 * stream's held notice, at times one a request handed before, and new resume point, and the replay of the cards
+		 * it missed, one at times shown again. A flooded session's third restart replays thousands of cards within
+		 * minutes, as a pod back from a long outage does.
 		 */
 		const restart = () => {
 			pluginCases.restarts++;
 			sessionRestarts++;
+			if (trialRole !== undefined && trialNext() < 0.4) launchTrial();
 			if (next() < 0.8) {
 				const notice =
 					workspace.length > 0 && next() < 0.1
@@ -1812,8 +1865,29 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			denseReplay = false;
 			rereadDue = true;
 		};
-		/** What a request writes before its model call: the held notices it hands, a controller re-read, an answers list. */
+		/**
+		 * pi-legion's `journalTrialRecords`: each record of the process's launch that the branch does not journal yet. One
+		 * request in thirty also journals again a record the branch journals already, which moves its key to the newest
+		 * end of the window, or back into it from the filter.
+		 */
+		const journalTrial = () => {
+			if (trialRecords.length === 0) return;
+			const onBranch = new Set(session.getBranch().map(entry => entry.id));
+			const held = new Set(trialJournal.filter(row => onBranch.has(row.id)).map(row => row.text));
+			const again = trialNext() < 1 / 30 ? Math.floor(trialNext() * trialRecords.length) : -1;
+			for (const [index, record] of trialRecords.entries()) {
+				const text = JSON.stringify(record);
+				if (held.has(text) && index !== again) continue;
+				trialJournal.push({ id: session.appendCustomEntry("experiments", record), text });
+				journaledRecords.set(text, record);
+			}
+		};
+		/**
+		 * What a request writes before its model call: the trial records it journals, the held notices it hands, and a
+		 * controller re-read and an answers list as older plugins wrote them.
+		 */
 		const request = (byUser: boolean) => {
+			journalTrial();
 			for (const notice of held.splice(0)) {
 				if (next() < 0.15) {
 					held.push(notice);
@@ -1840,7 +1914,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				pluginCases.lateCorrections++;
 				if (corrected.at <= Date.now() - 72 * HOUR) pluginCases.lateCorrectionsPast72Hours++;
 			}
-			// A process's first request reads the controller's records, and so does the first after a compaction.
+			// An older pi-legion's first request of a process read the controller's records, and so did its first after a
+			// compaction.
 			if (rereadDue || next() < 0.02) {
 				step();
 				session.appendCustomEntry("legion-controller-records-reread", {
@@ -1868,8 +1943,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 						"own",
 					]);
 				});
-				// The people's messages the session's own delivery reached: many new, some an older list targeted, past the
-				// 256 targets the answers state keeps; a command among them ended at times.
+				// The people's messages the session's own delivery reached: many new, some an older list targeted; a command
+				// among them ended at times.
 				const items = Array.from({ length: 40 + int(41) }, () => {
 					const returned = targetSerial > 0 && next() < 0.2;
 					const target = returned ? 1 + int(targetSerial) : ++targetSerial;
@@ -2386,7 +2461,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 						reads.push({
 							reducer: memoryTranscriptReducer as unknown as AnySessionReducer,
 							query,
-							read: () => readMemoryTranscript(opened, query),
+							read: () => readMemoryTranscript(opened, query, undefined, "caller"),
 							document: { id: documentId, query },
 						});
 					}
@@ -2409,14 +2484,28 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				plugin("pi-envoy.card-times", [...new Set(recentCards.map(row => row.event))]),
 				plugin("pi-envoy.card-reads", { cards: new Set(recentCards.map(row => row.card)), owed: new Set() }),
 				plugin("pi-envoy.consumer-state", envoySession),
-				plugin("pi-envoy.answers", { messages: [], position: false }),
 				plugin("pi-envoy.handled-attempts", { attempts: [], messages: [] }),
 				plugin("pi-envoy.command-receipts", { session: envoySession, keys: [] }),
 				plugin("pi-envoy.user-turn-origins", []),
-				plugin("pi-legion.controller-records", []),
 				...[...new Set(workspace.map(row => row.notice))].map(notice =>
 					plugin("pi-legion.workspace-notices", notice),
 				),
+				// Every record the session journaled, on the branch or left behind, kept or displaced, and one no launch
+				// carried.
+				plugin("pi-legion.trial-journal", { prepared: true }),
+				...[
+					...journaledRecords.values(),
+					{
+						v: 1,
+						live: {
+							experiment: `experiment-${seed}-0-0`,
+							arm: "old",
+							issueKey: `POD-${seed}`,
+							intendedText: "Instructions of an experiment no launch carried.",
+							surface: "system_prompt",
+						},
+					},
+				].map(record => plugin("pi-legion.trial-journal", { record })),
 			];
 		};
 		/**
@@ -2782,7 +2871,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				if (new Set(beforeCut(workspace).map(row => row.notice)).size > 16) {
 					pluginCases.workspaceNoticesPastBound++;
 				}
-				if (targetSerial > 256) pluginCases.targetsPastBound++;
+				const trialRecordsBeforeCut = beforeCut(trialJournal).filter(row => onBranch.has(row.id));
+				if (new Set(trialRecordsBeforeCut.map(row => row.text)).size > 16) pluginCases.trialRecordsPastBound++;
 			}
 			const folded = structuredClone(
 				entries.slice(0, cut).map(entry => {
@@ -3200,7 +3290,7 @@ function loadedPlugins(): Promise<Omit<PluginRun, "cases"> | undefined> {
 		const reducers = sessionReducerIdentities()
 			.map(item => item.id)
 			.filter(id => !before.has(id));
-		expect(reducers).toEqual(expect.arrayContaining(PLUGIN_REDUCERS));
+		expect(reducers.toSorted()).toEqual(REGISTERED_PLUGIN_REDUCERS.toSorted());
 		const replayLedger = registered.find(reducer => reducer.id === "pi-envoy.replay-ledger");
 		expect(replayLedger).toBeDefined();
 		// pi-envoy is no dependency of this package: its full-scan reader and envoy-client's delivery ledger come from
@@ -3347,23 +3437,23 @@ describe("a record built on the previous record", () => {
 							: first.type;
 			return [{ id: reducer.id, by: kind }];
 		};
-		const fold = sessionReducersModule.foldSessionReducers;
-		const spy = spyOn(sessionReducersModule, "foldSessionReducers").mockImplementation(
-			(entries, onPath, builtAt, base, maxBytes) => {
+		const fold = sessionReducersModule.foldSessionReducerSteps;
+		const spy = spyOn(sessionReducersModule, "foldSessionReducerSteps").mockImplementation(
+			function* (entries, onPath, builtAt, base, maxBytes) {
 				if (!probe.writing) {
-					const states = fold(entries, onPath, builtAt, base, maxBytes);
+					const states = yield* fold(entries, onPath, builtAt, base, maxBytes);
 					if (base) probe.testComposed = true;
 					return states;
 				}
 				if (!base) {
 					probe.fromEveryEntry = true;
-					return fold(entries, onPath, builtAt, base, maxBytes);
+					return yield* fold(entries, onPath, builtAt, base, maxBytes);
 				}
 				// Every reducer whose `exact` refuses, not only the first, and the tail entry after which it does.
 				probe.refusers = exacting.flatMap(reducer => refusalOf(reducer, base, entries, onPath));
 				probe.base = base;
 				try {
-					const states = fold(entries, onPath, builtAt, base, maxBytes);
+					const states = yield* fold(entries, onPath, builtAt, base, maxBytes);
 					probe.composed = true;
 					return states;
 				} catch (error) {
@@ -3804,12 +3894,12 @@ describe("a record left out for its size", () => {
 		const secret = plainYml("synthetic-composition-secret-517204");
 		// The truth at each compaction: the record a build from every entry gives, with no mark and no cap, through
 		// the writer's own copy, which stores images as blob references and masks what the mask hides.
-		const build = resumeRecordModule.buildResumeRecord;
+		const build = resumeRecordModule.buildResumeRecordSteps;
 		const captured: { whole?: ResumeRecord; truth?: ResumeRecord } = {};
-		const spy = spyOn(resumeRecordModule, "buildResumeRecord").mockImplementation(source => {
+		const spy = spyOn(resumeRecordModule, "buildResumeRecordSteps").mockImplementation(function* (source) {
 			captured.whole = buildResumeRecordCandidate(source, undefined, true);
 			captured.truth = captured.whole && recordWithinCap(captured.whole);
-			return build(source);
+			return yield* build(source);
 		});
 		const failures: string[] = [];
 		const cases = {
@@ -3947,9 +4037,11 @@ describe("a record left out for its size", () => {
 							) as CompactionEntry | undefined;
 						const before = holder?.resume ? undefined : holder?.resumeLeftOut;
 						Object.assign(captured, { whole: undefined, truth: undefined });
+						const observed = spy.mock.calls.length;
 						const compaction = compact(session, `${step}`);
 						const mark = compaction.resumeLeftOut;
 						const at = `seed ${seed} step ${step}`;
+						if (spy.mock.calls.length === observed) failures.push(`${at}: the record build went unobserved`);
 						const { whole, truth } = captured;
 						const fits = truth !== undefined;
 						if (compaction.resume) {

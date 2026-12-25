@@ -55,6 +55,8 @@ export type ReviewTargetChoice =
 export type ReviewChoice = ReviewTargetChoice | { label: string; kind: "custom" };
 
 const REVIEW_CONTEXT_PR_LIMIT = 3;
+/** The `SessionManager.historyFallbacks` reason of the review target menu's read of the entries before the cut. */
+const REVIEW_MENU_WHOLE_BRANCH = "read the whole branch for the review target menu";
 const PICK_PR_CHOICE_LABEL = "4. Review a specific PR/MR";
 /** `gh pr list` / `glab mr list` page size. 100 is the per-page maximum of both forges. */
 const PR_PICKER_LIMIT = 100;
@@ -545,22 +547,35 @@ async function selectCheckout(ctx: HookCommandContext, cwd: string): Promise<str
  * Review target menu shared by `/review` and `/annotate code-review`. Picking
  * "Review a specific PR/MR" opens the open-PR/MR picker and resolves to a `pr`
  * choice, so callers never see the picker step. Local and picker choices
- * outside a repository first pick a child checkout.
+ * outside a repository first pick a child checkout. The PRs it offers from the
+ * conversation can lie before the newest compaction's cut: those entries are
+ * read first, and where the session changed meanwhile it shows no menu and
+ * says that `options.what` did nothing.
  */
 export async function selectReviewChoice(
 	ctx: HookCommandContext,
 	cwd: string,
+	options: { what: string },
 ): Promise<ReviewSelection<ReviewTargetChoice> | undefined>;
 export async function selectReviewChoice(
 	ctx: HookCommandContext,
 	cwd: string,
-	options: { includeCustom: boolean },
+	options: { what: string; includeCustom: boolean },
 ): Promise<ReviewSelection | undefined>;
 export async function selectReviewChoice(
 	ctx: HookCommandContext,
 	cwd: string,
-	options: { includeCustom: boolean } = { includeCustom: false },
+	options: { what: string; includeCustom?: boolean },
 ): Promise<ReviewSelection | undefined> {
+	const manager = ctx.sessionManager;
+	if (manager.isHistoryLoaded?.() === false) {
+		const sessionId = manager.getSessionId();
+		await manager.loadHistory(REVIEW_MENU_WHOLE_BRANCH);
+		if (ctx.sessionManager !== manager || manager.getSessionId() !== sessionId) {
+			ctx.ui.notify(`The session changed while its older entries were read; ${options.what} did nothing.`, "error");
+			return undefined;
+		}
+	}
 	const choices: ReviewMenuChoice[] = [
 		...findRecentPrRefs(ctx, REVIEW_CONTEXT_PR_LIMIT).map(ref => ({
 			label: `Review ${formatReviewRefLabel(ref)} from conversation`,
@@ -650,7 +665,10 @@ export class ReviewCommand implements CustomCommand {
 		if (!ctx.hasUI) {
 			return buildHeadlessReviewPrompt(extraInstructions, reviewRepository(request.cwd, sessionCwd));
 		}
-		const selection = await selectReviewChoice(ctx, request.cwd, { includeCustom: !extraInstructions });
+		const selection = await selectReviewChoice(ctx, request.cwd, {
+			what: "/review",
+			includeCustom: !extraInstructions,
+		});
 		if (!selection) return undefined;
 		const { choice, cwd } = selection;
 		const repository = reviewRepository(cwd, sessionCwd);

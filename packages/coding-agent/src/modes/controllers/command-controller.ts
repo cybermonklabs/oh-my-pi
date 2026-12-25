@@ -503,6 +503,9 @@ export class CommandController {
 		}
 	}
 
+	/** The `SessionManager.historyFallbacks` reason of the TUI `/share`'s read of the entries before the cut. */
+	static readonly #SHARE_READ = "/share uploads the whole session";
+
 	async handleShareCommand(): Promise<void> {
 		let customShare: LoadedCustomShare | null;
 		try {
@@ -528,6 +531,34 @@ export class CommandController {
 			restoreEditor();
 			this.ctx.showStatus("Share cancelled");
 		};
+		const showFailure = (err: unknown) => {
+			if (loader.signal.aborted) return;
+			restoreEditor();
+			this.ctx.showError(
+				customShare
+					? `Custom share failed: ${err instanceof Error ? err.message : String(err)}`
+					: `Failed to share session: ${err instanceof Error ? err.message : "Unknown error"}`,
+			);
+		};
+
+		// The share holds every entry: those before the newest compaction's cut are read first.
+		const sessionManager = this.ctx.session.sessionManager;
+		if (sessionManager.isHistoryLoaded?.() === false) {
+			const sessionId = sessionManager.getSessionId();
+			try {
+				await sessionManager.loadHistory(CommandController.#SHARE_READ);
+			} catch (err) {
+				showFailure(err);
+				return;
+			}
+			if (loader.signal.aborted) return;
+			// A switch while the entries were read put another session in the one `/share` was asked for.
+			if (this.ctx.session.sessionManager !== sessionManager || sessionManager.getSessionId() !== sessionId) {
+				restoreEditor();
+				this.ctx.showWarning("The session changed while its older entries were read; /share did nothing.");
+				return;
+			}
+		}
 
 		// Custom share scripts keep their legacy contract: they receive a path
 		// to a standalone HTML export. No fallback to the default flow on error.
@@ -535,6 +566,7 @@ export class CommandController {
 			const tmpFile = path.join(os.tmpdir(), `${Snowflake.next()}.html`);
 			try {
 				await this.ctx.session.exportToHtml(tmpFile);
+				if (loader.signal.aborted) return;
 				const result = await customShare.fn(tmpFile);
 				if (loader.signal.aborted) return;
 				restoreEditor();
@@ -552,10 +584,7 @@ export class CommandController {
 					this.ctx.showStatus("Session shared");
 				}
 			} catch (err) {
-				if (!loader.signal.aborted) {
-					restoreEditor();
-					this.ctx.showError(`Custom share failed: ${err instanceof Error ? err.message : String(err)}`);
-				}
+				showFailure(err);
 			} finally {
 				await fs.rm(tmpFile, { force: true }).catch(() => {});
 			}
@@ -565,11 +594,12 @@ export class CommandController {
 		// Default: encrypted snapshot to a secret gist (preferred) or the share
 		// server; the key rides in the link fragment and never leaves the client.
 		try {
-			const result = await shareSession(this.ctx.session.sessionManager, {
+			const result = await shareSession(sessionManager, {
 				serverUrl: cfgShareServerUrl.get(this.ctx.settings),
 				store: cfgShareStore.get(this.ctx.settings),
 				state: this.ctx.session.state,
 				obfuscator: cfgShareRedactSecrets.get(this.ctx.settings) ? this.ctx.session.obfuscator : undefined,
+				signal: loader.signal,
 			});
 			if (loader.signal.aborted) return;
 			restoreEditor();
@@ -580,10 +610,7 @@ export class CommandController {
 			this.ctx.showStatus(lines.join("\n"));
 			this.openInBrowser(result.url);
 		} catch (error: unknown) {
-			if (!loader.signal.aborted) {
-				restoreEditor();
-				this.ctx.showError(`Failed to share session: ${error instanceof Error ? error.message : "Unknown error"}`);
-			}
+			showFailure(error);
 		}
 	}
 
@@ -2222,13 +2249,13 @@ export class CommandController {
 		if (!request) return;
 		const session = this.ctx.session;
 		while (true) {
-			await session.waitForIdle();
+			await session.waitForIdle({ waiter: "host" });
 			// Input sent before the request reaches the session first, also while it is still dispatching.
 			await this.ctx.waitForSubmissionDispatches();
 			await session.waitForAdmittedSubmissions();
 			// Let a session switch commit or roll back before judging which conversation is live.
 			if (session.isSessionTransitioning) await session.waitForSessionTransition();
-			if (session.hasPendingAsyncWork()) await session.settleAsyncWork();
+			if (session.hasPendingAsyncWork()) await session.settleAsyncWork({ waiter: "host" });
 			if (this.ctx.session !== session) return;
 			if (this.ctx.yieldCompaction !== request) {
 				// Dequeued (and maybe queued again): serve whatever request is pending now.
@@ -2247,15 +2274,32 @@ export class CommandController {
 				session.queuedMessageCount === 0 &&
 				!this.ctx.hasPendingSubmission()
 			) {
-				break;
+				const continues = continuesConversation(this.ctx.sessionManager, request);
+				if (typeof continues === "boolean") {
+					if (continues) break;
+					// Switched sessions or navigated the tree (both may reuse this `AgentSession`): nothing queued
+					// for the old position may compact or run here.
+					this.ctx.restoreCompactionQueueToEditor();
+					return;
+				}
+				// The answer reads the entries before the cut first: a switch, a dequeue or a new turn can land
+				// meanwhile, so every check above is made again after that read.
+				try {
+					await continues;
+				} catch (error: unknown) {
+					if (this.ctx.session !== session) return;
+					// A request dequeued or replaced, or a switch begun, while the entries were read: the loop serves
+					// what is queued after that, and never returns a newer request's queue for this read's failure.
+					if (this.ctx.yieldCompaction !== request || session.isSessionTransitioning) continue;
+					this.ctx.showError(
+						`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+					);
+					this.ctx.restoreCompactionQueueToEditor("Queued input returned to the editor");
+					return;
+				}
+				continue;
 			}
 			await Bun.sleep(10);
-		}
-		if (!continuesConversation(this.ctx.sessionManager, request)) {
-			// Switched sessions or navigated the tree (both may reuse this `AgentSession`): nothing queued
-			// for the old position may compact or run here.
-			this.ctx.restoreCompactionQueueToEditor();
-			return;
 		}
 		this.ctx.yieldCompaction = undefined;
 		// The request leaves; its position stays with the follow-ups it held until they flush.

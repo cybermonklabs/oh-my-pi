@@ -31,6 +31,9 @@ import type { SlashCommandSpec } from "./types";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
 
+/** The `SessionManager.historyFallbacks` reason of `/share`'s read of the entries before the newest compaction's cut. */
+const SHARE_EVERY_ENTRY = "read every entry for /share";
+
 /** Join hint printed by /collab: compact terminal link + clickable browser deep link. */
 function collabLinkHint(host: CollabHost, heading: string, view = false): string {
 	const bullet = theme.fg("accent", theme.format.bullet);
@@ -311,7 +314,16 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		description: "Share session via an encrypted link (share server or secret gist)",
 		handle: async (_command, runtime) => {
 			try {
-				const result = await shareSession(runtime.sessionManager, {
+				// The share holds every entry: those before the newest compaction's cut are read first.
+				const manager = runtime.sessionManager;
+				if (manager.isHistoryLoaded?.() === false) {
+					const sessionId = manager.getSessionId();
+					await manager.loadHistory(SHARE_EVERY_ENTRY);
+					if (runtime.sessionManager !== manager || manager.getSessionId() !== sessionId) {
+						return usage("The session changed while its older entries were read; /share did nothing.", runtime);
+					}
+				}
+				const result = await shareSession(manager, {
 					serverUrl: cfgShareServerUrl.get(runtime.settings),
 					store: cfgShareStore.get(runtime.settings),
 					state: runtime.session.state,

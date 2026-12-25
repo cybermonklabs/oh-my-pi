@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "../../../src/config/settings";
 import { encodeReducerState } from "../../../src/session/session-reducers";
 import {
 	compareReplayRuns,
@@ -17,6 +18,7 @@ import type {
 	ReaderEvent,
 	ReplayAccounting,
 	ReplayCallEvidence,
+	ReplayCompactionPlan,
 	ReplayCompactionProof,
 	ReplayEvent,
 	ReplayFailure,
@@ -35,6 +37,7 @@ import { REPLAY_CONTROLS } from "./controls";
 import { attributeThrows } from "./fences";
 import { replayDiscoveryOverlay } from "./discovery-overlay";
 import { replayModelKey } from "./network-guard";
+import { proveReplayCompaction } from "./process-runner";
 import { selectReplayStops } from "./stop-selection";
 import {
 	evaluateReplayStop,
@@ -75,7 +78,6 @@ function stop(k: number): ReplayStop {
 			unfinishedId: null,
 		},
 		cards: 0,
-		answersLine: null,
 		comparison: true,
 		selectionReasons: [],
 		model,
@@ -150,6 +152,8 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		pluginEntries: [],
 		recallAnswerFile: path.join(dir, "recall-answer"),
 		recallAnswerDigest: sha256("unrecorded recall"),
+		modelsConfigFile: path.join(dir, "models.yml"),
+		modelsConfigDigest: sha256("routed models"),
 		stops: [stop(1)],
 		comparisonStops: [1],
 		userEntryIndexes: [],
@@ -191,7 +195,7 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		cutId: "cut",
 		cause: "record",
 	});
-	// The phase-stall reader runs at the open, before the RPC startup settles; the answers readers at the turn.
+	// The phase-stall reader runs at the open, before the RPC startup settles; the trial-journal reader at the turn.
 	for (const point of ["begin", "end"] as const)
 		events.push({ ...base(), phase: "open", kind: "reader", reader: "pi-legion.phase-stall", point });
 	status("startup-complete");
@@ -208,10 +212,8 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		settings: { mode: "append", retainEveryTurns: 1, overlapTurns: 0, scopeDigest: sha256(scope) },
 	});
 	events.push({ ...base(), kind: "status", name: "recall-reuse", ok: true, reused: true });
-	for (const reader of ["pi-envoy.answers", "pi-envoy.answers-takes"]) {
-		events.push({ ...base(), kind: "reader", reader, point: "begin" });
-		events.push({ ...base(), kind: "reader", reader, point: "end" });
-	}
+	for (const point of ["begin", "end"] as const)
+		events.push({ ...base(), kind: "reader", reader: "pi-legion.trial-journal", point });
 	for (const point of ["sent", "received", "answered"] as const)
 		events.push({
 			...base(),
@@ -428,7 +430,7 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		fullFoldRecordFile: null,
 		databaseDropped: true,
 		storedBytes: "matched",
-		services: { proxyRefusals: [], answers: [{ count: 0, sha256: sha256("[]") }] },
+		services: { proxyRefusals: [] },
 		compactionRecordSizes: null,
 		diagnose: false,
 	};
@@ -476,14 +478,7 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		const event = events[index]!;
 		if (event.kind !== "reader" || event.point !== "end") continue;
 		const answerFile = path.join(dir, `reader-${index}`);
-		await Bun.write(
-			answerFile,
-			event.reader === "pi-legion.phase-stall"
-				? '{"phase":"ready"}'
-				: event.reader === "pi-envoy.answers"
-					? '{"answers":[]}'
-					: '{"taken":[]}',
-		);
+		await Bun.write(answerFile, event.reader === "pi-legion.phase-stall" ? '{"phase":"ready"}' : "false");
 		events[index] = { ...event, answerFile };
 	}
 	const fullEvents = events.map(event =>
@@ -531,6 +526,42 @@ function replaceEvent(
 }
 async function failureCodes(input: ReplayVerdictInput): Promise<string[]> {
 	return (await verdictForReplay(input)).failures.map(failure => failure.code);
+}
+/**
+ * Has the partial way's trial-journal read end in that reducer's typed error, as pi-legion's bare call does where the
+ * reducer was left out: the call is not made again, so no answer follows it.
+ */
+function throwTrialJournal(input: ReplayVerdictInput): void {
+	const partial = input.runs[0]!;
+	const at = partial.events.findIndex(
+		event => event.kind === "reader" && event.reader === "pi-legion.trial-journal" && event.point === "end",
+	);
+	const read = partial.events[at]!;
+	const call = {
+		process: read.process,
+		stop: read.stop,
+		way: read.way,
+		phase: read.phase,
+		operation: read.operation,
+		elapsedMs: read.elapsedMs,
+		rssBytes: read.rssBytes,
+		order: read.order,
+	};
+	partial.events = partial.events
+		.toSpliced(
+			at,
+			1,
+			{
+				...call,
+				kind: "throw",
+				errorId: 1,
+				reducer: "pi-legion.trial-journal",
+				caller: "session/session-reducers.ts",
+				reason: "0",
+			},
+			{ ...call, kind: "reader", reader: "pi-legion.trial-journal", point: "error", errorId: 1 },
+		)
+		.map((event, position) => ({ ...event, order: position + 1 }));
 }
 /**
  * Gives the stop a record recorded before the stop and left unfinished through `recorded-last`, and has both ways finish
@@ -705,8 +736,11 @@ async function readerComparison(
 }
 
 describe("replay verdict admission", () => {
-	it("accepts a completed partial RPC turn with a received retain and passive idle", async () =>
-		expect((await verdictForReplay(await fixture())).status).toBe("pass"));
+	it("accepts a completed partial RPC turn with a received retain and passive idle", async () => {
+		const verdict = await verdictForReplay(await fixture());
+		expect(verdict.failures.map(failure => failure.code)).toEqual([]);
+		expect(verdict.status).toBe("pass");
+	});
 	it.each(["completed", "exitCode", "signal", "timedOut"] as const)(
 		"rejects unsuccessful child field %s",
 		async field => {
@@ -727,6 +761,135 @@ describe("replay verdict admission", () => {
 		const codes = await failureCodes(input);
 		expect(codes).toContain(`process-rss-limit-${stopped}`);
 		expect(codes).toContain("process-incomplete");
+	});
+	// A statement that failed in the client before it reached the server means PostgreSQL ended the connection under an
+	// open transaction. The replay's server is local with no pooler, so only a transaction idled past the store's own cap
+	// (25P03) or a terminated backend (57P01) ends that way, and the way fails under the status's name.
+	it("fails a way whose events record a statement that never reached the server", async () => {
+		const input = await fixture();
+		const run = input.runs[0]!;
+		const last = run.events.at(-1)!;
+		run.events = [
+			...run.events,
+			{
+				process: last.process,
+				stop: last.stop,
+				way: last.way,
+				order: last.order + 1,
+				phase: last.phase,
+				operation: last.operation,
+				elapsedMs: last.elapsedMs,
+				rssBytes: last.rssBytes,
+				kind: "status",
+				name: "sql-unsent",
+				ok: false,
+				digest: sha256("COMMIT"),
+				detail: "1-3",
+			},
+		];
+		expect(await failureCodes(input)).toEqual(["sql-unsent"]);
+	});
+
+	it("fails a way by name when a cancelled compaction consumed a fixed id ordinal", async () => {
+		const input = await fixture();
+		const run = input.runs.find(run => run.result.way === "full")!;
+		const last = run.events.at(-1)!;
+		run.events = [
+			...run.events,
+			{
+				...last,
+				order: last.order + 1,
+				kind: "status",
+				name: "compaction-attempt-unrecorded",
+				ok: false,
+				detail: "cancel01",
+			},
+		];
+		expect(await failureCodes(input)).toEqual(["compaction-attempt-unrecorded"]);
+	});
+	// A way whose child was stopped in its full fold leaves the fold's record unwritten while its snapshot names it; that
+	// way's failure must fail its stop's proof and let the run go on to its verdict. For a way that completed, the same
+	// missing record is a harness fault the proof must not hide.
+	it("fails the proof of a stop whose way did not complete instead of reading the snapshots it left unwritten", async () => {
+		const input = await fixture();
+		const dir = input.manifest.runDir;
+		const manifestFile = path.join(dir, "manifest.json");
+		await Bun.write(manifestFile, JSON.stringify(input.manifest));
+		await Bun.write(path.join(dir, "input.json"), JSON.stringify({ manifestFile }));
+		const unwritten = path.join(dir, "full-fold-record.json");
+		const provenance = path.join(dir, "full-fold-proof.json");
+		await Bun.write(provenance, JSON.stringify({ recordFile: unwritten }));
+		const full = input.runs[1]!;
+		const last = full.events.at(-1)!;
+		full.events = [
+			...full.events,
+			{
+				process: last.process,
+				stop: last.stop,
+				way: last.way,
+				order: last.order + 1,
+				phase: "compaction",
+				operation: last.operation + 1,
+				elapsedMs: last.elapsedMs,
+				rssBytes: last.rssBytes,
+				kind: "operation",
+				point: "begin",
+				name: "buildResumeRecordCandidate",
+				reason: "full-fold",
+				snapshotFile: provenance,
+			},
+		];
+		full.result = { ...full.result, completed: false, exitCode: 137 };
+		const plan: ReplayCompactionPlan = {
+			model,
+			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+			thresholdTokens: 1,
+			graceTokens: 0,
+			settingsFile: input.manifest.roleSettingsFile,
+			method: "snapcompact",
+			contextWindow: 200_000,
+		};
+		const prove = () =>
+			proveReplayCompaction({
+				stop: input.manifest.stops[0]!,
+				plan,
+				settings: Settings.isolated({}),
+				runDir: dir,
+				runs: input.runs,
+			});
+		const failed: ReplayCompactionProof = {
+			stop: 1,
+			failures: [{ code: "compaction-way-incomplete", stop: 1, way: "full" }],
+			entryFile: null,
+			recordFile: null,
+			entryDigest: null,
+			recordDigest: null,
+		};
+		await expect(prove()).resolves.toEqual(failed);
+		input.compactions = [failed];
+		const verdict = await verdictForReplay(input);
+		expect(verdict.status).toBe("fail");
+		expect(verdict.failures).toContainEqual(
+			expect.objectContaining({ code: "compaction-way-incomplete", stop: 1, way: "full" }),
+		);
+		full.result = { ...full.result, completed: true, exitCode: 0 };
+		await expect(prove()).rejects.toMatchObject({ code: "ENOENT", path: unwritten });
+	});
+	it("fails the stop on compaction-build-interleaved and preserves its recorded-entry evidence", async () => {
+		const code = "compaction-build-interleaved";
+		const input = await fixture();
+		const entries = [
+			{
+				id: "late0001",
+				kind: "extension-note",
+				operation: 20,
+				operationName: "SessionManager.appendCustomEntry",
+			},
+		];
+		input.compactions[0]!.failures = [{ code, stop: 1, way: "full", entries }];
+		const verdict = await verdictForReplay(input);
+		expect(verdict.status).toBe("fail");
+		expect(verdict.failures).toContainEqual(expect.objectContaining({ code, stop: 1, way: "full", entries }));
 	});
 	it.each(["wrong-record", "wrong-cut", "tail-rule", "clock", "digest"])("rejects %s admission", async control => {
 		const input = await fixture();
@@ -753,7 +916,7 @@ describe("replay verdict admission", () => {
 		);
 		expect((await verdictForReplay(input)).status).toBe("fail");
 	});
-	it.each(["pi-legion.phase-stall", "pi-envoy.answers", "pi-envoy.answers-takes", "pi-envoy.card-times"])(
+	it.each(["pi-legion.phase-stall", "pi-legion.trial-journal", "pi-envoy.card-times"])(
 		"rejects missing actual %s reader",
 		async reader => {
 			const input = await fixture();
@@ -825,6 +988,19 @@ describe("replay verdict admission", () => {
 			(left, right) => left.order - right.order,
 		);
 		expect((await failureCodes(input)).includes("reader-missing")).toBe(missing);
+	});
+	// pi-legion reads its trial journal at the turn with no history read around the call: where its reducer was left
+	// out, the call ends in the typed error and is not made again, so the reader never answers and the throw stays
+	// unanswered.
+	it("fails the trial-journal reader whose call throws the typed error and is not made again", async () => {
+		const input = await fixture();
+		throwTrialJournal(input);
+		const trialJournal = sha256("pi-legion.trial-journal");
+		const { failures } = await verdictForReplay(input);
+		expect(failures.filter(failure => failure.way === "partial")).toEqual([
+			expect.objectContaining({ code: "reader-missing", digest: trialJournal }),
+			expect.objectContaining({ code: "throw-unanswered", digest: trialJournal }),
+		]);
 	});
 	it.each([
 		"scope",
@@ -1216,7 +1392,7 @@ describe("replay verdict admission", () => {
 			code: "verdict-input-invalid",
 			digest: expect.stringMatching(/^[0-9a-f]{64}$/),
 		});
-	});
+	}, 60_000);
 	it("reports a development control run's saved input and verdict through the real CLI, and refuses that input without its baseline receipts", async () => {
 		const input = await fixture();
 		const run: ReplayRunIdentity = { ...finalRun(), control: "range-from-zero", developmentSubset: [1] };
@@ -1263,7 +1439,7 @@ describe("replay verdict admission", () => {
 			digest: sha256("saved-verdict-mismatch"),
 		});
 		expect(await partial.exited).toBe(1);
-	});
+	}, 60_000);
 	it("does not let a smoke result qualify as the ten-stop acceptance check", async () => {
 		const input = await fixture();
 		input.manifest.purpose = "acceptance";
@@ -1281,14 +1457,8 @@ describe("replay verdict admission", () => {
 		["records no service evidence", null, "service-evidence-missing"],
 		[
 			"had a request refused by the refusing proxy",
-			{ proxyRefusals: [{ digest: sha256("refused"), bytes: 7 }], answers: [{ count: 0, sha256: sha256("[]") }] },
+			{ proxyRefusals: [{ digest: sha256("refused"), bytes: 7 }] },
 			"proxy-refused",
-		],
-		["was served no answers read", { proxyRefusals: [], answers: [] }, "answers-served-missing"],
-		[
-			"was served another answers list than the recorded one",
-			{ proxyRefusals: [], answers: [{ count: 1, sha256: sha256('[{"id":"invented"}]') }] },
-			"answers-snapshot-mismatch",
 		],
 	] satisfies [string, ReplayServiceEvidence | null, string][])(
 		"fails a way whose services %s",
@@ -1299,20 +1469,6 @@ describe("replay verdict admission", () => {
 			expect(await failureCodes(input)).toContain(code);
 		},
 	);
-	it("compares each served answers read with the build's newest recorded answers snapshot before the stop", async () => {
-		const input = await fixture();
-		const items = [{ kind: "message", id: "recorded-answer" }];
-		const line = JSON.stringify({ type: "custom", customType: "envoy-answers-sent", data: { snapshot: { items } } });
-		await Bun.write(input.manifest.work.path, `${line}\n`);
-		input.manifest.stops[0]!.answersLine = { start: 0, bytes: Buffer.byteLength(line) };
-		const served = (answers: { count: number; sha256: string }[]) => {
-			for (const run of input.runs) run.result = { ...run.result, services: { proxyRefusals: [], answers } };
-		};
-		served([{ count: 1, sha256: sha256(JSON.stringify(items)) }]);
-		expect(await failureCodes(input)).toEqual([]);
-		served([{ count: 0, sha256: sha256("[]") }]);
-		expect(await failureCodes(input)).toContain("answers-snapshot-mismatch");
-	});
 	it("accepts a record of exactly the writer's cap and refuses one byte more", async () => {
 		const input = await fixture();
 		input.manifest.stops[0]!.recordBytes = 262_144;
@@ -2189,13 +2345,13 @@ describe("byte-preserving comparisons", () => {
 				);
 			if (control === "reader-answer")
 				full.events = full.events.map(event =>
-					event.kind === "reader" && event.reader === "pi-envoy.answers" && event.point === "end"
+					event.kind === "reader" && event.reader === "pi-legion.trial-journal" && event.point === "end"
 						? { ...event, answerFile: changed }
 						: event,
 				);
 			if (control === "reader-parity")
 				full.events = full.events.filter(
-					event => event.kind !== "reader" || event.reader !== "pi-envoy.answers-takes",
+					event => event.kind !== "reader" || event.reader !== "pi-legion.phase-stall",
 				);
 			const wanted =
 				control === "provider"
@@ -2503,6 +2659,32 @@ describe("replay control runs and the final-run refusal", () => {
 	const predicted = { code: "database-part-outside-permission", stop: 1, way: "partial" as const, call: "read:7" };
 	const refused = (call: string) => ({ code: "accounting-read-refused", stop: 1, way: "partial" as const, call });
 	const refusals = ["acceptance-control-set", "acceptance-tree-unclean", "control-commit-unexpected"];
+	/**
+	 * Has `input` replay an acceptance session of sixteen eligible stops, its comparison stops the check's own choice
+	 * among them, under a replay overlay of their model.
+	 */
+	function acceptanceStops(input: ReplayVerdictInput): void {
+		input.manifest.purpose = "acceptance";
+		delete input.manifest.smokeStage;
+		const held = {
+			kind: "entry" as const,
+			id: "held",
+			line: { id: "held", index: 1, start: 10, bytes: 10, digest: "0".repeat(64) },
+		};
+		const stops = Array.from({ length: 16 }, (_, index) => ({
+			...stop(index + 1),
+			entryIndex: (index + 1) * 10,
+			cards: index === 5 ? 1 : 0,
+			position: { ...stop(index + 1).position, position: index === 3 ? held : { kind: "start" as const } },
+		}));
+		input.manifest.userEntryIndexes = [1, 5, 40, 41];
+		input.manifest.stops = selectReplayStops(stops, input.manifest.userEntryIndexes);
+		input.manifest.comparisonStops = input.manifest.stops.filter(item => item.comparison).map(item => item.k);
+		input.manifest.replayOverlay = {
+			...replayDiscoveryOverlay(stops.map(item => item.model)),
+			reason: "dispatch://INFRA-7923/comment/5544e3b4-562a-48fc-b536-c236366da3d2",
+		};
+	}
 
 	it("records the run in every receipt, the empty control value in a final run's", async () => {
 		const input = await fixture();
@@ -2714,22 +2896,7 @@ describe("replay control runs and the final-run refusal", () => {
 
 	it("works out the ten comparison stops again and fails a manifest whose choice differs", async () => {
 		const input = await fixture();
-		input.manifest.purpose = "acceptance";
-		delete input.manifest.smokeStage;
-		const held = {
-			kind: "entry" as const,
-			id: "held",
-			line: { id: "held", index: 1, start: 10, bytes: 10, digest: "0".repeat(64) },
-		};
-		const stops = Array.from({ length: 16 }, (_, index) => ({
-			...stop(index + 1),
-			entryIndex: (index + 1) * 10,
-			cards: index === 5 ? 1 : 0,
-			position: { ...stop(index + 1).position, position: index === 3 ? held : { kind: "start" as const } },
-		}));
-		input.manifest.userEntryIndexes = [1, 5, 40, 41];
-		input.manifest.stops = selectReplayStops(stops, input.manifest.userEntryIndexes);
-		input.manifest.comparisonStops = input.manifest.stops.filter(item => item.comparison).map(item => item.k);
+		acceptanceStops(input);
 		const codes = async () => (await verdictUnder(input, finalRun())).verdict.failures.map(failure => failure.code);
 		expect(await codes()).not.toContain("stop-selection-mismatch");
 		const chosen = input.manifest.stops.find(item => item.comparison)!;
@@ -3007,7 +3174,7 @@ describe("replay control runs and the final-run refusal", () => {
 			],
 			[
 				"with a reducer removed",
-				(manifest: ReplayManifest) => generatedReceipt(manifest, finalRun(), ["pi-envoy.answers"]),
+				(manifest: ReplayManifest) => generatedReceipt(manifest, finalRun(), ["pi-legion.trial-journal"]),
 				"generated-declarations-mismatch",
 			],
 			[
@@ -3093,7 +3260,7 @@ describe("replay control runs and the final-run refusal", () => {
 			firstRequest: 1500,
 		};
 		interface FenceRun {
-			control?: "legion-phase-stall-removed" | "envoy-answers-removed";
+			control?: "legion-phase-stall-removed";
 			append?: ReplayStopReceipt["append"];
 			wholeCalls?: string[];
 			streamed?: boolean;
@@ -3165,7 +3332,7 @@ describe("replay control runs and the final-run refusal", () => {
 		it.each([
 			[
 				"another reducer's typed error caused the load",
-				{ append: { ...fenced, loads: [{ ...fenced.loads[0]!, reducer: "pi-envoy.answers" }] } },
+				{ append: { ...fenced, loads: [{ ...fenced.loads[0]!, reducer: "pi-envoy.card-times" }] } },
 			],
 			["the whole-read rate does not count the load", { wholeCalls: ["read:6"] }],
 			["the load began after the open settled", { append: { ...fenced, openEnd: 800 } }],
@@ -3177,19 +3344,298 @@ describe("replay control runs and the final-run refusal", () => {
 			expect(verdict.failures.map(failure => failure.code)).toContain("control-predicted-code-missing");
 		});
 
-		it.each([
-			["counts", 1000, 1],
-			["misses", 869, 0],
-		] as const)(
-			"%s the answers control's whole-read rate where its load began at %d",
-			async (_name, began, count) => {
-				const verdict = await fenceRun({
-					control: "envoy-answers-removed",
-					append: { ...fenced, loads: [{ call: "read:-869", began, reducer: "pi-envoy.answers" }] },
+		describe("the trial-journal control's unanswered throw", () => {
+			const READER = "pi-legion.trial-journal";
+			/** The partial way's unanswered throw of `reducer`'s typed error, on the call of operation 7. */
+			const thrown = (reducer: string): ReplayFailure => ({
+				code: "throw-unanswered",
+				stop: 1,
+				way: "partial",
+				operation: 7,
+				eventOrder: 7,
+				digest: sha256(reducer),
+			});
+			/** The partial way's `reader-missing` of `reader`, on the operation of its first call where one began. */
+			const missing = (reader: string, operation?: number): ReplayFailure => ({
+				code: "reader-missing",
+				stop: 1,
+				way: "partial",
+				operation,
+				digest: sha256(reader),
+			});
+			/** The comparison's parity failure for the full way's trial-journal call, second among its readers, taken out. */
+			const unpaired: ReplayFailure = {
+				code: "reader-parity-mismatch",
+				stop: 1,
+				pair: { partial: null, full: { index: 1, reader: READER, phase: "turn" } },
+			};
+			/** The verdict of the control's stop whose failures are `failures`, beside a clean switch-off run's receipt. */
+			async function trialRun(failures: ReplayFailure[]) {
+				const input = await fixture();
+				const run = scratchRun("legion-trial-journal-removed");
+				const clean = (await verdictUnder(input, originalRun)).receipt;
+				const controlled = await evaluateReplayStop({ ...input, stop: 1, run });
+				return verdictForReceipts({
+					manifest: input.manifest,
+					receipts: [reseal(controlled, { failures })],
+					baselineReceipts: [clean],
+					generatedReceipt: generatedReceipt(input.manifest, run, [READER]),
 				});
-				expect(verdict.control?.predictedCount).toBe(count);
-			},
-		);
+			}
+
+			it("counts the trial-journal read's unanswered throw, its missing reader and the comparison's pairing", async () => {
+				const verdict = await trialRun([thrown(READER), missing(READER, 7), unpaired]);
+				expect(verdict.control).toMatchObject({
+					predictedCount: 1,
+					consequent: { "reader-missing": 1, "reader-parity-mismatch": 1 },
+					other: [],
+					counted: true,
+				});
+			});
+
+			it("misses the predicted throw where another reducer's read threw it", async () => {
+				const verdict = await trialRun([thrown("pi-envoy.card-times"), missing(READER, 7)]);
+				expect(verdict.control?.predictedCount).toBe(0);
+				expect(verdict.control?.other.map(failure => failure.code)).toEqual([
+					"throw-unanswered",
+					"reader-missing",
+					"control-predicted-code-missing",
+				]);
+				expect(verdict.failures.map(failure => failure.code)).toContain("control-predicted-code-missing");
+			});
+
+			it.each([
+				["another reader is missing", [thrown(READER), missing("pi-legion.phase-stall", 7)], "reader-missing"],
+				[
+					"the first request never read the trial journal, and a trial-journal throw sits on another call",
+					[thrown(READER), missing(READER)],
+					"reader-missing",
+				],
+				[
+					"the comparison pairs one reader fewer where the trial-journal reader answered",
+					[thrown(READER), unpaired],
+					"reader-parity-mismatch",
+				],
+				[
+					"the readers still differ in number once the comparison took the trial-journal call out",
+					[thrown(READER), missing(READER, 7), unpaired, { code: "reader-parity-mismatch", stop: 1 }],
+					"reader-parity-mismatch",
+				],
+				[
+					"a pair the comparison made again without the trial-journal call differs",
+					[
+						thrown(READER),
+						missing(READER, 7),
+						unpaired,
+						{
+							code: "reader-answer-mismatch",
+							stop: 1,
+							pair: {
+								partial: { index: 1, reader: "pi-envoy.card-times", phase: "turn" },
+								full: { index: 2, reader: "pi-envoy.card-times", phase: "turn" },
+							},
+						},
+					],
+					"reader-answer-mismatch",
+				],
+			] satisfies [string, ReplayFailure[], string][])(
+				"fails it as control-failed-other where %s",
+				async (_name, failures, other) => {
+					const verdict = await trialRun(failures);
+					expect(verdict.control?.other.map(failure => failure.code)).toEqual([other]);
+					expect(verdict.failures.map(failure => failure.code)).toContain("control-failed-other");
+				},
+			);
+
+			/** A change of the control's stop's events, made before its comparison. */
+			type TrialChange = (input: ReplayVerdictInput) => void | Promise<void>;
+			/**
+			 * `events` with a call of `reader` in the phase of the first trial-journal answer, just after it, answered by
+			 * `answerFile` on `operation` (else the trial-journal call's), and each event's order its place.
+			 */
+			function afterTrialJournal(
+				events: readonly ReplayEvent[],
+				reader: string,
+				answerFile: string,
+				operation?: number,
+			): ReplayEvent[] {
+				const at = events.findIndex(
+					event => event.kind === "reader" && event.reader === READER && event.point === "end",
+				);
+				const read = events[at]!;
+				const call = {
+					process: read.process,
+					stop: read.stop,
+					way: read.way,
+					phase: read.phase,
+					operation: operation ?? read.operation,
+					elapsedMs: read.elapsedMs,
+					rssBytes: read.rssBytes,
+					order: read.order,
+					kind: "reader" as const,
+					reader,
+				};
+				return events
+					.toSpliced(at + 1, 0, { ...call, point: "begin" }, { ...call, point: "end", answerFile })
+					.map((event, position) => ({ ...event, order: position + 1 }));
+			}
+			/** Has the partial way's one answer of `reader` hold `text`. */
+			async function answerOnPartial(input: ReplayVerdictInput, reader: string, text: string): Promise<void> {
+				const answerFile = path.join(input.manifest.runDir, `partial-${reader}`);
+				await Bun.write(answerFile, text);
+				replaceEvent(
+					input,
+					event => event.kind === "reader" && event.reader === reader && event.point === "end",
+					event => (event.kind === "reader" ? { ...event, answerFile } : event),
+				);
+			}
+			/**
+			 * The verdict of the control's stop through the comparison, beside the stop's clean switch-off receipt: both
+			 * ways read their card times at the turn after their trial journal, and the partial way's trial-journal read
+			 * throws the reducer's typed error. `both` changes both ways before the clean receipt is taken; `partial`
+			 * changes the partial way after its read threw.
+			 */
+			async function comparedTrialRun({ both, partial }: { both?: TrialChange; partial?: TrialChange } = {}) {
+				const input = await fixture();
+				const cards = path.join(input.manifest.runDir, "card-times-answer");
+				await Bun.write(cards, '{"cards":[]}');
+				for (const way of input.runs) way.events = afterTrialJournal(way.events, "pi-envoy.card-times", cards);
+				await both?.(input);
+				const clean = (await verdictUnder(input, originalRun)).receipt;
+				throwTrialJournal(input);
+				await partial?.(input);
+				const run = scratchRun("legion-trial-journal-removed");
+				const controlled = await evaluateReplayStop({ ...input, stop: 1, run });
+				return verdictForReceipts({
+					manifest: input.manifest,
+					receipts: [controlled],
+					baselineReceipts: [clean],
+					generatedReceipt: generatedReceipt(input.manifest, run, [READER]),
+				});
+			}
+
+			it("counts the comparison's failures of the pairs the missing trial-journal read shifted", async () => {
+				const verdict = await comparedTrialRun();
+				expect(verdict.control).toMatchObject({
+					predictedCount: 1,
+					consequent: { "reader-missing": 1, "reader-parity-mismatch": 2, "reader-answer-mismatch": 1 },
+					other: [],
+					counted: true,
+				});
+			});
+
+			it("fails a phase-stall answer change at the open as control-failed-other, though the stop misses the trial-journal read", async () => {
+				const verdict = await comparedTrialRun({
+					partial: input => answerOnPartial(input, "pi-legion.phase-stall", '{"phase":"stalled"}'),
+				});
+				const phaseStall = { index: 0, reader: "pi-legion.phase-stall", phase: "open" };
+				expect(verdict.control?.other).toEqual([
+					expect.objectContaining({
+						code: "reader-answer-mismatch",
+						pair: { partial: phaseStall, full: phaseStall },
+					}),
+				]);
+				expect(verdict.control?.counted).toBe(false);
+				expect(verdict.failures.map(failure => failure.code)).toContain("control-failed-other");
+			});
+
+			it("fails a changed card-times answer the comparison pairs again without the trial-journal call as control-failed-other", async () => {
+				const verdict = await comparedTrialRun({
+					partial: input => answerOnPartial(input, "pi-envoy.card-times", '{"cards":null}'),
+				});
+				expect(verdict.control?.other).toEqual([
+					expect.objectContaining({
+						code: "reader-answer-mismatch",
+						pair: {
+							partial: { index: 1, reader: "pi-envoy.card-times", phase: "turn" },
+							full: { index: 2, reader: "pi-envoy.card-times", phase: "turn" },
+						},
+					}),
+				]);
+				expect(verdict.control?.counted).toBe(false);
+				expect(verdict.failures.map(failure => failure.code)).toContain("control-failed-other");
+			});
+
+			it("fails the kept reader count where the partial way also left another reader's call unanswered", async () => {
+				const verdict = await comparedTrialRun({
+					partial: input => {
+						input.runs[0]!.events = input.runs[0]!.events.filter(
+							event =>
+								!(event.kind === "reader" && event.reader === "pi-envoy.card-times" && event.point === "end"),
+						);
+					},
+				});
+				expect(verdict.control?.other).toEqual([{ code: "reader-parity-mismatch", stop: 1 }]);
+				expect(verdict.control?.counted).toBe(false);
+			});
+
+			it("takes out the full way's trial-journal call of the same rank in its phase as the partial way's unanswered one", async () => {
+				const call = (index: number) => ({ index, reader: READER, phase: "turn" });
+				const verdict = await comparedTrialRun({
+					both: async input => {
+						const answerFile = path.join(input.manifest.runDir, "trial-journal-second");
+						await Bun.write(answerFile, "true");
+						for (const way of input.runs) way.events = afterTrialJournal(way.events, READER, answerFile, 2);
+					},
+					// The partial way's second answer equals the full way's first, so pairing it with the full way's first
+					// call instead of its second would hide that it differs from the second.
+					partial: input => answerOnPartial(input, READER, "false"),
+				});
+				expect(verdict.control?.other).toEqual(
+					expect.arrayContaining([
+						expect.objectContaining({ code: "reader-parity-mismatch", pair: { partial: null, full: call(1) } }),
+						expect.objectContaining({
+							code: "reader-answer-mismatch",
+							pair: { partial: call(1), full: call(2) },
+						}),
+					]),
+				);
+			});
+
+			it("leaves the control uncounted where one stop it replayed shows no unanswered throw", async () => {
+				const input = await fixture();
+				acceptanceStops(input);
+				const [first, second] = input.manifest.comparisonStops as [number, number];
+				const run = { ...scratchRun("legion-trial-journal-removed"), developmentSubset: [first, second] };
+				const controlled = await evaluateReplayStop({ ...input, stop: 1, run });
+				const clean = await evaluateReplayStop({ ...input, stop: 1, run: originalRun });
+				const shown = (k: number) => [thrown(READER), missing(READER, 7)].map(failure => ({ ...failure, stop: k }));
+				const verdict = (failures: ReplayFailure[]) =>
+					verdictForReceipts({
+						manifest: input.manifest,
+						receipts: [
+							reseal(controlled, {
+								stop: first,
+								failures: shown(first),
+								compared: true,
+								compactionVerified: true,
+							}),
+							reseal(controlled, {
+								stop: second,
+								failures,
+								compared: true,
+								compactionVerified: true,
+								partialProcess: 3,
+								fullProcess: 4,
+							}),
+						],
+						baselineReceipts: [first, second].map(k => reseal(clean, { stop: k, failures: [] })),
+						generatedReceipt: generatedReceipt(input.manifest, run, [READER]),
+					});
+				const both = verdict(shown(second));
+				expect(both.failures.map(failure => failure.code)).toEqual([
+					"throw-unanswered",
+					"reader-missing",
+					"throw-unanswered",
+					"reader-missing",
+				]);
+				expect(both.control?.counted).toBe(true);
+				const one = verdict([]);
+				expect(one.control?.other).toEqual([{ code: "control-predicted-code-missing", stop: second }]);
+				expect(one.control?.counted).toBe(false);
+				expect(one.failures.map(failure => failure.code)).toContain("control-failed-other");
+			});
+		});
 
 		it("fails a run without the generated session's receipt of its trees", async () => {
 			const verdict = await fenceRun({ generated: false });

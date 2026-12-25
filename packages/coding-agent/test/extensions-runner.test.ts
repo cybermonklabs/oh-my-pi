@@ -5306,17 +5306,22 @@ describe("ExtensionRunner", () => {
 			const runner = await runnerWithNative(nativeProbe(seen));
 			const outer = new AbortController();
 			const inner = new AbortController();
-			const innerOnUpdate = () => {};
+			const calls: string[] = [];
 
 			const ctx = runner.createContext(undefined, {
 				toolName: "bash",
 				signal: outer.signal,
-				onUpdate: () => {},
+				onUpdate: () => calls.push("inherited"),
 			});
-			await ctx.invokeTool?.({ command: "echo hi" }, { signal: inner.signal, onUpdate: innerOnUpdate });
+			await ctx.invokeTool?.(
+				{ command: "echo hi" },
+				{ signal: inner.signal, onUpdate: () => calls.push("explicit") },
+			);
 
 			expect(seen.signal).toBe(inner.signal);
-			expect(seen.onUpdate).toBe(innerOnUpdate);
+			// The explicit callback is extension code core calls, so it arrives bound; calling it runs the explicit one.
+			(seen.onUpdate as () => void)();
+			expect(calls).toEqual(["explicit"]);
 		});
 
 		it("omits invokeTool when no native built-in of that name exists", async () => {

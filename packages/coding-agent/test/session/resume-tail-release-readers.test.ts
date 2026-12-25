@@ -501,6 +501,7 @@ const DROPS: Record<
 	runRecoveryCompactionWithRollback: (manager, prompt, turn) =>
 		recoveryOver(manager, [prompt, turn]).runRecoveryCompactionWithRollback("overflow", turn, {
 			autoContinue: false,
+			owner: "maintenance",
 		}),
 };
 

@@ -6,7 +6,7 @@ import { RESUME_RECORD_MAX_BYTES } from "../../../src/session/resume-record";
 import type { ResumeRecord, SessionEntry } from "../../../src/session/session-entries";
 import { decodeReducerState } from "../../../src/session/session-reducers";
 import { REPLAY_ACCOUNTING_FAILURE_CODES } from "./accounting";
-import { compareReplayRuns, confinedSnapshot, type ReplayRerunReader, rerunReaders, sha256 } from "./compare";
+import { compareReplayRuns, confinedSnapshot, sha256 } from "./compare";
 import type {
 	ReplayAccounting,
 	ReplayCallEvidence,
@@ -64,6 +64,7 @@ function externalFailure(failure: ReplayFailure, code: string, stop: number, cal
 		way: failure.way,
 		operation: failure.operation,
 		eventOrder: failure.eventOrder,
+		...(failure.entries && { entries: failure.entries }),
 		digest: sha256(JSON.stringify(failure)),
 		call,
 	};
@@ -80,25 +81,6 @@ function accountingFailures(run: ReplayVerdictRun, stop: number): ReplayFailure[
 			callOf(failure.eventOrder === undefined ? undefined : byOrder.get(failure.eventOrder)),
 		),
 	);
-}
-
-/**
- * The recorded answers list the stop's Dispatch stand-in serves beside its invented message: the items of the newest
- * answers snapshot the build found before the stop (none where it found none), counted and hashed as the stand-in
- * hashes what it served.
- */
-async function recordedAnswers(manifest: ReplayManifest, stop: ReplayStop): Promise<{ count: number; sha256: string }> {
-	if (!stop.answersLine) return { count: 0, sha256: sha256("[]") };
-	const { start, bytes } = stop.answersLine;
-	const entry: unknown = JSON.parse(
-		await Bun.file(manifest.work.path)
-			.slice(start, start + bytes)
-			.text(),
-	);
-	const items =
-		isRecord(entry) && isRecord(entry.data) && isRecord(entry.data.snapshot) ? entry.data.snapshot.items : undefined;
-	if (!Array.isArray(items)) throw new Error("replay-answers-snapshot-invalid");
-	return { count: items.length, sha256: sha256(JSON.stringify(items)) };
 }
 
 /** How many memory transcript items of the resume record in `bytes` hold a proof; null where that state is unreadable. */
@@ -317,25 +299,9 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 	failures.push(...accountingFailures(run, stop.k));
 	for (const read of accounting.reads)
 		if (!read.allowed) fail("accounting-read-refused", undefined, undefined, `read:${read.readId}`);
-	// The way's own services: a request the refusing proxy refused fails the run, and every answers read the Dispatch
-	// stand-in served must carry the stop's recorded answers list.
+	// The way's own services: a request the refusing proxy refused fails the run.
 	if (!result.services) fail("service-evidence-missing");
-	else {
-		for (const refusal of result.services.proxyRefusals) fail("proxy-refused", undefined, refusal.digest);
-		if (result.services.answers.length === 0) fail("answers-served-missing");
-		else {
-			let recorded: { count: number; sha256: string } | undefined;
-			try {
-				recorded = await recordedAnswers(manifest, stop);
-			} catch {
-				fail("answers-recorded-unreadable");
-			}
-			if (recorded)
-				for (const served of result.services.answers)
-					if (served.count !== recorded.count || served.sha256 !== recorded.sha256)
-						fail("answers-snapshot-mismatch", undefined, sha256(`${served.sha256}:${recorded.sha256}`));
-		}
-	}
+	else for (const refusal of result.services.proxyRefusals) fail("proxy-refused", undefined, refusal.digest);
 	let priorOrder = -1;
 	for (const event of events) {
 		if (
@@ -410,7 +376,9 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 				event.name === "network-refused" ||
 					event.name === "retain-failed" ||
 					event.name === "listener-hold-expired" ||
-					event.name === "entry-id-collision"
+					event.name === "entry-id-collision" ||
+					event.name === "sql-unsent" ||
+					event.name === "compaction-attempt-unrecorded"
 					? event.name
 					: "status-refused",
 				event,
@@ -474,14 +442,14 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 	)
 		fail("capability-probe-evidence-missing");
 	// Each reader answers by its point in the check: the phase-stall reader by the end of the open, which the RPC
-	// startup's settling marks; the answers readers by the turn's first request, which carries the stop's cards.
+	// startup's settling marks; the trial-journal reader, and the card-times reader where the turn's first request
+	// carries the stop's cards, by that request.
 	const openEnd =
 		events.find(event => event.kind === "status" && event.name === "startup-complete" && event.ok)?.order ??
 		-Infinity;
 	const requiredReaders: { name: string; phase: "open" | "turn"; by: number }[] = [
 		{ name: "pi-legion.phase-stall", phase: "open", by: openEnd },
-		{ name: "pi-envoy.answers", phase: "turn", by: firstModelOrder },
-		{ name: "pi-envoy.answers-takes", phase: "turn", by: firstModelOrder },
+		{ name: "pi-legion.trial-journal", phase: "turn", by: firstModelOrder },
 	];
 	if (stop.cards > 0) requiredReaders.push({ name: "pi-envoy.card-times", phase: "turn", by: firstModelOrder });
 	for (const reader of requiredReaders) {
@@ -493,8 +461,9 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 				event.phase === reader.phase &&
 				event.order < reader.by,
 		);
-		// A reader without its reducer hits the fence: that call ends in the typed error, and the reader is called
-		// again once the load the error starts has read the session, so it ran where a call answered by its point.
+		// A reader without its reducer hits the fence: that call ends in the typed error. A plugin that reads through its
+		// history read (`readHistory`) calls the reader again once the load the error starts has read the session, so it
+		// ran where a call answered by its point; a bare call, as pi-legion reads its trial journal, is not made again.
 		const answered = begins.some(begin =>
 			events.some(
 				event =>
@@ -981,7 +950,7 @@ export interface ReplayStopReceipt {
 	 * Where the stop's compaction proof matched its digests: how many memory transcript items of the partial way's
 	 * record hold a proof, and each failure the proof gave, which a control receipt checks.
 	 */
-	proof: { proved: number | null; failures: Pick<ReplayFailure, "code" | "way" | "path">[] } | null;
+	proof: { proved: number | null; failures: Pick<ReplayFailure, "code" | "way" | "path" | "entries">[] } | null;
 	/**
 	 * The partial way's accounting, which the stop's compaction proof checks: the stop it accounted, and each of its
 	 * failures as the stop's failures carry it, which a control receipt checks.
@@ -1001,8 +970,6 @@ export interface ReplayStopReceipt {
 		openEnd: number | null;
 		firstRequest: number | null;
 	} | null;
-	/** The reader calls the comparison left out of its pairing, of either way: pi-envoy's runs again after a load. */
-	rerunReaders: ReplayRerunReader[];
 	failures: ReplayFailure[];
 	report: object[];
 	receiptDigest: string;
@@ -1142,10 +1109,13 @@ export async function evaluateReplayStop(input: ReplayStopEvaluationInput): Prom
 	const proof = compactions.filter(item => item.stop === input.stop);
 	let compactionVerified = false;
 	let proofEvidence: ReplayStopReceipt["proof"] = null;
-	const rerun: ReplayRerunReader[] = [];
 	if (compared && stop && partial.length === 1 && full.length === 1) {
-		failures.push(...(await compareReplayRuns({ manifest, stop, partial: partial[0]!, full: full[0]! })));
-		for (const run of [partial[0]!, full[0]!]) rerun.push(...(await rerunReaders(run, manifest.runDir)));
+		// A `control-reader` consequent declares that the control's fault leaves its reducer's reader unanswered.
+		const spec: ReplayControlSpec | undefined = isReplayControl(input.run.control)
+			? REPLAY_CONTROLS[input.run.control]
+			: undefined;
+		const omitted = spec?.consequent.some(item => item.on === "control-reader") ? spec.reducer : undefined;
+		failures.push(...(await compareReplayRuns({ manifest, stop, partial: partial[0]!, full: full[0]!, omitted })));
 		if (processSmoke) {
 			compactionVerified = false;
 		} else if (
@@ -1173,6 +1143,7 @@ export async function evaluateReplayStop(input: ReplayStopEvaluationInput): Prom
 							code: failure.code,
 							way: failure.way,
 							path: failure.path,
+							...(failure.entries && { entries: failure.entries }),
 						})),
 					};
 				}
@@ -1221,7 +1192,6 @@ export async function evaluateReplayStop(input: ReplayStopEvaluationInput): Prom
 					}
 				: null,
 		append,
-		rerunReaders: rerun,
 		failures,
 		report: reportForReplay({ manifest, runs, compactions }, localVerdict).filter(
 			row => Reflect.get(row, "kind") !== "verdict" && Reflect.get(row, "kind") !== "record",
@@ -1574,12 +1544,18 @@ function covered(
  * A control run's failures, split into the control's predicted code, the consequent codes it declared that fired on a
  * call the predicted code names, and every other failure, which leaves the control uncounted. The predicted code
  * counts on the partial way, the way the switch changes; a scratch-copy control's whole-read rate counts only where
- * its fault's history load made every stop it replayed a whole-read stop. A consequent whole-read rate names the
- * counted whole reads of its stops: it is on the predicted call only where each of them is. A code declared for the
- * predicted code's parts may fire on another storage call of the same way, one that issued no statement of its own
- * and yielded only bytes of the parts the predicted code's statements returned. A code declared on the stop's
- * accounting, on its proof or on the fence's history load names no call: it counts only where its receipt pins what
- * raised it.
+ * its fault's history load made every stop it replayed a whole-read stop, and any other predicted code of it only where
+ * its own reducer names it. A consequent whole-read rate names the counted whole reads of its stops: it is on the
+ * predicted call only where each of them is. A code declared for the predicted code's parts may fire on another storage
+ * call of the same way, one that issued no statement of its own and yielded only bytes of the parts the predicted code's
+ * statements returned. A code declared on the stop's accounting, on its proof or on the fence's history load names no
+ * call: it counts only where its receipt pins what raised it. A code declared on the control's reader counts only where
+ * the run's failures tie it to the reader's call that threw: the partial way's `reader-missing` of that reader whose
+ * operation is that of the reader's own unanswered throw at the stop; and, at a stop holding that failure, the
+ * comparison's parity failure naming a call of the reader that it took out of the full way's readers, or a failure of
+ * a pair it made in order at or after the first such call. A control whose fault fires at each stop it replays counts
+ * only where each of them holds its predicted code; each that does not is among its other failures as
+ * `control-predicted-code-missing`.
  */
 function controlVerdict(
 	name: string,
@@ -1590,7 +1566,9 @@ function controlVerdict(
 	manifest: ReplayManifest,
 	baselineOf: (stop: number) => ReplayStopReceipt | undefined,
 ): ReplayControlVerdict {
-	// A harness self-check's predicted code may name no way; a control's counts on the partial way the switch changes.
+	// A harness self-check's predicted code may name no way; a control's counts on the partial way the switch changes,
+	// and a scratch-copy control's only where it names the reducer the control removed.
+	const own = sha256(spec.reducer ?? "");
 	const onWay = (failure: ReplayFailure): boolean => spec.harnessCheck === true || failure.way === "partial";
 	const predicted = failures.filter(
 		failure => failure.code === spec.predicted && onWay(failure) && failure.call !== undefined,
@@ -1709,6 +1687,42 @@ function controlVerdict(
 				) && baselineOf(receipt.stop)?.wholeSessionRead === false
 			);
 		});
+	const readerMissing = (failure: ReplayFailure): boolean =>
+		failure.code === "reader-missing" &&
+		failure.way === "partial" &&
+		failure.digest === own &&
+		failures.some(
+			item =>
+				item.code === "throw-unanswered" &&
+				item.stop === failure.stop &&
+				item.way === "partial" &&
+				item.digest === own &&
+				item.operation === failure.operation,
+		);
+	const omittedAt = (failure: ReplayFailure): number | undefined =>
+		failure.code === "reader-parity-mismatch" &&
+		failure.pair?.partial === null &&
+		failure.pair.full.reader === spec.reducer
+			? failure.pair.full.index
+			: undefined;
+	// The comparison's pairing in order shifts each pair at or after the first full-way call of the reader that it took
+	// out; the pairs before it, and those it made again without those calls, it compares as it does a run's with no
+	// control.
+	const displaced = (failure: ReplayFailure): boolean => {
+		const pair = failure.pair;
+		if (!pair?.partial || pair.partial.index !== pair.full.index) return false;
+		const at = pair.full.index;
+		return failures.some(item => {
+			const omitted = item.stop === failure.stop ? omittedAt(item) : undefined;
+			return omitted !== undefined && omitted <= at;
+		});
+	};
+	const onControlReader = (failure: ReplayFailure): boolean =>
+		failure.code === "reader-missing"
+			? readerMissing(failure)
+			: failure.way === undefined &&
+				(omittedAt(failure) !== undefined || displaced(failure)) &&
+				failures.some(item => item.stop === failure.stop && readerMissing(item));
 	const verdict: ReplayControlVerdict = {
 		name,
 		predicted: spec.predicted,
@@ -1717,23 +1731,31 @@ function controlVerdict(
 		other: [],
 		counted: false,
 	};
+	const shown = new Set<number>();
 	for (const failure of failures) {
 		const declared = spec.consequent.find(item => item.code === failure.code);
 		if (
 			failure.code === spec.predicted &&
-			(failure.code === "whole-read-rate" ? failure.way === undefined && tiedWholeRate() : onWay(failure))
-		)
+			(failure.code === "whole-read-rate"
+				? failure.way === undefined && tiedWholeRate()
+				: onWay(failure) && (spec.mechanism !== "legion-commit" || failure.digest === own))
+		) {
 			verdict.predictedCount++;
-		else if (
+			shown.add(failure.stop);
+		} else if (
 			declared &&
 			(onCall(failure) ||
 				(declared.on === "accounting-stop" && onAccounting(failure)) ||
 				(declared.on === "stop-proof" && onProof(failure)) ||
-				(declared.on === "fence-load" && onFenceLoad(failure)))
+				(declared.on === "fence-load" && onFenceLoad(failure)) ||
+				(declared.on === "control-reader" && onControlReader(failure)))
 		)
 			verdict.consequent[failure.code] = (verdict.consequent[failure.code] ?? 0) + 1;
 		else verdict.other.push(failure);
 	}
+	if (spec.eachStop)
+		for (const stop of new Set(receipts.map(receipt => receipt.stop)))
+			if (!shown.has(stop)) verdict.other.push({ code: "control-predicted-code-missing", stop });
 	verdict.counted = verdict.predictedCount > 0 && verdict.other.length === 0;
 	return verdict;
 }
@@ -1815,6 +1837,7 @@ export function reportForReplay(input: Omit<ReplayVerdictInput, "run">, verdict:
 			completed: run.result.completed,
 			exitCode: run.result.exitCode,
 			timedOut: run.result.timedOut,
+			clockOriginEpochMs: run.result.clockOriginEpochMs ?? null,
 			signalDigest: run.result.signal === null ? null : sha256(run.result.signal),
 			databaseDropped: run.result.databaseDropped,
 			yieldedBytes: run.accounting.yieldedBytes,
@@ -1828,7 +1851,6 @@ export function reportForReplay(input: Omit<ReplayVerdictInput, "run">, verdict:
 				bytes: blob.bytes,
 				fetches: blob.fetches,
 			})),
-			modelsCompatDropped: run.result.modelsCompatDropped ?? [],
 			compactionRecordBytes: run.result.compactionRecordSizes?.recordBytes ?? null,
 			compactionIdSetBytes: run.result.compactionRecordSizes?.idSetBytes ?? null,
 			compactionCardTimesBytes: run.result.compactionRecordSizes?.cardTimesBytes ?? null,

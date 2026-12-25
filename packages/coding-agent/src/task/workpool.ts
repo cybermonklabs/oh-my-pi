@@ -346,16 +346,20 @@ export class WorkPool {
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
 				let loaded = false;
-				const answered = answerHistoryFenceAsync(error, async () => {
-					await live.loadHistory(SPAWN_RECORDS_BEFORE_CUT);
-					loaded = true;
-					// A switch while the entries loaded left the session: it is written as a session left.
-					if (live.getSessionId?.() === liveId) {
-						if (holdsSpawnRecord()) appendToLive();
-					} else if (liveId && liveFile) {
-						await this.#discardIn(liveId, liveFile, records, holding);
-					}
-				});
+				const answered = answerHistoryFenceAsync(
+					error,
+					async () => {
+						await live.loadHistory(SPAWN_RECORDS_BEFORE_CUT);
+						loaded = true;
+						// A switch while the entries loaded left the session: it is written as a session left.
+						if (live.getSessionId?.() === liveId) {
+							if (holdsSpawnRecord()) appendToLive();
+						} else if (liveId && liveFile) {
+							await this.#discardIn(liveId, liveFile, records, holding);
+						}
+					},
+					"caller",
+				);
 				writes.push(
 					answered.catch((failure: unknown) => {
 						// Only the load's failure is logged here: a write that fails after it rejects the discards' promise.

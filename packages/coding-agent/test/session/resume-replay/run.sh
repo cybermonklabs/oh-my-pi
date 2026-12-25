@@ -1,10 +1,13 @@
 #!/bin/sh
 # Usage: run.sh <session.jsonl> [build|resume|all|clean]
-# Acceptance needs OMP_TEST_REPLAY_INPUT, the independently recorded prefix/settings/model metadata.
+# Acceptance needs OMP_TEST_REPLAY_INPUT, the independently recorded prefix/settings/model metadata, whose
+# `modelsConfigFile` is the recorded models.yml declaration routed to the model stand-in (models-routing.ts).
 # The script holds the required lock across all its steps; final exports are never acquired by this script.
 # Optional: OMP_TEST_REPLAY_TIMEOUT_S (seconds, default 21600), OMP_TEST_REPLAY_RSS_LIMIT_MIB (common.ts guard),
-# and, for development only, OMP_TEST_REPLAY_ONLY_STOPS="63,8,40" (a subset whose verdict cannot pass) and
-# OMP_TEST_REPLAY_DIAGNOSE=1, which keeps raw error text and stderr in the run directory (a final run refuses it).
+# and, for development only, OMP_TEST_REPLAY_ONLY_STOPS="63,8,40" (a subset whose verdict cannot pass),
+# OMP_TEST_REPLAY_DIAGNOSE=1, which keeps raw error text and stderr in the run directory (a final run refuses it), and
+# OMP_TEST_REPLAY_CPU_PROF=1, which has each replay process write a CPU profile under its process directory and needs
+# OMP_TEST_REPLAY_ONLY_STOPS.
 # A negative control sets OMP_TEST_REPLAY_CONTROL to a name in controls.ts (unset, the run has none, and only such
 # a run on clean trees can pass); a scratch-copy control first makes its copy with prepare-control.sh. A control run
 # also names, in OMP_TEST_REPLAY_CONTROL_BASELINE, a copy of the replay-input.json of the same stops run with no control
@@ -37,6 +40,9 @@ case "$root/" in "$runs/"*) ;; *) printf '%s\n' 'recorded input run directory is
 case "$root" in /|/tmp|/legion|/legion/scratch|/legion/scratch/tmp) printf '%s\n' 'unsafe run root' >&2; exit 2 ;; esac
 if [ "$step" = clean ]; then rm -rf -- "$root"; exit; fi
 case "$step" in build|resume|all) ;; *) printf '%s\n' 'unknown replay step' >&2; exit 2 ;; esac
+# Refused before any step runs; resume.test.ts refuses it as well, for a launch that does not come through here.
+[ -z "${OMP_TEST_REPLAY_CPU_PROF:-}" ] || [ -n "${OMP_TEST_REPLAY_ONLY_STOPS:-}" ] ||
+ { printf '%s\n' 'OMP_TEST_REPLAY_CPU_PROF needs OMP_TEST_REPLAY_ONLY_STOPS' >&2; exit 2; }
 mkdir -p "$root/work" "$root/driver/home" "$root/driver/tmp" "$root/driver/agent" "$root/driver/omp" "$root/driver/xdg/config" "$root/driver/xdg/data" "$root/driver/xdg/state" "$root/driver/xdg/cache" "$root/driver/legion-state" "$root/driver/bin"
 chmod 700 "$root" "$root/driver"
 jj_dir=$root/driver/bin
@@ -56,6 +62,7 @@ run_case() {
  filter=$2
  log=$root/$3
  preload=$4
+ writers_gate=${5:-}
  # `test` must come first: after a flag, Bun reads `test` as the package's `test` script (the whole heavy suite).
  if [ -n "$preload" ]; then
   set -- "$bun" test --no-env-file --no-install --preload "$preload" "$here/$test_file" -t "$filter" --timeout "$((timeout_s * 1000))"
@@ -77,6 +84,8 @@ run_case() {
    OMP_TEST_RESUME_SIZE_RECEIPT="$generated" OMP_TEST_REPLAY_GENERATED_RECEIPT="$generated" \
    OMP_TEST_REPLAY_TIMEOUT_S="$timeout_s" OMP_TEST_REPLAY_ONLY_STOPS="${OMP_TEST_REPLAY_ONLY_STOPS:-}" OMP_TEST_REPLAY_JJ_DIR="$jj_dir" \
    OMP_TEST_REPLAY_DIAGNOSE="${OMP_TEST_REPLAY_DIAGNOSE:-}" \
+   ${OMP_TEST_REPLAY_CPU_PROF:+OMP_TEST_REPLAY_CPU_PROF=$OMP_TEST_REPLAY_CPU_PROF} \
+   ${writers_gate:+OMP_TEST_REPLAY_WRITERS_GATE=$writers_gate} \
    ${OMP_TEST_REPLAY_RSS_LIMIT_MIB:+OMP_TEST_REPLAY_RSS_LIMIT_MIB=$OMP_TEST_REPLAY_RSS_LIMIT_MIB} \
    timeout "$((timeout_s + 300))" "$@"
  ) >"$log" 2>&1
@@ -89,16 +98,28 @@ run_case() {
  printf 'replay-complete log=%s sha256=%s\n' "$log" "$(sha256sum "$log" | cut -d ' ' -f 1)"
 }
 if [ "$step" = build ] || [ "$step" = all ]; then
- # The writers' own test skips without this preload, which only this step gives, and the build relies on those writers.
- run_case build.test.ts 'uses the actual marker and compaction writers with recorded identities and physical ranges' build-writers.log "$here/build-preload.ts" || exit "$?"
- # Bun exits 0 for a skipped test too, and the test skips where the preload installed no bridge: only one test that ran
- # and passed proves the writers.
- if ! grep -qx ' 1 pass' "$root/build-writers.log" || ! grep -qx ' 0 fail' "$root/build-writers.log" ||
-  grep -q '^ [1-9][0-9]* skip$' "$root/build-writers.log"; then
-  printf 'replay-writers-test-not-passed log=%s\n' "$root/build-writers.log" >&2
-  exit 1
- fi
- run_case build.test.ts 'builds the working copy' build.log "$here/build-preload.ts" || exit "$?"
+ # A fork-commit control's commit restores product files whole to an older commit, where the writers' own test below
+ # cannot pass, so its build skips that test; every other build runs it. The build refuses a skip the rule does not
+ # allow and records the outcome in its receipt (controls.ts `replayWritersGateSkippable`, `replayWritersGate`).
+ writers_rule=$(cd "$package" && "$bun" --no-env-file --no-install -e 'const controls = await import("./test/session/resume-replay/controls.ts");
+process.stdout.write(controls.replayWritersGateSkippable(controls.replayControl(process.argv[1])) ? "skip" : "run");' -- "${OMP_TEST_REPLAY_CONTROL:-}") || exit 2
+ case "$writers_rule" in
+ skip) writers_outcome=skipped ;;
+ run)
+  # The writers' own test skips without this preload, which only this step gives, and the build relies on those writers.
+  run_case build.test.ts 'uses the actual marker and compaction writers with recorded identities and physical ranges' build-writers.log "$here/build-preload.ts" || exit "$?"
+  # Bun exits 0 for a skipped test too, and the test skips where the preload installed no bridge: only one test that ran
+  # and passed proves the writers.
+  if ! grep -qx ' 1 pass' "$root/build-writers.log" || ! grep -qx ' 0 fail' "$root/build-writers.log" ||
+   grep -q '^ [1-9][0-9]* skip$' "$root/build-writers.log"; then
+   printf 'replay-writers-test-not-passed log=%s\n' "$root/build-writers.log" >&2
+   exit 1
+  fi
+  writers_outcome=passed
+  ;;
+ *) printf '%s\n' 'replay-writers-rule-unknown' >&2; exit 2 ;;
+ esac
+ run_case build.test.ts 'builds the working copy' build.log "$here/build-preload.ts" "$writers_outcome" || exit "$?"
 fi
 if [ "$step" = resume ] || [ "$step" = all ]; then
  [ -s "$manifest" ] || { printf '%s\n' 'replay manifest missing' >&2; exit 2; }
@@ -107,7 +128,7 @@ if [ "$step" = resume ] || [ "$step" = all ]; then
  # The fixture takes no control but a Legion-commit one (plugin-size-fixture.ts `fixtureControl`), and the verdict needs
  # the receipt only of a run with no control or with such a control: under any other, the fixture's refusal would fail it.
  case "${OMP_TEST_REPLAY_CONTROL:-}" in
- ''|legion-phase-stall-removed|envoy-answers-removed)
+ ''|legion-phase-stall-removed|legion-trial-journal-removed)
   run_case ../rv3-size.test.ts 'keeps all 30 records with their id sets within the writer cap and preserves actual reader answers' generated.log ''
   ;;
  esac

@@ -13,6 +13,7 @@ import {
 	parseKey,
 	parseSgrMouse,
 	type PasteOptions,
+	recordCaughtError,
 	type SlashCommand,
 } from "@oh-my-pi/pi-tui";
 import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -990,6 +991,7 @@ export class InputController {
 			return;
 		}
 		void this.ctx.focusAgentSession(nextId).catch((error: unknown) => {
+			recordCaughtError(error);
 			this.ctx.showStatus(error instanceof Error ? error.message : String(error));
 		});
 	}
@@ -1150,7 +1152,7 @@ export class InputController {
 					// The input loop is parked on the running turn's prompt; resume here.
 					this.ctx.editor.clearDraft();
 					try {
-						await this.ctx.session.resume({ origin: "outside" });
+						await this.ctx.session.resume({ origin: "outside", waiter: "host" });
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 					}
@@ -2047,7 +2049,8 @@ export class InputController {
 				: undefined;
 		if (options.detachedText === undefined) this.ctx.editor.clearDraft(options.historyText);
 
-		this.releaseStaleYieldCompaction();
+		const release = this.releaseStaleYieldCompaction();
+		if (release) await release;
 		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
 			for (let index = 0; index < messages.length; index++) {
 				this.ctx.compactionQueuedMessages.push({
@@ -2184,7 +2187,8 @@ export class InputController {
 		try {
 			// Input hooks pass in submission order (shared with Enter, see `#submissionHookOrder`), so a
 			// slow hook on a queued `/compact` cannot let later input reach the queues first. Dispatch past
-			// this point decides queue placement synchronously.
+			// this point decides queue placement synchronously, unless a queued `/compact`'s position needs the
+			// entries before the cut read first (`releaseStaleYieldCompaction`).
 			const earlier = this.#submissionHookOrder;
 			const hooksDone = Promise.withResolvers<void>();
 			this.#submissionHookOrder = hooksDone.promise;
@@ -2232,7 +2236,8 @@ export class InputController {
 		// main-turn prompt. Builtins keep precedence, as in the dispatch below.
 		// A compaction queued for the next yield holds later follow-ups the same
 		// way, so they run after it.
-		this.releaseStaleYieldCompaction();
+		const release = this.releaseStaleYieldCompaction();
+		if (release) await release;
 		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
 			if (
 				text &&
@@ -2380,11 +2385,29 @@ export class InputController {
 		this.ctx.showStatus(status);
 	}
 
-	/** A queued `/compact` whose conversation is gone (switch, tree move) goes back to the editor. */
-	releaseStaleYieldCompaction(): void {
+	/**
+	 * A queued `/compact` whose conversation is gone (switch, tree move) goes back to the editor. Judged at once where
+	 * the entries held answer; where its position needs the entries before the cut, the promise returned settles once
+	 * those are read and the request then queued is judged again, on the state after that read.
+	 */
+	releaseStaleYieldCompaction(): Promise<void> | undefined {
 		const request = this.ctx.yieldCompaction;
 		if (!request || this.ctx.session.isSessionTransitioning) return;
-		if (!continuesConversation(this.ctx.sessionManager, request)) this.restoreCompactionQueueToEditor();
+		const continues = continuesConversation(this.ctx.sessionManager, request);
+		if (typeof continues === "boolean") {
+			if (!continues) this.restoreCompactionQueueToEditor();
+			return;
+		}
+		return continues.then(
+			() => this.releaseStaleYieldCompaction(),
+			(error: unknown) => {
+				if (this.ctx.yieldCompaction !== request || this.ctx.session.isSessionTransitioning) return;
+				this.ctx.showError(
+					`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				this.restoreCompactionQueueToEditor("Queued input returned to the editor");
+			},
+		);
 	}
 
 	/** Esc stopped the run: a queued `/compact` and the follow-ups behind it go back to the editor. */
@@ -2968,6 +2991,7 @@ export class InputController {
 				{ helpText: `${editorKey("tui.select.cancel")} to paste inline` },
 			);
 		} catch (error) {
+			recordCaughtError(error);
 			logger.warn("large-paste menu failed", { error: error instanceof Error ? error.message : String(error) });
 			choice = undefined;
 		}

@@ -2,6 +2,7 @@
 
 // Autocomplete support
 export * from "./autocomplete";
+export * from "./caught-errors";
 // Components
 export * from "./chat/transcript-browser";
 export * from "./components/box";

@@ -104,8 +104,8 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 			);
 			code = replaceOne(
 				code,
-				"await tool.onSession(event, createCustomToolContext(ctx));",
-				'await resumeHostHandler(ctx.sessionManager as SessionManager, "tool.onSession", sourcePaths?.get(tool.name) ?? tool.name, () => tool.onSession!(event, createCustomToolContext(ctx)));',
+				"await onSession(event, createCustomToolContext(ctx));",
+				'await resumeHostHandler(ctx.sessionManager as SessionManager, "tool.onSession", sourcePaths?.get(tool.name) ?? tool.name, () => onSession(event, createCustomToolContext(ctx)));',
 				file,
 			);
 			code = replaceOne(

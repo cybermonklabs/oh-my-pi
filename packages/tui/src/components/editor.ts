@@ -72,6 +72,7 @@ export type { EditorBorderStyle, EditorTopBorder };
 
 import { type SelectItem, SelectList, type SelectListLayoutOptions, type SelectListTheme } from "./select-list";
 import { editorKey } from "../chrome/keybinding-hints";
+import { recordCaughtError } from "../caught-errors";
 
 /** The TSP root an {@link Editor.describeLayout} hook builds around the `editor` node. */
 export interface NativeEditorLayout {
@@ -5381,6 +5382,7 @@ export class Editor implements Component, Focusable {
 				});
 			}
 		} catch (error) {
+			recordCaughtError(error);
 			if (!signal.aborted && requestId === this.#autocompleteRequestId) {
 				logger.debug("Autocomplete provider failed", { error: String(error) });
 				this.#cancelAutocomplete();

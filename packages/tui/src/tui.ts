@@ -67,6 +67,7 @@ import {
 	visibleWidth,
 } from "./utils";
 import { tmuxClientRendersSixel } from "./tmux";
+import { recordCaughtError } from "./caught-errors";
 
 /** Full-attribute reset terminating each rendered content row. */
 export const SEGMENT_RESET = "\x1b[0m";
@@ -710,8 +711,26 @@ export class Container implements Component {
 export function ownDescription(component: Component, cx: DescribeContext): NativeNode | null {
 	const describe = component.describe;
 	if (describe === undefined) return null;
-	if (describe === Container.prototype.describe && component.render !== Container.prototype.render) return null;
+	if (
+		wrappedOriginal(describe) === Container.prototype.describe &&
+		wrappedOriginal(component.render) !== Container.prototype.render
+	) {
+		return null;
+	}
 	return describe.call(component, cx);
+}
+
+/**
+ * The key under which a host's wrapper of a component's function holds the function it wraps: the coding agent hands
+ * the TUI an extension component's methods wrapped, and a check of which method a component has looks past the wrapper.
+ */
+export const WRAPPED_ORIGINAL: unique symbol = Symbol("pi-tui wrapped original");
+
+/** `value`, or the function it wraps where it is a host's wrapper ({@link WRAPPED_ORIGINAL}). */
+export function wrappedOriginal(value: unknown): unknown {
+	return typeof value === "function"
+		? ((value as { [WRAPPED_ORIGINAL]?: unknown })[WRAPPED_ORIGINAL] ?? value)
+		: value;
 }
 
 interface HardwareCursorState {
@@ -1589,6 +1608,7 @@ export class TUI extends Container {
 		try {
 			rebuilt = this.#outputLostHandler?.() ?? true;
 		} catch (error) {
+			recordCaughtError(error);
 			rebuilt = false;
 			logger.error("Transcript rebuild after lost terminal output failed", { err: error });
 		}
@@ -2634,7 +2654,8 @@ export class TUI extends Container {
 	#runStartListener(listener: StartListener): void {
 		try {
 			listener();
-		} catch {
+		} catch (error) {
+			recordCaughtError(error);
 			// Startup listeners are feature hooks; one broken hook must not prevent rendering.
 		}
 	}

@@ -148,9 +148,14 @@ const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
 const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
 const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
 const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2$/;
-/** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
+/** The heartbeat's own bounds in one message, as a heartbeat of a session whose id it may not write in sends them. */
 const HEARTBEAT_BOUNDS = "SET LOCAL lock_timeout = 500; SET LOCAL idle_in_transaction_session_timeout = 500";
 const HEARTBEAT = /^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* RETURNING session_id$/;
+/** The heartbeat's lock bound, in its one simple query after the opening and the read-only check. */
+const HEARTBEAT_BOUND = "SET LOCAL lock_timeout = 500";
+/** A session whose id is no canonical one: it holds a quote, so it can never be written into a statement's text. */
+const LEGACY_ID = "legacy-o'brien";
+const LEGACY_FILE = `/sessions/p/2026-11-20T00-00-00-000Z_${LEGACY_ID}.jsonl`;
 const INSERT_PART = /^INSERT INTO "public"\.omp_session_files_parts \(path, start_offset, content\) VALUES /;
 const DELETE_STAGING = /^DELETE FROM "public"\.omp_session_files_parts WHERE path >= \$1 AND path < \$2 AND /;
 const STAGED_BYTES =
@@ -904,6 +909,15 @@ const DEFAULT_CAP = postgresWriteIdleCapMs({
 const CLAIM_WRITE_OPENING = pgOpening("write", PRESENT, DEFAULT_CAP);
 const FAST_LEASE = { expiryMs: 2000, heartbeatMs: 20 };
 const HEARTBEAT_OPENING = pgOpening("write", PRESENT, postgresWriteIdleCapMs(FAST_LEASE));
+/**
+ * A heartbeat of {@link ID} as one simple query: the opening, the read-only check, the lock bound, the UPDATE with the
+ * holder token and the session id written in, and COMMIT.
+ */
+const HEARTBEAT_QUERY = new RegExp(
+	`^${`${HEARTBEAT_OPENING}; ${READ_ONLY_CHECK}; ${HEARTBEAT_BOUND}; `.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}` +
+		`UPDATE "public"\\.omp_session_leases SET heartbeat_at = [^;]* WHERE holder = '[0-9a-f]{32}' ` +
+		`AND session_id IN \\('${ID}'\\) RETURNING session_id; COMMIT$`,
+);
 const READ_OPENING = pgOpening("read", PRESENT);
 const PROBE_OPENING = pgOpening("read", new Set());
 /** A title update's transaction. */
@@ -1348,23 +1362,15 @@ describe("the transaction runner's state table", () => {
 		expect(fake.connections.map(ends)).toEqual(fake.connections.map(() => ({ releases: 1, closes: 0 })));
 	});
 
-	it("16. heartbeat: the write opening, the read-only check, the heartbeat's bounds, the UPDATE with bound values, then COMMIT and release(); the refreshed sessions are the UPDATE's rows", async () => {
+	it("16. heartbeat: one simple query of the write opening, the read-only check, the heartbeat's lock bound, the UPDATE with the holder token and the session ids written in, and COMMIT, then release(); the refreshed sessions are the UPDATE's rows", async () => {
 		const { fake, storage, release } = await beating();
 		await until(() => finished(afterClaim(fake)[0]), STATE_WAIT_MS, {
 			what: "the first heartbeat",
 			pollMs: STATE_POLL_MS,
 		});
 		const [beat] = afterClaim(fake);
-		expect(sqls(beat)).toEqual([
-			HEARTBEAT_OPENING,
-			READ_ONLY_SETTINGS,
-			HEARTBEAT_BOUNDS,
-			expect.stringMatching(HEARTBEAT),
-			"COMMIT",
-		]);
-		// The holder token and the session ids are bound parameters.
-		expect(beat?.messages[3]?.values).toContain(ID);
-		expect(beat?.messages[3]?.sql).not.toContain(ID);
+		expect(sqls(beat)).toEqual([expect.stringMatching(HEARTBEAT_QUERY)]);
+		expect(beat?.messages[0]?.values).toBeUndefined();
 		expect(ends(beat)).toEqual({ releases: 1, closes: 0 });
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
 		expect(fake.bare).toEqual([]);
@@ -1378,8 +1384,8 @@ describe("the transaction runner's state table", () => {
 		lost.release?.();
 	});
 
-	it("17. heartbeat, a heartbeat where setting and reset_val of default_transaction_read_only are both on is refused: ROLLBACK, release(), no close(), no UPDATE", async () => {
-		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+	it("17. heartbeat, a heartbeat where setting and reset_val of default_transaction_read_only are both on is refused: the COMMIT after its one query ends the transaction the check's error aborted, release(), no close(), the refusal in the warning", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const { fake, release } = await beating();
 		fake.server.readOnly = { setting: "on", reset_val: "on" };
 		const from = fake.connections.length;
@@ -1388,9 +1394,9 @@ describe("the transaction runner's state table", () => {
 			pollMs: STATE_POLL_MS,
 		});
 		const beat = fake.connections[from];
-		expect(sqls(beat)).toEqual([HEARTBEAT_OPENING, READ_ONLY_SETTINGS, "ROLLBACK"]);
+		expect(sqls(beat)).toEqual([expect.stringMatching(HEARTBEAT_QUERY), "COMMIT"]);
 		expect(ends(beat)).toEqual({ releases: 1, closes: 0 });
-		expect(mentions(debug.mock.calls, READ_ONLY_REFUSAL)).toBe(true);
+		expect(mentions(warn.mock.calls, READ_ONLY_REFUSAL)).toBe(true);
 		fake.server.readOnly = { setting: "off", reset_val: "off" };
 		release?.();
 	});
@@ -1825,37 +1831,57 @@ describe("the lease", () => {
 		release?.();
 	});
 
-	it("a heartbeat whose transaction the server ends after the opening is a failed beat: close(), no warning, the claim kept, the next beat on a new connection", async () => {
-		const repairs = watchRepairs();
+	it("a heartbeat whose connection the server ends in its one query is a failed beat: close(), one failure warning and no repair warning, the claim kept, the next beat on a new connection", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const warned = (message: string) =>
+			warn.mock.calls.filter(([text]) => text === message).map(([, context]) => context);
 		const { fake, storage, release } = await beating();
-		// As the server's idle-in-transaction clock ends a stalled beat: its next message finds the connection gone.
-		fake.server.ends.push(HEARTBEAT);
-		await until(() => fake.server.ends.length === 0, STATE_WAIT_MS, {
-			what: "the server to end a heartbeat",
-			pollMs: STATE_POLL_MS,
-		});
-		const ended = fake.connections.find(connection => connection.closes > 0);
-		expect(sqls(ended)).toEqual([
-			HEARTBEAT_OPENING,
-			READ_ONLY_SETTINGS,
-			HEARTBEAT_BOUNDS,
-			expect.stringMatching(HEARTBEAT),
-		]);
+		// The next heartbeat's connection is the first one reserved from here, and the beat after it the second.
+		const from = fake.connections.length;
+		// As `pg_terminate_backend` ends the backend while the heartbeat's query runs: a FATAL, and the connection gone.
+		fake.server.refuse.push({ match: HEARTBEAT, sqlstate: "57P01", fatal: true, once: true });
+		await until(
+			() =>
+				fake.server.refuse.length === 0 && finished(fake.connections[from]) && finished(fake.connections[from + 1]),
+			STATE_WAIT_MS,
+			{ what: "the server to end a heartbeat, and the next heartbeat", pollMs: STATE_POLL_MS },
+		);
+		const [ended, next] = fake.connections.slice(from);
+		expect(sqls(ended)).toEqual([expect.stringMatching(HEARTBEAT_QUERY)]);
 		expect(ends(ended)).toEqual({ releases: 0, closes: 1 });
-		const after = ended ? fake.connections.indexOf(ended) + 1 : fake.connections.length;
-		await until(() => finished(fake.connections[after]), STATE_WAIT_MS, {
-			what: "the next heartbeat",
+		expect(sqls(next)).toEqual([expect.stringMatching(HEARTBEAT_QUERY)]);
+		expect(ends(next)).toEqual({ releases: 1, closes: 0 });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		expect(warned(REPAIR_WARNING)).toEqual([]);
+		// The ended query may have committed, so the store does not run it again itself: the beat fails, and its retry
+		// is the next beat.
+		expect(warned("SqlSessionStorage lease heartbeat failed")).toEqual([expect.objectContaining({ attempt: 1 })]);
+		release?.();
+	});
+
+	it("a heartbeat of a session whose id is no canonical one writes no id into its text: the opening, the read-only read, the heartbeat's bounds, the UPDATE with bound values, then COMMIT; the claim kept", async () => {
+		const { fake, storage } = await openOnFake(
+			{ sessions: new Map([[LEGACY_FILE, 0]]) },
+			{ claims: true, lease: FAST_LEASE },
+		);
+		const release = await storage.acquireSessionClaim?.(LEGACY_ID, LEGACY_FILE);
+		expect(release).toBeFunction();
+		await until(() => finished(afterClaim(fake)[0]), STATE_WAIT_MS, {
+			what: "the first heartbeat",
 			pollMs: STATE_POLL_MS,
 		});
-		expect(sqls(fake.connections[after])).toEqual([
+		const [beat] = afterClaim(fake);
+		expect(sqls(beat)).toEqual([
 			HEARTBEAT_OPENING,
 			READ_ONLY_SETTINGS,
 			HEARTBEAT_BOUNDS,
 			expect.stringMatching(HEARTBEAT),
 			"COMMIT",
 		]);
-		expect(storage.sessionClaimLost?.(ID)).toBe(false);
-		expect(repairs()).toEqual([]);
+		expect(beat?.messages[3]?.values).toContain(LEGACY_ID);
+		expect(beat?.messages.filter(message => message.sql.includes(LEGACY_ID))).toEqual([]);
+		expect(ends(beat)).toEqual({ releases: 1, closes: 0 });
+		expect(storage.sessionClaimLost?.(LEGACY_ID)).toBe(false);
 		release?.();
 	});
 });
@@ -2337,7 +2363,11 @@ const OPERATIONS = {
 			await until(
 				() =>
 					fake.connections.some(
-						connection => finished(connection) && connection.messages.some(({ sql }) => HEARTBEAT.test(sql)),
+						connection =>
+							finished(connection) &&
+							connection.messages.some(({ sql }) =>
+								sql.split("; ").some(statement => HEARTBEAT.test(statement)),
+							),
 					),
 				STATE_WAIT_MS,
 				{ what: "a heartbeat", pollMs: STATE_POLL_MS },
@@ -2394,10 +2424,10 @@ const OPERATIONS = {
 } satisfies Record<Operation, Driver>;
 
 /**
- * Whether `sql` is an append's first round trip (see `#appendTransaction`): one simple query of the write opening,
- * the read-only read and, for a claim, the fence.
+ * Whether `sql` is a first round trip of `#postgres`: one simple query of the write opening, the read-only read and
+ * the statements after it, an append's fence or a heartbeat's update and COMMIT.
  */
-function opensAppend(sql: string, writeOpenings: ReadonlySet<string>): boolean {
+function opensFirstRoundTrip(sql: string, writeOpenings: ReadonlySet<string>): boolean {
 	for (const opening of writeOpenings) {
 		const begun = `${opening}; ${READ_ONLY_CHECK}`;
 		if (sql === begun || sql.startsWith(`${begun}; `)) return true;
@@ -2418,11 +2448,16 @@ function transactionProblems(fake: FakePostgres): string[] {
 			: first !== undefined &&
 				(first.sql === readOpening ||
 					fake.writeOpenings.has(first.sql) ||
-					opensAppend(first.sql, fake.writeOpenings));
+					opensFirstRoundTrip(first.sql, fake.writeOpenings));
 		if (!first || !opened || first.values !== undefined) {
 			problems.push(`connection ${connection.number} opened with ${first?.sql}`);
 		}
-		if (!last || !(last.sql === "COMMIT" || last.sql === "ROLLBACK")) {
+		// A heartbeat's one query ends its transaction itself.
+		const committedInQuery =
+			connection.messages.length === 1 &&
+			opensFirstRoundTrip(last?.sql ?? "", fake.writeOpenings) &&
+			last?.sql.endsWith("; COMMIT");
+		if (!last || !(last.sql === "COMMIT" || last.sql === "ROLLBACK" || committedInQuery)) {
 			problems.push(`connection ${connection.number} ended with ${last?.sql}`);
 		}
 		if (connection.releases + connection.closes !== 1) {
@@ -2435,8 +2470,8 @@ function transactionProblems(fake: FakePostgres): string[] {
 }
 
 /**
- * The sites no connection of `fake` opened in the site's mode carried. A site of an append's first round trip is
- * one statement of that simple query.
+ * The sites no connection of `fake` opened in the site's mode carried. A site of a first round trip is one statement
+ * of that simple query.
  */
 function missingSites(fake: FakePostgres, sites: Driver["sites"]): string[] {
 	const readOpening = pgOpening("read", new Set(fake.server.parameters));
@@ -2446,7 +2481,7 @@ function missingSites(fake: FakePostgres, sites: Driver["sites"]): string[] {
 		if (mode === "read" ? first.sql === readOpening : fake.writeOpenings.has(first.sql)) {
 			return connection.messages.map(message => message.sql);
 		}
-		if (mode !== "write" || !opensAppend(first.sql, fake.writeOpenings)) return [];
+		if (mode !== "write" || !opensFirstRoundTrip(first.sql, fake.writeOpenings)) return [];
 		return [...first.sql.split("; "), ...rest.map(message => message.sql)];
 	};
 	return sites

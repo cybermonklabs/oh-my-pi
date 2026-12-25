@@ -7,12 +7,18 @@
  * entries; no reducer answers from a shorter history in silence.
  */
 import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { nextSlice, runToCompletion, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-utils/entry-patches";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import { validatedResumeRecord } from "./resume-record-validation";
 import type { ResumeRecord, SessionEntry } from "./session-entries";
 import type { StoredSessionLine } from "./session-entry-ranges";
-import { answerHistoryFence, SessionHistoryNotLoadedError } from "./session-history-error";
+import {
+	answerHistoryFence,
+	answerHistoryFenceAsync,
+	type FenceAnswerOwner,
+	SessionHistoryNotLoadedError,
+} from "./session-history-error";
 import { loadSessionReducers } from "./session-reducer-loaders";
 
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "./tool-result-prunes";
@@ -201,8 +207,32 @@ interface RegisteredReducer {
 }
 
 const registry = new Map<string, RegisteredReducer>();
+let registryRevision = 0;
+
+/** Core can detect re-registration during identity callbacks without invoking those callbacks again. */
+export function sessionReducerRegistryRevision(): number {
+	loadSessionReducers();
+	return registryRevision;
+}
 /** Registrations of older reducer objects remain valid only for a rebind of the same owner and declaration. */
 const registrations = new WeakMap<object, RegisteredReducer>();
+/**
+ * The bound of a core reducer as steps for `event-loop-slice` ({@link setCoreBoundSteps}), by the reducer object core
+ * registered. A reducer an extension registers is held as the object its binding makes, which no core module puts here.
+ */
+const coreBoundSteps = new WeakMap<object, (state: unknown, builtAt: number) => Generator<void, unknown, undefined>>();
+
+/**
+ * Give core's `reducer` its bound as steps, each `yield` ending one unit, for a bound that reads every entry its state
+ * keeps: a record built across turns of the event loop runs them in place of `bound`, which must give what they return.
+ * Core only; extensions have no such path.
+ */
+export function setCoreBoundSteps<State, Answer, Query>(
+	reducer: SessionReducer<State, Answer, Query>,
+	steps: (state: State, builtAt: number) => Generator<void, State, undefined>,
+): void {
+	coreBoundSteps.set(reducer, steps as (state: unknown, builtAt: number) => Generator<void, unknown, undefined>);
+}
 
 interface ValidatedReducerState {
 	readonly encoded: string;
@@ -243,6 +273,22 @@ export function unmatchedReducerBody(reducer: { readonly id: string }, what: str
 	return new SessionHistoryNotLoadedError(`read ${reducer.id} (${what})`);
 }
 
+/** The {@link SessionReducerOwnershipError.code} a plugin matches to tell a refused registration from any other error. */
+export const SESSION_REDUCER_OWNED = "SESSION_REDUCER_OWNED";
+
+/** A registration of a reducer id that another owner registered, refused. */
+export class SessionReducerOwnershipError extends Error {
+	readonly code = SESSION_REDUCER_OWNED;
+	constructor(
+		readonly id: string,
+		readonly owner: string | undefined,
+		readonly refused: string | undefined,
+	) {
+		super(`Session reducer "${id}" belongs to "${owner ?? "host"}"; "${refused ?? "host"}" cannot register it`);
+		this.name = "SessionReducerOwnershipError";
+	}
+}
+
 /** Register `reducer`; only its owning extension may rebind the same id. */
 export function registerSessionReducer<State, Answer, Query>(
 	reducer: SessionReducer<State, Answer, Query>,
@@ -256,10 +302,7 @@ export function registerSessionReducer<State, Answer, Query>(
 	}
 	const previous = registry.get(reducer.id);
 	if (previous && previous.owner !== options.owner) {
-		throw new Error(
-			`Session reducer "${reducer.id}" belongs to "${previous.owner ?? "host"}"; ` +
-				`"${options.owner ?? "host"}" cannot register it`,
-		);
+		throw new SessionReducerOwnershipError(reducer.id, previous.owner, options.owner);
 	}
 	const declared = reducer as unknown as AnySessionReducer;
 	const registration: RegisteredReducer = {
@@ -269,8 +312,20 @@ export function registerSessionReducer<State, Answer, Query>(
 		settings: options.settings,
 	};
 	registry.set(reducer.id, registration);
+	registryRevision++;
 	registrations.set(reducer, registration);
 	registrations.set(registration.reducer, registration);
+}
+
+/**
+ * Whether `reducer` is the very object another owner than `owner` registered under its id. A copy of a plugin at
+ * another path that shares its first copy's reducers hands that object: its binding reads the registration as it is,
+ * which keeps its owner, binding and module hash, so the reducers' digest does not change. A lookalike is no such
+ * object.
+ */
+export function isSessionReducerOfAnotherOwner(reducer: object & { readonly id: string }, owner: string): boolean {
+	const registration = registry.get(reducer.id);
+	return registration !== undefined && registration.owner !== owner && registrations.get(reducer) === registration;
 }
 
 /**
@@ -396,17 +451,36 @@ export function foldSessionReducers(
 	base?: SessionReducerSnapshot,
 	maxBytes?: number,
 ): SessionReducerSnapshot {
+	return runToCompletion(foldSessionReducerSteps(entries, onPath, builtAt, base, maxBytes));
+}
+
+/**
+ * {@link foldSessionReducers} as steps for `event-loop-slice`: each `yield` ends one unit, a reducer's step on one
+ * entry. The reducers and their digest are read once, at the first step, so a reducer registered while the steps
+ * wait between units neither enters this fold nor its digest.
+ */
+export function* foldSessionReducerSteps(
+	entries: readonly SessionEntry[],
+	onPath: ReadonlySet<string>,
+	builtAt: number,
+	base?: SessionReducerSnapshot,
+	maxBytes?: number,
+): Generator<void, SessionReducerSnapshot, undefined> {
 	const digest = sessionReducersDigest();
+	const reducers = [...registered()];
 	const states: Record<string, string> = Object.create(null);
 	let bytes = 0;
-	for (const [id, { reducer }] of registered()) {
+	for (const [id, { reducer }] of reducers) {
 		let state = startState(reducer, base);
 		for (const entry of entries) {
 			const entryOnPath = onPath.has(entry.id);
 			if (reducer.scope === "file" || entryOnPath) reducer.step(state, entry, { onPath: entryOnPath });
+			yield;
 		}
 		if (base && reducer.exact && !reducer.exact(state)) throw new SessionReducerStateInexact(id);
-		if (reducer.bound) state = reducer.bound(state, builtAt);
+		const boundSteps = coreBoundSteps.get(reducer);
+		if (boundSteps) state = yield* boundSteps(state, builtAt);
+		else if (reducer.bound) state = reducer.bound(state, builtAt);
 		const encoded = encodeReducerState(state);
 		states[id] = encoded;
 		bytes += encoded.length;
@@ -415,6 +489,7 @@ export function foldSessionReducers(
 				Object.fromEntries(Object.entries(states).map(([key, value]) => [key, value.length])),
 			);
 		}
+		yield;
 	}
 	return { digest, states };
 }
@@ -493,15 +568,36 @@ export function foldSessionReducer<State, Answer, Query>(
 	path: readonly SessionEntry[],
 	base: ReducerResumeBase | undefined,
 ): State {
+	return runToCompletion(foldSessionReducerEntrySteps(reducer, entries, path, base));
+}
+
+/**
+ * {@link foldSessionReducer} as steps for `event-loop-slice`: each `yield` ends one unit, the start state (`base`'s
+ * stored state decoded, or `init()`) and then each entry's step. It folds the entries before `entriesEnd` and the branch
+ * before `pathEnd`, both taken when it is called, so that entries appended while it waits between units stay for a
+ * later fold to step.
+ */
+export function* foldSessionReducerEntrySteps<State, Answer, Query>(
+	reducer: SessionReducer<State, Answer, Query>,
+	entries: readonly SessionEntry[],
+	path: readonly SessionEntry[],
+	base: ReducerResumeBase | undefined,
+	entriesEnd = entries.length,
+	pathEnd = path.length,
+): Generator<void, State, undefined> {
 	const state = startState(reducer, base?.record.reducers) as State;
 	if (reducer.scope === "path") {
 		const from = base ? path.findIndex(entry => entry.id === base.record.cutEntryId) : 0;
-		for (let index = Math.max(from, 0); index < path.length; index++)
+		for (let index = Math.max(from, 0); index < pathEnd; index++) {
+			yield;
 			reducer.step(state, path[index]!, { onPath: true });
+		}
 		return state;
 	}
-	const ids = new Set(path.map(entry => entry.id));
-	for (let index = base?.start ?? 0; index < entries.length; index++) {
+	const ids = new Set<string>();
+	for (let index = 0; index < pathEnd; index++) ids.add(path[index]!.id);
+	for (let index = base?.start ?? 0; index < entriesEnd; index++) {
+		yield;
 		const entry = entries[index]!;
 		reducer.step(state, entry, { onPath: ids.has(entry.id) });
 	}
@@ -580,7 +676,7 @@ function servesReducer(
 	);
 }
 
-interface CachedRead {
+interface FoldedOver {
 	readonly path: readonly SessionEntry[];
 	readonly revision: string;
 	readonly digest: string;
@@ -588,7 +684,69 @@ interface CachedRead {
 	pathLength: number;
 	/** The build time of the record the state started from; undefined for a fold from `init()`. */
 	readonly builtAt: number | undefined;
+}
+
+interface CachedRead extends FoldedOver {
 	readonly state: unknown;
+}
+
+interface FoldInFlight extends FoldedOver {
+	readonly base: ReducerResumeBase | undefined;
+	readonly steps: Generator<void, unknown, undefined>;
+}
+
+class FullFoldDeferred extends Error {
+	constructor(readonly fence: SessionHistoryNotLoadedError) {
+		super(fence.message);
+	}
+}
+
+interface DriverRead {
+	readonly reducer: object;
+	readonly deferFullFold: boolean;
+	entered: boolean;
+}
+
+/**
+ * A reducer read entered while {@link SessionReducerReads.readAsync} runs its own read: a reducer's `read` read another
+ * reducer, whose fold would run there as one synchronous block. A reducer's `read` reads no other reducer.
+ */
+export class NestedReducerReadError extends Error {
+	constructor(readonly reducerId: string) {
+		super(`Reducer ${reducerId} was read from inside another reducer's read during a sliced read.`);
+		this.name = "NestedReducerReadError";
+	}
+}
+
+/** The inputs of a reducer read over a session ({@link SessionReducerReads.read}), as they are at the read. */
+export interface ReducerReadInputs {
+	readonly entries: readonly SessionEntry[];
+	readonly path: readonly SessionEntry[];
+	readonly revision: string;
+	readonly now: number;
+	readonly holdsEveryEntry: boolean;
+	readonly useRecords: () => boolean | string;
+	readonly sessionId: string;
+	readonly history?: SessionEntryReader;
+	readonly stream?: SessionEntryStreamReader;
+}
+
+function stillServes(
+	folded: FoldedOver,
+	entries: readonly SessionEntry[],
+	path: readonly SessionEntry[],
+	revision: string,
+	digest: string,
+	now: number,
+): boolean {
+	return (
+		folded.path === path &&
+		folded.revision === revision &&
+		entries.length >= folded.entriesLength &&
+		folded.digest === digest &&
+		path.length >= folded.pathLength &&
+		!(folded.builtAt !== undefined && now < folded.builtAt)
+	);
 }
 
 /**
@@ -605,10 +763,13 @@ interface CachedRead {
  * no record this process wrote. `history` and `stream` read the entries before a record's cut that its states name
  * ({@link SessionReducer.read}). The states are kept by the entry list they were folded from, weakly: a state can hold
  * entries, and it goes with the list when the session manager replaces it (a new or branched session, a reload, the
- * release at dispose), not at the next read.
+ * release at dispose), not at the next read. {@link readAsync} folds a slice of the event loop at a time; a
+ * synchronous read that comes meanwhile finishes the same fold.
  */
 export class SessionReducerReads {
 	readonly #reads = new WeakMap<readonly SessionEntry[], Map<object, CachedRead>>();
+	readonly #inFlight = new WeakMap<readonly SessionEntry[], Map<object, FoldInFlight>>();
+	#driverRead: DriverRead | undefined;
 
 	read<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
@@ -623,26 +784,25 @@ export class SessionReducerReads {
 		history?: SessionEntryReader,
 		stream?: SessionEntryStreamReader,
 	): Answer {
+		const driver = this.#driverRead;
+		if (driver?.entered) throw new NestedReducerReadError(reducer.id);
+		if (driver) driver.entered = true;
+		const deferred = driver?.deferFullFold === true && driver.reducer === reducer;
 		const digest = sessionReducersDigest();
 		let cached = this.#reads.get(entries)?.get(reducer);
-		if (
-			!cached ||
-			cached.path !== path ||
-			cached.revision !== revision ||
-			entries.length < cached.entriesLength ||
-			cached.digest !== digest ||
-			path.length < cached.pathLength ||
-			(cached.builtAt !== undefined && now < cached.builtAt)
-		) {
-			const records = useRecords();
-			const found =
-				records === false
-					? undefined
-					: reducerResumeBase(entries, path, now, sessionId, records === true ? undefined : records);
-			const base = found && servesReducer(found, reducer) ? found : undefined;
-			if (!base && !holdsEveryEntry) throw pastReducerBound(reducer, "no usable resume record");
+		if (!cached || !stillServes(cached, entries, path, revision, digest, now)) {
+			const flight = this.#takeFlight(reducer, entries);
+			const taken = flight && stillServes(flight, entries, path, revision, digest, now) ? flight : undefined;
+			const base = taken
+				? taken.base
+				: this.#baseOf(reducer, entries, path, now, holdsEveryEntry, useRecords, sessionId);
 			try {
-				cached = this.#fold(reducer, entries, path, revision, digest, base);
+				if (taken) {
+					cached = this.#install(reducer, entries, taken, runToCompletion(taken.steps));
+					this.#extend(reducer, entries, cached);
+				} else {
+					cached = this.#fold(reducer, entries, path, revision, digest, base);
+				}
 			} catch (error) {
 				if (!base) throw error;
 				if (!holdsEveryEntry) throw pastReducerBound(reducer, "the stored state cannot be folded");
@@ -657,11 +817,192 @@ export class SessionReducerReads {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !holdsEveryEntry || cached.builtAt === undefined) {
 				throw error;
 			}
+			if (deferred) throw new FullFoldDeferred(error);
 			return answerHistoryFence(error, () => {
+				this.#takeFlight(reducer, entries);
 				const full = this.#fold(reducer, entries, path, revision, digest, undefined);
 				return reducer.read(full.state as State, now, query);
 			});
 		}
+	}
+
+	/**
+	 * `read()`, a caller's {@link read} of `reducer` over the session `inputs()` gives, run once a fold of `reducer`
+	 * has kept a state that serves it, the fold a slice of the event loop at a time: it joins the fold over the same
+	 * entries in flight, or starts one. Before each slice it takes `inputs()` again: a fold over a session that changed
+	 * other than by appends is dropped, and another starts. `read()` runs in the synchronous step whose check of the
+	 * slice found budget and whose kept state serves, so that it steps only the entries appended since. Where that
+	 * read goes past a record's bound with every entry held, every entry is folded from `init()` the same way, under
+	 * {@link answerHistoryFenceAsync} for `owner`, and `read()` runs again. A fold from a record that throws gives way
+	 * to one from `init()`. Where `holdsEveryEntry()`, an error of `inputs()` or of a fold from `init()` rejects this,
+	 * so that no synchronous fold runs again up to it; on a partial manager `read()` meets the error on its own path.
+	 * A reducer read that `read()` nests in it throws {@link NestedReducerReadError}. Nothing here fences or records a
+	 * failure.
+	 */
+	async readAsync<State, Answer, Query, T>(
+		reducer: SessionReducer<State, Answer, Query>,
+		inputs: () => ReducerReadInputs,
+		holdsEveryEntry: () => boolean,
+		read: () => T,
+		owner: FenceAnswerOwner,
+	): Promise<T> {
+		const first = await this.#whenFolded(
+			reducer,
+			inputs,
+			holdsEveryEntry,
+			false,
+			(): { readonly answer: T } | { readonly fence: SessionHistoryNotLoadedError } => {
+				try {
+					return { answer: read() };
+				} catch (error) {
+					if (!(error instanceof FullFoldDeferred)) throw error;
+					return { fence: error.fence };
+				}
+			},
+		);
+		if ("answer" in first) return first.answer;
+		return answerHistoryFenceAsync(
+			first.fence,
+			() => this.#whenFolded(reducer, inputs, holdsEveryEntry, true, read),
+			owner,
+		);
+	}
+
+	async #whenFolded<State, Answer, Query, T>(
+		reducer: SessionReducer<State, Answer, Query>,
+		inputs: () => ReducerReadInputs,
+		holdsEveryEntry: () => boolean,
+		fromInit: boolean,
+		read: () => T,
+	): Promise<T> {
+		for (;;) {
+			while (sliceExpired()) await nextSlice();
+			let at: ReducerReadInputs;
+			let digest: string;
+			try {
+				at = inputs();
+				digest = sessionReducersDigest();
+			} catch (error) {
+				if (holdsEveryEntry()) throw error;
+				return this.#driverReads(reducer, !fromInit, read);
+			}
+			const cached = this.#reads.get(at.entries)?.get(reducer);
+			if (
+				cached &&
+				stillServes(cached, at.entries, at.path, at.revision, digest, at.now) &&
+				!(fromInit && cached.builtAt !== undefined)
+			) {
+				return this.#driverReads(reducer, !fromInit, read);
+			}
+			if (!this.#foldSlice(reducer, at, digest, fromInit)) return this.#driverReads(reducer, !fromInit, read);
+		}
+	}
+
+	#driverReads<State, Answer, Query, T>(
+		reducer: SessionReducer<State, Answer, Query>,
+		deferFullFold: boolean,
+		read: () => T,
+	): T {
+		if (this.#driverRead) throw new NestedReducerReadError(reducer.id);
+		this.#driverRead = { reducer, deferFullFold, entered: false };
+		try {
+			return read();
+		} finally {
+			this.#driverRead = undefined;
+		}
+	}
+
+	#foldSlice<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		at: ReducerReadInputs,
+		digest: string,
+		fromInit: boolean,
+	): boolean {
+		const { entries, path } = at;
+		let flight = this.#inFlight.get(entries)?.get(reducer);
+		try {
+			if (
+				!flight ||
+				!stillServes(flight, entries, path, at.revision, digest, at.now) ||
+				(fromInit && flight.base !== undefined)
+			) {
+				flight = undefined;
+				const base = fromInit
+					? undefined
+					: this.#baseOf(reducer, entries, path, at.now, at.holdsEveryEntry, at.useRecords, at.sessionId);
+				flight = this.#startFlight(reducer, at, digest, base);
+			}
+			do {
+				const step = flight.steps.next();
+				if (step.done) {
+					this.#takeFlight(reducer, entries);
+					this.#install(reducer, entries, flight, step.value);
+					return true;
+				}
+			} while (!sliceExpired());
+			return true;
+		} catch (error) {
+			this.#takeFlight(reducer, entries);
+			if (!at.holdsEveryEntry) return false;
+			if (!flight?.base) throw error;
+			this.#startFlight(reducer, at, digest, undefined);
+			return true;
+		}
+	}
+
+	#startFlight<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		at: ReducerReadInputs,
+		digest: string,
+		base: ReducerResumeBase | undefined,
+	): FoldInFlight {
+		const { entries, path } = at;
+		const flight: FoldInFlight = {
+			path,
+			revision: at.revision,
+			digest,
+			entriesLength: entries.length,
+			pathLength: path.length,
+			builtAt: base?.record.builtAt,
+			base,
+			steps: foldSessionReducerEntrySteps(reducer, entries, path, base),
+		};
+		let byReducer = this.#inFlight.get(entries);
+		if (!byReducer) {
+			byReducer = new Map();
+			this.#inFlight.set(entries, byReducer);
+		}
+		byReducer.set(reducer, flight);
+		return flight;
+	}
+
+	#baseOf<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		entries: readonly SessionEntry[],
+		path: readonly SessionEntry[],
+		now: number,
+		holdsEveryEntry: boolean,
+		useRecords: () => boolean | string,
+		sessionId: string,
+	): ReducerResumeBase | undefined {
+		const records = useRecords();
+		const found =
+			records === false
+				? undefined
+				: reducerResumeBase(entries, path, now, sessionId, records === true ? undefined : records);
+		const base = found && servesReducer(found, reducer) ? found : undefined;
+		if (!base && !holdsEveryEntry) throw pastReducerBound(reducer, "no usable resume record");
+		return base;
+	}
+
+	#takeFlight<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		entries: readonly SessionEntry[],
+	): FoldInFlight | undefined {
+		const byReducer = this.#inFlight.get(entries);
+		const flight = byReducer?.get(reducer);
+		byReducer?.delete(reducer);
+		return flight;
 	}
 
 	#fold<State, Answer, Query>(
@@ -672,15 +1013,24 @@ export class SessionReducerReads {
 		digest: string,
 		base: ReducerResumeBase | undefined,
 	): CachedRead {
-		const cached: CachedRead = {
+		const over = {
 			path,
 			revision,
+			digest,
 			entriesLength: entries.length,
 			pathLength: path.length,
 			builtAt: base?.record.builtAt,
-			state: foldSessionReducer(reducer, entries, path, base),
-			digest,
 		};
+		return this.#install(reducer, entries, over, foldSessionReducer(reducer, entries, path, base));
+	}
+
+	#install<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		entries: readonly SessionEntry[],
+		{ path, revision, digest, entriesLength, pathLength, builtAt }: FoldedOver,
+		state: unknown,
+	): CachedRead {
+		const cached: CachedRead = { path, revision, digest, entriesLength, pathLength, builtAt, state };
 		let byReducer = this.#reads.get(entries);
 		if (!byReducer) {
 			byReducer = new Map();

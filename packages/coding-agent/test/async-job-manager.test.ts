@@ -1162,4 +1162,400 @@ describe("AsyncJobManager", () => {
 		await expect(reap).resolves.toBe(true);
 		expect(manager.getJob("hung-1")?.status).toBe("cancelled");
 	});
+
+	// If this regresses, a job a wait watched and left without taking its result counts as delivered, though the result
+	// is dead-lettered once the wait ends: a guard failure the result carries reaches no one.
+	test("answers a watched job's delivery false when its wait ends untaken and its owner has no sink", async () => {
+		const manager = new AsyncJobManager({});
+		const id = manager.register("task", "watched", async () => "result", { ownerId: "Parked" });
+		const delivery = manager.awaitDelivery(id);
+		manager.watchJobs([id]);
+		await manager.getJob(id)?.promise;
+		manager.unwatchJobs([id]);
+		await manager.drainDeliveries({ timeoutMs: 500 });
+		expect(await delivery).toBe(false);
+	});
+
+	// If this regresses, a job whose result a wait took counts as undelivered, or stays unanswered until its row is
+	// evicted, and a guard failure that result carries is reported again though the wait handed it over.
+	test.each([
+		["consumed", (manager: AsyncJobManager, id: string) => manager.consumeJobResults([id])],
+		["acknowledged", (manager: AsyncJobManager, id: string) => manager.acknowledgeDeliveries([id])],
+	] as const)("answers a watched job's delivery true when its wait %s the settled result", async (_how, take) => {
+		const manager = new AsyncJobManager({});
+		const id = manager.register("task", "watched", async () => "result", { ownerId: "Parked" });
+		const delivery = manager.awaitDelivery(id);
+		manager.watchJobs([id]);
+		await manager.getJob(id)?.promise;
+		take(manager, id);
+		manager.unwatchJobs([id]);
+		await manager.drainDeliveries({ timeoutMs: 500 });
+		// A settled answer resolves within the microtasks before the next macrotask.
+		expect(await Promise.race([delivery, scheduler.yield().then(() => "unanswered")])).toBe(true);
+	});
+
+	// If this regresses, a result the owner's sink dropped untaken (its session disposed, or replaced by `/new`) counts
+	// as delivered, also to a caller that asks only after the attempt (a worker's call over its link), and a guard
+	// failure it carries reaches no one.
+	test.each([
+		["at once", (): boolean => false],
+		["through its promise", async (): Promise<boolean> => false],
+	] as const)(
+		"answers a delivery false when the owner's sink answers %s that it dropped the result",
+		async (_how, sink) => {
+			const manager = new AsyncJobManager({});
+			manager.registerDeliverySink("Main", sink);
+			const id = manager.register("task", "dropped", async () => "result", { ownerId: "Main" });
+			const delivery = manager.awaitDelivery(id);
+			await manager.getJob(id)?.promise;
+			await manager.drainDeliveries({ timeoutMs: 500 });
+			expect(await delivery).toBe(false);
+			expect(await manager.awaitDelivery(id)).toBe(false);
+		},
+	);
+
+	// If this regresses, a finished job whose result nobody took counts as delivered once `/new` or a session switch
+	// evicts it, and a guard failure the result carries reaches no one.
+	test("answers false for a finished job evicted before its result was taken", async () => {
+		const manager = new AsyncJobManager({});
+		const id = manager.register("task", "untaken", async () => "result", { ownerId: "Parked" });
+		const delivery = manager.awaitDelivery(id);
+		manager.watchJobs([id]);
+		await manager.getJob(id)?.promise;
+		expect(manager.evictCompletedJobs({ ownerId: "Parked" })).toBe(1);
+		expect(await Promise.race([delivery, scheduler.yield().then(() => "unanswered")])).toBe(false);
+	});
+
+	// If this regresses, a job cancelled once its body had already returned or thrown stores its outcome where no one
+	// reads it, and its delivery stays unanswered until the row is evicted: a guard failure that outcome carries waits
+	// that long for the sink.
+	test.each([
+		["returned", async (): Promise<string> => "result"],
+		[
+			"threw",
+			async (): Promise<string> => {
+				throw new Error("the body failed");
+			},
+		],
+	] as const)("answers false at once for a job cancelled after its body %s", async (_how, body) => {
+		const manager = new AsyncJobManager({});
+		const id = manager.register("task", "cancelled", body, { ownerId: "Main" });
+		const delivery = manager.awaitDelivery(id);
+		expect(manager.cancel(id)).toBe(true);
+		await manager.getJob(id)?.promise;
+		expect(manager.getJob(id)?.status).toBe("cancelled");
+		expect(await Promise.race([delivery, scheduler.yield().then(() => "unanswered")])).toBe(false);
+		expect(await Promise.race([manager.awaitDelivery(id), scheduler.yield().then(() => "unanswered")])).toBe(false);
+	});
+
+	// If this regresses, a foreground job's delivery counts as taken as soon as the job ends, before its call returned
+	// the result: a guard failure the result carries counts as delivered though the call may still drop the result.
+	test("answers a finished foreground job's delivery true only once its call releases the result", async () => {
+		const manager = new AsyncJobManager({});
+		const id = manager.register("task", "foreground", async () => "result", { ownerId: "Main", foreground: true });
+		const delivery = manager.awaitDelivery(id);
+		await manager.getJob(id)?.promise;
+		expect(await Promise.race([delivery, scheduler.yield().then(() => "unanswered")])).toBe("unanswered");
+		manager.releaseForegroundJob(id);
+		expect(await Promise.race([delivery, scheduler.yield().then(() => "unanswered")])).toBe(true);
+	});
+
+	// If this regresses, a foreground job its call cancelled counts as delivered once the call releases it, though the
+	// cancelled job's outcome reaches no one.
+	test("answers false for a foreground job its call cancelled, also once it releases the job", async () => {
+		const manager = new AsyncJobManager({});
+		const id = manager.register("task", "foreground", async () => "result", { ownerId: "Main", foreground: true });
+		const job = manager.getJob(id)!;
+		const delivery = manager.awaitDelivery(id);
+		expect(manager.cancel(id)).toBe(true);
+		manager.releaseForegroundJob(id);
+		await job.promise;
+		expect(await Promise.race([delivery, scheduler.yield().then(() => "unanswered")])).toBe(false);
+	});
+
+	// If this regresses, a foreground job promoted to the background counts as delivered from when it ended in the
+	// foreground, though the owner's sink then drops its result: a guard failure the result carries reaches no one.
+	test.each([
+		["takes", true],
+		["drops", false],
+	] as const)(
+		"answers a promoted foreground job's delivery as the owner's sink %s the result",
+		async (_how, taken) => {
+			const manager = new AsyncJobManager({});
+			const received: string[] = [];
+			manager.registerDeliverySink("Main", (_jobId, text) => {
+				received.push(text);
+				return taken ? undefined : false;
+			});
+			const id = manager.register("task", "foreground", async () => "result", { ownerId: "Main", foreground: true });
+			const delivery = manager.awaitDelivery(id);
+			await manager.getJob(id)?.promise;
+			expect(manager.backgroundJob(id)).toBe(true);
+			await manager.drainDeliveries({ timeoutMs: 500 });
+			expect(received).toEqual(["result"]);
+			expect(await Promise.race([delivery, scheduler.yield().then(() => "unanswered")])).toBe(taken);
+		},
+	);
+
+	/**
+	 * A manager whose owner sink answers as a session's does: it pauses in formatting, then answers "suppressed" where
+	 * the delivery is suppressed by then, and takes the result otherwise. `duringFormat` runs in the pause on the first
+	 * delivery, `afterCheck` between the sink's last check and its answer.
+	 */
+	function heldDelivery(hooks: { duringFormat?: (id: string) => void; afterCheck?: (id: string) => void }) {
+		const manager = new AsyncJobManager({});
+		const formatting = Promise.withResolvers<void>();
+		const received: string[] = [];
+		manager.registerDeliverySink("Main", async (jobId, text) => {
+			if (received.length === 0) {
+				hooks.duringFormat?.(jobId);
+				await formatting.promise;
+			}
+			const suppressed = manager.isDeliverySuppressed(jobId);
+			if (received.length === 0) hooks.afterCheck?.(jobId);
+			received.push(text);
+			return suppressed ? "suppressed" : undefined;
+		});
+		const id = manager.register("task", "held", async () => "result", { ownerId: "Main" });
+		return { manager, id, received, delivery: manager.awaitDelivery(id), endFormatting: formatting.resolve };
+	}
+
+	// If this regresses, a result a wait's watch held back while the owner's sink formatted it counts as delivered,
+	// though the wait then ended without taking it: the owner never receives it, and a guard failure it carries counts
+	// as delivered.
+	test("delivers again a result a watch held back during formatting once the wait ends untaken", async () => {
+		const held = heldDelivery({ duringFormat: jobId => held.manager.watchJobs([jobId]) });
+		await held.manager.getJob(held.id)?.promise;
+		held.endFormatting();
+		await held.manager.drainDeliveries({ timeoutMs: 500 });
+		expect(await Promise.race([held.delivery, scheduler.yield().then(() => "unanswered")])).toBe("unanswered");
+		held.manager.unwatchJobs([held.id]);
+		await held.manager.drainDeliveries({ timeoutMs: 500 });
+		expect(held.received).toEqual(["result", "result"]);
+		expect(await held.delivery).toBe(true);
+	});
+
+	// If this regresses, a wait that ends while the owner's sink is answering "suppressed" leaves the result held with
+	// no unwatch left to deliver it again: the owner never receives it.
+	test("delivers again a held result whose wait ended while the sink answered", async () => {
+		const held = heldDelivery({
+			duringFormat: jobId => held.manager.watchJobs([jobId]),
+			afterCheck: jobId => held.manager.unwatchJobs([jobId]),
+		});
+		await held.manager.getJob(held.id)?.promise;
+		held.endFormatting();
+		await held.manager.drainDeliveries({ timeoutMs: 500 });
+		// The held attempt queues the result again as it ends, after the drain above saw the queue empty.
+		await held.manager.drainDeliveries({ timeoutMs: 500 });
+		expect(held.received).toEqual(["result", "result"]);
+		expect(await Promise.race([held.delivery, scheduler.yield().then(() => "unanswered")])).toBe(true);
+	});
+
+	// If this regresses, a result the owner's sink held for a wait goes back to the queue after its row went while the
+	// sink ran: an evicted job's result reaches the default sink, and a row that took the job's id gets the old result
+	// delivered to its own owner, which also answers that row's delivery.
+	test.each(["evicted", "replaced by a new row"] as const)(
+		"drops a held result whose row was %s while the owner's sink ran",
+		async how => {
+			const unowned: string[] = [];
+			const manager = new AsyncJobManager({
+				onJobComplete: (_jobId, text) => {
+					unowned.push(text);
+				},
+			});
+			const received: string[] = [];
+			const other: string[] = [];
+			let replacement: Promise<boolean> | undefined;
+			manager.registerDeliverySink("Main", (jobId, text) => {
+				received.push(text);
+				// A wait watches the job while the sink formats its result, so the sink answers that the wait holds it.
+				manager.watchJobs([jobId]);
+				// Before the sink answers, the row goes: evicted, and in its place a new row under the same id.
+				manager.evictCompletedJobs();
+				if (how === "replaced by a new row") {
+					manager.register("task", "replacement", () => new Promise<string>(() => {}), {
+						id: jobId,
+						ownerId: "Other",
+					});
+					replacement = manager.awaitDelivery(jobId);
+				}
+				return "suppressed";
+			});
+			manager.registerDeliverySink("Other", (_jobId, text) => {
+				other.push(text);
+			});
+			const id = manager.register("task", "held", async () => "result", { ownerId: "Main" });
+			await manager.getJob(id)?.promise;
+			await manager.drainDeliveries({ timeoutMs: 500 });
+			await manager.drainDeliveries({ timeoutMs: 500 });
+			const answered =
+				replacement && (await Promise.race([replacement, scheduler.yield().then(() => "unanswered")]));
+			expect({ received, unowned, other, answered }).toEqual({
+				received: ["result"],
+				unowned: [],
+				other: [],
+				answered: how === "evicted" ? undefined : "unanswered",
+			});
+		},
+	);
+
+	// If this regresses, an evicted job's sink that answers after a new job took the same id acts on the new job: it
+	// answers the new job's delivery, consumes its result, or queues the old result again under its id.
+	test.each([
+		["takes", (answer: PromiseWithResolvers<boolean>) => answer.resolve(true)],
+		["drops", (answer: PromiseWithResolvers<boolean>) => answer.resolve(false)],
+		["fails on", (answer: PromiseWithResolvers<boolean>) => answer.reject(new Error("the sink's host went away"))],
+	] as const)(
+		"leaves a new job under the same id alone when an evicted job's sink %s the old result late",
+		async (_how, settle) => {
+			const manager = new AsyncJobManager({});
+			const answer = Promise.withResolvers<boolean>();
+			const called = Promise.withResolvers<void>();
+			const received: string[] = [];
+			manager.registerDeliverySink("Main", (_jobId, text) => {
+				received.push(text);
+				called.resolve();
+				return answer.promise;
+			});
+			const id = manager.register("task", "old", async () => "old result", { ownerId: "Main" });
+			await called.promise;
+			expect(manager.evictCompletedJobs()).toBe(1);
+			manager.register("task", "new", () => new Promise<string>(() => {}), { id, ownerId: "Main" });
+			const delivery = manager.awaitDelivery(id);
+			settle(answer);
+			await manager.drainDeliveries({ timeoutMs: 500 });
+			expect({
+				answered: await Promise.race([delivery, scheduler.yield().then(() => "unanswered")]),
+				consumed: manager.isJobResultConsumed(id),
+				pending: manager.hasPendingDeliveries(),
+				received,
+			}).toEqual({ answered: "unanswered", consumed: false, pending: false, received: ["old result"] });
+		},
+	);
+
+	// If this regresses, a result the owner's sink holds for a wait while the manager is disposed goes back to the
+	// queue, and the dispose's drain delivers it again: its delivery counts as taken, though the session it went to is
+	// being torn down, and a guard failure the result carries counts as delivered.
+	test("delivers no held result again once its manager is disposing", async () => {
+		const manager = new AsyncJobManager({});
+		const formatting = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const received: string[] = [];
+		manager.registerDeliverySink("Main", async (_jobId, text) => {
+			received.push(text);
+			if (received.length === 1) {
+				entered.resolve();
+				await formatting.promise;
+				// A wait held the result while the sink formatted it, and ended before the sink answered.
+				return "suppressed";
+			}
+			return true;
+		});
+		const id = manager.register("task", "held", async () => "result", { ownerId: "Main" });
+		const delivery = manager.awaitDelivery(id);
+		await entered.promise;
+		const disposing = manager.dispose({ timeoutMs: 500 });
+		formatting.resolve();
+		await disposing;
+		expect({
+			received,
+			answered: await Promise.race([delivery, scheduler.yield().then(() => "unanswered")]),
+		}).toEqual({ received: ["result"], answered: false });
+	});
+
+	// If this regresses, a delivery retry that runs after retention evicted its job and a new job took the id acts on
+	// the new job: the sink gets the new job's row for the old result, and the retry's answer settles the new job's
+	// delivery and consumes its result.
+	test.each(["still running", "finished with its own result"] as const)(
+		"leaves a new job under the same id alone when an evicted job's delivery retry runs while the new job is %s",
+		async how => {
+			const now = Date.now;
+			let skipped = 0;
+			// The retry's backoff is skipped below, so it runs well inside the new job's retention.
+			vi.spyOn(Date, "now").mockImplementation(() => now() + skipped);
+			const manager = new AsyncJobManager({ retentionMs: 100 });
+			const ownAnswer = Promise.withResolvers<boolean>();
+			const retried = Promise.withResolvers<void>();
+			const oldAttempts: { label?: string; current: boolean }[] = [];
+			manager.registerDeliverySink("Main", (jobId, text, job) => {
+				if (text === "B's result") return ownAnswer.promise;
+				oldAttempts.push({ label: job?.label, current: job !== undefined && job === manager.getJob(jobId) });
+				if (oldAttempts.length === 1) return Promise.reject(new Error("the sink's host is busy"));
+				retried.resolve();
+				return true;
+			});
+			const id = manager.register("task", "A", async () => "A's result", { ownerId: "Main" });
+			await waitForCondition(() => oldAttempts.length === 1);
+			await waitForJobEviction(manager, id);
+			skipped = 60_000;
+			manager.register(
+				"task",
+				"B",
+				how === "still running" ? () => new Promise<string>(() => {}) : async () => "B's result",
+				{ id, ownerId: "Main" },
+			);
+			const delivery = manager.awaitDelivery(id);
+			await retried.promise;
+			await scheduler.yield();
+			expect({
+				answered: await Promise.race([delivery, scheduler.yield().then(() => "unanswered")]),
+				consumed: manager.isJobResultConsumed(id),
+				retry: oldAttempts[1],
+			}).toEqual({ answered: "unanswered", consumed: false, retry: { label: "A", current: false } });
+			if (how === "finished with its own result") {
+				ownAnswer.resolve(false);
+				expect(await delivery).toBe(false);
+			}
+			await manager.dispose({ timeoutMs: 500 });
+		},
+	);
+
+	// If this regresses, a delivery retry that finds its owner's sink gone dead-letters under the id after retention
+	// evicted its job and a new job took the id: the new job's delivery answers false, though nothing delivered it.
+	test("leaves a new job's delivery unanswered when an evicted job's retry finds no sink", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 100 });
+		const failed = Promise.withResolvers<void>();
+		const unregister = manager.registerDeliverySink("Main", () => {
+			failed.resolve();
+			return Promise.reject(new Error("the sink's host is busy"));
+		});
+		const id = manager.register("task", "A", async () => "A's result", { ownerId: "Main" });
+		await failed.promise;
+		unregister();
+		await waitForJobEviction(manager, id);
+		manager.register("task", "B", () => new Promise<string>(() => {}), { id, ownerId: "Other" });
+		const delivery = manager.awaitDelivery(id);
+		await waitForCondition(() => !manager.hasPendingDeliveries());
+		expect(await Promise.race([delivery, scheduler.yield().then(() => "unanswered")])).toBe("unanswered");
+		await manager.dispose({ timeoutMs: 500 });
+	});
+
+	// If this regresses, a job whose body throws before its first await fails before its row is in place: its delivery
+	// is queued with no row, so the default sink's take settles nothing, and with no retention the eviction misses the
+	// row, which then stays with its delivery unanswered.
+	test.each([
+		["the default sink takes its error text", 60_000, true],
+		["no retention evicts it at once", 0, false],
+	] as const)(
+		"answers the delivery of a job whose body throws before its first await once %s",
+		async (_how, retentionMs, answered) => {
+			const received: string[] = [];
+			const manager = new AsyncJobManager({
+				retentionMs,
+				onJobComplete: (_jobId, text) => {
+					received.push(text);
+				},
+			});
+			const id = manager.register("task", "throws at once", () => {
+				throw new Error("the body refused at once");
+			});
+			const delivery = manager.awaitDelivery(id);
+			await manager.drainDeliveries({ timeoutMs: 500 });
+			expect({
+				received,
+				answered: await Promise.race([delivery, scheduler.yield().then(() => "unanswered")]),
+			}).toEqual({ received: ["the body refused at once"], answered });
+			await manager.dispose({ timeoutMs: 500 });
+		},
+	);
 });

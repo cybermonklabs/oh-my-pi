@@ -14,6 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { sessionResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls/context";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-tui/prompt/internal-url-autocomplete";
 import {
 	formatCurrentBranchFullHistory,
@@ -27,12 +28,14 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { nestedChainJson } from "../../../ai/test/helpers/deep-nesting";
+import { deterministic, FullReadStorage, generateEveryKindSession } from "../session/resume-tail-fixture";
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "history-protocol-"));
@@ -330,7 +333,7 @@ describe("history:// protocol", () => {
 		const siblingOnly = "sibling branch text must not leak";
 		const resource = await InternalUrlRouter.instance().resolve("history://current/full", {
 			experimentalContextManagement: true,
-			getSessionBranch: () => branch,
+			getSessionBranch: async () => branch,
 		});
 
 		expect(resource.content).toContain("oldest raw request survives");
@@ -377,7 +380,7 @@ describe("history:// protocol", () => {
 
 		const resource = await InternalUrlRouter.instance().resolve("history://current/full", {
 			experimentalContextManagement: true,
-			getSessionBranch: () => branch,
+			getSessionBranch: async () => branch,
 		});
 
 		const fence = (json: string): string => `\`\`\`json\n${json}\n\`\`\``;
@@ -391,7 +394,7 @@ describe("history:// protocol", () => {
 		await expect(
 			InternalUrlRouter.instance().resolve("history://current/full", {
 				experimentalContextManagement: false,
-				getSessionBranch: currentBranchFixture,
+				getSessionBranch: async () => currentBranchFixture(),
 			}),
 		).rejects.toThrow("experimentalContextManagement");
 		await expect(
@@ -405,13 +408,13 @@ describe("history:// protocol", () => {
 		await expect(
 			InternalUrlRouter.instance().resolve("history://current/full?unexpected=true", {
 				experimentalContextManagement: true,
-				getSessionBranch: currentBranchFixture,
+				getSessionBranch: async () => currentBranchFixture(),
 			}),
 		).rejects.toThrow("Invalid history://current route");
 		await expect(
 			InternalUrlRouter.instance().resolve("history://current/extra", {
 				experimentalContextManagement: true,
-				getSessionBranch: currentBranchFixture,
+				getSessionBranch: async () => currentBranchFixture(),
 			}),
 		).rejects.toThrow("Invalid history://current route");
 	});
@@ -440,6 +443,50 @@ describe("history:// protocol", () => {
 		expect(output.text).toContain("# Current branch — full history");
 		expect(output.text).not.toContain("oldest raw request survives");
 	});
+
+	it("renders current/full of a session read from its newest compaction on as a full open does", async () => {
+		using dir = TempDir.createSync("@omp-current-full-partial-");
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path());
+		const bytes = await Bun.file(fixture.file).bytes();
+		undo();
+		const settings = Settings.isolated();
+		cfgCompactionExperimentalContextManagement.set(settings, true);
+		const currentFull = async (manager: SessionManager): Promise<string> => {
+			const session = makeToolSession(dir.path(), fixture.file, {
+				settings,
+				getSessionId: () => manager.getSessionId(),
+				sessionManager: manager,
+			});
+			const resource = await InternalUrlRouter.instance().resolve(
+				"history://current/full",
+				sessionResolveContext(session),
+			);
+			return resource.content;
+		};
+		const full = await SessionManager.open(fixture.file, dir.path(), new FullReadStorage(), {
+			suppressBreadcrumb: true,
+		});
+		let expected: string;
+		try {
+			expected = await currentFull(full);
+		} finally {
+			await full.close();
+		}
+		expect(expected).toContain("request 1");
+		await Bun.write(fixture.file, bytes);
+		const partial = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(partial.isHistoryLoaded()).toBe(false);
+			const fences = SessionManager.historyFenceHits.total;
+			expect(await currentFull(partial)).toBe(expected);
+			expect(SessionManager.historyFenceHits.total - fences).toBe(0);
+		} finally {
+			await partial.close();
+		}
+	}, 120_000);
 
 	it("read applies line selectors to history transcripts", async () => {
 		AgentRegistry.global().register({

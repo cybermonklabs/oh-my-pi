@@ -91,6 +91,12 @@ export interface ShareSessionOptions {
 	 * undefined to skip redaction entirely.
 	 */
 	obfuscator?: SecretObfuscator;
+	/**
+	 * Cancels the share. It is checked after the snapshot is sealed, right before the upload to a gist
+	 * and right before the upload to the share server: aborted there, nothing is uploaded and
+	 * {@link shareSession} rejects with the signal's reason. An upload already under way is not stopped.
+	 */
+	signal?: AbortSignal;
 }
 
 export interface ShareSessionResult {
@@ -549,7 +555,10 @@ function redactShareMessage(
 	}
 }
 
-/** Share the session; uploads to the share server unless `options.store` is `"gist"`. */
+/**
+ * Share the session; uploads to the share server unless `options.store` is `"gist"`.
+ * Rejects with `options.signal`'s reason when the signal is aborted before an upload starts.
+ */
 export async function shareSession(sm: SessionManager, options?: ShareSessionOptions): Promise<ShareSessionResult> {
 	const data = buildShareSnapshot(sm, options);
 	const keyBytes = new Uint8Array(SHARE_KEY_BYTES);
@@ -560,7 +569,7 @@ export async function shareSession(sm: SessionManager, options?: ShareSessionOpt
 
 	if (options?.store === "gist") {
 		const forGist = await sealToFit(key, data, GIST_MAX_SEALED_BYTES);
-		const gist = await tryCreateGist(forGist.sealed);
+		const gist = await tryCreateGist(forGist.sealed, options.signal);
 		if (gist) {
 			return {
 				url: `${base}/${gist.id}#${keyText}`,
@@ -571,10 +580,10 @@ export async function shareSession(sm: SessionManager, options?: ShareSessionOpt
 			};
 		}
 		// gh unusable or gist creation failed — fall back to the share server.
-		return shareViaServer(key, data, base, keyText, forGist);
+		return shareViaServer(key, data, base, keyText, options.signal, forGist);
 	}
 
-	return shareViaServer(key, data, base, keyText);
+	return shareViaServer(key, data, base, keyText, options?.signal);
 }
 
 /** Strip trailing slashes so `<base>/<id>` composes cleanly. */
@@ -688,7 +697,10 @@ function strippedDataUrl(item: unknown): unknown {
 }
 
 /** Create a secret gist holding base64 of the sealed blob; null when `gh` is unusable. */
-async function tryCreateGist(sealed: Uint8Array): Promise<{ id: string; url: string } | null> {
+async function tryCreateGist(
+	sealed: Uint8Array,
+	signal: AbortSignal | undefined,
+): Promise<{ id: string; url: string } | null> {
 	if (!$which("gh")) return null;
 	const auth = await $`gh auth status`.quiet().nothrow();
 	if (auth.exitCode !== 0) {
@@ -700,6 +712,7 @@ async function tryCreateGist(sealed: Uint8Array): Promise<{ id: string; url: str
 	try {
 		const file = path.join(dir, GIST_FILENAME);
 		await Bun.write(file, Buffer.from(sealed).toString("base64"));
+		signal?.throwIfAborted();
 		const result = await $`gh gist create --public=false ${file}`.quiet().nothrow();
 		if (result.exitCode !== 0) {
 			logger.warn("share: gist creation failed; falling back to share server", {
@@ -725,12 +738,14 @@ async function shareViaServer(
 	data: SessionData,
 	base: string,
 	keyText: string,
+	signal: AbortSignal | undefined,
 	preFit?: SealedSession,
 ): Promise<ShareSessionResult> {
 	const forServer =
 		preFit && preFit.sealed.byteLength <= SERVER_MAX_SEALED_BYTES
 			? preFit
 			: await sealToFit(key, data, SERVER_MAX_SEALED_BYTES);
+	signal?.throwIfAborted();
 	const id = await uploadToServer(forServer.sealed, base);
 	return {
 		url: `${base}/${id}#${keyText}`,

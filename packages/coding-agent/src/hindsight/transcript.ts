@@ -220,6 +220,29 @@ export function cutExcludedText(text: string, patterns: readonly string[]): stri
 	return rest.trim();
 }
 
+const patternDigests = new WeakMap<readonly string[], string>();
+
+function patternsDigest(patterns: readonly string[]): string {
+	let digest = patternDigests.get(patterns);
+	if (digest === undefined) {
+		digest = new Bun.CryptoHasher("sha256").update(JSON.stringify(patterns)).digest("hex");
+		patternDigests.set(patterns, digest);
+	}
+	return digest;
+}
+
+const cutTexts = new WeakMap<SessionEntry, { digest: string; text: string; cut: string }>();
+
+function cutEntryText(entry: SessionEntry, text: string, patterns: readonly string[]): string {
+	if (compilePatterns(patterns).length === 0) return text.trim();
+	const digest = patternsDigest(patterns);
+	const kept = cutTexts.get(entry);
+	if (kept?.digest === digest && kept.text === text) return kept.cut;
+	const cut = cutExcludedText(text, patterns);
+	cutTexts.set(entry, { digest, text, cut });
+	return cut;
+}
+
 /** One `message` entry as the append mode reads it. */
 export interface AppendEntryRecord {
 	entryId: string;
@@ -295,7 +318,10 @@ export function rememberAppendEntryPart(
 	rememberedParts.set(entry, { options, part });
 }
 
-/** What {@link extractAppendRecords} reads of `entry` under `options`. */
+/**
+ * What {@link extractAppendRecords} reads of `entry` under `options`. A message's cut text is kept for `entry` and the
+ * content of `options.excludePatterns`, and served again only for the same text: a body changed in place is cut again.
+ */
 export function appendEntryPart(entry: SessionEntry, options: AppendExtractOptions): AppendEntryPart | undefined {
 	const remembered = rememberedParts.get(entry);
 	if (remembered) {
@@ -314,7 +340,7 @@ export function appendEntryPart(entry: SessionEntry, options: AppendExtractOptio
 	const msg = entry.message;
 	if (msg.role === "user") {
 		const text = extractUserText(msg);
-		const content = cutExcludedText(text, options.excludePatterns);
+		const content = cutEntryText(entry, text, options.excludePatterns);
 		return {
 			kind: "user",
 			entryId: entry.id,
@@ -323,7 +349,7 @@ export function appendEntryPart(entry: SessionEntry, options: AppendExtractOptio
 		};
 	}
 	if (msg.role === "assistant") {
-		const content = cutExcludedText(extractAssistantText(msg), options.excludePatterns);
+		const content = cutEntryText(entry, extractAssistantText(msg), options.excludePatterns);
 		const calls: AppendCallPart[] = [];
 		for (const block of msg.content) {
 			if (block.type === "toolCall") calls.push(callPart(block, options));

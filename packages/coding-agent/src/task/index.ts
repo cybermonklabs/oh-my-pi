@@ -39,6 +39,7 @@ import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specializa
 import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import { TASK_EFFORTS, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import { truncateForPrompt } from "../tools/approval";
+import { markHandled } from "../tools/run-scope";
 import { hasWaitTool } from "../tools/wait";
 import { isIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
@@ -1039,6 +1040,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	};
 	/** Streamed calls' speculative launches, keyed by tool-call id until dispatch adopts or discards them. */
 	readonly #launchSessions = new Map<string, TaskLaunchSession>();
+	/** The speculative runs each call's dispatch adopted, while it runs. */
+	readonly #adoptedRuns = new Map<string, ReadonlyMap<number, SpawnRun>>();
 	readonly #launcher: TaskLauncher = {
 		spawns: args => {
 			// Returning `undefined` here means "this call is invalid": at finalize the launch session
@@ -1277,7 +1280,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					run.tools,
 					spawn.spawnCallId,
 					spawn.acceptedModelAlias,
-					run.resultDropped,
+					run.resultTaken,
 				),
 			{ agentId: spawn.agentId, detached: spawn.detached },
 		);
@@ -1394,7 +1397,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const spawnCallId = context?.spawnCallId ?? toolCallId;
 		try {
 			return await this.#dispatch(toolCallId, rawParams, launchSession, signal, onUpdate, spawnCallId);
+		} catch (error) {
+			// A dispatch that throws after adopting a run and before attaching or discarding it leaves the run's
+			// adoption unanswered, and the failures its result carries waiting on that answer.
+			for (const run of this.#adoptedRuns.get(toolCallId)?.values() ?? []) {
+				run.discardUnattached("task call failed before it attached its speculative launch");
+			}
+			throw error;
 		} finally {
+			this.#adoptedRuns.delete(toolCallId);
 			// No-op once dispatch adopted; otherwise nothing launched early may outlive the call.
 			launchSession?.discard("task call settled without adopting speculative launches");
 		}
@@ -1487,6 +1498,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// becomes a background job here; a run launched under the other mode
 		// (settings flipped mid-stream) cannot be re-homed and starts over.
 		const adopted = launchSession ? await launchSession.adopt(normalizedSpawnParams) : new Map<number, SpawnRun>();
+		this.#adoptedRuns.set(toolCallId, adopted);
 		for (const [index, run] of adopted) {
 			if (run.identity.detached === (manager !== undefined && !itemBlocking[index])) continue;
 			this.#discardLaunch(run, "task execution mode changed after speculative launch");
@@ -1944,9 +1956,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					detached: true,
 					acceptedModelAlias,
 				}));
+				// Asked once the run returns: this body starts before `register` stores the job, and
+				// `awaitDelivery` answers false for a job it does not know. A run that throws carries nothing.
+				// Observed where it is made: an `attach` that throws discards the run before it takes this answer,
+				// and on a worker the answer rejects once the link closes. The run's entry still sees the rejection.
+				const resultTaken = markHandled(
+					activeRun.result.then(
+						() => manager.awaitDelivery(jobId),
+						() => false,
+					),
+				);
 				activeRun.attach({
 					signal: runSignal,
 					onUpdate: forwardSyncProgress,
+					resultTaken,
 					onArtifactsRetained: cleanup => {
 						// Tie the retained temp directory's lifetime to this job
 						// row: the manager runs `cleanup` exactly once, on
@@ -2236,7 +2259,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		tools?: TextTap,
 		spawnCallId: string = toolCallId,
 		acceptedModelAlias?: AcceptedModelAlias,
-		resultDropped?: AbortSignal,
+		resultTaken?: Promise<boolean>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = (params.task ?? "").trim();
@@ -2288,7 +2311,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 				signal,
-				...(resultDropped ? { resultDropped } : {}),
+				...(resultTaken ? { resultTaken } : {}),
 				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),
 				onProgress: progress => {
 					latestProgress = { ...progress, ...taskFileMetadata, recentTools: progress.recentTools.slice() };

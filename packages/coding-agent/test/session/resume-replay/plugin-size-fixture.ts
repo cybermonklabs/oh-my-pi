@@ -9,7 +9,6 @@ import { loadExtensions } from "../../../src/extensibility/extensions/loader";
 import { carryKindRuleOf, carryOf, carryRulesDigest, registerCarryRule } from "../../../src/session/cold-entry-policy";
 import { RESUME_RECORD_MAX_BYTES, readResumeIdSet, readResumeRecord } from "../../../src/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "../../../src/session/session-entries";
-import { SessionHistoryNotLoadedError } from "../../../src/session/session-history-error";
 import { SessionManager } from "../../../src/session/session-manager";
 import {
 	foldSessionReducer,
@@ -31,9 +30,6 @@ import {
 const HOUR = 3_600_000;
 const START = Date.parse("2026-12-01T00:00:00.000Z");
 const MESSAGE = "envoy-message";
-const ANSWERS = "envoy-answers-sent";
-const ANSWER_MARKER =
-	"[Dispatch: what people wrote to this session in the last 72 hours, newest first, word for word. Reference, not a new request.]";
 const WORDS = [
 	"Keep the current role, command receipts and original answer blocks when the session resumes.",
 	"A transport acknowledgement does not authorize a command. Keep the addressed session and attempt together.",
@@ -42,7 +38,12 @@ const WORDS = [
 	"A handed notice stays handed after restart. A held notice keeps its first text until it is handed.",
 	"Use a disposable session store and count the encoded reducer states and the complete entry identifier set.",
 ].join(" ");
-/** The session reducers pi-envoy and pi-legion declare at the head. */
+/**
+ * The session reducers pi-envoy and pi-legion register at Legion commit df5ea21e17b2eee761af8dd2d26067b0b0c0ce1c, in
+ * the order they declare them: `envoySessionReducers` (packages/pi-envoy/src/session-reducers.ts, declared at
+ * extensions/envoy.ts:832-836), then `legionSessionReducers` (packages/pi-legion/src/session-reducers.ts, declared at
+ * extensions/legion.ts:186-187).
+ */
 export const PLUGIN_REDUCERS: readonly string[] = [
 	"pi-envoy.role-record",
 	"pi-envoy.branch-started",
@@ -53,14 +54,12 @@ export const PLUGIN_REDUCERS: readonly string[] = [
 	"pi-envoy.held-notices",
 	"pi-envoy.consumer-state",
 	"pi-envoy.card-times",
-	"pi-envoy.answers",
 	"pi-envoy.live-context",
 	"pi-envoy.card-reads",
 	"pi-envoy.user-turn-origins",
-	"pi-envoy.answers-takes",
 	"pi-legion.phase-stall",
 	"pi-legion.workspace-notices",
-	"pi-legion.controller-records",
+	"pi-legion.trial-journal",
 ];
 
 export interface PluginSizeRow {
@@ -74,8 +73,6 @@ export interface PluginSizeRow {
 	differ: string[];
 	rawPluginCopies: number;
 	reducerCount: number;
-	answerRecords: number;
-	answerAnchorFenced: boolean;
 }
 
 export interface PluginSizeFixtureResult {
@@ -84,7 +81,6 @@ export interface PluginSizeFixtureResult {
 	turns: number;
 	people: number;
 	commands: number;
-	answers: number;
 	writes: number;
 	phaseStalls: number;
 	legacyGateEntries: number;
@@ -221,21 +217,12 @@ function assistant(text: string): AssistantMessage {
 	};
 }
 
-interface AnswerRead {
-	records: { after: string; blocks: readonly string[] }[];
-}
-
-interface AnswerQuery {
-	messages: readonly unknown[];
-	position: boolean;
-}
-
 function measure(
 	manager: SessionManager,
 	reducers: Map<string, AnySessionReducer>,
 	compaction: CompactionEntry,
 	hour: number,
-	expected: { topics: string[]; follows: Record<string, number>; notice: string; answerAt: number; phaseAt: number },
+	expected: { topics: string[]; follows: Record<string, number>; notice: string; phaseAt: number },
 ): PluginSizeRow {
 	const session = manager.getSessionId();
 	const record = readResumeRecord(compaction, session);
@@ -254,8 +241,6 @@ function measure(
 		rawPluginCopies: 0,
 		reducerCount:
 			record === undefined ? 0 : [...reducers.keys()].filter(id => Object.hasOwn(record.reducers.states, id)).length,
-		answerRecords: 0,
-		answerAnchorFenced: false,
 	};
 	if (!record) return row;
 	const entries = manager.getEntries();
@@ -359,36 +344,6 @@ function measure(
 		reported: false,
 		lastMessage: WORDS.slice(0, 250),
 	});
-	const taken = Array.from({ length: hour }, (_, n) => `person-${n}`);
-	check(
-		"pi-envoy.answers-takes",
-		{ session, ids: taken, messages: [] },
-		{
-			taken: new Set(taken),
-			byMessage: new Map(taken.map((id, n) => [`user@${START + n * HOUR + 25 * 60_000}`, new Set([id])])),
-		},
-	);
-	if (reducers.has("pi-envoy.answers")) {
-		const answerQuery: AnswerQuery = { messages: [{ role: "user", timestamp: expected.answerAt }], position: true };
-		const answers = full<AnswerRead, AnswerQuery>("pi-envoy.answers", answerQuery);
-		row.answerRecords = answers.records.length;
-		try {
-			assert.deepStrictEqual(
-				answers.records.map(answer => answer.blocks),
-				[[`${ANSWER_MARKER}\n\n${WORDS}\n\n${WORDS}\n\n${WORDS}`]],
-			);
-		} catch {
-			row.differ.push("pi-envoy.answers.body");
-		}
-		try {
-			partial<AnswerRead, AnswerQuery>("pi-envoy.answers", answerQuery);
-		} catch (error) {
-			if (!(error instanceof SessionHistoryNotLoadedError) || !error.pastBound) throw error;
-			row.answerAnchorFenced = true;
-		}
-		const currentMessages = tailPath.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
-		check("pi-envoy.answers", { messages: currentMessages, position: true });
-	}
 	const phase = branch.findLast(entry => entry.type === "custom" && entry.customType === "legion-phase-stall");
 	if (!phase || Date.parse(phase.timestamp) !== expected.phaseAt) row.differ.push("phase-cadence");
 	return row;
@@ -415,7 +370,6 @@ async function generate(
 		turns: 0,
 		people: 0,
 		commands: 0,
-		answers: 0,
 		writes: 0,
 		phaseStalls: 0,
 		legacyGateEntries: 0,
@@ -501,11 +455,6 @@ async function generate(
 						confirmed_at_ms: now,
 					});
 					manager.appendCustomEntry("envoy-dispatch-command-receipt", { ...address, state: "spent" });
-					manager.appendCustomEntry(ANSWERS, {
-						after: `user@${now}`,
-						blocks: [`${ANSWER_MARKER}\n\n${WORDS}\n\n${WORDS}\n\n${WORDS}`],
-						taken_rule: true,
-					});
 					const call = `write-${hour}`;
 					const question = WORDS.padEnd(2_500, "r");
 					manager.appendMessage({
@@ -539,7 +488,6 @@ async function generate(
 					result.legacyGatePayloadBytes += Buffer.byteLength(question, "utf8");
 					result.people++;
 					result.commands++;
-					result.answers++;
 					result.writes++;
 					result.legacyGateEntries++;
 				}
@@ -591,7 +539,6 @@ async function generate(
 					topics,
 					follows,
 					notice,
-					answerAt: START + hour * HOUR + 25 * 60_000,
 					phaseAt: START + hour * HOUR + 35 * 60_000,
 				}),
 			);
@@ -612,7 +559,6 @@ async function generate(
 			"envoy-consumer-state",
 			"envoy-replay-state",
 			"envoy-replay-notice",
-			"envoy-answers-sent",
 			"envoy-message",
 			"legion-phase-stall",
 			"legion-phase-reminder",
@@ -627,7 +573,6 @@ async function generate(
 		assert.equal(custom("envoy-card-delivered").length, hours * 12);
 		assert.equal(custom("envoy-replay-delivered").length, hours * 12);
 		assert.equal(custom("envoy-dispatch-command-receipt").length, hours * 2);
-		assert.equal(custom(ANSWERS).length, hours);
 		assert.equal(custom("legion-phase-stall").length, hours * 2);
 		assert.equal(custom("envoy-dispatch-handled-attempt").length, hours);
 		assert.equal(custom("envoy-dispatch-message-taken").length, hours);
@@ -667,7 +612,6 @@ export function rowFaults(row: PluginSizeRow, index: number, result: PluginSizeF
 		bytes: row.bytes !== undefined && row.bytes <= RESUME_RECORD_MAX_BYTES,
 		"raw-plugin-copies": row.rawPluginCopies === 0,
 		reducers: row.reducerCount === result.reducers.length,
-		answers: !result.reducers.includes("pi-envoy.answers") || (row.answerRecords === 1 && row.answerAnchorFenced),
 	}).flatMap(([name, held]) => (held ? [] : [name]));
 	return [...faults, ...row.differ.map(id => `differ:${id}`)];
 }

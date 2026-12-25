@@ -2,11 +2,16 @@ import { describe, expect, it, vi } from "bun:test";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { CompactOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { conversationPosition } from "@oh-my-pi/pi-coding-agent/modes/utils/conversation-position";
 import type { CompactMode } from "@oh-my-pi/pi-coding-agent/session/compact-modes";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { deterministic, generateEveryKindSession } from "../session/resume-tail-fixture";
 
 function acpRuntime() {
 	const compact = vi.fn(async (_instructions?: string, _options?: CompactOptions) => {});
@@ -153,4 +158,38 @@ describe("/compact dispatch (TUI)", () => {
 		expect(h.handleCompactCommand).not.toHaveBeenCalled();
 		expect(h.showWarning).toHaveBeenCalled();
 	});
+
+	it("compacts a follow-up /compact sent on a session opened from its newest compaction, reading older entries only for a leaf before the cut", async () => {
+		using dir = TempDir.createSync("@omp-compact-follow-up-partial-");
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path());
+		undo();
+		const partial = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			const h = tuiRuntime();
+			Object.assign(h.runtime.ctx, {
+				sessionManager: partial,
+				session: { isSessionTransitioning: false, isStreaming: false },
+			});
+			// Sent at the leaf, which the entries held hold.
+			await executeBuiltinSlashCommand("/compact", { ...h.runtime, followUp: conversationPosition(partial) });
+
+			expect(h.handleCompactCommand).toHaveBeenCalledTimes(1);
+			expect(partial.isHistoryLoaded()).toBe(false);
+
+			// Sent at a request before the cut, on the branch.
+			await executeBuiltinSlashCommand("/compact", {
+				...h.runtime,
+				followUp: { sessionId: partial.getSessionId(), leafId: fixture.olderRequest },
+			});
+
+			expect(h.handleCompactCommand).toHaveBeenCalledTimes(2);
+			expect(h.showWarning).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(true);
+		} finally {
+			await partial.close();
+		}
+	}, 120_000);
 });

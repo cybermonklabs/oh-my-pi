@@ -9,6 +9,9 @@
  *    launched, aborts every speculative agent.
  * 4. The host only authorizes launches under auto-allow approval with no
  *    extension lifecycle handlers.
+ * 5. A background call whose adoption of a speculative run throws, or whose
+ *    run ends before its executor starts, leaves no rejection of the run's
+ *    delivery answer unhandled.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
@@ -26,10 +29,12 @@ import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
+import { PROBE_TEST_TIMEOUT_MS, runProbe } from "../helpers/probe";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -538,6 +543,170 @@ describe("task speculative launch", () => {
 		// launcher that reaches the executor synchronously.
 		expect(result.isError).toBe(true);
 	});
+
+	// If this regresses, a background task's run counts the guard failures its result carries as delivered once the job
+	// adopts it, though the job's outcome is dead-lettered or evicted before anyone takes it, and they reach no sink.
+	it.each([
+		["delivered", () => new AsyncJobManager({ onJobComplete: () => {} }), true],
+		["dead-lettered", () => new AsyncJobManager({}), false],
+		["evicted", () => new AsyncJobManager({}), false],
+	] as const)(
+		"answers a background task's run whether its result was taken once the job's outcome is %s",
+		async (outcome, makeManager, taken) => {
+			const manager = makeManager();
+			managers.push(manager);
+			const answers = new Map<string, Promise<boolean> | undefined>();
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				answers.set(options.id ?? "?", options.resultTaken);
+				return makeResult(options.id ?? "?");
+			});
+			const tool = await TaskTool.create(createSession(manager));
+			// The watch holds the outcome back until the eviction below.
+			if (outcome === "evicted") manager.watchJobs(["Alpha"]);
+			await tool.execute("tc-background", {
+				context: "ctx",
+				tasks: [{ name: "Alpha", agent: "task", task: "Do A." }],
+			});
+			await manager.getJob("Alpha")!.promise;
+			if (outcome === "evicted") manager.evictCompletedJobs();
+			await manager.drainDeliveries({ timeoutMs: 500 });
+			const unanswered = Promise.withResolvers<"unanswered">();
+			setImmediate(() => unanswered.resolve("unanswered"));
+			expect(await Promise.race([answers.get("Alpha")!, unanswered.promise])).toBe(taken);
+		},
+	);
+
+	// If this regresses, a dispatch that fails after it adopted a speculative run and before it attached it leaves the
+	// run's adoption unanswered: the run goes on unwatched, and a guard failure its result carries waits for an answer
+	// that never comes, which every ledger flush skips.
+	it("discards each adopted run a failed dispatch never attached", async () => {
+		const answers = new Map<string, Promise<boolean> | undefined>();
+		const { tool, session } = await openSession();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const id = options.id ?? "?";
+			answers.set(id, options.resultTaken);
+			const events = spawn(id);
+			options.signal?.addEventListener(
+				"abort",
+				() => {
+					events.aborted.resolve();
+					events.release.resolve();
+				},
+				{ once: true },
+			);
+			events.started.resolve();
+			await events.release.promise;
+			return makeResult(id);
+		});
+		session.update(toolCall, alphaClosed);
+		await spawn("Alpha").started.promise;
+		const allocate = AgentOutputManager.prototype.allocate;
+		vi.spyOn(AgentOutputManager.prototype, "allocate").mockImplementation(async function (
+			this: AgentOutputManager,
+			name: string,
+		) {
+			if (name === "Beta") throw new Error("the output store refused Beta");
+			return allocate.call(this, name);
+		});
+		const outcome = await tool.execute(toolCall.id, args).then(
+			() => "returned",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		const unanswered = <T>(promise: Promise<T> | undefined): Promise<T | "unanswered" | undefined> => {
+			const tick = Promise.withResolvers<"unanswered">();
+			setImmediate(() => tick.resolve("unanswered"));
+			return Promise.race([promise, tick.promise]);
+		};
+		expect({
+			outcome,
+			taken: await unanswered(answers.get("Alpha")),
+			aborted: await unanswered(spawn("Alpha").aborted.promise.then(() => "aborted")),
+		}).toEqual({ outcome: "the output store refused Beta", taken: false, aborted: "aborted" });
+	});
+
+	// If this regresses, a blocking call whose update callback throws while it is handed the progress its speculative
+	// run made before adoption fails, yet the run counts as taken and goes on: nothing reads its result, and the
+	// failures that result carries count as delivered.
+	it("discards a speculative run whose adopter's update callback throws on the progress it replays", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [{ ...taskAgent, blocking: true }],
+			projectAgentsDir: null,
+		});
+		const answers = new Map<string, Promise<boolean> | undefined>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const id = options.id ?? "?";
+			answers.set(id, options.resultTaken);
+			const events = spawn(id);
+			options.signal?.addEventListener(
+				"abort",
+				() => {
+					events.aborted.resolve();
+					events.release.resolve();
+				},
+				{ once: true },
+			);
+			options.onProgress?.({ id, recentTools: [] } as never);
+			events.started.resolve();
+			await events.release.promise;
+			return makeResult(id);
+		});
+		const single = { context: "ctx", tasks: [{ name: "Alpha", agent: "task", task: "Do A." }] };
+		const { tool, session } = await openSession();
+		session.update(toolCall, JSON.stringify(single));
+		await spawn("Alpha").started.promise;
+		session.finalize({ toolCall, args: single });
+		const outcome = await tool
+			.execute(toolCall.id, single, undefined, update => {
+				if (update.details?.progress?.[0]?.id === "Alpha") throw new Error("the renderer refused the update");
+			})
+			.then(
+				() => "returned",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+		const unanswered = <T>(promise: Promise<T> | undefined): Promise<T | "unanswered" | undefined> => {
+			const tick = Promise.withResolvers<"unanswered">();
+			setImmediate(() => tick.resolve("unanswered"));
+			return Promise.race([promise, tick.promise]);
+		};
+		expect({
+			outcome,
+			taken: await unanswered(answers.get("Alpha")),
+			aborted: await unanswered(spawn("Alpha").aborted.promise.then(() => "aborted")),
+		}).toEqual({ outcome: "the renderer refused the update", taken: false, aborted: "aborted" });
+	});
+
+	// If this regresses, a background call whose `attach` of a speculative run throws (its hand-over of the run's
+	// retained artifacts fails) leaves the answer it made for the run unobserved: on a subagent worker that answer is a
+	// call over the link, and once the link closes its rejection goes unhandled. The call runs in a probe process: the
+	// runner would fail on that rejection first.
+	it(
+		"leaves no rejection unhandled when adopting a speculative run throws and the worker's link then closes",
+		async () => {
+			expect(await runProbe("task-taken-chain-probe.ts", "attach-throws")).toEqual({
+				status: "failed",
+				failed: "RPC link worker↔main: getJob got no reply within its deadline",
+				executorStarted: true,
+				unhandled: [],
+			});
+		},
+		PROBE_TEST_TIMEOUT_MS,
+	);
+
+	// If this regresses, a background call whose run ends before its executor starts (an isolated run whose isolation
+	// cannot be prepared, so the subagent setup throws) leaves the run's delivery answer unobserved: on a subagent worker
+	// it rejects once the link closes, and the rejection goes unhandled. The call runs in a probe process.
+	it(
+		"leaves no rejection unhandled when the subagent setup throws before the executor and the worker's link then closes",
+		async () => {
+			expect(await runProbe("task-taken-chain-probe.ts", "setup-throws")).toEqual({
+				status: "failed",
+				failed: expect.stringContaining("Isolated subagent execution could not be prepared"),
+				executorStarted: false,
+				unhandled: [],
+			});
+		},
+		PROBE_TEST_TIMEOUT_MS,
+	);
 });
 
 describe("speculative launch authorization", () => {

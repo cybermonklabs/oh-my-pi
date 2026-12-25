@@ -24,6 +24,7 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import type { FenceAnswerOwner } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -1682,10 +1683,11 @@ describe("prompt and triggered custom message run admission", () => {
 					.mockImplementationOnce(async function (
 						this: SessionMaintenance,
 						assistantMessage: AssistantMessage,
+						owner: FenceAnswerOwner,
 						skipAbortedCheck?: boolean,
 						autoContinue?: boolean,
 					) {
-						const result = await check.call(this, assistantMessage, skipAbortedCheck, autoContinue);
+						const result = await check.call(this, assistantMessage, owner, skipAbortedCheck, autoContinue);
 						session.beginDispose();
 						return result;
 					});

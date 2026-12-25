@@ -2125,14 +2125,34 @@ export class UiHelpers {
 		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first.
 		if (this.ctx.yieldCompaction) return;
 		const origin = this.ctx.compactionQueueOrigin;
+		if (origin && this.ctx.compactionQueuedMessages.length > 0) {
+			// Held behind the queued compaction that just ran: a switch or tree move while it summarized
+			// means they belong to a conversation that is no longer live, so they go back to the editor.
+			const continues = continuesConversation(this.ctx.sessionManager, origin);
+			if (typeof continues !== "boolean") {
+				// The answer reads the entries before the cut first: a request queued, another flush or a pass that
+				// took the origin meanwhile changes what to do, so the flush starts again on the state after that read.
+				try {
+					await continues;
+				} catch (error: unknown) {
+					this.ctx.showError(
+						`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+					);
+					if (this.ctx.yieldCompaction || this.ctx.compactionQueueOrigin !== origin) return;
+					this.ctx.compactionQueueOrigin = undefined;
+					this.ctx.restoreCompactionQueueToEditor("Queued input returned to the editor");
+					return;
+				}
+				return this.flushCompactionQueue(options);
+			}
+			if (!continues) {
+				this.ctx.compactionQueueOrigin = undefined;
+				this.ctx.restoreCompactionQueueToEditor();
+				return;
+			}
+		}
 		this.ctx.compactionQueueOrigin = undefined;
 		if (this.ctx.compactionQueuedMessages.length === 0) return;
-		// Held behind the queued compaction that just ran: a switch or tree move while it summarized
-		// means they belong to a conversation that is no longer live, so they go back to the editor.
-		if (origin && !continuesConversation(this.ctx.sessionManager, origin)) {
-			this.ctx.restoreCompactionQueueToEditor();
-			return;
-		}
 
 		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
 		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];

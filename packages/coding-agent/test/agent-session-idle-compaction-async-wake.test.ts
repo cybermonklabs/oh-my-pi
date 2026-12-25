@@ -284,7 +284,7 @@ describe("idle maintenance history failures", () => {
 			getContextUsage: () => ({ tokens: 10 }),
 			getGoalModeState: () => undefined,
 			getTodoPhases: () => [],
-			runIdleCompaction: async () => {},
+			startIdleCompaction: async () => {},
 			runEphemeralTurn: async () => ({ replyText: "" }),
 			emitNotice: (level: string, message: string, source?: string, cause?: unknown) =>
 				notices.push({ level, message, source, cause }),
@@ -308,7 +308,7 @@ describe("idle maintenance history failures", () => {
 	it.each(failures)("reports %s from idle compaction while the session lives", async (_name, failure) => {
 		const error = failure();
 		const { maintenance, notices } = idleOver(
-			{ runIdleCompaction: async () => Promise.reject(error) },
+			{ startIdleCompaction: async () => Promise.reject(error) },
 			{
 				"recap.enabled": false,
 				"compaction.idleEnabled": true,

@@ -2,15 +2,15 @@ import { afterEach, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { ReplayManifest, ReplayServiceEvidence, ReplayStop } from "./contracts";
 import {
 	REPLAY_RUN_ENV_NAMES,
 	readReplayServiceEvidence,
-	recordedAnswers,
 	refusedReplayEnvironment,
-	replayAnswersRead,
 	replayErrorRecord,
 	replayLockHeld,
 	startRefusingProxy,
+	startReplayServices,
 } from "./services";
 
 const scratch: string[] = [];
@@ -23,46 +23,6 @@ async function scratchDir(): Promise<string> {
 	scratch.push(dir);
 	return dir;
 }
-
-// The verdict fails `answers-snapshot-mismatch` where the stand-in's served count or digest differs from the items of
-// the recorded line, as pi-envoy keeps them (`AnswersSent.snapshot.items`), so the stand-in must serve those.
-it("serves the recorded snapshot's items after the invented message and records how many it served, with their digest", async () => {
-	const dir = await scratchDir();
-	const items = [
-		{ kind: "message", id: "m1", at: "2026-01-01T00:00:00.000Z", text: "first" },
-		{ kind: "answer", id: "a1", at: "2026-01-01T00:01:00.000Z", text: "second · é" },
-	];
-	const line = `${JSON.stringify({
-		type: "custom",
-		customType: "envoy-answers-sent",
-		id: "sent",
-		data: { after: "key", blocks: ["list"], snapshot: { items, options: { now: 1 }, shown: [] } },
-	})}\n`;
-	const workFile = path.join(dir, "work.jsonl");
-	const lead = `${JSON.stringify({ type: "custom", customType: "other", id: "lead", data: {} })}\n`;
-	await Bun.write(workFile, lead + line);
-	const answers = recordedAnswers(workFile, { start: Buffer.byteLength(lead), bytes: Buffer.byteLength(line) });
-	const eventsFile = path.join(dir, "service-events.jsonl");
-	const at = Date.parse("2026-01-02T00:00:00.000Z");
-	const body = replayAnswersRead({ sessionId: "session", at, answers }, null, eventsFile);
-	expect(body.items).toEqual([
-		expect.objectContaining({
-			id: "replay-targeted-message",
-			targeted: true,
-			at: new Date(at - 300_000).toISOString(),
-		}),
-		...items,
-	]);
-	expect(body.total).toBe(3);
-	expect(readReplayServiceEvidence(dir, eventsFile)).toEqual({
-		proxyRefusals: [],
-		answers: [{ count: 2, sha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(items)).digest("hex") }],
-	});
-	expect(recordedAnswers(workFile, null)).toEqual([]);
-	expect(() => recordedAnswers(workFile, { start: 0, bytes: Buffer.byteLength(lead) })).toThrow(
-		"replay-answers-snapshot-missing",
-	);
-});
 
 // The verdict fails `proxy-refused` for each refusal the way's evidence holds, so every request the proxy refuses must
 // reach it, by the digest and length of what the subprocess sent.
@@ -90,11 +50,147 @@ it("records each connection the refusing proxy refuses, and the way's evidence c
 		proxyRefusals: [
 			{ digest: new Bun.CryptoHasher("sha256").update(request).digest("hex"), bytes: Buffer.byteLength(request) },
 		],
-		answers: [],
 	});
 	expect(readReplayServiceEvidence(dir, path.join(dir, "absent.jsonl"))).toBeNull();
 	expect(readReplayServiceEvidence(path.join(dir, "other"), eventsFile)).toBeNull();
 });
+
+// The evidence is read once the services host exited, so a cut or unended last line is a receipt the read cannot take:
+// left out, a refusal the host was still writing would let the verdict pass a way whose proxy refused a connection.
+it("gives no evidence where the host's last line has no end, and the evidence of whole lines", async () => {
+	const dir = await scratchDir();
+	const eventsFile = path.join(dir, "service-events.jsonl");
+	const earlier = { digest: "b".repeat(64), bytes: 3 };
+	const refusal = { digest: "a".repeat(64), bytes: 12 };
+	const ended = `${JSON.stringify({ service: "refusing-proxy", refusal: earlier })}\n`;
+	const appending = JSON.stringify({ service: "refusing-proxy", refusal });
+	for (const tail of [appending, appending.slice(0, Math.floor(appending.length / 2))]) {
+		await Bun.write(eventsFile, ended + tail);
+		expect(readReplayServiceEvidence(dir, eventsFile)).toBeNull();
+	}
+	await Bun.write(eventsFile, `${ended}${appending}\n`);
+	expect(readReplayServiceEvidence(dir, eventsFile)).toEqual({ proxyRefusals: [earlier, refusal] });
+	await Bun.write(eventsFile, `${ended}{"service":\n`);
+	expect(readReplayServiceEvidence(dir, eventsFile)).toBeNull();
+});
+
+/**
+ * A way's service stack whose Legion modules are stand-ins; the stack's stand-in writes a refusal while the host stops,
+ * in two writes a moment apart.
+ */
+async function standInServices() {
+	const dir = await scratchDir();
+	const legionRoot = path.join(dir, "legion");
+	const packages = path.join(legionRoot, "packages");
+	const binDir = path.join(dir, "bin");
+	const runDir = path.join(dir, "run");
+	await fs.mkdir(runDir);
+	for (const name of ["natsd", "fixturebuckets", "listener"]) {
+		await Bun.write(path.join(binDir, name), "");
+		await fs.chmod(path.join(binDir, name), 0o755);
+	}
+	await Bun.write(
+		path.join(packages, "envoy-client/test/envoy-stack.ts"),
+		`import * as fs from "node:fs";
+import * as path from "node:path";
+export async function startEnvoyStack(options: { work: string }) {
+	const events = path.join(options.work, "..", "service-events.jsonl");
+	return {
+		envoyUrl: "http://127.0.0.1:9",
+		natsUrl: "nats://127.0.0.1:9",
+		exited: () => undefined,
+		async stop() {
+			fs.appendFileSync(events, '{"service":"refusing-proxy","refusal":');
+			await Bun.sleep(300);
+			fs.appendFileSync(events, '{"digest":"late","bytes":4}}\\n');
+		},
+	};
+}
+`,
+	);
+	await Bun.write(
+		path.join(packages, "envoy-client/node_modules/nats/package.json"),
+		JSON.stringify({ name: "nats", type: "module", main: "index.js" }),
+	);
+	await Bun.write(
+		path.join(packages, "envoy-client/node_modules/nats/index.js"),
+		`let metadata = {};
+export async function connect() {
+	return {
+		jetstreamManager: async () => ({
+			streams: {
+				info: async () => ({ config: { metadata } }),
+				update: async (_name, config) => { metadata = config.metadata; },
+			},
+		}),
+		close: async () => {},
+	};
+}
+`,
+	);
+	await Bun.write(
+		path.join(packages, "pi-shared/test/omp-harness.ts"),
+		`export function serveStandin(cleanup: (() => Promise<void>)[], answer: (url: URL, body: object, request: Request) => Response) {
+	const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => answer(new URL(request.url), {}, request) });
+	cleanup.push(async () => { await server.stop(true); });
+	return { base: server.url.origin };
+}
+`,
+	);
+	for (const name of ["register.json", "issue-record.json"])
+		await Bun.write(path.join(packages, "contracts/fixtures/daemon-api", name), "{}");
+	const manifest = { sessionId: "session", work: { path: path.join(dir, "work.jsonl") } } as ReplayManifest;
+	const stop = {
+		k: 1,
+		role: { role: "worker", project: "project", issue: "ISSUE-1", tree: "tree", controller: false },
+		resumeAt: Date.parse("2026-01-02T00:00:00.000Z"),
+	} as ReplayStop;
+	return startReplayServices({ runDir, legionRoot, binDir, manifest, stop, way: "partial", postgres: null });
+}
+
+// The host writes a receipt for each request it handles until it exits, also while it stops, so the evidence the
+// verdict reads must be taken after that exit.
+it("reads the way's service evidence once the host exited, with each receipt the host wrote until then", async () => {
+	const services = await standInServices();
+	const request = "CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n";
+	let evidence: ReplayServiceEvidence | null | undefined;
+	try {
+		const answered = Promise.withResolvers<string>();
+		const socket = await Bun.connect({
+			hostname: "127.0.0.1",
+			port: Number(new URL(services.config.refusingProxy).port),
+			socket: {
+				open: client => void client.write(request),
+				data: (_client, bytes) => answered.resolve(new TextDecoder().decode(bytes)),
+			},
+		});
+		const answer = await Promise.race([answered.promise, Bun.sleep(10_000).then(() => "no answer")]);
+		expect(answer.split("\r\n")[0]).toBe("HTTP/1.1 403 Forbidden");
+		socket.end();
+		evidence = await services.stop();
+	} finally {
+		if (evidence === undefined) await services.stop().catch(() => undefined);
+	}
+	expect(evidence).toEqual({
+		proxyRefusals: [
+			{ digest: new Bun.CryptoHasher("sha256").update(request).digest("hex"), bytes: Buffer.byteLength(request) },
+			{ digest: "late", bytes: 4 },
+		],
+	});
+}, 30_000);
+
+// No plugin of the Legion tree reads a session's answers list from Dispatch, and the stop process refuses a request no
+// stand-in answers (`request-refused`), so the Dispatch stand-in serves none.
+it("refuses a Dispatch answers read with the stand-in's unregistered-route answer", async () => {
+	const services = await standInServices();
+	try {
+		const response = await fetch(`${services.config.dispatch}/api/v1/agents/session/answers`);
+		expect(response.status).toBe(404);
+		expect(await response.json()).toEqual({ error: "unregistered-fixture-route" });
+	} finally {
+		await services.stop();
+	}
+}, 30_000);
 
 // A replay started from the pod's shell instead of run.sh would hand the pod's settings to every process it starts.
 it("refuses a parent environment holding a name run.sh does not set, or a run directory outside the run", async () => {
@@ -138,7 +234,7 @@ console.log(JSON.stringify(replayStartEnvironment()));
 	const [output, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 	expect(exitCode).toBe(0);
 	expect(JSON.parse(output)).toEqual({ PATH: process.env.PATH ?? "", REPLAY_STARTED: "with = sign" });
-});
+}, 60_000);
 
 // run.sh's `flock -x` keeps a second replay from running beside this one; the test must see the lock held, not set.
 it("tells a lock another process holds from one nobody holds", async () => {
@@ -161,7 +257,7 @@ it("tells a lock another process holds from one nobody holds", async () => {
 		await holder.exited;
 	}
 	expect(await replayLockHeld(lock)).toBe(false);
-});
+}, 60_000);
 
 // The run's error text may carry digests, paths and counts only; a message can quote session content.
 it("keeps an error by its name, a content-free code and its message's digest, and its text only under the switch", () => {

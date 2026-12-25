@@ -31,6 +31,8 @@ import {
 	Loader,
 	Markdown,
 	minFrameIntervalMs,
+	recordCaughtError,
+	setCaughtErrorRecorder,
 	Spacer,
 	setTerminalTextSizing,
 	setTuiTight,
@@ -102,6 +104,7 @@ import type {
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
 } from "../extensibility/extensions";
+import { observeExtensionFailures } from "../extensibility/extensions/boundary";
 import type {
 	CompactOptions,
 	ExtensionLiveSession,
@@ -1697,7 +1700,17 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	/** The stop control's click: the same handler as the interrupt key. */
 	interruptFromPointer(): void {
-		this.editor.onEscape?.();
+		this.#callEditorCallback(() => this.editor.onEscape?.());
+	}
+	/**
+	 * Runs `call`, which calls one of the editor's callbacks directly rather than from the editor's own methods, observed
+	 * as extension code: an extension editor may have assigned that callback after an await, which its slot keeps
+	 * unbound (`bindExtensionObject`).
+	 */
+	#callEditorCallback<T>(call: () => T): T {
+		return observeExtensionFailures(call, {
+			recordExtensionFailure: error => this.session.sessionManager.recordExtensionHistoryFailure(error),
+		});
 	}
 	/**
 	 * The native HUD pills row: one running-work counter (`omp.hud.pill`) with
@@ -1851,6 +1864,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#autocompleteProviderFactories: AutocompleteProviderFactory[] = [];
 	#cleanupUnsubscribe?: () => void;
 	#restoreHistoryFailureSink?: () => void;
+	#restoreCaughtErrorRecorder?: () => void;
 	#signalTeardown?: SessionTeardown;
 	readonly #version: string;
 	/** Header components below the config warnings + welcome (the startup changelog), retained so a live config-warning change can rebuild the header (#10048). */
@@ -2559,6 +2573,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#restoreHistoryFailureSink?.();
 		this.#restoreHistoryFailureSink = setOrphanedHistoryFailureSink((work, error) =>
 			this.showError(`${work} failed: ${error.message}`),
+		);
+		// A guard failure a plugin's component lets escape into a TUI catch, past the boundary, goes to the ledger.
+		this.#restoreCaughtErrorRecorder?.();
+		this.#restoreCaughtErrorRecorder = setCaughtErrorRecorder(error =>
+			this.session.sessionManager.recordExtensionHistoryFailure(error),
 		);
 
 		this.keybindings = logger.time("InteractiveMode.init:keybindings", () => KeybindingsManager.create());
@@ -3344,6 +3363,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					logger.warn("Extension autocomplete provider factory returned an invalid provider; skipping it");
 				}
 			} catch (error) {
+				recordCaughtError(error);
 				logger.warn("Extension autocomplete provider factory threw; skipping it", { error: String(error) });
 			}
 		}
@@ -4938,7 +4958,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 		// Recover the border's ANSI wrapper by coloring a sentinel and splitting around it.
 		const marker = "\0";
-		const colored = this.editor.borderColor(marker);
+		const colored = this.#callEditorCallback(() => this.editor.borderColor(marker));
 		const markerIndex = colored.indexOf(marker);
 		const status: ComposerStatusCache = {
 			borderColor:
@@ -5288,6 +5308,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			this.rebuildChatFromMessages();
 		} catch (error) {
+			recordCaughtError(error);
 			this.showError(`Could not rebuild the transcript: ${error instanceof Error ? error.message : String(error)}`);
 			return false;
 		}
@@ -5424,14 +5445,18 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (!manager || !(error instanceof SessionHistoryNotLoadedError)) throw error;
 			const generation = this.#todoAutoClearGeneration;
 			let loaded = false;
-			return answerHistoryFenceAsync(error, async () => {
-				await manager.loadHistory(error.message);
-				loaded = true;
-				if (generation !== this.#todoAutoClearGeneration || this.#todoPhasesOwner !== owner) return;
-				void this.#syncTodoHudState(owner);
-				this.#renderTodoList();
-				this.ui.requestRender();
-			}).catch((failure: unknown) => {
+			return answerHistoryFenceAsync(
+				error,
+				async () => {
+					await manager.loadHistory(error.message);
+					loaded = true;
+					if (generation !== this.#todoAutoClearGeneration || this.#todoPhasesOwner !== owner) return;
+					void this.#syncTodoHudState(owner);
+					this.#renderTodoList();
+					this.ui.requestRender();
+				},
+				"caller",
+			).catch((failure: unknown) => {
 				if (loaded) throw failure;
 				logger.warn("Failed to read the session's older entries for the TODO HUD", { error: failure });
 			});
@@ -8478,86 +8503,97 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	stop(): void {
-		this.syncIdleMaintenanceView(null);
-		this.#hidePlanReview();
-		this.#appearanceRefreshRequest = undefined;
-		// Settle any pending approval prompt as dismissed (deny). The
-		// controller stays aborted: approvals still queued behind the approval
-		// mutex deny on arrival instead of prompting a torn-down UI. `init`
-		// installs a fresh one.
-		this.#dialogLifetime.abort();
-		this.#streamPublisher?.dispose();
-		this.#streamPublisher = undefined;
-		void this.#recorder?.stop();
-		this.#recorder = undefined;
-		// Last chance to refresh the startup status placeholder for the next launch.
-		clearTimeout(this.#composerStatusPersistTimer);
-		this.#composerStatusPersistTimer = undefined;
-		this.#persistComposerStatus();
-		if (this.loadingAnimation) {
-			this.#stopLoadingAnimation(false);
+		// Teardown reaches plugin code (an editor's borderColor, a widget's dispose): its throw still leaves the
+		// terminal restored, and surfaces once that is done.
+		try {
+			this.syncIdleMaintenanceView(null);
+			this.#hidePlanReview();
+			this.#appearanceRefreshRequest = undefined;
+			// Settle any pending approval prompt as dismissed (deny). The
+			// controller stays aborted: approvals still queued behind the approval
+			// mutex deny on arrival instead of prompting a torn-down UI. `init`
+			// installs a fresh one.
+			this.#dialogLifetime.abort();
+			this.#streamPublisher?.dispose();
+			this.#streamPublisher = undefined;
+			void this.#recorder?.stop();
+			this.#recorder = undefined;
+			// Last chance to refresh the startup status placeholder for the next launch.
+			clearTimeout(this.#composerStatusPersistTimer);
+			this.#composerStatusPersistTimer = undefined;
+			this.#persistComposerStatus();
+			if (this.loadingAnimation) {
+				this.#stopLoadingAnimation(false);
+			}
+			this.#micCursor?.dispose();
+			this.#micCursor = undefined;
+			// Stop the shared tool-spinner ticker: a live block missed by per-component
+			// stopAnimation would otherwise keep an 80ms interval pinning the process.
+			stopSharedSpinnerTicker();
+			this.#liveCommandController.dispose();
+			this.#clearJudgmentBatchProgress();
+			this.#downloadActivityHud.dispose();
+			this.#cancelTodoAutoClearTimer();
+			this.#cancelObserverUiSyncTimer();
+			this.#cancelGoalContinuation();
+			clearInterval(this.#jobsSheetTimer);
+			this.#jobsSheetTimer = undefined;
+			if (this.#sttController) {
+				this.#sttController.dispose();
+				this.#sttController = undefined;
+			}
+			this.#extensionUiController.clearExtensionTerminalInputListeners();
+			this.#extensionUiController.clearHookWidgets();
+			this.#extensionUiController.disposeComposerShapes();
+			for (const unsubscribe of this.#eventBusUnsubscribers) {
+				unsubscribe();
+			}
+			this.#eventBusUnsubscribers = [];
+			this.#observerRegistry.dispose();
+			this.#agentRegistryUnsubscribe?.();
+			this.#agentRegistryUnsubscribe = undefined;
+			this.#agentRegistrySubscriptionTarget = undefined;
+			this.#eventController.dispose();
+			this.#codexResetFireworksController.dispose();
+			this.statusLine.dispose();
+			if (this.#resizeHandler) {
+				process.stdout.removeListener("resize", this.#resizeHandler);
+				this.#resizeHandler = undefined;
+			}
+			if (this.unsubscribe) {
+				this.unsubscribe();
+			}
+			if (this.#cleanupUnsubscribe) {
+				this.#cleanupUnsubscribe();
+			}
+			this.#disposeImageBlobWriter?.();
+			this.#disposeImageBlobWriter = undefined;
+			this.#hideSessionInfo();
+		} finally {
+			this.#restoreHistoryFailureSink?.();
+			this.#restoreHistoryFailureSink = undefined;
+			// Clear the process-global consent handler so it doesn't outlive this
+			// InteractiveMode instance (e.g. test harnesses, headless re-init).
+			setAutoQaConsentHandler(null, null);
+			setCfgApprovalHost(null);
+			setWordPredictionHost(undefined);
+			try {
+				if (this.#ownsStartedUi) {
+					this.ui.stop();
+					this.#ownsStartedUi = false;
+				}
+			} finally {
+				// After the stop's final history flush, whose TUI catches still record into this session's ledger.
+				this.#restoreCaughtErrorRecorder?.();
+				this.#restoreCaughtErrorRecorder = undefined;
+			}
+			// The markdown renderer's extension-link state and the transcript presenters are process-wide;
+			// release this session's only after the TUI's final history flush, which still draws with them.
+			setExtensionLinks([]);
+			setExtensionLinkPicking(undefined);
+			setTranscriptPresenters([]);
+			this.isInitialized = false;
 		}
-		this.#micCursor?.dispose();
-		this.#micCursor = undefined;
-		// Stop the shared tool-spinner ticker: a live block missed by per-component
-		// stopAnimation would otherwise keep an 80ms interval pinning the process.
-		stopSharedSpinnerTicker();
-		this.#liveCommandController.dispose();
-		this.#clearJudgmentBatchProgress();
-		this.#downloadActivityHud.dispose();
-		this.#cancelTodoAutoClearTimer();
-		this.#cancelObserverUiSyncTimer();
-		this.#cancelGoalContinuation();
-		clearInterval(this.#jobsSheetTimer);
-		this.#jobsSheetTimer = undefined;
-		if (this.#sttController) {
-			this.#sttController.dispose();
-			this.#sttController = undefined;
-		}
-		this.#extensionUiController.clearExtensionTerminalInputListeners();
-		this.#extensionUiController.clearHookWidgets();
-		this.#extensionUiController.disposeComposerShapes();
-		for (const unsubscribe of this.#eventBusUnsubscribers) {
-			unsubscribe();
-		}
-		this.#eventBusUnsubscribers = [];
-		this.#observerRegistry.dispose();
-		this.#agentRegistryUnsubscribe?.();
-		this.#agentRegistryUnsubscribe = undefined;
-		this.#agentRegistrySubscriptionTarget = undefined;
-		this.#eventController.dispose();
-		this.#codexResetFireworksController.dispose();
-		this.statusLine.dispose();
-		if (this.#resizeHandler) {
-			process.stdout.removeListener("resize", this.#resizeHandler);
-			this.#resizeHandler = undefined;
-		}
-		if (this.unsubscribe) {
-			this.unsubscribe();
-		}
-		if (this.#cleanupUnsubscribe) {
-			this.#cleanupUnsubscribe();
-		}
-		this.#restoreHistoryFailureSink?.();
-		this.#restoreHistoryFailureSink = undefined;
-		// Clear the process-global consent handler so it doesn't outlive this
-		// InteractiveMode instance (e.g. test harnesses, headless re-init).
-		setAutoQaConsentHandler(null, null);
-		setCfgApprovalHost(null);
-		setWordPredictionHost(undefined);
-		this.#disposeImageBlobWriter?.();
-		this.#disposeImageBlobWriter = undefined;
-		this.#hideSessionInfo();
-		if (this.#ownsStartedUi) {
-			this.ui.stop();
-			this.#ownsStartedUi = false;
-		}
-		// The markdown renderer's extension-link state and the transcript presenters are process-wide;
-		// release this session's only after the TUI's final history flush, which still draws with them.
-		setExtensionLinks([]);
-		setExtensionLinkPicking(undefined);
-		setTranscriptPresenters([]);
-		this.isInitialized = false;
 	}
 
 	async #quitHostOwned(code: number): Promise<void> {
@@ -8623,6 +8659,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * so the conversation stays in memory and `/export` and `/dump` still have it.
 	 */
 	#disposeSession(reason?: postmortem.Reason): Promise<void> {
+		// The host stops reading here: a quit, a restart's exec or a signal ends the process, and a failed close leaves
+		// only `/export` and `/dump`. A post-turn pass still loading at the close reports no fence for a prompt into it
+		// or for this mode's own wait.
+		this.session.endHostRecoveryWaits();
 		return this.session.dispose({
 			mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 			reason,
@@ -8874,7 +8914,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Quiesce in a loop: an admitted submission that settles may have started a turn
 		// whose recovery work waitForIdle() must observe again before the final decision.
 		for (;;) {
-			await this.session.waitForIdle();
+			await this.session.waitForIdle({ waiter: "host" });
 			if (!this.session.hasAdmittedSubmission) break;
 			await this.session.waitForAdmittedSubmissions();
 		}
@@ -9510,7 +9550,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#uiHelpers.renderInitialMessages(options);
 		this.syncRetryHintRow();
 		// A switch or tree move that replays the transcript strands a `/compact` queued for the old position.
-		this.#inputController.releaseStaleYieldCompaction();
+		await this.#inputController.releaseStaleYieldCompaction();
 	}
 	/**
 	 * Reconcile the idle "F5 to Retry" status row with the transcript tail:
@@ -10292,7 +10332,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					const settledData = partial ? await partial.withHistory(read) : read();
 					if (settledData && isCurrent()) appendReveal(settledData);
 				};
-				void (fence ? answerHistoryFenceAsync(fence, reveal) : reveal()).catch(error =>
+				void (fence ? answerHistoryFenceAsync(fence, reveal, "caller") : reveal()).catch(error =>
 					logger.warn("Failed to persist TODO HUD reveal", { error }),
 				);
 			}

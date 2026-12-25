@@ -12,27 +12,15 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
-import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { SLOW_TYPE, slowKeyHook } from "./session/resume-record-yield-fixture";
+import { assistant, FullReadStorage, MiB, user } from "./session/resume-tail-fixture";
 
-/**
- * Regression test for the snapcompact frame dead-end.
- *
- * A branch whose LAST entry is a snapcompact CompactionEntry billed past the
- * maintenance threshold (FRAME_TOKEN_ESTIMATE × frames) dead-ends every pass:
- * prepareCompaction returns undefined (nothing after the entry to summarize),
- * and the elide/image rescue tiers only inspect "message"/"custom_message"
- * entries, so the `type: "compaction"` tail escapes both and the no-progress
- * warning re-fires on every resume — the shape issue #4786's rescue does not
- * cover.
- *
- * The fix rebuilds the trailing archive locally via snapcompact.compact() at
- * a threshold-derived frame budget (planArchive truncates the oldest chars),
- * persists it through appendCompaction, and skips the misleading no-progress
- * warning.
- */
 describe("AgentSession snapcompact frame dead-end rescue", () => {
 	let tempDir: TempDir;
 	let session: AgentSession;
@@ -85,9 +73,12 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		preArchiveKeptText?: string;
 		/** Bundled model to run on instead of Claude Sonnet 4.5. */
 		model?: Model;
+		slowMessages?: number;
+		/** Run on this manager, which already holds the archived branch (as a resume opens it), seeding nothing. */
+		sessionManager?: SessionManager;
 	}): Promise<void> {
 		tempDir = TempDir.createSync("@pi-snapcompact-frame-dead-end-");
-		sessionManager = SessionManager.inMemory(tempDir.path());
+		sessionManager = options.sessionManager ?? SessionManager.inMemory(tempDir.path());
 
 		let extensionRunner: ExtensionRunner | undefined;
 		if (options.hookArchiveFrames !== undefined) {
@@ -138,39 +129,40 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			...(options.visionModel === false ? { input: ["text" as const] } : {}),
 		};
 
-		// Seed the poisoned shape: one user turn, then (unless the hook supplies
-		// the archive) a trailing snapcompact CompactionEntry as the LAST branch
-		// entry — the real prepareCompaction must hit its
-		// last-entry-is-compaction guard organically.
-		const userEntryId = sessionManager.appendMessage({
-			role: "user",
-			content: "hello",
-			timestamp: Date.now(),
-		});
-		if (options.preArchiveKeptText !== undefined && options.hookArchiveFrames === undefined) {
-			// A kept-recent entry BETWEEN firstKeptEntryId and the archive:
-			// buildSessionContext re-emits it before the compaction entry, so
-			// the rescue budget must charge it too.
-			sessionManager.appendMessage({
-				role: "toolResult",
-				toolCallId: "call-kept",
-				toolName: "bash",
-				content: [{ type: "text", text: options.preArchiveKeptText }],
-				isError: false,
+		if (!options.sessionManager) {
+			for (let index = 0; index < (options.slowMessages ?? 0); index++) {
+				sessionManager.appendCustomMessageEntry(SLOW_TYPE, `slow note ${index}`, false);
+			}
+			const userEntryId = sessionManager.appendMessage({
+				role: "user",
+				content: "hello",
 				timestamp: Date.now(),
 			});
-		}
-		if (options.hookArchiveFrames === undefined) {
-			sessionManager.appendCompaction(
-				"Archived history onto stale snapcompact frames.",
-				"stale snapcompact archive",
-				userEntryId,
-				150_000,
-				{
-					details: { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
-					preserveData: makeArchivePreserveData(options.frameCount),
-				},
-			);
+			if (options.preArchiveKeptText !== undefined && options.hookArchiveFrames === undefined) {
+				// A kept-recent entry BETWEEN firstKeptEntryId and the archive:
+				// buildSessionContext re-emits it before the compaction entry, so
+				// the rescue budget must charge it too.
+				sessionManager.appendMessage({
+					role: "toolResult",
+					toolCallId: "call-kept",
+					toolName: "bash",
+					content: [{ type: "text", text: options.preArchiveKeptText }],
+					isError: false,
+					timestamp: Date.now(),
+				});
+			}
+			if (options.hookArchiveFrames === undefined) {
+				sessionManager.appendCompaction(
+					"Archived history onto stale snapcompact frames.",
+					"stale snapcompact archive",
+					userEntryId,
+					150_000,
+					{
+						details: { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
+						preserveData: makeArchivePreserveData(options.frameCount),
+					},
+				);
+			}
 		}
 
 		const agent = new Agent({
@@ -200,6 +192,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 
 	afterEach(async () => {
 		try {
+			slowKeyHook.once = undefined;
 			await session?.dispose();
 		} finally {
 			await tempDir?.remove();
@@ -255,6 +248,167 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		await compactionDone;
 		await session.waitForIdle();
 	}
+
+	async function createFullBuildRescue(): Promise<CompactionEntry> {
+		await createSession({ frameCount: SEEDED_FRAME_COUNT, slowMessages: 300 });
+		const stale = sessionManager
+			.getBranch()
+			.findLast((entry): entry is CompactionEntry => entry.type === "compaction");
+		if (!stale) throw new Error("Expected a stale compaction");
+		// Without a reusable record the rescue must visit the slow entries before the kept boundary.
+		delete stale.resume;
+		session.replaceMessagesFromSessionContext(session.buildDisplaySessionContext().messages);
+		vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		vi.spyOn(session, "getContextUsage").mockImplementation(() =>
+			sessionManager.getEntries().some(entry => entry.type === "compaction" && entry.id !== stale.id)
+				? { tokens: 30_000, contextWindow: 200_000, percent: 15 }
+				: { tokens: 190_000, contextWindow: 200_000, percent: 95 },
+		);
+		vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 0,
+			blocksDropped: 0,
+			tokensFreed: 0,
+		});
+		vi.spyOn(snapcompact, "compact").mockResolvedValue({
+			summary: "Rebuilt archive at a smaller frame budget.",
+			shortSummary: "rebuilt snapcompact archive",
+			firstKeptEntryId: stale.firstKeptEntryId,
+			tokensBefore: 150_000,
+			details: { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
+			preserveData: makeArchivePreserveData(4),
+		});
+		return stale;
+	}
+
+	/**
+	 * A session file of about 1.1 MiB, written through `SessionManager`, that a resume reads from its stale snapcompact
+	 * archive's cut on: padding, the kept user turn, then the archive. Answers the file and the kept turn, the entry
+	 * the resume cuts at.
+	 */
+	async function archivedTranscript(dir: string): Promise<{ file: string; kept: string }> {
+		const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+		manager.appendModelChange("anthropic/claude-sonnet-4-5");
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile()!;
+		const stat = new FileSessionStorage();
+		for (let n = 0; stat.statSync(file).size < 1.1 * MiB; n++) {
+			manager.appendMessage(
+				n % 2 === 0 ? user("x".repeat(3800)) : assistant("y".repeat(3700), "anthropic", "claude-sonnet-4-5"),
+			);
+		}
+		const kept = manager.appendMessage(user("hello"));
+		manager.appendCompaction(
+			"Archived history onto stale snapcompact frames.",
+			"stale snapcompact archive",
+			kept,
+			150_000,
+			{
+				details: { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
+				preserveData: makeArchivePreserveData(SEEDED_FRAME_COUNT),
+			},
+		);
+		await manager.close();
+		return { file, kept };
+	}
+
+	it("waits for the full resume build before applying a frame rescue and retains ordinary appends", async () => {
+		const stale = await createFullBuildRescue();
+		const before = JSON.stringify(session.agent.state.messages);
+		const timer = Promise.withResolvers<void>();
+		let compactionsAtTimer: string[] = [];
+		let messagesAtTimer: string | undefined;
+		let appendedId: string | undefined;
+		// Fake time cannot prove that the full build gives a real timer a turn before committing.
+		slowKeyHook.once = () => {
+			setTimeout(() => {
+				compactionsAtTimer = sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "compaction")
+					.map(entry => entry.id);
+				messagesAtTimer = JSON.stringify(session.agent.state.messages);
+				appendedId = sessionManager.appendMessage({
+					role: "user",
+					content: "RESCUE_BUILD_APPEND",
+					timestamp: Date.now(),
+				});
+				timer.resolve();
+			}, 0);
+		};
+		const notices = collectNotices();
+		const results: (compactionModule.CompactionResult | undefined)[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") results.push(event.result);
+		});
+
+		await triggerMaintenance();
+		await withTimeout(timer.promise, 2_000, "Frame rescue did not build a full resume record");
+
+		expect(compactionsAtTimer).toEqual([stale.id]);
+		expect(messagesAtTimer).toBe(before);
+		const entries = sessionManager.getEntries();
+		const compactions = entries.filter((entry): entry is CompactionEntry => entry.type === "compaction");
+		expect(compactions).toHaveLength(2);
+		const rebuilt = compactions[1]!;
+		const ids = entries.map(entry => entry.id);
+		expect(ids.indexOf(appendedId!)).toBeGreaterThan(-1);
+		expect(ids.indexOf(appendedId!)).toBeLessThan(ids.indexOf(rebuilt.id));
+		expect(session.agent.state.messages).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					role: "compactionSummary",
+					summary: "Rebuilt archive at a smaller frame budget.",
+				}),
+				expect.objectContaining({ role: "user", content: "RESCUE_BUILD_APPEND" }),
+			]),
+		);
+		expect(rebuilt.resume?.entryCount).toBe(300);
+		expect(rebuilt.resume?.cutEntryId).toBe(stale.firstKeptEntryId);
+		expect(JSON.stringify(rebuilt.resume)).not.toContain("RESCUE_BUILD_APPEND");
+		expect(stale.summary).toBe("Archived history onto stale snapcompact frames.");
+		expect(snapcompact.getPreservedArchive(stale.preserveData)?.frames).toHaveLength(SEEDED_FRAME_COUNT);
+		expect(snapcompact.getPreservedArchive(rebuilt.preserveData)?.frames).toHaveLength(4);
+		expect(results).toEqual([
+			expect.objectContaining({ summary: "Rebuilt archive at a smaller frame budget.", preserveData: undefined }),
+		]);
+		expect(notices.filter(notice => notice.message.includes(NO_PROGRESS_FRAGMENT))).toEqual([]);
+		expect(notices.filter(notice => notice.message.includes("rebuilt the trailing snapcompact archive"))).toEqual([
+			expect.objectContaining({ level: "info", source: NOTICE_SOURCE }),
+		]);
+	});
+
+	it("leaves live context unchanged when a frame rescue is cancelled during its resume build", async () => {
+		const stale = await createFullBuildRescue();
+		const timer = Promise.withResolvers<void>();
+		let messagesAtAbort = "";
+		// Fake time cannot prove that cancellation can arrive between the real build's slices.
+		slowKeyHook.once = () => {
+			setTimeout(() => {
+				session.agent.state.messages.push({
+					role: "user",
+					content: "RESCUE_BUILD_LIVE_ONLY",
+					timestamp: Date.now(),
+				});
+				messagesAtAbort = JSON.stringify(session.agent.state.messages);
+				void session.abortCompaction("cancel frame rescue resume build");
+				timer.resolve();
+			}, 0);
+		};
+		const notices = collectNotices();
+
+		await triggerMaintenance();
+		await withTimeout(timer.promise, 2_000, "Frame rescue did not build a full resume record");
+
+		expect(JSON.stringify(session.agent.state.messages)).toBe(messagesAtAbort);
+		expect(
+			sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "compaction")
+				.map(entry => entry.id),
+		).toEqual([stale.id]);
+		expect(notices.filter(notice => notice.message.includes("rebuilt the trailing snapcompact archive"))).toEqual([]);
+	});
 
 	it("rebuilds a stale trailing snapcompact archive and skips the no-progress warning", async () => {
 		await createSession({ frameCount: SEEDED_FRAME_COUNT });
@@ -512,6 +666,99 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		expect(active?.warning).toContain(NO_PROGRESS_FRAGMENT);
 		expect(active?.warning).toContain(IMAGE_REMEDY_FRAGMENT);
 	});
+
+	// Unmocked, this check never reads the whole branch before a load: the rebuild keeps the stale archive's first kept
+	// entry (#rerenderSnapcompactArchive), where a resume cuts, so the held entries still hold the preparation's start;
+	// and a rebuild that kept an entry from before the cut would meet the fence in its own append's projection, which
+	// reads the history first (#appendCompactionAfterFence). So a mocked compactionStartsOnPath reports it gone.
+	it("checks tier 0's progress on a session read from its newest compaction on as a full open does (held branch reported gone by a mocked compactionStartsOnPath)", async () => {
+		using dir = TempDir.createSync("@pi-snapcompact-frame-partial-");
+		const { file, kept } = await archivedTranscript(dir.path());
+		const bytes = await Bun.file(file).bytes();
+		const REBUILT_SUMMARY = "Rebuilt archive at a smaller frame budget.";
+		const run = async (storage: FileSessionStorage) => {
+			await Bun.write(file, bytes);
+			const manager = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+			const partial = !manager.isHistoryLoaded();
+			await createSession({ frameCount: SEEDED_FRAME_COUNT, sessionManager: manager });
+			try {
+				vi.spyOn(session.agent, "prompt").mockResolvedValue();
+				vi.spyOn(session.agent, "continue").mockResolvedValue();
+				vi.spyOn(session, "getContextUsage").mockReturnValue({
+					tokens: 190000,
+					contextWindow: 200000,
+					percent: 95,
+				});
+				const shakeSpy = vi
+					.spyOn(session, "shake")
+					.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
+				// The pass's own frame rescue fails to render, so the dead-end rescue's tier 0 rebuilds the archive.
+				const compactSpy = vi
+					.spyOn(snapcompact, "compact")
+					.mockRejectedValueOnce(new Error("frame render failed"))
+					.mockResolvedValueOnce({
+						summary: REBUILT_SUMMARY,
+						shortSummary: "rebuilt snapcompact archive",
+						firstKeptEntryId: kept,
+						tokensBefore: 150_000,
+						details: { readFiles: [], modifiedFiles: [] },
+						preserveData: makeArchivePreserveData(4),
+					});
+				const checks = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
+				const notices = collectNotices();
+				const ends: unknown[] = [];
+				session.subscribe(event => {
+					if (event.type === "auto_compaction_end") {
+						ends.push({
+							summary: event.result?.summary,
+							skipped: event.skipped,
+							errorMessage: event.errorMessage,
+						});
+					}
+				});
+				const startsOnPath = compactionModule.compactionStartsOnPath;
+				let reportedGone = 0;
+				vi.spyOn(compactionModule, "compactionStartsOnPath").mockImplementation((path, settings, model) => {
+					if (!path.some(entry => entry.type === "compaction" && entry.summary === REBUILT_SUMMARY)) {
+						return startsOnPath(path, settings, model);
+					}
+					reportedGone++;
+					return false;
+				});
+				await triggerMaintenance();
+				for (const check of checks.mock.results) await check.value;
+				await manager.loadHistory();
+				const compactions = manager
+					.getBranch()
+					.filter((entry): entry is CompactionEntry => entry.type === "compaction")
+					.map(entry => ({
+						summary: entry.summary,
+						firstKeptEntryId: entry.firstKeptEntryId,
+						frames: snapcompact.getPreservedArchive(entry.preserveData)?.frames.length,
+						warning: entry.warning,
+					}));
+				const outcome = {
+					compactions,
+					notices,
+					ends,
+					compactCalls: compactSpy.mock.calls.length,
+					shakeCalls: shakeSpy.mock.calls.length,
+				};
+				return { partial, reportedGone, outcome };
+			} finally {
+				await session.dispose();
+				vi.restoreAllMocks();
+			}
+		};
+		const full = await run(new FullReadStorage());
+		await tempDir.remove();
+		const resumed = await run(new FileSessionStorage());
+		expect(full.partial).toBe(false);
+		expect(resumed.partial).toBe(true);
+		expect(resumed.reportedGone).toBeGreaterThan(0);
+		expect(full.outcome.compactCalls).toBe(2);
+		expect(resumed.outcome).toEqual(full.outcome);
+	}, 120_000);
 
 	it("does not continue for a next-run steer alone after a frame rescue that frees too little", async () => {
 		await createSession({ frameCount: SEEDED_FRAME_COUNT });

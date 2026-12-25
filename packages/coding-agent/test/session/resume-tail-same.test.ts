@@ -57,6 +57,7 @@ import { type } from "@oh-my-pi/omptype";
 import { baseUsageTotals, usageOriginOf } from "./base-readers";
 import { ReplayDoubtOracle } from "./resume-replay/doubt-oracle";
 import { ReplayPositionOracle } from "./resume-replay/position-oracle";
+import { PLUGIN_REDUCERS } from "./resume-replay/plugin-size-fixture";
 import {
 	decideReads,
 	memoryReadCause,
@@ -134,9 +135,7 @@ beforeAll(async () => {
 	await declareResumeExtensions(dir.path());
 	pluginReducers = registering.mock.calls.map(([reducer]) => reducer as AnySessionReducer);
 	registering.mockRestore();
-	expect(pluginReducers.map(reducer => reducer.id)).toEqual(
-		expect.arrayContaining(["pi-envoy.replay-ledger", "pi-envoy.card-times", "pi-legion.workspace-notices"]),
-	);
+	expect(pluginReducers.map(reducer => reducer.id).toSorted()).toEqual(PLUGIN_REDUCERS.toSorted());
 }, 120_000);
 
 afterAll(async () => {
@@ -144,30 +143,41 @@ afterAll(async () => {
 	console.log(`resume same peak RSS: ${Math.round(process.resourceUsage().maxRSS / 1024)} MiB`);
 });
 
-/** The queries a pod's plugins read their reducers with, by reducer id; any other reducer is read with none. */
-function pluginQuery(id: string, session: PodSession): unknown {
+/** An `experiments` record as pi-legion's launch reader writes one, which no generated session journals. */
+const UNJOURNALED_TRIAL_RECORD = {
+	v: 1,
+	live: {
+		experiment: "experiment-absent",
+		arm: "old",
+		issueKey: "POD-1",
+		intendedText: "Instructions no launch carried.",
+		surface: "system_prompt",
+	},
+};
+
+/** The queries a pod's plugins read their reducers with, by reducer id; any other reducer is read once with none. */
+function pluginQueries(id: string, session: PodSession): unknown[] {
 	switch (id) {
 		case "pi-envoy.replay-ledger":
-			return "restore";
+			return ["restore"];
 		case "pi-envoy.card-times":
-			return session.events;
+			return [session.events];
 		case "pi-envoy.card-reads":
-			return { cards: new Set(session.cards), owed: new Set() };
+			return [{ cards: new Set(session.cards), owed: new Set() }];
 		case "pi-envoy.consumer-state":
-			return session.envoySession;
-		case "pi-envoy.answers":
-			return { messages: [], position: false };
-		case "pi-envoy.answers-takes":
-			return { session: session.envoySession, ids: [], messages: [] };
+			return [session.envoySession];
 		case "pi-envoy.handled-attempts":
-			return { attempts: [], messages: [] };
+			return [{ attempts: [], messages: [] }];
 		case "pi-envoy.command-receipts":
-			return { session: session.envoySession, keys: [] };
+			return [{ session: session.envoySession, keys: [] }];
 		case "pi-envoy.user-turn-origins":
-		case "pi-legion.controller-records":
-			return [];
+			return [[]];
+		case "pi-legion.trial-journal":
+			// A prompt asks whether the branch journals a prepared policy, and a journal write whether it journals a
+			// record: the generated sessions journal none.
+			return [{ prepared: true }, { record: UNJOURNALED_TRIAL_RECORD }];
 		default:
-			return undefined;
+			return [undefined];
 	}
 }
 
@@ -220,10 +230,12 @@ function openReaders(
 			`recall ${scope}`,
 			() => read(recallReducer, { scope, texts: session.recallTexts }),
 		]),
-		...pluginReducers.map((reducer): [string, () => unknown] => [
-			reducer.id,
-			() => read(reducer as SessionReducer<unknown, unknown, unknown>, pluginQuery(reducer.id, session)),
-		]),
+		...pluginReducers.flatMap(reducer =>
+			pluginQueries(reducer.id, session).map((query, _index, queries): [string, () => unknown] => [
+				queries.length === 1 ? reducer.id : `${reducer.id} ${JSON.stringify(query)}`,
+				() => read(reducer as SessionReducer<unknown, unknown, unknown>, query),
+			]),
+		),
 	];
 	if (!hindsight) return readers;
 	for (const { scope, documentId } of session.documents) {
@@ -243,7 +255,7 @@ function openReaders(
 			["document entities", { scope, documentId, documentEntities: true }],
 		];
 		for (const [name, query] of queries)
-			readers.push([`memory ${name} of ${scope}`, () => readMemoryTranscript(manager, query)]);
+			readers.push([`memory ${name} of ${scope}`, () => readMemoryTranscript(manager, query, undefined, "caller")]);
 	}
 	return readers;
 }
@@ -518,7 +530,7 @@ describe("the record rebuilds the check allows", () => {
 		const builds = watchRecordBuilds();
 		const session = SessionManager.inMemory();
 		let newest = "";
-		let decided: { allowed: string[]; refused: string[] };
+		let decided: { allowed: string[]; refused: string[]; onRecord: number };
 		try {
 			// More origins than the record's newest two buckets of 1,024 keep, so it drops the oldest.
 			for (let n = 0; n < 2 * 1024 + 100; n++) {
@@ -541,6 +553,7 @@ describe("the record rebuilds the check allows", () => {
 		} finally {
 			decided = builds.decided([session.getEntries()]);
 		}
+		expect(decided.onRecord).toBeGreaterThan(0);
 		expect(decided.refused).toEqual([]);
 	});
 });
@@ -604,6 +617,7 @@ describe("a partial resume gives the model and each reader what a full resume gi
 					}
 					// Every record built from every entry after a refused `exact`, at the compaction the session wrote it.
 					const rebuilt = builds.decided(await Promise.all(files.map(storedEntries)));
+					expect(rebuilt.onRecord).toBeGreaterThan(0);
 					expect(rebuilt.refused).toEqual([]);
 					// A partial open holds of the keyed rule only what the newest record carries: the newest record of each
 					// key in force at its build, as a fold of every entry before its cut finds them, alpha's ended by its

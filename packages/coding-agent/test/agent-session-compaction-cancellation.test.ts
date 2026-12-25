@@ -31,6 +31,7 @@ import {
 	cfgCompactionAutoContinue,
 	cfgCompactionExperimentalContextManagement,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { SLOW_TYPE, slowKeyHook } from "./session/resume-record-yield-fixture";
 
 type HookMode = "extension-veto" | "park";
 
@@ -49,13 +50,19 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 	});
 
 	afterEach(async () => {
+		slowKeyHook.once = undefined;
 		await session?.dispose();
 		authStorage.close();
 		tempDir.removeSync();
 		vi.restoreAllMocks();
 	});
 
-	async function createSession(mode: HookMode, entered?: () => void, gate?: Promise<void>): Promise<AgentSession> {
+	async function createSession(
+		mode: HookMode,
+		entered?: () => void,
+		gate?: Promise<void>,
+		slowMessages = 0,
+	): Promise<AgentSession> {
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			pi => {
@@ -110,6 +117,9 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 			convertToLlm,
 		});
 
+		for (let index = 0; index < slowMessages; index++) {
+			sessionManager.appendCustomMessageEntry(SLOW_TYPE, `slow note ${index}`, false);
+		}
 		sessionManager.appendMessage({ role: "user", content: "first turn", timestamp: Date.now() });
 		sessionManager.appendMessage({
 			role: "assistant",
@@ -214,6 +224,100 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 	});
 
 	if (!experimental) {
+		it("waits for the full resume build before committing manual compaction and retains ordinary appends", async () => {
+			session = await createSession("park", undefined, undefined, 300);
+			const manager = session.sessionManager;
+			session.replaceMessagesFromSessionContext(session.buildDisplaySessionContext().messages);
+			const before = JSON.stringify(session.agent.state.messages);
+			const keptId = manager.getLeafId()!;
+			const timer = Promise.withResolvers<void>();
+			let compactionsAtTimer: string[] = [];
+			let messagesAtTimer: string | undefined;
+			let appendedId: string | undefined;
+			// Fake time cannot prove that the full build gives a real timer a turn before committing.
+			slowKeyHook.once = () => {
+				setTimeout(() => {
+					compactionsAtTimer = manager
+						.getEntries()
+						.filter(entry => entry.type === "compaction")
+						.map(entry => entry.id);
+					messagesAtTimer = JSON.stringify(session.agent.state.messages);
+					appendedId = manager.appendMessage({
+						role: "user",
+						content: "MANUAL_BUILD_APPEND",
+						timestamp: Date.now(),
+					});
+					timer.resolve();
+				}, 0);
+			};
+
+			await session.compact();
+			await withTimeout(timer.promise, 2_000, "Manual compaction did not build a full resume record");
+
+			expect(compactionsAtTimer).toEqual([]);
+			expect(messagesAtTimer).toBe(before);
+			const entries = manager.getEntries();
+			const compaction = entries.find(entry => entry.type === "compaction");
+			expect(compaction?.type).toBe("compaction");
+			if (compaction?.type !== "compaction") throw new Error("Expected manual compaction");
+			const ids = entries.map(entry => entry.id);
+			expect(ids.indexOf(appendedId!)).toBeGreaterThan(-1);
+			expect(ids.indexOf(appendedId!)).toBeLessThan(ids.indexOf(compaction.id));
+			expect(session.agent.state.messages).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ role: "compactionSummary", summary: "compacted" }),
+					expect.objectContaining({ role: "user", content: "MANUAL_BUILD_APPEND" }),
+				]),
+			);
+			expect(compaction.firstKeptEntryId).toBe(keptId);
+			expect(compaction.resume?.entryCount).toBe(302);
+			expect(compaction.resume?.ids?.count).toBe(302);
+			expect(compaction.resume?.cutEntryId).toBe(keptId);
+			expect(compaction.resume?.carried).toEqual([
+				expect.objectContaining({
+					entry: expect.objectContaining({
+						type: "custom_message",
+						customType: SLOW_TYPE,
+						content: "slow note 299",
+					}),
+					onPath: true,
+				}),
+			]);
+			expect(JSON.stringify(compaction.resume)).not.toContain("MANUAL_BUILD_APPEND");
+		});
+
+		it("leaves live context unchanged when manual compaction is cancelled during its resume build", async () => {
+			session = await createSession("park", undefined, undefined, 300);
+			session.replaceMessagesFromSessionContext(session.buildDisplaySessionContext().messages);
+			const timer = Promise.withResolvers<void>();
+			const reason = "cancel manual resume build";
+			let messagesAtAbort = "";
+			// Fake time cannot prove that cancellation can arrive between the real build's slices.
+			slowKeyHook.once = () => {
+				setTimeout(() => {
+					session.agent.state.messages.push({
+						role: "user",
+						content: "MANUAL_BUILD_LIVE_ONLY",
+						timestamp: Date.now(),
+					});
+					messagesAtAbort = JSON.stringify(session.agent.state.messages);
+					void session.abortCompaction(reason);
+					timer.resolve();
+				}, 0);
+			};
+
+			const outcome = await session.compact().then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await withTimeout(timer.promise, 2_000, "Manual compaction did not build a full resume record");
+
+			expect(JSON.stringify(session.agent.state.messages)).toBe(messagesAtAbort);
+			expect(session.sessionManager.getEntries().filter(entry => entry.type === "compaction")).toEqual([]);
+			expect(outcome).toBeInstanceOf(CompactionCancelledError);
+			expect((outcome as CompactionCancelledError).cause).toBe(reason);
+		});
+
 		it("delivers an idle async result after manual compaction on the persisted compacted context", async () => {
 			const entered = Promise.withResolvers<void>();
 			const gate = Promise.withResolvers<void>();

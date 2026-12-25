@@ -36,10 +36,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as sessionReducersModule from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
 	decodeReducerState,
-	type SessionReducer,
 	SessionReducerStateInexact,
 	type SessionReducerSnapshot,
-	type SessionReducerWindowCache,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { type UsageReducerState, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
@@ -65,6 +63,7 @@ import {
 import { ReplayPositionOracle } from "./resume-replay/position-oracle";
 import { podSettings } from "./resume-same-session";
 import { pathSince, RESUME_EXTENSIONS } from "./resume-tail-fixture";
+import { SESSION_REDUCER_READS } from "./session-read-methods";
 
 /** The gateway's models: claude-opus-5-5, which the replies name, and claude-sonnet-4-6, which the default selects. */
 const GATEWAY_MODELS_YML = `${gatewayModelsYml()}      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}\n`;
@@ -289,18 +288,11 @@ export class ReadLedger {
 	#attributed: { operations: Set<string>; loads: number } = { operations: new Set(), loads: 0 };
 
 	constructor(readonly manager: SessionManager) {
-		const read = manager.readReducer.bind(manager);
-		const window = manager.readReducerWindow.bind(manager);
-		const measured = <State, Answer, Query>(
-			reducer: SessionReducer<State, Answer, Query>,
-			query: Query,
-			now?: number,
-			cache?: SessionReducerWindowCache,
-		): Answer => this.#measured(reducer.id, query, () => read(reducer, query, now, cache));
-		vi.spyOn(manager, "readReducer").mockImplementation(measured);
-		vi.spyOn(manager, "readReducerWindow").mockImplementation((reducer, query, planOf, now, cache, operation) =>
-			this.#measuredAsync(reducer.id, query, () => window(reducer, query, planOf, now, cache, operation)),
-		);
+		for (const method of SESSION_REDUCER_READS) {
+			const original = (manager[method] as (...args: unknown[]) => unknown).bind(manager);
+			vi.spyOn(manager, method).mockImplementation(((reducer: { id: string }, query: unknown, ...rest: unknown[]) =>
+				this.#measured(reducer.id, query, () => original(reducer, query, ...rest))) as never);
+		}
 	}
 
 	/** Starts `phase`: what moves from here on and no reducer read made is that phase's. */
@@ -352,38 +344,42 @@ export class ReadLedger {
 		}
 	}
 
-	#measured<T>(reducer: string, query: unknown, read: () => T): T {
+	/** One reducer read, recorded when its answer returns, or when it settles for a read that answers asynchronously. */
+	#measured(reducer: string, query: unknown, read: () => unknown): unknown {
 		if (this.#depth > 0) return read();
 		const before = counters();
 		const leaf = this.manager.getLeafId();
 		this.#depth++;
+		// One step records the read and lowers the depth, so a read that another reaction to the same answer starts is
+		// not taken for a nested one, and a record that throws still lowers it.
+		const done = (result: { answer?: unknown; error?: unknown }): void => {
+			try {
+				this.#record(reducer, query, before, leaf, result);
+			} finally {
+				this.#depth--;
+			}
+		};
+		let answer: unknown;
 		try {
-			const answer = read();
-			this.#record(reducer, query, before, leaf, { answer });
-			return answer;
+			answer = read();
 		} catch (error) {
-			this.#record(reducer, query, before, leaf, { error });
+			done({ error });
 			throw error;
-		} finally {
-			this.#depth--;
 		}
-	}
-
-	async #measuredAsync<T>(reducer: string, query: unknown, read: () => Promise<T>): Promise<T> {
-		if (this.#depth > 0) return read();
-		const before = counters();
-		const leaf = this.manager.getLeafId();
-		this.#depth++;
-		try {
-			const answer = await read();
-			this.#record(reducer, query, before, leaf, { answer });
+		if (!(answer instanceof Promise)) {
+			done({ answer });
 			return answer;
-		} catch (error) {
-			this.#record(reducer, query, before, leaf, { error });
-			throw error;
-		} finally {
-			this.#depth--;
 		}
+		return answer.then(
+			settled => {
+				done({ answer: settled });
+				return settled;
+			},
+			error => {
+				done({ error });
+				throw error;
+			},
+		);
 	}
 }
 
@@ -789,18 +785,21 @@ function allowedRefusal(refusal: Refusal, files: readonly (readonly SessionEntry
 
 /**
  * Watches the records the sessions build until `decided`: each one built from every entry because a reducer refused
- * the state on the previous record, the allowed ones posted with their cause, the others named as failures. `decided`
- * takes the entries of each file the sessions wrote, in file order.
+ * the state on the previous record, the allowed ones posted with their cause, the others named as failures, and how
+ * many folds started from a previous record's states. `decided` takes the entries of each file the sessions wrote, in
+ * file order.
  */
 export function watchRecordBuilds(): {
-	decided(files: readonly (readonly SessionEntry[])[]): { allowed: string[]; refused: string[] };
+	decided(files: readonly (readonly SessionEntry[])[]): { allowed: string[]; refused: string[]; onRecord: number };
 } {
 	const refusals: Refusal[] = [];
-	const fold = sessionReducersModule.foldSessionReducers;
-	const spy = spyOn(sessionReducersModule, "foldSessionReducers").mockImplementation(
-		(entries, onPath, builtAt, base, maxBytes) => {
+	let onRecord = 0;
+	const fold = sessionReducersModule.foldSessionReducerSteps;
+	const spy = spyOn(sessionReducersModule, "foldSessionReducerSteps").mockImplementation(
+		function* (entries, onPath, builtAt, base, maxBytes) {
+			if (base) onRecord++;
 			try {
-				return fold(entries, onPath, builtAt, base, maxBytes);
+				return yield* fold(entries, onPath, builtAt, base, maxBytes);
 			} catch (error) {
 				if (error instanceof SessionReducerStateInexact && base)
 					refusals.push({ reducer: error.reducerId, base, span: [...entries] });
@@ -818,7 +817,7 @@ export function watchRecordBuilds(): {
 				if (why) allowed.push(why);
 				else refused.push(`${refusal.reducer} refused the state folded on the previous record`);
 			}
-			return { allowed, refused };
+			return { allowed, refused, onRecord };
 		},
 	};
 }

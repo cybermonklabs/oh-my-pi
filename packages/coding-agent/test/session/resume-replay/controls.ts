@@ -17,7 +17,10 @@ export type ReplayControlMechanism =
 	/** A local commit in a scratch clone of this fork whose harness and CLI the build runs (prepare-control.sh). */
 	| "fork-commit";
 
-/** A failure a control's fault causes besides its predicted one, through the same storage call, fetch or proof. */
+/**
+ * A failure a control's fault causes besides its predicted one, through the same storage call, fetch, proof or record
+ * write.
+ */
 export interface ReplayConsequentCode {
 	code: string;
 	/** How the fault causes it. */
@@ -32,16 +35,23 @@ export interface ReplayConsequentCode {
 	 * way once for each item with a proof and never on the full way, or by one `compaction-accounting-failed` of the
 	 * partial way that counts (`stop-proof`); or, naming no call, on a stop whose counted whole reads hold a history
 	 * load the control's reducer's typed error caused, begun before the turn's append, which made no storage read after
-	 * it, and whose switch-off run streamed its append from storage (`fence-load`).
+	 * it, and whose switch-off run streamed its append from storage (`fence-load`); or as the partial way's
+	 * `reader-missing` of the control's reducer's reader on the operation of that reducer's own unanswered throw, or,
+	 * naming no way, on the comparison of a stop holding that failure: the parity failure naming a call of the reader that
+	 * the comparison took out of the full way's readers, or a failure of a pair the comparison made in order at or after
+	 * the first such call (`control-reader`).
 	 */
-	on?: "same-call" | "predicted-parts" | "accounting-stop" | "stop-proof" | "fence-load";
+	on?: "same-call" | "predicted-parts" | "accounting-stop" | "stop-proof" | "fence-load" | "control-reader";
 }
 
 export interface ReplayControlSpec {
 	mechanism: ReplayControlMechanism;
 	/** The failure code of the rule the control names; a control run without it fails `control-predicted-code-missing`. */
 	predicted: string;
-	/** The reducer a scratch-copy control leaves undeclared, whose readers' typed error starts the fence's history load. */
+	/**
+	 * The reducer a scratch-copy control leaves undeclared, whose readers' typed error starts the fence's history load,
+	 * or, read bare, leaves its reader with no answer.
+	 */
 	reducer?: string;
 	/** Where the check places that reducer's reader: at the open, or at the turn's first request. */
 	readerPoint?: "open" | "first-request";
@@ -53,11 +63,18 @@ export interface ReplayControlSpec {
 	 * must stream the stretch, an eligible stop where the open must begin from its cut.
 	 */
 	stops?: readonly ("comparison" | "held-position-before-cut" | "eligible")[];
+	/**
+	 * Whether the fault fires at each stop the run replays: a stop without the predicted code leaves the control
+	 * uncounted (`control-predicted-code-missing` among its other failures).
+	 */
+	eachStop?: true;
 	/** A check of the harness itself, no control of the readers check: its predicted code counts on either way or none. */
 	harnessCheck?: true;
 	/**
 	 * The other codes the fault causes, declared before any run: one counts only where it names the same storage call
-	 * or fetch as the predicted code. Any other failure fails the control run (`control-failed-other`).
+	 * or fetch as the predicted code; a fork-commit control's, only in its build's receipt, on compactions before the
+	 * one its predicted code names (control-evidence.ts `forkControlVerdict`). Any other failure fails the control run
+	 * (`control-failed-other`).
 	 */
 	consequent: readonly ReplayConsequentCode[];
 }
@@ -141,17 +158,33 @@ export const REPLAY_CONTROLS = {
 			},
 		],
 	},
-	"envoy-answers-removed": {
+	"legion-trial-journal-removed": {
 		mechanism: "legion-commit",
-		predicted: "whole-read-rate",
-		reducer: "pi-envoy.answers",
+		predicted: "throw-unanswered",
+		reducer: "pi-legion.trial-journal",
 		stops: ["eligible"],
 		readerPoint: "first-request",
+		eachStop: true,
 		consequent: [
 			{
-				code: "append-stretch-not-streamed",
-				cause: "the fence's history load reads the whole session at the turn's first request, so the turn's append finds the stretch in memory and streams nothing",
-				on: "fence-load",
+				code: "reader-missing",
+				cause: "pi-legion reads its trial journal at the turn's first request with no history read around the call, so the typed error leaves the hook and no call answers the reader",
+				on: "control-reader",
+			},
+			{
+				code: "reader-parity-mismatch",
+				cause: "the full way's call answers where the partial way's threw, so the comparison takes that call out of the full way's readers, and in its pairing in order the partial way pairs one reader fewer and each later pair names another reader",
+				on: "control-reader",
+			},
+			{
+				code: "reader-answer-mismatch",
+				cause: "for the same reason, a later pair compares two readers' answers",
+				on: "control-reader",
+			},
+			{
+				code: "reader-query-mismatch",
+				cause: "for the same reason, a later pair compares two readers' queries",
+				on: "control-reader",
 			},
 		],
 	},
@@ -162,7 +195,16 @@ export const REPLAY_CONTROLS = {
 			commit: "17195b0b8bac5724fb184e7c42121cb143d4532b",
 			paths: ["packages/coding-agent/src/hindsight/memory-transcript.ts"],
 		},
-		consequent: [],
+		consequent: [
+			{
+				code: "record-ids-dropped",
+				cause: "the restored reducer's larger state takes a record past the cap, and the writer first writes it without its id set where that brings it within the cap, leaving it out only where it still passes (resume-record.ts `recordWithinCap`)",
+			},
+			{
+				code: "record-read-limit-dropped",
+				cause: "the restored reducer names larger memory ranges, and where a record's ranges pass one read's limit the memory transcript writes the compaction with neither a record nor a mark, since that limit bounds every later build of the record too (memory-transcript.ts `sealMemoryTranscriptRanges`)",
+			},
+		],
 	},
 	"hindsight-stream-from-zero": {
 		mechanism: "switch",
@@ -269,16 +311,91 @@ export function replaySwitch(name: ReplayControlName | ""): ReplaySwitchControl 
 	return name !== "" && REPLAY_CONTROLS[name].mechanism === "switch" ? (name as ReplaySwitchControl) : "";
 }
 
+/** What run.sh's writers gate came to, as it hands it to the build in OMP_TEST_REPLAY_WRITERS_GATE. */
+export type ReplayWritersGate = "passed" | "skipped";
+
+/**
+ * Whether a build under control `name` may skip run.sh's writers gate: only a fork-commit control's, whose commit
+ * restores product files whole to an older commit, where the head's writers test cannot pass.
+ */
+export function replayWritersGateSkippable(name: ReplayControlName | ""): boolean {
+	return name !== "" && REPLAY_CONTROLS[name].mechanism === "fork-commit";
+}
+
+/**
+ * The writers gate's outcome `value` as a build under control `name` takes it: `passed` from any build, `skipped` only
+ * where {@link replayWritersGateSkippable} allows the skip. Anything else, a missing value too, refuses the build.
+ */
+export function replayWritersGate(name: ReplayControlName | "", value: string | undefined): ReplayWritersGate {
+	if (value === "passed" || (value === "skipped" && replayWritersGateSkippable(name))) return value;
+	throw new Error("replay-writers-gate-refused");
+}
+
 /** The patch a scratch-copy control's commit applies, as the harness holds it. */
 export function replayControlPatchFile(name: string): string {
 	return path.join(import.meta.dir, "controls", `${name}.patch`);
 }
 
 /**
+ * The tree control `name`'s commit has on `base` of `repo`, built in an index of its own: the base's, with the control's
+ * restored files taken whole from their commit, then `controls/<name>.patch` applied, each hunk only at its own line
+ * numbers. Throws `replay-control-patch-unapplied` where a hunk does not apply there, and
+ * `replay-control-restored-commit-missing: <commit>` where a file to restore needs a commit `repo` lacks.
+ */
+export async function replayControlTree(
+	repo: VcsGitRepo,
+	base: string,
+	name: ReplayControlName,
+	options: {
+		/**
+		 * `all` restores every restored file, the tree the control's commit must have; `patched-paths` restores only those
+		 * the patch also changes, since a hunk's line numbers depend only on its own file, so a checkout without the
+		 * restored commit can still check a patch that changes none of them.
+		 */
+		restore: "all" | "patched-paths";
+	},
+): Promise<string> {
+	const spec: ReplayControlSpec = REPLAY_CONTROLS[name];
+	const patch = await Bun.file(replayControlPatchFile(name)).text();
+	let restoredPaths = spec.restored?.paths ?? [];
+	if (options.restore === "patched-paths") {
+		const patched = new Set(Array.from(patch.matchAll(/^(?:---|\+\+\+) [ab]\/(.+)$/gm), match => match[1]));
+		restoredPaths = restoredPaths.filter(file => patched.has(file));
+	}
+	if (spec.restored && restoredPaths.length > 0 && !(await repo.refExists(`${spec.restored.commit}^{commit}`)))
+		throw new Error(`replay-control-restored-commit-missing: ${spec.restored.commit}`);
+	const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "replay-control-index-"));
+	const index = path.join(scratch, "index");
+	try {
+		await repo.readTree(base, index);
+		if (spec.restored && restoredPaths.length > 0) {
+			const restore = await repo.diffText({
+				base,
+				head: spec.restored.commit,
+				// diffText reads each path from the process's directory inside the repository; `:/` reads it from the top.
+				files: restoredPaths.map(file => `:/${file}`),
+				binary: true,
+			});
+			await repo.applyPatch(restore, { cached: true, indexPath: index });
+		}
+		try {
+			await repo.applyPatch(patch, { cached: true, indexPath: index });
+		} catch (error) {
+			if (vcs.isVcsError(error) && error.code === "PatchFailed")
+				throw new Error("replay-control-patch-unapplied", { cause: error });
+			throw error;
+		}
+		return await repo.writeTree(index);
+	} finally {
+		await fs.rm(scratch, { recursive: true, force: true });
+	}
+}
+
+/**
  * Whether the control commit `commit` of `repo` changes exactly what its control names: its one parent is the base,
- * its `Replay-Control-Patch` trailer is the sha256 of `controls/<name>.patch`, and its tree is the base's with the
- * control's restored files and that patch applied, built in an index of its own. Trees are compared, not rendered
- * diffs, so the check holds whatever renders a diff.
+ * its `Replay-Control-Patch` trailer is the sha256 of `controls/<name>.patch`, and its tree is the whole tree
+ * {@link replayControlTree} builds on that base. Trees are compared, not rendered diffs, so the check holds whatever
+ * renders a diff.
  */
 async function controlPatchCheck(
 	repo: VcsGitRepo,
@@ -286,34 +403,20 @@ async function controlPatchCheck(
 	control: { name: string; patchSha256: string; parents: readonly string[] },
 ): Promise<ReplayControlPatchCheck> {
 	if (!isReplayControl(control.name)) return "unknown-control";
-	const spec: ReplayControlSpec = REPLAY_CONTROLS[control.name];
-	if (spec.mechanism !== "legion-commit" && spec.mechanism !== "fork-commit") return "unknown-control";
+	const mechanism = REPLAY_CONTROLS[control.name].mechanism;
+	if (mechanism !== "legion-commit" && mechanism !== "fork-commit") return "unknown-control";
 	const base = control.parents[0];
 	if (control.parents.length !== 1 || base === undefined) return "parent-mismatch";
 	const patch = await Bun.file(replayControlPatchFile(control.name)).bytes();
 	if (new Bun.CryptoHasher("sha256").update(patch).digest("hex") !== control.patchSha256)
 		return "patch-digest-mismatch";
-	const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "replay-control-index-"));
-	const index = path.join(scratch, "index");
 	try {
-		await repo.readTree(base, index);
-		if (spec.restored) {
-			const restore = await repo.diffText({
-				base,
-				head: spec.restored.commit,
-				files: [...spec.restored.paths],
-				binary: true,
-			});
-			await repo.applyPatch(restore, { cached: true, indexPath: index });
-		}
-		await repo.applyPatch(new TextDecoder().decode(patch), { cached: true, indexPath: index });
-		return (await repo.writeTree(index)) === (await repo.resolveRef(`${commit}^{tree}`))
+		return (await replayControlTree(repo, base, control.name, { restore: "all" })) ===
+			(await repo.resolveRef(`${commit}^{tree}`))
 			? "verified"
 			: "tree-mismatch";
 	} catch {
 		return "tree-mismatch";
-	} finally {
-		await fs.rm(scratch, { recursive: true, force: true });
 	}
 }
 

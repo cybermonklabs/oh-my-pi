@@ -10,6 +10,7 @@ import { isUsageRowBlock } from "../overlays/usage-row";
 import { isToolActivityComponent } from "./tool-activity";
 import { directPlacementLift, ImageProtocol, iterm2ImagePayload, TERMINAL } from "../terminal-capabilities";
 import { visibleWidth, wrapTextWithAnsi } from "../utils";
+import { recordCaughtError } from "../caught-errors";
 
 /** Shared animation time supplied by the constrained transcript root. */
 export interface AnimationFrame {
@@ -2460,6 +2461,7 @@ export class TranscriptContainer extends Container {
 		try {
 			release.call(entry.component);
 		} catch (err) {
+			recordCaughtError(err);
 			if (this.#releaseFailures.has(entry.component)) return;
 			this.#releaseFailures.add(entry.component);
 			logger.warn("Transcript block failed to release render caches", {

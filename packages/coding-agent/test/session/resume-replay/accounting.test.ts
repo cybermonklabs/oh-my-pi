@@ -5,10 +5,12 @@ import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { encodeReducerState, type AnySessionReducer } from "../../../src/session/session-reducers";
 import { serializeTitleSlot } from "../../../src/session/session-title-slot";
+import { SESSION_REDUCER_READS } from "../session-read-methods";
 import type {
 	ByteRange,
 	DatabaseEvent,
 	OpenEvent,
+	OperationEvent,
 	ReplayAccounting,
 	ReplayAccountingInput,
 	ReplayEvent,
@@ -103,7 +105,6 @@ async function fixture(
 				unfinishedId: null,
 			},
 			cards: 0,
-			answersLine: null,
 			comparison: false,
 			selectionReasons: [],
 			model: {} as Model,
@@ -129,6 +130,8 @@ async function fixture(
 			pluginEntries: [],
 			recallAnswerFile: path.join(root, "recall.txt"),
 			recallAnswerDigest: digest("novel"),
+			modelsConfigFile: path.join(root, "models.yml"),
+			modelsConfigDigest: digest("providers: {}\n"),
 			stops: [stop],
 			comparisonStops: [],
 			userEntryIndexes: [],
@@ -2157,6 +2160,23 @@ it("keeps a counted document-claims call outside the ordinary yielded and SQL st
 	);
 });
 
+it("requires the query of every SessionManager reducer read of the memory transcript", async () => {
+	for (const name of SESSION_REDUCER_READS)
+		await fixture(async (input, bytes, lines) => {
+			const events = input.events as ReplayEvent[];
+			const opened = events[0] as OperationEvent;
+			opened.name = name;
+			delete opened.queryFile;
+			read(events, bytes, { start: lines[2]!.start, bytes: input.stop.cut.start - lines[2]!.start });
+			finish(events);
+			await database(input, bytes, lines);
+			expect({ name, codes: (await accountReplay(input)).failures.map(failure => failure.code) }).toMatchObject({
+				name,
+				codes: expect.arrayContaining(["memory-query-missing"]),
+			});
+		});
+});
+
 it("does not spend ordinary byte or part budgets on an explicitly linked stream-mismatch fallback call", async () => {
 	await fixture(async (input, bytes, lines) => {
 		const events = input.events as ReplayEvent[];
@@ -2672,21 +2692,6 @@ describe("title slot rewritten in place", () => {
 });
 
 describe("independent captured dropped-key evidence", () => {
-	it("does not classify every answers error as a dropped key", () => {
-		expect(
-			droppedKeyEvidence(
-				"pi-envoy.answers",
-				{
-					messages: [],
-					targeted: [],
-					droppedTargets: "",
-					droppedAnchors: { least: null, most: null, untimed: false, filter: "" },
-				},
-				{ messages: [], position: false, listed: [] },
-			),
-		).toBeNull();
-	});
-
 	it("checks kept recall texts before dropped-filter hits and hidden-event order", () => {
 		const filter = Buffer.alloc(512, 255).toString("base64");
 		expect(

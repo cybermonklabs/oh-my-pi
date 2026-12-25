@@ -500,6 +500,44 @@ describe("restoreSession (omp --restore)", () => {
 		expect(delivered).toEqual(["Cut"]);
 	});
 
+	// If this regresses, a relaunched subagent's turn counts the guard failures its result carries as delivered once
+	// the turn returns, though the job's outcome is dead-lettered or evicted before the parent takes it: they reach
+	// no sink.
+	it.each([
+		["delivered", true],
+		["dead-lettered", false],
+		["evicted", false],
+	] as const)(
+		"answers a relaunched subagent's turn whether its result was taken once the job's outcome is %s",
+		async (outcome, taken) => {
+			const { main, mainFile, cwd } = openParent();
+			await main.close();
+			await writeSubagent(mainFile, cwd, "Cut", cutOff);
+			manager = new AsyncJobManager({});
+			if (outcome === "delivered") manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
+			// The watch holds the outcome back until the eviction below.
+			if (outcome === "evicted") manager.watchJobs(["Cut"]);
+			const answers = new Map<string, Promise<boolean> | undefined>();
+			vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => {
+				answers.set(options.id, options.resultTaken);
+				return subagentResult(options.id);
+			});
+			const restored = await restoreSession({
+				sessionManager: { getSessionFile: () => mainFile, getEntries: () => [], getLeafId: () => null },
+				asyncJobManager: manager,
+				settings: Settings.isolated(),
+				restoreInterruptedTurn: async () => true,
+			} as unknown as AgentSession);
+			expect(restored.subagents).toEqual(["Cut"]);
+			await manager.getJob("Cut")!.promise;
+			if (outcome === "evicted") manager.evictCompletedJobs();
+			await manager.drainDeliveries({ timeoutMs: 500 });
+			const unanswered = Promise.withResolvers<"unanswered">();
+			setImmediate(() => unanswered.resolve("unanswered"));
+			expect(await Promise.race([answers.get("Cut"), unanswered.promise])).toBe(taken);
+		},
+	);
+
 	it("keeps no subagent transcript it read while a subagent it relaunched still runs", async () => {
 		// If this regresses, every transcript `--restore` read stays in memory for as long as any relaunched
 		// subagent runs: on a session with hundreds of subagents, gigabytes for hours.

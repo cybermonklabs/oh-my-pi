@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
 import { Settings } from "../../../src/config/settings";
 import type { ResumeRecord } from "../../../src/session/session-entries";
 import { accountReplay } from "./accounting";
@@ -13,11 +15,13 @@ import type {
 	ReplayGeneratedSizeReceipt,
 	ReplayManifest,
 	ReplayProcessInput,
+	ReplayProcessResult,
 	ReplayStop,
 } from "./contracts";
 import { replayControl, replayRunIdentity, replaySwitch } from "./controls";
 import { digest } from "./process-observer";
 import {
+	failedCompactionProof,
 	proveReplayCompaction,
 	readReplayEvents,
 	replayCompactionPlan,
@@ -27,6 +31,7 @@ import {
 } from "./process-runner";
 import {
 	confined,
+	isolatedEnv,
 	refusedReplayEnvironment,
 	replayLockHeld,
 	replayDiagnose,
@@ -43,6 +48,7 @@ async function savedSources(root: string, manifest: ReplayManifest): Promise<str
 		manifest.work.path,
 		manifest.settingsFile,
 		manifest.roleSettingsFile,
+		manifest.modelsConfigFile,
 		...manifest.pluginEntries,
 		path.resolve(import.meta.dir, "../../../src/cli.ts"),
 		path.join(import.meta.dir, "process-preload.ts"),
@@ -106,7 +112,8 @@ function replayStops(
 
 /**
  * A way's small evidence files, kept under `evidence/` when its stop's directory is removed. The `.log` files exist only
- * under OMP_TEST_REPLAY_DIAGNOSE=1; by default each stderr is kept by its length and digest (`.json`).
+ * under OMP_TEST_REPLAY_DIAGNOSE=1; by default each stderr is kept by its length and digest (`.json`). `prof` exists only
+ * under OMP_TEST_REPLAY_CPU_PROF=1.
  */
 const KEPT_EVIDENCE = [
 	"result.json",
@@ -126,17 +133,30 @@ const KEPT_EVIDENCE = [
 	"thrown.jsonl",
 	"stored-bytes.json",
 	"ready.json",
+	"prof",
 ];
+
+/**
+ * The replay child's own log directory, whose warnings say why a storage call failed: its config root is its process
+ * directory's `omp` (`isolatedEnv`). It grows with the replay, so only a failing stop keeps it.
+ */
+const PRODUCT_LOGS = path.join("omp", "logs");
 
 /**
  * Copies a way's kept evidence to `kept`, replacing what an earlier run kept there: the files above, its
  * network-refusal, spawn and model-route snapshots, the snapshots its events name for plugin reader queries
  * and answers and for the entries it wrote, which the verdict's reader and marker failures point into, and its
  * compaction's record, model, settings and full-fold provenance snapshots (not the full fold's source, a copy of
- * the session), with the record decoded as the proof compares it in `compaction-record-decoded.json`. Files are
- * mode 600 and directories 700, as the run directory keeps them.
+ * the session), with the record decoded as the proof compares it in `compaction-record-decoded.json`. Where its
+ * stop failed, the product's logs too: its `receipt` names a failure, or there is none, as the stop threw before it.
+ * Files are mode 600 and directories 700, as the run directory keeps them.
  */
-function keepEvidence(processDir: string, kept: string): void {
+function keepEvidence(
+	processDir: string,
+	kept: string,
+	receipt: Pick<ReplayStopReceipt, "failures"> | undefined,
+): void {
+	const failed = receipt === undefined || receipt.failures.length > 0;
 	fs.rmSync(kept, { recursive: true, force: true });
 	const snapshots = path.join(processDir, "snapshots");
 	const named = new Set<string>();
@@ -168,6 +188,7 @@ function keepEvidence(processDir: string, kept: string): void {
 		}
 	const names = [
 		...KEPT_EVIDENCE,
+		...(failed ? [PRODUCT_LOGS] : []),
 		...named,
 		...(fs.existsSync(snapshots)
 			? fs
@@ -203,6 +224,37 @@ function keepEvidence(processDir: string, kept: string): void {
 	}
 }
 
+// Once a stop's directory is removed, a failing stop's kept product log is the only record of the warnings that say
+// why it failed; a passing stop's log is not worth its size.
+test("keeps a way's product log only for a stop whose receipt names a failure or that threw before its receipt", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "replay-kept-"));
+	try {
+		const processDir = path.join(root, "partial");
+		const env = isolatedEnv(processDir);
+		const marker = "lease heartbeat refused in the replay child";
+		const utils = Bun.resolveSync("@oh-my-pi/pi-utils", import.meta.dir);
+		// The product's logger, under the environment the replay child gets, writes where that child's log is.
+		const script = `import { logger } from ${JSON.stringify(utils)}; logger.warn(${JSON.stringify(marker)});`;
+		await $`${process.execPath} -e ${script}`.cwd(processDir).env(env).quiet();
+		fs.writeFileSync(path.join(processDir, "result.json"), "{}");
+		const logged = (kept: string): string[] =>
+			fs.readdirSync(kept, { recursive: true, encoding: "utf8" }).filter(name => {
+				const file = path.join(kept, name);
+				return fs.statSync(file).isFile() && fs.readFileSync(file, "utf8").includes(marker);
+			});
+		const stops = {
+			failed: { failures: [{ code: "sql-unsent", stop: 1 }] },
+			passed: { failures: [] },
+			threw: undefined,
+		};
+		for (const [name, receipt] of Object.entries(stops)) keepEvidence(processDir, path.join(root, name), receipt);
+		expect(Object.keys(stops).map(name => logged(path.join(root, name)).length)).toEqual([1, 0, 1]);
+		expect(fs.existsSync(path.join(root, "passed", "result.json"))).toBe(true);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test.skipIf(!manifestFile)(
 	"replays every eligible stop through real RPC and PostgreSQL",
 	async () => {
@@ -223,6 +275,10 @@ test.skipIf(!manifestFile)(
 		confined(root, manifest.work.path);
 		const sourceDigest = await savedSources(root, manifest);
 		const { stops, subset } = replayStops(manifest, process.env.OMP_TEST_REPLAY_ONLY_STOPS);
+		// A profiled child runs slower, which changes the timings an acceptance run judges: only a development subset,
+		// whose verdict cannot pass, may profile.
+		if (process.env.OMP_TEST_REPLAY_CPU_PROF === "1" && subset === null)
+			throw new Error("replay-cpu-prof-needs-subset");
 		const settings = Settings.isolated((await Bun.file(manifest.settingsFile).json()) as Record<string, unknown>);
 		const deadline = performance.now() + REPLAY_TIMEOUT_S * 1000;
 		// A switch control runs in the partial way's process; `proof-stored-byte` changes what the compaction proof
@@ -244,20 +300,14 @@ test.skipIf(!manifestFile)(
 				const proofs: ReplayCompactionProof[] = [];
 				const choice = stop.comparison ? await replayCompactionPlan(manifest, settings, stop) : null;
 				const plan = choice?.plan ?? null;
-				if (choice?.failure)
-					proofs.push({
-						stop: stop.k,
-						failures: [choice.failure],
-						entryFile: null,
-						recordFile: null,
-						entryDigest: null,
-						recordDigest: null,
-					});
+				if (choice?.failure) proofs.push(failedCompactionProof(stop.k, [choice.failure]));
 				const planFile = plan ? path.join(pairRoot, "compaction-plan.json") : null;
 				if (planFile) await Bun.write(planFile, JSON.stringify(plan));
+				let receipt: ReplayStopReceipt | undefined;
 				try {
 					for (const way of (stop.comparison ? ["partial", "full"] : ["partial"]) as ("partial" | "full")[]) {
 						const processDir = path.join(pairRoot, way);
+						const resultFile = path.join(processDir, "result.json");
 						const services = await startReplayServices({
 							runDir: pairRoot,
 							legionRoot,
@@ -267,6 +317,7 @@ test.skipIf(!manifestFile)(
 							way,
 							postgres,
 						});
+						let result: ReplayProcessResult | undefined;
 						try {
 							const input: ReplayProcessInput = {
 								version: 1,
@@ -281,7 +332,7 @@ test.skipIf(!manifestFile)(
 								partLayoutFile: path.join(processDir, "part-layout.json"),
 								eventsFile: path.join(processDir, "events.jsonl"),
 								writesFile: path.join(processDir, "writes.jsonl"),
-								resultFile: path.join(processDir, "result.json"),
+								resultFile,
 								servicesFile: services.file,
 								recallTextFile: manifest.recallAnswerFile,
 								fixedIdSeed: 0x100000,
@@ -295,7 +346,7 @@ test.skipIf(!manifestFile)(
 								listenerHoldMs: REPLAY_LISTENER_HOLD_MS,
 								diagnose: replayDiagnose(),
 							};
-							const result = await runReplayProcess(input);
+							result = await runReplayProcess(input);
 							const events = readReplayEvents(result.eventsFile);
 							const accounting = await accountReplay({
 								manifest,
@@ -308,14 +359,20 @@ test.skipIf(!manifestFile)(
 							});
 							runs.push({ result, events, accounting });
 						} finally {
-							await services.stop();
+							// The host writes receipts until it exits, so its evidence is read after `stop`, and the way's
+							// kept result.json is written again to hold what the verdict reads.
+							const evidence = await services.stop();
+							if (result) {
+								result.services = evidence;
+								await Bun.write(resultFile, JSON.stringify(result));
+							}
 						}
 					}
 					if (plan && runs.length === 2)
 						proofs.push(
 							await proveReplayCompaction({ stop, plan, settings, runDir: root, runs, control: proofControl }),
 						);
-					const receipt = await evaluateReplayStop({
+					receipt = await evaluateReplayStop({
 						manifest,
 						stop: stop.k,
 						runs,
@@ -332,7 +389,8 @@ test.skipIf(!manifestFile)(
 					await Bun.write(path.join(root, "replay-input.json"), JSON.stringify({ manifest, receipts }));
 				} finally {
 					const keptStop = path.join(root, "evidence", `stop-${stop.k}`);
-					for (const way of ["partial", "full"]) keepEvidence(path.join(pairRoot, way), path.join(keptStop, way));
+					for (const way of ["partial", "full"])
+						keepEvidence(path.join(pairRoot, way), path.join(keptStop, way), receipt);
 					if (planFile) {
 						fs.mkdirSync(keptStop, { recursive: true, mode: 0o700 });
 						fs.copyFileSync(planFile, path.join(keptStop, "compaction-plan.json"));

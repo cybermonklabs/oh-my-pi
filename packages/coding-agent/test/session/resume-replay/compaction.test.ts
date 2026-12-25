@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../../../src/config/settings";
+import type { CompactionMethod } from "../../../src/session/compaction-methods";
 import { resolveModelCompactionSettings } from "../../../src/session/model-compaction-threshold";
 import { IdSetWriter } from "../../../src/session/resume-record";
 import { RESUME_RECORD_VERSION, type CompactionEntry, type ResumeRecord } from "../../../src/session/session-entries";
@@ -18,12 +19,14 @@ import { encodeReducerState } from "../../../src/session/session-reducers";
 import { compactionPlan, verifyCompaction, type ReplayCompactionVerification } from "./compaction";
 import type {
 	CompactionEvent,
+	OperationEvent,
 	ReplayAccounting,
 	ReplayEvent,
 	ReplayEventBase,
 	ReplayStop,
 	ReplayWay,
 } from "./contracts";
+import { fixtureDeclaration, GEMINI_LIKE, headResolution } from "./models-routing-fixture";
 import { REPLAY_MODEL_BASE_URL } from "./network-guard";
 
 const RUN = "/replay-compaction-test";
@@ -100,7 +103,7 @@ function base(way: ReplayWay, order: number, operation = 10): ReplayEventBase {
 	};
 }
 
-function stop(): ReplayStop {
+function stop(model: Model = recordedModel()): ReplayStop {
 	return {
 		k: 1,
 		compactionId: "previous",
@@ -122,15 +125,14 @@ function stop(): ReplayStop {
 			unfinishedId: null,
 		},
 		cards: 0,
-		answersLine: null,
 		comparison: true,
 		selectionReasons: ["newest"],
-		model: recordedModel(),
+		model,
 		modelSource: {
 			entryId: "assistant",
 			index: 1,
-			selector: `${recordedModel().provider}/${recordedModel().id}`,
-			descriptorSha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(recordedModel())).digest("hex"),
+			selector: `${model.provider}/${model.id}`,
+			descriptorSha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(model)).digest("hex"),
 		},
 		role: { role: "synthetic-role", issue: null, tree: null, project: "legion", controller: false },
 		recordBytes: 100,
@@ -139,10 +141,16 @@ function stop(): ReplayStop {
 	};
 }
 
-function fixture(): Fixture {
-	const settings = recordedSettings();
-	const model = { ...recordedModel(), baseUrl: REPLAY_MODEL_BASE_URL };
-	const plan = compactionPlan({ model, settings, settingsFile: SETTINGS_FILE, method: "soft" });
+/**
+ * Both ways of stop 1, served by `model` (the recorded descriptor by default), compacting by `method`. Each way's child
+ * reports `childModel` as its compaction model: by default the descriptor at the stand-in, as the routed models.yml
+ * gives it.
+ */
+function fixture(options: { model?: Model; method?: CompactionMethod; childModel?: unknown } = {}): Fixture {
+	const { model: recorded = recordedModel(), method = "soft" } = options;
+	const settings = recordedSettings({ "compaction.methodOrder": [method] });
+	const model = { ...recorded, baseUrl: REPLAY_MODEL_BASE_URL };
+	const plan = compactionPlan({ model, settings, settingsFile: SETTINGS_FILE, method });
 	const makeRun = (way: ReplayWay) => {
 		const prefix = `${RUN}/${way}`;
 		const built = record();
@@ -154,7 +162,7 @@ function fixture(): Fixture {
 			firstKeptEntryId: "cut00001",
 			summary: "synthetic summary",
 			tokensBefore: 58_194,
-			method: "soft",
+			method,
 			resume: built,
 		};
 		const message: AssistantMessage = {
@@ -177,7 +185,7 @@ function fixture(): Fixture {
 			snapshots.set(file, new TextEncoder().encode(JSON.stringify(value)));
 			return file;
 		};
-		const modelFile = save("model", { ...model, compatConfig: model.compat, promptCacheConfig: model.promptCache });
+		const modelFile = save("model", options.childModel ?? model);
 		const settingsFile = save("settings", resolveModelCompactionSettings(settings, model));
 		const entryFile = save("entry", entry);
 		const recordFile = save("record", built);
@@ -221,19 +229,19 @@ function fixture(): Fixture {
 				kind: "compaction",
 				point: "threshold",
 				trigger: "threshold",
-				method: "soft",
+				method,
 				usage: 58_194,
 				threshold: 50_000,
 				grace: 8_192,
 			},
-			{ ...base(way, 4), kind: "compaction", point: "begin", trigger: "threshold", method: "soft" },
+			{ ...base(way, 4), kind: "compaction", point: "begin", trigger: "threshold", method },
 			{ ...base(way, 5), kind: "write", point: "entry", entryType: "compaction", entryId: "new00001", entryFile },
 			{
 				...base(way, 6),
 				kind: "compaction",
 				point: "written",
 				trigger: "threshold",
-				method: "soft",
+				method,
 				entryFile,
 				recordFile,
 				fullFoldRecordFile,
@@ -241,7 +249,7 @@ function fixture(): Fixture {
 				settingsFile,
 				buildAt: AT,
 			},
-			{ ...base(way, 7), kind: "compaction", point: "end", trigger: "threshold", method: "soft" },
+			{ ...base(way, 7), kind: "compaction", point: "end", trigger: "threshold", method },
 			{
 				...base(way, 8),
 				kind: "operation",
@@ -265,6 +273,10 @@ function fixture(): Fixture {
 		new TextEncoder().encode(
 			JSON.stringify({
 				recordFile: `${RUN}/full/record.json`,
+				sessionId: "synthetic-session",
+				compactionId: "new00001",
+				buildOperation: 11,
+				sourceCutEntryId: "cut00001",
 				sourceFile,
 				buildAt: AT,
 				holdsEveryEntry: true,
@@ -280,6 +292,8 @@ function fixture(): Fixture {
 		kind: "operation",
 		point: "end",
 		name: "buildResumeRecordCandidate",
+		sessionId: "synthetic-session",
+		compactionId: "new00001",
 		reason: "full-fold",
 		snapshotFile: provenanceFile,
 	});
@@ -301,7 +315,7 @@ function fixture(): Fixture {
 		blobFetches: [],
 	};
 	return {
-		stop: stop(),
+		stop: stop(recorded),
 		plan,
 		settings,
 		runDir: RUN,
@@ -350,6 +364,29 @@ function written(input: ReplayCompactionVerification, way: ReplayWay = "partial"
 	);
 	if (!event) throw new Error("Missing synthetic written event");
 	return event;
+}
+
+/** The begin, or with `provenanceFile` the full-fold end, of the full arm's record build `operation`. */
+function fullBuild(operation: number, point: "begin" | "end", provenanceFile?: string): OperationEvent {
+	return {
+		...base("full", 0, operation),
+		parentOperation: 10,
+		kind: "operation",
+		point,
+		name: "buildResumeRecordCandidate",
+		sessionId: "synthetic-session",
+		compactionId: "new00001",
+		...(provenanceFile && { reason: "full-fold", snapshotFile: provenanceFile }),
+	};
+}
+
+/** Puts `events` before the full arm's full-fold build end, and numbers the arm's events again. */
+function beforeFullFold(input: Fixture, ...events: ReplayEvent[]): void {
+	const at = input.full.events.findIndex(event => event.kind === "operation" && event.reason === "full-fold");
+	input.full.events.splice(at, 0, ...events);
+	input.full.events.forEach((event, index) => {
+		event.order = index;
+	});
 }
 
 describe("recorded threshold compaction plan", () => {
@@ -487,6 +524,37 @@ describe("compaction process evidence", () => {
 		expect(codes(changedCopy)).toContain("compaction-model-mismatch");
 	});
 
+	// The child loads the routed models.yml, so its compaction model is the head's resolution of that declaration, whose
+	// compat (`toolStrictMode: "mixed"` among it) only the resolver gives: the descriptor is that model, config included.
+	it("accepts a handoff compaction served by a gemini-like model whose child model is the routed file's model", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "replay-compaction-models-"));
+		try {
+			const descriptor = headResolution(path.join(dir, "descriptor"), fixtureDeclaration(), GEMINI_LIKE)!;
+			const child = headResolution(path.join(dir, "child"), fixtureDeclaration(), GEMINI_LIKE);
+			expect(codes(fixture({ model: descriptor, method: "handoff", childModel: child }))).toEqual([]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("fails a child model loaded from a file that restates the descriptor's resolved compat without toolStrictMode", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "replay-compaction-models-"));
+		try {
+			const descriptor = headResolution(path.join(dir, "descriptor"), fixtureDeclaration(), GEMINI_LIKE)!;
+			const { toolStrictMode: _refused, ...restated } = descriptor.compat as Record<string, unknown>;
+			const child = headResolution(
+				path.join(dir, "child"),
+				fixtureDeclaration({ gemini: { compat: restated } }),
+				GEMINI_LIKE,
+			);
+			expect(codes(fixture({ model: descriptor, method: "handoff", childModel: child }))).toContain(
+				"compaction-model-mismatch",
+			);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("rejects a missing durable write, full-fold snapshot or captured build clock", () => {
 		const input = fixture();
 		input.partial.events = input.partial.events.filter(
@@ -549,6 +617,246 @@ describe("independent decoded record comparison", () => {
 		input.full.events = input.full.events.filter(event => event.kind !== "operation" || event.reason !== "full-fold");
 		expect(codes(input)).toContain("compaction-full-fold-provenance-missing");
 	});
+
+	// The full way's manager builds a record again when an entry before the cut changes while it builds, so the way
+	// ends two full-fold builds. The superseded build's snapshot names a record file the observer filed as no record,
+	// and its other fields would fail the proof if it took them.
+	it("takes the full-fold build whose record the compaction holds, and passes over a superseded one", () => {
+		const input = fixture();
+		input.full.snapshots.set(`${RUN}/full/superseded-record.json`, new TextEncoder().encode("null"));
+		input.full.snapshots.set(
+			`${RUN}/full/superseded-provenance.json`,
+			new TextEncoder().encode(
+				JSON.stringify({
+					recordFile: `${RUN}/full/superseded-record.json`,
+					sessionId: "synthetic-session",
+					compactionId: "new00001",
+					buildOperation: 12,
+					sourceFile: `${RUN}/full/superseded-source.jsonl`,
+					buildAt: AT,
+					holdsEveryEntry: true,
+					baseRecordId: null,
+					inputEntryCount: 5,
+					sourceSha256: "0".repeat(64),
+				}),
+			),
+		);
+		beforeFullFold(
+			input,
+			fullBuild(12, "begin"),
+			fullBuild(12, "end", `${RUN}/full/superseded-provenance.json`),
+			fullBuild(11, "begin"),
+		);
+		expect(codes(input)).toEqual([]);
+		input.full.events = input.full.events.filter(event => event.kind !== "operation" || event.operation !== 11);
+		expect(codes(input)).toContain("compaction-full-fold-provenance-missing");
+	});
+
+	// A build that stopped (a cancel, a dispose, a switch, entries replaced) leaves its begin with no end and has no
+	// compaction written: the compaction's own build is the one that counts.
+	it("passes over a record build that stopped without an end", () => {
+		const input = fixture();
+		beforeFullFold(input, fullBuild(12, "begin"), fullBuild(11, "begin"));
+		expect(codes(input)).toEqual([]);
+	});
+
+	it("names entries recorded during the full build, without hiding their cross-way mismatch pointers", () => {
+		const input = fixture();
+		beforeFullFold(
+			input,
+			fullBuild(11, "begin"),
+			{
+				...base("full", 0, 20),
+				kind: "entry-recorded",
+				sessionId: "synthetic-session",
+				entryId: "late0001",
+				entryType: "extension-note",
+				operationName: "SessionManager.appendCustomEntry",
+			},
+			{
+				...base("full", 0, 21),
+				kind: "entry-recorded",
+				sessionId: "synthetic-session",
+				entryId: "late0002",
+				entryType: "message",
+				operationName: "SessionManager.appendMessage",
+			},
+		);
+		changeSnapshot(input, "full", "entry", entry => {
+			entry.parentId = "late0002";
+		});
+		const failures = verifyCompaction(input).failures;
+		expect(failures).toContainEqual({
+			code: "compaction-build-interleaved",
+			stop: 1,
+			way: "full",
+			operation: 11,
+			eventOrder: input.full.events.find(event => event.kind === "compaction" && event.point === "written")!.order,
+			entries: [
+				{
+					id: "late0001",
+					kind: "extension-note",
+					operation: 20,
+					operationName: "SessionManager.appendCustomEntry",
+				},
+				{ id: "late0002", kind: "message", operation: 21, operationName: "SessionManager.appendMessage" },
+			],
+		});
+		expect(failures).toContainEqual(
+			expect.objectContaining({ code: "compaction-entry-bytes-mismatch", path: "/parentId" }),
+		);
+	});
+
+	it("does not mistake a delayed durable write or another compaction's stopped build for interleaving", () => {
+		const input = fixture();
+		beforeFullFold(input, { ...fullBuild(12, "begin"), parentOperation: 30 });
+		const recordedBefore = {
+			...base("full", 0, 20),
+			kind: "entry-recorded" as const,
+			sessionId: "synthetic-session",
+			entryId: "reply001",
+			entryType: "message",
+			operationName: "SessionManager.appendMessage",
+		};
+		input.full.events.splice(2, 0, recordedBefore);
+		beforeFullFold(input, fullBuild(11, "begin"));
+		const writtenAt = input.full.events.findIndex(event => event.kind === "compaction" && event.point === "written");
+		input.full.events.splice(
+			writtenAt,
+			0,
+			{
+				...base("full", 0, 22),
+				kind: "entry-recorded",
+				sessionId: "another-session",
+				entryId: "other001",
+				entryType: "custom",
+				operationName: "SessionManager.appendCustomEntry",
+			},
+			{
+				...base("full", 0, 23),
+				kind: "entry-recorded",
+				sessionId: "synthetic-session",
+				entryId: "new00001",
+				entryType: "compaction",
+				operationName: "SessionManager.appendCompactionBuilt",
+			},
+			{
+				...base("full", 0, 24),
+				kind: "entry-recorded",
+				sessionId: "synthetic-session",
+				entryId: "after001",
+				entryType: "custom",
+				operationName: "SessionManager.appendCustomEntry",
+			},
+		);
+		input.full.events.forEach((event, order) => {
+			event.order = order;
+		});
+		expect(codes(input)).toEqual([]);
+	});
+
+	it.each(["sessionId", "compactionId", "buildOperation"] as const)(
+		"rejects attached provenance with another %s even when the file path matches",
+		field => {
+			const input = fixture();
+			changeSnapshot(input, "full", "provenance", proof => {
+				proof[field] = field === "buildOperation" ? 99 : "other";
+			});
+			expect(codes(input)).toContain("compaction-full-fold-provenance-missing");
+		},
+	);
+
+	it.each(["operation", "sessionId", "compactionId"] as const)(
+		"starts interleaving at the attached build, not a sibling with another %s",
+		field => {
+			const input = fixture();
+			const sibling = {
+				...fullBuild(11, "begin"),
+				[field]: field === "operation" ? 99 : "other",
+			};
+			beforeFullFold(
+				input,
+				sibling,
+				{
+					...base("full", 0, 20),
+					kind: "entry-recorded",
+					sessionId: "synthetic-session",
+					entryId: "sibling1",
+					entryType: "custom",
+					operationName: "SessionManager.appendCustomEntry",
+				},
+				fullBuild(11, "begin"),
+			);
+			expect(codes(input)).toEqual([]);
+		},
+	);
+
+	it.each(["first", "later", "missing", "another-session", "compaction", "no-append"] as const)(
+		"proves a newly pinned snapshot-tail cut only from its first recorded entry: %s",
+		boundary => {
+			const input = fixture();
+			const source = new TextEncoder().encode(`${JSON.stringify(record().carried[0]!.entry)}\n`);
+			input.full.snapshots.set(`${RUN}/full/build-source.jsonl`, source);
+			changeSnapshot(input, "full", "provenance", proof => {
+				proof.sourceCutEntryId = "new00001";
+				proof.inputEntryCount = 1;
+				proof.sourceSha256 = new Bun.CryptoHasher("sha256").update(source).digest("hex");
+			});
+			for (const way of ["partial", "full"] as const) {
+				changeSnapshot(input, way, "record", built => {
+					built.cutEntryId = boundary === "later" ? "later001" : "first001";
+				});
+				changeSnapshot(input, way, "entry", entry => {
+					entry.firstKeptEntryId = boundary === "later" ? "later001" : "first001";
+					(entry.resume as Record<string, unknown>).cutEntryId = entry.firstKeptEntryId;
+				});
+			}
+			beforeFullFold(
+				input,
+				{ ...fullBuild(11, "begin"), firstKeptEntryId: "" },
+				...(boundary === "missing"
+					? []
+					: [
+							{
+								...base("full", 0, 20),
+								kind: "entry-recorded" as const,
+								sessionId: boundary === "another-session" ? "other-session" : "synthetic-session",
+								entryId: "first001",
+								entryType: boundary === "compaction" ? "compaction" : "custom",
+								operationName: "SessionManager.appendCustomEntry",
+							},
+						]),
+				{
+					...base("full", 0, 21),
+					kind: "entry-recorded",
+					sessionId: "synthetic-session",
+					entryId: "later001",
+					entryType: "message",
+					operationName: "SessionManager.appendMessage",
+				},
+			);
+			if (boundary !== "no-append") {
+				const writeAt = input.full.events.findIndex(
+					event => event.kind === "compaction" && event.point === "written",
+				);
+				input.full.events.splice(writeAt, 0, {
+					...base("full", 0, 10),
+					kind: "entry-recorded",
+					sessionId: "synthetic-session",
+					entryId: "new00001",
+					entryType: "compaction",
+					operationName: "SessionManager.appendCompactionBuilt",
+				});
+				input.full.events.forEach((event, order) => {
+					event.order = order;
+				});
+			}
+			const failures = codes(input);
+			expect(failures).toContain("compaction-build-interleaved");
+			if (boundary === "first") expect(failures).not.toContain("compaction-full-fold-source-count");
+			else expect(failures).toContain("compaction-full-fold-source-count");
+		},
+	);
 
 	it("checks the actual full-fold source digest, cut count and absence of previous records", () => {
 		const input = fixture();

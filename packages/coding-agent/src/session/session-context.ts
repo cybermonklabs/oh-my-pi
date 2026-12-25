@@ -27,6 +27,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { runToCompletion } from "@oh-my-pi/pi-utils/event-loop-slice";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
@@ -144,7 +145,7 @@ function turnsHeldBefore(turns: readonly LeftOutTurn[], next: AgentMessage | und
 
 /**
  * The custom type of the stub of a rollover request a bounded {@link ModelContextState} keeps by its place only
- * ({@link boundModelContext}): it is still the request ({@link isRolloverRequestEntry}), so a later bound keeps it
+ * ({@link modelContextBoundSteps}): it is still the request ({@link isRolloverRequestEntry}), so a later bound keeps it
  * and a build that needs its body throws ({@link checkModelContextBound}).
  */
 const ROLLOVER_REQUEST_STUB_TYPE = "resume-rollover-request";
@@ -1212,7 +1213,7 @@ export function buildSessionContext(
 /**
  * State of {@link modelContextReducer}: the path as the context builder reads it. A fold from `init()` holds every entry
  * on the path (an entry the builder reads by place only, as a frame of its id, parent and time). A record stores it
- * bounded ({@link boundModelContext}): only the entries a context of the cut's compaction reads from before its cut.
+ * bounded ({@link modelContextBoundSteps}): only the entries a context of the cut's compaction reads from before its cut.
  */
 export interface ModelContextState {
 	path: SessionEntry[];
@@ -1236,11 +1237,12 @@ function keepsRequestWhole(entry: SessionEntry): boolean {
 	return text !== undefined && Buffer.byteLength(text, "utf8") <= ROLLOVER_REQUEST_KEPT_BYTES;
 }
 
-/** Index in `path` of the newest rollover request after the newest `/clear` boundary; -1 without one. */
-function newestRolloverRequest(path: readonly SessionEntry[]): number {
-	const reset = path.findLastIndex(entry => entry.type === "reset_boundary");
-	for (let index = path.length - 1; index > reset; index--) {
+/** Index in `path` of the newest rollover request after the newest `/clear` boundary; -1 without one. One entry a unit. */
+function* newestRolloverRequest(path: readonly SessionEntry[]): Generator<void, number, undefined> {
+	for (let index = path.length - 1; index >= 0; index--) {
+		if (path[index]!.type === "reset_boundary") return -1;
 		if (isRolloverRequestEntry(path[index]!)) return index;
+		yield;
 	}
 	return -1;
 }
@@ -1267,9 +1269,9 @@ function isContextEntry(entry: SessionEntry): boolean {
  * the newest thinking level, service tier, mode and `/clear` boundary, the newest model of each role, the newest
  * assistant reply where no explicit default model names the model, every TTSR injection that adds a rule name, and,
  * after the boundary, `request` ({@link newestRolloverRequest}) and the newest valid notebook revision. Indexes into
- * `path`.
+ * `path`. One entry a unit.
  */
-function contextValuePicks(path: readonly SessionEntry[], request: number): Set<number> {
+function* contextValuePicks(path: readonly SessionEntry[], request: number): Generator<void, Set<number>, undefined> {
 	const picks = new Set<number>();
 	const models = new Map<string, number>();
 	const rules = new Set<string>();
@@ -1279,7 +1281,8 @@ function contextValuePicks(path: readonly SessionEntry[], request: number): Set<
 	let reset = -1;
 	let assistant = -1;
 	let explicitDefault = false;
-	path.forEach((entry, index) => {
+	for (let index = 0; index < path.length; index++) {
+		const entry = path[index]!;
 		if (entry.type === "thinking_level_change") thinking = index;
 		else if (entry.type === "service_tier_change") tier = index;
 		else if (entry.type === "mode_change") mode = index;
@@ -1298,47 +1301,61 @@ function contextValuePicks(path: readonly SessionEntry[], request: number): Set<
 			for (const rule of entry.injectedRules) rules.add(rule);
 			picks.add(index);
 		}
-	});
+		yield;
+	}
 	for (const index of [thinking, tier, mode, reset, ...models.values()]) if (index !== -1) picks.add(index);
 	if (!explicitDefault && assistant !== -1) picks.add(assistant);
 	if (request !== -1) picks.add(request);
-	const notes = contextNotesEntriesRead(path.slice(reset + 1)).at(-1);
-	if (notes && getContextNotes([notes])) picks.add(path.indexOf(notes));
+	// The read stops at the newest `/clear` boundary, which is `reset`, so it reads only entries after it.
+	const notes = contextNotesEntriesRead(path).at(-1);
+	if (notes && getContextNotes([notes])) {
+		for (let index = path.length - 1; index > reset; index--) {
+			if (path[index] === notes) {
+				picks.add(index);
+				break;
+			}
+			yield;
+		}
+	}
 	return picks;
 }
 
 const isCompaction = (entry: SessionEntry): boolean => entry.type === "compaction";
 
 /**
- * The bounded form of `state` a record stores ({@link ModelContextState.bound}): its value picks
- * ({@link contextValuePicks}) and its last entry (by its place only, unless it is a pick: a later compaction that keeps
- * no entry names the entry before the cut as its replay-through entry), in path order, each linked to the one before
- * it, and an assistant reply as its model only. The rollover request is kept as a stub of its place
- * ({@link ROLLOVER_REQUEST_STUB_TYPE}) unless it is small enough to keep whole ({@link keepsRequestWhole}): only a
- * rollover compaction reads its body. A record's cut is its compaction's kept start, so the context of that compaction
- * reads nothing else from before the cut. A state that drops nothing is stored as it is, unless it holds a compaction
- * or a request to stub: the fold keeps compactions as they are, record included, and a stored state holds none of them
- * whole.
+ * The bounded form of `state` a record stores ({@link ModelContextState.bound}), as steps for `event-loop-slice`, one
+ * entry a unit: its value picks ({@link contextValuePicks}) and its last entry (by its place only, unless it is a
+ * pick: a later compaction that keeps no entry names the entry before the cut as its replay-through entry), in path
+ * order, each linked to the one before it, and an assistant reply as its model only. The rollover request is kept as
+ * a stub of its place ({@link ROLLOVER_REQUEST_STUB_TYPE}) unless it is small enough to keep whole
+ * ({@link keepsRequestWhole}): only a rollover compaction reads its body. A record's cut is its compaction's kept
+ * start, so the context of that compaction reads nothing else from before the cut. A state that drops nothing is
+ * stored as it is, unless it holds a compaction or a request to stub: the fold keeps compactions as they are, record
+ * included, and a stored state holds none of them whole. Core registers it with the reducer (`setCoreBoundSteps`,
+ * core-reducers.ts).
  */
-function boundModelContext(state: ModelContextState): ModelContextState {
-	const request = newestRolloverRequest(state.path);
+export function* modelContextBoundSteps(state: ModelContextState): Generator<void, ModelContextState, undefined> {
+	const request = yield* newestRolloverRequest(state.path);
 	const stub = request !== -1 && !keepsRequestWhole(state.path[request]!);
-	const picks = contextValuePicks(state.path, request);
+	const picks = yield* contextValuePicks(state.path, request);
 	const last = state.path.length - 1;
 	const kept: SessionEntry[] = [];
-	state.path.forEach((entry, index) => {
+	for (let index = 0; index < state.path.length; index++) {
+		const entry = state.path[index]!;
 		const pick = picks.has(index);
-		if (!pick && index !== last) return;
-		const parentId = kept.at(-1)?.id ?? null;
-		if (!pick) kept.push({ ...positionOf(entry), parentId });
-		else if (stub && index === request) {
-			const { id, timestamp } = entry;
-			kept.push({ type: "custom", customType: ROLLOVER_REQUEST_STUB_TYPE, id, parentId, timestamp });
-		} else if (entry.type === "message" && entry.message.role === "assistant") {
-			const { provider, model } = entry.message;
-			kept.push({ ...entry, parentId, message: { role: "assistant", provider, model } } as SessionEntry);
-		} else kept.push({ ...entry, parentId });
-	});
+		if (pick || index === last) {
+			const parentId = kept.at(-1)?.id ?? null;
+			if (!pick) kept.push({ ...positionOf(entry), parentId });
+			else if (stub && index === request) {
+				const { id, timestamp } = entry;
+				kept.push({ type: "custom", customType: ROLLOVER_REQUEST_STUB_TYPE, id, parentId, timestamp });
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				const { provider, model } = entry.message;
+				kept.push({ ...entry, parentId, message: { role: "assistant", provider, model } } as SessionEntry);
+			} else kept.push({ ...entry, parentId });
+		}
+		yield;
+	}
 	if (state.bound === undefined && !stub && kept.length === state.path.length && !state.path.some(isCompaction)) {
 		return state;
 	}
@@ -1427,7 +1444,7 @@ export const modelContextReducer: ModelContextReducer = {
 		const folded = isContextEntry(entry) ? entry : positionOf(entry);
 		state.path.push(folded.parentId === parentId ? folded : { ...folded, parentId });
 	},
-	bound: boundModelContext,
+	bound: state => runToCompletion(modelContextBoundSteps(state)),
 	read(state, _now, options) {
 		const leaf = state.path.at(-1);
 		if (state.bound !== undefined) checkModelContextBound(state.path, state.bound, options);

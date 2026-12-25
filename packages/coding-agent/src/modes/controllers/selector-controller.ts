@@ -172,6 +172,9 @@ async function loadProviderAuthUi() {
 	};
 }
 
+/** The {@link SessionManager.historyFallbacks} reason of a transcript turn action's read of the entries before the cut. */
+const TURN_ACTION_READ = "a transcript turn action reads the whole branch";
+
 /** Menus that open at most once: a repeat request focuses the open one. */
 type MenuKind =
 	| "settings"
@@ -1515,7 +1518,25 @@ export class SelectorController {
 	 * holding the conversation up to the message, the old one kept on disk.
 	 */
 	async runTurnAction(turn: TurnAct, message: TurnMessage): Promise<void> {
-		const branch = this.ctx.sessionManager.getBranch();
+		// The action reads the whole branch: the entries before the newest compaction's cut are read first.
+		const sessionManager = this.ctx.sessionManager;
+		if (sessionManager.isHistoryLoaded?.() === false) {
+			const sessionId = sessionManager.getSessionId();
+			try {
+				await sessionManager.loadHistory(TURN_ACTION_READ);
+			} catch (error: unknown) {
+				this.ctx.showError(
+					`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				return;
+			}
+			// `message` is a turn of the session shown when the action was asked; a switch meanwhile put another there.
+			if (this.ctx.sessionManager !== sessionManager || sessionManager.getSessionId() !== sessionId) {
+				this.ctx.showWarning("The session changed while its older entries were read; the turn action did nothing.");
+				return;
+			}
+		}
+		const branch = sessionManager.getBranch();
 		const index = branch.findLastIndex(
 			e => e.type === "message" && e.message.role === message.role && e.message.timestamp === message.at,
 		);

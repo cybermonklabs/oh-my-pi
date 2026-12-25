@@ -33,6 +33,21 @@ export class HistoryGuardRevokedError extends Error {
 }
 
 /**
+ * What `SessionManager.readReducerAsync` rejects with once the manager it was called on holds another session: a read
+ * of the session it was called for has nothing left to read, and a read of the other would answer the wrong session.
+ * It is no history-guard failure ({@link isHistoryGuardFailure}): nothing fences or records it.
+ */
+export class SessionChangedDuringReadError extends Error {
+	constructor(
+		readonly sessionId: string,
+		readonly currentSessionId: string,
+	) {
+		super(`Session ${sessionId} was replaced by ${currentSessionId} while a reducer read waited.`);
+		this.name = "SessionChangedDuringReadError";
+	}
+}
+
+/**
  * Whether `error` is a read of the cut that met the fence with no counted guard left to catch it, or one handed an
  * ended guard: a catch that turns other errors into an answer (a route's cooldown, a refused turn) passes these on.
  */
@@ -58,6 +73,8 @@ const answeredFences = new WeakSet<SessionHistoryNotLoadedError>();
 const pendingFences = new WeakMap<SessionHistoryNotLoadedError, number>();
 /** How many answers of each fence the session's own maintenance pass runs, with no caller awaiting them. */
 const maintenanceFences = new WeakMap<SessionHistoryNotLoadedError, number>();
+/** For a maintenance fence a pass that can gain a waiter answers, each such running answer's probe. */
+const fenceWaiterProbes = new WeakMap<SessionHistoryNotLoadedError, FenceWaiterProbe[]>();
 /** Fences held for a later pass of the check that met them ({@link holdHistoryFence}). */
 const heldFences = new WeakSet<SessionHistoryNotLoadedError>();
 /** Failures a result carries on its way to its owner ({@link awaitHistoryFailureDelivery}). */
@@ -107,29 +124,72 @@ export function answerHistoryFence<T>(fence: SessionHistoryNotLoadedError, answe
 	}
 }
 
-/** Who awaits a fence's answer: a caller (a `withHistory` read), or the session's own maintenance pass alone. */
-export type FenceAnswerOwner = "caller" | "maintenance";
+/**
+ * A maintenance pass that a caller can begin waiting on after its loads started (a post-turn check, the idle pass, a
+ * speculative handoff): whether a caller waits on it now. The owner's final flush asks it of a fence such a pass's
+ * answer is still running for.
+ */
+export interface FenceWaiterProbe {
+	readonly callerWaits: () => boolean;
+}
+
+/** A {@link FenceWaiterProbe} answered by holds: a caller holds it while it waits on the pass. */
+export class FenceWaiters implements FenceWaiterProbe {
+	#holds = 0;
+
+	readonly callerWaits = (): boolean => this.#holds > 0;
+
+	/** Counts one caller waiting on the pass, and answers the function that ends that wait. */
+	hold(): () => void {
+		this.#holds++;
+		let held = true;
+		return () => {
+			if (!held) return;
+			held = false;
+			this.#holds--;
+		};
+	}
+}
+
+/**
+ * Who awaits a fence's answer: a caller (a `withHistory` read), the session's own maintenance pass alone, or a
+ * maintenance pass that can gain a waiter, decided when the owner ends ({@link FenceWaiterProbe}).
+ */
+export type FenceAnswerOwner = "caller" | "maintenance" | FenceWaiterProbe;
+
+/** A {@link FenceAnswerOwner} other than a caller: the maintenance routes take it. */
+export type MaintenanceFenceOwner = Exclude<FenceAnswerOwner, "caller">;
 
 /**
  * {@link answerHistoryFence} for an answer that awaits its read. An answer only the session's automatic maintenance
- * awaits (`owner` "maintenance": an automatic compaction's or a speculation's read, the Hindsight retain cadence) still
+ * awaits (`owner` "maintenance": the Hindsight and Mnemopi retain cadences, the advisor's promotion check) still
  * in flight when its owner ends is dropped unreported: nothing waits for its answer, and the session it maintained has
  * ended, though the load itself may still run on. A caller's answer still in flight then is reported, as is any answer
- * a caller-initiated compaction awaits.
+ * a caller-initiated compaction awaits. An answer of a pass that can gain a waiter (`owner` a {@link FenceWaiterProbe})
+ * is reported then when its probe says a caller waits on the pass, and dropped when none does.
  */
 export async function answerHistoryFenceAsync<T>(
 	fence: SessionHistoryNotLoadedError,
 	answer: () => Promise<T>,
-	owner: FenceAnswerOwner = "caller",
+	owner: FenceAnswerOwner,
 ): Promise<T> {
 	const running = owner === "caller" ? pendingFences : maintenanceFences;
 	running.set(fence, (running.get(fence) ?? 0) + 1);
+	const probe = typeof owner === "object" ? owner : undefined;
+	if (probe) fenceWaiterProbes.set(fence, [...(fenceWaiterProbes.get(fence) ?? []), probe]);
 	try {
 		const value = await answer();
 		answeredFences.add(fence);
 		return value;
 	} finally {
 		settlePending(fence, running);
+		if (probe) {
+			const probes = fenceWaiterProbes.get(fence) ?? [];
+			const index = probes.indexOf(probe);
+			const left = probes.filter((_, at) => at !== index);
+			if (left.length > 0) fenceWaiterProbes.set(fence, left);
+			else fenceWaiterProbes.delete(fence);
+		}
 	}
 }
 
@@ -175,17 +235,20 @@ export function isHistoryFailureReported(error: HistoryGuardFailure): boolean {
 
 /**
  * Installs the process's sink for guard failures whose owner has ended, in place of stderr, and answers the function
- * that puts the earlier sink back. A failure `sink` answers false for, now or once its promise settles, goes to the
- * earlier sink.
+ * that puts the earlier sink back. A failure `sink` answers false for, now or once its promise settles, or whose
+ * promise rejects, goes to the earlier sink.
  */
 export function setOrphanedHistoryFailureSink(sink: HistoryFailureSink): () => void {
 	const previous = orphanedFailureSink;
 	const installed: HistoryFailureSink = (work, error) => {
 		const delivered = sink(work, error);
 		if (delivered instanceof Promise) {
-			void delivered.then(answer => {
-				if (answer === false) previous(work, error);
-			});
+			void delivered.then(
+				answer => {
+					if (answer === false) previous(work, error);
+				},
+				() => previous(work, error),
+			);
 		} else if (delivered === false) {
 			previous(work, error);
 		}
@@ -239,7 +302,8 @@ export class HistoryFailureLedger {
 	/**
 	 * The final flush, at the owner's end: sends every recorded failure nothing delivered or answered to the sink, now,
 	 * drops every held fence ({@link holdHistoryFence}) and every fence whose answer only the maintenance pass awaits
-	 * unreported, and keeps a failure a result still carries ({@link awaitHistoryFailureDelivery}).
+	 * unreported (a pass that can gain a waiter only while its probe says none waits), and keeps a failure a result
+	 * still carries ({@link awaitHistoryFailureDelivery}).
 	 */
 	flush(): void {
 		for (const [error, work] of this.#failures) this.#send(error, work, true);
@@ -249,7 +313,8 @@ export class HistoryFailureLedger {
 	 * {@link flush} of the failures recorded so far, one macrotask later, so a catch still unwinding toward the route
 	 * that delivers one has delivered it. A failure recorded meanwhile waits for the next flush. A held fence, a fence
 	 * whose answer is running and a failure a result carries stay for a later flush; once `final` (the owner has ended,
-	 * so no answer can land), a caller's answer still running is reported, and the maintenance pass's is dropped.
+	 * so no answer can land), a caller's answer still running is reported, and the maintenance pass's is dropped unless
+	 * its probe says a caller waits on the pass.
 	 */
 	flushSettled(final = false): void {
 		if (this.#failures.size === 0) return;
@@ -272,8 +337,11 @@ export class HistoryFailureLedger {
 		if (fence && pendingFences.has(fence)) {
 			if (!final) return;
 		} else if (fence && maintenanceFences.has(fence)) {
-			if (final) this.#failures.delete(error);
-			return;
+			if (!final) return;
+			if (!fenceWaiterProbes.get(fence)?.some(probe => probe.callerWaits())) {
+				this.#failures.delete(error);
+				return;
+			}
 		}
 		this.#failures.delete(error);
 		if (reportedFailures.has(error) || (fence && answeredFences.has(fence))) return;

@@ -559,6 +559,14 @@ export interface QueuedInputAdmission {
 	finish(admitted?: boolean): void;
 }
 
+/**
+ * How a wait on a turn's recovery counts as waiting on it, whose history fences a close then reports: `"caller"` reads
+ * the outcome after it (a subagent's result, print or ACP output), as a turn's caller does; `"host"` is the session
+ * host's own wait, which ends with the host as the prompts into the session do (`AgentSession.endHostRecoveryWaits`);
+ * `"none"` only sequences behind the recovery and reads none of its answers.
+ */
+export type RecoveryWaiter = "caller" | "host" | "none";
+
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */

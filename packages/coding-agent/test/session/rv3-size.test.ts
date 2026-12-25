@@ -144,7 +144,6 @@ function assertPluginSizeFixture(result: PluginSizeFixtureResult, hours: number)
 	expect(result.turns).toBe(hours * 4);
 	expect(result.people).toBe(hours);
 	expect(result.commands).toBe(hours);
-	expect(result.answers).toBe(hours);
 	expect(result.writes).toBe(hours);
 	expect(result.phaseStalls).toBe(hours * 2);
 	expect(result.legacyGateEntries).toBe(hours);
@@ -285,7 +284,7 @@ describe("the actual-plugin record size fixture", () => {
 			ids.map(id => ({ id, owner: `/legion/${id}.ts`, moduleHash: "0".repeat(64) }));
 		const stall = "pi-legion.phase-stall";
 		const less = PLUGIN_REDUCERS.filter(id => id !== stall);
-		const lessAnswers = less.filter(id => id !== "pi-envoy.answers");
+		const lessAnother = less.filter(id => id !== "pi-legion.trial-journal");
 		const extra = [...PLUGIN_REDUCERS, "pi-envoy.extra"];
 		expect(declaredAsHead(declared(PLUGIN_REDUCERS), registered(PLUGIN_REDUCERS), [])).toBe(true);
 		expect(declaredAsHead(declared(less), registered(less), [stall])).toBe(true);
@@ -293,7 +292,7 @@ describe("the actual-plugin record size fixture", () => {
 		expect(declaredAsHead(declared(PLUGIN_REDUCERS), registered(PLUGIN_REDUCERS), [stall])).toBe(false);
 		expect(declaredAsHead(declared(less), registered(PLUGIN_REDUCERS), [stall])).toBe(false);
 		// Another reducer gone too, or gone with no control.
-		expect(declaredAsHead(declared(lessAnswers), registered(lessAnswers), [stall])).toBe(false);
+		expect(declaredAsHead(declared(lessAnother), registered(lessAnother), [stall])).toBe(false);
 		expect(declaredAsHead(declared(less), registered(less), [])).toBe(false);
 		// A reducer the head does not declare, or one registered without its module's hash.
 		expect(declaredAsHead(declared(extra), registered(extra), [])).toBe(false);

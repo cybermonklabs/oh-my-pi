@@ -56,17 +56,6 @@ export function resumeStateMaskChange(
 	if (hasLiteral(state, mask)) return "base-state-literal";
 	if (!isRecord(state)) return undefined;
 	try {
-		if (id === "pi-envoy.answers" && Array.isArray(state.records)) {
-			for (const item of state.records) {
-				if (!isRecord(item) || !Array.isArray(item.words)) continue;
-				for (const word of item.words) {
-					if (typeof word !== "string") continue;
-					// Words are JSON tuples. The raw search covers once-escaped literals; this parse also covers JSON
-					// text inside the tuple. decodeSessionAnswerWord would drop that text and cannot serve this check.
-					if (hasLiteral(JSON.parse(word), mask)) return "encoded-state-literal";
-				}
-			}
-		}
 		if (id === memoryTranscriptReducer.id && Array.isArray(state.journal)) {
 			for (const entry of state.journal) {
 				if (!isRecord(entry) || entry.type !== "custom" || !isRecord(entry.data)) continue;

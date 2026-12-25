@@ -222,7 +222,7 @@ export async function runCodeReviewCommand(
 	const focus = request.extraInstructions || undefined;
 	const selection = request.prRef
 		? { choice: { kind: "pr" as const, ref: request.prRef }, cwd: request.cwd }
-		: await selectReviewChoice(ctx, request.cwd);
+		: await selectReviewChoice(ctx, request.cwd, { what: "the annotation" });
 	if (!selection) return undefined;
 	const { choice, cwd } = selection;
 	if (choice.kind === "pr") {

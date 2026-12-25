@@ -10,6 +10,7 @@ import type { Settings } from "../config/settings";
 import { obfuscateProviderContext } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { HandoffResult, SessionHandoffOptions } from "./agent-session-types";
+import type { FenceAnswerOwner } from "./session-history-error";
 import type { SessionManager } from "./session-manager";
 
 import { cfgCompactionHandoffSaveToDisk } from "./context-settings";
@@ -41,9 +42,10 @@ export interface SessionHandoffHost {
 	 * The route a side request of the session's conversation goes to: the router's choice from the session's
 	 * requested model (not the route that served the last run), made before the request is built (it waits within
 	 * `retry.maxDelayMs`; past it, a `ModelCooldownError`). It throws, and nothing is sent, when no route can serve
-	 * and the requested model lacks more than a key (the turn's own tests pass it over).
+	 * and the requested model lacks more than a key (the turn's own tests pass it over). `owner` is who awaits a read
+	 * of the entries before the cut the choice makes.
 	 */
-	chooseSideRoute(signal?: AbortSignal): Promise<Model>;
+	chooseSideRoute(signal: AbortSignal | undefined, owner: FenceAnswerOwner): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
 	model(): Model | undefined;
 	sessionId(): string;
@@ -89,12 +91,15 @@ export class SessionHandoff {
 	 *
 	 * @param customInstructions Optional focus for the handoff document
 	 * @param options Handoff execution options
+	 * @param owner Who awaits the reads of the entries before the cut the handoff makes: a caller (a manual handoff), or
+	 *   the session's automatic maintenance alone (an automatic pass's handoff, a speculation's)
 	 * @returns The handoff document text, or undefined when an auto-triggered
 	 *   generation produced no content (manual generation throws instead)
 	 */
 	async generateDocument(
-		customInstructions?: string,
-		options?: SessionHandoffOptions,
+		customInstructions: string | undefined,
+		options: SessionHandoffOptions | undefined,
+		owner: FenceAnswerOwner,
 	): Promise<HandoffResult | undefined> {
 		this.#host.setSkipPostTurnMaintenance(undefined);
 
@@ -122,7 +127,7 @@ export class SessionHandoff {
 			}
 			// The handoff starts from the requested model, as the next run does, and is built for the route chosen
 			// for it before anything is built.
-			const model = await this.#host.chooseSideRoute(handoffSignal);
+			const model = await this.#host.chooseSideRoute(handoffSignal, owner);
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, this.#host.sessionId());
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);

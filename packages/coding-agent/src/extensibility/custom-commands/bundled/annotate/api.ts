@@ -32,6 +32,9 @@ import { latestAssistantTextReviewSource } from "./text-source";
 /** The slice of an extension context the annotation API reads. */
 export type AnnotationContext = Pick<ExtensionContext, "ui" | "mode" | "hasUI" | "cwd" | "sessionManager" | "isIdle">;
 
+/** The `SessionManager.historyFallbacks` reason of the annotation API's read of the entries before the cut. */
+const ANNOTATION_LAST_REPLY_WHOLE_BRANCH = "read the whole branch for the annotation API's latest reply";
+
 async function resolveTextSource(ctx: AnnotationContext, source: AnnotationTextSource): Promise<TextReviewSource> {
 	const sessionId = ctx.sessionManager.getSessionId();
 	switch (source.kind) {
@@ -41,7 +44,15 @@ async function resolveTextSource(ctx: AnnotationContext, source: AnnotationTextS
 		case "file":
 			return readFileTextReviewSource(source.path, ctx.sessionManager.getCwd?.() ?? ctx.cwd, sessionId);
 		case "last": {
-			const latest = latestAssistantTextReviewSource(ctx.sessionManager.getBranch(), sessionId);
+			// The latest reply can lie before the newest compaction's cut: those entries are read first.
+			const manager = ctx.sessionManager;
+			if (manager.isHistoryLoaded?.() === false) {
+				await manager.loadHistory(ANNOTATION_LAST_REPLY_WHOLE_BRANCH);
+				if (ctx.sessionManager !== manager || manager.getSessionId() !== sessionId) {
+					throw new Error("The session changed while its older entries were read; the annotation did nothing.");
+				}
+			}
+			const latest = latestAssistantTextReviewSource(manager.getBranch(), sessionId);
 			if (!latest) throw new Error("No non-empty assistant reply is available on the active session branch.");
 			return latest;
 		}

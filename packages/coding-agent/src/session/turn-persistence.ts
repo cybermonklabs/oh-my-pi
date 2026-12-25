@@ -19,6 +19,7 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { runToCompletion } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { SessionEntry } from "./session-entries";
 import { pastReducerBound, type SessionReducer } from "./session-reducers";
 
@@ -156,6 +157,32 @@ function persistenceContent(message: AgentMessage): string | undefined {
 }
 
 /**
+ * {@link turnPersistenceReducer}'s bound as steps, one pending entry a unit: the filters of the state's pending messages
+ * and its newest earlier stamp. Core registers it with the reducer (`setCoreBoundSteps`, core-reducers.ts).
+ */
+export function* turnPersistenceBoundSteps(state: PersistenceState): Generator<void, PersistenceState, undefined> {
+	const keys = Buffer.from(state.keys, "base64");
+	const contents = Buffer.from(state.contents, "base64");
+	for (const entry of state.pending) {
+		if (entry.type !== "message") continue;
+		const time = entry.message.timestamp;
+		if (Number.isFinite(time)) state.beforeCut = Math.max(state.beforeCut ?? time, time);
+		const key = sessionMessagePersistenceKey(entry.message);
+		if (key !== undefined) persistenceFilter(keys, key, true);
+		const content = persistenceContent(entry.message);
+		if (content !== undefined) persistenceFilter(contents, content, true);
+		yield;
+	}
+	return {
+		keys: keys.toString("base64"),
+		contents: contents.toString("base64"),
+		pending: [],
+		bounded: true,
+		beforeCut: state.beforeCut,
+	};
+}
+
+/**
  * The persistence reader's loaded branch and filters of earlier keys. Bodies are read only by bound (at compaction)
  * or by the same rare content comparison as the original reader, never by a forward step over cold messages.
  */
@@ -180,26 +207,7 @@ export const turnPersistenceReducer: SessionReducer<
 	step(state, entry) {
 		state.pending.push(entry);
 	},
-	bound(state) {
-		const keys = Buffer.from(state.keys, "base64");
-		const contents = Buffer.from(state.contents, "base64");
-		for (const entry of state.pending) {
-			if (entry.type !== "message") continue;
-			const time = entry.message.timestamp;
-			if (Number.isFinite(time)) state.beforeCut = Math.max(state.beforeCut ?? time, time);
-			const key = sessionMessagePersistenceKey(entry.message);
-			if (key !== undefined) persistenceFilter(keys, key, true);
-			const content = persistenceContent(entry.message);
-			if (content !== undefined) persistenceFilter(contents, content, true);
-		}
-		return {
-			keys: keys.toString("base64"),
-			contents: contents.toString("base64"),
-			pending: [],
-			bounded: true,
-			beforeCut: state.beforeCut,
-		};
-	},
+	bound: state => runToCompletion(turnPersistenceBoundSteps(state)),
 	read(state, _now, query) {
 		if ("cutEntryId" in query) {
 			if (query.cutEntryId === null) return { present: false, beforeCut: null };

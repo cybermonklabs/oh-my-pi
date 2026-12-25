@@ -106,6 +106,7 @@ import {
 	baseVibeLifecycle,
 } from "./base-readers";
 import { activeModelUsage, entriesReader, CASES as READER_CASES, recordTail } from "./reducer-readers";
+import { PLUGIN_REDUCERS } from "./resume-replay/plugin-size-fixture";
 import {
 	forkPodSession,
 	generatePodSession,
@@ -146,6 +147,17 @@ const APPEND = { everyNTurns: 1, options: { cwd: "/work", excludePatterns: [], e
 const RETAIN = { everyNTurns: 1, overlapTurns: 0 };
 /** Reads by reducer: from the record, fenced (answered after the history load), and after the manager's own load. */
 const reads: Record<string, { record: number; fenced: number; manager: number; managerLoaded: number }> = {};
+/** An `experiments` record as pi-legion's launch reader writes one, which no generated session journals. */
+const UNJOURNALED_TRIAL_RECORD = {
+	v: 1,
+	live: {
+		experiment: "experiment-absent",
+		arm: "old",
+		issueKey: "POD-1",
+		intendedText: "Instructions no launch carried.",
+		surface: "system_prompt",
+	},
+};
 
 /** The plugins' readers over every entry that their reducers replace, and the reducers they registered, by id. */
 interface PluginReaders {
@@ -158,7 +170,6 @@ interface PluginReaders {
 	commandReceipts: (entries: readonly unknown[], session: string) => unknown;
 	transcriptRoleRecord: (branch: readonly unknown[]) => unknown;
 	isLegionManagedEntry: (entry: unknown) => boolean;
-	onWholeBranch: (branch: readonly unknown[], messages: readonly unknown[]) => unknown;
 	journalUserTurnIds: (entries: readonly unknown[]) => string[];
 	transcriptBranchView: (branch: readonly unknown[]) => unknown;
 	liveContext: (branch: readonly unknown[]) => readonly unknown[];
@@ -167,6 +178,7 @@ interface PluginReaders {
 	handledMessages: (entries: readonly unknown[]) => Set<string>;
 	restorePhaseStallEntry: (branch: readonly unknown[]) => unknown;
 	branchHoldsWorkspaceRecreatedNotice: (branch: readonly unknown[], id: string) => boolean;
+	hasPreparedTrialPolicy: (entries: readonly unknown[]) => boolean;
 }
 let plugins: PluginReaders | undefined;
 
@@ -184,19 +196,20 @@ beforeAll(async () => {
 	// The plugins are no dependency of this package: their readers come from the tree OMP_TEST_RESUME_EXTENSIONS names.
 	const packages = envoy!.slice(0, -"pi-envoy/extensions/envoy.ts".length);
 	const load = (file: string) => import(`${packages}${file}`);
-	const [missed, cardAge, cardWake, receipts, records, answers, transcript, pictures, turns, stall, workspace] =
+	const [missed, cardAge, cardWake, receipts, records, transcript, branch, pictures, turns, stall, workspace, trial] =
 		await Promise.all([
 			load("pi-envoy/src/missed-messages.ts"),
 			load("pi-envoy/src/card-age.ts"),
 			load("pi-envoy/src/card-wake.ts"),
 			load("pi-envoy/src/dispatch-command-receipts.ts"),
 			load("pi-envoy/src/session-records.ts"),
-			load("pi-envoy/src/session-answers-context.ts"),
 			load("pi-envoy/src/transcript-messages.ts"),
+			load("pi-envoy/src/transcript-branch.ts"),
 			load("pi-shared/src/delivery-pictures.ts"),
 			load("pi-shared/src/dispatch-user-turn.ts"),
 			load("pi-shared/src/phase-stall.ts"),
 			load("pi-legion/src/workspace-recreated.ts"),
+			load("pi-legion/src/arm-prompt-exposure.ts"),
 		]);
 	plugins = {
 		registered,
@@ -208,15 +221,15 @@ beforeAll(async () => {
 		commandReceipts: receipts.commandReceipts,
 		transcriptRoleRecord: records.transcriptRoleRecord,
 		isLegionManagedEntry: records.isLegionManagedEntry,
-		onWholeBranch: answers.onWholeBranch,
 		journalUserTurnIds: transcript.journalUserTurnIds,
-		transcriptBranchView: transcript.transcriptBranchView,
+		transcriptBranchView: branch.transcriptBranchView,
 		liveContext: pictures.liveContext,
 		transcriptPictures: pictures.transcriptPictures,
 		handledAttempts: turns.handledAttempts,
 		handledMessages: turns.handledMessages,
 		restorePhaseStallEntry: stall.restorePhaseStallEntry,
 		branchHoldsWorkspaceRecreatedNotice: workspace.branchHoldsWorkspaceRecreatedNotice,
+		hasPreparedTrialPolicy: trial.hasPreparedTrialPolicy,
 	};
 }, 120_000);
 
@@ -619,15 +632,10 @@ function withoutRecords(value: unknown): unknown {
 	);
 }
 
-/** The messages of `branch`, as a request sends them. */
-function branchMessages(branch: readonly SessionEntry[]): unknown[] {
-	return branch.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
-}
-
 /**
  * Each pi-envoy and pi-legion reducer beside the plugins' reader over every entry it replaces, as the plugins' own tests
- * compare them; `pi-envoy.answers-takes` and `pi-legion.controller-records`, which replaced no reader, beside their own
- * fold over every entry.
+ * compare them, and the record query of `pi-legion.trial-journal` beside a copy of the reader it replaced, which
+ * pi-legion no longer holds.
  */
 function pluginCases(readers: PluginReaders): BaseCase[] {
 	const reducer = (id: string): AnySessionReducer => {
@@ -704,28 +712,6 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 			},
 		},
 		{
-			reducer: reducer("pi-envoy.answers"),
-			queries: ({ path }) => {
-				const messages = branchMessages(path);
-				return {
-					whole: { messages, position: true },
-					newest: { messages: messages.slice(-16), position: true },
-				};
-			},
-			base: ({ path }, query) => readers.onWholeBranch(path, (query as { messages: unknown[] }).messages),
-		},
-		{
-			reducer: reducer("pi-envoy.answers-takes"),
-			queries: ({ all, path }, session) => ({
-				"": {
-					session: session.envoySession,
-					ids: [...customData(all, "envoy-dispatch-message-taken").map(data => String(data.message_id)), "absent"],
-					messages: branchMessages(path).slice(-16),
-				},
-			}),
-			base: overEveryEntry(reducer("pi-envoy.answers-takes")),
-		},
-		{
 			reducer: reducer("pi-envoy.user-turn-origins"),
 			queries: ({ all }) => {
 				const turns = readers.journalUserTurnIds(all);
@@ -763,11 +749,6 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 			project: withoutRecords,
 		},
 		{
-			reducer: reducer("pi-legion.controller-records"),
-			queries: ({ path }) => ({ none: [], newest: branchMessages(path).slice(-16) }),
-			base: overEveryEntry(reducer("pi-legion.controller-records")),
-		},
-		{
 			reducer: reducer("pi-legion.phase-stall"),
 			queries: one,
 			base: ({ path }) => readers.restorePhaseStallEntry(path),
@@ -778,7 +759,31 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 				Object.fromEntries([...session.workspaceNotices, "workspace-absent"].map(id => [id, id])),
 			base: ({ path }, query) => readers.branchHoldsWorkspaceRecreatedNotice(path, query as string),
 		},
+		{
+			reducer: reducer("pi-legion.trial-journal"),
+			queries: ({ all }) => ({
+				prepared: { prepared: true },
+				...Object.fromEntries(
+					[...customData(all, "experiments"), UNJOURNALED_TRIAL_RECORD].map((record, index) => [
+						`record ${index}`,
+						{ record },
+					]),
+				),
+			}),
+			base: ({ path }, query) => {
+				if (!isRecord(query) || !("record" in query)) return readers.hasPreparedTrialPolicy(path);
+				// The reader the record query replaced, `hasTrialJournalEntry` of pi-legion before dcf84b59, which the
+				// tree no longer holds.
+				return path.some(
+					entry =>
+						entry.type === "custom" &&
+						entry.customType === "experiments" &&
+						Bun.deepEquals(entry.data, query.record),
+				);
+			},
+		},
 	];
+	expect([...readers.registered.keys()].toSorted()).toEqual(PLUGIN_REDUCERS.toSorted());
 	// A reducer a plugin registers that no case names fails here, so a new one is compared or named.
 	const named = new Set(cases.map(item => item.reducer.id));
 	expect([...readers.registered.keys()].filter(id => !named.has(id))).toEqual([]);

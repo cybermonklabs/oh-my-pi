@@ -1211,6 +1211,22 @@ export async function __rewriteLegacyExtensionSourceForTests(
 }
 
 /**
+ * Test seam for a module a runtime plugin loads, whose imports resolve past {@link installLegacyPiSpecifierShim}: each
+ * import specifier the shim answers from the host ({@link resolveLegacyPiSpecifier}) becomes the file it answers, and
+ * every other byte of `source` stays as it is.
+ */
+export function __rewriteLegacyPiHostImportsForTests(source: string, importerPath: string): string {
+	const replacements: Array<ExtensionSpecifierReference & { replacement: string }> = [];
+	for (const reference of getExtensionSourceAnalysis(source, importerPath).references) {
+		if (reference.kind !== "import") continue;
+		const resolved = resolveLegacyPiSpecifier({ path: reference.specifier, importer: importerPath });
+		if (resolved && !resolved.namespace)
+			replacements.push({ ...reference, replacement: toImportSpecifier(resolved.path) });
+	}
+	return applySpecifierReplacements(source, replacements);
+}
+
+/**
  * Build the import specifier for a graph-resolved absolute path. Emits a bare
  * filesystem path with an optional `?mtime=<tag>` (Bun keys query strings for
  * bare-path specifiers on POSIX and Windows alike), so same-process extension

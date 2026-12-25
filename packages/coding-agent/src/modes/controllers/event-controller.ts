@@ -2883,9 +2883,9 @@ export class EventController {
 			session.isStreaming;
 		try {
 			while (!superseded()) {
-				await session.waitForIdle();
+				await session.waitForIdle({ waiter: "host" });
 				if (superseded() || !session.hasPendingAsyncWork()) break;
-				await session.settleAsyncWork();
+				await session.settleAsyncWork({ waiter: "host" });
 			}
 			await this.#runSerialized(async () => {
 				if (

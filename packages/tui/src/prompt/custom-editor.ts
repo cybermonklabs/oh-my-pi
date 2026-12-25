@@ -47,6 +47,7 @@ import { isNativeRendering } from "../native/state";
 import { isQueuedMessageList, parseQueueShorthand, QUEUE_LIST_MARKER_RE } from "./queue-input";
 import { type WordCompletionMethod, WordCompletionProvider } from "./word-completion";
 import { fgOrPlain, theme } from "../theme/theme";
+import { recordCaughtError } from "../caught-errors";
 
 /** A shell-mode draft's sigil (`!`, `!!`, `$`, `$$`) with its surrounding blanks; the mode chip stands in for it natively. */
 const SHELL_SIGIL_RE = /^\s*(?:!!?|\$\$?)[ \t]?/;
@@ -1613,7 +1614,10 @@ export class CustomEditor extends Editor {
 	 *  empty and the image lands on the *next* draft instead. */
 	#trackAsyncPaste(promise: Promise<unknown>): void {
 		this.#pasteInFlight++;
-		void promise.then(this.#onPasteSettled, this.#onPasteSettled);
+		void promise.then(this.#onPasteSettled, (error: unknown) => {
+			recordCaughtError(error);
+			this.#onPasteSettled();
+		});
 	}
 
 	/** True while a clipboard-image or image-path paste is still landing; later keys queue behind it. */

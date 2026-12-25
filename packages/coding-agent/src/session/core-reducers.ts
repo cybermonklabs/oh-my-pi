@@ -4,7 +4,11 @@
  * deferred to the first use of the registry: the reducers' modules can still be loading when this one loads.
  */
 import { autoresearchControlReducer } from "../autoresearch/state";
-import { memoryTranscriptReducer, memoryTranscriptSettings } from "../hindsight/memory-transcript";
+import {
+	memoryTranscriptBoundSteps,
+	memoryTranscriptReducer,
+	memoryTranscriptSettings,
+} from "../hindsight/memory-transcript";
 import { recallReducer } from "../memory-backend/recall-entry";
 import { ircRostersReducer } from "../task/irc-roster-records";
 import { todoReducer } from "../tools/todo";
@@ -15,12 +19,17 @@ import { modelMentionsReducer } from "./model-mentions";
 import { branchFactsReducer, modeNotesReducer, sessionFactsReducer } from "./open-facts";
 import { promptCacheReducer } from "./prompt-cache-observation";
 import { imageDropsReducer } from "./provider-image-budget";
-import { modelContextReducer } from "./session-context";
+import { modelContextBoundSteps, modelContextReducer } from "./session-context";
 import { addSessionReducerLoader } from "./session-reducer-loaders";
-import { type AnySessionReducer, registerSessionReducer, type SessionReducerOptions } from "./session-reducers";
+import {
+	type AnySessionReducer,
+	registerSessionReducer,
+	type SessionReducerOptions,
+	setCoreBoundSteps,
+} from "./session-reducers";
 import { promptHoldWritesReducer, promptRecordsReducer, toolDefinitionsReducer } from "./session-tools";
-import { lastMessageReducer, turnPersistenceReducer } from "./turn-persistence";
-import { usageReducer } from "./session-usage";
+import { lastMessageReducer, turnPersistenceBoundSteps, turnPersistenceReducer } from "./turn-persistence";
+import { usageBoundSteps, usageReducer } from "./session-usage";
 
 /** The core reducers, each with the options it registers with (the settings its bound reads). */
 export function coreSessionReducers(): [AnySessionReducer, SessionReducerOptions][] {
@@ -53,4 +62,8 @@ export function coreSessionReducers(): [AnySessionReducer, SessionReducerOptions
 
 addSessionReducerLoader(() => {
 	for (const [reducer, options] of coreSessionReducers()) registerSessionReducer(reducer, options);
+	setCoreBoundSteps(turnPersistenceReducer, turnPersistenceBoundSteps);
+	setCoreBoundSteps(memoryTranscriptReducer, memoryTranscriptBoundSteps);
+	setCoreBoundSteps(modelContextReducer, modelContextBoundSteps);
+	setCoreBoundSteps(usageReducer, usageBoundSteps);
 });

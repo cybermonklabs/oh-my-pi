@@ -163,6 +163,7 @@ export function attributeThrows(
 			break;
 		}
 		links.push(link);
+		// The digest names the reducer whose read threw, which a scratch-copy control's prediction checks.
 		if (link.outcome === "unanswered")
 			failures.push({
 				code: "throw-unanswered",
@@ -170,6 +171,9 @@ export function attributeThrows(
 				way: thrown.way,
 				operation: thrown.operation,
 				eventOrder: thrown.order,
+				...(thrown.reducer !== undefined && {
+					digest: new Bun.CryptoHasher("sha256").update(thrown.reducer).digest("hex"),
+				}),
 			});
 		if (thrown.entryId !== undefined && thrown.entryLocation === undefined)
 			failures.push({

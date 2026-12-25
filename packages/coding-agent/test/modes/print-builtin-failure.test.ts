@@ -150,6 +150,7 @@ describe("print mode builtin exit codes", () => {
 				prompts.push(text);
 			},
 			retry: async () => true,
+			holdRecoveryWait: () => () => {},
 			getLastAssistantMessage: () => retriedAnswer,
 			dispose: async () => {},
 		} as unknown as AgentSession;

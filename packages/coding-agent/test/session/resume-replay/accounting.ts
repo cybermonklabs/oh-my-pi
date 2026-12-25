@@ -4,6 +4,7 @@ import { ConcatSink } from "@oh-my-pi/pi-utils";
 import { coreSessionReducers } from "../../../src/session/core-reducers";
 import type { ResumeRecord, SessionEntry } from "../../../src/session/session-entries";
 import { type AnySessionReducer, foldSessionReducer } from "../../../src/session/session-reducers";
+import { isSessionReducerRead } from "../session-read-methods";
 import type {
 	ByteRange,
 	DatabaseEvent,
@@ -303,38 +304,13 @@ function filterHit(filter: unknown, key: string): boolean {
 	return true;
 }
 
-function messageKey(value: unknown): string {
-	const message = replayObject(value);
-	if (!message) return "";
-	return `${"role" in message ? String(message.role) : ""}@${"timestamp" in message ? String(message.timestamp) : ""}${"toolCallId" in message ? `#${String(message.toolCallId)}` : ""}`;
-}
-
-function droppedMessageKey(value: unknown, key: string): boolean {
-	const dropped = replayObject(value);
-	if (!dropped) return false;
-	const at = key.indexOf("@");
-	const hash = key.indexOf("#", at);
-	const text = at < 0 ? "" : key.slice(at + 1, hash < 0 ? key.length : hash);
-	const stamp = Number(text);
-	const timed = at >= 0 && Number.isFinite(stamp) && String(stamp) === text;
-	const inSpan = timed
-		? typeof dropped.least === "number" &&
-			typeof dropped.most === "number" &&
-			dropped.least <= stamp &&
-			stamp <= dropped.most
-		: dropped.untimed === true;
-	return inSpan && filterHit(dropped.filter, key);
-}
-
-export type DroppedKeyEvidence = "dropped" | "filter" | "slice" | "span";
+export type DroppedKeyEvidence = "dropped" | "filter" | "slice";
 
 /** The reducers whose state `droppedKeyEvidence` reads: another reducer's state shows no dropped key. */
 const DROPPED_KEY_REDUCERS: Record<string, true> = {
 	"core.memory-recall": true,
 	"pi-envoy.card-times": true,
 	"pi-envoy.handled-attempts": true,
-	"pi-envoy.answers-takes": true,
-	"pi-envoy.answers": true,
 };
 
 export function droppedKeyEvidence(reducer: string, captured: unknown, requested: unknown): DroppedKeyEvidence | null {
@@ -403,103 +379,6 @@ export function droppedKeyEvidence(reducer: string, captured: unknown, requested
 					return "filter";
 		}
 		return null;
-	}
-	if (reducer === "pi-envoy.answers-takes" && Array.isArray(state.rows)) {
-		const rows = state.rows
-			.map(replayObject)
-			.filter(
-				(row): row is Record<string, unknown> =>
-					row !== undefined && (row.session === "" || row.session === query?.session),
-			);
-		if (Array.isArray(query?.ids))
-			for (const id of query.ids)
-				if (typeof id === "string" && !rows.some(row => row.id === id) && filterHit(state.dropped, `id:${id}`))
-					return "filter";
-		if (Array.isArray(query?.messages))
-			for (const message of query.messages)
-				if (filterHit(state.dropped, `key:${messageKey(message)}`)) return "filter";
-		return null;
-	}
-	if (reducer === "pi-envoy.answers") {
-		if (!query || !Array.isArray(query.messages)) return null;
-		if (state.withdrawalsDropped === true) return "dropped";
-		if (query.messages.some(message => droppedMessageKey(state.droppedAnchors, messageKey(message)))) return "filter";
-		const last = replayObject(query.messages.at(-1));
-		if (query.position === true && last && "role" in last && "timestamp" in last) {
-			if (state.uncertainPositions === true) return "dropped";
-			const messages = Array.isArray(state.messages) ? state.messages.map(replayObject) : [];
-			const found = messages.findLastIndex(
-				message => message?.role === last.role && message?.timestamp === last.timestamp,
-			);
-			if (found < 0 && Array.isArray(state.droppedPositions)) {
-				const span = state.droppedPositions.map(replayObject).find(item => item?.role === String(last.role));
-				if (
-					span &&
-					(typeof last.timestamp === "number"
-						? typeof span.least === "number" &&
-							typeof span.most === "number" &&
-							span.least <= last.timestamp &&
-							last.timestamp <= span.most
-						: span.untimed === true)
-				)
-					return "span";
-			} else if (found >= 0) {
-				let uncertain = false;
-				let later = false;
-				for (const message of messages.slice(found + 1)) {
-					if (!message || message.failed === true) continue;
-					if (message.role !== "toolResult") {
-						later = true;
-						break;
-					}
-					if (Array.isArray(state.failedCalls) && state.failedCalls.includes(message.call)) continue;
-					if (typeof message.call === "string" && filterHit(state.droppedCalls, message.call)) uncertain = true;
-					else {
-						later = true;
-						break;
-					}
-				}
-				if (uncertain && !later) return "filter";
-			}
-		}
-		if (state.displacedTargets === undefined && Array.isArray(query.listed)) {
-			const ids = new Set(query.listed.filter((id): id is string => typeof id === "string"));
-			const keys = new Set(query.messages.map(messageKey));
-			if (Array.isArray(state.records))
-				for (const value of state.records) {
-					const record = replayObject(value);
-					if (!record || typeof record.after !== "string" || !keys.has(record.after)) continue;
-					const snapshot = replayObject(record.snapshot);
-					if (Array.isArray(snapshot?.items)) {
-						for (const item of snapshot.items) {
-							const target = replayObject(item);
-							if (target?.kind === "message" && typeof target.id === "string") ids.add(target.id);
-						}
-					} else if (Array.isArray(record.words)) {
-						for (const word of record.words)
-							if (typeof word === "string") {
-								try {
-									const fields: unknown = JSON.parse(word);
-									if (Array.isArray(fields) && fields[0] === "message" && typeof fields[1] === "string")
-										ids.add(fields[1]);
-								} catch {}
-							}
-					} else if (
-						Array.isArray(record.blocks) &&
-						typeof record.blocks[0] === "string" &&
-						record.blocks[0].startsWith(
-							"[Dispatch: what people wrote to this session in the last 72 hours, newest first, word for word. Reference, not a new request.]",
-						) &&
-						typeof state.droppedTargets === "string" &&
-						state.droppedTargets !== ""
-					)
-						return "dropped";
-				}
-			const targeted = Array.isArray(state.targeted) ? state.targeted.map(replayObject) : [];
-			for (const id of ids)
-				if (!targeted.some(row => row?.id === id && row.ended === true) && filterHit(state.droppedTargets, id))
-					return "filter";
-		}
 	}
 	return null;
 }
@@ -1257,9 +1136,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 				}
 				if (!snapshot && event.parentOperation !== undefined)
 					snapshot = operations.get(event.parentOperation)?.snapshot ?? null;
-				const memoryReader =
-					event.reducer === "core.memory-transcript" &&
-					/(?:readReducer|readReducerWindow|readReducerBranchFallback)$/.test(event.name);
+				const memoryReader = event.reducer === "core.memory-transcript" && isSessionReducerRead(event.name);
 				if (memoryReader && query === undefined) fail("memory-query-missing", event);
 				if (memoryReader && !snapshot) fail("operation-snapshot-invalid", event);
 				if (event.parentOperation !== undefined && !operations.has(event.parentOperation))

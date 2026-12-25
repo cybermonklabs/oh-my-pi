@@ -20,6 +20,7 @@
 - Added a configurable minimum render interval for accessibility modes that need to cap terminal repaint frequency ([#8336](https://github.com/can1357/oh-my-pi/issues/8336)).
 - A subagent's task result `retryFailure` (now the exported `TaskRetryFailure`) records the error kind (e.g. `usage-limit`) and, when the provider stated it, when the failing account's limit resets (`resetAtMs`)
 - Added `renderMarkdownHead` and `MarkdownHead` to `components/markdown`, which render only the leading rows of a Markdown document and report whether it was cut, and an optional `orMore` flag to `formatMoreItems` that marks the count as a minimum (`… 45+ more lines`) ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
+- Added `setCaughtErrorRecorder()` and `recordCaughtError()`: a catch that keeps a component's, an editor callback's, an autocomplete provider's or a start listener's error from its caller hands it to the recorder a host installs
 
 ### Changed
 
@@ -29,6 +30,7 @@
 
 ### Fixed
 
+- A Container that overrides `render`, on its class or on the instance, and inherits `describe` draws its own rows in the native surface also when its host hands the TUI those methods wrapped; `WRAPPED_ORIGINAL` and `wrappedOriginal()` name the function a host's wrapper wraps
 - The event-loop watchdog logs a block of a second or more that follows another block with no on-time tick between them; it logged only the first block of such a run
 - Fixed the raw SSE debug capture keeping events it had already dropped in memory ([#20982](https://github.com/can1357/oh-my-pi/pull/20982) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the agent transcript viewer showing the original content of an entry that an `entry_patch` record in a later read window or collab host reply changed (an elide pass's placeholder, a recovered attempt's marker): `AgentTranscriptSource.parseEntries` now also returns the records, and the viewer applies them to the messages it rendered from earlier windows and renders those again

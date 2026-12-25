@@ -5,6 +5,7 @@
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { runToCompletion } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { setOwnField } from "./cold-entries";
 import type { SessionEntry, UsageStatistics } from "./session-entries";
 import { pastReducerBound, type SessionReducer } from "./session-reducers";
@@ -247,14 +248,22 @@ function newestBucket(counted: number): number {
 	return Math.floor(counted / USAGE_ORIGIN_BUCKET);
 }
 
-/** `origins` of a state that counted `counted` origins, by bucket, packed as a bounded state stores them. */
-function packBuckets(origins: Record<string, number>, counted: number): PackedOriginBuckets {
+/**
+ * `origins` of a state that counted `counted` origins, by bucket, packed as a bounded state stores them; one origin a
+ * unit.
+ */
+function* packBuckets(
+	origins: Record<string, number>,
+	counted: number,
+): Generator<void, PackedOriginBuckets, undefined> {
 	const newest = newestBucket(counted);
 	const older: string[] = [];
 	const newer: string[] = [];
-	for (const [origin, bucket] of Object.entries(origins)) {
+	for (const origin of Object.keys(origins)) {
+		const bucket = origins[origin];
 		if (bucket === newest) newer.push(origin);
 		else if (bucket === newest - 1) older.push(origin);
+		yield;
 	}
 	return { older: packOrigins(older), newer: packOrigins(newer) };
 }
@@ -362,6 +371,33 @@ export interface UsageReducerState {
 	lost?: string;
 }
 
+/**
+ * {@link usageReducer}'s bound as steps for `event-loop-slice`, one counted origin a unit. A record's compaction keeps
+ * the first entry from its cut, so its usage window starts at the newest window boundary before the cut: the side calls
+ * from there on are kept, and no entry's position (a later compaction that keeps an entry from before the cut throws
+ * the typed error). The origins of the newest two buckets are kept, packed: they follow the count alone, so a record
+ * built on the previous record keeps what a record built from every entry keeps. The window is stored as starting
+ * there too, with no compaction lost: a resume, and the next record, step the record's own compaction before any read,
+ * and it sets the window again. So the window an earlier compaction set leaves no trace, and a record built on the
+ * previous record stores what a record built from every entry stores. Core registers it with the reducer
+ * (`setCoreBoundSteps`, core-reducers.ts).
+ */
+export function* usageBoundSteps(state: UsageReducerState): Generator<void, UsageReducerState, undefined> {
+	const from = state.boundary;
+	const offset = Math.max(from, state.offset);
+	const { lost: _lost, originsDropped: _originsDropped, uncertain: _uncertain, ...rest } = state;
+	const origins = isPackedBuckets(state.origins) ? state.origins : yield* packBuckets(state.origins, state.counted);
+	return {
+		...rest,
+		origins,
+		calls: state.calls.slice(Math.max(from - state.offset, 0)),
+		offset,
+		positions: {},
+		start: offset,
+		trimmed: state.trimmed || Object.keys(state.positions).length > 0,
+	};
+}
+
 export interface UsageReducerAnswer {
 	totals: UsageStatistics;
 	activeModelUsage: Usage[];
@@ -414,30 +450,7 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 		}
 		if (isUsageWindowBoundary(entry)) state.boundary = count;
 	},
-	/**
-	 * A record's compaction keeps the first entry from its cut, so its usage window starts at the newest window
-	 * boundary before the cut: the side calls from there on are kept, and no entry's position (a later compaction that
-	 * keeps an entry from before the cut throws the typed error). The origins of the newest two buckets are kept,
-	 * packed: they follow the count alone, so a record built on the previous record keeps what a record built from
-	 * every entry keeps. The window is stored as starting there too, with no compaction lost: a resume, and the next
-	 * record, step the record's own compaction before any read, and it sets the window again. So the window an earlier
-	 * compaction set leaves no trace, and a record built on the previous record stores what a record built from every
-	 * entry stores.
-	 */
-	bound(state) {
-		const from = state.boundary;
-		const offset = Math.max(from, state.offset);
-		const { lost: _lost, originsDropped: _originsDropped, uncertain: _uncertain, ...rest } = state;
-		return {
-			...rest,
-			origins: isPackedBuckets(state.origins) ? state.origins : packBuckets(state.origins, state.counted),
-			calls: state.calls.slice(Math.max(from - state.offset, 0)),
-			offset,
-			positions: {},
-			start: offset,
-			trimmed: state.trimmed || Object.keys(state.positions).length > 0,
-		};
-	},
+	bound: state => runToCompletion(usageBoundSteps(state)),
 	exact: state => state.uncertain !== true,
 	read(state) {
 		if (state.uncertain) {

@@ -309,13 +309,24 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			}
 			const { ctx } = runtime;
 			const origin = runtime.followUp;
-			// A switch still applying (or rolling back) decides which conversation is live; judge after it.
-			if (origin && ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
-			if (origin && !continuesConversation(ctx.sessionManager, origin)) {
-				// Input hooks ran while the conversation changed: never compact one it was not sent in.
-				restoreDetachedDraft(ctx.editor, command.text, runtime.input?.images, runtime.input?.imageLinks);
-				ctx.showWarning("Conversation changed before /compact ran; returned it to the editor");
-				return;
+			if (origin) {
+				// A switch still applying (or rolling back) decides which conversation is live; judge after it.
+				if (ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
+				let continues = continuesConversation(ctx.sessionManager, origin);
+				while (typeof continues !== "boolean") {
+					// The answer reads the entries before the cut first: a switch that starts meanwhile is waited for,
+					// and the position judged again on the session after both. A failed read rejects to the dispatch,
+					// which returns the draft to the editor.
+					await continues;
+					if (ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
+					continues = continuesConversation(ctx.sessionManager, origin);
+				}
+				if (!continues) {
+					// Input hooks ran while the conversation changed: never compact one it was not sent in.
+					restoreDetachedDraft(ctx.editor, command.text, runtime.input?.images, runtime.input?.imageLinks);
+					ctx.showWarning("Conversation changed before /compact ran; returned it to the editor");
+					return;
+				}
 			}
 			if (origin && ctx.session.isStreaming) {
 				ctx.yieldCompaction = {
@@ -566,24 +577,31 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (runtime.session.isStreaming) {
 				return usage("Wait for the current response to finish or abort it before retrying.", runtime);
 			}
-			const didRetry = await runtime.session.retry();
-			if (!didRetry) {
-				return usage("Nothing to retry.", runtime);
+			// The host waits on the retried turn's recovery from here: its command output and its own wait for idle
+			// (ACP's turn kept open, RPC's prompt result) come after the retry has scheduled the turn.
+			const endRecoveryWait = runtime.session.holdRecoveryWait();
+			try {
+				const didRetry = await runtime.session.retry();
+				if (!didRetry) {
+					return usage("Nothing to retry.", runtime);
+				}
+				await runtime.output("Retrying the last failed turn.");
+				// `AgentSession.retry()` only schedules the continuation as a
+				// post-prompt task; it returns before the retried turn streams. Hosts
+				// whose prompt turn owns the event subscription (ACP) must stay open
+				// across that turn — `AcpAgent.prompt` installs the subscription
+				// before running the command and `#finishPrompt` unsubscribes, so
+				// returning early would silently swallow the entire retried turn
+				// (model output and tool calls). RPC and TUI omit this hook: they
+				// stream the continuation through their own session subscription, and
+				// blocking their command queue here would strand a follow-up `abort`.
+				await runtime.keepTurnOpenUntilIdle?.();
+				// `retry()` returned true, so a real agent turn is now scheduled — RPC
+				// hosts must not be told this was local-only work.
+				return commandConsumed({ agentInvoked: true });
+			} finally {
+				endRecoveryWait();
 			}
-			await runtime.output("Retrying the last failed turn.");
-			// `AgentSession.retry()` only schedules the continuation as a
-			// post-prompt task; it returns before the retried turn streams. Hosts
-			// whose prompt turn owns the event subscription (ACP) must stay open
-			// across that turn — `AcpAgent.prompt` installs the subscription
-			// before running the command and `#finishPrompt` unsubscribes, so
-			// returning early would silently swallow the entire retried turn
-			// (model output and tool calls). RPC and TUI omit this hook: they
-			// stream the continuation through their own session subscription, and
-			// blocking their command queue here would strand a follow-up `abort`.
-			await runtime.keepTurnOpenUntilIdle?.();
-			// `retry()` returned true, so a real agent turn is now scheduled — RPC
-			// hosts must not be told this was local-only work.
-			return commandConsumed({ agentInvoked: true });
 		},
 		handleTui: async (_command, runtime) => {
 			const didRetry = await runtime.ctx.session.retry();

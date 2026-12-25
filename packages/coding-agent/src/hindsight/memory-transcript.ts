@@ -20,6 +20,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction";
 import { isRecord, logger, stableStringifyJson, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import { runToCompletion } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiRecallContextTurns, cfgMnemopiRetainEveryNTurns } from "../mnemopi/settings";
@@ -34,6 +35,7 @@ import {
 	type StoredSessionLine,
 	storedSessionLine,
 } from "../session/session-entry-ranges";
+import type { FenceAnswerOwner } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import {
 	decodeReducerState,
@@ -763,15 +765,19 @@ function turnCount(value: number): number {
 }
 
 /**
- * The bounded form of `state` a record stores. Before the cut it keeps each scope's newest marker and newest pending
- * record with the entries they name where those are held ({@link MemoryScope}), and the newest messages, each Hindsight
- * record without its body ({@link frameOf}) and every other entry as its position; the newest user turns the
- * configured windows count back to, by id; the documents' summaries; the order and stored line of every entry a read
- * starts a stream at or reads by id, and the patch and prune records that name an entry read by id or an entry after
- * themselves. Its size follows the scopes, documents and settings, not the session's length. Every choice it makes is
- * one `step` made, so a state folded on from a bounded state bounds to the state a fold from every entry bounds to.
+ * The bounded form of `state` a record stores, as steps for `event-loop-slice`, one journal entry, mutation, document or
+ * stored item a unit. Before the cut it keeps each scope's newest marker and newest pending record with the entries
+ * they name where those are held ({@link MemoryScope}), and the newest messages, each Hindsight record without its body
+ * ({@link frameOf}) and every other entry as its position; the newest user turns the configured windows count back to,
+ * by id; the documents' summaries; the order and stored line of every entry a read starts a stream at or reads by id,
+ * and the patch and prune records that name an entry read by id or an entry after themselves. Its size follows the
+ * scopes, documents and settings, not the session's length. Every choice it makes is one `step` made, so a state
+ * folded on from a bounded state bounds to the state a fold from every entry bounds to. Core registers it with the
+ * reducer (`setCoreBoundSteps`, core-reducers.ts).
  */
-function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptState {
+export function* memoryTranscriptBoundSteps(
+	state: MemoryTranscriptState,
+): Generator<void, MemoryTranscriptState, undefined> {
 	const { journal, orders, frames } = state;
 	const settings = memoryTranscriptSettings();
 	let keptTurns = Math.max(
@@ -784,16 +790,23 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 	let userTurnsBefore = state.userTurnsBefore;
 	const turns = [...state.userTurnIds];
 	for (let index = frames; index < journal.length; index++) {
-		if (!isUserTurn(journal[index]!)) continue;
-		userTurnsBefore++;
-		turns.push(journal[index]!.id);
+		if (isUserTurn(journal[index]!)) {
+			userTurnsBefore++;
+			turns.push(journal[index]!.id);
+		}
+		yield;
 	}
 	const userTurnIds = turns.slice(Math.max(0, turns.length - keptTurns));
 	let firstMessage = state.firstMessage;
 	for (let index = frames; firstMessage === undefined && index < journal.length; index++) {
 		if (journal[index]!.type === "message") firstMessage = journal[index]!.id;
+		yield;
 	}
-	const byId = new Map(journal.map((entry, index) => [entry.id, index]));
+	const byId = new Map<string, number>();
+	for (let index = 0; index < journal.length; index++) {
+		byId.set(journal[index]!.id, index);
+		yield;
+	}
 	const picks = new Set<number>();
 	const bodies = new Set<string>();
 	const starts = new Set<string>(userTurnIds);
@@ -817,31 +830,35 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 		if (id !== undefined) pick(id, true);
 	}
 	// Each field in one order whichever fold set it first, so both folds encode alike.
-	const documents = state.documents.map((document): MemoryDocument => ({
-		scope: document.scope,
-		documentId: document.documentId,
-		claims: document.claims,
-		...(document.first !== undefined && { first: document.first }),
-		...(document.last !== undefined && { last: document.last }),
-		lastOperation: document.lastOperation,
-		openOperations: [...document.openOperations],
-		replaceNext: document.replaceNext,
-		refused: [...document.refused],
-		...(document.refusedDropped !== undefined && { refusedDropped: document.refusedDropped }),
-		...(document.refusedUnsure !== undefined && { refusedUnsure: document.refusedUnsure }),
-		accepted: document.accepted,
-		acceptedUnsure: document.acceptedUnsure,
-		pending: document.pending.map(claim => ({
-			id: claim.id,
-			claim: claim.claim,
-			operation: claim.operation,
-			entities: claim.entities.map(({ text, type }) => ({ text, type })),
-			...(claim.unsure && { unsure: true as const }),
-		})),
-		...(document.union && { union: { id: document.union.id, claims: document.union.claims } }),
-		unsettled: document.unsettled,
-		refusedCovered: document.refusedCovered,
-	}));
+	const documents: MemoryDocument[] = [];
+	for (const document of state.documents) {
+		documents.push({
+			scope: document.scope,
+			documentId: document.documentId,
+			claims: document.claims,
+			...(document.first !== undefined && { first: document.first }),
+			...(document.last !== undefined && { last: document.last }),
+			lastOperation: document.lastOperation,
+			openOperations: [...document.openOperations],
+			replaceNext: document.replaceNext,
+			refused: [...document.refused],
+			...(document.refusedDropped !== undefined && { refusedDropped: document.refusedDropped }),
+			...(document.refusedUnsure !== undefined && { refusedUnsure: document.refusedUnsure }),
+			accepted: document.accepted,
+			acceptedUnsure: document.acceptedUnsure,
+			pending: document.pending.map(claim => ({
+				id: claim.id,
+				claim: claim.claim,
+				operation: claim.operation,
+				entities: claim.entities.map(({ text, type }) => ({ text, type })),
+				...(claim.unsure && { unsure: true as const }),
+			})),
+			...(document.union && { union: { id: document.union.id, claims: document.union.claims } }),
+			unsettled: document.unsettled,
+			refusedCovered: document.refusedCovered,
+		});
+		yield;
+	}
 	for (const document of documents) {
 		if (document.first !== undefined) starts.add(document.first);
 		if (document.union) bodies.add(document.union.id);
@@ -849,18 +866,22 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 	let documentTimeBefore = state.documentTimeBefore;
 	const kept: SessionEntry[] = [];
 	const keptOrders: number[] = [];
-	journal.forEach((entry, index) => {
+	for (let index = 0; index < journal.length; index++) {
+		const entry = journal[index]!;
 		if (picks.has(index)) {
 			kept.push(frameOf(entry));
 			keptOrders.push(orders[index]!);
-			return;
+		} else {
+			const time = nextDocumentTime([entry], Number.NEGATIVE_INFINITY);
+			if (Number.isFinite(time)) documentTimeBefore = Math.max(documentTimeBefore ?? time - 1, time - 1);
 		}
-		const time = nextDocumentTime([entry], Number.NEGATIVE_INFINITY);
-		if (Number.isFinite(time)) documentTimeBefore = Math.max(documentTimeBefore ?? time - 1, time - 1);
-	});
-	const mutations = state.mutations.filter(
-		mutation => mutation.forward || mutation.targets.some(target => bodies.has(target)),
-	);
+		yield;
+	}
+	const mutations: MemoryTranscriptState["mutations"] = [];
+	for (const mutation of state.mutations) {
+		if (mutation.forward || mutation.targets.some(target => bodies.has(target))) mutations.push(mutation);
+		yield;
+	}
 	const scopes = state.scopes.map(({ scopeCodes, marker, position, pending, pendingEntry }) => ({
 		scopeCodes: [...scopeCodes],
 		...(marker !== undefined && { marker }),
@@ -894,6 +915,7 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 			// A proof the previous record sealed ends at its cut; the next seal extends it to this one.
 			...((at === undefined || at < frames) && prior?.proof !== undefined && { proof: prior.proof }),
 		};
+		yield;
 	}
 	return {
 		journal: kept,
@@ -1329,7 +1351,7 @@ export const memoryTranscriptReducer: SessionReducer<
 		}
 		ids.add(entry.id);
 	},
-	bound: boundMemoryTranscript,
+	bound: state => runToCompletion(memoryTranscriptBoundSteps(state)),
 	read(state, now, query, history, stream) {
 		query = resolveMemoryTranscriptQuery(state, query);
 		const plan = transcriptPlan(state, query);
@@ -1670,11 +1692,24 @@ export function hasStoredMemoryTranscriptRanges(record: ResumeRecord): boolean {
 	}
 }
 
-/** A memory operation's synchronous reducer answer, with only its captured older entries read asynchronously. */
+/**
+ * A memory operation's synchronous reducer answer, with only its captured older entries read asynchronously. `owner`
+ * is who awaits a whole read a refused window runs: a caller, or the session's automatic maintenance alone.
+ */
 export function readMemoryTranscript(
 	session: SessionManager,
 	query: MemoryTranscriptQuery,
-	cache?: SessionReducerWindowCache,
+	cache: SessionReducerWindowCache | undefined,
+	owner: FenceAnswerOwner,
 ): Promise<MemoryTranscriptAnswer> {
-	return session.readReducerWindow(memoryTranscriptReducer, query, memoryTranscriptWindow, undefined, cache);
+	return owner === "caller"
+		? session.readReducerWindow(memoryTranscriptReducer, query, memoryTranscriptWindow, undefined, cache)
+		: session.readMaintenanceReducerWindow(
+				memoryTranscriptReducer,
+				query,
+				memoryTranscriptWindow,
+				owner,
+				undefined,
+				cache,
+			);
 }

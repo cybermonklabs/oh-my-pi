@@ -1,7 +1,9 @@
 /**
  * Contract: an extension reads the session through the manager's extension view. A history-guard failure a view member
  * throws, a promise it answers rejects with, or a getter throws leaves the manager's ledger as it reaches the
- * extension, whose own catch owns it; the load's own reads (`loadHistory`) and core reads stay recorded.
+ * extension, whose own catch owns it; the load's own reads (`loadHistory`) and core reads stay recorded. An inherited
+ * member of the view or of a guard it hands out answers the view or the guard view, a listener handed through the view
+ * is one function to the manager however often it is handed, and the view deletes only a key it added.
  */
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
@@ -17,16 +19,22 @@ import {
 	type HistoryGuardFailure,
 	SessionHistoryNotLoadedError,
 } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { type ReadonlySessionManager, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	type HistoryGuard,
+	type ReadonlySessionManager,
+	SessionManager,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { registerSessionReducer, type SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	captureHistoryFailureSink,
 	HISTORY_FAILURE_KINDS as KINDS,
+	keepGuard,
 	meetHistoryFailure as meet,
 	type OpenedFromCut,
 	openFromCut,
+	readPastNow,
 	writeSessionReadFromItsCut,
 } from "../helpers/history-failure";
 import { FullReadStorage } from "./resume-tail-fixture";
@@ -220,11 +228,15 @@ describe("the session manager's extension view", () => {
 		}
 		expect(unreleased).toEqual(["loadHistory"]);
 		expect(hidden.sort()).toEqual([
+			"appendCompactionBuilt",
 			"flushHistoryFailures",
 			"heldHistoryNotLoaded",
+			"readMaintenanceReducerWindow",
+			"readReducerAsync",
 			"recordExtensionHistoryFailure",
 			"reportUndeliveredHistoryFailures",
 			"withMaintenanceHistory",
+			"withMaintenanceHistoryAsync",
 		]);
 	});
 
@@ -316,11 +328,102 @@ describe("the session manager's extension view", () => {
 	it("answers the view, never the manager itself, from a member that returns its receiver", async () => {
 		const opened = await openFromCut(file, dir.path());
 		try {
-			const view = opened.manager.extensionView();
+			const view = opened.manager.extensionView() as SessionManager & {
+				readonly self: unknown;
+				chain(): unknown;
+				chainLater(): Promise<unknown>;
+			};
+			// No member of the class answers the manager itself, so these stand in for one (a chaining return). Held by
+			// the manager, they are its members to the view, which reads and calls them on the manager itself.
+			Object.defineProperties(opened.manager, {
+				self: {
+					configurable: true,
+					get(this: unknown) {
+						return this;
+					},
+				},
+				chain: {
+					configurable: true,
+					value(this: unknown) {
+						return this;
+					},
+				},
+				chainLater: {
+					configurable: true,
+					async value(this: unknown) {
+						return this;
+					},
+				},
+			});
+			expect(view.self).toBe(view);
+			expect(view.chain()).toBe(view);
+			expect(await view.chainLater()).toBe(view);
 			expect(view.valueOf()).toBe(view);
 			expect(Object.prototype.valueOf.call(view)).toBe(view);
 		} finally {
 			await opened.manager.close();
+		}
+	});
+
+	// If this regresses, a plugin that unwraps its kept guard through `valueOf` reads on the guard itself, which records
+	// an ended read's failure past the view, and the turn's end reports a failure the plugin's own catch handled.
+	it.each(KINDS)("leaves a %s a plugin catches on what valueOf unwrapped to the plugin", async kind => {
+		let kept: HistoryGuard | undefined;
+		let unwrapped: HistoryGuard | undefined;
+		const reports = await onPartialResume(async opened => {
+			const view = opened.manager.extensionView();
+			kept = await keepGuard(view);
+			unwrapped = kept.valueOf() as HistoryGuard;
+			expect(() => readPastNow(kind, view.valueOf() as SessionManager, unwrapped!)).toThrow(
+				kind === "fence" ? SessionHistoryNotLoadedError : HistoryGuardRevokedError,
+			);
+		});
+		expect(reports).toEqual([]);
+		expect(unwrapped).toBe(kept);
+	});
+
+	// If this regresses, a listener a plugin registers twice through the view runs twice per change, and the unsubscribe
+	// of one registration leaves it running, where the manager itself holds it once.
+	it("holds a listener registered twice once, as the manager does, until either unsubscribe", async () => {
+		const calls = async (manager: SessionManager): Promise<[number, number]> => {
+			let called = 0;
+			const listener = () => {
+				called++;
+			};
+			const unsubscribe = manager.onSessionNameChanged(listener);
+			manager.onSessionNameChanged(listener);
+			await manager.setSessionName("first name", "user");
+			const afterFirst = called;
+			unsubscribe();
+			await manager.setSessionName("second name", "user");
+			return [afterFirst, called];
+		};
+		const raw = SessionManager.inMemory(dir.path());
+		const viewed = SessionManager.inMemory(dir.path());
+		try {
+			expect(await calls(raw)).toEqual([1, 1]);
+			expect(await calls(viewed.extensionView())).toEqual([1, 1]);
+		} finally {
+			await raw.close();
+			await viewed.close();
+		}
+	});
+
+	// If this regresses, a plugin cannot remove a key it added through the view, or removes a member of the manager's,
+	// which core then finds missing.
+	it("deletes a key the view added and refuses to delete the manager's own", async () => {
+		const manager = SessionManager.inMemory(dir.path());
+		try {
+			const view = manager.extensionView() as SessionManager & { pluginNote?: string };
+			view.pluginNote = "kept by a plugin";
+			expect(Reflect.deleteProperty(view, "pluginNote")).toBe(true);
+			expect(Object.hasOwn(manager, "pluginNote")).toBe(false);
+			expect(Reflect.deleteProperty(view, "onEntryAppended")).toBe(false);
+			expect(Object.hasOwn(manager, "onEntryAppended")).toBe(true);
+			expect(Reflect.deleteProperty(view, "getEntries")).toBe(false);
+			expect(typeof manager.getEntries).toBe("function");
+		} finally {
+			await manager.close();
 		}
 	});
 

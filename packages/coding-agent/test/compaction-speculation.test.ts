@@ -254,7 +254,10 @@ describe("async speculative compaction", () => {
 		expect(events.filter(event => event === "notes-reminder")).toHaveLength(1);
 		expect(maintenance.speculationState).toBe("idle");
 
-		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		await maintenance.runAutoCompaction("threshold", false, {
+			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
+		});
 		expect(sessionManager.getEntries().findLast(entry => entry.type === "compaction")?.details).toEqual({
 			kind: "experimental-context-rollover",
 			version: 1,
@@ -438,7 +441,10 @@ describe("async speculative compaction", () => {
 					tokensBefore: preparation.tokensBefore,
 					details: {},
 				}));
-				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+				await maintenance.runAutoCompaction("threshold", false, {
+					triggerContextTokens: THRESHOLD + 1_000,
+					owner: "maintenance",
+				});
 				return {
 					remoteRequested: compactSpy.mock.calls.map(([preparation]) => preparation.settings.remoteEnabled),
 					committed: latestCompaction(),
@@ -470,7 +476,10 @@ describe("async speculative compaction", () => {
 				replacementPrepared = true;
 				buildContextForAnthropic();
 				const fenced = fromCutFenced();
-				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+				await maintenance.runAutoCompaction("threshold", false, {
+					triggerContextTokens: THRESHOLD + 1_000,
+					owner: "maintenance",
+				});
 				return {
 					fenced,
 					remoteRequested: compactSpy.mock.calls.map(([preparation]) => preparation.settings.remoteEnabled),
@@ -506,7 +515,10 @@ describe("async speculative compaction", () => {
 						throw new Error("the test sends nothing");
 					},
 				);
-				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+				await maintenance.runAutoCompaction("threshold", false, {
+					triggerContextTokens: THRESHOLD + 1_000,
+					owner: "maintenance",
+				});
 				return dispatches[0];
 			});
 
@@ -544,7 +556,10 @@ describe("async speculative compaction", () => {
 					sessionManager.reportUndeliveredHistoryFailures();
 					await macrotask();
 					const reportedBeforePass = reported();
-					await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+					await maintenance.runAutoCompaction("threshold", false, {
+						triggerContextTokens: THRESHOLD + 1_000,
+						owner: "maintenance",
+					});
 					sessionManager.flushHistoryFailures();
 					return { fenced, reportedBeforePass, reported: reported() };
 				});
@@ -633,7 +648,10 @@ describe("async speculative compaction", () => {
 						sessionManager.reportUndeliveredHistoryFailures();
 						await macrotask();
 						const reportedBeforePass = reported();
-						await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+						await maintenance.runAutoCompaction("threshold", false, {
+							triggerContextTokens: THRESHOLD + 1_000,
+							owner: "maintenance",
+						});
 						sessionManager.flushHistoryFailures();
 						return {
 							deferred,
@@ -706,7 +724,10 @@ describe("async speculative compaction", () => {
 							return getBranchFromCut();
 						});
 						await maintenance
-							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.runAutoCompaction("threshold", false, {
+								triggerContextTokens: THRESHOLD + 1_000,
+								owner: "maintenance",
+							})
 							.catch(() => {});
 						manager.reportUndeliveredHistoryFailures();
 						await macrotask();
@@ -738,7 +759,10 @@ describe("async speculative compaction", () => {
 							if (++loads === 1) return;
 							return load(reason);
 						});
-						await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+						await maintenance.runAutoCompaction("threshold", false, {
+							triggerContextTokens: THRESHOLD + 1_000,
+							owner: "maintenance",
+						});
 						manager.reportUndeliveredHistoryFailures();
 						await macrotask();
 						return { fenced: fenced() > 0, loads, reported: reported() };
@@ -775,7 +799,10 @@ describe("async speculative compaction", () => {
 							throw manager.heldHistoryNotLoaded("read a branch the load left");
 						});
 						await maintenance
-							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.runAutoCompaction("threshold", false, {
+								triggerContextTokens: THRESHOLD + 1_000,
+								owner: "maintenance",
+							})
 							.catch(() => {});
 						manager.reportUndeliveredHistoryFailures();
 						await macrotask();
@@ -830,7 +857,10 @@ describe("async speculative compaction", () => {
 							return replaces.apply(this, args);
 						});
 						await maintenance
-							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.runAutoCompaction("threshold", false, {
+								triggerContextTokens: THRESHOLD + 1_000,
+								owner: "maintenance",
+							})
 							.catch(() => {});
 						manager.reportUndeliveredHistoryFailures();
 						await macrotask();
@@ -862,7 +892,10 @@ describe("async speculative compaction", () => {
 							return load(reason);
 						});
 						const pass = maintenance
-							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.runAutoCompaction("threshold", false, {
+								triggerContextTokens: THRESHOLD + 1_000,
+								owner: "maintenance",
+							})
 							.catch(() => {});
 						if (fenced) await loading.promise;
 						await manager.close();
@@ -892,7 +925,10 @@ describe("async speculative compaction", () => {
 						const manager = sessionManager;
 						vi.spyOn(manager, "loadHistory").mockRejectedValue(new Error("the older entries cannot be read"));
 						await maintenance
-							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.runAutoCompaction("threshold", false, {
+								triggerContextTokens: THRESHOLD + 1_000,
+								owner: "maintenance",
+							})
 							.catch(() => {});
 						await manager.close();
 						return { fenced, reported: reported() };
@@ -1022,7 +1058,7 @@ describe("async speculative compaction", () => {
 		}));
 
 		if (phase === "pre-prompt") await maintenance.runPrePromptCompactionIfNeeded([userMessage("new request")]);
-		else await maintenance.runAutoCompaction("idle", false);
+		else await maintenance.runAutoCompaction("idle", false, { owner: "maintenance" });
 
 		expect(sessionManager.getEntries().findLast(entry => entry.type === "compaction")).toMatchObject({
 			method: "soft",
@@ -1094,7 +1130,10 @@ describe("async speculative compaction", () => {
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		await waitForState("armed");
 
-		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		await maintenance.runAutoCompaction("threshold", false, {
+			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
+		});
 
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
 		expect(entry?.type === "compaction" ? entry.summary : undefined).toBe("armed summary");
@@ -1138,7 +1177,10 @@ describe("async speculative compaction", () => {
 		release.resolve();
 		await waitForState("armed");
 
-		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		await maintenance.runAutoCompaction("threshold", false, {
+			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
+		});
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
 		if (entry?.type !== "compaction") throw new Error("Expected native compaction entry");
 		expect(entry.providerReplayThroughEntryId).toBe(snapshotLeafId);
@@ -1187,7 +1229,10 @@ describe("async speculative compaction", () => {
 		sessionManager.appendMessage(assistantMessage("rewritten prefix", model));
 		sessionManager.appendMessage(userMessage("new suffix"));
 
-		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		await maintenance.runAutoCompaction("threshold", false, {
+			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
+		});
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
 		expect(entry?.type === "compaction" ? entry.summary : undefined).toBe("native summary 2");
@@ -1240,7 +1285,10 @@ describe("async speculative compaction", () => {
 		release.resolve();
 		await waitForState("armed");
 
-		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		await maintenance.runAutoCompaction("threshold", false, {
+			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
+		});
 
 		expect(agent.state.messages.map(message => message.role)).toEqual([
 			"compactionSummary",
@@ -1373,6 +1421,7 @@ describe("async speculative compaction", () => {
 
 		await maintenance.runAutoCompaction("threshold", false, {
 			triggerContextTokens: THRESHOLD + 1_000,
+			owner: "maintenance",
 		});
 
 		expect(compactSpy).toHaveBeenCalledTimes(2);
@@ -1404,7 +1453,10 @@ describe("async speculative compaction", () => {
 			},
 		}));
 
-		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		await maintenance.runAutoCompaction("threshold", false, {
+			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
+		});
 
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
 		expect(entry?.type === "compaction" ? entry.method : undefined).toBe("remote");
@@ -1442,6 +1494,7 @@ describe("async speculative compaction", () => {
 
 		const result = await maintenance.runAutoCompaction("threshold", false, {
 			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
 		});
 
 		expect(result.automaticContinuationBlocked).toBe(true);
@@ -1502,7 +1555,10 @@ describe("async speculative compaction", () => {
 		sessionManager.appendResetBoundary();
 		appendSummarizableConversation();
 
-		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		await maintenance.runAutoCompaction("threshold", false, {
+			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
+		});
 
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
@@ -1549,7 +1605,10 @@ describe("async speculative compaction", () => {
 		// local method, and the stale LLM summary must not override it.
 		cfgCompactionMethodOrder.override(maintenanceSettings, ["snapcompact"]);
 
-		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		await maintenance.runAutoCompaction("threshold", false, {
+			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
+		});
 
 		expect(snapSpy).toHaveBeenCalledTimes(1);
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
@@ -1617,6 +1676,7 @@ describe("async speculative compaction", () => {
 		expect(maintenance.deferThresholdCompactionToSpeculation(THRESHOLD + 2_000, CONTEXT_WINDOW)).toBe(false);
 		await maintenance.runAutoCompaction("threshold", false, {
 			triggerContextTokens: THRESHOLD + 2_000,
+			owner: "maintenance",
 		});
 
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
@@ -1681,6 +1741,7 @@ describe("async speculative compaction", () => {
 
 		await maintenance.runAutoCompaction("threshold", false, {
 			triggerContextTokens: THRESHOLD + 1_000,
+			owner: "maintenance",
 		});
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
 		expect(entry?.type === "compaction" ? entry.method : undefined).toBe("snapcompact");
@@ -1725,6 +1786,7 @@ describe("async speculative compaction", () => {
 
 		await maintenance.runAutoCompaction("threshold", false, {
 			triggerContextTokens: THRESHOLD + 1_000,
+			owner: "maintenance",
 		});
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
 		expect(entry?.type === "compaction" ? entry.method : undefined).toBe("soft");
@@ -1788,6 +1850,7 @@ describe("async speculative compaction", () => {
 
 		await maintenance.runAutoCompaction("threshold", false, {
 			triggerContextTokens: THRESHOLD + 40_000,
+			owner: "maintenance",
 		});
 
 		// Stale speculation was discarded and a fresh compaction was run on the new branch
@@ -1820,6 +1883,7 @@ describe("async speculative compaction", () => {
 
 		await maintenance.runAutoCompaction("threshold", false, {
 			triggerContextTokens: THRESHOLD + 40_000,
+			owner: "maintenance",
 		});
 
 		// The custom-message growth is included in the projection, so stale
@@ -1844,6 +1908,7 @@ describe("async speculative compaction", () => {
 		await maintenance.runAutoCompaction("threshold", false, {
 			triggerContextTokens: THRESHOLD + 45_000,
 			pendingContextTokens: 45_000,
+			owner: "maintenance",
 		});
 
 		expect(compactSpy).toHaveBeenCalledTimes(2);
@@ -1871,6 +1936,7 @@ describe("async speculative compaction", () => {
 
 		await maintenance.runAutoCompaction("threshold", false, {
 			triggerContextTokens: THRESHOLD + 40_000,
+			owner: "maintenance",
 		});
 
 		// Stale handoff speculation was discarded and fresh handoff compaction ran
@@ -1896,7 +1962,10 @@ describe("async speculative compaction", () => {
 		// A modest assistant turn is committed after the snapshot leaf
 		sessionManager.appendMessage(assistantMessage("brief acknowledgment", model));
 
-		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		await maintenance.runAutoCompaction("threshold", false, {
+			triggerContextTokens: THRESHOLD,
+			owner: "maintenance",
+		});
 
 		// The armed handoff summary is claimed without paying for another LLM generation
 		expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
@@ -1962,7 +2031,10 @@ describe("async speculative compaction", () => {
 			const snapcompact = spyOnSnapcompact();
 
 			await expect(
-				maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 }),
+				maintenance.runAutoCompaction("threshold", false, {
+					triggerContextTokens: THRESHOLD + 1_000,
+					owner: "maintenance",
+				}),
 			).rejects.toBe(error);
 			expect(sideRouteChoices).toBe(1);
 			expect(snapcompact).not.toHaveBeenCalled();
@@ -1986,7 +2058,10 @@ describe("async speculative compaction", () => {
 			const snapcompact = spyOnSnapcompact();
 
 			await expect(
-				maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 }),
+				maintenance.runAutoCompaction("threshold", false, {
+					triggerContextTokens: THRESHOLD + 1_000,
+					owner: "maintenance",
+				}),
 			).rejects.toBe(error);
 			expect(snapcompact).not.toHaveBeenCalled();
 		});
@@ -2006,7 +2081,10 @@ describe("async speculative compaction", () => {
 				}));
 
 			await expect(
-				maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 }),
+				maintenance.runAutoCompaction("threshold", false, {
+					triggerContextTokens: THRESHOLD + 1_000,
+					owner: "maintenance",
+				}),
 			).rejects.toBe(error);
 			expect(compactSpy).toHaveBeenCalledTimes(1);
 			expect(sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(false);

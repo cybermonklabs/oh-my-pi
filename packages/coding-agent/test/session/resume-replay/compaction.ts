@@ -103,11 +103,36 @@ export interface ReplayCompactionExceptionEvidence {
 export interface ReplayCompactionFullFoldProvenance {
 	recordFile: string;
 	sourceFile: string;
+	sessionId: string;
+	compactionId: string;
+	buildOperation: number;
+	sourceCutEntryId: string;
 	buildAt: number;
 	holdsEveryEntry: true;
 	baseRecordId: null;
 	inputEntryCount: number;
 	sourceSha256: string;
+}
+
+/**
+ * The dotted fields in which `actual` differs from `descriptor`, each compared in its JSON form, sorted; empty where
+ * they are equal. The resolved `compat` and the declared `compatConfig` count like every other field, and an `actual`
+ * that is no object differs in every field of `descriptor`.
+ */
+export function replayModelMismatch(actual: unknown, descriptor: Model): string[] {
+	const fields: string[] = [];
+	const walk = (left: unknown, right: unknown, at: string): void => {
+		if (Bun.deepEquals(left, right)) return;
+		if (!isRecord(left) || !isRecord(right)) {
+			fields.push(at);
+			return;
+		}
+		for (const key of new Set([...Object.keys(left), ...Object.keys(right)]))
+			walk(left[key], right[key], at ? `${at}.${key}` : key);
+	};
+	const json: unknown = actual === undefined ? null : JSON.parse(JSON.stringify(actual));
+	walk(isRecord(json) ? json : {}, JSON.parse(JSON.stringify(descriptor)), "");
+	return fields.sort();
 }
 
 export function compactionPlan(input: ReplayCompactionPlanInput): ReplayCompactionPlan {
@@ -163,6 +188,11 @@ interface ObservedCompaction {
 	record: ResumeRecord;
 	entryBytes: Uint8Array;
 	recordBytes: Uint8Array;
+}
+
+interface EndedRecordBuild {
+	build: OperationEvent;
+	provenance: unknown;
 }
 
 interface PointerFields {
@@ -609,10 +639,8 @@ class CompactionVerifier {
 				this.fail("compaction-method-mismatch", event);
 		const actualModel = this.json(run, written.modelFile, written);
 		const actualSettings = this.json(run, written.settingsFile, written);
-		// The child reads the model from the replay's models.yml, whose loader also keeps the presented compat and prompt cache as their spec copies.
-		const presented = { ...plan.model, compatConfig: plan.model.compat, promptCacheConfig: plan.model.promptCache };
-		if (!Bun.deepEquals(actualModel, JSON.parse(JSON.stringify(presented))))
-			this.fail("compaction-model-mismatch", written);
+		// The build proved the routed models.yml the child loads resolves to this descriptor, config copies included.
+		if (replayModelMismatch(actualModel, plan.model).length > 0) this.fail("compaction-model-mismatch", written);
 		if (
 			!Bun.deepEquals(
 				actualSettings,
@@ -848,10 +876,86 @@ class CompactionVerifier {
 		}
 	}
 
-	fullFold(partial: ObservedCompaction, full: ObservedCompaction): void {
+	recordBuilds({ run, written, operation }: ObservedCompaction): EndedRecordBuild[] {
+		return run.events.flatMap(event =>
+			event.kind === "operation" &&
+			event.point === "end" &&
+			event.name === "buildResumeRecordCandidate" &&
+			event.reason === "full-fold" &&
+			event.order < written.order &&
+			this.descends(run, event.operation, operation.operation)
+				? [{ build: event, provenance: this.json(run, event.snapshotFile, event) }]
+				: [],
+		);
+	}
+
+	matchesAttached({ build, provenance }: EndedRecordBuild, full: ObservedCompaction): boolean {
+		return (
+			isRecord(provenance) &&
+			provenance.recordFile === full.written.recordFile &&
+			provenance.sessionId === full.record.sessionId &&
+			provenance.compactionId === full.entry.id &&
+			provenance.buildOperation === build.operation &&
+			build.sessionId === full.record.sessionId &&
+			build.compactionId === full.entry.id
+		);
+	}
+
+	interleaved(full: ObservedCompaction, builds: readonly EndedRecordBuild[]): void {
+		const { run, written, entry } = full;
+		const attached = builds.find(build => this.matchesAttached(build, full));
+		if (!attached) return;
+		const begin = run.events.find(
+			event =>
+				event.kind === "operation" &&
+				event.point === "begin" &&
+				event.name === "buildResumeRecordCandidate" &&
+				event.operation === attached.build.operation &&
+				event.parentOperation === attached.build.parentOperation &&
+				event.sessionId === full.record.sessionId &&
+				event.compactionId === full.entry.id &&
+				event.order < attached.build.order,
+		);
+		if (!begin) return;
+		const append = run.events.find(
+			event =>
+				event.kind === "entry-recorded" &&
+				event.sessionId === full.record.sessionId &&
+				event.entryId === entry.id &&
+				event.order < written.order,
+		);
+		const until = append?.order ?? written.order;
+		const entries = run.events.flatMap(event =>
+			event.kind === "entry-recorded" &&
+			event.sessionId === full.record.sessionId &&
+			event.order > begin.order &&
+			event.order < until
+				? [
+						{
+							id: event.entryId,
+							kind: event.entryType,
+							operation: event.operation,
+							operationName: event.operationName,
+						},
+					]
+				: [],
+		);
+		if (entries.length)
+			this.failures.push({
+				code: "compaction-build-interleaved",
+				stop: this.#input.stop.k,
+				way: "full",
+				operation: begin.operation,
+				eventOrder: written.order,
+				entries,
+			});
+	}
+
+	fullFold(partial: ObservedCompaction, full: ObservedCompaction, builds: readonly EndedRecordBuild[]): void {
 		const { run, written, operation, record } = full;
 		if (!run.events.some(event => event.kind === "open" && event.path === "full" && event.order < operation.order))
 			this.fail("compaction-full-reference-not-full", written);
+		const attached = builds.filter(build => this.matchesAttached(build, full));
 		if (
 			partial.written.fullFoldRecordFile !== written.recordFile ||
 			written.fullFoldRecordFile !== written.recordFile
@@ -860,22 +964,15 @@ class CompactionVerifier {
 		const partialOracle = this.bytes(partial.run, partial.written.fullFoldRecordFile, partial.written);
 		if (partialOracle && !Bun.deepEquals(partialOracle, full.recordBytes))
 			this.fail("compaction-full-fold-reference-mismatch", partial.written);
-		const builds = run.events.filter(
-			(event): event is OperationEvent =>
-				event.kind === "operation" &&
-				event.point === "end" &&
-				event.name === "buildResumeRecordCandidate" &&
-				event.reason === "full-fold" &&
-				this.descends(run, event.operation, operation.operation),
-		);
-		if (builds.length !== 1 || !builds[0]) {
+		// Rebuilds supersede earlier ends, and a stopped attempt has none. Only the build whose reserved file holds
+		// the attached record supplies its provenance.
+		if (attached.length !== 1 || !attached[0]) {
 			this.fail("compaction-full-fold-provenance-missing", written);
 			return;
 		}
-		const provenance = this.json(run, builds[0].snapshotFile, builds[0]);
+		const { build, provenance } = attached[0];
 		if (
 			!isRecord(provenance) ||
-			provenance.recordFile !== written.recordFile ||
 			provenance.holdsEveryEntry !== true ||
 			provenance.baseRecordId !== null ||
 			provenance.buildAt !== written.buildAt ||
@@ -884,17 +981,17 @@ class CompactionVerifier {
 			typeof provenance.sourceSha256 !== "string" ||
 			!/^[0-9a-f]{64}$/.test(provenance.sourceSha256)
 		) {
-			this.fail("compaction-full-fold-provenance-invalid", builds[0]);
+			this.fail("compaction-full-fold-provenance-invalid", build);
 			return;
 		}
 		const source = this.bytes(
 			run,
 			typeof provenance.sourceFile === "string" ? provenance.sourceFile : undefined,
-			builds[0],
+			build,
 		);
 		if (!source) return;
 		if (new Bun.CryptoHasher("sha256").update(source).digest("hex") !== provenance.sourceSha256)
-			this.fail("compaction-full-fold-source-digest", builds[0]);
+			this.fail("compaction-full-fold-source-digest", build);
 		let count = 0;
 		let cut = -1;
 		let start = 0;
@@ -913,7 +1010,7 @@ class CompactionVerifier {
 				)
 					throw new Error("invalid-source-entry");
 				if (entry.type === "compaction" && (entry.resume !== undefined || entry.resumeLeftOut !== undefined))
-					this.fail("compaction-full-fold-source-has-record", builds[0]);
+					this.fail("compaction-full-fold-source-has-record", build);
 				if (entry.id === record.cutEntryId) {
 					if (cut !== -1) throw new Error("duplicate-source-cut");
 					cut = count;
@@ -921,12 +1018,52 @@ class CompactionVerifier {
 				count++;
 			}
 		} catch {
-			this.fail("compaction-full-fold-source-invalid", builds[0]);
+			this.fail("compaction-full-fold-source-invalid", build);
 			return;
 		}
 		if (record.cutEntryId === full.entry.id && cut === -1) cut = count;
+		if (
+			cut === -1 &&
+			provenance.sourceCutEntryId === full.entry.id &&
+			full.entry.firstKeptEntryId === record.cutEntryId
+		) {
+			const begin = run.events.find(
+				(event): event is OperationEvent =>
+					event.kind === "operation" &&
+					event.point === "begin" &&
+					event.name === "buildResumeRecordCandidate" &&
+					event.operation === build.operation &&
+					event.parentOperation === build.parentOperation &&
+					event.sessionId === record.sessionId &&
+					event.compactionId === full.entry.id &&
+					event.firstKeptEntryId === "" &&
+					event.order < build.order,
+			);
+			const append = run.events.find(
+				event =>
+					event.kind === "entry-recorded" &&
+					event.sessionId === record.sessionId &&
+					event.entryId === full.entry.id &&
+					event.order < written.order,
+			);
+			const recorded = run.events.filter(
+				event =>
+					event.kind === "entry-recorded" &&
+					event.sessionId === record.sessionId &&
+					begin !== undefined &&
+					event.order > begin.order &&
+					event.order < (append?.order ?? written.order),
+			);
+			if (
+				append !== undefined &&
+				recorded[0]?.kind === "entry-recorded" &&
+				recorded[0].entryId === record.cutEntryId &&
+				!recorded.some(event => event.kind === "entry-recorded" && event.entryType === "compaction")
+			)
+				cut = count;
+		}
 		if (count !== provenance.inputEntryCount || cut !== record.entryCount)
-			this.fail("compaction-full-fold-source-count", builds[0]);
+			this.fail("compaction-full-fold-source-count", build);
 	}
 
 	report(code: string, pointers: readonly string[], digest: string, event: ReplayEvent): void {
@@ -1187,8 +1324,10 @@ export function verifyCompaction(input: ReplayCompactionVerification): ReplayCom
 		if (held) verifier.proofs(observed, memory, "compaction-proof-recompute-mismatch", held);
 	}
 	const workCopyCheck = verifier.workCopy(partial, chained);
+	const builds = full ? verifier.recordBuilds(full) : [];
+	if (full) verifier.interleaved(full, builds);
 	if (partial && full) {
-		verifier.fullFold(partial, full);
+		verifier.fullFold(partial, full, builds);
 		verifier.compare(partial, full);
 		if (chained && folded) verifier.proofPresence(partial, chained, folded);
 	}

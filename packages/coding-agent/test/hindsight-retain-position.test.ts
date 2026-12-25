@@ -15,6 +15,7 @@ import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, type TempDir } from "@oh-my-pi/pi-utils";
+import * as slices from "@oh-my-pi/pi-utils/event-loop-slice";
 import { SQL } from "bun";
 import {
 	APPEND_DOC_ID_RE,
@@ -749,36 +750,63 @@ async function enqueueAfterBranchBack(config: Partial<HindsightConfig> = {}): Pr
 interface ClearRun extends Lifecycle {
 	/** The provider session id before the `/clear`. */
 	before: string;
-	/** q2's first request. */
+	/** q2's first request, sent by the cleared process. */
 	sent: BankRequest;
+	/** The markers written from the `/clear` until q2's retain ended. */
+	markersAfterClear: number;
+	/** The tracking right after the `/clear`, and once q2's retain ended. */
+	trackingAtClear: unknown;
+	trackingAfterSend: unknown;
+	/** The first request of q3's turn end in the same process: q2's record sent again. */
 	resend: BankRequest | undefined;
 }
 
-/** q1 answered; a `/clear` during the flush before q2's first send (a new provider id); q2 held and stopped; reopen; q3. */
+/**
+ * q1 answered; a `/clear` during the flush before q2's first send (a new provider id): the send goes out, and nothing
+ * of the tracking changes after the `/clear`; q3, whose turn end in the same process sends q2's record again.
+ */
 async function clearDuringFlush(config: Partial<HindsightConfig> = {}): Promise<ClearRun> {
-	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank, config);
-	first.userTurn("question one");
-	await first.endTurn();
-	const before = first.state.sessionId;
-	const flush = first.sessionManager.flush.bind(first.sessionManager);
-	vi.spyOn(first.sessionManager, "flush").mockImplementationOnce(async () => {
+	const omp = new Process(newSession(tempDir()), bank, config);
+	const markers = () =>
+		omp.sessionManager
+			.getEntries()
+			.filter(
+				entry => customData(entry, RETAIN_MARKER) !== undefined || customData(entry, APPEND_MARKER) !== undefined,
+			).length;
+	omp.userTurn("question one");
+	await omp.endTurn();
+	const before = omp.state.sessionId;
+	const flush = omp.sessionManager.flush.bind(omp.sessionManager);
+	let markersAtClear = 0;
+	let trackingAtClear: unknown;
+	vi.spyOn(omp.sessionManager, "flush").mockImplementationOnce(async () => {
 		await flush();
 		// What `/clear` does to the state while the retain awaits the flush: a new provider session id.
-		first.state.setSessionId("provider-after-clear");
+		omp.state.setSessionId("provider-after-clear");
+		markersAtClear = markers();
+		trackingAtClear = omp.state.conversationTracking();
 	});
-	const { request: sent, file } = await holdAndStop(first, "question two");
-	const resumedFrom = bank.requests.length;
-	const second = new Process(await reopen(dir, file), bank, config);
-	second.userTurn("question three");
-	await second.endTurn();
-	await second.exit();
+	const held = bank.next("store-and-hold");
+	omp.userTurn("question two");
+	const retain = omp.endTurn();
+	await arrival(held, "the retain of question two");
+	held.release();
+	await retain;
+	const markersAfterClear = markers() - markersAtClear;
+	const trackingAfterSend = omp.state.conversationTracking();
+	const nextFrom = bank.requests.length;
+	omp.userTurn("question three");
+	await omp.endTurn();
+	await omp.exit();
 	return {
 		bank,
 		before,
-		sent,
-		resend: bank.requests.at(resumedFrom),
+		sent: heldRequest(held),
+		markersAfterClear,
+		trackingAtClear,
+		trackingAfterSend,
+		resend: bank.requests.at(nextFrom),
 		mustHold: [...turn("one"), ...turn("two"), ...turn("three")],
 		mayRepeat: [],
 	};
@@ -1080,13 +1108,23 @@ async function enqueueAtMovedLeafAndStop(
 	dir: TempDir,
 	bank: FakeBank,
 	config: Partial<HindsightConfig> = {},
+	cardBeforeWindowRead = false,
 ): Promise<{ file: string; secondPendingId: string | undefined }> {
 	const omp = new Process(newSession(dir), bank, config);
 	omp.userTurn("question one");
 	await omp.endTurn();
 	bank.blocking = true;
+	const slice = vi.spyOn(slices, "sliceExpired");
+	if (cardBeforeWindowRead) {
+		// The card turn lands inside the enqueue's window: its read yields first, as it does on a spent slice.
+		slice.mockReturnValueOnce(true);
+	} else {
+		// The card turn lands after the enqueue's window read: a spent slice would delay the read past it.
+		slice.mockReturnValue(false);
+	}
 	const enqueued = omp.enqueue();
 	omp.cardTurn("card one");
+	slice.mockRestore();
 	bank.blocking = false;
 	bank.release();
 	await enqueued;
@@ -1105,10 +1143,13 @@ async function enqueueAtMovedLeafAndStop(
 }
 
 /** Stop from {@link enqueueAtMovedLeafAndStop}, resume with q3, fork at q3's parent, then two new turns in the copy. */
-async function forkToEditAfterMovedEnqueue(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
+async function forkToEditAfterMovedEnqueue(
+	config: Partial<HindsightConfig> = {},
+	cardBeforeWindowRead = false,
+): Promise<Lifecycle> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const { file } = await enqueueAtMovedLeafAndStop(dir, bank, config);
+	const { file } = await enqueueAtMovedLeafAndStop(dir, bank, config, cardBeforeWindowRead);
 	const resumed = new Process(await reopen(dir, file), bank, config);
 	resumed.userTurn("question three");
 	await resumed.endTurn();
@@ -1124,15 +1165,18 @@ async function forkToEditAfterMovedEnqueue(config: Partial<HindsightConfig> = {}
 	return {
 		bank,
 		mustHold: [...turn("one"), "reply to card one", ...turn("three"), ...turn("edited"), ...turn("after edit")],
-		mayRepeat: turn("one"),
+		mayRepeat: cardBeforeWindowRead ? [...turn("one"), "reply to card one"] : turn("one"),
 	};
 }
 
 /** Stop from {@link enqueueAtMovedLeafAndStop}, fork directly at the second record, then two new turns in the copy. */
-async function copyAtPassedOverRecord(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
+async function copyAtPassedOverRecord(
+	config: Partial<HindsightConfig> = {},
+	cardBeforeWindowRead = false,
+): Promise<Lifecycle> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const { file, secondPendingId } = await enqueueAtMovedLeafAndStop(dir, bank, config);
+	const { file, secondPendingId } = await enqueueAtMovedLeafAndStop(dir, bank, config, cardBeforeWindowRead);
 	const parent = new Process(await reopen(dir, file), bank, config);
 	const forkAt = secondPendingId ?? parent.sessionManager.getLeafId();
 	if (!forkAt) throw new Error("the parent's file has no leaf");
@@ -1146,7 +1190,7 @@ async function copyAtPassedOverRecord(config: Partial<HindsightConfig> = {}): Pr
 	return {
 		bank,
 		mustHold: [...turn("one"), "reply to card one", ...turn("fork"), ...turn("fork two")],
-		mayRepeat: turn("one"),
+		mayRepeat: cardBeforeWindowRead ? [...turn("one"), "reply to card one"] : turn("one"),
 	};
 }
 
@@ -2784,6 +2828,8 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 
 		expect(run.sent.metadata?.session_id).toBe(run.before);
 		expect(run.sent.documentId?.startsWith(`${run.before}-`)).toBe(true);
+		expect(run.markersAfterClear).toBe(0);
+		expect(run.trackingAfterSend).toEqual(run.trackingAtClear);
 		expect(run.resend?.documentId).toBe(run.sent.documentId);
 		expect(run.resend?.metadata?.session_id).toBe(run.before);
 		expect(run.bank.documentTexts().filter(document => document.includes("question two"))).toEqual([turn("two")]);
@@ -3295,7 +3341,17 @@ describe("Hindsight retain: every way a session goes on sends each message", () 
 		["an enqueue after a branch move back", BOTH, enqueueAfterBranchBack],
 		["a /clear during a send's flush", BOTH, clearDuringFlush],
 		["a fork that edits a message again after an enqueue at a moved leaf", BOTH, forkToEditAfterMovedEnqueue],
+		[
+			"a fork that edits a message again after an enqueue at a moved leaf, when the card turn lands before the enqueue's window read",
+			BOTH,
+			config => forkToEditAfterMovedEnqueue(config, true),
+		],
 		["a copy whose newest record lost its window's last entry", BOTH, copyAtPassedOverRecord],
+		[
+			"a copy whose newest record lost its window's last entry, when the card turn lands before the enqueue's window read",
+			BOTH,
+			config => copyAtPassedOverRecord(config, true),
+		],
 		["a stop after a stored send, with the session store masked", LAST_TURN_ONLY, () => stopWithStoreMasked()],
 		[
 			"a stop with the store mask matching part of the bank and a tag, when the bank had stored the window",

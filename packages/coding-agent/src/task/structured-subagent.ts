@@ -197,8 +197,8 @@ export interface StructuredSubagentRequest {
 	 * going on (`ExecutorOptions.onCleanupDeferred`) is done.
 	 */
 	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
-	/** Aborts once no one will read the run's result ({@link ExecutorOptions.resultDropped}). */
-	resultDropped?: AbortSignal;
+	/** Whether anyone reads the run's result ({@link ExecutorOptions.resultTaken}). */
+	resultTaken?: Promise<boolean>;
 	/** Task UI agents keep live registry references; eval one-shots normally do not. */
 	keepAlive?: boolean;
 	/** Task frontends may inherit LSP; eval frontends normally set this false. */
@@ -988,7 +988,7 @@ function buildExecutorOptions(
 		restrictToolNames,
 		keepAlive: request.keepAlive,
 		signal: request.signal,
-		resultDropped: request.resultDropped,
+		resultTaken: request.resultTaken,
 		eventBus: session.eventBus,
 		subagentEventBus: session.subagentEventBus,
 		onProgress: request.onProgress,

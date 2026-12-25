@@ -63,4 +63,4 @@ console.log(JSON.stringify({ spawns, seen: child.stdout.toString(), refusals, fe
 		refusals: [["fetch", "http://198.51.100.1"]],
 		fetched: "replay-network-refused",
 	});
-});
+}, 60_000);

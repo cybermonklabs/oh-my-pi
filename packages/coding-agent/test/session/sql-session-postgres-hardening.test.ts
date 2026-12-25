@@ -34,6 +34,7 @@ import {
 	transcript,
 	until,
 	type WireRecord,
+	type WireStatement,
 } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
@@ -647,12 +648,18 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 
 /**
  * Every message `record` saw that ran outside a transaction one of
- * `openings` began: on a connection before its first opening, or after the
- * `COMMIT` or `ROLLBACK` that ended one and before the next; and an opening
- * sent inside a transaction. Each opening locks `search_path` to
- * `pg_catalog, pg_temp`; an append's first round trip begins with one, then
- * the read-only read, in the same simple query. Tracked per connection, in
- * the order sent.
+ * `openings` began: on a connection before its first opening, or after a
+ * `COMMIT` or `ROLLBACK` that ended one and before the next; an opening
+ * sent inside a transaction; and a connection whose record ends inside one.
+ * Each opening locks `search_path` to `pg_catalog, pg_temp`; an append's
+ * first round trip begins with one, then the read-only read, in the same
+ * simple query, and the heartbeat's one query begins the same way and ends
+ * with its own `COMMIT`. A `COMMIT` or `ROLLBACK`, alone or ending such a
+ * query, ends the transaction only when the server answers it idle (`I`): a
+ * failed statement before it skips it and leaves the transaction aborted
+ * (`E`), and a query the server never answered is not known to have ended
+ * it, so after `T`, `E` or no answer the next opening on that connection is
+ * one in a transaction. Tracked per connection, in the order sent.
  */
 function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): string[] {
 	const problems: string[] = [];
@@ -663,19 +670,107 @@ function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): s
 			const begun = `${opening}; ${READ_ONLY_CHECK}`;
 			return text === begun || text.startsWith(`${begun}; `);
 		});
-	for (const { connection, protocol, sql } of record.statements) {
+	for (const { connection, protocol, sql, ready } of record.statements) {
 		const text = sql.trim();
 		if (begins(text)) {
 			if (open.get(connection)) problems.push(`connection ${connection} (${protocol}), an opening in a transaction`);
-			open.set(connection, true);
+			open.set(connection, !(/; COMMIT$/i.test(text) && ready === "I"));
 		} else if (!open.get(connection)) {
 			problems.push(`connection ${connection} (${protocol}), outside a transaction: ${text}`);
 		} else if (/^(COMMIT|ROLLBACK)$/i.test(text)) {
-			open.set(connection, false);
+			open.set(connection, ready !== "I");
 		}
 	}
+	for (const [connection, isOpen] of open)
+		if (isOpen) problems.push(`connection ${connection}, a transaction open at the end of the record`);
 	return problems;
 }
+
+describe("unlockedOnTheWire", () => {
+	const openings = new Set([FAST_WRITE_OPENING]);
+	const heartbeat = `${APPEND_BEGUN}; SET LOCAL lock_timeout = 500; UPDATE "public".${LEASE_TABLE} SET heartbeat_at = 1; COMMIT`;
+	/**
+	 * The heartbeat's one query on connection 1, answered `ready`, then the statements `after` on that connection, each
+	 * with its answer, then a `COMMIT` answered idle that ends whatever transaction is still open.
+	 */
+	const wire = (ready: WireStatement["ready"], after: Array<[string, WireStatement["ready"]]>): WireRecord => ({
+		statements: [
+			{ connection: 1, protocol: "query", sql: heartbeat, ready },
+			...[...after, ["COMMIT", "I"] as [string, WireStatement["ready"]]].map(([sql, answered]) => ({
+				connection: 1,
+				protocol: "query" as const,
+				sql,
+				ready: answered,
+			})),
+		],
+		startups: [],
+	});
+	const inTransaction = ["connection 1 (query), an opening in a transaction"];
+
+	it("reports the opening after a one query ending in COMMIT that the server left open, aborted or unanswered, and none after one it answered idle", () => {
+		expect({
+			idle: unlockedOnTheWire(wire("I", [[FAST_WRITE_OPENING, "T"]]), openings),
+			open: unlockedOnTheWire(wire("T", [[FAST_WRITE_OPENING, "T"]]), openings),
+			aborted: unlockedOnTheWire(wire("E", [[FAST_WRITE_OPENING, "T"]]), openings),
+			unanswered: unlockedOnTheWire(wire(undefined, [[FAST_WRITE_OPENING, "T"]]), openings),
+		}).toEqual({ idle: [], open: inTransaction, aborted: inTransaction, unanswered: inTransaction });
+	});
+
+	it("reports no opening after an aborted one query that a ROLLBACK or COMMIT the server answered idle ended", () => {
+		expect({
+			ROLLBACK: unlockedOnTheWire(
+				wire("E", [
+					["ROLLBACK", "I"],
+					[FAST_WRITE_OPENING, "T"],
+				]),
+				openings,
+			),
+			COMMIT: unlockedOnTheWire(
+				wire("E", [
+					["COMMIT", "I"],
+					[FAST_WRITE_OPENING, "T"],
+				]),
+				openings,
+			),
+		}).toEqual({ ROLLBACK: [], COMMIT: [] });
+	});
+
+	it("reports a connection whose record ends inside a transaction", () => {
+		expect(
+			unlockedOnTheWire(
+				{
+					statements: [{ connection: 1, protocol: "query", sql: FAST_WRITE_OPENING, ready: "T" }],
+					startups: [],
+				},
+				openings,
+			),
+		).toEqual(["connection 1, a transaction open at the end of the record"]);
+	});
+
+	it("ends a transaction at a COMMIT or ROLLBACK of its own only when the server answered it idle", () => {
+		const after = (end: string, answered: WireStatement["ready"]): string[] =>
+			unlockedOnTheWire(
+				{
+					statements: [
+						{ connection: 1, protocol: "query", sql: FAST_WRITE_OPENING, ready: "T" },
+						{ connection: 1, protocol: "query", sql: end, ready: answered },
+						{ connection: 1, protocol: "query", sql: FAST_WRITE_OPENING, ready: "T" },
+						{ connection: 1, protocol: "query", sql: "COMMIT", ready: "I" },
+					],
+					startups: [],
+				},
+				openings,
+			);
+		const answers = { idle: "I", open: "T", aborted: "E", unanswered: undefined } as const;
+		const results = (end: string) =>
+			Object.fromEntries(Object.entries(answers).map(([name, answered]) => [name, after(end, answered)]));
+		const expected = { idle: [], open: inTransaction, aborted: inTransaction, unanswered: inTransaction };
+		expect({ COMMIT: results("COMMIT"), ROLLBACK: results("ROLLBACK") }).toEqual({
+			COMMIT: expected,
+			ROLLBACK: expected,
+		});
+	});
+});
 
 describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL, on the wire", () => {
 	it("runs every statement the CLI's store and its driver send under the search_path lock, and sets no startup search_path", async () => {
@@ -732,6 +827,16 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL, on the wire", () => {
 				statements: record.statements.length > 20,
 				startupSearchPath: record.startups.filter(startup => "search_path" in startup || "options" in startup),
 			}).toEqual({ refused: null, statements: true, startupSearchPath: [] });
+			const heartbeats = record.statements.filter(({ sql }) => /SET heartbeat_at = /.test(sql));
+			// Every statement of a transaction is answered `T` and its end `I`. The answer before a heartbeat on its
+			// connection is a COMMIT's `I` as well, so the heartbeat's `I` alone would not show a parser that gave each
+			// ReadyForQuery to the wrong statement.
+			expect({
+				heartbeats: heartbeats.map(({ protocol, ready }) => ({ protocol, ready })),
+				misanswered: record.statements
+					.filter(({ sql, ready }) => ready !== (/^(COMMIT|ROLLBACK)$|; COMMIT$/.test(sql) ? "I" : "T"))
+					.map(({ connection, sql, ready }) => ({ connection, sql, ready })),
+			}).toEqual({ heartbeats: heartbeats.map(() => ({ protocol: "query", ready: "I" })), misanswered: [] });
 			expect(unlockedOnTheWire(record, openings)).toEqual([]);
 		} finally {
 			proxy.stop();

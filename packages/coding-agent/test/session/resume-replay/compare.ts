@@ -2,17 +2,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type ReplicatedEntry, withoutResumeRecord } from "../../../src/collab/replication-shrink";
 import type {
-	OperationEvent,
 	ReaderEvent,
 	ReplayEvent,
 	ReplayFailure,
 	ReplayManifest,
 	ReplayProcessResult,
+	ReplayReaderCall,
+	ReplayReaderPair,
 	ReplayStop,
-	ReplayWay,
 	RequestEvent,
 } from "./contracts";
-import { isWithinOperation, operationParents } from "./fences";
 import { PrefixStorage } from "./prefix-storage";
 
 /**
@@ -502,6 +501,11 @@ export interface ReplayComparisonInput {
 	stop: ReplayStop;
 	partial: ReplayComparisonRun;
 	full: ReplayComparisonRun;
+	/**
+	 * The reader a control run's fault leaves without an answer on the partial way. The comparison also takes the full
+	 * way's calls of it that the partial way never answered out of the full way's readers and pairs the rest again.
+	 */
+	omitted?: string;
 }
 
 export async function compareReplayRuns(input: ReplayComparisonInput): Promise<ReplayFailure[]> {
@@ -720,14 +724,13 @@ export async function compareReplayRuns(input: ReplayComparisonInput): Promise<R
 		if (a.kind === "write" && b.kind === "write")
 			await compareFiles(a.entryFile, b.entryFile, "marker-mismatch", a.operation);
 	}
-	const partialRerun = new Set((await rerunReaders(partial, manifest.runDir)).map(call => call.operation));
-	const fullRerun = new Set((await rerunReaders(full, manifest.runDir)).map(call => call.operation));
-	const aReaders = comparedReaders(partial).filter(event => !partialRerun.has(event.operation));
-	const bReaders = comparedReaders(full).filter(event => !fullRerun.has(event.operation));
-	if (aReaders.length !== bReaders.length) failures.push({ code: "reader-parity-mismatch", stop: stop.k });
-	for (let index = 0; index < Math.min(aReaders.length, bReaders.length); index++) {
-		const a = aReaders[index]!;
-		const b = bReaders[index]!;
+	const aReaders = comparedReaders(partial);
+	const bReaders = comparedReaders(full);
+	/** Compares the partial way's reader call at `left` with the full way's at `right`, naming both on each failure. */
+	const compareReaders = async (left: number, right: number): Promise<void> => {
+		const a = aReaders[left]!;
+		const b = bReaders[right]!;
+		const from = failures.length;
 		if (a.reader !== b.reader || a.phase !== b.phase)
 			failures.push({
 				code: "reader-parity-mismatch",
@@ -745,12 +748,38 @@ export async function compareReplayRuns(input: ReplayComparisonInput): Promise<R
 		else await compareFiles(a.answerFile, b.answerFile, "reader-answer-mismatch", a.operation, a.reader);
 		if (a.queryFile || b.queryFile)
 			await compareFiles(a.queryFile, b.queryFile, "reader-query-mismatch", a.operation);
+		const pair: ReplayReaderPair = { partial: readerCall(a, left), full: readerCall(b, right) };
+		for (let index = from; index < failures.length; index++) failures[index] = { ...failures[index]!, pair };
+	};
+	const omitted = input.omitted === undefined ? [] : omittedCalls(partial, aReaders, bReaders, input.omitted);
+	if (aReaders.length !== bReaders.length && omitted.length === 0)
+		failures.push({ code: "reader-parity-mismatch", stop: stop.k });
+	for (let index = 0; index < Math.min(aReaders.length, bReaders.length); index++) await compareReaders(index, index);
+	if (omitted.length > 0) {
+		for (const index of omitted)
+			failures.push({
+				code: "reader-parity-mismatch",
+				stop: stop.k,
+				pair: { partial: null, full: readerCall(bReaders[index]!, index) },
+			});
+		const kept = bReaders.flatMap((_, index) => (omitted.includes(index) ? [] : [index]));
+		if (aReaders.length !== kept.length) failures.push({ code: "reader-parity-mismatch", stop: stop.k });
+		// A pair before the first call taken out is the same in both pairings, and was compared above.
+		for (let index = 0; index < Math.min(aReaders.length, kept.length); index++)
+			if (kept[index] !== index) await compareReaders(index, kept[index]!);
 	}
 	return failures;
 }
 
-/** The reader answers a comparison pairs, in order: pi-envoy's and pi-legion's at the open and before the turn's first request. */
-function comparedReaders(run: ReplayComparisonRun): ReaderEvent[] {
+function readerCall(event: ReaderEvent, index: number): ReplayReaderCall {
+	return { index, reader: event.reader, phase: event.phase };
+}
+
+/**
+ * The reader calls a comparison pairs, in order, at `point`: pi-envoy's and pi-legion's at the open and before the
+ * turn's first request. It compares the answers their `end` points hold.
+ */
+function comparedReaders(run: ReplayComparisonRun, point: "begin" | "end" = "end"): ReaderEvent[] {
 	const end =
 		run.events.find(
 			event =>
@@ -765,63 +794,34 @@ function comparedReaders(run: ReplayComparisonRun): ReaderEvent[] {
 			(event): event is ReaderEvent =>
 				event.kind === "reader" &&
 				(event.reader.startsWith("pi-envoy.") || event.reader.startsWith("pi-legion.")) &&
-				event.point === "end" &&
+				event.point === point &&
 				(event.phase === "open" || event.phase === "state" || (event.phase === "turn" && event.order < end)),
 		)
 		.sort((a, b) => a.order - b.order);
 }
 
-/** A reader call the comparison leaves out of its pairing: pi-envoy's call of it again after a history load. */
-export interface ReplayRerunReader {
-	way: ReplayWay;
-	operation: number;
-	loadId: number;
-}
-
 /**
- * The reader calls of `run` the comparison leaves out: pi-envoy runs its readers again once a read's history load
- * has completed, so a run that loaded calls a reader once more than one that did not. A call is left out only where
- * its operation runs within that rerun's operation, which names a load that ended before the rerun began, and where
- * its query and answer are byte for byte those of the same reader's previous call, which stays paired; at most one
- * call for each reader and load.
+ * The places among `full`, the full way's compared answers, of the calls of `reader` that the partial way began and
+ * never answered. The k-th call of the reader in a phase on one way is its k-th call in that phase on the other, so
+ * each of the partial way's compared calls of it that no answer of the same operation followed takes out the full
+ * way's call of it at the same rank in the same phase.
  */
-export async function rerunReaders(run: ReplayComparisonRun, runDir: string): Promise<ReplayRerunReader[]> {
-	let parents: ReadonlyMap<number, number>;
-	try {
-		parents = operationParents(run.events);
-	} catch {
-		return [];
-	}
-	const ended = new Map<number, number>();
-	for (const event of run.events)
-		if (event.kind === "load" && event.point === "end") ended.set(event.loadId, event.order);
-	const reruns = run.events.filter(
-		(event): event is OperationEvent =>
-			event.kind === "operation" && event.point === "begin" && event.name === "pi-envoy.rerun",
-	);
-	const same = async (a: string | undefined, b: string | undefined): Promise<boolean> =>
-		a === undefined || b === undefined
-			? a === b
-			: Buffer.from(await confinedSnapshot(a, runDir)).equals(await confinedSnapshot(b, runDir));
-	const left: ReplayRerunReader[] = [];
-	const taken = new Set<string>();
-	const kept = new Map<string, ReaderEvent>();
-	for (const call of comparedReaders(run)) {
-		const rerun = reruns.findLast(event => isWithinOperation(call.operation, event.operation, parents));
-		const loadId = rerun?.rerunLoads?.find(
-			id => (ended.get(id) ?? Infinity) < rerun.order && !taken.has(`${call.reader}\0${id}`),
+function omittedCalls(
+	run: ReplayComparisonRun,
+	partial: readonly ReaderEvent[],
+	full: readonly ReaderEvent[],
+	reader: string,
+): number[] {
+	const begins = comparedReaders(run, "begin").filter(begin => begin.reader === reader);
+	const omitted: number[] = [];
+	for (const begin of begins) {
+		if (partial.some(end => end.reader === reader && end.operation === begin.operation && end.order > begin.order))
+			continue;
+		const rank = begins.filter(item => item.phase === begin.phase && item.order < begin.order).length;
+		const calls = full.flatMap((call, index) =>
+			call.reader === reader && call.phase === begin.phase ? [index] : [],
 		);
-		const previous = kept.get(call.reader);
-		if (
-			loadId !== undefined &&
-			previous !== undefined &&
-			previous.answerFile !== undefined &&
-			(await same(previous.answerFile, call.answerFile)) &&
-			(await same(previous.queryFile, call.queryFile))
-		) {
-			taken.add(`${call.reader}\0${loadId}`);
-			left.push({ way: run.result.way, operation: call.operation, loadId });
-		} else kept.set(call.reader, call);
+		if (rank < calls.length) omitted.push(calls[rank]!);
 	}
-	return left;
+	return omitted.sort((a, b) => a - b);
 }

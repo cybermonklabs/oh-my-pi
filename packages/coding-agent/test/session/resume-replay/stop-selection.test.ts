@@ -29,7 +29,6 @@ function stop(k: number, eligible = true): ReplayStop {
 			unfinishedId: null,
 		},
 		cards: 1,
-		answersLine: null,
 		comparison: false,
 		selectionReasons: [],
 		model: {} as Model,

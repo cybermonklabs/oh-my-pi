@@ -264,7 +264,7 @@ function registerRelaunch(
 	manager.register(
 		"task",
 		id,
-		async ({ signal }) => {
+		async ({ jobId, signal }) => {
 			// A relaunch goes on under the session's directory as a new subagent run does (runStructuredSubagent): a move
 			// of that directory holds it until the move is over, and until it ends it is a live child, which refuses one.
 			const endRun = await startSubagentRun(
@@ -298,6 +298,9 @@ function registerRelaunch(
 					storeMaskCwd: session.settings.getCwd(),
 					maxRuntimeMs: tighterLimit(wake?.maxRuntimeMs, cfgTaskMaxRuntimeMs.get(session.settings)),
 					...softRequestBudgetFor(agentName, session.settings),
+					// The turn's result is this job's outcome. Asked after the gate's await, when `register` has stored
+					// the row that `awaitDelivery` needs.
+					resultTaken: manager.awaitDelivery(jobId),
 				});
 				const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 				const structuredOutput = result.structuredOutput;

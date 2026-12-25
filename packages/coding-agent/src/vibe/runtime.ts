@@ -1375,8 +1375,13 @@ export class VibeSessionRegistry {
 					if (record.childSessionFile && !turnStartedPersisted) {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before its turn started.`);
 					}
+					// The run's result is this job's outcome. Asked after the lifecycle write's await, when `register` has
+					// stored the row that `awaitDelivery` needs, and only where a run takes the answer and observes it.
 					const result = options.first
-						? await runSubprocess(await this.#buildSpawnOptions(session, record, message, signal, onProgress))
+						? await runSubprocess({
+								...(await this.#buildSpawnOptions(session, record, message, signal, onProgress)),
+								resultTaken: manager.awaitDelivery(ownJobId),
+							})
 						: await runSubagentFollowUpTurn({
 								id: record.id,
 								agent: record.agent,
@@ -1388,6 +1393,7 @@ export class VibeSessionRegistry {
 								subagentEventBus: session.subagentEventBus,
 								artifactsDir: session.getSessionFile()?.slice(0, -6),
 								storeMaskCwd: session.settings.getCwd(),
+								resultTaken: manager.awaitDelivery(ownJobId),
 							});
 					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result);
 				} catch (error) {

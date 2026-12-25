@@ -1728,99 +1728,107 @@ export function customToolToDefinition(tool: CustomTool, sourcePath?: string): T
 	return definition;
 }
 
-function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyMap<string, string>): ExtensionFactory {
+function createCustomToolsExtension(
+	tools: CustomTool[],
+	recorder: ExtensionFailureRecorder,
+	sourcePaths?: ReadonlyMap<string, string>,
+): ExtensionFactory {
 	const uniqueTools = deduplicateMCPToolsByName(tools);
 	return api => {
 		for (const tool of uniqueTools) {
 			api.registerTool(customToolToDefinition(tool, sourcePaths?.get(tool.name)));
 		}
-		// Each tool's `onSession` runs in a handler of its own, so a guard failure one lets escape reaches the bound
-		// handler (`extensibility/extensions/boundary`) and the others still run; other errors stay logged.
-		for (const tool of uniqueTools) {
-			const onSession = tool.onSession;
-			if (!onSession) continue;
-			const runOnSession = async (event: CustomToolSessionEvent, ctx: ExtensionContext) => {
+		const sessionTools = uniqueTools.flatMap(tool =>
+			tool.onSession ? [{ tool, onSession: bindExtensionFunction(tool.onSession, recorder, tool) }] : [],
+		);
+		if (sessionTools.length === 0) return;
+
+		// One tool after another. Each `onSession` is bound at the extension boundary, which records a guard failure it
+		// lets escape, so the loop goes on to the next tool as it does for any other error.
+		const runOnSession = async (event: CustomToolSessionEvent, ctx: ExtensionContext) => {
+			for (const { tool, onSession } of sessionTools) {
 				try {
 					await onSession(event, createCustomToolContext(ctx));
 				} catch (err) {
-					if (isHistoryGuardFailure(err)) throw err;
-					logger.warn("Custom tool onSession error", { tool: tool.name, error: String(err) });
+					if (!isHistoryGuardFailure(err)) {
+						logger.warn("Custom tool onSession error", { tool: tool.name, error: String(err) });
+					}
 				}
-			};
+			}
+		};
 
-			api.on("session_start", async (_event, ctx) =>
-				runOnSession({ reason: "start", previousSessionFile: undefined }, ctx),
-			);
-			api.on("session_switch", async (event, ctx) =>
-				runOnSession({ reason: "switch", previousSessionFile: event.previousSessionFile }, ctx),
-			);
-			api.on("session_branch", async (event, ctx) =>
-				runOnSession({ reason: "branch", previousSessionFile: event.previousSessionFile }, ctx),
-			);
-			api.on("session_tree", async (_event, ctx) =>
-				runOnSession({ reason: "tree", previousSessionFile: undefined }, ctx),
-			);
-			api.on("session_shutdown", async (_event, ctx) =>
-				runOnSession({ reason: "shutdown", previousSessionFile: undefined }, ctx),
-			);
-			api.on("auto_compaction_start", async (event, ctx) =>
-				runOnSession({ reason: "auto_compaction_start", trigger: event.reason, action: event.action }, ctx),
-			);
-			api.on("auto_compaction_end", async (event, ctx) =>
-				runOnSession(
-					{
-						reason: "auto_compaction_end",
-						action: event.action,
-						result: event.result,
-						aborted: event.aborted,
-						willRetry: event.willRetry,
-						errorMessage: event.errorMessage,
-					},
-					ctx,
-				),
-			);
-			api.on("auto_retry_start", async (event, ctx) =>
-				runOnSession(
-					{
-						reason: "auto_retry_start",
-						attempt: event.attempt,
-						maxAttempts: event.maxAttempts,
-						delayMs: event.delayMs,
-						errorMessage: event.errorMessage,
-						errorId: event.errorId,
-					},
-					ctx,
-				),
-			);
-			api.on("auto_retry_end", async (event, ctx) =>
-				runOnSession(
-					{
-						reason: "auto_retry_end",
-						success: event.success,
-						attempt: event.attempt,
-						finalError: event.finalError,
-						kind: event.kind,
-						resetAtMs: event.resetAtMs,
-						retryErrors: event.retryErrors,
-					},
-					ctx,
-				),
-			);
-			api.on("ttsr_triggered", async (event, ctx) =>
-				runOnSession({ reason: "ttsr_triggered", rules: event.rules }, ctx),
-			);
-			api.on("todo_reminder", async (event, ctx) =>
-				runOnSession(
-					{
-						reason: "todo_reminder",
-						todos: event.todos,
-						attempt: event.attempt,
-						maxAttempts: event.maxAttempts,
-					},
-					ctx,
-				),
-			);
-		}
+		api.on("session_start", async (_event, ctx) =>
+			runOnSession({ reason: "start", previousSessionFile: undefined }, ctx),
+		);
+		api.on("session_switch", async (event, ctx) =>
+			runOnSession({ reason: "switch", previousSessionFile: event.previousSessionFile }, ctx),
+		);
+		api.on("session_branch", async (event, ctx) =>
+			runOnSession({ reason: "branch", previousSessionFile: event.previousSessionFile }, ctx),
+		);
+		api.on("session_tree", async (_event, ctx) =>
+			runOnSession({ reason: "tree", previousSessionFile: undefined }, ctx),
+		);
+		api.on("session_shutdown", async (_event, ctx) =>
+			runOnSession({ reason: "shutdown", previousSessionFile: undefined }, ctx),
+		);
+		api.on("auto_compaction_start", async (event, ctx) =>
+			runOnSession({ reason: "auto_compaction_start", trigger: event.reason, action: event.action }, ctx),
+		);
+		api.on("auto_compaction_end", async (event, ctx) =>
+			runOnSession(
+				{
+					reason: "auto_compaction_end",
+					action: event.action,
+					result: event.result,
+					aborted: event.aborted,
+					willRetry: event.willRetry,
+					errorMessage: event.errorMessage,
+				},
+				ctx,
+			),
+		);
+		api.on("auto_retry_start", async (event, ctx) =>
+			runOnSession(
+				{
+					reason: "auto_retry_start",
+					attempt: event.attempt,
+					maxAttempts: event.maxAttempts,
+					delayMs: event.delayMs,
+					errorMessage: event.errorMessage,
+					errorId: event.errorId,
+				},
+				ctx,
+			),
+		);
+		api.on("auto_retry_end", async (event, ctx) =>
+			runOnSession(
+				{
+					reason: "auto_retry_end",
+					success: event.success,
+					attempt: event.attempt,
+					finalError: event.finalError,
+					kind: event.kind,
+					resetAtMs: event.resetAtMs,
+					retryErrors: event.retryErrors,
+				},
+				ctx,
+			),
+		);
+		api.on("ttsr_triggered", async (event, ctx) =>
+			runOnSession({ reason: "ttsr_triggered", rules: event.rules }, ctx),
+		);
+		api.on("todo_reminder", async (event, ctx) =>
+			runOnSession(
+				{
+					reason: "todo_reminder",
+					todos: event.todos,
+					attempt: event.attempt,
+					maxAttempts: event.maxAttempts,
+				},
+				ctx,
+			),
+		);
 	};
 }
 
@@ -3394,7 +3402,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// thinking level.
 			inlineExtensions.push(createAutoresearchExtension);
 			if (customTools.length > 0) {
-				inlineExtensions.push(createCustomToolsExtension(customTools, customToolSourcePaths));
+				inlineExtensions.push(createCustomToolsExtension(customTools, customToolRecorder, customToolSourcePaths));
 			}
 		}
 		// Forward the path list (NOT the loaded tools) to subagents so they
@@ -5717,6 +5725,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorToolBuilds.push(BUILTIN_TOOLS[name as keyof typeof BUILTIN_TOOLS](advisorToolSession));
 		}
 		const built = await Promise.all(advisorToolBuilds);
+		// The last await before the constructor: a write left open across its synchronous reads idles past the store's cap.
+		await sessionManager.flush().catch(() => undefined);
 		// Wrapped like every registry tool: `ExtensionToolWrapper` is where the
 		// approval mode, per-tool `tools.approval.<tool>` policies and
 		// `autoApprove` are enforced. The advisor's loop and its Cursor exec

@@ -80,10 +80,18 @@ describe("loadExtensions per-session binding (#2190 review fix)", () => {
 		// MUST NOT be shared, or per-session flags/registrations bleed across.
 		expect(subagent.runtime).not.toBe(parent.runtime);
 
-		// Each factory saw the eventBus passed to its own loadExtensions call.
+		// Each factory saw the eventBus passed to its own loadExtensions call: a listener it subscribes hears only that
+		// bus. The extension's bus is a view of it that wraps the listeners it subscribes, so it is not the same object.
 		const bindings = (globalThis as { __bindings?: { events: EventBus }[] }).__bindings ?? [];
 		expect(bindings).toHaveLength(2);
-		expect(bindings[0]?.events).toBe(parentEventBus);
-		expect(bindings[1]?.events).toBe(subagentEventBus);
+		const heard: string[] = [];
+		bindings[0]!.events.on("probe", () => heard.push("parent"));
+		bindings[1]!.events.on("probe", () => heard.push("subagent"));
+		parentEventBus.emit("probe", undefined);
+		await Bun.sleep(0);
+		expect(heard).toEqual(["parent"]);
+		subagentEventBus.emit("probe", undefined);
+		await Bun.sleep(0);
+		expect(heard).toEqual(["parent", "subagent"]);
 	});
 });

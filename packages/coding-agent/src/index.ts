@@ -60,6 +60,7 @@ export * from "./session/session-loader";
 export * from "./session/session-manager";
 export * from "./session/session-migrations";
 export type * from "./session/session-reducers";
+export { SESSION_REDUCER_OWNED, SessionReducerOwnershipError } from "./session/session-reducers";
 export * from "./session/session-storage";
 export type { SessionStorageModuleHost } from "./session/session-storage-config";
 export * from "./session/sql-session-storage";

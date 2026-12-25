@@ -328,6 +328,10 @@ class FakeAgentSession {
 		return this.retryResult;
 	}
 
+	holdRecoveryWait(): () => void {
+		return () => {};
+	}
+
 	async waitForIdle(): Promise<void> {
 		this.waitForIdleCalls++;
 		await this.waitForIdleBlocker?.();

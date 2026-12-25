@@ -1190,6 +1190,83 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(session.hasPendingAsyncWork()).toBe(false);
 	});
 
+	// If this regresses, a result the session's sink drops because the session is being disposed counts as delivered,
+	// and a guard failure the result carries reaches no one.
+	it("answers a delivery false when its session's sink drops the result during disposal", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const manager = new AsyncJobManager({ retentionMs: 60_000 });
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage),
+			agentId: "Main",
+			asyncJobManager: manager,
+		});
+
+		session.beginDispose();
+		const id = manager.register("task", "late job", async () => "late result", { ownerId: "Main" });
+		const delivery = manager.awaitDelivery(id);
+		await manager.getJob(id)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 1_000 });
+		expect(await delivery).toBe(false);
+	});
+
+	// If this regresses, the session's sink takes a result whose formatting a `/new` interrupted: it hands the replaced
+	// session's result to the new session's queue and answers that it was delivered.
+	it("answers its sink false for a result a /new replaced while the sink formatted it", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const manager = new AsyncJobManager({ retentionMs: 60_000 });
+		const answers: unknown[] = [];
+		const registerDeliverySink = manager.registerDeliverySink.bind(manager);
+		vi.spyOn(manager, "registerDeliverySink").mockImplementation((ownerId, sink) =>
+			registerDeliverySink(ownerId, async (...args) => {
+				const answer = await sink(...args);
+				answers.push(answer);
+				return answer;
+			}),
+		);
+		const sessionManager = SessionManager.inMemory();
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage),
+			agentId: "Main",
+			asyncJobManager: manager,
+		});
+		const current = session;
+		// A result too long to inline is formatted against an artifact; the user starts a new session meanwhile.
+		vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
+			await current.newSession();
+			return {} as never;
+		});
+		const id = manager.register("task", "long job", async () => "x".repeat(20_000), { ownerId: "Main" });
+		await manager.getJob(id)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 1_000 });
+		expect(answers).toEqual([false]);
+	});
+
 	async function startResumableSession(
 		tempDir: TempDir,
 		options: { extension?: (api: ExtensionAPI, manager: AsyncJobManager) => void } = {},

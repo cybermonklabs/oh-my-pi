@@ -102,7 +102,7 @@ import {
 	tempDir,
 } from "../hindsight-retain-harness";
 import { CountingStorage } from "./counting-storage";
-import { entriesReader, readFromRecord, recordTail } from "./reducer-readers";
+import { entriesReader, memoryTranscriptBoundsOnRecord, readFromRecord, recordTail } from "./reducer-readers";
 
 type Size = "short" | "long";
 
@@ -1014,20 +1014,6 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 		});
 	};
 
-	/**
-	 * `build()`, and for each bound of the reducer while it runs whether the state it bounded was folded on from a
-	 * record's state: a record built on the previous record, not from every entry.
-	 */
-	const foldedOnRecord = <T>(build: () => T): { value: T; onRecord: boolean[] } => {
-		const bound = vi.spyOn(memoryTranscriptReducer as Required<typeof memoryTranscriptReducer>, "bound");
-		try {
-			const value = build();
-			return { value, onRecord: bound.mock.calls.map(([state]) => state.cutOrder !== undefined) };
-		} finally {
-			bound.mockRestore();
-		}
-	};
-
 	it("keeps a scope's retain position through a record built on a previous record", async () => {
 		await initSettings(EVERY_TURN_SETTINGS);
 		const s = SessionManager.inMemory("/work");
@@ -1275,7 +1261,9 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 		user(s, "question 4");
 		const kept = reply(s, "answer 4");
 		// The second record folds on the first's states.
-		const { value: second, onRecord } = foldedOnRecord(() => s.appendCompaction("summary 2", undefined, kept, 100));
+		const { value: second, onRecord } = memoryTranscriptBoundsOnRecord(() =>
+			s.appendCompaction("summary 2", undefined, kept, 100),
+		);
 		expect(onRecord).toEqual([true]);
 		expect(readResumeRecord(s.getEntry(first) as CompactionEntry, s.getSessionId())).toBeDefined();
 
@@ -1341,7 +1329,9 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 		// None of these ids is a false positive of the first record's filter: the second record folds on the first's.
 		for (let n = 2_001; n <= 2_005; n++) append(s, a2, operationId(n), [], undefined, true);
 		const kept = user(s, "question 3");
-		const { value: second, onRecord } = foldedOnRecord(() => s.appendCompaction("summary 2", undefined, kept, 100));
+		const { value: second, onRecord } = memoryTranscriptBoundsOnRecord(() =>
+			s.appendCompaction("summary 2", undefined, kept, 100),
+		);
 		expect(onRecord).toEqual([true]);
 		const now = Date.now();
 		expect(JSON.parse(storedState(s, second))).toEqual(boundFromEveryEntry(s, kept, now));
@@ -1401,7 +1391,7 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 			}
 			expect(s.readReducer(memoryTranscriptReducer, query, now)).toEqual(full);
 			const kept = user(s, "question 3");
-			const { value: second, onRecord } = foldedOnRecord(() =>
+			const { value: second, onRecord } = memoryTranscriptBoundsOnRecord(() =>
 				s.appendCompaction("summary 2", undefined, kept, 100),
 			);
 			expect(onRecord).toEqual([true]);
@@ -1456,7 +1446,9 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 			expect(readFromRecord(s, first, memoryTranscriptReducer, query, now)).toEqual(full(query));
 		}
 		const kept = user(s, "question 4");
-		const { value: second, onRecord } = foldedOnRecord(() => s.appendCompaction("summary 2", undefined, kept, 100));
+		const { value: second, onRecord } = memoryTranscriptBoundsOnRecord(() =>
+			s.appendCompaction("summary 2", undefined, kept, 100),
+		);
 		expect(onRecord).toEqual([true]);
 		const stored = JSON.parse(storedState(s, second));
 		expect(stored).toEqual(boundFromEveryEntry(s, kept, now));
@@ -1586,7 +1578,7 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 			}
 			expect(s.readReducer(memoryTranscriptReducer, query, now)).toEqual(full);
 			const kept = s.appendCustomEntry("a-later-entry", {});
-			const { value: second, onRecord } = foldedOnRecord(() =>
+			const { value: second, onRecord } = memoryTranscriptBoundsOnRecord(() =>
 				s.appendCompaction("summary 2", undefined, kept, 100),
 			);
 			expect(onRecord).toEqual([true]);

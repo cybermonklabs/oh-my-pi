@@ -8,6 +8,8 @@ import type { CustomCommandAPI } from "@oh-my-pi/pi-coding-agent/extensibility/c
 import type { HookCommandContext } from "@oh-my-pi/pi-coding-agent/extensibility/hooks/types";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { PrDiffPayload, ViewLookupResult } from "@oh-my-pi/pi-coding-agent/tools/gh";
 import * as gh from "@oh-my-pi/pi-coding-agent/tools/gh";
 import { parsePrUnifiedDiff } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
@@ -17,8 +19,9 @@ import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import type { VcsGitRepo, VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
+import { assistant, FullReadStorage, KiB, MiB, user } from "../../session/resume-tail-fixture";
 
 const SAMPLE_JJ_DIFF = `diff --git a/src/workspace.ts b/src/workspace.ts
 --- a/src/workspace.ts
@@ -77,6 +80,30 @@ function makeUserEntry(id: string, content: string): SessionEntry {
 			timestamp: Date.now(),
 		},
 	};
+}
+
+/**
+ * A transcript of about 1.25 MiB at a new file under `dir` that a resume reads from its compaction's cut on: two
+ * messages naming PRs #77 and #78 before the cut, padding, and a request naming #79 after the compaction.
+ */
+async function transcriptWithPrsBeforeCut(dir: string): Promise<string> {
+	const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+	manager.appendModelChange("anthropic/claude-opus-5-5");
+	await manager.ensureOnDisk();
+	const file = manager.getSessionFile()!;
+	manager.appendMessage(user("Please review https://github.com/owner/example/pull/77."));
+	manager.appendMessage(assistant("It builds on https://github.com/owner/example/pull/78.", "anthropic"));
+	const stat = new FileSessionStorage();
+	const bytes = 1.25 * MiB;
+	let kept: string | undefined;
+	for (let n = 0; stat.statSync(file).size < bytes; n++) {
+		const id = manager.appendMessage(n % 2 === 0 ? user("x".repeat(3800)) : assistant("y".repeat(3700), "anthropic"));
+		if (!kept && stat.statSync(file).size >= bytes - 100 * KiB) kept = id;
+	}
+	manager.appendCompaction("summary of the padding", undefined, kept!, 1000);
+	manager.appendMessage(user("Then review https://github.com/owner/example/pull/79."));
+	await manager.close();
+	return file;
 }
 
 interface EditorCall {
@@ -669,6 +696,51 @@ describe("ReviewCommand", () => {
 			"Review PR owner/example#77 from conversation",
 		]);
 	});
+
+	it("offers the PRs of a session read from its newest compaction on as a full open does", async () => {
+		using dir = TempDir.createSync("@omp-review-partial-");
+		const file = await transcriptWithPrsBeforeCut(dir.path());
+		const bytes = await Bun.file(file).bytes();
+		const reviewModes = async (manager: SessionManager): Promise<string[]> => {
+			let reviewModeOptions: string[] = [];
+			const command = new ReviewCommand({ cwd: dir.path() } as unknown as CustomCommandAPI);
+			// Bundled commands read the session manager itself, not its extension view.
+			const ctx = {
+				...createContext({
+					onSelectCall: call => {
+						if (call.title === "Review Mode") reviewModeOptions = call.options;
+					},
+				}),
+				sessionManager: manager,
+			} as HookCommandContext;
+			expect(await command.execute([], ctx)).toBeUndefined();
+			return reviewModeOptions;
+		};
+		const full = await SessionManager.open(file, dir.path(), new FullReadStorage(), { suppressBreadcrumb: true });
+		let expected: string[];
+		try {
+			expected = await reviewModes(full);
+		} finally {
+			await full.close();
+		}
+		expect(expected.slice(0, 3)).toEqual([
+			"Review PR owner/example#79 from conversation",
+			"Review PR owner/example#78 from conversation",
+			"Review PR owner/example#77 from conversation",
+		]);
+		await Bun.write(file, bytes);
+		const partial = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(partial.isHistoryLoaded()).toBe(false);
+			const fences = SessionManager.historyFenceHits.total;
+			expect(await reviewModes(partial)).toEqual(expected);
+			expect(SessionManager.historyFenceHits.total - fences).toBe(0);
+		} finally {
+			await partial.close();
+		}
+	}, 120_000);
 
 	it("preserves the existing menu shape when no recent PR is detected", async () => {
 		const dir = await createTempDir();

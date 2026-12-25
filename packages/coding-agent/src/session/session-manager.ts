@@ -28,6 +28,8 @@ import {
 	structuredCloneDeep,
 	toError,
 } from "@oh-my-pi/pi-utils";
+import { nextSlice, runInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { getAnthropicCompactionPayload } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	applyEntryPatches as applyStoredEntryPatches,
 	ENTRY_PATCH_CUSTOM_TYPE,
@@ -78,6 +80,7 @@ import {
 	wholeTargetsOf,
 } from "./cold-entries";
 import {
+	CarryRuleError,
 	carryRulesDigest,
 	type ColdBoundary,
 	coldBoundary,
@@ -105,6 +108,7 @@ import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
+	getOpenAiRemoteCompactionPayload,
 	modelContextReducer,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
@@ -133,6 +137,7 @@ import {
 	type PathFence,
 	type ResetBoundaryEntry,
 	type ResumeIdSet,
+	type ResumeLeftOut,
 	type ResumeRecord,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
@@ -201,11 +206,15 @@ import {
 import { generateId, lacksEntryId, SessionEntryMigration, UnindexedCount } from "./session-migrations";
 import {
 	buildResumeRecord,
+	buildResumeRecordSteps,
+	laterChangesBeforeCut,
+	type ResumeRecordSource,
+	resumeRecordCutIndex,
+	cappedResumeRecord,
 	holdResumeRecord,
 	RESUME_RECORD_MAX_BYTES,
 	readResumeIdSet,
 	readResumeRecord,
-	recordWithinCap,
 	refreshedResumeRecord,
 } from "./resume-record";
 import { type ResumeStateMaskChange, resumeStateMaskChange } from "./resume-state-mask";
@@ -222,7 +231,9 @@ import {
 	type SessionReducerStream,
 	type SessionReducerWindowPlan,
 	SessionReducerWindowCache,
+	type ReducerReadInputs,
 	SessionReducerReads,
+	sessionReducerRegistryRevision,
 	sessionReducersDigest,
 } from "./session-reducers";
 import {
@@ -233,6 +244,8 @@ import {
 	HistoryFailureLedger,
 	HistoryGuardRevokedError,
 	isHistoryGuardFailure,
+	type MaintenanceFenceOwner,
+	SessionChangedDuringReadError,
 	SessionHistoryNotLoadedError,
 } from "./session-history-error";
 import "./core-reducers";
@@ -1516,6 +1529,50 @@ interface AtomicEntryBatch {
 	externalLeafId: string | null;
 }
 
+interface CompactionAppendOptions<T> {
+	details?: T;
+	fromExtension?: boolean;
+	preserveData?: Record<string, unknown>;
+	method?: CompactionMethod;
+	providerReplayThroughEntryId?: string;
+	tokensAfter?: number;
+}
+
+function compactionEntry<T>(
+	fresh: { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity },
+	summary: string,
+	shortSummary: string | undefined,
+	firstKeptEntryId: string,
+	tokensBefore: number,
+	options: CompactionAppendOptions<T>,
+): CompactionEntry<T> {
+	return {
+		type: "compaction",
+		...fresh,
+		summary,
+		shortSummary,
+		firstKeptEntryId,
+		tokensBefore,
+		tokensAfter: options.tokensAfter,
+		method: options.method,
+		providerReplayThroughEntryId: options.providerReplayThroughEntryId,
+		details: options.details,
+		fromExtension: options.fromExtension,
+		preserveData: options.preserveData,
+	};
+}
+
+/**
+ * A resume record built across turns of the event loop ({@link SessionManager.appendCompactionBuilt}): the entries it
+ * reads, the index of its cut among them (an entry before it lies before the cut), and the first in-place change to
+ * an entry before the cut seen meanwhile.
+ */
+interface RecordBuildWatch {
+	readonly entries: readonly SessionEntry[];
+	readonly cutIndex: number | undefined;
+	changed?: string;
+}
+
 /**
  * The state a full-file body was serialized from, cheap to compare against
  * the live state. Entries change only by append, array replacement (which
@@ -1538,6 +1595,8 @@ interface SessionLineLayout {
 	readonly lines: Map<string, StoredSessionLine>;
 	readonly maskEpochs: Map<string, StoreMaskEpoch>;
 	readonly resumes: Map<string, ResumeRecord | undefined>;
+	/** The marks of the compactions whose records `resumes` leaves out because they pass their size cap. */
+	readonly leftOut: Map<string, ResumeLeftOut>;
 	readonly complete: boolean;
 	/**
 	 * A whole-body walk only, reset at the start of each walk: how many entries its masking pass has masked, how many
@@ -2625,6 +2684,10 @@ export class SessionManager {
 	#sessionFileRelocating: SessionFileRelocation | null = null;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
+	/** Ids taken for compactions whose resume record is built before they are appended ({@link appendCompactionBuilt}). */
+	readonly #reservedIds = new Set<string>();
+	/** The resume records built across turns of the event loop now ({@link appendCompactionBuilt}). */
+	readonly #recordBuildWatches = new Set<RecordBuildWatch>();
 
 	#artifactManager: ArtifactManager | null = null;
 	#artifactManagerSessionFile: string | null = null;
@@ -4123,7 +4186,10 @@ export class SessionManager {
 			if (!convertToColdEntry(target, () => this.#openColdStore()))
 				resolveBlobRefsInEntriesSync([target], this.#blobs);
 		}
-		if (pruned || patched) this.#bodyRevision++;
+		if (pruned || patched) {
+			this.#bodyRevision++;
+			this.#noteEntriesChanged("another writer's patch or prune");
+		}
 		this.#durable =
 			adopted && extended && file.size !== null
 				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, file.size)
@@ -5350,7 +5416,9 @@ export class SessionManager {
 	 * resume record copies again each entry this manager holds, as that entry's
 	 * line now holds it ({@link refreshedResumeRecord}), unless a later patch or prune changed its pre-cut state. A
 	 * masking rewrite keeps a loaded record only where its own masking pass proves it unchanged
-	 * ({@link #rewriteProvesRecord}); the record is then written at the rewrite's epoch, like every line of it.
+	 * ({@link #rewriteProvesRecord}); the record is then written at the rewrite's epoch, like every line of it. A record
+	 * that sealing its stored ranges at `layout` takes past its size cap is written as a mark that it was left out for it
+	 * ({@link cappedResumeRecord}), which the entry then holds too.
 	 */
 	#lineFor(
 		entry: FileEntry,
@@ -5432,6 +5500,7 @@ export class SessionManager {
 		}
 		if (layout && source.type === "compaction") {
 			let resume = source.resume;
+			let leftOut: ResumeLeftOut | undefined;
 			if (resume) {
 				const lineOf = (id: string) =>
 					id === source.id && lineStart !== undefined
@@ -5468,12 +5537,30 @@ export class SessionManager {
 				};
 				resume = sealMemoryTranscriptRanges(resume, lineOf, layout.complete, proofs);
 				if (resume) resume = sealStoredPromptRanges(resume, lineOf, layout.complete);
-				if (resume) resume = recordWithinCap(resume);
+				if (resume) {
+					try {
+						({ record: resume, leftOut } = cappedResumeRecord(resume, {
+							sessionId: this.#header.id,
+							compactionId: source.id,
+							storeMaskRules: mask?.ruleIdentity ?? "off",
+							now: Date.now(),
+						}));
+					} catch (error) {
+						// A carry rule that throws leaves the record out unmarked, as it does a build, and the write goes on.
+						if (!(error instanceof CarryRuleError)) throw error;
+						logger.warn(
+							`Compaction written without its resume record: the carry rule of "${error.rule}" threw in its \`${error.part}\``,
+							{ rule: error.rule, part: error.part, error: String(error.reason) },
+						);
+						resume = undefined;
+					}
+				}
 			}
 			if (proven && resume) SessionManager.storeMaskRewriteKeptRecords++;
 			layout.resumes.set(source.id, resume);
+			if (leftOut) layout.leftOut.set(source.id, leftOut);
 			const { resume: _previous, ...compaction } = source;
-			source = resume ? { ...compaction, resume } : compaction;
+			source = resume ? { ...compaction, resume } : leftOut ? { ...compaction, resumeLeftOut: leftOut } : compaction;
 		}
 		const form = record === undefined ? "live" : "record";
 		const masked = isEntryPatchRecord(source)
@@ -5558,6 +5645,7 @@ export class SessionManager {
 			}
 		}
 		this.#storedLines = new Map(stamp.layout.lines);
+		this.#noteEntriesChanged("a whole write of the session landed");
 		for (let index = 0; index < stamp.entryCount; index++) {
 			const entry = this.#entries[index]!;
 			const line = this.#storedLines.get(entry.id);
@@ -5589,6 +5677,8 @@ export class SessionManager {
 				} else {
 					delete entry.resume;
 					this.#recordMaskEpochs.delete(entry);
+					const leftOut = stamp.layout.leftOut.get(entry.id);
+					if (leftOut) entry.resumeLeftOut = leftOut;
 				}
 			}
 		}
@@ -5763,6 +5853,7 @@ export class SessionManager {
 			lines: new Map(),
 			maskEpochs: new Map(),
 			resumes: new Map(),
+			leftOut: new Map(),
 			complete: true,
 			maskPass,
 		};
@@ -5775,6 +5866,7 @@ export class SessionManager {
 				layout.lines.clear();
 				layout.maskEpochs.clear();
 				layout.resumes.clear();
+				layout.leftOut.clear();
 				maskPass.walked = 0;
 				maskPass.same = 0;
 				maskPass.storedSame = 0;
@@ -6442,6 +6534,7 @@ export class SessionManager {
 				lines: new Map(),
 				maskEpochs: new Map(),
 				resumes: new Map(),
+				leftOut: new Map(),
 				complete: false,
 			};
 			// Whole entries, at most SESSION_TAIL_APPEND_CHUNK_BYTES per append (an
@@ -6481,8 +6574,13 @@ export class SessionManager {
 					});
 					if (entry.type === "compaction" && layout.resumes.has(entry.id)) {
 						const resume = layout.resumes.get(entry.id);
-						if (resume) holdResumeRecord(entry, resume);
-						else delete entry.resume;
+						if (resume) {
+							holdResumeRecord(entry, resume);
+						} else {
+							delete entry.resume;
+							const leftOut = layout.leftOut.get(entry.id);
+							if (leftOut) entry.resumeLeftOut = leftOut;
+						}
 						this.#loadRevision++;
 					}
 				}
@@ -6884,6 +6982,10 @@ export class SessionManager {
 		"heldHistoryNotLoaded",
 		"recordExtensionHistoryFailure",
 		"withMaintenanceHistory",
+		"withMaintenanceHistoryAsync",
+		"readMaintenanceReducerWindow",
+		"readReducerAsync",
+		"appendCompactionBuilt",
 	]);
 
 	/** Callback members core calls on the manager that an extension may assign through the view. */
@@ -6903,12 +7005,12 @@ export class SessionManager {
 	 * boundary that wraps the extension's functions records one it lets escape again
 	 * ({@link recordExtensionHistoryFailure}). `loadHistory`'s failures stay recorded: they are the load's own reads,
 	 * which are core reads. A function the extension hands to core through the view, as a member's argument or an
-	 * assigned callback, is bound at the extension boundary (`bindExtensionFunction`), which records a guard failure it
-	 * lets escape. A member, or a callback assigned through the view, that answers the manager itself or is
-	 * called on it answers and sees the view. The view keeps the manager's shape: it assigns only the assignable
-	 * callback members and keys the manager does not have (or that the view added), and refuses to assign any other
-	 * key (the class chain's, `__proto__` and the hidden core-only names included), to define or delete a property, to
-	 * set the prototype, and to prevent extensions.
+	 * assigned callback, is bound at the extension boundary (`bindExtensionFunction`),
+	 * once per function, which records a guard failure it lets escape. A member, or a callback assigned through the
+	 * view, that answers the manager itself or is called on it answers and sees the view. The view keeps the manager's
+	 * shape: it assigns only the assignable callback members and keys the manager does not have (or that the view
+	 * added), and refuses to assign any other key (the class chain's, `__proto__` and the hidden core-only names
+	 * included), to define a property, to delete one it did not add, to set the prototype, and to prevent extensions.
 	 */
 	extensionView(): SessionManager {
 		if (this.#extensionView) return this.#extensionView;
@@ -6919,7 +7021,7 @@ export class SessionManager {
 		// A manager a member answers (this one, a `cloneCurrentSession()` copy) reaches the extension as its view.
 		const own = (answer: unknown): unknown =>
 			answer instanceof SessionManager && !SessionManager.#views.has(answer) ? answer.extensionView() : answer;
-		const definedOnClassChain = (target: SessionManager, prop: PropertyKey): boolean => {
+		const definedOnClassChain = (target: object, prop: PropertyKey): boolean => {
 			for (let object: object | null = target; object && object !== Object.prototype;) {
 				if (Object.hasOwn(object, prop)) return true;
 				object = Object.getPrototypeOf(object);
@@ -6931,7 +7033,8 @@ export class SessionManager {
 		};
 		const guardViews = new WeakMap<HistoryGuard, HistoryGuard>();
 		// A guard an extension keeps past its callback throws an ended guard's failure to the extension, whose catch
-		// owns it as it owns a member's; one it lets escape into core is recorded again at the boundary.
+		// owns it as it owns a member's; one it lets escape into core is recorded again at the boundary. The guard
+		// view keeps the view's receiver and shape rules, so no inherited member answers the guard itself.
 		const guardView = (guard: HistoryGuard): HistoryGuard => {
 			const known = guardViews.get(guard);
 			if (known) return known;
@@ -6942,22 +7045,38 @@ export class SessionManager {
 					release(error);
 				}
 			};
-			const seen = new Proxy(guard, {
+			const seen: HistoryGuard = new Proxy(guard, {
 				get: (target, prop) => {
 					if (prop === "assertOpen") return assertOpen;
+					if (!definedOnClassChain(target, prop)) return Reflect.get(target, prop, seen);
 					const value: unknown = Reflect.get(target, prop, target);
 					return typeof value === "function" ? value.bind(target) : value;
 				},
+				set: () => false,
+				defineProperty: () => false,
+				deleteProperty: () => false,
+				setPrototypeOf: () => false,
+				preventExtensions: () => false,
 			});
 			guardViews.set(guard, seen);
 			return seen;
 		};
 		// A function an extension hands to a member: bound at the boundary, and called with the view and guard views.
-		const bindArgument = (fn: (...args: unknown[]) => unknown): unknown =>
-			bindExtensionFunction(function (this: unknown, ...args: unknown[]): unknown {
+		// One wrapper per function, so a listener registered twice, or removed by the function it was registered with,
+		// is the same function to the member.
+		const argumentWrappers = new WeakMap<(...args: unknown[]) => unknown, unknown>();
+		const bindArgument = (fn: (...args: unknown[]) => unknown): unknown => {
+			const known = argumentWrappers.get(fn);
+			if (known) return known;
+			const bound = bindExtensionFunction(function (this: unknown, ...args: unknown[]): unknown {
 				const seen = args.map(arg => (arg instanceof HistoryGuard ? guardView(arg) : own(arg)));
 				return Reflect.apply(fn, this, seen);
 			}, recorder);
+			argumentWrappers.set(fn, bound);
+			return bound;
+		};
+		// Only function arguments: no member takes an options object that holds a function, and an object an extension
+		// passes (a reducer it reads with) keeps its identity, which a member may key on.
 		const bindArguments = (args: unknown[]): unknown[] =>
 			args.some(arg => typeof arg === "function")
 				? args.map(arg => (typeof arg === "function" ? bindArgument(arg as (...args: unknown[]) => unknown) : arg))
@@ -7016,7 +7135,11 @@ export class SessionManager {
 				return true;
 			},
 			defineProperty: () => false,
-			deleteProperty: () => false,
+			deleteProperty: (target, prop) => {
+				if (!added.has(prop) || !Reflect.deleteProperty(target, prop)) return false;
+				added.delete(prop);
+				return true;
+			},
 			setPrototypeOf: () => false,
 			preventExtensions: () => false,
 		});
@@ -7034,8 +7157,9 @@ export class SessionManager {
 	#takenIds(): { has(id: string): boolean } {
 		const index = this.#index;
 		const history = this.#history;
-		if (!history) return { has: id => index.has(id) || index.holdsOrigin(id) };
-		return { has: id => index.has(id) || index.holdsOrigin(id) || history.mayHoldId(id) };
+		const reserved = this.#reservedIds;
+		if (!history) return { has: id => index.has(id) || index.holdsOrigin(id) || reserved.has(id) };
+		return { has: id => index.has(id) || index.holdsOrigin(id) || history.mayHoldId(id) || reserved.has(id) };
 	}
 
 	/** Take the session's identity and title from a loaded `header`. */
@@ -8243,10 +8367,11 @@ export class SessionManager {
 
 	/**
 	 * {@link withHistory} for a read only the session's automatic maintenance awaits: its answer still in flight when the
-	 * manager closes is dropped ({@link answerHistoryFenceAsync}). Core only: the extension view does not answer it.
+	 * manager closes is dropped ({@link answerHistoryFenceAsync}), unless `owner` is a pass's probe that says a caller
+	 * waits on it then. Core only: the extension view does not answer it.
 	 */
-	withMaintenanceHistory<T>(read: (guard: HistoryGuard) => T): Promise<T> {
-		return this.#withHistoryFor(read, "maintenance");
+	withMaintenanceHistory<T>(read: (guard: HistoryGuard) => T, owner: MaintenanceFenceOwner): Promise<T> {
+		return this.#withHistoryFor(read, owner);
 	}
 
 	async #withHistoryFor<T>(read: (guard: HistoryGuard) => T, owner: FenceAnswerOwner): Promise<T> {
@@ -8271,13 +8396,22 @@ export class SessionManager {
 	 * whose fence the next read meets: that session's entries are read the same way.
 	 */
 	withHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>): Promise<T> {
-		return this.#withHistoryAsync(read, undefined);
+		return this.#withHistoryAsync(read, undefined, "caller");
+	}
+
+	/**
+	 * {@link withHistoryAsync} for a read only the session's automatic maintenance awaits, as
+	 * {@link withMaintenanceHistory} is for {@link withHistory}. Core only: the extension view does not answer it.
+	 */
+	withMaintenanceHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>, owner: MaintenanceFenceOwner): Promise<T> {
+		return this.#withHistoryAsync(read, undefined, owner);
 	}
 
 	/** {@link withHistoryAsync}, run again after the load `older` asked for. */
 	async #withHistoryAsync<T>(
 		read: (guard: HistoryGuard) => Promise<T>,
 		older: SessionHistoryNotLoadedError | undefined,
+		owner: FenceAnswerOwner,
 	): Promise<T> {
 		const guard = new HistoryGuard(this.#recordRevokedGuard);
 		let failure: unknown;
@@ -8291,10 +8425,14 @@ export class SessionManager {
 		if (older && failure instanceof SessionHistoryNotLoadedError) this.#supersedeFence(older, failure);
 		if (!(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
 		const fence = failure;
-		return answerHistoryFenceAsync(fence, async () => {
-			await this.loadHistory(fence.message);
-			return this.#withHistoryAsync(read, fence);
-		});
+		return answerHistoryFenceAsync(
+			fence,
+			async () => {
+				await this.loadHistory(fence.message);
+				return this.#withHistoryAsync(read, fence, owner);
+			},
+			owner,
+		);
 	}
 
 	/**
@@ -8312,10 +8450,14 @@ export class SessionManager {
 			reason = runGuarded(prepare, this.#recordRevokedGuard);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
-			return answerHistoryFenceAsync(error, async () => {
-				await this.loadHistory(error.message);
-				return this.#retryGuarded(error, write);
-			});
+			return answerHistoryFenceAsync(
+				error,
+				async () => {
+					await this.loadHistory(error.message);
+					return this.#retryGuarded(error, write);
+				},
+				"caller",
+			);
 		}
 		if (reason !== undefined && !this.isHistoryLoaded()) await this.loadHistory(reason);
 		return runGuarded(write, this.#recordRevokedGuard);
@@ -10786,11 +10928,7 @@ export class SessionManager {
 				throw error;
 			}
 		}
-		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
-		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().
-		const records = this.storeMask() === null ? true : (this.#history?.compactionId ?? false);
-		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${records}`;
-		const branch = this.#index.branchView(false);
+		const inputs = this.#reducerReadInputs(now);
 		try {
 			const record = this.#history?.record;
 			if (record && (record.rules !== carryRulesDigest() || now < record.builtAt)) {
@@ -10798,22 +10936,86 @@ export class SessionManager {
 			}
 			return this.#reducerReads.read(
 				reducer,
-				this.#entries,
-				branch,
-				revision,
+				inputs.entries,
+				inputs.path,
+				inputs.revision,
 				now,
 				query,
-				this.#history === undefined,
-				() => records,
-				this.#header.id,
-				this.#readEntries,
-				this.#streamEntries,
+				inputs.holdsEveryEntry,
+				inputs.useRecords,
+				inputs.sessionId,
+				inputs.history,
+				inputs.stream,
 			);
 		} catch (error) {
 			if (this.#history && error instanceof SessionHistoryNotLoadedError) this.#fence(error.message, error);
 			this.#recordEscapingHistoryFailure(error);
 			throw error;
 		}
+	}
+
+	/**
+	 * {@link readReducer}'s answer with the reducer's fold run a slice of the event loop at a time: it joins a fold of
+	 * the reducer in flight, or starts one, and calls {@link readReducer} once the fold kept a state that serves it, in
+	 * a step whose slice has budget, so that the read steps only the entries appended since and reads back to back do
+	 * not hold the event loop as one run. A synchronous read that comes during the fold finishes the same fold. Where
+	 * this manager holds every entry and the read goes past what a stored state retains, every entry is folded from
+	 * `init()` the same way, its fence answered for `owner`, and the read runs again. The read answers for the session
+	 * this manager held when it was called: once the manager holds another, it rejects with
+	 * {@link SessionChangedDuringReadError} and reads nothing. `reducer`'s `read` reads no other reducer: a nested
+	 * read throws `NestedReducerReadError`. Core only: the extension view does not answer it.
+	 */
+	async readReducerAsync<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query: Query,
+		now = Date.now(),
+		cache?: SessionReducerWindowCache,
+		owner: FenceAnswerOwner = "caller",
+	): Promise<Answer> {
+		const sessionId = this.#header.id;
+		const sameSession = () => {
+			if (this.#header.id !== sessionId) throw new SessionChangedDuringReadError(sessionId, this.#header.id);
+		};
+		const read = () => {
+			sameSession();
+			return this.readReducer(reducer, query, now, cache);
+		};
+		if (cache?.fullPrefix && this.#history) {
+			while (sliceExpired()) await nextSlice();
+			return read();
+		}
+		try {
+			return await this.#reducerReads.readAsync(
+				reducer,
+				() => {
+					sameSession();
+					return this.#reducerReadInputs(now);
+				},
+				() => this.#history === undefined,
+				read,
+				owner,
+			);
+		} catch (error) {
+			this.#recordEscapingHistoryFailure(error);
+			throw error;
+		}
+	}
+
+	#reducerReadInputs(now: number): ReducerReadInputs {
+		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
+		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().
+		const records = this.storeMask() === null ? true : (this.#history?.compactionId ?? false);
+		return {
+			entries: this.#entries,
+			path: this.#index.branchView(false),
+			revision: `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${records}`,
+			now,
+			holdsEveryEntry: this.#history === undefined,
+			useRecords: () => records,
+			sessionId: this.#header.id,
+			history: this.#readEntries,
+			stream: this.#streamEntries,
+		};
 	}
 
 	/**
@@ -10828,9 +11030,11 @@ export class SessionManager {
 	 * its logs and errors, defaulting to "memory" for existing callers. Besides the first Hindsight full-session retain
 	 * ({@link readFullRetentionMessages}), memory's whole reads include a record/transcript disagreement, reported as a
 	 * defect, and reads past the record's bound by design, such as a Hindsight scope's first append
-	 * (`MEMORY_FIRST_APPEND` in hindsight/memory-transcript.ts).
+	 * (`MEMORY_FIRST_APPEND` in hindsight/memory-transcript.ts). Where this manager holds every entry it answers
+	 * through {@link readReducerAsync}, so `reducer`'s `read` reads no other reducer: a nested read throws
+	 * `NestedReducerReadError`.
 	 */
-	async readReducerWindow<State, Answer, Query>(
+	readReducerWindow<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
 		query: Query,
 		planOf: (state: State, query: Query) => SessionReducerWindowPlan,
@@ -10838,8 +11042,36 @@ export class SessionManager {
 		cache?: SessionReducerWindowCache,
 		operation = "memory",
 	): Promise<Answer> {
+		return this.#readReducerWindowFor(reducer, query, planOf, now, cache, operation, "caller");
+	}
+
+	/**
+	 * {@link readReducerWindow} for a read only the session's automatic maintenance awaits (a memory retain cadence):
+	 * the whole read a refused window runs answers its fence as {@link withMaintenanceHistory} does. Core only: the
+	 * extension view does not answer it.
+	 */
+	readMaintenanceReducerWindow<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query: Query,
+		planOf: (state: State, query: Query) => SessionReducerWindowPlan,
+		owner: MaintenanceFenceOwner,
+		now = Date.now(),
+		cache?: SessionReducerWindowCache,
+	): Promise<Answer> {
+		return this.#readReducerWindowFor(reducer, query, planOf, now, cache, "memory", owner);
+	}
+
+	async #readReducerWindowFor<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query: Query,
+		planOf: (state: State, query: Query) => SessionReducerWindowPlan,
+		now: number,
+		cache: SessionReducerWindowCache | undefined,
+		operation: string,
+		owner: FenceAnswerOwner,
+	): Promise<Answer> {
 		try {
-			return await this.#readReducerWindow(reducer, query, planOf, now, cache, operation);
+			return await this.#readReducerWindow(reducer, query, planOf, now, cache, operation, owner);
 		} catch (error) {
 			this.#recordEscapingHistoryFailure(error);
 			throw error;
@@ -10853,9 +11085,10 @@ export class SessionManager {
 		now: number,
 		cache: SessionReducerWindowCache | undefined,
 		operation: string,
+		owner: FenceAnswerOwner,
 	): Promise<Answer> {
 		const history = this.#history;
-		if (!history) return this.readReducer(reducer, query, now);
+		if (!history) return this.readReducerAsync(reducer, query, now, undefined, owner);
 		cache ??= new SessionReducerWindowCache();
 		cache.prepare(history, this.#bodyRevision, sessionReducersDigest());
 		if (cache.fullPrefix) return this.readReducer(reducer, query, now, cache);
@@ -10883,18 +11116,21 @@ export class SessionManager {
 			plan = planOf(state, query);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			return answerHistoryFenceAsync(error, () =>
-				this.#memoryReducerFallback(
-					reducer,
-					query,
-					history,
-					structuredCloneDeep(this.#entries),
-					this.#index.leafId(),
-					now,
-					error,
-					cache,
-					operation,
-				),
+			return answerHistoryFenceAsync(
+				error,
+				() =>
+					this.#memoryReducerFallback(
+						reducer,
+						query,
+						history,
+						structuredCloneDeep(this.#entries),
+						this.#index.leafId(),
+						now,
+						error,
+						cache,
+						operation,
+					),
+				owner,
 			);
 		}
 		const bodies = new Map<string, SessionEntry>();
@@ -10911,18 +11147,21 @@ export class SessionManager {
 				return reducer.read(state, now, query, read, this.#streamEntries);
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-				return answerHistoryFenceAsync(error, () =>
-					this.#memoryReducerFallback(
-						reducer,
-						query,
-						history,
-						structuredCloneDeep(this.#entries),
-						this.#index.leafId(),
-						now,
-						error,
-						cache,
-						operation,
-					),
+				return answerHistoryFenceAsync(
+					error,
+					() =>
+						this.#memoryReducerFallback(
+							reducer,
+							query,
+							history,
+							structuredCloneDeep(this.#entries),
+							this.#index.leafId(),
+							now,
+							error,
+							cache,
+							operation,
+						),
+					owner,
 				);
 			}
 		}
@@ -11083,8 +11322,10 @@ export class SessionManager {
 			} catch (error) {
 				if (error instanceof ReducerStreamMismatch) return fallback(error);
 				if (error instanceof SessionHistoryNotLoadedError && !this.#storage.readChunks) {
-					return answerHistoryFenceAsync(error, () =>
-						fallback({ kind: "capability", reason: "storage lacks a chunked read from an offset" }),
+					return answerHistoryFenceAsync(
+						error,
+						() => fallback({ kind: "capability", reason: "storage lacks a chunked read from an offset" }),
+						owner,
 					);
 				}
 				throw error;
@@ -11114,7 +11355,7 @@ export class SessionManager {
 			return answer;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			return answerHistoryFenceAsync(error, () => fallback(error));
+			return answerHistoryFenceAsync(error, () => fallback(error), owner);
 		}
 	}
 
@@ -11575,19 +11816,22 @@ export class SessionManager {
 				fullReadSessionReducer(reducer, snapshot.tail, activeBranch(snapshot.tail, snapshot.leafId), now, query),
 			);
 		}
-		return answerHistoryFenceAsync(refusal, () =>
-			this.#memoryReducerFallback(
-				reducer,
-				query,
-				history,
-				structuredCloneDeep(snapshot.tail),
-				snapshot.leafId,
-				now,
-				refusal,
-				undefined,
-				operation,
-				current,
-			),
+		return answerHistoryFenceAsync(
+			refusal,
+			() =>
+				this.#memoryReducerFallback(
+					reducer,
+					query,
+					history,
+					structuredCloneDeep(snapshot.tail),
+					snapshot.leafId,
+					now,
+					refusal,
+					undefined,
+					operation,
+					current,
+				),
+			"caller",
 		);
 	}
 
@@ -12533,14 +12777,7 @@ export class SessionManager {
 		shortSummary: string | undefined,
 		firstKeptEntryId: string,
 		tokensBefore: number,
-		options: {
-			details?: T;
-			fromExtension?: boolean;
-			preserveData?: Record<string, unknown>;
-			method?: CompactionMethod;
-			providerReplayThroughEntryId?: string;
-			tokensAfter?: number;
-		} = {},
+		options: CompactionAppendOptions<T> = {},
 	): string {
 		if (this.#history) {
 			const kept = firstKeptEntryId || options.providerReplayThroughEntryId;
@@ -12553,20 +12790,14 @@ export class SessionManager {
 			)
 				this.#fence("compact without a usable previous reducer state");
 		}
-		const entry: CompactionEntry<T> = {
-			type: "compaction",
-			...this.#freshEntryFields(),
+		const entry = compactionEntry(
+			this.#freshEntryFields(),
 			summary,
 			shortSummary,
 			firstKeptEntryId,
 			tokensBefore,
-			tokensAfter: options.tokensAfter,
-			method: options.method,
-			providerReplayThroughEntryId: options.providerReplayThroughEntryId,
-			details: options.details,
-			fromExtension: options.fromExtension,
-			preserveData: options.preserveData,
-		};
+			options,
+		);
 		let resume: ResumeRecord | undefined;
 		try {
 			resume = this.#resumeRecordFor(entry);
@@ -12577,6 +12808,246 @@ export class SessionManager {
 		if (resume) holdResumeRecord(entry, resume);
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	/**
+	 * {@link appendCompaction} for core's compaction flow, which can wait. On a manager that holds every entry, the
+	 * compaction's resume record is built first, from the entries and the branch as they are at this call, a slice of
+	 * the event loop at a time (`event-loop-slice`), and the compaction is then appended with it, at the leaf as it is
+	 * then. Its id is taken at this call, since the record names it where the compaction keeps no entry before it; its
+	 * parent, time and runtime at the append. Entries appended while the record is built are recorded and written as
+	 * usual, before the compaction and after its cut. Where it kept nothing, the first later entry becomes its kept
+	 * boundary, so the summary never hides entries it did not cover. OpenAI-native replay also pins a missing
+	 * replay-through to the snapshot leaf, since its model-context selector ignores the ordinary kept boundary.
+	 * Resolves undefined, appending nothing, where `signal` aborts, another compaction is appended, no kept boundary
+	 * can preserve the snapshot and live branch, the manager is sealed or released, or its entries are replaced
+	 * (a switch, a restore, a reload) before the record is built. A manager read from a compaction's cut on appends at
+	 * once, as {@link appendCompaction} does, and throws its fence.
+	 */
+	async appendCompactionBuilt<T = unknown>(
+		summary: string,
+		shortSummary: string | undefined,
+		firstKeptEntryId: string,
+		tokensBefore: number,
+		options: CompactionAppendOptions<T> = {},
+		signal?: AbortSignal,
+	): Promise<string | undefined> {
+		if (this.#history || this.#released || this.#entriesReleased) {
+			return this.appendCompaction(summary, shortSummary, firstKeptEntryId, tokensBefore, options);
+		}
+		const now = Date.now();
+		const startedAt = this.#entries.length;
+		const startedGeneration = this.#entriesGeneration;
+		const startedEntries = this.#entries.slice();
+		const startedPath = this.#index.branchView(false).slice();
+		const startedLeaf = this.#index.leafId();
+		const id = generateId(this.#takenIds());
+		this.#reservedIds.add(id);
+		try {
+			// Session-line serialization removes accessors and caller ownership before any build callback can run.
+			const draft = JSON.parse(
+				stringifyDeepJson(
+					compactionEntry(
+						{ id, parentId: null, timestamp: "", runtime: { version: "" } },
+						summary,
+						shortSummary,
+						firstKeptEntryId,
+						tokensBefore,
+						options,
+					),
+					{ bigintAsString: true, deep: true },
+				)!,
+			) as CompactionEntry;
+			const originalThrough = draft.providerReplayThroughEntryId;
+			const openAi = getOpenAiRemoteCompactionPayload(draft) !== undefined;
+			const anthropic = getAnthropicCompactionPayload(draft.preserveData) !== undefined;
+			const originalCut = resumeRecordCutIndex(startedEntries, startedPath, draft);
+			if (openAi && !originalThrough) draft.providerReplayThroughEntryId = startedLeaf ?? undefined;
+			return await this.#recordFirst(
+				draft,
+				signal,
+				{
+					now,
+					startedAt,
+					startedGeneration,
+					startedPath,
+					originalCut,
+					originalThrough,
+					openAi,
+					anthropic,
+				},
+				(record, warning, omission) => {
+					if (record) draft.resume = record;
+					else delete draft.resume;
+					this.#recordEntry(draft);
+					if (omission === "restored-provenance") this.#omitRestoredProvenance(id);
+					else if (omission) this.#omitMaskedRecord(omission, id);
+					if (warning)
+						logger.warn(`Compaction written without its resume record: ${warning}`, { compactionId: id });
+					return id;
+				},
+			);
+		} finally {
+			this.#reservedIds.delete(id);
+		}
+	}
+
+	/**
+	 * Build the resume record of `draft` from snapshots of the entries and the branch, a slice of the event loop at a
+	 * time, check it against the session as it is now, and `append` the compaction with it in that same synchronous
+	 * step, so that no other append (a second build's among them) lands between the checks and this one; undefined,
+	 * appending nothing, where the build stopped ({@link appendCompactionBuilt}). The record is left out, with a
+	 * warning, where the leaf left the branch it was built for: the compaction is appended there anyway, as a
+	 * synchronous append is. Where an entry before the cut changed in place meanwhile (`updateEntryBody`, a rewrite, a
+	 * whole write that landed, a patch or prune recorded since, another writer's patch), or the carry rules or reducers
+	 * changed, it is built once more from new snapshots. A keep-nothing cut stays at the snapshot: the first entry
+	 * appended after it becomes the kept boundary. Another compaction appended since the call cancels this one.
+	 * Where the second build sees another pre-cut change, the record is left out, with a warning.
+	 */
+	async #recordFirst(
+		draft: CompactionEntry,
+		signal: AbortSignal | undefined,
+		start: {
+			now: number;
+			startedAt: number;
+			startedGeneration: number;
+			startedPath: readonly SessionEntry[];
+			originalCut: number | undefined;
+			originalThrough: string | undefined;
+			openAi: boolean;
+			anthropic: boolean;
+		},
+		append: (
+			record: ResumeRecord | undefined,
+			warning?: string,
+			omission?: "restored-provenance" | "written-entry-epoch",
+		) => string,
+	): Promise<string | undefined> {
+		const { now, startedAt, startedGeneration, startedPath, originalCut, originalThrough, openAi, anthropic } = start;
+		const interrupted = () =>
+			signal?.aborted === true ||
+			this.#released ||
+			this.#entriesReleased ||
+			this.#entriesGeneration !== startedGeneration;
+		let pinnedEntry: SessionEntry | undefined;
+		const pin = (entries: readonly SessionEntry[], path: readonly SessionEntry[]): boolean => {
+			if (pinnedEntry) return path.includes(pinnedEntry);
+			if (entries.length <= startedAt || draft.firstKeptEntryId !== "" || originalCut !== startedAt) return true;
+			const kept = entries[startedAt];
+			if (!kept || !path.includes(kept)) return false;
+			draft.firstKeptEntryId = kept.id;
+			pinnedEntry = kept;
+			return true;
+		};
+		for (let attempt = 1; ; attempt++) {
+			delete draft.resumeLeftOut;
+			delete draft.resume;
+			const mask = this.storeMask();
+			const epoch = storeMaskEpoch(mask);
+			const reducerRevision = sessionReducerRegistryRevision();
+			const reducers = sessionReducersDigest();
+			const rules = carryRulesDigest();
+			if (interrupted()) return undefined;
+			const entries = this.#entries.slice();
+			if (entries.slice(startedAt).some(entry => entry.type === "compaction")) return undefined;
+			const path = this.#index.branchView(false).slice();
+			if (!pin(entries, path)) return undefined;
+			const watch: RecordBuildWatch = { entries, cutIndex: resumeRecordCutIndex(entries, path, draft) };
+			const steps = buildResumeRecordSteps({
+				...this.#resumeRecordSource(draft, entries, path, mask, epoch),
+				now,
+			});
+			this.#recordBuildWatches.add(watch);
+			try {
+				const record = await runInSlices({
+					next: () => (interrupted() ? { done: true, value: undefined } : steps.next()),
+				});
+				if (interrupted()) return undefined;
+				const prepared: Pick<CompactionEntry, "resume"> = {};
+				if (record) holdResumeRecord(prepared, record);
+				const preparedRecord = prepared.resume;
+				draft.runtime = JSON.parse(stringifyDeepJson(currentRuntimeIdentity(), { deep: true })!) as RuntimeIdentity;
+				let finalReducers: string;
+				let finalRules: string;
+				let finalRevision: number;
+				let laterChanged = false;
+				let scanned = entries.length;
+				for (let phase = 0; ; phase++) {
+					const checkedLength = this.#entries.length;
+					laterChanged ||=
+						watch.cutIndex !== undefined &&
+						laterChangesBeforeCut(entries, watch.cutIndex, this.#entries.slice(scanned, checkedLength));
+					scanned = checkedLength;
+					finalReducers = sessionReducersDigest();
+					finalRules = carryRulesDigest();
+					finalRevision = sessionReducerRegistryRevision();
+					if (interrupted()) return undefined;
+					if (this.#entries.length === checkedLength) break;
+					if (phase === 1) return undefined;
+				}
+				draft.parentId = this.#index.leafId();
+				draft.timestamp = nowIso();
+				const preparedEntries = this.#entries;
+				const preparedLength = preparedEntries.length;
+				const preparedPath = this.#index.branchView(false).slice();
+				const pathIds = preparedPath.map(entry => entry.id);
+				const interveningCompaction = preparedEntries.slice(startedAt).some(entry => entry.type === "compaction");
+				const branchChanged = startedPath.length > 0 && preparedPath[startedPath.length - 1] !== startedPath.at(-1);
+				const pinned = pin(preparedEntries, preparedPath);
+				const through = draft.providerReplayThroughEntryId;
+				const missingThrough =
+					through !== undefined &&
+					(openAi || (anthropic && draft.firstKeptEntryId === "")) &&
+					!pathIds.includes(through);
+				const cutIndex = resumeRecordCutIndex(preparedEntries, preparedPath, draft);
+				const cutEntryId =
+					cutIndex !== undefined && cutIndex < preparedLength ? preparedEntries[cutIndex]!.id : draft.id;
+				if (interrupted()) return undefined;
+				const live = this.#entries;
+				if (live !== preparedEntries || live.length !== preparedLength || draft.parentId !== this.#index.leafId())
+					return undefined;
+				if (interveningCompaction || !pinned || missingThrough) return undefined;
+				if (openAi && !through && live.length > startedAt) return undefined;
+				if (live.length === startedAt && originalThrough === undefined) delete draft.providerReplayThroughEntryId;
+				if (!record) return append(undefined);
+				if (branchChanged) return append(undefined, "the leaf left the branch it was built for");
+				const changed =
+					watch.changed ??
+					(laterChanged
+						? "a patch or prune changed an entry before its cut"
+						: finalRules !== rules
+							? "the carry rules changed"
+							: finalReducers !== reducers || finalRevision !== reducerRevision
+								? "the session reducers changed"
+								: undefined);
+				if (changed === undefined && cutIndex !== undefined && cutIndex === watch.cutIndex) {
+					const omission = this.#recordAttachmentOmission(epoch);
+					if (omission) return append(undefined, undefined, omission);
+					this.#rememberRecordAttachment(draft, epoch);
+					preparedRecord!.cutEntryId = cutEntryId;
+					return append(preparedRecord);
+				}
+				if (attempt === 2 || changed === undefined) {
+					return append(undefined, `${changed ?? "its cut moved"} while the record was built`);
+				}
+			} finally {
+				this.#recordBuildWatches.delete(watch);
+			}
+		}
+	}
+
+	/** A change in place of `entry`, or of entries this manager cannot name, while a record is built ({@link #recordFirst}). */
+	#noteEntriesChanged(what: string, entry?: SessionEntry): void {
+		for (const watch of this.#recordBuildWatches) {
+			if (watch.changed !== undefined) continue;
+			const { cutIndex } = watch;
+			if (
+				entry === undefined ||
+				(cutIndex !== undefined && cutIndex > 0 && watch.entries.lastIndexOf(entry, cutIndex - 1) !== -1)
+			) {
+				watch.changed = what;
+			}
+		}
 	}
 
 	/**
@@ -12593,11 +13064,23 @@ export class SessionManager {
 		if (this.#released || this.#entriesReleased) return undefined;
 		const mask = this.storeMask();
 		const epoch = storeMaskEpoch(mask);
+		const source = this.#resumeRecordSource(compaction, this.#entries, this.#index.branchView(false), mask, epoch);
+		const record = buildResumeRecord(source);
+		return record && this.#attachableRecord(compaction, record, epoch);
+	}
+
+	#resumeRecordSource(
+		compaction: CompactionEntry,
+		entries: readonly SessionEntry[],
+		path: readonly SessionEntry[],
+		mask: SessionStoreMask | null,
+		epoch: number,
+	): ResumeRecordSource {
 		const ruleIdentity = mask?.ruleIdentity ?? "off";
-		const record = buildResumeRecord({
+		return {
 			sessionId: this.#header.id,
-			entries: this.#entries,
-			path: this.#index.branchView(false),
+			entries,
+			path,
 			compaction,
 			copy: entry => JSON.parse(this.#lineFor(entry, mask)) as SessionEntry,
 			held: id => this.#index.get(id),
@@ -12625,24 +13108,43 @@ export class SessionManager {
 							const reason = resumeStateMaskChange(id, state, mask);
 							return reason !== undefined && this.#rejectMaskedBase(reason, compaction.id);
 						},
-		});
-		if (record) {
-			if (this.#journalProvenanceInvalid()) {
-				this.#omitRestoredProvenance(compaction.id);
-				return undefined;
-			}
-			const pendingWholeToken = this.#latestPendingWholeWriteOn(this.#journalProvenance);
-			if (pendingWholeToken?.bodyEpoch !== undefined && pendingWholeToken.bodyEpoch !== epoch) {
-				this.#omitMaskedRecord("written-entry-epoch", compaction.id);
-				return undefined;
-			}
-			this.#recordMaskEpochs.set(compaction, {
-				epoch,
-				wholeRevision: this.#provenanceWholeRevision,
-				...(pendingWholeToken ? { pendingWholeToken } : {}),
-			});
+		};
+	}
+
+	/**
+	 * `record`, built for `compaction` under store mask epoch `epoch`, where the journal's provenance still vouches for
+	 * it and no pending whole write of another epoch would carry it; undefined, with a warning, where not.
+	 */
+	#attachableRecord(compaction: CompactionEntry, record: ResumeRecord, epoch: number): ResumeRecord | undefined {
+		const omission = this.#recordAttachmentOmission(epoch);
+		if (omission === "restored-provenance") {
+			this.#omitRestoredProvenance(compaction.id);
+			return undefined;
 		}
+		if (omission) {
+			this.#omitMaskedRecord(omission, compaction.id);
+			return undefined;
+		}
+		this.#rememberRecordAttachment(compaction, epoch);
 		return record;
+	}
+
+	#recordAttachmentOmission(epoch: number): "restored-provenance" | "written-entry-epoch" | undefined {
+		if (this.#journalProvenanceInvalid()) return "restored-provenance";
+		const pendingWholeToken = this.#latestPendingWholeWriteOn(this.#journalProvenance);
+		if (pendingWholeToken?.bodyEpoch !== undefined && pendingWholeToken.bodyEpoch !== epoch) {
+			return "written-entry-epoch";
+		}
+		return undefined;
+	}
+
+	#rememberRecordAttachment(compaction: CompactionEntry, epoch: number): void {
+		const pendingWholeToken = this.#latestPendingWholeWriteOn(this.#journalProvenance);
+		this.#recordMaskEpochs.set(compaction, {
+			epoch,
+			wholeRevision: this.#provenanceWholeRevision,
+			...(pendingWholeToken ? { pendingWholeToken } : {}),
+		});
 	}
 
 	/**
@@ -12671,6 +13173,7 @@ export class SessionManager {
 	 * Field updates that {@link patchEntries} can describe go through it instead.
 	 */
 	async rewriteEntries(): Promise<void> {
+		this.#noteEntriesChanged("the session's entries were rewritten in place");
 		this.#bodyRevision++;
 		if (!this.#persist || !this.#sessionFile) {
 			this.#dropSizeMarks();
@@ -13086,7 +13589,10 @@ export class SessionManager {
 		for (const entry of this.#entries) {
 			if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) changed = true;
 		}
-		if (changed) this.#bodyRevision++;
+		if (changed) {
+			this.#bodyRevision++;
+			this.#noteEntriesChanged("stored replay metadata was stripped");
+		}
 		return changed;
 	}
 
@@ -13219,6 +13725,7 @@ export class SessionManager {
 	updateEntryBody<T>(id: string, update: (entry: SessionEntry) => T): T {
 		const entry = this.#index.get(id);
 		if (!entry) throw new Error(`Entry ${id} not found`);
+		this.#noteEntriesChanged("an entry before its cut was updated in place", entry);
 		const wasCold = hydrateColdEntry(entry);
 		const result = update(entry);
 		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());

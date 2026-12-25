@@ -476,6 +476,249 @@ describe("Agent", () => {
 		},
 	);
 
+	it.each(["prompt", "continue"] as const)(
+		"a %s run awaits beforeRunLoop after its before-run gates and its dequeue, and emits agent_start in the step it settles",
+		async kind => {
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			const agent = new Agent({
+				initialState: { model: mock.model, systemPrompt: ["Test"] },
+				streamFn: mock.stream,
+			});
+			agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+			const order: string[] = [];
+			const gate = Promise.withResolvers<void>();
+			agent.addBeforeRunGate(() => {
+				order.push("gate");
+				return gate.promise.then(() => {
+					order.push("gate settled");
+				});
+			});
+			agent.addBeforeQueuedMessageDequeueHook(() => {
+				order.push("dequeue hook");
+			});
+			const reached = Promise.withResolvers<void>();
+			const settled = Promise.withResolvers<void>();
+			agent.beforeRunLoop = () => {
+				order.push("before loop");
+				reached.resolve();
+				return settled.promise.then(() => {
+					order.push("before loop settled");
+					// Runs only once the event loop turns: agent_start must come first.
+					setImmediate(() => order.push("next turn"));
+				});
+			};
+			agent.subscribe(event => {
+				if (event.type === "agent_start") order.push("agent_start");
+			});
+			if (kind === "continue") agent.followUp({ role: "user", content: "queued", timestamp: Date.now() });
+
+			const run = kind === "prompt" ? agent.prompt("next") : agent.continue();
+			gate.resolve();
+			await reached.promise;
+			settled.resolve();
+			await run;
+
+			expect(order.slice(0, order.indexOf("next turn") + 1)).toEqual([
+				"gate",
+				"gate settled",
+				...(kind === "continue" ? ["dequeue hook"] : []),
+				"before loop",
+				"before loop settled",
+				"agent_start",
+				"next turn",
+			]);
+			expect(mock.calls).toHaveLength(1);
+		},
+	);
+
+	it("holds the agent while beforeRunLoop waits, and a rejection there rejects the run with no agent_start", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ initialState: { model: mock.model, systemPrompt: ["Test"] }, streamFn: mock.stream });
+		const starts: string[] = [];
+		agent.subscribe(event => {
+			if (event.type === "agent_start") starts.push("agent_start");
+		});
+		const reached = Promise.withResolvers<void>();
+		const failure = Promise.withResolvers<void>();
+		agent.beforeRunLoop = () => {
+			reached.resolve();
+			return failure.promise;
+		};
+
+		const first = agent.prompt("first");
+		await reached.promise;
+		const second = await agent.prompt("second").catch((error: unknown) => error);
+		failure.reject(new Error("settle failed"));
+		const firstOutcome = await first.catch((error: unknown) => error);
+
+		expect(second).toBeInstanceOf(AgentBusyError);
+		expect(firstOutcome).toEqual(new Error("settle failed"));
+		expect({ starts, streaming: agent.state.isStreaming, calls: mock.calls.length }).toEqual({
+			starts: [],
+			streaming: false,
+			calls: 0,
+		});
+		agent.beforeRunLoop = undefined;
+		await agent.prompt("third");
+		expect(starts).toEqual(["agent_start"]);
+	});
+
+	it("starts the loop on the run's aborted signal when the run is aborted while beforeRunLoop waits", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ initialState: { model: mock.model, systemPrompt: ["Test"] }, streamFn: mock.stream });
+		const events: string[] = [];
+		agent.subscribe(event => {
+			if (event.type === "agent_start" || event.type === "agent_end") events.push(event.type);
+		});
+		const reached = Promise.withResolvers<void>();
+		const settled = Promise.withResolvers<void>();
+		agent.beforeRunLoop = () => {
+			reached.resolve();
+			return settled.promise;
+		};
+
+		const run = agent.prompt("aborted while settling");
+		await reached.promise;
+		agent.abort();
+		settled.resolve();
+		await run;
+
+		expect({ events, calls: mock.calls.length, streaming: agent.state.isStreaming }).toEqual({
+			events: ["agent_start", "agent_end"],
+			calls: 0,
+			streaming: false,
+		});
+	});
+
+	it.each(["without", "with"] as const)(
+		"leaves a successor alone when a reset() %s queued-message claims lets the agent go while beforeRunLoop waits",
+		async form => {
+			const successorRequested = Promise.withResolvers<void>();
+			const releaseSuccessor = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				responses: [
+					async () => {
+						successorRequested.resolve();
+						await releaseSuccessor.promise;
+						return { content: ["successor done"] };
+					},
+				],
+			});
+			const agent = new Agent({
+				initialState: { model: mock.model, systemPrompt: ["Test"] },
+				streamFn: mock.stream,
+			});
+			agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+			const events: string[] = [];
+			agent.subscribe(event => {
+				events.push(event.type);
+			});
+			const count = (type: string) => events.filter(event => event === type).length;
+			const nextTurn = async () => {
+				const turn = Promise.withResolvers<void>();
+				setImmediate(turn.resolve);
+				await turn.promise;
+			};
+			const firstReached = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			let holdNext = true;
+			agent.beforeRunLoop = () => {
+				if (!holdNext) return undefined;
+				holdNext = false;
+				firstReached.resolve();
+				return releaseFirst.promise;
+			};
+			const dequeueReached = Promise.withResolvers<void>();
+			const releaseDequeue = Promise.withResolvers<void>();
+			const preparing = Promise.withResolvers<void>();
+			const releasePreparation = Promise.withResolvers<void>();
+			let stale: Promise<void> | undefined;
+			try {
+				if (form === "with") {
+					// A claim lives only while a dequeue prepares its batch, and a run's own dequeue ends before its wait: a
+					// continuation that a claim-free reset() let go dequeues during the first run's wait instead.
+					let holdDequeue = true;
+					agent.addBeforeQueuedMessageDequeueHook(async () => {
+						if (!holdDequeue) return;
+						holdDequeue = false;
+						dequeueReached.resolve();
+						await releaseDequeue.promise;
+					});
+					agent.prepareQueuedMessages = async () => {
+						preparing.resolve();
+						await releasePreparation.promise;
+						return undefined;
+					};
+					agent.followUp(createUserMessage("stale follow-up"));
+					stale = agent.continue();
+					await dequeueReached.promise;
+					agent.reset();
+				}
+				const first = agent.prompt("first");
+				await firstReached.promise;
+				if (form === "with") {
+					agent.followUp(createUserMessage("claimed follow-up"));
+					releaseDequeue.resolve();
+					await preparing.promise;
+				}
+				expect(agent.hasQueuedMessages()).toBe(form === "with");
+				agent.reset();
+				const successor = agent.prompt("successor");
+				await successorRequested.promise;
+				let successorIdle = false;
+				void agent.waitForIdle().then(() => {
+					successorIdle = true;
+				});
+
+				releaseFirst.resolve();
+				await first;
+				await nextTurn();
+				expect({
+					starts: count("agent_start"),
+					ends: count("agent_end"),
+					calls: mock.calls.length,
+					streaming: agent.state.isStreaming,
+					successorIdle,
+					// Whether a run is in flight: the successor's, whose one turn ends its run anyway.
+					successorRunInFlight: agent.endRunAfterTurn(),
+				}).toEqual({
+					starts: 1,
+					ends: 0,
+					calls: 1,
+					streaming: true,
+					successorIdle: false,
+					successorRunInFlight: true,
+				});
+
+				releaseSuccessor.resolve();
+				await successor;
+				await nextTurn();
+				const last = agent.state.messages.at(-1);
+				expect({
+					starts: count("agent_start"),
+					ends: count("agent_end"),
+					calls: mock.calls.length,
+					streaming: agent.state.isStreaming,
+					successorIdle,
+					answer: last?.role === "assistant" ? last.content : undefined,
+				}).toEqual({
+					starts: 1,
+					ends: 1,
+					calls: 1,
+					streaming: false,
+					successorIdle: true,
+					answer: [{ type: "text", text: "successor done" }],
+				});
+			} finally {
+				releaseFirst.resolve();
+				releaseSuccessor.resolve();
+				releaseDequeue.resolve();
+				releasePreparation.resolve();
+				await stale;
+			}
+		},
+	);
+
 	it("resolves a predecessor idle waiter when agent_end starts a successor", async () => {
 		const secondStarted = Promise.withResolvers<void>();
 		const releaseSecond = Promise.withResolvers<void>();

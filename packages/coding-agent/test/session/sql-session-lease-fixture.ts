@@ -538,8 +538,8 @@ interface ProxyPair {
 	/** Responses held back by {@link TcpProxy.delayResponses}, each with the time it may go. */
 	delayed: Array<{ at: number; data: Uint8Array }>;
 	timer: Timer | undefined;
-	/** The parser of what this connection's client sends, while the proxy records (see {@link TcpProxy.recordPostgres}). */
-	wire: PostgresFrontendParser | undefined;
+	/** The parser of both halves of this connection, while the proxy records (see {@link TcpProxy.recordPostgres}). */
+	wire: PostgresWireParser | undefined;
 }
 
 /** One statement a PostgreSQL client ran through a recording {@link TcpProxy}, as the wire carried it. */
@@ -549,6 +549,11 @@ export interface WireStatement {
 	/** `query`: a simple-protocol Query; `execute`: an Execute of a statement the client parsed (prepared) earlier. */
 	readonly protocol: "query" | "execute";
 	readonly sql: string;
+	/**
+	 * The transaction status the server's ReadyForQuery that answered it reports: `I` idle, `T` in a transaction
+	 * block, `E` in a failed one. Absent until that answer reaches the proxy, so absent for one it never got.
+	 */
+	ready?: "I" | "T" | "E";
 }
 
 /** What a recording {@link TcpProxy} saw: every statement, and each connection's startup parameters. */
@@ -562,60 +567,118 @@ const PG_PROTOCOL_3 = 196608;
 const PG_ENCRYPTION_REQUESTS = new Set([80877103, 80877104]);
 
 /**
- * Reads the frontend half of one PostgreSQL connection: the startup message
- * (after any SSL or GSS request), then typed messages. A simple Query is a
- * statement; a Parse names a statement's text, a Bind ties a portal to it,
- * and an Execute of that portal runs it.
+ * Reads both halves of one PostgreSQL connection. From the client: the
+ * startup message (after any SSL or GSS request), then typed messages. A
+ * simple Query is a statement; a Parse names a statement's text, a Bind ties
+ * a portal to it, and an Execute of that portal runs it. From the server:
+ * the one-byte answer to each encryption request, then typed messages, where
+ * each ReadyForQuery after the startup's answers, in order, one Query or
+ * every Execute up to one Sync.
  */
-class PostgresFrontendParser {
-	#buffer = new Uint8Array(0);
+class PostgresWireParser {
+	#clientBytes: Uint8Array = new Uint8Array(0);
+	#serverBytes: Uint8Array = new Uint8Array(0);
 	#starting = true;
+	/** Encryption requests the client sent that the server has not yet answered with its one byte. */
+	#encryptionAnswersDue = 0;
+	#startupAnswered = false;
 	readonly #parsed = new Map<string, string>();
 	readonly #portals = new Map<string, string>();
+	/** The Executes the client sent since its last Sync. */
+	#executes: WireStatement[] = [];
+	/** The statements each ReadyForQuery the server still owes answers, oldest first. */
+	readonly #unanswered: WireStatement[][] = [];
 
 	constructor(
 		readonly connection: number,
 		readonly record: WireRecord,
 	) {}
 
-	feed(bytes: Uint8Array): void {
-		const joined = new Uint8Array(this.#buffer.byteLength + bytes.byteLength);
-		joined.set(this.#buffer);
-		joined.set(bytes, this.#buffer.byteLength);
-		this.#buffer = joined;
+	fromClient(bytes: Uint8Array): void {
+		this.#clientBytes = appended(this.#clientBytes, bytes);
 		for (;;) {
-			const buffer = this.#buffer;
+			const buffer = this.#clientBytes;
 			const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
 			if (this.#starting) {
 				if (buffer.byteLength < 8) return;
 				const length = view.getInt32(0);
 				if (buffer.byteLength < length) return;
 				const code = view.getInt32(4);
-				if (!PG_ENCRYPTION_REQUESTS.has(code)) {
+				if (PG_ENCRYPTION_REQUESTS.has(code)) this.#encryptionAnswersDue++;
+				else {
 					this.#starting = false;
 					if (code === PG_PROTOCOL_3) this.record.startups.push(startupParameters(buffer.subarray(8, length)));
 				}
-				this.#buffer = buffer.subarray(length);
+				this.#clientBytes = buffer.subarray(length);
 				continue;
 			}
-			if (buffer.byteLength < 5) return;
-			const length = view.getInt32(1);
-			if (buffer.byteLength < 1 + length) return;
-			this.#message(String.fromCharCode(buffer[0] as number), buffer.subarray(5, 1 + length));
-			this.#buffer = buffer.subarray(1 + length);
+			this.#clientBytes = typedMessages(buffer, (type, body) => this.#clientMessage(type, body));
+			return;
 		}
 	}
 
-	#message(type: string, body: Uint8Array): void {
+	fromServer(bytes: Uint8Array): void {
+		let buffer = appended(this.#serverBytes, bytes);
+		// The client waits for each encryption answer, so they all come before the server's first typed message.
+		const answers = Math.min(this.#encryptionAnswersDue, buffer.byteLength);
+		this.#encryptionAnswersDue -= answers;
+		buffer = buffer.subarray(answers);
+		this.#serverBytes = typedMessages(buffer, (type, body) => {
+			if (type === "Z") this.#ready(String.fromCharCode(body[0] as number) as "I" | "T" | "E");
+		});
+	}
+
+	#clientMessage(type: string, body: Uint8Array): void {
 		const [first, afterFirst] = cString(body, 0);
-		if (type === "Q") this.record.statements.push({ connection: this.connection, protocol: "query", sql: first });
-		else if (type === "P") this.#parsed.set(first, cString(body, afterFirst)[0]);
+		if (type === "Q") {
+			const statement: WireStatement = { connection: this.connection, protocol: "query", sql: first };
+			this.record.statements.push(statement);
+			this.#unanswered.push([statement]);
+		} else if (type === "P") this.#parsed.set(first, cString(body, afterFirst)[0]);
 		else if (type === "B") this.#portals.set(first, cString(body, afterFirst)[0]);
 		else if (type === "E") {
 			const sql = this.#parsed.get(this.#portals.get(first) ?? "") ?? "";
-			this.record.statements.push({ connection: this.connection, protocol: "execute", sql });
+			const statement: WireStatement = { connection: this.connection, protocol: "execute", sql };
+			this.record.statements.push(statement);
+			this.#executes.push(statement);
+		} else if (type === "S") {
+			this.#unanswered.push(this.#executes);
+			this.#executes = [];
 		}
 	}
+
+	#ready(status: "I" | "T" | "E"): void {
+		if (!this.#startupAnswered) {
+			this.#startupAnswered = true;
+			return;
+		}
+		for (const statement of this.#unanswered.shift() ?? []) statement.ready = status;
+	}
+}
+
+/** `bytes` after `buffer`, without a copy when `buffer` is empty. */
+function appended(buffer: Uint8Array, bytes: Uint8Array): Uint8Array {
+	if (buffer.byteLength === 0) return bytes;
+	const joined = new Uint8Array(buffer.byteLength + bytes.byteLength);
+	joined.set(buffer);
+	joined.set(bytes, buffer.byteLength);
+	return joined;
+}
+
+/**
+ * Hands each whole typed message at the start of `buffer` (a type byte, then an int32 length that counts itself and
+ * the body) to `message`, in order, and returns the bytes of the one not yet whole.
+ */
+function typedMessages(buffer: Uint8Array, message: (type: string, body: Uint8Array) => void): Uint8Array {
+	const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+	let offset = 0;
+	while (buffer.byteLength - offset >= 5) {
+		const end = offset + 1 + view.getInt32(offset + 1);
+		if (buffer.byteLength < end) break;
+		message(String.fromCharCode(buffer[offset] as number), buffer.subarray(offset + 5, end));
+		offset = end;
+	}
+	return buffer.subarray(offset);
 }
 
 /** The NUL-terminated string at `start` of `bytes`, and the offset just past its NUL. */
@@ -662,7 +725,7 @@ export class TcpProxy {
 						toClient: { socket: client, pending: [] },
 						delayed: [],
 						timer: undefined,
-						wire: this.#record ? new PostgresFrontendParser(++this.#connections, this.#record) : undefined,
+						wire: this.#record ? new PostgresWireParser(++this.#connections, this.#record) : undefined,
 					};
 					client.data = pair;
 					this.#pairs.add(pair);
@@ -695,7 +758,7 @@ export class TcpProxy {
 				},
 				data: (client, data) => {
 					const side = client.data.toUpstream;
-					client.data.wire?.feed(new Uint8Array(data));
+					client.data.wire?.fromClient(new Uint8Array(data));
 					side.pending.push(new Uint8Array(data));
 					if (!this.#frozen) this.#flush(side);
 				},
@@ -737,7 +800,8 @@ export class TcpProxy {
 	/**
 	 * Record what every PostgreSQL connection opened through this proxy from
 	 * now on sends: its startup parameters, and each statement it runs, in the
-	 * order it sends them.
+	 * order it sends them, with the transaction status the server answered it
+	 * with once that answer reaches the proxy.
 	 */
 	recordPostgres(): WireRecord {
 		this.#record = { statements: [], startups: [] };
@@ -780,6 +844,8 @@ export class TcpProxy {
 	}
 
 	#fromUpstream(pair: ProxyPair, data: Uint8Array): void {
+		// Read when it arrives, not when the client gets it: a frozen or delayed answer was still the server's.
+		pair.wire?.fromServer(data);
 		pair.delayed.push({ at: Date.now() + this.#delayMs, data });
 		this.#releaseDelayed(pair);
 	}

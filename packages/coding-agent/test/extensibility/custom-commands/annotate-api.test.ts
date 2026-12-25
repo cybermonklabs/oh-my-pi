@@ -5,6 +5,8 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -19,6 +21,7 @@ import { createResolvedReviewTarget } from "@oh-my-pi/pi-coding-agent/extensibil
 import type { SendUserMessageOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { deterministic, generateEveryKindSession, openFullReference } from "../../session/resume-tail-fixture";
 
 const DIFF = `diff --git a/src/value.ts b/src/value.ts
 --- a/src/value.ts
@@ -147,6 +150,45 @@ describe("annotations API: submit", () => {
 			"No non-empty assistant reply",
 		);
 	});
+
+	it("annotates the reply a full open annotates on a session opened from its newest compaction", async () => {
+		using dir = TempDir.createSync("@omp-annotate-api-partial-");
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path(), { newest: "keeps-none-ended" });
+		const bytes = await Bun.file(fixture.file).bytes();
+		undo();
+		const submit = (manager: SessionManager) => {
+			const ctx = {
+				mode: "tui",
+				hasUI: true,
+				cwd: dir.path(),
+				isIdle: () => true,
+				sessionManager: manager.extensionView(),
+				ui: { supportsEditor: true, pasteToEditor: vi.fn(), notify: vi.fn() },
+			} as unknown as AnnotationContext;
+			return createAnnotationsAPI(() => ctx, vi.fn()).submit({
+				source: { kind: "last" },
+				notes: [{ line: 1, note: "check this" }],
+				deliver: "none",
+			});
+		};
+		const full = await openFullReference(fixture.file, dir.path(), bytes);
+		const expected = await submit(full).finally(() => full.close());
+		// The newest reply lies before the cut: the compaction keeps no entry.
+		expect(expected.annotations).toEqual([{ scope: "line", line: 1, quote: "the last answer", note: "check this" }]);
+
+		const partial = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(partial.isHistoryLoaded()).toBe(false);
+			const fences = SessionManager.historyFenceHits.total;
+			expect(await submit(partial)).toEqual(expected);
+			expect(SessionManager.historyFenceHits.total - fences).toBe(0);
+		} finally {
+			await partial.close();
+		}
+	}, 120_000);
 
 	it("maps diff notes onto exact hunk rows, honoring the old side for removed lines", async () => {
 		const { api } = createContext();

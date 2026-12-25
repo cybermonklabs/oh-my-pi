@@ -682,7 +682,10 @@ describe("speculative compaction after a partial resume", () => {
 				}
 				expect(maintenance.speculationState).toBe("armed");
 				fenceHeldContextReads();
-				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+				await maintenance.runAutoCompaction("threshold", false, {
+					triggerContextTokens: 50_000,
+					owner: "maintenance",
+				});
 				return { summaries: compact.mock.calls.length, compaction: newestCompaction(manager) };
 			} finally {
 				vi.restoreAllMocks();
@@ -744,7 +747,10 @@ describe("speculative compaction after a partial resume", () => {
 				return load.call(this, reason);
 			});
 			const before = { compaction: newestCompaction(manager), leaf: manager.getLeafId() };
-			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+			await maintenance.runAutoCompaction("threshold", false, {
+				triggerContextTokens: 50_000,
+				owner: "maintenance",
+			});
 			expect(aborted).toBe(true);
 			expect({ compaction: newestCompaction(manager), leaf: manager.getLeafId() }).toEqual(before);
 			expect(events).not.toContain("auto_compaction_start");
@@ -853,7 +859,7 @@ describe("overflow recovery after a partial resume", () => {
 					timestamp: Date.now(),
 				} as AssistantMessage;
 				rejected.errorId = AIError.classifyMessage(rejected);
-				return maintenance.checkCompaction(rejected);
+				return maintenance.checkCompaction(rejected, "maintenance");
 			},
 			{
 				runRecoveryCompactionWithRollback: async (reason: string) => {
@@ -886,6 +892,7 @@ describe("overflow recovery after a partial resume", () => {
 			const promoted = await maintenance.resolveContextPromotionTarget(
 				{ ...model, contextPromotionTarget: `${target.provider}/${target.id}` },
 				model.contextWindow!,
+				"maintenance",
 			);
 			return promoted && `${promoted.provider}/${promoted.id}`;
 		});
@@ -917,7 +924,10 @@ describe("automatic compaction after a partial resume", () => {
 		const f = await generate(dir.path(), { newest: "keeps" });
 		const [partial, full] = await onBothManagers(f, async (maintenance, { manager }) => {
 			summarizeAtOnce();
-			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+			await maintenance.runAutoCompaction("threshold", false, {
+				triggerContextTokens: 50_000,
+				owner: "maintenance",
+			});
 			return newestCompaction(manager);
 		});
 		expect(partial.reads).toEqual(NO_READS);
@@ -938,7 +948,10 @@ describe("automatic compaction after a partial resume", () => {
 				await Promise.resolve();
 			}
 			expect(maintenance.speculationState).toBe("armed");
-			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+			await maintenance.runAutoCompaction("threshold", false, {
+				triggerContextTokens: 50_000,
+				owner: "maintenance",
+			});
 			expect(maintenance.speculationState).toBe("idle");
 			return newestCompaction(manager);
 		});
@@ -960,7 +973,10 @@ describe("automatic compaction after a partial resume", () => {
 		const [partial, full] = await onBothManagers(
 			f,
 			async (maintenance, { manager }) => {
-				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+				await maintenance.runAutoCompaction("threshold", false, {
+					triggerContextTokens: 50_000,
+					owner: "maintenance",
+				});
 				return newestCompaction(manager);
 			},
 			{ hasExperimentalContextRolloverTools: () => true } as Partial<SessionMaintenanceHost>,

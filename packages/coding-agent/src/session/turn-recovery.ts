@@ -117,6 +117,7 @@ import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./sess
 import type { SessionEntry } from "./session-entries";
 import {
 	answerHistoryFenceAsync,
+	type FenceAnswerOwner,
 	type HistoryGuardRevokedError,
 	isHistoryGuardFailure,
 	SessionHistoryNotLoadedError,
@@ -606,7 +607,7 @@ export interface TurnRecoveryHost {
 	runAutoCompaction(
 		reason: "overflow" | "threshold" | "idle" | "incomplete",
 		willRetry: boolean,
-		options?: {
+		options: {
 			autoContinue?: boolean;
 			triggerContextTokens?: number;
 			suppressContinuation?: boolean;
@@ -616,6 +617,7 @@ export interface TurnRecoveryHost {
 			/** Skip `snapcompact` — a byte/payload-limit 413 recovery must not
 			 *  retry with an even larger, media-heavy request (#11482). */
 			excludeMediaMethods?: boolean;
+			owner: FenceAnswerOwner;
 		},
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
@@ -1539,13 +1541,17 @@ export class TurnRecovery {
 			if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded?.() !== false) throw error;
 			const sessionId = manager.getSessionId();
 			// A session changed during the read writes nothing, as a full open of the session now current would not.
-			return answerHistoryFenceAsync(error, async () => {
-				await manager.loadHistory(error.message);
-				if (this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId || !current()) {
-					return HISTORY_READ_ABANDONED;
-				}
-				return read();
-			});
+			return answerHistoryFenceAsync(
+				error,
+				async () => {
+					await manager.loadHistory(error.message);
+					if (this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId || !current()) {
+						return HISTORY_READ_ABANDONED;
+					}
+					return read();
+				},
+				"caller",
+			);
 		}
 	}
 
@@ -1592,7 +1598,12 @@ export class TurnRecovery {
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: {
+			autoContinue: boolean;
+			triggerContextTokens?: number;
+			excludeMediaMethods?: boolean;
+			owner: FenceAnswerOwner;
+		},
 	): Promise<RecoveryCompactionResult> {
 		return this.#runRecoveryCompactionWithRollback(reason, message, options);
 	}
@@ -2318,7 +2329,12 @@ export class TurnRecovery {
 	async #runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		assistantMessage: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: {
+			autoContinue: boolean;
+			triggerContextTokens?: number;
+			excludeMediaMethods?: boolean;
+			owner: FenceAnswerOwner;
+		},
 	): Promise<RecoveryCompactionResult> {
 		const manager = this.#host.sessionManager;
 		const partial = manager.isHistoryLoaded?.() === false;
@@ -2336,6 +2352,7 @@ export class TurnRecovery {
 			triggerContextTokens: options.triggerContextTokens,
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
+			owner: options.owner,
 		});
 		const compactionEntryAfter = getLatestCompactionEntry(heldBranch(this.#host.sessionManager));
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
@@ -3259,10 +3276,16 @@ export class TurnRecovery {
 	 * The router's answer for the request `build` makes under a counted history guard
 	 * (`SessionManager.withHistoryAsync`): a candidate that cannot replay the newest compaction of a session read from
 	 * that compaction on meets the fence when its fit is judged, the entries before the cut are read, counted under
-	 * the fence's reason, and the router is asked again with a request built again.
+	 * the fence's reason, and the router is asked again with a request built again. `owner` is who awaits that read:
+	 * a caller, or the session's automatic maintenance alone (`SessionManager.withMaintenanceHistoryAsync`).
 	 */
-	chooseRoute<T extends RouteCandidate>(build: (guard: HistoryGuard) => RouteRequest<T>): Promise<RouteAnswer<T>> {
-		return this.#host.sessionManager.withHistoryAsync(guard => this.#host.modelRouter().choose(build(guard)));
+	chooseRoute<T extends RouteCandidate>(
+		build: (guard: HistoryGuard) => RouteRequest<T>,
+		owner: FenceAnswerOwner,
+	): Promise<RouteAnswer<T>> {
+		const manager = this.#host.sessionManager;
+		const read = (guard: HistoryGuard) => this.#host.modelRouter().choose(build(guard));
+		return owner === "caller" ? manager.withHistoryAsync(read) : manager.withMaintenanceHistoryAsync(read, owner);
 	}
 
 	/**
@@ -3278,11 +3301,14 @@ export class TurnRecovery {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled) return false;
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
-		const open = await this.chooseRoute(guard => ({
-			...this.routeRequest(guard, this.#host.requestedModel() ?? serving),
-			admits: undefined,
-			key: false,
-		}));
+		const open = await this.chooseRoute(
+			guard => ({
+				...this.routeRequest(guard, this.#host.requestedModel() ?? serving),
+				admits: undefined,
+				key: false,
+			}),
+			"caller",
+		);
 		if (open.kind === "none" || open.kind === "aborted") return false;
 
 		const generation = this.#host.promptGeneration();
@@ -3675,7 +3701,7 @@ export class TurnRecovery {
 				},
 				signal,
 			};
-		});
+		}, "caller");
 		if (signal.aborted || fallback.kind !== "model") return false;
 		const fallbackSelector = fallback.candidate.spelling ?? formatModelStringWithRouting(fallback.candidate.model);
 
@@ -3741,7 +3767,7 @@ export class TurnRecovery {
 					formatModelStringWithRouting(candidate.model) === keylessRoute || request.excludes?.(candidate) === true,
 				signal,
 			};
-		});
+		}, "caller");
 		return answer.kind === "model" || answer.kind === "wait" || answer.kind === "blocked";
 	}
 
@@ -3957,7 +3983,7 @@ export class TurnRecovery {
 							excludes: candidate => !canRedeem(candidate.model) || otherwiseExcluded(candidate),
 							signal: controller.signal,
 						};
-					})
+					}, "caller")
 				).kind === "model";
 			// Anthropic signatures and redacted blocks are model-bound: while another attempt on the model that
 			// signed them follows, or a refusal credit keeps them, a same-provider model switch satisfies neither.
@@ -3991,7 +4017,7 @@ export class TurnRecovery {
 						}),
 					signal: controller.signal,
 				};
-			});
+			}, "caller");
 		} finally {
 			if (this.#retryAbortController === controller) this.#retryAbortController = undefined;
 		}

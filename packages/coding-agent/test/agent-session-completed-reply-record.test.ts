@@ -130,7 +130,7 @@ describe("a completed reply before a compaction's cut", () => {
 				Date.now(),
 				query,
 			);
-			const answer = await readMemoryTranscript(partial, query);
+			const answer = await readMemoryTranscript(partial, query, undefined, "caller");
 			expect(answer.recallMessages).toEqual(expected.recallMessages);
 			expect(answer.recallMessages).toContainEqual(
 				expect.objectContaining({

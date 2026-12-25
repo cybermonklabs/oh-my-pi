@@ -880,6 +880,44 @@ describe("queued user delivery policy", () => {
 		expect(recalls).toBe(2);
 	});
 
+	it("leaves a failed real mnemopi recall to the next turn when the turn-start lookup reads slowly", async () => {
+		const queries: string[] = [];
+		const { manager, requests } = await setupMemory("mnemopi", async query => {
+			queries.push(query);
+			if (queries.length === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		const state = getMnemopiSessionState(session)!;
+		const lookups: Promise<void>[] = [];
+		const startLookup = state.maybeRecallOnAgentStart.bind(state);
+		let lookingUp = false;
+		vi.spyOn(state, "maybeRecallOnAgentStart").mockImplementation(() => {
+			lookingUp = true;
+			try {
+				const lookup = startLookup();
+				lookups.push(lookup);
+				return lookup;
+			} finally {
+				lookingUp = false;
+			}
+		});
+		// A sliced fold on a busy event loop can stay pending while the turn appends its prompt and reply and the next
+		// turn prepares and commits its recall; the hold stands for that.
+		const outrun = Promise.withResolvers<void>();
+		const read = manager.readReducerAsync.bind(manager);
+		vi.spyOn(manager, "readReducerAsync").mockImplementation(((...args: Parameters<typeof read>) =>
+			lookingUp ? outrun.promise.then(() => read(...args)) : read(...args)) as typeof read);
+		await session.prompt("lookup unavailable");
+		await session.prompt("lookup recovered");
+		expect(requests[1].systemPrompt?.join("\n")).toContain("recovered recall");
+		outrun.resolve();
+		await Promise.all(lookups);
+		await session.prompt("already recalled");
+		await Promise.all(lookups);
+		expect(queries).toHaveLength(2);
+		expect(queries[1]).toContain("lookup recovered");
+	});
+
 	it("skips a failed real hindsight recall on the next turns during the pause", async () => {
 		let recalls = 0;
 		const { requests } = await setupMemory("hindsight", async () => {

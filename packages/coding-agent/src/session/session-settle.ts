@@ -4,6 +4,7 @@
  * background that could inject a message and wake it again.
  */
 import type { AgentSession } from "./agent-session";
+import type { RecoveryWaiter } from "./agent-session-types";
 
 /** Session surface the settle predicate reads. */
 export type SessionSettleState = Pick<
@@ -38,11 +39,11 @@ export function isSessionSettled(session: SessionSettleState, scheduledTurn?: ()
  */
 export async function waitForSessionSettlement(
 	session: SessionSettleHost,
-	options: { isCurrent: () => boolean; scheduledTurn?: () => boolean },
+	options: { isCurrent: () => boolean; scheduledTurn?: () => boolean; waiter?: RecoveryWaiter },
 ): Promise<boolean> {
-	const { isCurrent, scheduledTurn } = options;
+	const { isCurrent, scheduledTurn, waiter } = options;
 	while (isCurrent() && !session.isStreaming && !session.hasAdmittedSubmission && session.hasPendingAsyncWork()) {
-		await session.settleAsyncWork();
+		await session.settleAsyncWork({ waiter });
 	}
 	return isCurrent() && isSessionSettled(session, scheduledTurn);
 }

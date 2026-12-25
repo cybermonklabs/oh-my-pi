@@ -3,7 +3,7 @@ import * as path from "node:path";
 import * as net from "node:net";
 import { $, SQL } from "bun";
 import type { Subprocess } from "bun";
-import type { ByteRange, ReplayManifest, ReplayRole, ReplayServiceEvidence, ReplayStop, ReplayWay } from "./contracts";
+import type { ReplayManifest, ReplayRole, ReplayServiceEvidence, ReplayStop, ReplayWay } from "./contracts";
 import { loopbackEndpoint } from "./network-guard";
 
 export interface ReplayServices {
@@ -63,6 +63,7 @@ export const REPLAY_RUN_ENV_NAMES = [
 	"OMP_TEST_REPLAY_RSS_LIMIT_MIB",
 	"OMP_TEST_REPLAY_JJ_DIR",
 	"OMP_TEST_REPLAY_DIAGNOSE",
+	"OMP_TEST_REPLAY_CPU_PROF",
 ] as const;
 
 /** run.sh's variables that name directories of the run's own. */
@@ -144,58 +145,6 @@ export function replayErrorRecord(
 }
 
 /**
- * The answers list the session recorded before the stop: the items of the structured snapshot (`data.snapshot.items`,
- * pi-envoy's `AnswersSent.snapshot`) on the `envoy-answers-sent` line the build chose; none where it chose none.
- */
-export function recordedAnswers(workFile: string, line: ByteRange | null): unknown[] {
-	if (!line) return [];
-	const fd = fs.openSync(workFile, "r");
-	try {
-		const bytes = Buffer.alloc(line.bytes);
-		if (fs.readSync(fd, bytes, 0, bytes.length, line.start) !== bytes.length)
-			throw new Error("replay-answers-line-incomplete");
-		const entry = JSON.parse(bytes.toString("utf8")) as { data?: { snapshot?: { items?: unknown } } };
-		const items = entry.data?.snapshot?.items;
-		if (!Array.isArray(items)) throw new Error("replay-answers-snapshot-missing");
-		return items;
-	} finally {
-		fs.closeSync(fd);
-	}
-}
-
-/**
- * The Dispatch stand-in's answer to an answers read: the invented message targeted at the session, sent five minutes
- * before the stop's clock, then the recorded list. How many recorded items it served, with their digest, goes to
- * `eventsFile` (`readReplayServiceEvidence` reads it).
- */
-export function replayAnswersRead(
-	setup: { sessionId: string; at: number; answers: readonly unknown[] },
-	since: string | null,
-	eventsFile: string,
-): { session_id: string; since: string | null; total: number; items: readonly unknown[] } {
-	const invented = {
-		kind: "message",
-		relation: "sent_you_a_message",
-		id: "replay-targeted-message",
-		at: new Date(setup.at - 300_000).toISOString(),
-		author: { kind: "user", id: "replay-harness" },
-		text: "Synthetic targeted replay message.",
-		owner: null,
-		ref: null,
-		href: `/agents/${setup.sessionId}/live`,
-		targeted: true,
-	};
-	const items = [invented, ...setup.answers];
-	const recorded = items.slice(1);
-	const answers = {
-		count: recorded.length,
-		sha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(recorded)).digest("hex"),
-	};
-	fs.appendFileSync(eventsFile, `${JSON.stringify({ service: "dispatch", answers })}\n`);
-	return { session_id: setup.sessionId, since, total: items.length, items };
-}
-
-/**
  * A proxy that answers each connection's first bytes with 403. Each refusal goes to `eventsFile` by the digest and
  * length of those bytes (`readReplayServiceEvidence` reads it).
  */
@@ -220,18 +169,19 @@ export function startRefusingProxy(eventsFile: string): { port: number; stop(): 
 	return { port: listener.port, stop: () => listener.stop(true) };
 }
 
-/** What a way's services recorded in `file` (`ReplayServices.serviceEventsFile`); null where it cannot be read whole. */
+/**
+ * What a way's services recorded in `file` (`ReplayServices.serviceEventsFile`), read once their host exited: every
+ * line must end and parse. Null where the file cannot be read whole, so a receipt the read cannot take fails the way.
+ */
 export function readReplayServiceEvidence(runDir: string, file: string): ReplayServiceEvidence | null {
 	try {
-		const evidence: ReplayServiceEvidence = { proxyRefusals: [], answers: [] };
-		for (const line of fs.readFileSync(confined(runDir, file), "utf8").split("\n")) {
+		const evidence: ReplayServiceEvidence = { proxyRefusals: [] };
+		const text = fs.readFileSync(confined(runDir, file), "utf8");
+		if (text && !text.endsWith("\n")) return null;
+		for (const line of text.split("\n")) {
 			if (!line) continue;
-			const record = JSON.parse(line) as {
-				refusal?: ReplayServiceEvidence["proxyRefusals"][number];
-				answers?: ReplayServiceEvidence["answers"][number];
-			};
+			const record = JSON.parse(line) as { refusal?: ReplayServiceEvidence["proxyRefusals"][number] };
 			if (record.refusal) evidence.proxyRefusals.push(record.refusal);
-			if (record.answers) evidence.answers.push(record.answers);
 		}
 		return evidence;
 	} catch {
@@ -401,7 +351,8 @@ async function waitFile(file: string, child: Subprocess): Promise<void> {
 
 /**
  * One way's service stack. Each way of a stop gets a fresh one, so the full way never meets the listener and
- * NATS state (session rows, role claims and their release) that the partial way left behind.
+ * NATS state (session rows, role claims and their release) that the partial way left behind. `stop` returns what the
+ * services recorded, read after the host exited: it writes a receipt for each request it handles until then.
  */
 export async function startReplayServices(options: {
 	runDir: string;
@@ -411,7 +362,7 @@ export async function startReplayServices(options: {
 	stop: ReplayStop;
 	way: ReplayWay;
 	postgres: { adminFile: string; data: string } | null;
-}): Promise<{ config: ReplayServices; file: string; stop(): Promise<void> }> {
+}): Promise<{ config: ReplayServices; file: string; stop(): Promise<ReplayServiceEvidence | null> }> {
 	const root = confined(options.runDir, path.join(options.runDir, `services-${options.stop.k}-${options.way}`));
 	fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 	for (const name of ["natsd", "fixturebuckets", "listener"]) {
@@ -420,12 +371,12 @@ export async function startReplayServices(options: {
 	const packageRoot = path.resolve(options.legionRoot, "packages");
 	const stackHelper = path.join(packageRoot, "envoy-client/test/envoy-stack.ts");
 	const standinHelper = path.join(packageRoot, "pi-shared/test/omp-harness.ts");
+	const publishHelper = path.join(import.meta.dir, "publish.ts");
 	const natsModule = Bun.resolveSync("nats", path.join(packageRoot, "envoy-client"));
 	const resultFile = path.join(root, "addresses.json");
 	const failureFile = path.join(root, "services-failure.txt");
 	const source = path.join(root, "services-host.ts");
 	const setupFile = path.join(root, "setup.json");
-	const answers = recordedAnswers(options.manifest.work.path, options.stop.answersLine);
 	const setup = {
 		root,
 		resultFile,
@@ -433,7 +384,6 @@ export async function startReplayServices(options: {
 		sessionId: options.manifest.sessionId,
 		role: options.stop.role,
 		at: options.stop.resumeAt,
-		answers,
 		packageRoot,
 		// The listener draws its stream's identity at random when it creates ENVOY_NOTIFICATIONS, and each way gets a
 		// fresh stack, so the identity the session's consumer state records is fixed by the stop instead.
@@ -449,7 +399,8 @@ export async function startReplayServices(options: {
 		`import { startEnvoyStack } from ${JSON.stringify(stackHelper)};
 import { serveStandin } from ${JSON.stringify(standinHelper)};
 import { connect } from ${JSON.stringify(natsModule)};
-import { replayAnswersRead, startRefusingProxy } from ${JSON.stringify(import.meta.path)};
+import { startRefusingProxy } from ${JSON.stringify(import.meta.path)};
+import { publishReplayFile } from ${JSON.stringify(publishHelper)};
 import * as fs from "node:fs";
 import * as path from "node:path";
 const setup = await Bun.file(${JSON.stringify(setupFile)}).json();
@@ -466,13 +417,10 @@ await onStream(async jsm=>{const {config}=await jsm.streams.info("ENVOY_NOTIFICA
 if(await streamId()!==setup.streamId){ fs.writeFileSync(setup.failureFile,"replay-envoy-stream-id-replaced",{mode:0o600}); for(const close of cleanup.reverse()) await close(); process.exit(1); }
 const bootTokenFile=path.join(setup.root,"boot-token"); await Bun.write(bootTokenFile,"replay-boot"); fs.chmodSync(bootTokenFile,0o600);
 const dispatch=serveStandin(cleanup,(url,body,request)=>{ receipt("dispatch",url.pathname,body);
- if(request.method==="GET" && /^\\/api\\/v1\\/agents\\/[^/]+\\/answers$/.test(url.pathname)) {
- return Response.json(replayAnswersRead(setup,url.searchParams.get("since"),events)); }
  if(request.method==="GET" && url.pathname==="/api/v1/asks/open") return Response.json({session_id:"",as_of:new Date(setup.at).toISOString(),opened_since:false,count:0,waiting_on_human:0,waiting_on_agent:0,asks:[]});
  return Response.json({error:"unregistered-fixture-route"},{status:404}); });
 const registered=await Bun.file(path.join(setup.packageRoot,"contracts/fixtures/daemon-api/register.json")).json();
 const record=await Bun.file(path.join(setup.packageRoot,"contracts/fixtures/daemon-api/issue-record.json")).json();
-const controllerRecord=await Bun.file(path.join(setup.packageRoot,"contracts/fixtures/daemon-api/controller-record.json")).json().catch(()=>null);
 let contract=0;
 const daemon=serveStandin(cleanup,(url,body,request)=>{ receipt("daemon",url.pathname,body);
  const stated=Number(request.headers.get("Legion-Plugin-Contract")); if(Number.isInteger(stated)&&stated>0) contract=stated;
@@ -482,11 +430,10 @@ const daemon=serveStandin(cleanup,(url,body,request)=>{ receipt("daemon",url.pat
  if(request.method==="POST" && url.pathname==="/legion/v1/claims/owed") return Response.json({owes:false,work:""});
  if(request.method==="POST" && url.pathname==="/legion/v1/claims/turn-outcome") return Response.json({refusedRun:0,failed:false});
  if(request.method==="GET" && /^\\/legion\\/v1\\/issues\\/[^/]+\\/record$/.test(url.pathname)) return Response.json({...record,key:setup.role.issue,tree:setup.role.tree,phase:"accepting"});
- if(setup.role.controller && request.method==="GET" && url.pathname==="/legion/v1/controller/record" && controllerRecord) return Response.json(controllerRecord);
  return Response.json({error:"unregistered-fixture-route"},{status:404}); },{responseHeaders:()=>({"Legion-Daemon-Contract":String(contract)})});
 const refusing=startRefusingProxy(events); cleanup.push(async()=>refusing.stop());
 const envoyConfigFile=path.join(setup.root,"envoy.json"); await Bun.write(envoyConfigFile,JSON.stringify({dispatch:{enabled:true,serverUrl:dispatch.base,token:"replay-dispatch"},envoy:{enabled:true,url:stack.envoyUrl,natsUrls:[stack.natsUrl],inbound:"nats",natsAuth:"none"}}));
-await Bun.write(setup.resultFile,JSON.stringify({version:1,listener:stack.envoyUrl,nats:stack.natsUrl,dispatch:dispatch.base,daemon:daemon.base,refusingProxy:"http://127.0.0.1:"+refusing.port,bootTokenFile,envoyConfigFile,generation:1,legionRoot:path.dirname(setup.packageRoot),postgresAdminFile:null,postgresData:null,serviceEventsFile:events}));
+publishReplayFile(setup.resultFile,JSON.stringify({version:1,listener:stack.envoyUrl,nats:stack.natsUrl,dispatch:dispatch.base,daemon:daemon.base,refusingProxy:"http://127.0.0.1:"+refusing.port,bootTokenFile,envoyConfigFile,generation:1,legionRoot:path.dirname(setup.packageRoot),postgresAdminFile:null,postgresData:null,serviceEventsFile:events}));
 let stopping=false; const stop=async check=>{if(stopping)return;stopping=true;
  if(check){ const id=await streamId().catch(()=>null); if(id!==setup.streamId) fs.writeFileSync(setup.failureFile,id===null?"replay-envoy-stream-id-unread":"replay-envoy-stream-id-replaced",{mode:0o600}); }
  for(const close of cleanup.reverse())await close();process.exit(0);}; process.on("SIGTERM",()=>void stop(true));
@@ -522,6 +469,7 @@ setInterval(()=>{if(stack.exited())void stop(false);},1000);
 				child.kill("SIGTERM");
 				await child.exited;
 				if (fs.existsSync(failureFile)) throw new Error(fs.readFileSync(failureFile, "utf8"));
+				return readReplayServiceEvidence(options.runDir, config.serviceEventsFile);
 			},
 		};
 	} catch {

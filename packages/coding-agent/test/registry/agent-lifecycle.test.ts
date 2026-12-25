@@ -869,6 +869,41 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("Race-ParkOnce")?.session).toBeNull();
 	});
 
+	it("an explicit park that joins an idle-TTL park parks the agent although a turn took the session during the owed write", async () => {
+		// If this regresses, the explicit park returns as the idle TTL's park backs off for the turn: the agent the
+		// caller asked to park stays live.
+		vi.useFakeTimers();
+		const write = deferred();
+		let owedWrites = 0;
+		let ircWakesPending = false;
+		const stub = makeSessionStub();
+		const session = Object.assign(stub.session, {
+			writeOwedTranscript: async () => {
+				owedWrites++;
+				await write.promise;
+			},
+		});
+		Object.defineProperty(session, "ircWakesPending", { get: () => ircWakesPending });
+		registerIdleSub("Park-ExplicitJoin", session);
+		lifecycle.adopt("Park-ExplicitJoin", { idleTtlMs: TTL });
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		const parking = lifecycle.park("Park-ExplicitJoin");
+		registry.setStatus("Park-ExplicitJoin", "running");
+		ircWakesPending = true;
+		write.resolve();
+		await parking;
+
+		const ref = registry.get("Park-ExplicitJoin");
+		expect({ status: ref?.status, session: ref?.session, disposeCalls: stub.disposeCalls(), owedWrites }).toEqual({
+			status: "parked",
+			session: null,
+			disposeCalls: 1,
+			owedWrites: 1,
+		});
+	});
+
 	it("dispose failure still leaves the agent parked and detached", async () => {
 		const stub = makeSessionStub(async () => {
 			throw new Error("dispose blew up");
@@ -1515,6 +1550,17 @@ describe("AgentLifecycleManager", () => {
 		return Promise.race([manager.ensureLive(id), Bun.sleep(500).then(() => "still waiting" as const)]);
 	}
 
+	/**
+	 * How a park of `id` came out within a short wait: `"parked"`, or `"still waiting"`. The wait is real time, well
+	 * under the runner's timeout: a park that joins a thread that never ends waits on the product's own 60 s bound.
+	 */
+	function parkSoon(manager: AgentLifecycleManager, id: string): Promise<"parked" | "still waiting"> {
+		return Promise.race([
+			manager.park(id).then(() => "parked" as const),
+			Bun.sleep(500).then(() => "still waiting" as const),
+		]);
+	}
+
 	it("parks and revives a later agent of an id on another transcript without waiting for the earlier one's stopped thread", async () => {
 		using tempDir = TempDir.createSync("@omp-lifecycle-later-");
 		const manager = new AgentLifecycleManager(registry);
@@ -1526,8 +1572,8 @@ describe("AgentLifecycleManager", () => {
 		const later = registerIdleSub("Later-Sub", live.session, laterFile);
 		manager.adopt("Later-Sub", { idleTtlMs: 0, revive: async () => revived.session }, later);
 
-		await manager.park("Later-Sub");
-		const parked = { status: later.status, parkError: later.parkError, disposed: live.disposeCalls() };
+		const parking = await parkSoon(manager, "Later-Sub");
+		const parked = { parking, status: later.status, parkError: later.parkError, disposed: live.disposeCalls() };
 		const session = await reviveSoon(manager, "Later-Sub");
 
 		expect({
@@ -1535,7 +1581,7 @@ describe("AgentLifecycleManager", () => {
 			revived: session === revived.session,
 			earlierHeld: manager.isParking("Later-Sub", earlier),
 		}).toEqual({
-			parked: { status: "parked", parkError: undefined, disposed: 1 },
+			parked: { parking: "parked", status: "parked", parkError: undefined, disposed: 1 },
 			revived: true,
 			earlierHeld: true,
 		});

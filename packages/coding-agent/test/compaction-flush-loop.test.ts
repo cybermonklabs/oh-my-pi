@@ -1,7 +1,12 @@
 import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { conversationPosition } from "@oh-my-pi/pi-coding-agent/modes/utils/conversation-position";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { deterministic, generateEveryKindSession } from "./session/resume-tail-fixture";
 
 beforeAll(() => {
 	initTheme();
@@ -178,7 +183,7 @@ describe("flushCompactionQueue after a queued compaction", () => {
 			yieldCompaction: undefined,
 			// Set by the queued pass when it took over from the request.
 			compactionQueueOrigin: { sessionId: "s1", leafId: "e1" },
-			sessionManager: { getSessionId: () => "s1", getBranch: () => branch },
+			sessionManager: { getSessionId: () => "s1", getLoadedBranch: () => branch, isHistoryLoaded: () => true },
 			restoreCompactionQueueToEditor,
 		});
 		return { ctx, prompt, restoreCompactionQueueToEditor };
@@ -203,4 +208,41 @@ describe("flushCompactionQueue after a queued compaction", () => {
 		expect(prompt).toHaveBeenCalledTimes(1);
 		expect(ctx.compactionQueueOrigin).toBeUndefined();
 	});
+
+	test("delivers them on a session opened from its newest compaction, reading older entries only for an origin before the cut", async () => {
+		using dir = TempDir.createSync("@omp-flush-partial-");
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path());
+		undo();
+		const partial = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			// Queued at the leaf, which the entries held hold.
+			const atLeaf = heldBehindQueuedCompaction([]);
+			Object.assign(atLeaf.ctx, { sessionManager: partial, compactionQueueOrigin: conversationPosition(partial) });
+
+			await new UiHelpers(atLeaf.ctx).flushCompactionQueue({ willRetry: false });
+
+			expect(atLeaf.restoreCompactionQueueToEditor).not.toHaveBeenCalled();
+			expect(atLeaf.prompt).toHaveBeenCalledTimes(1);
+			expect(partial.isHistoryLoaded()).toBe(false);
+
+			// Queued at a request before the cut, on the branch.
+			const beforeCut = heldBehindQueuedCompaction([]);
+			Object.assign(beforeCut.ctx, {
+				sessionManager: partial,
+				compactionQueueOrigin: { sessionId: partial.getSessionId(), leafId: fixture.olderRequest },
+			});
+
+			await new UiHelpers(beforeCut.ctx).flushCompactionQueue({ willRetry: false });
+
+			expect(beforeCut.restoreCompactionQueueToEditor).not.toHaveBeenCalled();
+			expect(beforeCut.prompt).toHaveBeenCalledTimes(1);
+			expect(beforeCut.ctx.compactionQueueOrigin).toBeUndefined();
+			expect(partial.isHistoryLoaded()).toBe(true);
+		} finally {
+			await partial.close();
+		}
+	}, 120_000);
 });

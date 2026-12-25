@@ -18,8 +18,13 @@ import { systemPromptDigest } from "@oh-my-pi/pi-coding-agent/session/append-onl
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
-import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import type { CompactionEntry, FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { RESUME_RECORD_MAX_BYTES, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import type {
+	CompactionEntry,
+	FileEntry,
+	ResumeLeftOut,
+	ResumeRecord,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager, WRITE_CONFLICT_READ } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	decodeReducerState,
@@ -37,7 +42,7 @@ import { cfgProvidersCacheRetention } from "@oh-my-pi/pi-coding-agent/session/se
 import { storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { answer, withoutCacheControl } from "../helpers/anthropic-gateway";
 import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
-import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, stringifyDeepJson, TempDir } from "@oh-my-pi/pi-utils";
 import { plainYml, YML_MARKER } from "../helpers/masker-sources";
 import {
 	installMemoryTranscript,
@@ -57,6 +62,7 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
+import { PLUGIN_REDUCERS } from "./resume-replay/plugin-size-fixture";
 
 const SECRET = "synthetic-store-mask-stable-394721";
 const JOINED = "synthetic-store-mask-later-583902";
@@ -64,9 +70,8 @@ const QUOTED = 'synthetic-"quoted"-answer-491723';
 const ROTATED = "synthetic-unused-rotated-value-897013";
 const GLOBAL_YML_MARKER = "[REDACTED:secrets.yml:global#1]";
 const EQUAL_LENGTH_SECRET = "synthetic-equal-len-value-31chr";
-const REGEX_RULES = "- type: regex\n  content: '[0-9a-f]{16,}'\n- type: regex\n  content: '[A-Za-z0-9+/]{48,}={0,2}'\n";
-const ANSWERS_MARKER =
-	"[Dispatch: what people wrote to this session in the last 72 hours, newest first, word for word. Reference, not a new request.]";
+const HEX_RULE = "- type: regex\n  content: '[0-9a-f]{16,}'\n";
+const REGEX_RULES = `${HEX_RULE}- type: regex\n  content: '[A-Za-z0-9+/]{48,}={0,2}'\n`;
 const pluginPathsProvided = Boolean(process.env.OMP_TEST_RESUME_EXTENSIONS?.trim());
 const requirePluginReducers = process.env.OMP_TEST_STORE_MASK_REQUIRE_PLUGIN_REDUCERS === "1";
 const initialOmissions = { ...SessionManager.storeMaskRecordOmissions };
@@ -230,7 +235,7 @@ async function answers(manager: SessionManager, digest?: string) {
 		usage: manager.getUsageStatistics(),
 		todo: manager.readReducer(todoReducer, undefined),
 		...(digest && { prompt: await readStoredPrompt(manager, digest) }),
-		window: await readMemoryTranscript(manager, { recallTurns: 3 }),
+		window: await readMemoryTranscript(manager, { recallTurns: 3 }, undefined, "caller"),
 	};
 }
 
@@ -781,7 +786,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				]);
 				await opened.session.prompt("the first request after a masked rewrite");
 				expect(opened.requests.length).toBeGreaterThan(0);
-				noRaw(await readMemoryTranscript(opened.manager, { recallTurns: 3 }));
+				noRaw(await readMemoryTranscript(opened.manager, { recallTurns: 3 }, undefined, "caller"));
 				expect(opened.manager.isHistoryLoaded()).toBe(false);
 			} finally {
 				await opened.close();
@@ -1014,7 +1019,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			expect(record(stored, data.compaction!).resume).toEqual(base);
 			await manager.close();
 			const reopened = await fullParity(store.target, store.storage, dir, configuration, true);
-			const memory = await readMemoryTranscript(reopened, { scope: JOINED });
+			const memory = await readMemoryTranscript(reopened, { scope: JOINED }, undefined, "caller");
 			expect(memory.newestPending).toBe(pending);
 			expect(memory.unfinished?.data.scopeCodes).toEqual(toCodes(JOINED));
 			expect(memory.unfinishedRetain?.transcript).toBe(transcript);
@@ -1092,8 +1097,10 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 						extra: plugins
 							? manager => {
 									// Real entry formats from the plugins' producers/tests. Their actual registered reducers build
-									// these states; no reducer object, bound result or encoded state is substituted.
-									for (let index = 0; index < 270; index++) {
+									// these states; no reducer object, bound result or encoded state is substituted. Card times
+									// keep 1,536 rows: the events past them leave into a slice whose filter is base64 text the
+									// regex rules match.
+									for (let index = 0; index < 1_600; index++) {
 										manager.appendCustomEntry("envoy-card-delivered", {
 											event_id: `old-delivery-${index}`,
 											at: Date.now() - 4 * 24 * 60 * 60_000,
@@ -1122,21 +1129,19 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					])
 						expect(Object.hasOwn(base.reducers.states, id)).toBe(true);
 					if (plugins) {
-						const registered = sessionReducerIdentities().map(item => item.id);
-						for (const id of [
-							"pi-envoy.card-times",
-							"pi-envoy.answers",
-							"pi-legion.phase-stall",
-							"pi-legion.workspace-notices",
-						]) {
-							expect(
-								registered,
-								"OMP_TEST_RESUME_EXTENSIONS must load the real pi-envoy/pi-legion modules",
-							).toContain(id);
-							expect(Object.hasOwn(base.reducers.states, id)).toBe(true);
-						}
+						const registered = sessionReducerIdentities()
+							.map(item => item.id)
+							.filter(id => id.startsWith("pi-envoy.") || id.startsWith("pi-legion."));
+						expect(
+							registered.toSorted(),
+							"OMP_TEST_RESUME_EXTENSIONS must load the real pi-envoy/pi-legion modules",
+						).toEqual(PLUGIN_REDUCERS.toSorted());
+						for (const id of PLUGIN_REDUCERS) expect(Object.hasOwn(base.reducers.states, id)).toBe(true);
 						const cards = decodeReducerState(base.reducers, "pi-envoy.card-times");
-						expect(isRecord(cards) && typeof cards.dropped === "string" && cards.dropped.length > 0).toBe(true);
+						const slices = isRecord(cards) && Array.isArray(cards.slices) ? cards.slices : [];
+						expect(
+							slices.some(slice => Array.isArray(slice) && /[A-Za-z0-9+/]{48,}/.test(String(slice[2]))),
+						).toBe(true);
 						const notices = decodeReducerState(base.reducers, "pi-legion.workspace-notices");
 						expect(isRecord(notices) && notices.ids).toEqual(["workspace-notice-1"]);
 					}
@@ -1163,77 +1168,44 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 
 		for (const nested of [false, true]) {
 			it.skipIf(!pluginPathsProvided && !requirePluginReducers)(
-				`check 4 finds a later-joined quote-bearing literal in a real answers word containing ${nested ? "JSON text" : "plain text"}`,
+				`check 4 finds a later-joined quote-bearing literal in a real phase-stall message containing ${nested ? "JSON text" : "plain text"}`,
 				async () => {
 					const dir = directory();
 					const configuration = await settings(dir);
+					// Plain text holds the literal as it is; JSON text holds it only JSON-escaped.
 					const text = nested ? JSON.stringify({ token: QUOTED }) : QUOTED;
 					const data = await seed(dir, configuration, {
 						extra: manager =>
-							manager.appendCustomEntry("envoy-answers-sent", {
-								after: "user@0",
-								blocks: [ANSWERS_MARKER],
-								words: [
-									JSON.stringify([
-										"message",
-										"answer-1",
-										"person",
-										new Date(Date.now()).toISOString(),
-										null,
-										null,
-										null,
-										text,
-										"own",
-									]),
-								],
+							manager.appendCustomEntry("legion-phase-stall", {
+								state: "active",
+								count: 2,
+								reported: true,
+								reportKey: "quoted-report",
+								lastMessage: text,
 							}),
 					});
 					const base = record(new TextDecoder().decode(data.bytes), data.compaction!).resume!;
 					expect(
-						Object.hasOwn(base.reducers.states, "pi-envoy.answers"),
-						"OMP_TEST_RESUME_EXTENSIONS must load the real pi-envoy reducer",
+						Object.hasOwn(base.reducers.states, "pi-legion.phase-stall"),
+						"OMP_TEST_RESUME_EXTENSIONS must load the real pi-legion reducer",
 					).toBe(true);
 					expect(
 						base.carried.some(
-							item => item.entry.type === "custom" && item.entry.customType === "envoy-answers-sent",
+							item => item.entry.type === "custom" && item.entry.customType === "legion-phase-stall",
 						),
 					).toBe(false);
-					const state = decodeReducerState(base.reducers, "pi-envoy.answers");
-					if (!isRecord(state) || !Array.isArray(state.records) || !isRecord(state.records[0])) {
-						throw new Error("Expected the actual answers reducer to retain the word");
-					}
-					expect(state.records[0].words).toEqual([
-						JSON.stringify([
-							"message",
-							"answer-1",
-							"person",
-							new Date(Date.now()).toISOString(),
-							null,
-							null,
-							null,
-							text,
-							"own",
-						]),
-					]);
+					const state = decodeReducerState(base.reducers, "pi-legion.phase-stall");
+					expect(isRecord(state) && isRecord(state.record) && state.record.lastMessage).toBe(text);
 					const store = await seededStore(kind.kind, kind.url, data.bytes);
 					await joinMask(dir, QUOTED);
 					const manager = await openManager(store.target, store.storage, dir, configuration);
 					expect(manager.isHistoryLoaded()).toBe(false);
-					const reason = nested ? "encoded-state-literal" : "base-state-literal";
-					const before = nested
-						? SessionManager.storeMaskRecordOmissions[reason]
-						: SessionManager.storeMaskRecordOmissions["base-state-literal"] +
-							SessionManager.storeMaskRecordOmissions["encoded-state-literal"];
-					const kept = manager.appendMessage(user("kept after the answers word"));
-					const id = manager.appendCompaction("answers-word summary", undefined, kept, 100);
+					const before = SessionManager.storeMaskRecordOmissions["base-state-literal"];
+					const kept = manager.appendMessage(user("kept after the phase-stall message"));
+					const id = manager.appendCompaction("phase-stall summary", undefined, kept, 100);
 					await manager.flush();
 					expect(record((await store.storage.readText(store.target))!, id).resume).toBeUndefined();
-					const after = nested
-						? SessionManager.storeMaskRecordOmissions[reason]
-						: SessionManager.storeMaskRecordOmissions["base-state-literal"] +
-							SessionManager.storeMaskRecordOmissions["encoded-state-literal"];
-					// Either path still rejects plain text when the other path is disabled by a single control.
-					expect(after).toBe(before + 1);
+					expect(SessionManager.storeMaskRecordOmissions["base-state-literal"]).toBe(before + 1);
 					await manager.close();
 					await fullParity(store.target, store.storage, dir, configuration, true);
 				},
@@ -2554,6 +2526,236 @@ describe("file: restored entries without a write epoch", () => {
 		});
 		expect(restored?.type === "custom_message" ? restored.content : undefined).toBe("elided custom message");
 	}, 120_000);
+});
+
+describe("a record past the size cap without its id set", () => {
+	type FirstWrite = "an atomic batch's whole write" | "an append that heals failed appends";
+	const THROWING_RULE = "test.store-mask.throwing-rule";
+	let carryRuleThrows = false;
+	registerCarryRule(THROWING_RULE, {
+		rule: "all",
+		accepts: () => {
+			if (carryRuleThrows) throw new Error("synthetic carry rule failure");
+			return true;
+		},
+	});
+	const bytes = (value: unknown) => Buffer.byteLength(stringifyDeepJson(value) ?? "", "utf8");
+
+	/**
+	 * A session whose compaction builds its record before the entries it follows have a stored line, so that `write`,
+	 * which first stores them, seals the record's memory ranges and makes the record larger. The record carries an entry
+	 * of `carriedType` with `carriedBytes` of text; `beforeWrite` runs once the compaction is built.
+	 */
+	async function firstWrite(
+		dir: TempDir,
+		configuration: Settings,
+		write: FirstWrite,
+		carriedType: string,
+		carriedBytes: number,
+		beforeWrite?: () => void,
+	) {
+		const storage = new RewriteRefusingStorage();
+		const manager = SessionManager.create(dir.path(), dir.join(`sessions-${carriedBytes}`), storage, {
+			suppressBreadcrumb: true,
+		});
+		bind(manager, dir, configuration);
+		cleanup.push(() => manager.close());
+		manager.appendModelChange("anthropic/claude-sonnet-4-6");
+		await manager.ensureOnDisk();
+		const rewrites = storage.fullRewrites;
+		let kept = "";
+		let built: { id: string; resume?: ResumeRecord; resumeLeftOut?: ResumeLeftOut } | undefined;
+		const append = () => {
+			manager.appendCustomEntry(carriedType, { text: "y".repeat(carriedBytes) });
+			for (let turn = 1; turn <= 20; turn++) {
+				kept = manager.appendMessage(user(`question ${turn}`));
+				manager.appendMessage(assistant(`answer ${turn}`, "anthropic", "claude-sonnet-4-6"));
+			}
+			const id = manager.appendCompaction("summary", undefined, kept, 100);
+			const { resume, resumeLeftOut } = manager.getEntry(id) as CompactionEntry;
+			built = { id, resume, resumeLeftOut };
+			beforeWrite?.();
+		};
+		if (write === "an atomic batch's whole write") {
+			await manager.appendEntriesAtomically(append);
+		} else {
+			const failing = vi.spyOn(fs, "writeSync").mockImplementation(() => {
+				throw Object.assign(new Error("ENOSPC: synthetic append failure"), { code: "ENOSPC" });
+			});
+			try {
+				append();
+			} finally {
+				failing.mockRestore();
+			}
+			await manager.flush();
+		}
+		expect(storage.fullRewrites - rewrites).toBe(write === "an atomic batch's whole write" ? 1 : 0);
+		const { ids: _ids, ...withoutIds } = built!.resume!;
+		return {
+			manager,
+			kept,
+			built: built!,
+			builtBytes: bytes(withoutIds),
+			stored: (await storage.readText(manager.getSessionFile()!))!,
+		};
+	}
+
+	/**
+	 * The text of a carried entry of `carriedType` that leaves its compaction's record built within its size cap by half
+	 * the bytes `write`'s sealing adds to it, measured on a session whose carried entry is short: the carried copy adds
+	 * its text to the record byte for byte.
+	 */
+	async function pastCapOnceSealed(dir: TempDir, configuration: Settings, write: FirstWrite, carriedType: string) {
+		const probe = await firstWrite(dir, configuration, write, carriedType, 16);
+		const { ids: _ids, ...sealed } = record(probe.stored, probe.built.id).resume!;
+		const growth = bytes(sealed) - probe.builtBytes;
+		expect(growth).toBeGreaterThan(0);
+		await probe.manager.close();
+		return 16 + RESUME_RECORD_MAX_BYTES - probe.builtBytes - Math.floor(growth / 2);
+	}
+
+	// Prevents a compaction whose record the writer's sealing pushes past its size cap from being written with neither
+	// its record nor the mark that keeps a later compaction from building one.
+	for (const write of ["an atomic batch's whole write", "an append that heals failed appends"] as const) {
+		it(`${write} marks the compaction left out for its states, and the next compaction copies the mark`, async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			await declareResumeExtensions(dir.path());
+			logs();
+			const carriedBytes = await pastCapOnceSealed(dir, configuration, write, CARRIED);
+			const target = await firstWrite(dir, configuration, write, CARRIED, carriedBytes);
+			expect(target.built.resume).toBeDefined();
+			expect(target.built.resumeLeftOut).toBeUndefined();
+			expect(target.builtBytes).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
+
+			const line = record(target.stored, target.built.id);
+			expect(line.resume).toBeUndefined();
+			expect(line.resumeLeftOut).toMatchObject({
+				reason: "size",
+				cause: "states",
+				sessionId: target.manager.getSessionId(),
+				compactionId: target.built.id,
+			});
+			const held = target.manager.getEntry(target.built.id) as CompactionEntry;
+			expect({ resume: held.resume, resumeLeftOut: held.resumeLeftOut }).toEqual({
+				resume: undefined,
+				resumeLeftOut: line.resumeLeftOut,
+			});
+			const next = target.manager.getEntry(
+				target.manager.appendCompaction("next summary", undefined, target.kept, 100),
+			) as CompactionEntry;
+			expect({ resume: next.resume, resumeLeftOut: next.resumeLeftOut }).toEqual({
+				resume: undefined,
+				resumeLeftOut: line.resumeLeftOut,
+			});
+		}, 120_000);
+	}
+
+	// Prevents a carry rule that throws while the writer finds when a record past its cap could fit from failing the write.
+	it("a carry rule that throws while the mark is made leaves the record out unmarked, and the write lands", async () => {
+		const dir = directory();
+		const configuration = await settings(dir);
+		await declareResumeExtensions(dir.path());
+		const [warn] = logs();
+		const write = "an atomic batch's whole write";
+		const carriedBytes = await pastCapOnceSealed(dir, configuration, write, THROWING_RULE);
+		const target = await firstWrite(dir, configuration, write, THROWING_RULE, carriedBytes, () => {
+			carryRuleThrows = true;
+		}).finally(() => {
+			carryRuleThrows = false;
+		});
+		expect(target.built.resume).toBeDefined();
+		const line = record(target.stored, target.built.id);
+		const held = target.manager.getEntry(target.built.id) as CompactionEntry;
+		expect([line, held].map(entry => ({ resume: entry.resume, resumeLeftOut: entry.resumeLeftOut }))).toEqual([
+			{ resume: undefined, resumeLeftOut: undefined },
+			{ resume: undefined, resumeLeftOut: undefined },
+		]);
+		expect(
+			warn!.mock.calls.some(([message]) => String(message).includes(`the carry rule of "${THROWING_RULE}" threw`)),
+		).toBe(true);
+	}, 120_000);
+
+	// Prevents the build from leaving out a record whose frame takes it past its cap without the mark of its states and
+	// the bytes the build read, which hold the mark until the session has grown by them.
+	it("a build marks the compaction left out for its states with the bytes it read, and the next compaction copies the mark", () => {
+		const session = (carriedBytes: number) => {
+			const manager = SessionManager.inMemory();
+			manager.appendCustomEntry(CARRIED, { text: "y".repeat(carriedBytes) });
+			const kept = manager.appendMessage(user("kept"));
+			const id = manager.appendCompaction("summary", undefined, kept, 1);
+			return { manager, kept, compaction: manager.getEntry(id) as CompactionEntry };
+		};
+		const probe = session(16);
+		const { ids: _ids, ...withoutIds } = probe.compaction.resume!;
+		// Past the cap by fewer bytes than the record's frame, which the build's budget for its copies and states leaves out.
+		const target = session(16 + RESUME_RECORD_MAX_BYTES - bytes(withoutIds) + 64);
+		expect(target.compaction.resume).toBeUndefined();
+		expect(target.compaction.resumeLeftOut).toMatchObject({
+			reason: "size",
+			cause: "states",
+			sessionId: target.manager.getSessionId(),
+			compactionId: target.compaction.id,
+		});
+		expect(target.compaction.resumeLeftOut!.readBytes).toBeGreaterThan(0);
+		const next = target.manager.getEntry(
+			target.manager.appendCompaction("next summary", undefined, target.kept, 1),
+		) as CompactionEntry;
+		expect({ resume: next.resume, resumeLeftOut: next.resumeLeftOut }).toEqual({
+			resume: undefined,
+			resumeLeftOut: target.compaction.resumeLeftOut,
+		});
+	});
+
+	// Prevents a regex mask rule from changing a size mark's digests in its stored line: once the session is reopened
+	// from its file, a later compaction reads that mark as one built under other reducers and builds its record again.
+	for (const markedBy of ["the writer", "the build"] as const) {
+		it(`a regex rule leaves the mark ${markedBy} made in the stored line as the entry holds it, and a reopened session copies it`, async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			await Bun.write(dir.join("secrets.yml"), `${plainYml(SECRET)}\n${HEX_RULE}`);
+			await declareResumeExtensions(dir.path());
+			logs();
+			let marked: { manager: SessionManager; id: string; kept: string };
+			if (markedBy === "the writer") {
+				const write = "an atomic batch's whole write";
+				const carriedBytes = await pastCapOnceSealed(dir, configuration, write, CARRIED);
+				const target = await firstWrite(dir, configuration, write, CARRIED, carriedBytes);
+				expect(target.built.resumeLeftOut).toBeUndefined();
+				marked = { manager: target.manager, id: target.built.id, kept: target.kept };
+			} else {
+				const manager = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				bind(manager, dir, configuration);
+				cleanup.push(() => manager.close());
+				manager.appendModelChange("anthropic/claude-sonnet-4-6");
+				await manager.ensureOnDisk();
+				manager.appendCustomEntry(CARRIED, { text: "y".repeat(RESUME_RECORD_MAX_BYTES) });
+				const kept = manager.appendMessage(user("kept"));
+				const id = manager.appendCompaction("summary", undefined, kept, 100);
+				expect((manager.getEntry(id) as CompactionEntry).resumeLeftOut).toBeDefined();
+				await manager.flush();
+				marked = { manager, id, kept };
+			}
+			const { manager, id, kept } = marked;
+			const mark = (manager.getEntry(id) as CompactionEntry).resumeLeftOut!;
+			expect(mark.reducers).toMatch(/^[0-9a-f]{16,}$/);
+			const file = manager.getSessionFile()!;
+			const storage = new FileSessionStorage();
+			expect(record((await storage.readText(file))!, id).resumeLeftOut).toEqual(mark);
+			await manager.close();
+			const reopened = await openManager(file, storage, dir, configuration);
+			expect((reopened.getEntry(id) as CompactionEntry).resumeLeftOut).toEqual(mark);
+			const next = reopened.getEntry(
+				reopened.appendCompaction("next summary", undefined, kept, 100),
+			) as CompactionEntry;
+			expect({ resume: next.resume, resumeLeftOut: next.resumeLeftOut }).toEqual({
+				resume: undefined,
+				resumeLeftOut: mark,
+			});
+		}, 120_000);
+	}
 });
 
 describe("file: superseded atomic rewrite", () => {

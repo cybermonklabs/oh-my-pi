@@ -317,6 +317,8 @@ interface ParkInFlight {
 	cancelled: boolean;
 	/** True once the live session has been detached and status is parked. */
 	detached: boolean;
+	/** Started by the idle TTL and joined by no explicit park, so a turn that took the session meanwhile stops it. */
+	idleTtl?: boolean;
 	/** The stopped thread a {@link AgentLifecycleManager.parkUntil} waits on, as a failure names it. */
 	thread?: string;
 	/** The session id of the transcript that thread holds, the key its lease has ({@link AgentLifecycleManager.parkUntil}). */
@@ -693,10 +695,19 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * thread only within {@link threadEndTimeout}; one that outlasts that goes
 	 * on the agent's record.
 	 */
-	async park(id: string): Promise<void> {
+	park(id: string): Promise<void> {
+		return this.#park(id, false);
+	}
+
+	/** {@link park}; `idleTtl` for the park the idle TTL starts, which a turn that took the session meanwhile stops. */
+	async #park(id: string, idleTtl: boolean): Promise<void> {
 		const ref = this.#registry.get(id);
 		if (!ref) return;
-		if (this.#parks.has(ref)) {
+		const inFlight = this.#parks.get(ref);
+		if (inFlight) {
+			// An explicit park that joins a park the idle TTL started makes it explicit: it parks whatever turn took the
+			// session meanwhile.
+			if (!idleTtl) inFlight.idleTtl = false;
 			const late = await this.#waitParks(ref);
 			if (late) {
 				this.#registry.setParkError(id, late.message, ref);
@@ -732,6 +743,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			},
 			cancelled: false,
 			detached: false,
+			idleTtl,
 		};
 
 		park.promise = (async () => {
@@ -778,6 +790,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					if (cancelled) return;
 					const current = this.#registry.get(id);
 					if (current !== ref || current.session !== session || this.#adopted.get(id)?.ref !== ref) return;
+				}
+				// The idle TTL read the agent idle before the awaits above, a worker-homed agent from main's mirror,
+				// which shows a turn that took the session (its IRC wakes held, then `running`) only once the worker's
+				// word arrives. That turn keeps the session; the TTL tries again once the agent is idle.
+				if (park.idleTtl && (ref.status === "running" || session.ircWakesPending)) {
+					if (ref.status !== "running" && this.#adopted.get(id) === adopted) this.#armTimer(id, adopted);
+					return;
 				}
 				this.#registry.setParkError(id, undefined, ref);
 
@@ -1476,7 +1495,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				this.#armTimer(id, adopted);
 				return;
 			}
-			void this.park(id);
+			void this.#park(id, true);
 		}, adopted.idleTtlMs);
 		timer.unref?.();
 		adopted.timer = timer;

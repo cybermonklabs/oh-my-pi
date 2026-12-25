@@ -391,6 +391,7 @@ import type {
 	PromptOptions,
 	QueuedInputAdmission,
 	QueuedMessageTarget,
+	RecoveryWaiter,
 	ResetSessionContextResult,
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
@@ -631,6 +632,8 @@ import {
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
 	abortDetached,
+	type FenceAnswerOwner,
+	FenceWaiters,
 	type HistoryGuardRevokedError,
 	isHistoryGuardFailure,
 	type SessionHistoryNotLoadedError,
@@ -2083,6 +2086,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pendingAbortErrorId?: number;
 
 	#postPromptTasks = new Set<Promise<unknown>>();
+	/**
+	 * Callers waiting on a run's post-prompt recovery ({@link #waitForPostPromptRecovery}): turns in flight whose caller
+	 * waits for it, and calls of {@link waitForIdle} in progress. A post-turn compaction check answers its fences by it.
+	 */
+	readonly #recoveryWaiters = new FenceWaiters();
+	/**
+	 * The holds of {@link #recoveryWaiters} that end with the session's host ({@link endHostRecoveryWaits}): the prompts
+	 * into the session and the waits for idle and continues its host marks as its own.
+	 */
+	readonly #hostRecoveryWaits = new Set<() => void>();
+	#hostRecoveryWaitsEnded = false;
 	#postPromptTasksPromise: Promise<void> | undefined = undefined;
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
 	/**
@@ -2925,6 +2939,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		let turnError: unknown;
 		let prepared = false;
+		let endRecoveryWait: (() => void) | undefined;
 		// An abort ends the wake's waits and hooks at once, as it ends a prompt's setup, from here until its preparation
 		// ends.
 		const setupAbort = new AbortController();
@@ -3039,6 +3054,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// turn, where it would make that turn's end look as if it had a continuation of its own.
 			custody.handOff();
 			prompted = true;
+			endRecoveryWait = this.#recoveryWaiters.hold();
 			const run = this.agent.prompt(records);
 			dispatched();
 			await run;
@@ -3073,6 +3089,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (error) {
 				turnError ??= error;
 				logger.warn("IRC wake turn recovery failed", { error: String(error) });
+			} finally {
+				endRecoveryWait?.();
 			}
 			// The per-turn before_agent_start override lives only for this turn.
 			if (prepared) this.#tools.clearTurnSystemPromptOverride();
@@ -3854,6 +3872,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#usagePreflightReadyModel = undefined;
 		};
+		this.agent.beforeRunLoop = () => this.#flushBeforeAgentStartRecall();
 		// Past the point where a storage makes turns wait on its queued transcript appends, each model request
 		// waits until it admits more: a backend that falls behind slows the turn, and the loop's abort signal ends
 		// the wait.
@@ -4482,8 +4501,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hasPendingNextTurnMessages: () => this.#pendingNextTurnMessages.length > 0,
 			convertToLlmForSideRequest: messages => this.#convertToLlmForSideRequest(messages),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
+			// An advisor's promotion is its own overflow recovery: no caller awaits the read it makes.
 			resolveContextPromotionTarget: (model, contextWindow, signal) =>
-				this.#maintenance.resolveContextPromotionTarget(model, contextWindow, signal),
+				this.#maintenance.resolveContextPromotionTarget(model, contextWindow, "maintenance", signal),
 			resolveCompactionModelCandidates: (model, availableModels) =>
 				this.#maintenance.resolveCompactionModelCandidates(model, availableModels),
 			resolveRetryFallbackRole: (selector, model, roleHint) =>
@@ -4526,13 +4546,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
-			sideRouteServes: async (models, signal, tried, walk) =>
+			chooseSideRoute: (models, signal, tried, walk, owner) =>
+				this.#chooseSideRoute(models, signal, tried, walk, owner),
+			sideRouteServes: async (models, signal, tried, walk, owner) =>
 				(
-					await this.#recovery.chooseRoute(guard => ({
-						...this.#sideRouteRequest(guard, models, tried, walk),
-						signal,
-					}))
+					await this.#recovery.chooseRoute(
+						guard => ({
+							...this.#sideRouteRequest(guard, models, tried, walk),
+							signal,
+						}),
+						owner,
+					)
 				).kind === "model",
 			// Every model a run of this session may be served by: the chain-wide compaction reads it.
 			routeReaders: () => {
@@ -4609,8 +4633,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#tools.appendOnlyPrompt.hasReasoningBoundary(model))
 				);
 			},
-			buildVisibleCompactionContext: (includeUnpersisted = true) =>
-				this.#buildVisibleCompactionContext(includeUnpersisted ? this.agent.state.messages : []),
+			buildVisibleCompactionContext: (owner, includeUnpersisted = true) =>
+				this.#buildVisibleCompactionContext(includeUnpersisted ? this.agent.state.messages : [], owner),
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
 			appendEvalStateContext: () => this.#appendLiveEvalStateContext(),
@@ -4692,8 +4716,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
-			generateHandoffDocument: (customInstructions, options) =>
-				this.#handoff.generateDocument(customInstructions, options),
+			generateHandoffDocument: (customInstructions, options, owner) =>
+				this.#handoff.generateDocument(customInstructions, options, owner),
 			removeAssistantMessageFromActiveContext: message =>
 				this.#recovery.removeAssistantMessageFromActiveContext(message),
 			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
@@ -4745,7 +4769,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// What came due by its time since the prompt's notices were written waits a request, as they say;
 					// an entry that lapsed meanwhile (or that this request cannot read) is written whole anyway.
 					// Nothing kept for the cached prefix, nothing to release: the lapse check is skipped.
-					if (!this.#tools.keepsStoredPromptBytes || !this.#maintenance.promptCacheLapsed()) return;
+					return this.#releaseWithheldPromptChangesIfDue(true);
 				}
 				return this.#releaseWithheldPromptChangesIfDue();
 			}),
@@ -4800,7 +4824,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: async signal => (await this.#chooseConversationSideRoute(signal)).route,
+			chooseSideRoute: async (signal, owner) => (await this.#chooseConversationSideRoute(signal, owner)).route,
 			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
 			sessionId: () => this.sessionId,
@@ -5548,18 +5572,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * its chain, the router passed over for its key alone; its own key resolution then fails, and a route of `tried`
 	 * it reads no key of); undefined when there is none: a model above the effort cap or one the turn's own tests
 	 * pass over (spent usage, a reserve `fail-closed` keeps, a route the turn holds back) is no permission to send.
+	 * `owner` is who awaits a read of the entries before the cut the choice makes ({@link TurnRecovery.chooseRoute}).
 	 */
 	async #chooseSideRoute(
 		models: readonly Model[],
-		signal?: AbortSignal,
+		signal: AbortSignal | undefined,
 		tried: ReadonlySet<string> = new Set(),
 		walk: RefusalWalk = new RefusalWalk(),
+		owner: FenceAnswerOwner,
 	): Promise<Model | undefined> {
 		for (;;) {
-			const answer = await this.#recovery.chooseRoute(guard => ({
-				...this.#sideRouteRequest(guard, models, tried, walk),
-				signal,
-			}));
+			const answer = await this.#recovery.chooseRoute(
+				guard => ({
+					...this.#sideRouteRequest(guard, models, tried, walk),
+					signal,
+				}),
+				owner,
+			);
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
@@ -5618,13 +5647,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * ({@link #chooseRoute}), so no route chosen for an earlier requested model serves the request; `requested` is
 	 * the requested model `route` was chosen for. With no route that can serve and none cooling, the requested
 	 * model, else a model of its chain, that the router passed over for its key alone (its own key resolution then
-	 * fails); else it throws and no request goes out.
+	 * fails); else it throws and no request goes out. `owner` is who awaits a read of the entries before the cut the
+	 * choice makes.
 	 */
-	async #chooseConversationSideRoute(signal?: AbortSignal): Promise<{ route: Model; requested: Model }> {
+	async #chooseConversationSideRoute(
+		signal: AbortSignal | undefined,
+		owner: FenceAnswerOwner,
+	): Promise<{ route: Model; requested: Model }> {
 		for (;;) {
 			const requested = this.#requestedModel ?? this.model;
 			if (!requested) throw new Error("No active model on session");
-			const route = await this.#chooseSideRoute([requested], signal);
+			const route = await this.#chooseSideRoute([requested], signal, undefined, undefined, owner);
 			if ((this.#requestedModel ?? this.model) !== requested) continue;
 			if (route) return { route, requested };
 			throw new Error(
@@ -5659,10 +5692,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		for (;;) {
 			const requested = this.#requestedModel ?? serving;
-			const answer = await this.#recovery.chooseRoute(guard => ({
-				...this.#recovery.routeRequest(guard, requested),
-				signal,
-			}));
+			const answer = await this.#recovery.chooseRoute(
+				guard => ({
+					...this.#recovery.routeRequest(guard, requested),
+					signal,
+				}),
+				"caller",
+			);
 			if (answer.kind !== "aborted" && (this.#requestedModel ?? serving) !== requested) continue;
 			if (answer.kind !== "wait" && answer.kind !== "aborted") {
 				this.#requestedRoutePending = false;
@@ -6119,12 +6155,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * {@link hasPendingAsyncWork} still holds — a follow-up turn may start new
 	 * jobs.
 	 */
-	async settleAsyncWork(): Promise<void> {
+	async settleAsyncWork(options?: {
+		/** How its wait for the follow-up turns counts as waiting on their recovery ({@link waitForIdle}). */
+		waiter?: RecoveryWaiter;
+	}): Promise<void> {
 		const manager = this.#asyncJobManager;
 		if (!manager || !this.#agentId) return;
-		await manager.waitForOwnerJobs(this.#agentId, { excludeSuppressed: true });
-		await manager.drainDeliveries({ filter: { ownerId: this.#agentId } });
-		await this.waitForIdle();
+		// A job that finishes first delivers its result and starts its follow-up turn while the others still run, so the
+		// caller waits on that turn's recovery from the start, not only once every job is done.
+		const endRecoveryWait = this.#holdWaiter(options?.waiter ?? "caller");
+		try {
+			await manager.waitForOwnerJobs(this.#agentId, { excludeSuppressed: true });
+			await manager.drainDeliveries({ filter: { ownerId: this.#agentId } });
+			await this.waitForIdle({ waiter: "none" });
+		} finally {
+			endRecoveryWait?.();
+		}
 	}
 
 	/**
@@ -6132,24 +6178,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * (spilling oversized output to an artifact), enqueue it as an async-result
 	 * follow-up, and settle only after the yield queue injects or discards it.
 	 * This keeps the job body recoverable through `proc://` while injection is pending.
+	 * Answers false when it drops the result untaken (the session is disposed, or a `/new` replaced it), and
+	 * "suppressed" when the manager suppressed the delivery meanwhile, which decides whether that was a take.
 	 */
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerApi,
 		jobId: string,
 		text: string,
 		job?: AsyncJob,
-	): Promise<void> {
-		if (this.#isDisposed) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
+	): Promise<boolean | "suppressed"> {
+		if (this.#isDisposed) return false;
+		if (manager.isDeliverySuppressed(jobId)) return "suppressed";
 		// Snapshot the generation before the async format step: a `/new` during it
 		// bumps the epoch, so this delivery belongs to the replaced session and
 		// must not enqueue — the suppression marker alone is unreliable because
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
+		if (this.#isDisposed) return false;
+		if (epoch !== this.#asyncDeliveryEpoch) return false;
+		if (manager.isDeliverySuppressed(jobId)) return "suppressed";
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
 		await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
 			jobId,
@@ -6158,6 +6206,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			durationMs,
 			epoch,
 		});
+		return true;
 	}
 
 	/**
@@ -6264,12 +6313,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// attach a catch so a rejection does not become an unhandled rejection.
 				if (isPromise(result)) {
 					result.catch(err => {
+						// A plugin component a listener reaches while plugin code runs is called unbound: record its failure.
+						this.sessionManager.recordExtensionHistoryFailure(err);
 						logger.warn("AgentSession listener rejected", {
 							error: err instanceof Error ? err.message : String(err),
 						});
 					});
 				}
 			} catch (err) {
+				this.sessionManager.recordExtensionHistoryFailure(err);
 				logger.warn("AgentSession listener threw", {
 					error: err instanceof Error ? err.message : String(err),
 				});
@@ -7834,9 +7886,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						(msg.stopReason === "error" && AIError.isContextOverflow(msg, model.contextWindow ?? 0)));
 				if (requiresSpeculativeRecovery) {
 					maintenanceRoute("await-speculative-compaction");
-					// Reserve this stop before a newer run can finish while the handoff is pending.
+					// The handler waits on the handoff from here, ahead of a stop queued before it: its fences are this
+					// recovery's while it waits in the queue. Reserve this stop before a newer run can finish meanwhile.
+					const handoffDone = this.#maintenance.awaitSpeculation(handoffSpeculation.completion);
 					const superseded = await this.#stopAgentEndSerial.run(async () => {
-						await handoffSpeculation.completion;
+						await handoffDone;
 						if (
 							!this.#isDisposed &&
 							!this.#abortInProgress &&
@@ -7883,7 +7937,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							? "successful-yield-active-goal-checkCompaction"
 							: "post-yield-trailing-stop-active-goal-checkCompaction",
 					);
-					const compactionTask = this.#maintenance.checkCompaction(successfulYieldMessage);
+					const compactionTask = this.#maintenance.checkCompaction(successfulYieldMessage, this.#recoveryWaiters);
 					this.#trackPostPromptTask(compactionTask);
 					await compactionTask;
 				} else if (successfulYieldMessage) {
@@ -7938,7 +7992,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				maintenanceRoute("active-goal-pre-empt-checkCompaction");
-				const compactionTask = this.#maintenance.checkCompaction(msg);
+				const compactionTask = this.#maintenance.checkCompaction(msg, this.#recoveryWaiters);
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 				checkedCompaction = true;
@@ -8082,7 +8136,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (!checkedCompaction) {
 				maintenanceRoute("bottom-checkCompaction");
-				const compactionTask = this.#maintenance.checkCompaction(msg);
+				const compactionTask = this.#maintenance.checkCompaction(msg, this.#recoveryWaiters);
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 			}
@@ -8636,11 +8690,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (candidates[0] && this.#router.cooldownOf(candidates[0])) return undefined;
 		const generation = this.#promptGeneration;
 		const revision = this.#modelSelectionRevision;
-		const answer = await this.#recovery.chooseRoute(guard => ({
-			...this.#recovery.routeRequest(guard, requested),
-			candidates,
-			signal,
-		}));
+		const answer = await this.#recovery.chooseRoute(
+			guard => ({
+				...this.#recovery.routeRequest(guard, requested),
+				candidates,
+				signal,
+			}),
+			"caller",
+		);
 		if (
 			answer.kind !== "model" ||
 			formatModelStringWithRouting(answer.candidate.model) !== requestedRoute ||
@@ -8978,6 +9035,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The agent's `beforeRunLoop`: settles the store's queued writes before a run whose `agent_start` Mnemopi lookup
+	 * folds the whole transcript in one synchronous step ({@link MnemopiSessionState.agentStartRecallFoldDue}), as a
+	 * write transaction open across that fold idles past the store's cap and the server ends it. Undefined, with nothing
+	 * to wait for, for any other run. A failed flush stays with the write path, which latched it.
+	 */
+	#flushBeforeAgentStartRecall(): Promise<void> | undefined {
+		if (!this.getMnemopiSessionState()?.agentStartRecallFoldDue()) return undefined;
+		return this.sessionManager.flush().catch(() => undefined);
+	}
+
+	/**
 	 * Sends what the prompt withholds to keep the cached prefix once it is due, so the request carries the rebuilt
 	 * prompt: a kept restored transcript prompt ({@link SessionTools.replaceRestoredPromptIfDue}) and a held settings
 	 * rebuild ({@link SessionTools.absorbHeldSettingsRebuild}), each at the first request after the prompt cache entry
@@ -8987,11 +9055,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * changed instruction texts alone kept), at that lapse. Called before a user prompt takes its hidden notices, and
 	 * before every main request; the first of the run that prompt starts carries those notices, so it calls this only
 	 * when the entry lapsed since they were written (the request writes the whole prompt anyway), and what came due by
-	 * its time goes out at the run's next request.
+	 * its time goes out at the run's next request (`onlyIfLapsed`).
+	 *
+	 * The lapse check can fold every entry in one synchronous step, so the writes queued before it are flushed first:
+	 * a write transaction left open across that fold can pass the store's idle cap. A failed flush stays with the
+	 * write path, which reports it. A newer prompt that supersedes this one during the flush releases nothing here.
 	 */
-	async #releaseWithheldPromptChangesIfDue(): Promise<void> {
+	async #releaseWithheldPromptChangesIfDue(onlyIfLapsed = false): Promise<void> {
 		if (!this.#tools.keepsStoredPromptBytes) return;
+		const generation = this.#promptGeneration;
+		await this.sessionManager.flush().catch(() => undefined);
+		if (this.#promptGeneration !== generation) return;
 		const lapsed = this.#maintenance.promptCacheLapsed();
+		if (onlyIfLapsed && !lapsed) return;
 		try {
 			await this.#tools.replaceRestoredPromptIfDue(lapsed);
 			await this.#tools.absorbHeldSettingsRebuild(lapsed);
@@ -10207,6 +10283,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.prepareQueuedMessages = undefined;
 		}
 		this.agent.onEmptyQueuedMessageDequeue = undefined;
+		this.agent.beforeRunLoop = undefined;
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
@@ -11136,26 +11213,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Wait until streaming, event persistence, and deferred recovery work are fully settled.
 	 * Call outside callbacks whose completion the session awaits to avoid waiting on yourself.
 	 */
-	async waitForIdle(): Promise<void> {
-		while (true) {
-			await this.agent.waitForIdle();
-			// The agent loop stops before abort() finishes unwinding; only its last
-			// step schedules the turn that delivers a queued steer (interrupt-and-send).
-			await Promise.all(this.#abortUnwinds);
-			await this.#advisors.waitForPendingCardEvents();
-			// Core subscribers run asynchronously. Retry recovery can still be
-			// rewriting entries before it publishes auto_retry_end.
-			await this.#drainInFlightEventHandlers();
-			await this.#waitForPostPromptRecovery();
-			// An abort can finish (and schedule its drain) after the waits above returned.
-			if (
-				!this.agent.state.isStreaming &&
-				this.#inFlightEventHandlers.size === 0 &&
-				this.#abortUnwinds.size === 0 &&
-				this.#postPromptTasks.size === 0
-			) {
-				return;
+	async waitForIdle(options?: {
+		/** How the wait counts as waiting on a turn's recovery; default `"caller"`. */
+		waiter?: RecoveryWaiter;
+	}): Promise<void> {
+		const endRecoveryWait = this.#holdWaiter(options?.waiter ?? "caller");
+		try {
+			while (true) {
+				await this.agent.waitForIdle();
+				// The agent loop stops before abort() finishes unwinding; only its last
+				// step schedules the turn that delivers a queued steer (interrupt-and-send).
+				await Promise.all(this.#abortUnwinds);
+				await this.#advisors.waitForPendingCardEvents();
+				// Core subscribers run asynchronously. Retry recovery can still be
+				// rewriting entries before it publishes auto_retry_end.
+				await this.#drainInFlightEventHandlers();
+				await this.#waitForPostPromptRecovery();
+				// An abort can finish (and schedule its drain) after the waits above returned.
+				if (
+					!this.agent.state.isStreaming &&
+					this.#inFlightEventHandlers.size === 0 &&
+					this.#abortUnwinds.size === 0 &&
+					this.#postPromptTasks.size === 0
+				) {
+					return;
+				}
 			}
+		} finally {
+			endRecoveryWait?.();
 		}
 	}
 	/** Stop todo reminders from starting extra turns in a single-shot print run. */
@@ -11676,7 +11761,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.role === "compactionSummary" && message.providerPayload?.type === "openaiResponsesHistory",
 			)
 		) {
-			const restored = await this.#buildVisibleCompactionContext(context.messages);
+			// The model call that builds this context awaits it.
+			const restored = await this.#buildVisibleCompactionContext(context.messages, "caller");
 			context.messages = restored.messages;
 		}
 		const missing: AgentMessage[] = [];
@@ -11774,14 +11860,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return missing;
 	}
 
-	/** Restore the persisted visible prefix, interleaved with messages still owned by the current run. */
-	async #buildVisibleCompactionContext(live: readonly AgentMessage[]): Promise<SessionContext> {
-		const restored = await this.sessionManager.withHistory(() =>
+	/**
+	 * Restore the persisted visible prefix, interleaved with messages still owned by the current run. `owner` is who
+	 * awaits a read of the entries before the cut: a caller, or the session's automatic maintenance alone.
+	 */
+	async #buildVisibleCompactionContext(
+		live: readonly AgentMessage[],
+		owner: FenceAnswerOwner,
+	): Promise<SessionContext> {
+		const read = () =>
 			this.#providerBoundary.buildDisplaySessionContext(this.model, {
 				measureOnly: true,
 				allowOpenAiNativeCompactionReplay: false,
-			}),
-		);
+			});
+		const restored = await (owner === "caller"
+			? this.sessionManager.withHistory(read)
+			: this.sessionManager.withMaintenanceHistory(read, owner));
 		const positions = new Map<string, number[]>();
 		const keyOf = (message: AgentMessage) =>
 			sessionMessagePersistenceKey(message) ?? `${message.role}:${message.timestamp}`;
@@ -11971,8 +12065,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		void this.#maintenance.abortCompaction(reason);
 	}
 
-	/** Trigger idle compaction through the automatic maintenance flow. */
+	/**
+	 * Trigger idle compaction through the automatic maintenance flow, awaited: the caller waits on the pass, so its
+	 * fences are the caller's at the session's close.
+	 */
 	async runIdleCompaction(): Promise<void> {
+		const endWait = this.#maintenance.holdIdleWait();
+		try {
+			await this.startIdleCompaction();
+		} finally {
+			endWait();
+		}
+	}
+
+	/** {@link runIdleCompaction} for a start nothing waits on (the idle timer's): the pass's fences stay its own. */
+	async startIdleCompaction(): Promise<void> {
 		// A pending async wake means the session is waiting, not idle: a
 		// background job (bash/task) owned by this agent re-wakes the loop when it
 		// completes, and the async-result delivery continues the run. Idle
@@ -12969,8 +13076,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *   requested model; the `fail-closed` usage reserve policy's refusal among them). The input stays in the session
 	 *   for the next turn.
 	 */
-	async resume(_options?: { origin?: InputOrigin }): Promise<void> {
-		if (!this.isStreaming) return this.#resumeIdle();
+	async resume(options?: {
+		origin?: InputOrigin;
+		/** How the continue counts as waiting on its runs' recovery; default `"caller"`. */
+		waiter?: Exclude<RecoveryWaiter, "none">;
+	}): Promise<void> {
+		const waiter = options?.waiter ?? "caller";
+		if (!this.isStreaming) return this.#resumeIdle(waiter);
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
 		// until the continuation is live, so a host driving this session to a result
 		// (the subagent executor) never mistakes the gap for the end of the run.
@@ -12984,7 +13096,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued });
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
-			await this.#resumeIdle(() => void this.#waitForPromptDispatchLive().then(release), release);
+			await this.#resumeIdle(waiter, () => void this.#waitForPromptDispatchLive().then(release), release);
 		} finally {
 			release();
 		}
@@ -12995,35 +13107,46 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * prompt claims the session; `onScheduled` once the bare resume scheduled its
 	 * continuation. Both then wait for the continuation's end and report its route stop.
 	 */
-	async #resumeIdle(onAdmitted?: () => void, onScheduled?: () => void): Promise<void> {
+	async #resumeIdle(
+		waiter: Exclude<RecoveryWaiter, "none">,
+		onAdmitted?: () => void,
+		onScheduled?: () => void,
+	): Promise<void> {
 		const prompt = await this.#recovery.prepareResume();
 		// The resume's runs start after this point.
 		const firstRun = this.#runCount + 1;
-		if (!prompt) {
-			// A handoff or full compaction can leave only the summary: it carries the
-			// summarized requests, so it is a conversation the directive can resume.
-			const resumable = this.agent.state.messages.some(
-				message =>
-					isUserAuthoredMessage(message) ||
-					message.role === "compactionSummary" ||
-					message.role === "branchSummary",
-			);
-			if (!resumable) {
-				throw new Error("Nothing to resume");
+		// The continue waits on its runs' recovery in either branch as its own waiter, not as the directive prompt,
+		// whose wait a quitting host ends.
+		const endRecoveryWait = waiter === "host" ? this.#holdHostRecoveryWait() : this.#recoveryWaiters.hold();
+		try {
+			if (!prompt) {
+				// A handoff or full compaction can leave only the summary: it carries the
+				// summarized requests, so it is a conversation the directive can resume.
+				const resumable = this.agent.state.messages.some(
+					message =>
+						isUserAuthoredMessage(message) ||
+						message.role === "compactionSummary" ||
+						message.role === "branchSummary",
+				);
+				if (!resumable) {
+					throw new Error("Nothing to resume");
+				}
+				await this.prompt(manualContinuePrompt, {
+					synthetic: true,
+					userInitiated: true,
+					expandPromptTemplates: false,
+					onPromptAdmitted: onAdmitted,
+				});
+			} else {
+				this.#noteUserTurn();
+				this.#todo.resetCycle();
+				this.#resetPromptMaintenanceState();
+				this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
+				onScheduled?.();
+				await this.#waitForPostPromptRecovery();
 			}
-			await this.prompt(manualContinuePrompt, {
-				synthetic: true,
-				userInitiated: true,
-				expandPromptTemplates: false,
-				onPromptAdmitted: onAdmitted,
-			});
-		} else {
-			this.#noteUserTurn();
-			this.#todo.resetCycle();
-			this.#resetPromptMaintenanceState();
-			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
-			onScheduled?.();
-			await this.#waitForPostPromptRecovery();
+		} finally {
+			endRecoveryWait();
 		}
 		const stop = this.#routeStopOfRunsFrom(firstRun);
 		if (stop) throw new ModelCooldownError(stop);
@@ -14639,7 +14762,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				if (preparation.replaceSystemPromptPrefix) this.#visibleCompactionRecoveryGeneration = generation;
 				try {
-					await this.#maintenance.checkCompaction(lastAssistant, false, false);
+					await this.#maintenance.checkCompaction(lastAssistant, "caller", false, false);
 				} finally {
 					if (this.#visibleCompactionRecoveryGeneration === generation) {
 						this.#visibleCompactionRecoveryGeneration = undefined;
@@ -14839,24 +14962,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nonMessageTokens,
 				cutoffCount: this.messages.length + messages.length,
 			});
+			const awaitsRecovery = !options?.skipPostPromptRecoveryWait;
+			const endRecoveryWait = awaitsRecovery ? this.#holdHostRecoveryWait() : undefined;
 			try {
-				await this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-					// Only this prompt's successful claim wakes steers parked on its dispatch.
-					this.#wakeDispatchLiveWaiters();
-					unstartedRun = undefined;
-					if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
-					if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
-					options?.followUpBatch?.release();
-					this.#promptSentWithheldChanges = true;
-					// The level this turn's classification resolved is kept now: a turn canceled before its run went
-					// live keeps none.
-					this.#models.commitAutoThinkingLevel();
-				});
+				try {
+					await this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
+						// Only this prompt's successful claim wakes steers parked on its dispatch.
+						this.#wakeDispatchLiveWaiters();
+						unstartedRun = undefined;
+						if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
+						if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
+						options?.followUpBatch?.release();
+						this.#promptSentWithheldChanges = true;
+						// The level this turn's classification resolved is kept now: a turn canceled before its run went
+						// live keeps none.
+						this.#models.commitAutoThinkingLevel();
+					});
+				} finally {
+					this.#stats.setPendingSnapshot(undefined);
+				}
+				if (awaitsRecovery) await this.#waitForPostPromptRecovery(generation);
 			} finally {
-				this.#stats.setPendingSnapshot(undefined);
-			}
-			if (!options?.skipPostPromptRecoveryWait) {
-				await this.#waitForPostPromptRecovery(generation);
+				endRecoveryWait?.();
 			}
 			return true;
 		} finally {
@@ -14993,7 +15120,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.reload();
 			},
 			getSystemPrompt: () => this.systemPrompt,
-			runEphemeralTurn: args => this.runEphemeralTurn(args),
+			runEphemeralTurn: args => this.runEphemeralTurn(bindExtensionOptions(args, this.#extensionFailures)!),
 			// The SDK always builds a runner (which receives the annotations factory); this runner-less
 			// context only exists for directly constructed sessions, which have no `/annotate` wiring.
 			annotations: UNAVAILABLE_ANNOTATIONS,
@@ -16124,14 +16251,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// No other run starts before `agent.prompt` claims the agent: one that waited on a before-run gate refuses to
 			// start once another has, so the next run to start is this turn's.
 			const firstRun = this.#runCount + 1;
-			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
-			dispatched();
-			// No dispatch-live wake here: an agent-initiated turn has no
-			// client promptTurn, so steers parked on a dispatching CLIENT
-			// prompt must keep parking through it — waking on this claim
-			// would admit them into a run whose output the client drops.
-			await run;
-			await this.#waitForPostPromptRecovery();
+			const endRecoveryWait = this.#recoveryWaiters.hold();
+			try {
+				const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
+				dispatched();
+				// No dispatch-live wake here: an agent-initiated turn has no
+				// client promptTurn, so steers parked on a dispatching CLIENT
+				// prompt must keep parking through it — waking on this claim
+				// would admit them into a run whose output the client drops.
+				await run;
+				await this.#waitForPostPromptRecovery();
+			} finally {
+				endRecoveryWait();
+			}
 			outcome.routeStop = this.#routeStopOfRunsFrom(firstRun);
 			return true;
 		} finally {
@@ -19838,6 +19970,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.hasAbortedToolCallTail;
 	}
 
+	/**
+	 * Counts the caller as waiting on the recovery of a run it starts, as a turn's caller does, until the answered
+	 * function runs: a post-turn compaction check's fences are then the caller's at the session's close.
+	 */
+	holdRecoveryWait(): () => void {
+		return this.#recoveryWaiters.hold();
+	}
+
+	/** The hold of a wait of kind `waiter` on a turn's recovery ({@link RecoveryWaiter}); none for `"none"`. */
+	#holdWaiter(waiter: RecoveryWaiter): (() => void) | undefined {
+		if (waiter === "host") return this.#holdHostRecoveryWait();
+		return waiter === "caller" ? this.#recoveryWaiters.hold() : undefined;
+	}
+
+	#holdHostRecoveryWait(): () => void {
+		if (this.#hostRecoveryWaitsEnded) return () => {};
+		const end = this.#recoveryWaiters.hold();
+		const release = (): void => {
+			this.#hostRecoveryWaits.delete(release);
+			end();
+		};
+		this.#hostRecoveryWaits.add(release);
+		return release;
+	}
+
+	/**
+	 * Ends the recovery waits that end with the session's host: every prompt into this session still waiting on its
+	 * turn's recovery, and every wait for idle, settlement and continue the host marked as its own (`waiter: "host"` of
+	 * {@link waitForIdle}, {@link settleAsyncWork} and {@link resume}). A close then counts none of them as waiting,
+	 * while its other waiters (a wake, an unmarked continue, wait for idle or settlement, an agent-initiated turn, a
+	 * host's `/retry`) still count, and such a wait that starts later counts as none. For a host whose process ends with
+	 * the session, so that none of these reads an answer after that.
+	 */
+	endHostRecoveryWaits(): void {
+		this.#hostRecoveryWaitsEnded = true;
+		for (const release of [...this.#hostRecoveryWaits]) release();
+	}
+
 	/** Retry the last failed assistant turn when the session is idle. */
 	async retry(): Promise<boolean> {
 		const didRetry = await this.#recovery.retry();
@@ -20197,7 +20367,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		assertEphemeralTurnReady();
 		// The side turn starts from the requested model, as the next run does, and is built for the route chosen
 		// for it before anything is built. The choice can wait for a cooldown: what changed under that wait counts too.
-		const choice = await this.#chooseConversationSideRoute(holdSignal);
+		const choice = await this.#chooseConversationSideRoute(holdSignal, "caller");
 		// The requested model the turn's route was chosen for: one requested after the choice supersedes the choice.
 		const requested = choice.requested;
 		const model = choice.route;
@@ -21810,7 +21980,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
 			// The summary starts from the requested model, as the next run does, and is built for the route chosen
 			// for it before anything is built.
-			const { route: model } = await this.#chooseConversationSideRoute(this.#branchSummaryAbortController.signal);
+			const { route: model } = await this.#chooseConversationSideRoute(
+				this.#branchSummaryAbortController.signal,
+				"caller",
+			);
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);

@@ -422,13 +422,13 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		return { ...roster, ref: roster.visible.find(candidate => candidate.id.toLowerCase() === lower) };
 	}
 
-	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
+	async #resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): Promise<InternalResource> {
 		if (!context?.experimentalContextManagement) {
 			throw new Error(
 				"history://current/full is available only when compaction.experimentalContextManagement is enabled",
 			);
 		}
-		const branch = context.getSessionBranch?.();
+		const branch = await context.getSessionBranch?.();
 		if (!branch) {
 			throw new Error("history://current/full requires a bound live session branch");
 		}

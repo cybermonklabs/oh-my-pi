@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type {
 	BankProfileResponse,
 	CreateBankOptions,
@@ -445,4 +445,34 @@ describe("Hindsight full-session retain overtaken by a session switch or a conve
 		]);
 		await omp.exit();
 	});
+
+	it.each(["reset", "rekey"] as const)(
+		"a turn end's retain whose turn count waits through a %s sends nothing and keeps the tracking that change set",
+		async change => {
+			const bank = new FakeBank();
+			const omp = new Process(newSession(tempDir()), bank, { retainMode: "full-session", retainEveryNTurns: 2 });
+			omp.userTurn("question one");
+			omp.userTurn("question two");
+			const manager = omp.sessionManager;
+			const read = manager.readReducerAsync.bind(manager);
+			const arrived = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			vi.spyOn(manager, "readReducerAsync").mockImplementationOnce((async (...args: unknown[]) => {
+				arrived.resolve();
+				await gate.promise;
+				return (read as (...rest: unknown[]) => Promise<unknown>)(...args);
+			}) as typeof read);
+			const retain = omp.endTurn();
+			await arrived.promise;
+			if (change === "reset") omp.state.resetConversationTracking();
+			else omp.state.setSessionId("fresh-provider-session");
+			const changed = omp.state.conversationTracking();
+			gate.resolve();
+			await retain;
+
+			expect(bank.requests).toHaveLength(0);
+			expect(omp.state.conversationTracking()).toEqual(changed);
+			await omp.exit();
+		},
+	);
 });

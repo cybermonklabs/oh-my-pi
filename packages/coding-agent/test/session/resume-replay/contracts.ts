@@ -75,7 +75,6 @@ export interface ReplayStop {
 	walk: ByteRange[];
 	position: PositionSnapshot;
 	cards: number;
-	answersLine: ByteRange | null;
 	comparison: boolean;
 	selectionReasons: string[];
 	model: Model;
@@ -123,6 +122,13 @@ export interface ReplayManifest {
 	pluginEntries: string[];
 	recallAnswerFile: string;
 	recallAnswerDigest: string;
+	/**
+	 * The routed models.yml every child gets as its own: the recorded declaration with every provider sent to the model
+	 * stand-in, which the build checked resolves each recorded selector to its descriptor (models-routing.ts).
+	 */
+	modelsConfigFile: string;
+	/** The sha256 of `modelsConfigFile`'s bytes, which a child's copy must match. */
+	modelsConfigDigest: string;
 	stops: ReplayStop[];
 	comparisonStops: number[];
 	/** The entry indexes of the session's recorded user messages, in order, from which the stop choice picks the longest gap (stop-selection.ts). */
@@ -169,8 +175,9 @@ export interface OperationEvent extends ReplayEventBase {
 	errorId?: number;
 	causeErrorId?: number;
 	snapshotFile?: string;
-	/** On a `pi-envoy.rerun` begin: the history loads the read before the rerun started, which ended before it. */
-	rerunLoads?: number[];
+	sessionId?: string;
+	compactionId?: string;
+	firstKeptEntryId?: string;
 }
 
 export interface OpenEvent extends ReplayEventBase {
@@ -191,6 +198,7 @@ export interface OpenEvent extends ReplayEventBase {
 export interface ThrowEvent extends ReplayEventBase {
 	kind: "throw";
 	errorId: number;
+	/** The reducer of the read that first threw this error: every throw of the error names it, a rethrow outside that read too. */
 	reducer?: string;
 	/** The module of the throw; for a `getEntry` fence, the function and module that called `getEntry`. */
 	caller: string;
@@ -270,6 +278,11 @@ export interface DatabaseEvent extends ReplayEventBase {
 	}[];
 	/** On a blob-table row: the digest and byte count of the content it returned. */
 	blob?: { digest: string; bytes: number };
+	/**
+	 * On a `statement` point: the child's `elapsedMs` clock when the observer handed the statement to the driver. The
+	 * statement's events are posted only when its reply is handled, so this is the one record of when it was sent.
+	 */
+	sentMs?: number;
 }
 
 export interface ClaimEvent extends ReplayEventBase {
@@ -278,6 +291,13 @@ export interface ClaimEvent extends ReplayEventBase {
 	claimId: number;
 	confirmed: boolean;
 	lost: boolean;
+}
+
+/** The model a request to the model stand-in was dispatched for, as the head's transport held it. */
+export interface ReplayModelCaller {
+	provider: string;
+	model: string;
+	api: string;
 }
 
 export interface RequestEvent extends ReplayEventBase {
@@ -309,6 +329,10 @@ export interface RequestEvent extends ReplayEventBase {
 	/** SHA-256 of the bytes `targetFile` holds: the request's path with its query. */
 	pathDigest?: string;
 	targetFile?: string;
+	/** On a request to the model stand-in: the model it was dispatched for, where the head's transport sent it. */
+	dispatched?: ReplayModelCaller;
+	/** Set on a request the skill-description compressor sent in the background; such a request is never turn-owned. */
+	startedBy?: "skill-description";
 }
 
 export interface WriteEvent extends ReplayEventBase {
@@ -329,6 +353,15 @@ export interface WriteEvent extends ReplayEventBase {
 	 * append covers them: file storage overwrites its slot line, SQL storage lays them over its stored head on read.
 	 */
 	titleSlot?: ByteRange & { path: string; digest: string; file: string };
+}
+
+/** Entry recording precedes a batched store's durable write, so build interleaving uses this event, not `WriteEvent`. */
+export interface EntryRecordedEvent extends ReplayEventBase {
+	kind: "entry-recorded";
+	sessionId: string;
+	entryId: string;
+	entryType: string;
+	operationName: string;
 }
 
 export interface ReaderEvent extends ReplayEventBase {
@@ -360,7 +393,15 @@ export interface StatusEvent extends ReplayEventBase {
 		| "recall-reuse"
 		| "turn-complete"
 		| "listener-hold-expired"
-		| "entry-id-collision";
+		| "entry-id-collision"
+		| "compaction-attempt-unrecorded"
+		| "compaction-final-section-callback"
+		/**
+		 * A statement that failed in the client before it reached the server, with the client's closed-connection error
+		 * or the FATAL with which PostgreSQL ended the connection (25P03, 57P01): no wire receipt names it. `detail` is
+		 * its `<reservation>-<ordinal>`, `digest` its SQL's.
+		 */
+		| "sql-unsent";
 	ok: boolean;
 	count?: number;
 	digest?: string;
@@ -370,6 +411,8 @@ export interface StatusEvent extends ReplayEventBase {
 	detail?: string;
 	settings?: { mode: "append"; retainEveryTurns: number; overlapTurns: number; scopeDigest: string };
 	reused?: boolean;
+	/** On `sql-unsent`: the child's `elapsedMs` clock when the observer handed the statement to the driver. */
+	sentMs?: number;
 }
 
 export interface CompactionEvent extends ReplayEventBase {
@@ -406,9 +449,16 @@ export type ReplayEvent =
 	| ClaimEvent
 	| RequestEvent
 	| WriteEvent
+	| EntryRecordedEvent
 	| ReaderEvent
 	| StatusEvent
 	| CompactionEvent;
+
+/** A command the runner gives the child through `control.json`: begin the turn, or settle the memory work after it. */
+export interface ReplayCommand {
+	id: number;
+	name: "turn" | "settle";
+}
 
 export interface ReplayProcessInput extends ReplayIdentity {
 	version: 1;
@@ -431,7 +481,10 @@ export interface ReplayProcessInput extends ReplayIdentity {
 	autoCompact: boolean;
 	compactionPlanFile: string | null;
 	control: ReplaySwitchControl | "";
-	/** The run's limit, in ms, for the child to report ready over RPC (`RpcClientOptions.readyTimeoutMs`). */
+	/**
+	 * The run's limit, in ms, from the child's spawn: for it to report ready over RPC (`RpcClientOptions.readyTimeoutMs`),
+	 * then for its turn and its settles.
+	 */
 	readyTimeoutMs: number;
 	/** The run's limit, in ms, for the listener stand-in to hold answers that arrive during the turn before the turn's first model completion request is sent. */
 	listenerHoldMs: number;
@@ -446,11 +499,6 @@ export interface ReplayProcessInput extends ReplayIdentity {
 export interface ReplayServiceEvidence {
 	/** Each request the refusing proxy refused: the sha256 of its bytes and its byte count. */
 	proxyRefusals: { digest: string; bytes: number }[];
-	/**
-	 * Each answers read the Dispatch stand-in served, in order: how many recorded items it served beside the invented
-	 * message, and the sha256 hex of JSON.stringify of those items as served.
-	 */
-	answers: { count: number; sha256: string }[];
 }
 
 export interface ReplayProcessResult extends ReplayIdentity {
@@ -486,18 +534,26 @@ export interface ReplayProcessResult extends ReplayIdentity {
 	/** The child's peak resident set in bytes, sampled every 250 ms and at each event, or null when it wrote none. */
 	peakRssBytes?: number | null;
 	/**
+	 * The wall-clock time, in milliseconds since the epoch, from which the child's events count `elapsedMs`: an event
+	 * happened at this time plus its `elapsedMs`. Null or absent where the child wrote no clock.
+	 */
+	clockOriginEpochMs?: number | null;
+	/**
 	 * The process that passed the run's RSS limit (OMP_TEST_REPLAY_RSS_LIMIT_MIB) and the sample that passed it: the
 	 * child, which the runner then hard-killed, or the runner itself, which then stopped the child and failed the way.
 	 * Null or absent where neither passed it.
 	 */
 	rssLimit?: { process: "child" | "parent"; rssBytes: number; limitBytes: number } | null;
 	/**
-	 * The compat keys (dotted paths under `compat`) the child's models.yml left out of the recorded descriptor because
-	 * the product's models.yml schema refuses them; the capability probe still compares the whole descriptor.
+	 * What the way's services recorded, read after their host exited (`startReplayServices`' `stop`); null where their
+	 * events file could not be read whole.
 	 */
-	modelsCompatDropped?: string[];
-	/** What the way's services recorded, read after the child exited; null where their events file could not be read. */
 	services: ReplayServiceEvidence | null;
+	/**
+	 * True where the way failed, so the runner may have stopped or killed its child inside an append, and its events file
+	 * ended inside a line, which the runner's read left out. Absent where every line ended.
+	 */
+	eventsLineCut?: boolean;
 	/**
 	 * The way's own compaction record as the writer measures it (stringifyDeepJson UTF-8 bytes): the whole record, its
 	 * id set, and its `pi-envoy.card-times` state (0 where absent); null where the way wrote no compaction.
@@ -505,6 +561,22 @@ export interface ReplayProcessResult extends ReplayIdentity {
 	compactionRecordSizes: { recordBytes: number; idSetBytes: number; cardTimesBytes: number } | null;
 	/** The input's `diagnose`: whether the process kept raw error text and stderr. */
 	diagnose: boolean;
+}
+
+/** A reader call a comparison paired: its place among its way's compared readers, its reader and its phase. */
+export interface ReplayReaderCall {
+	index: number;
+	reader: string;
+	phase: ReplayPhase;
+}
+
+/**
+ * The calls a reader comparison paired: the partial way's, null where the comparison took the full way's call out as
+ * one the control's fault left unanswered on the partial way, and the full way's.
+ */
+export interface ReplayReaderPair {
+	partial: ReplayReaderCall | null;
+	full: ReplayReaderCall;
 }
 
 export interface ReplayFailure {
@@ -515,11 +587,18 @@ export interface ReplayFailure {
 	eventOrder?: number;
 	path?: string;
 	digest?: string;
+	entries?: { id: string; kind: string; operation: number; operationName: string }[];
 	/**
 	 * The storage call (`read:<readId>`) or the database statement (`statement:<connection>.<execution>`) the failure
 	 * names, where it names one: a control's consequent code counts only on its predicted code's call.
 	 */
 	call?: string;
+	/**
+	 * The calls a reader comparison's failure compared. Their places are equal where it paired the readers in order, and
+	 * differ on a pair it made again once it took out the calls a control left unanswered. The failure for a call it took
+	 * out names only the full way's call, with `partial: null`.
+	 */
+	pair?: ReplayReaderPair;
 }
 
 /** What a storage call or database statement a failure names did, as a control receipt checks it. */
@@ -611,8 +690,8 @@ export interface ReplayControlVerdict {
 	consequent: Record<string, number>;
 	other: ReplayFailure[];
 	/**
-	 * Whether the run shows the control: its predicted code, only declared consequences on the same call, and a clean
-	 * receipt of each of its stops with the switch off.
+	 * Whether the run shows the control: its predicted code, at each of its stops where the fault fires at each, only
+	 * declared consequences on the same call, and a clean receipt of each of its stops with the switch off.
 	 */
 	counted: boolean;
 }

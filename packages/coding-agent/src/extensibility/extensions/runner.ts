@@ -27,7 +27,7 @@ import {
 	markPerCallContextMessage,
 	setContextHistoryIndex,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { addKeyAliases, canonicalKeyId, type KeyId, type Keybinding } from "@oh-my-pi/pi-tui";
+import { addKeyAliases, canonicalKeyId, type KeyId, type Keybinding, wrappedOriginal } from "@oh-my-pi/pi-tui";
 import { KEYBINDINGS, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "@oh-my-pi/pi-tui/keybinding-matchers";
 import { jsonDeepEquals, logger, structuredCloneDeep } from "@oh-my-pi/pi-utils";
@@ -50,6 +50,7 @@ import {
 	bindExtensionOptions,
 	bindOptionalExtensionFactory,
 	bindOptionalExtensionFunction,
+	observeExtensionCode,
 	overlay,
 } from "./boundary";
 import { ManagedTimers } from "./managed-timers";
@@ -1748,9 +1749,10 @@ export class ExtensionRunner {
 
 	/**
 	 * Transcript presenters in extension load order, skipping suspended extensions; none while
-	 * `extensionRenderers.transcriptPresenters` is off. Each answers plain data read inside its guard
-	 * (see `readTranscriptPresentation`), or `"full"` when it throws or answers something else,
-	 * reporting its first such failure through {@link emitError}.
+	 * `extensionRenderers.transcriptPresenters` is off. Each answers plain data read inside its guard,
+	 * observed as extension code since the answer's members may be getters (see `readTranscriptPresentation`),
+	 * or `"full"` when it throws or answers something else, reporting its first such failure through
+	 * {@link emitError}.
 	 */
 	getTranscriptPresenters(): TranscriptPresenter[] {
 		if (!this.settings || !cfgExtensionTranscriptPresenters.get(this.settings)) return [];
@@ -1767,7 +1769,7 @@ export class ExtensionRunner {
 					guarded = block => {
 						try {
 							const answer: unknown = presenter(block);
-							const presentation = readTranscriptPresentation(answer);
+							const presentation = observeExtensionCode(() => readTranscriptPresentation(answer), this.runtime);
 							if (presentation !== null) return presentation;
 							// An async presenter: nothing awaits its Promise, so a rejection must not go unhandled.
 							if (answer instanceof Promise) answer.catch(() => {});
@@ -1994,9 +1996,10 @@ export class ExtensionRunner {
 						// Only hooks reached inside the side-turn pipeline are blocked. The caller's own
 						// delivery callback runs outside the guard so work it starts (lazy subscriptions,
 						// timers) does not inherit a permanent block on later consultations.
-						const onTextDelta = bindOptionalExtensionFunction(options.onTextDelta, this.runtime);
+						const bound = bindExtensionOptions(options, this.runtime)!;
+						const onTextDelta = bound.onTextDelta;
 						const request = {
-							...options,
+							...bound,
 							onTextDelta: onTextDelta
 								? (delta: string) => this.#ephemeralTurnBlocker.exit(() => onTextDelta(delta))
 								: undefined,
@@ -2005,7 +2008,9 @@ export class ExtensionRunner {
 						return await this.#ephemeralTurnBlocker.run("ephemeral turn", () => runEphemeralTurn(request));
 					}
 				: undefined,
-			startLive: this.#startLiveFn,
+			startLive: this.#startLiveFn
+				? options => this.#startLiveFn!(bindExtensionOptions(options, this.runtime)!)
+				: undefined,
 			localProtocolOptions: this.localProtocolOptions,
 			memory: this.#getMemoryFn?.(),
 			// A getter, not a value: `createHandlerContext` scopes a handler via `Object.create(ctx)`, and
@@ -2026,7 +2031,7 @@ export class ExtensionRunner {
 								// Inherit the wrapper's own channels so a bare `ctx.invokeTool(params)` aborts
 								// and streams with the outer call. Explicit options win.
 								signal: options?.signal ?? delegation.signal,
-								onUpdate: options?.onUpdate ?? delegation.onUpdate,
+								onUpdate: bindOptionalExtensionFunction(options?.onUpdate, this.runtime) ?? delegation.onUpdate,
 								depth: (delegation.depth ?? 0) + 1,
 								callerContext: delegation.context,
 							})
@@ -2093,13 +2098,31 @@ export class ExtensionRunner {
 		const maybe = <F extends (...args: never[]) => unknown>(f: F | undefined): F | undefined =>
 			bindOptionalExtensionFactory(f, recorder);
 		const opts = <T extends object>(options: T | undefined): T | undefined => bindExtensionOptions(options, recorder);
+		// A `custom` dialog's overlay options, or the options its overlay factory answers, hold `visible`, which core
+		// calls later on every layout. They are read when core reads them, through the bound options.
+		const customOptions = <T extends { overlayOptions?: object | (() => object) }>(
+			options: T | undefined,
+		): T | undefined => {
+			const bound = opts(options);
+			if (bound === undefined || !("overlayOptions" in bound)) return bound;
+			const overlayOptions = (): unknown => {
+				const overlay: unknown = Reflect.get(bound, "overlayOptions", bound);
+				return typeof overlay === "function"
+					? () => opts(bindExtensionFunction(overlay as () => object, recorder, options as object)())
+					: opts(overlay as object | undefined);
+			};
+			return Object.create(Object.getPrototypeOf(bound), {
+				...Object.getOwnPropertyDescriptors(bound),
+				overlayOptions: { get: overlayOptions, enumerable: true, configurable: true },
+			}) as T;
+		};
 		const overrides: Partial<ExtensionUIContext> = {
 			select: (title, options, dialogOptions) => ui.select(title, options, opts(dialogOptions)),
 			confirm: (title, message, dialogOptions) => ui.confirm(title, message, opts(dialogOptions)),
 			input: (title, placeholder, dialogOptions) => ui.input(title, placeholder, opts(dialogOptions)),
 			editor: (title, prefill, dialogOptions, editorOptions) =>
 				ui.editor(title, prefill, opts(dialogOptions), opts(editorOptions)),
-			custom: (factory, options) => ui.custom(make(factory), opts(options)),
+			custom: (factory, options) => ui.custom(make(factory), customOptions(options)),
 			onTerminalInput: handler => ui.onTerminalInput(fn(handler)),
 			setWidget: (key, content, options) =>
 				ui.setWidget(key, typeof content === "function" ? make(content) : content, options),
@@ -2107,6 +2130,11 @@ export class ExtensionRunner {
 			setHeader: factory => ui.setHeader(maybe(factory)),
 			addAutocompleteProvider: factory => ui.addAutocompleteProvider(make(factory)),
 			setEditorComponent: factory => ui.setEditorComponent(maybe(factory)),
+			// The factory the extension installed, not core's wrapper of it, so the extension can compare it with its own.
+			getEditorComponent: () => {
+				const installed = ui.getEditorComponent();
+				return wrappedOriginal(installed) as typeof installed;
+			},
 		};
 		const bound = overlay(ui, overrides);
 		// A host may offer these dialogs only once it learns what its client supports, so each is read when used.

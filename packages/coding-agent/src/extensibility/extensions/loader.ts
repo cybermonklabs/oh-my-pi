@@ -36,7 +36,12 @@ import {
 	registerCarryRule as registerEntryCarryRule,
 } from "../../session/cold-entry-policy";
 import type { CustomMessagePayload } from "../../session/messages";
-import { registerSessionReducer, type SessionReducer } from "../../session/session-reducers";
+import { isHistoryGuardFailure } from "../../session/session-history-error";
+import {
+	isSessionReducerOfAnotherOwner,
+	registerSessionReducer,
+	type SessionReducer,
+} from "../../session/session-reducers";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
@@ -147,6 +152,22 @@ export class ExtensionRuntimeNotInitializedError extends Error {
 export class ExtensionRuntime implements IExtensionRuntime {
 	flagValues = new Map<string, boolean | string>();
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
+	#recordFailure: ((error: unknown) => void) | undefined;
+	/** Guard failures extension code let escape (a factory's, at binding) before the runner set the recorder. */
+	readonly #earlyFailures: unknown[] = [];
+
+	get recordExtensionFailure(): (error: unknown) => void {
+		return error => {
+			if (this.#recordFailure) this.#recordFailure(error);
+			else if (isHistoryGuardFailure(error)) this.#earlyFailures.push(error);
+		};
+	}
+
+	/** Set by the runner once it exists; a failure recorded before then is recorded now. */
+	set recordExtensionFailure(record: ((error: unknown) => void) | undefined) {
+		this.#recordFailure = record;
+		if (record) for (const error of this.#earlyFailures.splice(0)) record(error);
+	}
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -486,15 +507,18 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 					`not "${this.extension.resolvedPath}"`,
 			);
 		}
-		registerSessionReducer(reducer, {
-			owner: this.reducerOwner,
-			moduleHash: this.extension.moduleHash,
-			settings:
-				typeof settings === "function"
-					? bindExtensionFunction(settings as (...args: never[]) => unknown, this.runtime)
-					: settings,
-			bind: declared => bindExtensionMembers(declared, this.runtime),
-		});
+		// The very object another owner registered joins its registration: its settings and binding stand.
+		if (!isSessionReducerOfAnotherOwner(reducer, this.reducerOwner)) {
+			registerSessionReducer(reducer, {
+				owner: this.reducerOwner,
+				moduleHash: this.extension.moduleHash,
+				settings:
+					typeof settings === "function"
+						? bindExtensionFunction(settings as (...args: never[]) => unknown, this.runtime)
+						: settings,
+				bind: declared => bindExtensionMembers(declared, this.runtime),
+			});
+		}
 		(this.extension.sessionReducerIds ??= new Set()).add(reducer.id);
 	}
 
@@ -634,7 +658,9 @@ async function runExtensionFactory(
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
 
 	try {
-		await factory(api);
+		// A factory run again on reload may read a view it kept from an earlier session: a guard failure it lets escape
+		// is recorded once the runner has set the recorder, before the loader turns the throw into a load error.
+		await bindExtensionFunction(factory, runtime)(api);
 	} catch (error) {
 		runtime.pendingProviderRegistrations.splice(
 			0,

@@ -171,6 +171,8 @@ interface DyingClient {
 	die(): void;
 	/** Stop new heartbeat updates and wait for already-sent updates to answer. */
 	stopHeartbeats(): Promise<void>;
+	/** How many heartbeat updates the stop has refused so far. */
+	stoppedHeartbeats(): number;
 	/** End every wait with an error, and fail every later call at once, so the test can close the store. */
 	bury(): void;
 }
@@ -179,13 +181,16 @@ interface DyingClient {
  * A dead client stops sending statements and receiving answers, but its connections stay open. An
  * optional match kills it as soon as that statement answers; `die()` can also stop it mid-statement.
  */
-function dyingClient(client: SqlSessionStorageClient, fence?: RegExp): DyingClient {
+function dyingClient(client: SqlSessionStorageClient, leaseTable: string, fence?: RegExp): DyingClient {
+	// The heartbeat's update, in the one simple query of its transaction.
+	const heartbeatUpdate = new RegExp(`(?:^|; )UPDATE (?:"[^"]+"\\.)?${leaseTable} SET heartbeat_at = `);
 	let dead = false;
 	let buried = false;
 	const died = Promise.withResolvers<void>();
 	const graves: Array<(error: Error) => void> = [];
 	const updates = new Set<Promise<SqlSessionStorageResult>>();
 	let stopBeating = false;
+	let stopped = 0;
 	const die = () => {
 		dead = true;
 		died.resolve();
@@ -199,8 +204,11 @@ function dyingClient(client: SqlSessionStorageClient, fence?: RegExp): DyingClie
 	const dying = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
 			if (dead) return hang();
-			const heartbeat = query.startsWith("UPDATE ") && query.includes(" SET heartbeat_at = ");
-			if (heartbeat && stopBeating) throw new Error("heartbeat stopped by the test");
+			const heartbeat = heartbeatUpdate.test(query);
+			if (heartbeat && stopBeating) {
+				stopped++;
+				throw new Error("heartbeat stopped by the test");
+			}
 			const answer = executor.unsafe(query, values);
 			if (heartbeat) updates.add(answer);
 			try {
@@ -228,6 +236,7 @@ function dyingClient(client: SqlSessionStorageClient, fence?: RegExp): DyingClie
 			stopBeating = true;
 			await Promise.allSettled(updates);
 		},
+		stoppedHeartbeats: () => stopped,
 		bury() {
 			buried = true;
 			for (const reject of graves.splice(0)) reject(new Error(GONE));
@@ -244,7 +253,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			const holder = await db.open({
 				lease: SHORT,
 				wrap: client => {
-					dying = dyingClient(client, fence);
+					dying = dyingClient(client, db.leaseTable, fence);
 					return dying.client;
 				},
 			});
@@ -257,9 +266,18 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				const restarted = await db.open({ lease: SHORT, load: false });
 				// Reproduce a stale lease and an idle transaction at the same instant. Waiting for
 				// natural expiry would let the fixed server drop the lock before this probe.
-				// The aging UPDATE also waits for any heartbeat transaction that has answered but not committed.
+				// Heartbeats stop first, and one already sent has committed once it answered, so none refreshes the aged row.
 				await dying.stopHeartbeats();
 				await db.ageLease(ID, SHORT.expiryMs + 1);
+				// A heartbeat due after the aging reaches the stop, or else refreshes the row: either ends this wait.
+				const stopping = dying;
+				const stopped = stopping.stoppedHeartbeats();
+				await until(
+					async () =>
+						stopping.stoppedHeartbeats() > stopped || ((await db.leases(ID))[0]?.ageMs ?? 0) <= SHORT.expiryMs,
+					SHORT.heartbeatMs * 6,
+					{ what: "a heartbeat after the aging" },
+				);
 				written = append(holder, file, "lost append").catch((err: unknown) => err);
 				await waitForAppend(dying.died, written, "the lease fence");
 				const [before] = await db.leases(ID);
@@ -497,7 +515,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			const holder = await db.open({
 				lease: STALL_LEASE,
 				wrap: client => {
-					dying = dyingClient(client);
+					dying = dyingClient(client, db.leaseTable);
 					return dying.client;
 				},
 			});

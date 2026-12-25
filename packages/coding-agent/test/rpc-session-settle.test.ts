@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -393,6 +394,68 @@ describe("AgentSession settle waits on dispose", () => {
 		} finally {
 			release.resolve();
 			await prompt.catch(() => {});
+		}
+	});
+
+	// If this regresses, RPC's settle watcher writes `session_settled` for a session disposed while its check waited out
+	// background work: the check resumes once that work ends and finds the disposed session quiet.
+	test("RPC's settle check that resumes after its session was disposed writes no session_settled", async () => {
+		const manager = new AsyncJobManager({});
+		const mock = createMockModel({ handler: () => ({ content: ["ok"] }) });
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: {
+					model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+					systemPrompt: ["Test"],
+					tools: [],
+				},
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.inMemory(directory),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry: new ModelRegistry(authStorage, path.join(directory, "models.yml")),
+			agentId: "Main",
+			asyncJobManager: manager,
+		});
+		created = session;
+		// The job outlives the dispose: it ends only once the test lets it.
+		const finish = Promise.withResolvers<void>();
+		manager.register(
+			"bash",
+			"a background job",
+			async () => {
+				await finish.promise;
+				return "the background job finished";
+			},
+			{ ownerId: "Main" },
+		);
+		const frames: object[] = [];
+		const watcher = new RpcSessionSettleWatcher(
+			session,
+			frame => frames.push(frame),
+			() => false,
+		);
+		const settling = Promise.withResolvers<void>();
+		const settleAsyncWork = session.settleAsyncWork.bind(session);
+		spyOn(session, "settleAsyncWork").mockImplementation(options => {
+			settling.resolve();
+			return settleAsyncWork(options);
+		});
+		try {
+			watcher.markActive();
+			let checked = false;
+			const check = watcher.check().finally(() => {
+				checked = true;
+			});
+			await withTimeout(settling.promise, 5_000, "the check never waited out the background work");
+			await session.dispose();
+			const waitingAfterDispose = !checked;
+			finish.resolve();
+			await withTimeout(check, 5_000, "the check did not resume once the background work ended");
+			expect({ waitingAfterDispose, frames }).toEqual({ waitingAfterDispose: true, frames: [] });
+		} finally {
+			finish.resolve();
 		}
 	});
 });

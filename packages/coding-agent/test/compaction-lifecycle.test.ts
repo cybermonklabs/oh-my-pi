@@ -3,6 +3,7 @@ import { CompactionCancelledError, type CompactionResult } from "@oh-my-pi/pi-ag
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { conversationPosition } from "@oh-my-pi/pi-coding-agent/modes/utils/conversation-position";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { readResumeRecord, RESUME_RECORD_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
@@ -13,6 +14,7 @@ import { type Component, Container, Spacer } from "@oh-my-pi/pi-tui";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { getThemeByName, setThemeInstance, type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { deterministic, generateEveryKindSession } from "./session/resume-tail-fixture";
 
 const COMMAND_COUNT_PADDING = "test.command-count.padding";
 registerCarryRule(COMMAND_COUNT_PADDING, "none");
@@ -227,7 +229,7 @@ describe("compaction queued for the next yield", () => {
 		const sessionManager = {
 			branch: [{ id: "e1" }, { id: "e2" }],
 			getSessionId: () => "s1",
-			getBranch: () => sessionManager.branch,
+			getLoadedBranch: () => sessionManager.branch,
 			getEntries: () => [{ type: "message" }],
 			isHistoryLoaded: () => true,
 		};
@@ -247,6 +249,31 @@ describe("compaction queued for the next yield", () => {
 		const controller = new CommandController(ctx);
 		const handleCompactCommand = vi.spyOn(controller, "handleCompactCommand");
 		return { state, ctx, sessionManager, controller, handleCompactCommand, flushCompactionQueue, compactingAtFlush };
+	}
+
+	/**
+	 * A session read from its newest compaction on whose held branch is `tip`: each read of the entries before the cut
+	 * waits on its own entry of `reads` (`readStarted` resolves as it starts), and one that settles puts `older`, before
+	 * the cut, on the branch.
+	 */
+	function readingManager() {
+		const reads: PromiseWithResolvers<void>[] = [];
+		const readStarted = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		let loaded = false;
+		const manager = {
+			getSessionId: () => "s1",
+			getLoadedBranch: () => (loaded ? [{ id: "older" }, { id: "tip" }] : [{ id: "tip" }]),
+			isHistoryLoaded: () => loaded,
+			loadHistory: vi.fn(() => {
+				const read = Promise.withResolvers<void>();
+				readStarted[reads.length]?.resolve();
+				reads.push(read);
+				return read.promise.then(() => {
+					loaded = true;
+				});
+			}),
+		};
+		return { manager, reads, readStarted };
 	}
 
 	it("runs the queued compaction once the session is idle", async () => {
@@ -323,6 +350,103 @@ describe("compaction queued for the next yield", () => {
 		expect(ctx.restoreCompactionQueueToEditor).toHaveBeenCalledTimes(1);
 		expect(handleCompactCommand).not.toHaveBeenCalled();
 		expect(flushCompactionQueue).not.toHaveBeenCalled();
+	});
+
+	it("compacts a request queued on a session opened from its newest compaction, reading older entries only for a leaf before the cut", async () => {
+		using dir = TempDir.createSync("@omp-yield-compaction-partial-");
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path());
+		undo();
+		const partial = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			const { ctx, controller, handleCompactCommand } = buildYieldCtx();
+			handleCompactCommand.mockResolvedValue("ok");
+			// Queued at the leaf, which the entries held hold.
+			Object.assign(ctx, {
+				sessionManager: partial,
+				yieldCompaction: { text: "/compact soft", ...conversationPosition(partial), mode: "soft" },
+			});
+
+			await controller.runYieldCompaction();
+
+			expect(handleCompactCommand).toHaveBeenCalledTimes(1);
+			expect(partial.isHistoryLoaded()).toBe(false);
+
+			// Queued at a request before the cut, on the branch.
+			ctx.yieldCompaction = {
+				text: "/compact soft",
+				sessionId: partial.getSessionId(),
+				leafId: fixture.olderRequest,
+				mode: "soft",
+			};
+
+			await controller.runYieldCompaction();
+
+			expect(handleCompactCommand).toHaveBeenCalledTimes(2);
+			expect(ctx.restoreCompactionQueueToEditor).not.toHaveBeenCalled();
+			expect(ctx.yieldCompaction).toBeUndefined();
+			expect(partial.isHistoryLoaded()).toBe(true);
+		} finally {
+			await partial.close();
+		}
+	}, 120_000);
+
+	it("serves the request that replaced one whose read of the older entries failed, returning no queue", async () => {
+		const { ctx, controller, handleCompactCommand } = buildYieldCtx();
+		handleCompactCommand.mockResolvedValue("ok");
+		const { manager, reads, readStarted } = readingManager();
+		const showError = vi.fn();
+		Object.assign(ctx, {
+			sessionManager: manager,
+			showError,
+			yieldCompaction: { text: "/compact soft", sessionId: "s1", leafId: "older", mode: "soft" },
+		});
+
+		const running = controller.runYieldCompaction();
+		await readStarted[0]!.promise;
+		// Dequeued, and another `/compact` queued at the held leaf, while the read ran.
+		ctx.yieldCompaction = {
+			text: "/compact the newer one",
+			sessionId: "s1",
+			leafId: "tip",
+			instructions: "the newer one",
+		};
+		reads[0]!.reject(new Error("disk gone"));
+		await running;
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(ctx.restoreCompactionQueueToEditor).not.toHaveBeenCalled();
+		expect(handleCompactCommand).toHaveBeenCalledTimes(1);
+		expect(handleCompactCommand).toHaveBeenCalledWith("the newer one", undefined, expect.any(Function), {
+			origin: "outside",
+		});
+	});
+
+	it("judges the request again after a switch that began while its read of the older entries failed, returning no queue", async () => {
+		const { state, ctx, controller, handleCompactCommand } = buildYieldCtx();
+		handleCompactCommand.mockResolvedValue("ok");
+		const { manager, reads, readStarted } = readingManager();
+		const showError = vi.fn();
+		Object.assign(ctx, {
+			sessionManager: manager,
+			showError,
+			yieldCompaction: { text: "/compact soft", sessionId: "s1", leafId: "older", mode: "soft" },
+		});
+
+		const running = controller.runYieldCompaction();
+		await readStarted[0]!.promise;
+		state.transitioning = true;
+		reads[0]!.reject(new Error("disk gone"));
+		// The switch rolls back, and the request is judged again: its read succeeds this time.
+		const next = await Promise.race([running.then(() => "settled"), readStarted[1]!.promise.then(() => "read")]);
+		if (next === "read") reads[1]!.resolve();
+		await running;
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(ctx.restoreCompactionQueueToEditor).not.toHaveBeenCalled();
+		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, "soft", expect.any(Function), { origin: "outside" });
 	});
 
 	it("releases held follow-ups after a compaction started elsewhere ends", async () => {

@@ -3,7 +3,8 @@
  * subagent, and how its adoption lives on across that worker's life. Real child `AgentSession`s homed on one pooled
  * worker (the direct-module entry, wrapped by a test fixture), watched from main as a focused view watches them,
  * against a scripted OpenAI-compatible server. Also what main keeps of the subagents of a worker that exits, as a
- * crash ends it, and the MCP tools a subagent revived across such a crash comes back with.
+ * crash ends it, the MCP tools a subagent revived across such a crash comes back with, and how main's idle TTL meets a
+ * follow-up turn that took a worker-homed subagent's session before main heard of the turn.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
@@ -45,6 +46,7 @@ import {
 import { EventBus } from "../../src/utils/event-bus";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import type { SubagentHeapRequest, SubagentHeapWritten } from "../fixtures/subagent-heap-hook";
+import type { SubagentSessionFault, SubagentSessionFaultAnswer } from "../fixtures/subagent-session-fault-hook";
 import type { SubagentStall } from "../fixtures/subagent-stall-hook";
 import type { SubagentUnpublishedScope } from "../fixtures/subagent-unpublished-hook";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -181,11 +183,13 @@ interface FirstCall {
  * user message: {@link taskOf}`(name)` → first the call {@link callsFirst} or {@link readsFirst} set for `name`, if
  * any, then {@link answerOf}`(name)` once that call's result lets it answer (else `tool failed: <result>`), the
  * answering turn held first while a {@link gate} for `name` is set; {@link followUpOf}`(name)` → `remembered <name>`
- * when the request also carries that task and its answer, else `forgot <name>`. Everything else → `pong`.
+ * when the request also carries that task and its answer, else `forgot <name>`, held first while a
+ * {@link gateFollowUp} for `name` is set. Everything else → `pong`.
  */
 class ParkModelServer {
 	readonly #server: Bun.Server<undefined>;
 	readonly #gates = new Map<string, TurnGate>();
+	readonly #followUpGates = new Map<string, TurnGate>();
 	/** Per subagent name, the call its task turn makes before it answers. */
 	readonly #firstCalls = new Map<string, FirstCall>();
 
@@ -197,6 +201,13 @@ class ParkModelServer {
 	gate(name: string): { held: Promise<void>; open: () => void } {
 		const gate: TurnGate = { held: Promise.withResolvers<void>(), open: Promise.withResolvers<void>() };
 		this.#gates.set(name, gate);
+		return { held: gate.held.promise, open: () => gate.open.resolve() };
+	}
+
+	/** Hold the next follow-up turn of `name` until `open()`; `held` resolves once that turn waits. */
+	gateFollowUp(name: string): { held: Promise<void>; open: () => void } {
+		const gate: TurnGate = { held: Promise.withResolvers<void>(), open: Promise.withResolvers<void>() };
+		this.#followUpGates.set(name, gate);
 		return { held: gate.held.promise, open: () => gate.open.resolve() };
 	}
 
@@ -236,7 +247,7 @@ class ParkModelServer {
 	}
 
 	stop(): void {
-		for (const gate of this.#gates.values()) gate.open.resolve();
+		for (const gate of [...this.#gates.values(), ...this.#followUpGates.values()]) gate.open.resolve();
 		this.#server.stop(true);
 	}
 
@@ -259,6 +270,12 @@ class ParkModelServer {
 		let reply: ScriptedReply = { text: "pong" };
 		if (turn?.[1] === "follow-up") {
 			const name = turn[2]!;
+			const gate = this.#followUpGates.get(name);
+			if (gate) {
+				this.#followUpGates.delete(name);
+				gate.held.resolve();
+				await gate.open.promise;
+			}
 			const said = (role: string, text: string) =>
 				messages.some(message => message.role === role && messageText(message.content).includes(text));
 			reply = {
@@ -1048,6 +1065,118 @@ function recordFacts(id: string): { status: string | undefined; mcpToolGrants: u
 	return { status: ref?.status, mcpToolGrants: ref?.history?.mcpToolGrants };
 }
 
+/** `id`'s status in main's registry. */
+function statusOf(id: string): string | undefined {
+	return AgentRegistry.global().get(id)?.status;
+}
+
+/** Named in `test/fixtures/subagent-session-fault-hook.ts`, which listens on it in each worker. */
+const SESSION_FAULT_CHANNEL = "omp-test-subagent-session-fault";
+/** The in-place edit a worker-homed subagent owes the rewrite of. */
+const OWED_EDIT = `omp-test-owed-edit-${SCRIPT_ID}`;
+
+/** Have the one live worker apply `fault` to the subagent it hosts; see the session fault hook. */
+async function sessionFault(fault: SubagentSessionFault): Promise<SubagentSessionFaultAnswer> {
+	const channel = new BroadcastChannel(SESSION_FAULT_CHANNEL);
+	try {
+		const answer = Promise.withResolvers<SubagentSessionFaultAnswer>();
+		channel.onmessage = event => answer.resolve(event.data);
+		channel.postMessage(fault);
+		return await answer.promise;
+	} finally {
+		channel.close();
+	}
+}
+
+/**
+ * Main's word of a worker-homed agent's session, read late, as a loaded main thread reads it: from the agent's next
+ * `idle` on ({@link MirrorLag.holdFromNextIdle}), the agent's status changes and its mirror's patches
+ * (`ircWakesPending` among them) wait here until released, each kind in the order it came.
+ */
+interface MirrorLag {
+	holdFromNextIdle(): void;
+	/** Apply the held `idle` changes: main reads the agent idle, and its idle TTL starts. */
+	releaseIdle(): void;
+	/** Apply every held status change, and hold no more. */
+	releaseStatuses(): void;
+	/** Apply every held patch; with `keepHolding`, go on holding the ones that come later. */
+	releasePatches(keepHolding?: boolean): void;
+	/**
+	 * Run the next owed write of the agent's session (`writeOwedTranscript`, which a park makes before it commits) as
+	 * `handler`, given the real write. Resolves once the park that asked for it acted on its outcome.
+	 */
+	onOwedWrite(handler: (write: () => Promise<void>) => Promise<void>): Promise<void>;
+}
+
+/** {@link MirrorLag} for the agent `id`; teardown puts main's registry and mirrors back. */
+function lagMirror(id: string): MirrorLag {
+	const registry = AgentRegistry.global();
+	const setStatus = registry.setStatus.bind(registry);
+	const { applyPatch, writeOwedTranscript } = RemoteAgentSession.prototype;
+	let armed = false;
+	let holdStatuses = false;
+	let holdPatches = false;
+	let statuses: { idle: boolean; apply: () => void }[] = [];
+	let patches: (() => void)[] = [];
+	let owedWrite:
+		| { handler: (write: () => Promise<void>) => Promise<void>; acted: PromiseWithResolvers<void> }
+		| undefined;
+	registry.setStatus = (agentId, status, expected) => {
+		if (agentId === id && armed && status === "idle") {
+			armed = false;
+			holdStatuses = true;
+			holdPatches = true;
+		}
+		if (agentId !== id || !holdStatuses) return setStatus(agentId, status, expected);
+		statuses.push({ idle: status === "idle", apply: () => void setStatus(agentId, status, expected) });
+		return true;
+	};
+	RemoteAgentSession.prototype.applyPatch = function (this: RemoteAgentSession, patch) {
+		if (this.agentId !== id || !holdPatches) return applyPatch.call(this, patch);
+		patches.push(() => applyPatch.call(this, patch));
+	};
+	RemoteAgentSession.prototype.writeOwedTranscript = function (this: RemoteAgentSession) {
+		const write = () => writeOwedTranscript.call(this);
+		const next = this.agentId === id ? owedWrite : undefined;
+		if (!next) return write();
+		owedWrite = undefined;
+		const outcome = next.handler(write);
+		// Taken after the park's own await of `outcome`, so it runs once the park acted on that outcome.
+		queueMicrotask(() => void outcome.then(next.acted.resolve, () => next.acted.resolve()));
+		return outcome;
+	};
+	cleanups.add(() => {
+		Reflect.deleteProperty(registry, "setStatus");
+		RemoteAgentSession.prototype.applyPatch = applyPatch;
+		RemoteAgentSession.prototype.writeOwedTranscript = writeOwedTranscript;
+	});
+	return {
+		holdFromNextIdle: () => {
+			armed = true;
+		},
+		releaseIdle: () => {
+			const idle = statuses.filter(held => held.idle);
+			statuses = statuses.filter(held => !held.idle);
+			for (const held of idle) held.apply();
+		},
+		releaseStatuses: () => {
+			holdStatuses = false;
+			for (const held of statuses.splice(0)) held.apply();
+		},
+		releasePatches: (keepHolding = false) => {
+			holdPatches = keepHolding;
+			const held = patches;
+			patches = [];
+			for (const apply of held) apply();
+		},
+		onOwedWrite: handler => {
+			const acted = Promise.withResolvers<void>();
+			owedWrite = { handler, acted };
+			return acted.promise;
+		},
+	};
+}
+
 /** What the busy-worker cases read of `Parked`, parked on the pool's one worker while that worker still runs `Busy`. */
 interface ParkedBesideBusy {
 	readonly worker: SubagentWorker;
@@ -1473,6 +1602,94 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 					{ server: "alpha", tool: LOADED_TOOL },
 					{ server: "beta", tool: LOADED_TOOL },
 				],
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
+
+describe("a worker-homed subagent's idle TTL against a follow-up that took its session", () => {
+	it(
+		"keeps the session of a follow-up turn that main's idle TTL raced, and parks the agent with its owed edit once it is idle again",
+		async () => {
+			// If this regresses, an idle TTL that read a worker-homed agent idle before main heard of a follow-up turn
+			// that took its session parks the agent anyway once the session's owed write is done: the turn is cut off
+			// and answers nothing. Or the TTL, backing off, never comes back, and an agent left idle stays unparked.
+			usePool(workerPool("subagent-session-fault-worker.ts", 600_000));
+			settings = isolatedSettings(PARK_TTL_MS);
+			await runAndPark("Parked");
+			const file = AgentRegistry.global().get("Parked")?.sessionFile;
+			if (!file) throw new Error("expected Parked's transcript");
+			const lag = lagMirror("Parked");
+
+			// The idle TTL fires while the follow-up's turn waits on the model: main heard nothing of the turn until
+			// the park's owed write, and hears of its IRC wake hold and `running` before that write answers.
+			const turn = server.gateFollowUp("Parked");
+			let parkedDuringTurn = false;
+			const stopWatching = AgentRegistry.global().onChange(event => {
+				if (event.ref.id === "Parked" && event.ref.status === "parked") parkedDuringTurn = true;
+			});
+			cleanups.add(stopWatching);
+			lag.holdFromNextIdle();
+			const racedPark = lag.onOwedWrite(async write => {
+				lag.releasePatches();
+				lag.releaseStatuses();
+				await write();
+			});
+			const answering = followUp("Parked");
+			await turn.held;
+			lag.releaseIdle();
+			await racedPark;
+			// A park that went on has disposed the session: the turn is aborted, and its model answer never comes.
+			if (statusOf("Parked") !== "parked") turn.open();
+			const raced = { answer: await answering, parkedDuringTurn };
+			stopWatching();
+			expect(raced).toEqual({ answer: "remembered Parked", parkedDuringTurn: false });
+
+			// The turn's end starts the idle TTL again, which parks the agent.
+			await waitFor(() => statusOf("Parked") === "parked");
+			await AgentLifecycleManager.global().park("Parked");
+
+			// The idle TTL fires again before main heard of the next follow-up's turn, and the park's owed write outlasts
+			// that whole turn: main hears the turn start and end while the park waits on the write, and hears the
+			// session let go of its IRC wakes only after the park looked again. The park backs off with the agent idle;
+			// only its own re-armed TTL can park the agent now, once the session owes an edit.
+			const next = server.gateFollowUp("Parked");
+			lag.holdFromNextIdle();
+			const idlePark = lag.onOwedWrite(async write => {
+				lag.releasePatches(true);
+				lag.releaseStatuses();
+				next.open();
+				await waitFor(() => statusOf("Parked") === "idle");
+				await write();
+			});
+			const answeringNext = followUp("Parked");
+			await next.held;
+			lag.releaseIdle();
+			await idlePark;
+			const afterBackOff = statusOf("Parked");
+			const answer = await answeringNext;
+			const { owed } = await sessionFault({ kind: "owe-edit", file, edit: OWED_EDIT, refusals: 0 });
+			lag.releasePatches();
+			const parkedOnceIdle = await waitFor(() => statusOf("Parked") === "parked", 30_000).then(
+				() => true,
+				() => false,
+			);
+			if (parkedOnceIdle) await AgentLifecycleManager.global().park("Parked");
+			expect({
+				answer,
+				afterBackOff,
+				owed,
+				parkedOnceIdle,
+				parkError: AgentRegistry.global().get("Parked")?.parkError,
+				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
+			}).toEqual({
+				answer: "remembered Parked",
+				afterBackOff: "idle",
+				owed: true,
+				parkedOnceIdle: true,
+				parkError: undefined,
+				edited: true,
 			});
 		},
 		TEST_TIMEOUT_MS,

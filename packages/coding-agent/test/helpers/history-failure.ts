@@ -5,9 +5,13 @@
  */
 import { expect, spyOn } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -19,6 +23,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { type HistoryGuard, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 
 export type HistoryFailureKind = "fence" | "revoked";
 export const HISTORY_FAILURE_KINDS: HistoryFailureKind[] = ["fence", "revoked"];
@@ -107,19 +112,27 @@ export function macrotask(): Promise<void> {
 	return promise;
 }
 
-/** An `AgentSession` over a session opened from its cut, its mock model answering each prompt. */
+/**
+ * An `AgentSession` over a session opened from its cut, its mock model answering each prompt with `responses`;
+ * `options.extension`, when given, is its one plugin, and `options.asyncJobs`, when given, the agent id it runs as and
+ * the job manager whose jobs that agent owns, as the async-delivery tests build a session.
+ */
 export interface ResumedSession extends OpenedFromCut {
 	session: AgentSession;
 	close(): Promise<void>;
 }
 
-export async function openResumedSession(file: string, dir: string): Promise<ResumedSession> {
+export async function openResumedSession(
+	file: string,
+	dir: string,
+	responses: MockResponseSource = [{ content: ["acknowledged"] }, { content: ["again"] }],
+	options: {
+		extension?: ExtensionFactory;
+		asyncJobs?: { agentId: string; manager: AsyncJobManager };
+	} = {},
+): Promise<ResumedSession> {
 	const opened = await openFromCut(file, dir);
-	const mock = createMockModel({
-		provider: "openai",
-		id: "gpt-test",
-		responses: [{ content: ["acknowledged"] }, { content: ["again"] }],
-	});
+	const mock = createMockModel({ provider: "openai", id: "gpt-test", responses });
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("openai", "test-key");
 	const agent = new Agent({
@@ -128,11 +141,27 @@ export async function openResumedSession(file: string, dir: string): Promise<Res
 		convertToLlm,
 		streamFn: mock.stream,
 	});
+	const modelRegistry = new ModelRegistry(authStorage);
+	let extensionRunner: ExtensionRunner | undefined;
+	if (options.extension) {
+		const runtime = new ExtensionRuntime();
+		const plugin = await loadExtensionFromFactory(
+			options.extension,
+			dir,
+			new EventBus(),
+			runtime,
+			"<resumed-session>",
+		);
+		extensionRunner = new ExtensionRunner([plugin], runtime, dir, opened.manager, modelRegistry);
+	}
 	const session = new AgentSession({
 		agent,
 		sessionManager: opened.manager,
 		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry,
+		extensionRunner,
+		agentId: options.asyncJobs?.agentId,
+		asyncJobManager: options.asyncJobs?.manager,
 	});
 	return {
 		...opened,
@@ -160,4 +189,73 @@ export function failAssistantStore(kind: HistoryFailureKind, opened: OpenedFromC
 		return append(message);
 	});
 	return { thrown };
+}
+
+/**
+ * The waits a test closes a session during, and which of them were still pending at the close. A test that counts a
+ * wait as a waiter at the close checks that the wait had not returned by then: a wait that returned at once proves
+ * nothing about its hold.
+ */
+export class PendingWaits {
+	readonly #pending = new Map<string, number>();
+	readonly #reached = new Map<string, PromiseWithResolvers<void>>();
+	#atClose: string[] | undefined;
+
+	/** Counts `wait` as pending under `name` until it settles. Answers `wait`. */
+	track<T>(name: string, wait: Promise<T>): Promise<T> {
+		this.#pending.set(name, (this.#pending.get(name) ?? 0) + 1);
+		const settle = (): void => {
+			this.#pending.set(name, this.#pending.get(name)! - 1);
+		};
+		wait.then(settle, settle);
+		this.#reachedOf(name).resolve();
+		return wait;
+	}
+
+	/** Settles once a wait named `name` started. */
+	reached(name: string): Promise<void> {
+		return this.#reachedOf(name).promise;
+	}
+
+	#reachedOf(name: string): PromiseWithResolvers<void> {
+		let reached = this.#reached.get(name);
+		if (!reached) {
+			reached = Promise.withResolvers<void>();
+			this.#reached.set(name, reached);
+		}
+		return reached;
+	}
+
+	/**
+	 * Calls through `target`'s `method` and tracks each call that answers a promise under "`method` from `caller`",
+	 * where `caller` is the source function that made it with its file ("test" for test code), so one call site's wait
+	 * is told from another's whatever waiter it passes. A call that answers no promise waits on nothing.
+	 */
+	spy<T extends object, K extends keyof T & string>(target: T, method: K): void {
+		const call = target[method] as (...args: unknown[]) => unknown;
+		const waits = this;
+		spyOn(target, method as never).mockImplementation(function (this: unknown, ...args: unknown[]) {
+			const result = call.apply(this, args);
+			if (!(result instanceof Promise)) return result;
+			return waits.track(`${method} from ${sourceCaller(new Error().stack)}`, result);
+		} as never);
+	}
+
+	/** Records the waits pending now as those pending at the close; a later call records nothing. */
+	recordClose(): void {
+		this.#atClose ??= [...this.#pending].filter(([, count]) => count > 0).map(([name]) => name);
+	}
+
+	/** Whether a wait named `name` was pending when {@link recordClose} ran. */
+	pendingAtClose(name: string): boolean {
+		if (!this.#atClose) throw new Error("No close was recorded");
+		return this.#atClose.includes(name);
+	}
+}
+
+/** The source function whose call `stack` records, with its file: its first frame under a `src` directory, or "test". */
+function sourceCaller(stack: string | undefined): string {
+	const frame = stack?.split("\n").find(line => line.includes("/src/"));
+	const match = frame?.trim().match(/^at (?:async )?(\S+) \(.*\/([^/]+?):\d+:\d+\)$/);
+	return match ? `${match[1]} (${match[2]})` : "test";
 }

@@ -1,6 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ReplayCompactionPlan, ReplayManifest, ReplayProcessInput } from "./contracts";
+import type {
+	ReplayCommand,
+	ReplayCompactionPlan,
+	ReplayManifest,
+	ReplayModelCaller,
+	ReplayProcessInput,
+} from "./contracts";
 import {
 	installNetworkGuard,
 	loopbackEndpoint,
@@ -11,7 +17,8 @@ import {
 	validateReplayDsn,
 } from "./network-guard";
 import { digest, REPLAY_OBSERVER, ReplayObserver, serviceAnswer } from "./process-observer";
-import { transformSource } from "./process-transform";
+import { TRANSFORMED_SOURCES, transformSource } from "./process-transform";
+import { publishReplayFile } from "./publish";
 import type { ReplayServices } from "./services";
 
 const inputFile = process.env.OMP_REPLAY_PROCESS_INPUT;
@@ -28,7 +35,7 @@ const control = input.control;
 const transformCache = path.join(input.runDir, "transform-cache");
 fs.mkdirSync(transformCache, { recursive: true, mode: 0o700 });
 const transformVersion = digest(
-	`${fs.readFileSync(import.meta.path, "utf8")}\0${fs.readFileSync(path.join(import.meta.dir, "process-transform.ts"), "utf8")}\0${smoke}\0${control}`,
+	`${fs.readFileSync(import.meta.path, "utf8")}\0${fs.readFileSync(path.join(import.meta.dir, "process-transform.ts"), "utf8")}\0${fs.readFileSync(path.join(import.meta.dir, "compaction-final-section-transform.ts"), "utf8")}\0${smoke}\0${control}`,
 );
 if (process.env.OMP_REPLAY_TRANSFORM_WARM === "1") {
 	const sourceRoot = path.resolve(import.meta.dir, "../../../src");
@@ -135,9 +142,11 @@ const hindsightUrl = new URL(hindsightBase);
 const plan = input.compactionPlanFile
 	? (JSON.parse(fs.readFileSync(input.compactionPlanFile, "utf8")) as ReplayCompactionPlan)
 	: null;
-// The turn's completion requests and those the process sends before the turn (background one-shots, such as the
-// skill description compressions an open starts) are counted apart, so how many startup requests a way sends moves
-// neither the request that gets the turn's answer and the plan's usage nor the ids the turn's replies store.
+// The turn's completion requests and the others are counted apart: those sent before the turn, and every one the
+// skill-description compressor sends, whenever it reaches the stand-in (`turnOwnsRequest`). So how many compressions
+// a way sends, and whether one arrives after the turn began, moves neither the request that gets the turn's answer and
+// the plan's usage, nor the listener release, nor the ids the turn's replies store. Other background work that reaches
+// the stand-in after the turn began would still count as the turn's.
 let turnRequest = 0;
 let startupRequest = 0;
 
@@ -149,15 +158,20 @@ const COMPLETION_ROUTES: Record<string, readonly string[]> = {
 };
 
 /**
- * The stand-in's reply to completion request `request` in the recorded model's own wire API: the turn's answer on
- * the turn's first request (`answer`), with the compaction plan's usage, and a compaction summary on every other.
- * Usage is encoded as the product's own gateway encoders do (`*-server.ts`), and ids are fixed by the request's
- * label, so both ways of a stop store the same reply.
+ * The stand-in's reply to completion request `request` in the wire API of the model `caller` dispatched it for: the
+ * turn's answer on the turn's first request (`answer`), with the compaction plan's usage, and a compaction summary on
+ * every other. Usage is encoded as the product's own gateway encoders do (`*-server.ts`), and ids are fixed by the
+ * request's label, so both ways of a stop store the same reply.
  */
-function modelResponse(body: Record<string, unknown>, request: string, answer: boolean): Response {
-	const api = observer.stop.model.api;
+function modelResponse(
+	body: Record<string, unknown>,
+	request: string,
+	answer: boolean,
+	caller: ReplayModelCaller,
+): Response {
+	const api = caller.api;
 	const usage = answer && plan ? plan.usage : { input: 10, output: 3, cacheRead: 0, cacheWrite: 0 };
-	const model = observer.stop.model.id;
+	const model = caller.model;
 	const text = answer ? "Synthetic replay answer." : "## Summary\nSynthetic replay compaction summary.\n";
 	const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
 	const stream = (events: string): Response =>
@@ -275,11 +289,19 @@ const guardedFetch = globalThis.fetch;
 // starts (the Envoy role claim) could land on either side of the reply, and the two ways would write their
 // entries in different orders. A reply waits until no service call is in flight and each answered one's
 // continuation has had a turn of the event loop. A service answer is read whole before it counts as answered.
+// A background reply (`turnOwned` false) does not wait for the listener calls held for the turn: only the turn's
+// request releases them, and under `providers.maxInFlightRequests` the background request can hold the slot the
+// turn's request needs until its reply is read.
 let servicesInFlight = 0;
+let listenersHeld = 0;
 const quietWaiters: (() => void)[] = [];
-async function servicesQuiet(): Promise<void> {
+function serviceSettled(): void {
+	if (servicesInFlight === listenersHeld) for (const wake of quietWaiters.splice(0)) wake();
+}
+async function servicesQuiet(turnOwned: boolean): Promise<void> {
+	const busy = (): boolean => servicesInFlight > (turnOwned ? 0 : listenersHeld);
 	for (;;) {
-		if (servicesInFlight > 0) {
+		if (busy()) {
 			const quiet = Promise.withResolvers<void>();
 			quietWaiters.push(quiet.resolve);
 			await quiet.promise;
@@ -287,7 +309,7 @@ async function servicesQuiet(): Promise<void> {
 		const turn = Promise.withResolvers<void>();
 		setImmediate(turn.resolve);
 		await turn.promise;
-		if (servicesInFlight === 0) return;
+		if (!busy()) return;
 	}
 }
 // During the turn, a listener answer waits for the turn's first model completion request. The Envoy role claim
@@ -406,24 +428,27 @@ const routedFetch = async (resource: string | URL | Request, init?: RequestInit)
 		const kind = request.method === "GET" ? "models" : "completion";
 		const receipt = observer.request("model", kind, raw, request.method, url);
 		receipt.received(true);
+		// A completion is answered in the wire API of the model it was dispatched for: a background one of a role's model
+		// can use another API than the stop's.
+		const caller = observer.modelCaller();
 		let response: Response;
 		if (request.method === "GET" && ["/v1/models", "/models"].includes(url.pathname))
 			response = Response.json({
 				data: [{ id: observer.stop.model.id, type: "model", display_name: "Replay" }],
 				has_more: false,
 			});
-		else if (request.method === "POST" && (COMPLETION_ROUTES[observer.stop.model.api] ?? []).includes(url.pathname)) {
-			const turn = observer.turnStarted;
+		else if (request.method === "POST" && caller && (COMPLETION_ROUTES[caller.api] ?? []).includes(url.pathname)) {
+			const turn = observer.turnOwnsRequest();
 			const label = turn ? String(++turnRequest) : `startup_${++startupRequest}`;
 			const body = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
-			response = modelResponse(body, label, turn && turnRequest === 1);
-			releaseListener();
-			await servicesQuiet();
+			response = modelResponse(body, label, turn && turnRequest === 1, caller);
+			if (turn) releaseListener();
+			await servicesQuiet(turn);
 		} else {
 			observer.snapshot("unregistered-model-route", {
 				method: request.method,
 				path: url.pathname,
-				api: observer.stop.model.api,
+				api: caller?.api ?? null,
 			});
 			receipt.refused();
 			throw new Error("replay-model-route-unregistered");
@@ -448,7 +473,13 @@ const routedFetch = async (resource: string | URL | Request, init?: RequestInit)
 			const hold = service === "listener" ? listenerHold : undefined;
 			if (hold && hold.state !== "released") {
 				hold.held++;
-				await hold.gate.promise;
+				listenersHeld++;
+				serviceSettled();
+				try {
+					await hold.gate.promise;
+				} finally {
+					listenersHeld--;
+				}
 			}
 			receipt.received(false);
 			const answer = serviceAnswer(response.status, new Uint8Array(bytes));
@@ -464,7 +495,8 @@ const routedFetch = async (resource: string | URL | Request, init?: RequestInit)
 			receipt.failed();
 			throw error;
 		} finally {
-			if (--servicesInFlight === 0) for (const wake of quietWaiters.splice(0)) wake();
+			servicesInFlight--;
+			serviceSettled();
 		}
 	}
 	return guardedFetch(request);
@@ -475,9 +507,7 @@ function cachedTransform(source: string, file: string): string {
 	const cached = path.join(transformCache, `${digest(`${transformVersion}\0${file}\0${source}`)}.ts`);
 	if (fs.existsSync(cached)) return fs.readFileSync(cached, "utf8");
 	const contents = transformSource(source, file, { control, smoke });
-	const temporary = `${cached}.${process.pid}.tmp`;
-	fs.writeFileSync(temporary, contents, { mode: 0o600 });
-	fs.renameSync(temporary, cached);
+	publishReplayFile(cached, contents);
 	return contents;
 }
 
@@ -497,7 +527,7 @@ Bun.plugin({
 	setup(build) {
 		// Match only the transformed sources: Bun's runtime plugin rejects an onLoad that declines a matched module.
 		// The callback stays synchronous because Bun refuses a `require()` of a module behind an async onLoad.
-		build.onLoad({ filter: /^[^?]*\/coding-agent\/src\/[^?]*\.ts(?:\?.*)?$/ }, args => {
+		build.onLoad({ filter: TRANSFORMED_SOURCES }, args => {
 			const file = args.path.split("?")[0]!;
 			const source = fs.readFileSync(file, "utf8");
 			return { contents: file.endsWith(".d.ts") ? source : cachedTransform(source, file), loader: "ts" };
@@ -509,7 +539,7 @@ const commandFile = path.join(input.processDir, "control.json");
 let lastCommand = 0;
 const commands = setInterval(() => {
 	if (!fs.existsSync(commandFile)) return;
-	const command = JSON.parse(fs.readFileSync(commandFile, "utf8")) as { id: number; name: "turn" | "settle" };
+	const command = JSON.parse(fs.readFileSync(commandFile, "utf8")) as ReplayCommand;
 	if (command.id <= lastCommand) return;
 	lastCommand = command.id;
 	if (command.name === "turn") {
@@ -524,6 +554,7 @@ const commands = setInterval(() => {
 }, 10);
 commands.unref();
 process.on("exit", () => {
+	observer.finishCandidateRecords();
 	observer.flushMismatches();
 	observer.emit({ kind: "status", name: "process-end", ok: true });
 });

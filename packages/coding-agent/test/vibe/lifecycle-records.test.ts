@@ -612,11 +612,13 @@ describe("a lifecycle state folded on from the record's bound", () => {
 		const session = SessionManager.inMemory();
 		const own = { ownerId: MAIN_AGENT_ID, parentSessionId: session.getSessionId() };
 		const refused: string[] = [];
-		const foldAll = sessionReducersModule.foldSessionReducers;
-		const spy = spyOn(sessionReducersModule, "foldSessionReducers").mockImplementation(
-			(entries, onPath, builtAt, base, maxBytes) => {
+		let onRecord = 0;
+		const foldAll = sessionReducersModule.foldSessionReducerSteps;
+		const spy = spyOn(sessionReducersModule, "foldSessionReducerSteps").mockImplementation(
+			function* (entries, onPath, builtAt, base, maxBytes) {
+				if (base) onRecord++;
 				try {
-					return foldAll(entries, onPath, builtAt, base, maxBytes);
+					return yield* foldAll(entries, onPath, builtAt, base, maxBytes);
 				} catch (error) {
 					if (error instanceof SessionReducerStateInexact) refused.push(error.reducerId);
 					throw error;
@@ -638,6 +640,7 @@ describe("a lifecycle state folded on from the record's bound", () => {
 		} finally {
 			spy.mockRestore();
 		}
+		expect(onRecord).toBe(29);
 		expect(refused.filter(id => id === vibeLifecycleReducer.id)).toEqual([]);
 		const state = decodeReducerState(last!.resume!.reducers, vibeLifecycleReducer.id);
 		expect(state).toMatchObject({ dropped: [key(own)] });

@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
+import { Settings } from "../src/config/settings";
 import type { SessionData } from "../src/export/html";
 import {
 	buildShareSnapshot,
@@ -25,7 +26,12 @@ import {
 import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
 import { SqlSessionStorage } from "../src/session/sql-session-storage";
+import { executeAcpBuiltinSlashCommand } from "../src/slash-commands/acp-builtins";
+import type { SlashCommandRuntime } from "../src/slash-commands/types";
 import type { SubagentSpawnSpec } from "../src/task/spawn-spec";
+import { writeFakeExecutable } from "./helpers/fake-executable";
+import { restoreEnvValue } from "./helpers/settings-test-state";
+import { deterministic, FullReadStorage, generateEveryKindSession } from "./session/resume-tail-fixture";
 
 const IV_LENGTH = 12;
 const TEST_MAX_SEALED_BYTES = 4_000;
@@ -1104,6 +1110,210 @@ describe("shareSession", () => {
 			server.stop(true);
 		}
 	}, 20_000);
+
+	test("uploads nothing to the share server when the share is cancelled while the snapshot is sealed", async () => {
+		const sm = {
+			getHeader: () => sessionData([], "x").header,
+			getEntries: () => [messageEntry("e1", null, "share me")],
+			getLeafId: () => "e1",
+		} as unknown as SessionManager;
+		let uploads = 0;
+		const server = Bun.serve({
+			port: 0,
+			fetch() {
+				uploads++;
+				return Response.json({ id: "blobshareid01" });
+			},
+		});
+		const cancel = new AbortController();
+		// The cancel lands while the snapshot is sealed: after the seal starts, before it returns.
+		const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+		const seal = vi.spyOn(crypto.subtle, "encrypt").mockImplementation((algorithm, key, data) => {
+			cancel.abort();
+			return encrypt(algorithm, key, data);
+		});
+		try {
+			const outcome = await shareSession(sm, {
+				serverUrl: `http://localhost:${server.port}`,
+				signal: cancel.signal,
+			}).catch((error: unknown) => error);
+
+			expect(uploads).toBe(0);
+			expect(seal).toHaveBeenCalledTimes(1);
+			expect(outcome).toBe(cancel.signal.reason);
+		} finally {
+			seal.mockRestore();
+			server.stop(true);
+		}
+	});
+
+	test("creates no gist when the share is cancelled while the snapshot is sealed", async () => {
+		using dir = TempDir.createSync("@omp-share-gist-cancel-");
+		// A `gh` on PATH that logs each call; `gh gist create` prints the URL of a new gist.
+		const calls = dir.join("gh-calls.log");
+		writeFakeExecutable(
+			dir.path(),
+			"gh",
+			`require("node:fs").appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2, 4).join(" ") + "\\n");
+if (process.argv[2] === "gist") console.log("https://gist.github.com/someone/0123456789abcdef0123");
+`,
+		);
+		const savedPath = process.env.PATH;
+		process.env.PATH = `${dir.path()}${path.delimiter}${savedPath ?? ""}`;
+		const sm = {
+			getHeader: () => sessionData([], "x").header,
+			getEntries: () => [messageEntry("e1", null, "share me")],
+			getLeafId: () => "e1",
+		} as unknown as SessionManager;
+		let uploads = 0;
+		const server = Bun.serve({
+			port: 0,
+			fetch() {
+				uploads++;
+				return Response.json({ id: "blobshareid01" });
+			},
+		});
+		const cancel = new AbortController();
+		// The cancel lands while the snapshot is sealed: after the seal starts, before it returns.
+		const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+		const seal = vi.spyOn(crypto.subtle, "encrypt").mockImplementation((algorithm, key, data) => {
+			cancel.abort();
+			return encrypt(algorithm, key, data);
+		});
+		try {
+			const outcome = await shareSession(sm, {
+				serverUrl: `http://localhost:${server.port}`,
+				store: "gist",
+				signal: cancel.signal,
+			}).catch((error: unknown) => error);
+
+			expect((await Bun.file(calls).text()).trim().split("\n")).toEqual(["auth status"]);
+			expect(uploads).toBe(0);
+			expect(seal).toHaveBeenCalledTimes(1);
+			expect(outcome).toBe(cancel.signal.reason);
+		} finally {
+			seal.mockRestore();
+			server.stop(true);
+			restoreEnvValue("PATH", savedPath);
+		}
+	});
+});
+
+describe("/share text-mode command", () => {
+	test("uploads a session read from its newest compaction on as a full open's", async () => {
+		using dir = TempDir.createSync("@omp-share-partial-");
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path());
+		const bytes = await Bun.file(fixture.file).bytes();
+		undo();
+		let uploaded: Uint8Array<ArrayBuffer> | undefined;
+		const server = Bun.serve({
+			port: 0,
+			async fetch(req) {
+				uploaded = new Uint8Array(await req.arrayBuffer());
+				return Response.json({ id: "partial-share" });
+			},
+		});
+		const settings = Settings.isolated({
+			"share.serverUrl": `http://localhost:${server.port}`,
+			"share.store": "blob",
+		});
+		// What `/share` uploads as ACP and RPC run it: the builtin's text-mode handle.
+		const share = async (manager: SessionManager): Promise<SessionData> => {
+			uploaded = undefined;
+			const output = vi.fn();
+			const runtime = { session: {}, sessionManager: manager, settings, output } as unknown as SlashCommandRuntime;
+			const result = await executeAcpBuiltinSlashCommand("/share", runtime);
+			const lines = output.mock.calls.map(call => String(call[0]));
+			expect(lines).toEqual([expect.stringMatching(/^Share URL: \S+#\S+$/)]);
+			expect(result).toEqual({ consumed: true });
+			if (!uploaded) throw new Error("Share server received no upload");
+			const keyText = lines[0]!.split("#")[1]!;
+			const key = await crypto.subtle.importKey("raw", Buffer.from(keyText, "base64url"), "AES-GCM", false, [
+				"decrypt",
+			]);
+			return open(key, uploaded);
+		};
+		try {
+			const full = await SessionManager.open(fixture.file, dir.path(), new FullReadStorage(), {
+				suppressBreadcrumb: true,
+			});
+			let expected: SessionData;
+			try {
+				expected = await share(full);
+			} finally {
+				await full.close();
+			}
+			expect(expected.entries.some(entry => entry.id === fixture.olderRequest)).toBe(true);
+			await Bun.write(fixture.file, bytes);
+			const partial = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			try {
+				expect(partial.isHistoryLoaded()).toBe(false);
+				const fences = SessionManager.historyFenceHits.total;
+				expect(await share(partial)).toEqual(expected);
+				expect(SessionManager.historyFenceHits.total - fences).toBe(0);
+			} finally {
+				await partial.close();
+			}
+		} finally {
+			server.stop(true);
+		}
+	}, 120_000);
+
+	test("uploads nothing where the session switches while its older entries are read", async () => {
+		using dir = TempDir.createSync("@omp-share-switch-");
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path());
+		undo();
+		let uploads = 0;
+		const server = Bun.serve({
+			port: 0,
+			fetch() {
+				uploads++;
+				return Response.json({ id: "switched-share" });
+			},
+		});
+		const settings = Settings.isolated({
+			"share.serverUrl": `http://localhost:${server.port}`,
+			"share.store": "blob",
+		});
+		const partial = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const load = partial.loadHistory.bind(partial);
+		const loading = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		const hold = vi.spyOn(partial, "loadHistory").mockImplementation(async reason => {
+			loading.resolve();
+			await released.promise;
+			return load(reason);
+		});
+		try {
+			expect(partial.isHistoryLoaded()).toBe(false);
+			const oldSessionId = partial.getSessionId();
+			const output = vi.fn();
+			const runtime = { session: {}, sessionManager: partial, settings, output } as unknown as SlashCommandRuntime;
+			const command = executeAcpBuiltinSlashCommand("/share", runtime);
+			await loading.promise;
+			await partial.newSession();
+			released.resolve();
+
+			const result = await command;
+			expect(partial.getSessionId()).not.toBe(oldSessionId);
+			expect(uploads).toBe(0);
+			expect(output.mock.calls.map(call => String(call[0]))).toEqual([
+				"The session changed while its older entries were read; /share did nothing.",
+			]);
+			expect(result).toEqual({ consumed: true, failed: true });
+		} finally {
+			released.resolve();
+			hold.mockRestore();
+			server.stop(true);
+			await partial.close();
+		}
+	}, 120_000);
 });
 
 describe("share command", () => {

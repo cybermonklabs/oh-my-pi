@@ -147,6 +147,7 @@ import {
 	answerHistoryFence,
 	answerHistoryFenceAsync,
 	type FenceAnswerOwner,
+	FenceWaiters,
 	holdHistoryFence,
 	isHistoryGuardFailure,
 	SessionHistoryNotLoadedError,
@@ -518,6 +519,8 @@ interface SpeculationRun {
 	promise: Promise<void>;
 	contextTokensAtStart: number;
 	armed?: ArmedSpeculation;
+	/** Callers resuming on this run ({@link SessionMaintenance.awaitSpeculation}): its fences are theirs while one does. */
+	waiters: FenceWaiters;
 }
 
 function mergeLlmCompactionPreserveData(
@@ -568,24 +571,27 @@ export interface SessionMaintenanceHost {
 	 * walk skips after OpenAI refused it (`walk`, `refusal-walk.ts`). It waits for the soonest cooldown only while
 	 * every one of them cools, within `retry.maxDelayMs`; past it, a `ModelCooldownError` that names the soonest.
 	 * With none that can serve and none cooling, the first model the router passed over for its key alone;
-	 * undefined when there is none (a model the turn's own tests pass over is no permission to send).
+	 * undefined when there is none (a model the turn's own tests pass over is no permission to send). `owner` is who
+	 * awaits a read of the entries before the cut the choice makes: a caller, or the session's automatic maintenance.
 	 */
 	chooseSideRoute(
 		models: readonly Model[],
 		signal: AbortSignal,
 		tried: ReadonlySet<string>,
 		walk: RefusalWalk,
+		owner: FenceAnswerOwner,
 	): Promise<Model | undefined>;
 	/**
 	 * Whether a route of `models` and their chains, passing over the routes of `tried` and those `walk` skips, can
 	 * take a summary request now (not cooling, admitted by the turn's own tests, with a key), the choice
-	 * {@link chooseSideRoute} makes without waiting for a cooldown.
+	 * {@link chooseSideRoute} makes without waiting for a cooldown, its read owned as there.
 	 */
 	sideRouteServes(
 		models: readonly Model[],
 		signal: AbortSignal,
 		tried: ReadonlySet<string>,
 		walk: RefusalWalk,
+		owner: FenceAnswerOwner,
 	): Promise<boolean>;
 	/**
 	 * Every model a run of the session may be served by: the route candidates of its requested model
@@ -660,8 +666,11 @@ export interface SessionMaintenanceHost {
 	 * that only measures and does not become the agent's context.
 	 */
 	buildDisplaySessionContext(model?: Model, options?: Pick<SessionContextBuildOptions, "measureOnly">): SessionContext;
-	/** The visible journal; include the live tail only when sizing the next request. */
-	buildVisibleCompactionContext(includeUnpersisted?: boolean): Promise<SessionContext>;
+	/**
+	 * The visible journal; include the live tail only when sizing the next request. `owner` is who awaits a read of
+	 * the entries before the cut: a caller, or the session's automatic maintenance alone.
+	 */
+	buildVisibleCompactionContext(owner: FenceAnswerOwner, includeUnpersisted?: boolean): Promise<SessionContext>;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
 	/** Append an eval runtime snapshot when needed, without rebuilding the live prefix. */
@@ -713,9 +722,11 @@ export interface SessionMaintenanceHost {
 	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined;
 	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
+	/** The handoff document; `owner` is who awaits the reads of the entries before the cut its generation makes. */
 	generateHandoffDocument(
-		customInstructions?: string,
-		options?: SessionHandoffOptions,
+		customInstructions: string | undefined,
+		options: SessionHandoffOptions | undefined,
+		owner: FenceAnswerOwner,
 	): Promise<HandoffResult | undefined>;
 	removeAssistantMessageFromActiveContext(message: AssistantMessage): void;
 	dropPersistedAssistantTurn(message: AssistantMessage): Promise<void>;
@@ -729,7 +740,12 @@ export interface SessionMaintenanceHost {
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: {
+			autoContinue: boolean;
+			triggerContextTokens?: number;
+			excludeMediaMethods?: boolean;
+			owner: FenceAnswerOwner;
+		},
 	): Promise<CompactionCheckResult>;
 	/** Provider retry timing from the error text and the delay its response headers asked for. */
 	parseRetryAfterMsFromError(errorMessage: string, headerRetryAfterMs?: number): number | undefined;
@@ -854,6 +870,10 @@ export class SessionMaintenance {
 	#armedClaimAbortController: AbortController | undefined;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
+	/** Callers waiting for the idle pass to finish (a prompt's setup, a run about to start): its fences are theirs then. */
+	readonly #idleWaiters = new FenceWaiters();
+	/** Each speculation run by its completion, so a caller can wait on a run that left {@link #speculation}. */
+	readonly #speculationRuns = new WeakMap<Promise<void>, SpeculationRun>();
 	/** Dispatches holding an unreleased claim from {@link waitForMaintenanceCleanup}/{@link claimPendingResume}; any one may supersede the interrupted-turn resume. */
 	#promptsAwaitingCleanup = 0;
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
@@ -1165,7 +1185,7 @@ export class SessionMaintenance {
 	 */
 	async #appendCompactionAfterFence(
 		error: unknown,
-		append: () => string,
+		append: () => Promise<string | undefined>,
 		signal: AbortSignal | undefined,
 		owner: FenceAnswerOwner,
 	): Promise<string> {
@@ -1253,6 +1273,16 @@ export class SessionMaintenance {
 	runningSpeculationCompletion(method: CompactionMethod): Promise<void> | undefined {
 		const run = this.#speculation;
 		return run?.method === method && !run.armed ? run.promise : undefined;
+	}
+
+	/**
+	 * Waits for `completion`, a speculation's ({@link runningSpeculationCompletion}), as a caller that resumes on it:
+	 * until it settles, that speculation's fences are the caller's.
+	 */
+	awaitSpeculation(completion: Promise<void>): Promise<void> {
+		const run = this.#speculationRuns.get(completion);
+		if (run) void completion.then(run.waiters.hold());
+		return completion;
 	}
 
 	/** Whether compaction or a non-speculative handoff owns a history rewrite. */
@@ -2511,6 +2541,7 @@ export class SessionMaintenance {
 	 * Automatic notebook rollover. This deliberately avoids the ordinary
 	 * method-order pipeline: snapcompact, shake, provider-native replacement,
 	 * and LLM summaries all rewrite the active representation of raw history.
+	 * `owner` is who awaits its reads of the entries before the cut ({@link runAutoCompaction}).
 	 */
 	async #runExperimentalContextRollover(
 		reason: "overflow" | "threshold" | "idle" | "incomplete",
@@ -2524,6 +2555,7 @@ export class SessionMaintenance {
 			detachPostCommit?: boolean;
 		},
 		settings: CompactionSettings,
+		owner: FenceAnswerOwner,
 	): Promise<CompactionCheckResult> {
 		const model = this.#model;
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
@@ -2656,7 +2688,7 @@ export class SessionMaintenance {
 				...result,
 				fromExtension,
 				method: undefined,
-				owner: "maintenance",
+				owner,
 				codexCompaction: undefined,
 				advisorResetReason: "experimental-context-rollover",
 				signal,
@@ -2669,7 +2701,7 @@ export class SessionMaintenance {
 				preserveData: snapcompact.stripPreservedArchive(result.preserveData),
 			};
 			const safeToContinue = willRetry
-				? await this.#compactionCreatedRetryFit()
+				? await this.#compactionCreatedRetryFit(owner)
 				: reason === "idle" || this.#compactionCreatedHeadroom();
 			await this.#emitLifecycleEvent(
 				{
@@ -2798,7 +2830,14 @@ export class SessionMaintenance {
 	 * open. Otherwise the caller MUST invoke the returned `release` after dispatch.
 	 */
 	async waitForMaintenanceCleanup(): Promise<((startedTurn: boolean) => void) | undefined> {
-		while (this.#idleCompactionCleanup) await this.#idleCompactionCleanup;
+		while (this.#idleCompactionCleanup) {
+			const endWait = this.#idleWaiters.hold();
+			try {
+				await this.#idleCompactionCleanup;
+			} finally {
+				endWait();
+			}
+		}
 		const cleanup = this.#manualCompactionCleanup ?? this.#handoffCleanup;
 		// No compaction to wait for, but an earlier parked prompt is still settling:
 		// this prompt competes for the same session, so it takes part in the
@@ -2818,7 +2857,13 @@ export class SessionMaintenance {
 	 * handoff generates would keep sending the replaced history until it ends.
 	 */
 	waitForContextReplacement(): Promise<void> | undefined {
-		return this.#manualCompactionCleanup ?? this.#handoffCleanup ?? this.#idleCompactionCleanup;
+		const manual = this.#manualCompactionCleanup ?? this.#handoffCleanup;
+		if (manual) return manual;
+		const idle = this.#idleCompactionCleanup;
+		if (!idle) return undefined;
+		// The caller awaits the pass's own promise, so it resumes in the order it arrived among the pass's waiters.
+		void idle.then(this.#idleWaiters.hold());
+		return idle;
 	}
 
 	/**
@@ -2869,13 +2914,18 @@ export class SessionMaintenance {
 		this.#armedClaimAbortController?.abort();
 	}
 
+	/** Counts a caller as waiting on the idle pass until the answered function runs. */
+	holdIdleWait(): () => void {
+		return this.#idleWaiters.hold();
+	}
+
 	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
 	async runIdleCompaction(): Promise<void> {
 		if (this.#host.isStreaming() || this.isCompacting || this.#idleCompactionCleanup) return;
 		const cleanup = Promise.withResolvers<void>();
 		this.#idleCompactionCleanup = cleanup.promise;
 		try {
-			await this.runAutoCompaction("idle", false);
+			await this.runAutoCompaction("idle", false, { owner: this.#idleWaiters });
 		} finally {
 			this.#idleCompactionCleanup = undefined;
 			cleanup.resolve();
@@ -2915,7 +2965,7 @@ export class SessionMaintenance {
 			if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
 			const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
 			if (!preparation) throw new Error("Nothing to hand off (already compacted)");
-			const result = await this.#host.generateHandoffDocument(customInstructions, options);
+			const result = await this.#host.generateHandoffDocument(customInstructions, options, "caller");
 			if (!result) return undefined;
 			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);
 			await this.#commitCompactionEntry({
@@ -3009,6 +3059,7 @@ export class SessionMaintenance {
 			controller,
 			promise: Promise.resolve(),
 			contextTokensAtStart: contextTokens,
+			waiters: new FenceWaiters(),
 		};
 		const model = this.#model;
 		// Keyed now: the session can switch before the run settles.
@@ -3016,7 +3067,8 @@ export class SessionMaintenance {
 		this.#speculation = run;
 		run.promise = this.#runSpeculation(run, contextTokens).catch(error => {
 			if (this.#speculation === run) this.#speculation = undefined;
-			// No caller awaits a speculation, so a fence or an ended guard is reported as the error it is.
+			// No caller receives a speculation's failure (one that resumes on it awaits only its end), so a fence or an
+			// ended guard is reported as the error it is.
 			if (isHistoryGuardFailure(error)) {
 				this.#host.emitNotice("error", `Speculative compaction failed: ${error.message}`, "compaction", error);
 				return;
@@ -3043,6 +3095,7 @@ export class SessionMaintenance {
 				this.#failedNativeSpeculation = nativeKey;
 			}
 		});
+		this.#speculationRuns.set(run.promise, run);
 	}
 
 	/** Identity of `model`'s native speculation in the current session. */
@@ -3120,7 +3173,7 @@ export class SessionMaintenance {
 		};
 		const model = this.#model;
 		if (!model) return clear();
-		const required = this.#requiresVisibleCompaction("maintenance");
+		const required = this.#requiresVisibleCompaction(run.waiters);
 		const settings = this.#resolveCompactionSettings(required instanceof Promise ? await required : required);
 		if (method === "remote" && !resolveCompactionMethodOrder(settings.methodOrder).includes(method)) return clear();
 		const effectiveSettings = resolveMethodSettings(settings, method);
@@ -3132,10 +3185,11 @@ export class SessionMaintenance {
 		const signal = run.controller.signal;
 		let armed: ArmedSpeculation;
 		if (method === "handoff") {
-			const generated = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-				autoTriggered: true,
-				signal,
-			});
+			const generated = await this.#host.generateHandoffDocument(
+				AUTO_HANDOFF_THRESHOLD_FOCUS,
+				{ autoTriggered: true, signal },
+				run.waiters,
+			);
 			if (!generated) return clear();
 			const { summary, details } = handoffSummaryFromDocument(generated.document, preparation);
 			armed = {
@@ -3169,7 +3223,7 @@ export class SessionMaintenance {
 				phase: "standalone_turn",
 			});
 			const result = await this.#compactWithFallbackModel(
-				"maintenance",
+				run.waiters,
 				preparation,
 				undefined,
 				signal,
@@ -3340,10 +3394,11 @@ export class SessionMaintenance {
 	 * check cannot tell without the entries before the cut, they are read and
 	 * the result checked again, as a full open checks it: the answer is then a
 	 * promise, so a pass that reads nothing waits for nothing, and `"aborted"`
-	 * where the pass was aborted or the session replaced during that read.
+	 * where the pass was aborted or the session replaced during that read. `owner` is who awaits that read.
 	 */
 	#claimArmedSpeculation(
 		settings: CompactionSettings,
+		owner: FenceAnswerOwner,
 		triggerContextTokens?: number,
 		pendingContextTokens?: number,
 	): ArmedSpeculation | Promise<ArmedSpeculation | "aborted" | undefined> | undefined {
@@ -3361,6 +3416,7 @@ export class SessionMaintenance {
 			return this.#claimArmedSpeculationAfterHistory(
 				run.armed,
 				settings,
+				owner,
 				triggerContextTokens,
 				pendingContextTokens,
 			);
@@ -3376,6 +3432,7 @@ export class SessionMaintenance {
 	async #claimArmedSpeculationAfterHistory(
 		armed: ArmedSpeculation,
 		settings: CompactionSettings,
+		owner: FenceAnswerOwner,
 		triggerContextTokens: number | undefined,
 		pendingContextTokens: number | undefined,
 	): Promise<ArmedSpeculation | "aborted" | undefined> {
@@ -3387,7 +3444,7 @@ export class SessionMaintenance {
 		let pass: FencePass | undefined;
 		try {
 			for (;;) {
-				pass = this.#armedChecks.read("maintenance", pass);
+				pass = this.#armedChecks.read(owner, pass);
 				await manager.loadHistory(ARMED_SPECULATION_CHECK);
 				if (
 					controller.signal.aborted ||
@@ -3450,23 +3507,32 @@ export class SessionMaintenance {
 	}): Promise<CompactionEntry | undefined> {
 		const manager = this.#host.sessionManager;
 		const append = () =>
-			manager.appendCompaction(args.summary, args.shortSummary, args.firstKeptEntryId, args.tokensBefore, {
-				details: args.details,
-				fromExtension: args.fromExtension,
-				preserveData: args.preserveData,
-				method: args.method,
-				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-				tokensAfter:
-					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-						? this.#projectExperimentalContextRolloverTokens(args)
-						: this.#projectCompactedContextTokens(args),
-			});
-		let entryId: string;
+			manager.appendCompactionBuilt(
+				args.summary,
+				args.shortSummary,
+				args.firstKeptEntryId,
+				args.tokensBefore,
+				{
+					details: args.details,
+					fromExtension: args.fromExtension,
+					preserveData: args.preserveData,
+					method: args.method,
+					providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+					tokensAfter:
+						isRecord(args.details) && args.details.kind === "experimental-context-rollover"
+							? this.#projectExperimentalContextRolloverTokens(args)
+							: this.#projectCompactedContextTokens(args),
+				},
+				args.signal,
+			);
+		let entryId: string | undefined;
 		try {
-			entryId = append();
+			entryId = await append();
 		} catch (error) {
 			entryId = await this.#appendCompactionAfterFence(error, append, args.signal, args.owner);
 		}
+		// The record is built before the entry: a cancel, a dispose or a switch meanwhile appends nothing.
+		if (entryId === undefined) throw new CompactionCancelledError(undefined, { cause: args.signal?.reason });
 		this.#host.persistEvalStateContext();
 		// A committed compaction starts a new cycle; native compaction gets a fresh try.
 		this.#failedNativeSpeculation = undefined;
@@ -3594,12 +3660,13 @@ export class SessionMaintenance {
 		return !previousArchive || previousArchive.frames.length === 0 || previousArchive.text !== undefined;
 	}
 
+	/** The user's prompt awaits this check and any pass it runs, so each of their reads is the caller's. */
 	async runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
 		const model = this.#model;
 		if (!model) return;
 		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return;
-		const required = this.#requiresVisibleCompaction("maintenance");
+		const required = this.#requiresVisibleCompaction("caller");
 		const visibleOnly = required instanceof Promise ? await required : required;
 		const compactionSettings = this.#resolveCompactionSettings(visibleOnly);
 		let visibleContextTokens: number | undefined;
@@ -3607,7 +3674,7 @@ export class SessionMaintenance {
 		let contextTokens: number;
 		if (visibleOnly) {
 			const generation = this.#host.promptGeneration();
-			visibleContextTokens = await this.#projectVisibleContextTokens(true);
+			visibleContextTokens = await this.#projectVisibleContextTokens("caller", true);
 			if (this.#host.promptGeneration() !== generation || this.#host.isDisposed()) return;
 			pendingTokens = this.#tokenizer.countMessages(messages, { excludeEncryptedReasoning: true });
 			contextTokens = visibleContextTokens + pendingTokens;
@@ -3656,7 +3723,7 @@ export class SessionMaintenance {
 		// the history at all. The post-turn threshold path already promotes before
 		// compacting; without this, the pre-prompt path would pre-empt promotion and
 		// compact (snapcompact/summary) a session that should have just been promoted.
-		if (await this.#promoteContextModel()) {
+		if (await this.#promoteContextModel("caller")) {
 			logger.debug("Pre-prompt context promotion avoided compaction", {
 				contextTokens,
 				contextWindow,
@@ -3680,6 +3747,7 @@ export class SessionMaintenance {
 					pendingTokens ?? this.#tokenizer.countMessages(messages, { excludeEncryptedReasoning: true }),
 				preparedContextTokens: visibleContextTokens ?? this.#estimateStoredContextTokens(),
 				phase: "pre_turn",
+				owner: "caller",
 			},
 			visibleOnly,
 		);
@@ -3704,7 +3772,8 @@ export class SessionMaintenance {
 		const model = this.#model;
 		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return;
-		const required = this.#requiresVisibleCompaction("maintenance");
+		// The run awaits this check and any pass it runs, so each of their reads is the caller's.
+		const required = this.#requiresVisibleCompaction("caller");
 		const compactionSettings = this.#resolveCompactionSettings(
 			required instanceof Promise ? await required : required,
 		);
@@ -3733,6 +3802,7 @@ export class SessionMaintenance {
 				phase: "mid_turn",
 				detachPostCommit: true,
 				explicitNewContextRequest: true,
+				owner: "caller",
 			});
 
 			if (result.automaticContinuationBlocked) {
@@ -3810,7 +3880,7 @@ export class SessionMaintenance {
 		// been promoted to a larger window instead. The promotion writes the
 		// requested model; the run keeps its route, so it ends at this boundary
 		// and goes on in a new run, whose route hook serves the larger window.
-		if (await this.#promoteContextModel()) {
+		if (await this.#promoteContextModel("caller")) {
 			this.#host.continueInNewRun("context-promotion");
 			logger.debug("Mid-run context promotion avoided compaction", {
 				contextTokens,
@@ -3827,6 +3897,7 @@ export class SessionMaintenance {
 			triggerContextTokens: contextTokens,
 			phase: "mid_turn",
 			detachPostCommit: true,
+			owner: "caller",
 		});
 		if (result.automaticContinuationBlocked) {
 			const deadEndFirstKeptId = model
@@ -3909,6 +3980,7 @@ export class SessionMaintenance {
 	 */
 	async checkCompaction(
 		assistantMessage: AssistantMessage,
+		owner: FenceAnswerOwner,
 		skipAbortedCheck = true,
 		autoContinue = true,
 	): Promise<CompactionCheckResult> {
@@ -3987,7 +4059,7 @@ export class SessionMaintenance {
 		// already complaining about (#11482).
 		// (Named distinctly from the `compactionSettings` used further down in
 		// this function's later, unrelated threshold check.)
-		const payloadRequired = this.#requiresVisibleCompaction("maintenance");
+		const payloadRequired = this.#requiresVisibleCompaction(owner);
 		const payloadCompactionSettings = this.#resolveCompactionSettings(
 			payloadRequired instanceof Promise ? await payloadRequired : payloadRequired,
 		);
@@ -4045,7 +4117,7 @@ export class SessionMaintenance {
 			this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
 
 			// A larger token window cannot raise a trusted byte-size limit.
-			const promoted = !trustedPayloadRejection && (await this.#tryContextPromotion(assistantMessage));
+			const promoted = !trustedPayloadRejection && (await this.#tryContextPromotion(assistantMessage, owner));
 			if (promoted) {
 				await this.#host.dropPersistedAssistantTurn(assistantMessage);
 				// Retry on the promoted (larger) model without compacting
@@ -4062,6 +4134,7 @@ export class SessionMaintenance {
 				const compactionResult = await this.#host.runRecoveryCompactionWithRollback("overflow", assistantMessage, {
 					autoContinue,
 					excludeMediaMethods: excludeMediaForPayloadRejection,
+					owner,
 				});
 				// A statically usable method (per `hasUsableCompactionMethod`) can still
 				// reclaim nothing at runtime — e.g. `methodOrder: ["shake"]` with no
@@ -4243,7 +4316,7 @@ export class SessionMaintenance {
 			// but keep it on the branch unless promotion or compaction actually runs.
 			this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
 
-			const promoted = await this.#tryContextPromotion(assistantMessage);
+			const promoted = await this.#tryContextPromotion(assistantMessage, owner);
 			if (promoted) {
 				await this.#host.dropPersistedAssistantTurn(assistantMessage);
 				this.#incompleteRecoveryAttempts = 0;
@@ -4339,6 +4412,7 @@ export class SessionMaintenance {
 				return await this.#host.runRecoveryCompactionWithRollback("incomplete", assistantMessage, {
 					autoContinue,
 					triggerContextTokens: calculateContextTokens(assistantMessage.usage),
+					owner,
 				});
 			}
 			// Neither promotion nor compaction is available — surface the dead-end so
@@ -4450,13 +4524,14 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 			// Try promotion first — if a larger model is available, switch instead of compacting
-			const promoted = await this.#tryContextPromotion(assistantMessage);
+			const promoted = await this.#tryContextPromotion(assistantMessage, owner);
 			if (!promoted) {
 				return await this.runAutoCompaction("threshold", false, {
 					autoContinue,
 					triggerContextTokens: postMaintenanceContextTokens,
 					phase: "pre_turn",
 					terminalTextAnswer: isTerminalTextAssistantAnswer(assistantMessage),
+					owner,
 				});
 			}
 			logger.debug("Auto-compaction threshold satisfied but context promotion took over", {
@@ -4474,14 +4549,14 @@ export class SessionMaintenance {
 	 * Attempt context promotion to a larger model.
 	 * Returns true if promotion succeeded (caller should retry without compacting).
 	 */
-	async #tryContextPromotion(assistantMessage: AssistantMessage): Promise<boolean> {
+	async #tryContextPromotion(assistantMessage: AssistantMessage, owner: FenceAnswerOwner): Promise<boolean> {
 		const currentModel = this.#model;
 		if (!currentModel) return false;
 		// The overflow/length error may have come from a model the user already
 		// switched away from; only promote when the failing turn was this model.
 		if (assistantMessage.provider !== currentModel.provider || assistantMessage.model !== currentModel.id)
 			return false;
-		return this.#promoteContextModel();
+		return this.#promoteContextModel(owner);
 	}
 
 	/**
@@ -4492,13 +4567,13 @@ export class SessionMaintenance {
 	 * ({@link #tryContextPromotion}) and the pre-prompt threshold path
 	 * ({@link runPrePromptCompactionIfNeeded}).
 	 */
-	async #promoteContextModel(): Promise<boolean> {
+	async #promoteContextModel(owner: FenceAnswerOwner): Promise<boolean> {
 		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 		const currentModel = this.#model;
 		if (!currentModel) return false;
 		const contextWindow = currentModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
-		const targetModel = await this.resolveContextPromotionTarget(currentModel, contextWindow);
+		const targetModel = await this.resolveContextPromotionTarget(currentModel, contextWindow, owner);
 		if (!targetModel) return false;
 
 		try {
@@ -4519,9 +4594,15 @@ export class SessionMaintenance {
 		}
 	}
 
+	/**
+	 * The larger-context target `currentModel` promotes to, when its window exceeds `contextWindow` and it reads this
+	 * context. `owner` is who awaits a read of the entries before the cut that check makes: a caller, or the session's
+	 * automatic maintenance alone.
+	 */
 	async resolveContextPromotionTarget(
 		currentModel: Model,
 		contextWindow: number,
+		owner: FenceAnswerOwner,
 		signal?: AbortSignal,
 	): Promise<Model | undefined> {
 		const availableModels = this.#host.modelRegistry.getAvailable();
@@ -4540,7 +4621,7 @@ export class SessionMaintenance {
 		// starts before the cut, and the entries before it are read; else the compaction each model reads lies among the
 		// entries held.
 		const manager = this.#host.sessionManager;
-		const historyFits = await manager.withHistory(guard => {
+		const fits = (guard: HistoryGuard): boolean => {
 			if (!manager.isHistoryLoaded()) {
 				manager.readReducer(modelContextReducer, { model: candidate });
 				manager.readReducer(modelContextReducer, { model: currentModel });
@@ -4549,7 +4630,10 @@ export class SessionMaintenance {
 			const readsOtherCompaction =
 				getReadableCompactionEntry(branch, candidate) !== getReadableCompactionEntry(branch, currentModel);
 			return !readsOtherCompaction || this.contextFitsModel(guard, candidate);
-		});
+		};
+		const historyFits = await (owner === "caller"
+			? manager.withHistory(fits)
+			: manager.withMaintenanceHistory(fits, owner));
 		if (!historyFits) return undefined;
 		const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal });
 		if (!apiKey) return undefined;
@@ -4644,7 +4728,7 @@ export class SessionMaintenance {
 			// another can serve is passed over at once, and a wait or a stop is for the soonest cooldown of them all.
 			let candidate: Model | undefined;
 			try {
-				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes, walk);
+				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes, walk, owner);
 			} catch (error) {
 				if (signal.aborted || isHistoryGuardFailure(error)) throw error;
 				cooling = error;
@@ -5168,8 +5252,9 @@ export class SessionMaintenance {
 		return nonMessageTokens + this.#countProjectedMessages(current.messages);
 	}
 
-	async #projectVisibleContextTokens(includeUnpersisted = false): Promise<number> {
-		const { messages } = await this.#host.buildVisibleCompactionContext(includeUnpersisted);
+	/** The visible journal's context tokens; `owner` is who awaits a read of the entries before the cut. */
+	async #projectVisibleContextTokens(owner: FenceAnswerOwner, includeUnpersisted = false): Promise<number> {
+		const { messages } = await this.#host.buildVisibleCompactionContext(owner, includeUnpersisted);
 		return (
 			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision) +
 			this.#countProjectedMessages(messages)
@@ -5179,10 +5264,10 @@ export class SessionMaintenance {
 	/**
 	 * {@link #projectCurrentBranchContextTokens} of the whole branch `branch` ends, as {@link #branchContext} builds it
 	 * from `branch`, which holds it from the root or from the first entry this manager held of it. Where that build
-	 * reads an entry before the cut, the entries before it are read first.
+	 * reads an entry before the cut, the entries before it are read first, for `owner`.
 	 */
-	#projectBranchContextTokens(branch: SessionEntry[]): Promise<number> {
-		return this.#host.sessionManager.withMaintenanceHistory(() => {
+	#projectBranchContextTokens(branch: SessionEntry[], owner: FenceAnswerOwner): Promise<number> {
+		const read = (): number => {
 			const nonMessageTokens = computeNonMessageTokens(
 				this.#host.nonMessageTokenSource(),
 				this.#tokenizer,
@@ -5190,7 +5275,9 @@ export class SessionMaintenance {
 			);
 			if (branch.length === 0) return nonMessageTokens;
 			return nonMessageTokens + this.#countProjectedMessages(this.#branchContext(branch).messages);
-		});
+		};
+		const manager = this.#host.sessionManager;
+		return owner === "caller" ? manager.withHistory(read) : manager.withMaintenanceHistory(read, owner);
 	}
 
 	/**
@@ -5479,7 +5566,7 @@ export class SessionMaintenance {
 	 * fits `model`.
 	 */
 	async fitContextToRoute(model: Model): Promise<boolean> {
-		if (await this.#fitsModel(model)) return true;
+		if (await this.#fitsModel(model, "caller")) return true;
 		const required = this.#requiresVisibleCompaction("caller");
 		const methods = resolveCompactionMethodOrder(
 			this.#resolveCompactionSettings(required instanceof Promise ? await required : required).methodOrder,
@@ -5494,8 +5581,9 @@ export class SessionMaintenance {
 				detachPostCommit: true,
 				methodIndex,
 				routeFit: true,
+				owner: "caller",
 			});
-			if (await this.#fitsModel(model)) return true;
+			if (await this.#fitsModel(model, "caller")) return true;
 			const compaction = getLatestCompactionEntry(this.#host.sessionManager.getLoadedBranch());
 			const committed = compaction !== compactionBefore;
 			// Nothing from `methodIndex` on changed the history, so a later call finds the same.
@@ -5516,13 +5604,15 @@ export class SessionMaintenance {
 	 * compacted from overflow down to ~150k is retryable even though it sits above
 	 * `0.8 × 170k` (PR #3412 review).
 	 */
-	async #compactionCreatedRetryFit(): Promise<boolean> {
-		return this.#model ? this.#fitsModel(this.#model) : true;
+	async #compactionCreatedRetryFit(owner: FenceAnswerOwner): Promise<boolean> {
+		return this.#model ? this.#fitsModel(this.#model, owner) : true;
 	}
 
-	/** {@link contextFitsModel} under the counted history guard. */
-	#fitsModel(model: Model): Promise<boolean> {
-		return this.#host.sessionManager.withHistory(guard => this.contextFitsModel(guard, model));
+	/** {@link contextFitsModel} under the counted history guard, its read of the entries before the cut `owner`'s. */
+	#fitsModel(model: Model, owner: FenceAnswerOwner): Promise<boolean> {
+		const manager = this.#host.sessionManager;
+		const fits = (guard: HistoryGuard) => this.contextFitsModel(guard, model);
+		return owner === "caller" ? manager.withHistory(fits) : manager.withMaintenanceHistory(fits, owner);
 	}
 
 	/**
@@ -5544,11 +5634,12 @@ export class SessionMaintenance {
 	 * then the caller's progress predicate is re-tested; the first tier that
 	 * restores progress emits one info notice describing everything freed and
 	 * stops. Returns whether progress was restored — `false` falls through to
-	 * the dead-end warning.
+	 * the dead-end warning. `owner` is who awaits a read of the entries before the cut a tier makes.
 	 */
 	async #rescueCompactionDeadEnd(
 		signal: AbortSignal,
 		options: { skipElide: boolean; hasProgress: () => boolean | Promise<boolean> },
+		owner: FenceAnswerOwner,
 	): Promise<boolean> {
 		if (signal.aborted) return false;
 		// Tier 0 — a snapcompact pass whose just-written frame archive is itself
@@ -5560,6 +5651,7 @@ export class SessionMaintenance {
 			this.#host.sessionManager.getLoadedBranch(),
 			resolveMethodSettings(this.#compactionSettings, "snapcompact"),
 			signal,
+			owner,
 		);
 		if (frameRescue !== undefined && (await options.hasProgress())) return true;
 		let elided = 0;
@@ -5691,12 +5783,14 @@ export class SessionMaintenance {
 	 * `firstKeptEntryId`, so the kept tail is untouched. The stale entry stays
 	 * in the JSONL with its frames and archive text (nothing elides it on
 	 * write); in memory it goes to the cold store, since no context build
-	 * reads a compaction older than the one it starts from.
+	 * reads a compaction older than the one it starts from. `owner` is who awaits the append's read of the entries
+	 * before the cut.
 	 */
 	async #rescueSnapcompactFrameOverflow(
 		branchEntries: readonly SessionEntry[],
 		settings: EngineCompactionSettings,
 		signal: AbortSignal,
+		owner: FenceAnswerOwner,
 	): Promise<snapcompact.CompactionResult | undefined> {
 		if (signal.aborted) return undefined;
 		// Re-rendering frames needs a vision-capable model, same gate as the
@@ -5752,25 +5846,32 @@ export class SessionMaintenance {
 
 		const manager = this.#host.sessionManager;
 		const append = () =>
-			manager.appendCompaction(result.summary, result.shortSummary, result.firstKeptEntryId, result.tokensBefore, {
-				details: result.details,
-				preserveData: result.preserveData,
-				method: "snapcompact",
-				tokensAfter: this.#projectCompactedContextTokens({
-					summary: result.summary,
-					shortSummary: result.shortSummary,
-					tokensBefore: result.tokensBefore,
-					firstKeptEntryId: result.firstKeptEntryId,
+			manager.appendCompactionBuilt(
+				result.summary,
+				result.shortSummary,
+				result.firstKeptEntryId,
+				result.tokensBefore,
+				{
+					details: result.details,
 					preserveData: result.preserveData,
-				}),
-			});
-		let rebuiltEntryId: string;
+					method: "snapcompact",
+					tokensAfter: this.#projectCompactedContextTokens({
+						summary: result.summary,
+						shortSummary: result.shortSummary,
+						tokensBefore: result.tokensBefore,
+						firstKeptEntryId: result.firstKeptEntryId,
+						preserveData: result.preserveData,
+					}),
+				},
+				signal,
+			);
+		let rebuiltEntryId: string | undefined;
 		try {
-			rebuiltEntryId = append();
+			rebuiltEntryId = await append();
 		} catch (error) {
-			// Only the session's automatic compaction rescues an archive that overflows its frames.
-			rebuiltEntryId = await this.#appendCompactionAfterFence(error, append, signal, "maintenance");
+			rebuiltEntryId = await this.#appendCompactionAfterFence(error, append, signal, owner);
 		}
+		if (rebuiltEntryId === undefined) return undefined;
 		this.#host.persistEvalStateContext();
 		this.#failedNativeSpeculation = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
@@ -6235,11 +6336,17 @@ export class SessionMaintenance {
 			 * its route cannot take.
 			 */
 			routeFit?: boolean;
-		} = {},
+			/**
+			 * Who awaits every read of the entries before the cut this pass makes: a caller that receives the pass's
+			 * outcome (a prompt, its run, a route change), or the session's automatic maintenance alone.
+			 */
+			owner: FenceAnswerOwner;
+		},
 		visibleOnly = false,
 	): Promise<CompactionCheckResult> {
+		const owner = options.owner;
 		if (!visibleOnly) {
-			const required = this.#requiresVisibleCompaction("maintenance");
+			const required = this.#requiresVisibleCompaction(owner);
 			visibleOnly = required instanceof Promise ? await required : required;
 		}
 		const compactionSettings = this.#resolveCompactionSettings(visibleOnly);
@@ -6255,7 +6362,7 @@ export class SessionMaintenance {
 			if (deadEnd) return deadEnd;
 		}
 		if (this.#usesExperimentalContextManagement()) {
-			return await this.#runExperimentalContextRollover(reason, willRetry, options, compactionSettings);
+			return await this.#runExperimentalContextRollover(reason, willRetry, options, compactionSettings, owner);
 		}
 		// The explicit request is valid only on the notes-backed rollover path.
 		// If the experimental capability disappeared between request recognition
@@ -6331,6 +6438,7 @@ export class SessionMaintenance {
 		// only when settings/model changed since arming) never overrides it.
 		const claimed = this.#claimArmedSpeculation(
 			compactionSettings,
+			owner,
 			options.triggerContextTokens,
 			options.pendingContextTokens,
 		);
@@ -6404,7 +6512,7 @@ export class SessionMaintenance {
 						? Math.max(0, options.triggerContextTokens - (options.pendingContextTokens ?? 0))
 						: undefined;
 				const branchBefore = visibleOnly
-					? await this.#projectVisibleContextTokens()
+					? await this.#projectVisibleContextTokens(owner)
 					: this.#projectCurrentBranchContextTokens();
 				return await this.#commitAutoCompactionResult({
 					summary: armedSpec.result.summary,
@@ -6433,6 +6541,7 @@ export class SessionMaintenance {
 					fallbackFromShake,
 					detachPostCommit: options.detachPostCommit === true,
 					autoCompactionSignal,
+					owner,
 					onCommitted: () => {
 						compactionCommitted = true;
 					},
@@ -6507,6 +6616,7 @@ export class SessionMaintenance {
 						pathEntriesForCompaction,
 						effectiveSettings,
 						autoCompactionSignal,
+						owner,
 					);
 					if (frameRescueResult) {
 						rescueRewroteHistory = true;
@@ -6514,26 +6624,29 @@ export class SessionMaintenance {
 						frameRescueCreatedHeadroom = this.#compactionCreatedHeadroom();
 					}
 					if (!frameRescueCreatedHeadroom) {
-						await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
-							skipElide: fallbackFromShake,
-							hasProgress: () => {
-								// Only reached when a tier actually freed something, so the
-								// branch has been rewritten either way. A tier that read no
-								// history keeps the start on the held entries; else the
-								// whole-branch read meets the fence.
-								rescueRewroteHistory = true;
-								pathEntriesForCompaction =
-									this.#heldCompactionBranch(effectiveSettings, this.#model) ??
-									this.#host.sessionManager.getBranch();
-								preparation = prepareCompaction(
-									pathEntriesForCompaction,
-									effectiveSettings,
-									this.#model,
-									this.#tokenizer,
-								);
-								return preparation !== undefined;
+						await this.#rescueCompactionDeadEnd(
+							autoCompactionSignal,
+							{
+								skipElide: fallbackFromShake,
+								hasProgress: async () => {
+									// Only reached when a tier actually freed something, so the
+									// branch has been rewritten either way. The held entries answer
+									// where they still hold the preparation's start; else the
+									// entries before the cut are read first (tiers 1 and 2 read
+									// them before they rewrite).
+									rescueRewroteHistory = true;
+									pathEntriesForCompaction = await this.#compactionBranch(effectiveSettings, this.#model);
+									preparation = prepareCompaction(
+										pathEntriesForCompaction,
+										effectiveSettings,
+										this.#model,
+										this.#tokenizer,
+									);
+									return preparation !== undefined;
+								},
 							},
-						});
+							owner,
+						);
 					}
 				}
 				if (!preparation) {
@@ -6661,10 +6774,11 @@ export class SessionMaintenance {
 			// configured preference.
 			let handoffDocument: HandoffResult | undefined;
 			if (action === "handoff" && compactionPrep.kind !== "fromHook") {
-				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-					autoTriggered: true,
-					signal: autoCompactionSignal,
-				});
+				handoffDocument = await this.#host.generateHandoffDocument(
+					AUTO_HANDOFF_THRESHOLD_FOCUS,
+					{ autoTriggered: true, signal: autoCompactionSignal },
+					owner,
+				);
 				if (autoCompactionSignal.aborted) {
 					await this.#emitLifecycleEvent(
 						{
@@ -6825,8 +6939,8 @@ export class SessionMaintenance {
 									preparation,
 									pathEntriesForCompaction,
 									visibleOnly
-										? await this.#projectVisibleContextTokens()
-										: await this.#projectBranchContextTokens(pathEntriesForCompaction),
+										? await this.#projectVisibleContextTokens(owner)
+										: await this.#projectBranchContextTokens(pathEntriesForCompaction, owner),
 									snapcompactResult.firstKeptEntryId,
 									projectedForReduction,
 									preparedReductionBaseline,
@@ -6969,7 +7083,13 @@ export class SessionMaintenance {
 					// the soonest cooldown of them all.
 					let candidate: Model | undefined;
 					try {
-						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes, walk);
+						candidate = await this.#host.chooseSideRoute(
+							candidates,
+							autoCompactionSignal,
+							triedRoutes,
+							walk,
+							owner,
+						);
 					} catch (error) {
 						if (autoCompactionSignal.aborted || isHistoryGuardFailure(error)) throw error;
 						lastError ??= error;
@@ -7001,7 +7121,7 @@ export class SessionMaintenance {
 						supportsRateLimitRetryControl(candidate) &&
 						!(method === "remote" && !!effectiveSettings.remoteEndpoint) &&
 						!shouldUseProviderNativeCompaction(candidate, preparation.settings) &&
-						(await this.#host.sideRouteServes(candidates, autoCompactionSignal, triedRoutes, walk));
+						(await this.#host.sideRouteServes(candidates, autoCompactionSignal, triedRoutes, walk, owner));
 
 					let attempt = 0;
 					while (true) {
@@ -7046,7 +7166,7 @@ export class SessionMaintenance {
 									beforeDispatch: this.#compactionDispatchHold(
 										autoCompactionSignal,
 										preparation.settings,
-										"maintenance",
+										owner,
 									),
 									// This loop already retries the whole compaction attempt on
 									// transient errors, so the summarization oneshots must not
@@ -7160,6 +7280,7 @@ export class SessionMaintenance {
 								autoCompactionSignal,
 								triedRoutes,
 								walk,
+								owner,
 							);
 							const waitForUsageReset =
 								!anotherRouteServes &&
@@ -7227,11 +7348,11 @@ export class SessionMaintenance {
 					? Math.max(0, options.triggerContextTokens - (options.pendingContextTokens ?? 0))
 					: undefined;
 			const branchTokensBefore = visibleOnly
-				? await this.#projectVisibleContextTokens()
-				: await this.#projectBranchContextTokens(pathEntriesForCompaction);
+				? await this.#projectVisibleContextTokens(owner)
+				: await this.#projectBranchContextTokens(pathEntriesForCompaction, owner);
 			const effectiveTokensBefore = Math.max(tokensBefore, liveTriggerTokensBefore ?? 0);
 			const candidateTokensBefore = Math.max(effectiveTokensBefore, branchTokensBefore);
-			const projectedAfter = await this.#host.sessionManager.withMaintenanceHistory(() =>
+			const projectAfter = () =>
 				this.#projectCompactedContextTokens({
 					summary,
 					shortSummary,
@@ -7241,8 +7362,11 @@ export class SessionMaintenance {
 					preserveData,
 					method: fromExtension ? undefined : method,
 					providerReplayThroughEntryId,
-				}),
-			);
+				});
+			const manager = this.#host.sessionManager;
+			const projectedAfter = await (owner === "caller"
+				? manager.withHistory(projectAfter)
+				: manager.withMaintenanceHistory(projectAfter, owner));
 			if (
 				compactionPrep.kind !== "fromHook" &&
 				!this.#compactionReducesContext(
@@ -7328,6 +7452,7 @@ export class SessionMaintenance {
 				fallbackFromShake,
 				detachPostCommit: options.detachPostCommit === true,
 				autoCompactionSignal,
+				owner,
 				onCommitted: () => {
 					compactionCommitted = true;
 				},
@@ -7416,7 +7541,8 @@ export class SessionMaintenance {
 	 * the rebuilt context into the live agent, run the post-commit progress
 	 * checks (retry fit / recovery band with the tiered dead-end rescue), emit
 	 * `auto_compaction_end`, and schedule the follow-up turn. Used by both the
-	 * blocking production path and the armed speculative-apply path.
+	 * blocking production path and the armed speculative-apply path. `owner` is who awaits the pass's reads of the
+	 * entries before the cut ({@link runAutoCompaction}).
 	 */
 	async #commitAutoCompactionResult(args: {
 		summary: string;
@@ -7439,9 +7565,10 @@ export class SessionMaintenance {
 		fallbackFromShake: boolean;
 		detachPostCommit: boolean;
 		autoCompactionSignal: AbortSignal;
+		owner: FenceAnswerOwner;
 		onCommitted: () => void;
 	}): Promise<CompactionCheckResult> {
-		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
+		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal, owner } = args;
 		if (autoCompactionSignal.aborted) {
 			await this.#emitLifecycleEvent(
 				{
@@ -7461,7 +7588,7 @@ export class SessionMaintenance {
 			summary: args.summary,
 			shortSummary: args.shortSummary,
 			firstKeptEntryId: args.firstKeptEntryId,
-			owner: "maintenance",
+			owner,
 			tokensBefore: args.tokensBefore,
 			details: args.details,
 			fromExtension: args.fromExtension,
@@ -7531,12 +7658,13 @@ export class SessionMaintenance {
 			// won't include) is excluded. Reusing the auto-continue recovery band
 			// here turned recoverable overflows into manual dead-ends (#3412 review),
 			// so use the looser fit budget.
-			retryFits = await this.#compactionCreatedRetryFit();
+			retryFits = await this.#compactionCreatedRetryFit(owner);
 			if (!retryFits) {
-				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
-					skipElide: args.fallbackFromShake,
-					hasProgress: () => this.#compactionCreatedRetryFit(),
-				});
+				retryFits = await this.#rescueCompactionDeadEnd(
+					autoCompactionSignal,
+					{ skipElide: args.fallbackFromShake, hasProgress: () => this.#compactionCreatedRetryFit(owner) },
+					owner,
+				);
 			}
 			if (!retryFits) {
 				noProgressDeadEnd = true;
@@ -7551,10 +7679,11 @@ export class SessionMaintenance {
 			// from re-entering the same oversized context.
 			hasHeadroom = this.#compactionCreatedHeadroom();
 			if (!hasHeadroom) {
-				hasHeadroom = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
-					skipElide: args.fallbackFromShake,
-					hasProgress: () => this.#compactionCreatedHeadroom(),
-				});
+				hasHeadroom = await this.#rescueCompactionDeadEnd(
+					autoCompactionSignal,
+					{ skipElide: args.fallbackFromShake, hasProgress: () => this.#compactionCreatedHeadroom() },
+					owner,
+				);
 			}
 			if (!hasHeadroom) {
 				noProgressDeadEnd = true;
@@ -7565,11 +7694,14 @@ export class SessionMaintenance {
 			savedCompactionEntry &&
 			getLatestCompactionEntry(this.#host.sessionManager.getLoadedBranch())?.id === savedCompactionEntry.id
 		) {
-			const postRescueTokensAfter = await this.#host.sessionManager.withMaintenanceHistory(() =>
+			const projectAfter = () =>
 				isRecord(args.details) && args.details.kind === "experimental-context-rollover"
 					? this.#projectExperimentalContextRolloverTokens(args)
-					: this.#projectCompactedContextTokens(args),
-			);
+					: this.#projectCompactedContextTokens(args);
+			const manager = this.#host.sessionManager;
+			const postRescueTokensAfter = await (owner === "caller"
+				? manager.withHistory(projectAfter)
+				: manager.withMaintenanceHistory(projectAfter, owner));
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				await this.#host.sessionManager.patchEntries([
 					{ entryId: savedCompactionEntry.id, entry: { tokensAfter: postRescueTokensAfter } },

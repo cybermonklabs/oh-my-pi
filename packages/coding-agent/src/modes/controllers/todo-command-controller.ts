@@ -1,12 +1,7 @@
 import * as fs from "node:fs/promises";
-import {
-	applyOpsToPhases,
-	getLatestTodoPhasesFromEntries,
-	markdownToPhases,
-	phasesToMarkdown,
-	resolveTodoMarkdownPath,
-} from "../../tools/todo";
+import { applyOpsToPhases, markdownToPhases, phasesToMarkdown, resolveTodoMarkdownPath } from "../../tools/todo";
 import { type TodoItem, type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import { TODO_SESSION_CHANGED, withTodoPhases } from "../../slash-commands/helpers/todo";
 import { copyToClipboard } from "../../utils/clipboard";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import type { InteractiveModeContext } from "../types";
@@ -134,19 +129,21 @@ export class TodoCommandController {
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
 	/**
-	 * True latest todo state for the user-facing /todo verbs. Reads from session
-	 * entries or falls back to the active session state.
+	 * Runs `act` on the true latest todo state for the user-facing /todo verbs in the same synchronous section as its
+	 * read ({@link withTodoPhases}). Reports a session that changed while its older entries were read, and answers
+	 * undefined there.
 	 */
-	#currentPhases(): TodoPhase[] {
-		const fromEntries = getLatestTodoPhasesFromEntries(this.ctx.sessionManager.getBranch());
-		if (fromEntries.length > 0) return fromEntries;
-		return this.ctx.session.getTodoPhases();
+	#withPhases<T>(act: (phases: TodoPhase[]) => T): Promise<T | undefined> {
+		return withTodoPhases<T | undefined>(this.ctx, act, () => {
+			this.ctx.showError(TODO_SESSION_CHANGED);
+			return undefined;
+		});
 	}
 
 	async handleTodoCommand(args: string): Promise<void> {
 		const trimmed = args.trim();
 		if (!trimmed) {
-			this.#showCurrent();
+			await this.#showCurrent();
 			return;
 		}
 
@@ -165,7 +162,7 @@ export class TodoCommandController {
 				await this.#editInExternalEditor();
 				return;
 			case "copy":
-				this.#copyMarkdown();
+				await this.#copyMarkdown();
 				return;
 			case "export":
 				await this.#exportToFile(rest);
@@ -178,46 +175,48 @@ export class TodoCommandController {
 				this.ctx.showStatus(USAGE);
 				return;
 			case "append":
-				this.#append(rest);
+				await this.#append(rest);
 				return;
 			case "start":
-				this.#start(rest);
+				await this.#start(rest);
 				return;
 			case "done":
-				this.#mutateStatus(rest, "completed");
+				await this.#mutateStatus(rest, "completed");
 				return;
 			case "drop":
-				this.#mutateStatus(rest, "abandoned");
+				await this.#mutateStatus(rest, "abandoned");
 				return;
 			case "rm":
-				this.#remove(rest);
+				await this.#remove(rest);
 				return;
 			default:
 				this.ctx.showError(`Unknown /todo verb "${verb}".\n${USAGE}`);
 		}
 	}
 
-	#showCurrent(): void {
-		const phases = this.#currentPhases();
-		if (phases.length === 0) {
-			this.ctx.showStatus("No todos. Use /todo append <task> to start one.");
-			return;
-		}
-		this.ctx.showStatus(phasesToMarkdown(phases).trimEnd());
+	async #showCurrent(): Promise<void> {
+		await this.#withPhases(phases => {
+			if (phases.length === 0) {
+				this.ctx.showStatus("No todos. Use /todo append <task> to start one.");
+				return;
+			}
+			this.ctx.showStatus(phasesToMarkdown(phases).trimEnd());
+		});
 	}
 
-	#copyMarkdown(): void {
-		const phases = this.#currentPhases();
-		if (phases.length === 0) {
-			this.ctx.showWarning("No todos to copy.");
-			return;
-		}
-		try {
-			copyToClipboard(phasesToMarkdown(phases));
-			this.ctx.showStatus("Copied todos as Markdown to clipboard.");
-		} catch (error) {
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
-		}
+	async #copyMarkdown(): Promise<void> {
+		await this.#withPhases(phases => {
+			if (phases.length === 0) {
+				this.ctx.showWarning("No todos to copy.");
+				return;
+			}
+			try {
+				copyToClipboard(phasesToMarkdown(phases));
+				this.ctx.showStatus("Copied todos as Markdown to clipboard.");
+			} catch (error) {
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+			}
+		});
 	}
 
 	#resolveTodoPath(rest: string): string {
@@ -225,7 +224,8 @@ export class TodoCommandController {
 	}
 
 	async #exportToFile(rest: string): Promise<void> {
-		const phases = this.#currentPhases();
+		const phases = await this.#withPhases(phases => phases);
+		if (!phases) return;
 		if (phases.length === 0) {
 			this.ctx.showWarning("No todos to export.");
 			return;
@@ -261,14 +261,13 @@ export class TodoCommandController {
 
 	// ------------------------------------------------------------- append
 
-	#append(rest: string): void {
+	async #append(rest: string): Promise<void> {
 		const tokens = tokenize(rest);
 		if (tokens.length === 0) {
 			this.ctx.showError("Usage: /todo append [<phase>] <task...>");
 			return;
 		}
 
-		const current = this.#currentPhases();
 		let phaseName: string | undefined;
 		let content: string;
 
@@ -279,128 +278,133 @@ export class TodoCommandController {
 			content = tokens.slice(1).join(" ");
 		}
 
-		const next = current.map(phase => ({ ...phase, tasks: phase.tasks.slice() }));
-		let targetPhase: TodoPhase | undefined;
+		await this.#withPhases(current => {
+			const next = current.map(phase => ({ ...phase, tasks: phase.tasks.slice() }));
+			let targetPhase: TodoPhase | undefined;
 
-		if (phaseName) {
-			targetPhase = findPhaseFuzzy(next, phaseName);
-			if (!targetPhase) {
-				targetPhase = { name: titleCase(phaseName), tasks: [] };
+			if (phaseName) {
+				targetPhase = findPhaseFuzzy(next, phaseName);
+				if (!targetPhase) {
+					targetPhase = { name: titleCase(phaseName), tasks: [] };
+					next.push(targetPhase);
+				}
+			} else if (next.length > 0) {
+				targetPhase = next[next.length - 1];
+			} else {
+				targetPhase = { name: "Todos", tasks: [] };
 				next.push(targetPhase);
 			}
-		} else if (next.length > 0) {
-			targetPhase = next[next.length - 1];
-		} else {
-			targetPhase = { name: "Todos", tasks: [] };
-			next.push(targetPhase);
-		}
 
-		const finalContent = titleCaseSentence(content);
-		targetPhase.tasks.push({
-			content: finalContent,
-			status: "pending",
+			const finalContent = titleCaseSentence(content);
+			targetPhase.tasks.push({
+				content: finalContent,
+				status: "pending",
+			});
+
+			this.#commit(next, `/todo append → ${targetPhase.name}`);
+			this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`);
 		});
-
-		this.#commit(next, `/todo append → ${targetPhase.name}`);
-		this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`);
 	}
 
 	// ------------------------------------------------------------- start / done / drop / rm
 
-	#start(rest: string): void {
+	async #start(rest: string): Promise<void> {
 		if (!rest) {
 			this.ctx.showError("Usage: /todo start <task>");
 			return;
 		}
-		const current = this.#currentPhases();
-		const hit = findTaskFuzzy(current, rest);
-		if (!hit) {
-			this.ctx.showError(`No task matched "${rest}". Use /todo to list current tasks.`);
-			return;
-		}
-		const { phases, errors } = applyOpsToPhases(current, [{ op: "start", task: hit.task.content }]);
-		if (errors.length > 0) {
-			this.ctx.showError(errors.join("; "));
-			return;
-		}
-		this.#commit(phases, `/todo start ${hit.task.content}`);
-		this.ctx.showStatus(`Started: ${hit.task.content}`);
+		await this.#withPhases(current => {
+			const hit = findTaskFuzzy(current, rest);
+			if (!hit) {
+				this.ctx.showError(`No task matched "${rest}". Use /todo to list current tasks.`);
+				return;
+			}
+			const { phases, errors } = applyOpsToPhases(current, [{ op: "start", task: hit.task.content }]);
+			if (errors.length > 0) {
+				this.ctx.showError(errors.join("; "));
+				return;
+			}
+			this.#commit(phases, `/todo start ${hit.task.content}`);
+			this.ctx.showStatus(`Started: ${hit.task.content}`);
+		});
 	}
 
-	#mutateStatus(rest: string, target: "completed" | "abandoned"): void {
+	async #mutateStatus(rest: string, target: "completed" | "abandoned"): Promise<void> {
 		const op = target === "completed" ? "done" : "drop";
-		const current = this.#currentPhases();
 		const trimmed = rest.trim();
-		if (!trimmed) {
-			// no-arg: apply to all
-			const { phases, errors } = applyOpsToPhases(current, [{ op }]);
-			if (errors.length > 0) {
-				this.ctx.showError(errors.join("; "));
+		await this.#withPhases(current => {
+			if (!trimmed) {
+				// no-arg: apply to all
+				const { phases, errors } = applyOpsToPhases(current, [{ op }]);
+				if (errors.length > 0) {
+					this.ctx.showError(errors.join("; "));
+					return;
+				}
+				this.#commit(phases, `/todo ${op} (all)`);
+				this.ctx.showStatus(`Marked all tasks ${target}.`);
 				return;
 			}
-			this.#commit(phases, `/todo ${op} (all)`);
-			this.ctx.showStatus(`Marked all tasks ${target}.`);
-			return;
-		}
 
-		const taskHit = findTaskFuzzy(current, trimmed);
-		if (taskHit) {
-			const { phases, errors } = applyOpsToPhases(current, [{ op, task: taskHit.task.content }]);
-			if (errors.length > 0) {
-				this.ctx.showError(errors.join("; "));
+			const taskHit = findTaskFuzzy(current, trimmed);
+			if (taskHit) {
+				const { phases, errors } = applyOpsToPhases(current, [{ op, task: taskHit.task.content }]);
+				if (errors.length > 0) {
+					this.ctx.showError(errors.join("; "));
+					return;
+				}
+				this.#commit(phases, `/todo ${op} ${taskHit.task.content}`);
+				this.ctx.showStatus(`Marked ${target}: ${taskHit.task.content}`);
 				return;
 			}
-			this.#commit(phases, `/todo ${op} ${taskHit.task.content}`);
-			this.ctx.showStatus(`Marked ${target}: ${taskHit.task.content}`);
-			return;
-		}
 
-		const phaseHit = findPhaseFuzzy(current, trimmed);
-		if (phaseHit) {
-			const { phases, errors } = applyOpsToPhases(current, [{ op, phase: phaseHit.name }]);
-			if (errors.length > 0) {
-				this.ctx.showError(errors.join("; "));
+			const phaseHit = findPhaseFuzzy(current, trimmed);
+			if (phaseHit) {
+				const { phases, errors } = applyOpsToPhases(current, [{ op, phase: phaseHit.name }]);
+				if (errors.length > 0) {
+					this.ctx.showError(errors.join("; "));
+					return;
+				}
+				this.#commit(phases, `/todo ${op} ${phaseHit.name}`);
+				this.ctx.showStatus(`Marked phase ${phaseHit.name} ${target}.`);
 				return;
 			}
-			this.#commit(phases, `/todo ${op} ${phaseHit.name}`);
-			this.ctx.showStatus(`Marked phase ${phaseHit.name} ${target}.`);
-			return;
-		}
 
-		this.ctx.showError(`No task or phase matched "${trimmed}".`);
+			this.ctx.showError(`No task or phase matched "${trimmed}".`);
+		});
 	}
 
-	#remove(rest: string): void {
-		const current = this.#currentPhases();
+	async #remove(rest: string): Promise<void> {
 		const trimmed = rest.trim();
-		if (!trimmed) {
-			this.#commit([], "/todo rm (all)", { removed: true });
-			this.ctx.showStatus("Cleared all todos.");
-			return;
-		}
-		const taskHit = findTaskFuzzy(current, trimmed);
-		if (taskHit) {
-			const { phases, errors } = applyOpsToPhases(current, [{ op: "rm", task: taskHit.task.content }]);
-			if (errors.length > 0) {
-				this.ctx.showError(errors.join("; "));
+		await this.#withPhases(current => {
+			if (!trimmed) {
+				this.#commit([], "/todo rm (all)", { removed: true });
+				this.ctx.showStatus("Cleared all todos.");
 				return;
 			}
-			this.#commit(phases, `/todo rm ${taskHit.task.content}`, { removed: true });
-			this.ctx.showStatus(`Removed: ${taskHit.task.content}`);
-			return;
-		}
-		const phaseHit = findPhaseFuzzy(current, trimmed);
-		if (phaseHit) {
-			const { phases, errors } = applyOpsToPhases(current, [{ op: "rm", phase: phaseHit.name }]);
-			if (errors.length > 0) {
-				this.ctx.showError(errors.join("; "));
+			const taskHit = findTaskFuzzy(current, trimmed);
+			if (taskHit) {
+				const { phases, errors } = applyOpsToPhases(current, [{ op: "rm", task: taskHit.task.content }]);
+				if (errors.length > 0) {
+					this.ctx.showError(errors.join("; "));
+					return;
+				}
+				this.#commit(phases, `/todo rm ${taskHit.task.content}`, { removed: true });
+				this.ctx.showStatus(`Removed: ${taskHit.task.content}`);
 				return;
 			}
-			this.#commit(phases, `/todo rm ${phaseHit.name}`, { removed: true });
-			this.ctx.showStatus(`Removed phase: ${phaseHit.name}`);
-			return;
-		}
-		this.ctx.showError(`No task or phase matched "${trimmed}".`);
+			const phaseHit = findPhaseFuzzy(current, trimmed);
+			if (phaseHit) {
+				const { phases, errors } = applyOpsToPhases(current, [{ op: "rm", phase: phaseHit.name }]);
+				if (errors.length > 0) {
+					this.ctx.showError(errors.join("; "));
+					return;
+				}
+				this.#commit(phases, `/todo rm ${phaseHit.name}`, { removed: true });
+				this.ctx.showStatus(`Removed phase: ${phaseHit.name}`);
+				return;
+			}
+			this.ctx.showError(`No task or phase matched "${trimmed}".`);
+		});
 	}
 
 	// ------------------------------------------------------------- editor
@@ -412,7 +416,8 @@ export class TodoCommandController {
 			return;
 		}
 
-		const current = this.#currentPhases();
+		const current = await this.#withPhases(phases => phases);
+		if (!current) return;
 		const initialMarkdown =
 			current.length > 0 ? phasesToMarkdown(current) : "# Todos\n- [ ] (replace this with your tasks)\n";
 

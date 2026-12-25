@@ -39,8 +39,9 @@ import type { ReplayDoubtOracle } from "./resume-replay/doubt-oracle";
 import type { ReplayPositionOracle } from "./resume-replay/position-oracle";
 
 /**
- * The reducers the list of dispatch://INFRA-7923/comment/e1498f12-752d-4e1f-af1f-28ef749992ea changes: for each, a key
- * it dropped must be touched again in the generated sessions.
+ * The ten reducers that check `c-resume-same` names: the list of
+ * dispatch://INFRA-7923/comment/e1498f12-752d-4e1f-af1f-28ef749992ea less `pi-envoy.answers`, which the plugins no
+ * longer register. For each, a key it dropped must be touched again in the generated sessions.
  */
 export const TOUCHED_AGAIN_REDUCERS = [
 	"core.date-cwd-placements",
@@ -50,7 +51,6 @@ export const TOUCHED_AGAIN_REDUCERS = [
 	"core.memory-recall",
 	"core.usage",
 	"core.model-context",
-	"pi-envoy.answers",
 	"pi-envoy.card-times",
 	"pi-envoy.held-notices",
 	"pi-legion.workspace-notices",
@@ -165,14 +165,6 @@ export function droppedKeys(reducer: string, full: unknown, entries: readonly Se
 				typeof bucket === "number" && bucket < oldestKept ? [origin] : [],
 			);
 		}
-		case "pi-envoy.answers": {
-			const targeted = new Set(
-				(Array.isArray(full.targeted) ? full.targeted : []).flatMap(row => (isRecord(row) ? [String(row.id)] : [])),
-			);
-			return (Array.isArray(full.displacedTargets) ? full.displacedTargets : []).flatMap(row =>
-				isRecord(row) && !targeted.has(String(row.id)) ? [String(row.id)] : [],
-			);
-		}
 		case "pi-envoy.card-times": {
 			const rows = new Set(
 				(Array.isArray(full.rows) ? full.rows : []).flatMap(row => (Array.isArray(row) ? [String(row[0])] : [])),
@@ -229,11 +221,6 @@ export function touchedKeys(reducer: string, entry: SessionEntry): string[] {
 		}
 		case "core.usage":
 			return entry.copyOf !== undefined && entryUsage(entry) !== undefined ? [entry.copyOf] : [];
-		case "pi-envoy.answers": {
-			const snapshot = customData(entry, "envoy-answers-sent")?.snapshot;
-			const items = isRecord(snapshot) && Array.isArray(snapshot.items) ? snapshot.items : [];
-			return items.flatMap(item => (isRecord(item) && typeof item.id === "string" ? [item.id] : []));
-		}
 		case "pi-envoy.card-times": {
 			const event =
 				messageDetails(entry, "envoy-message")?.event_id ??
@@ -394,12 +381,12 @@ export function classifyFence(read: FencedRead): DroppedOrMaybe | undefined {
 			if (stringsOf(full.displaced).includes(id) && !stringsOf(bounded.ids).includes(id)) return "dropped";
 			return filterHolds(bounded.dropped, id, 4) ? "maybe dropped" : undefined;
 		}
-		case "pi-envoy.answers":
-			// The state's own flag and window: the outstanding ids passed their bound, or a target left the window.
-			return operation.includes("Stop withdrawals exceeded") ||
-				operation.includes("every target's outcome, after a target was displaced")
-				? "dropped"
-				: undefined;
+		case "pi-legion.trial-journal": {
+			const key = named(/whether trial record (\S+) is among/);
+			if (key === undefined) return undefined;
+			if (stringsOf(full.displaced).includes(key) && !stringsOf(bounded.keys).includes(key)) return "dropped";
+			return filterHolds(bounded.dropped, key, 4) ? "maybe dropped" : undefined;
+		}
 		default:
 			return undefined;
 	}

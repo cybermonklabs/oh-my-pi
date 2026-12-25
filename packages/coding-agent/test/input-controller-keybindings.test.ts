@@ -9,11 +9,15 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { SpaceHoldGesture } from "@oh-my-pi/pi-tui/space-hold";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { conversationPosition } from "@oh-my-pi/pi-coding-agent/modes/utils/conversation-position";
 import type { SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { type KeyId, matchesKey } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import { deterministic, generateEveryKindSession } from "./session/resume-tail-fixture";
 import {
 	HistoryGuardRevokedError,
 	SessionHistoryNotLoadedError,
@@ -822,7 +826,7 @@ describe("InputController keybinding setup", () => {
 			sessionManager: {
 				getSessionId: () => "session-1",
 				getLeafId: () => "entry-7",
-				getBranch: () => [{ id: "entry-7" }],
+				getLoadedBranch: () => [{ id: "entry-7" }],
 			},
 		});
 		return { handleCompactCommand, queueCompactionMessage };
@@ -893,6 +897,51 @@ describe("InputController keybinding setup", () => {
 		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, undefined, undefined, { origin: "outside" });
 		expect(ctx.yieldCompaction).toBeUndefined();
 	});
+
+	it("holds a follow-up behind a /compact queued on a session opened from its newest compaction, reading older entries only for a leaf before the cut", async () => {
+		using dir = TempDir.createSync("@omp-release-partial-");
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path());
+		undo();
+		const partial = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			const { InputController, ctx, editor, spies } = await createContext();
+			const { queueCompactionMessage } = withCompactionQueue(ctx);
+			Object.assign(ctx.session, { isStreaming: true });
+			// Queued at the leaf, which the entries held hold.
+			Object.assign(ctx, {
+				sessionManager: partial,
+				yieldCompaction: { text: "/compact", ...conversationPosition(partial) },
+			});
+			const controller = new InputController(ctx);
+
+			editor.setText("after the compaction");
+			await controller.handleFollowUp();
+
+			expect(ctx.yieldCompaction?.text).toBe("/compact");
+			expect(queueCompactionMessage).toHaveBeenLastCalledWith("after the compaction", "followUp", undefined, {
+				preserveDraft: true,
+			});
+			expect(partial.isHistoryLoaded()).toBe(false);
+
+			// Queued at a request before the cut, on the branch.
+			ctx.yieldCompaction = { text: "/compact", sessionId: partial.getSessionId(), leafId: fixture.olderRequest };
+			editor.setText("after the older compaction");
+			await controller.handleFollowUp();
+
+			expect(ctx.yieldCompaction?.leafId).toBe(fixture.olderRequest);
+			expect(queueCompactionMessage).toHaveBeenLastCalledWith("after the older compaction", "followUp", undefined, {
+				preserveDraft: true,
+			});
+			expect(spies.prompt).not.toHaveBeenCalled();
+			expect(spies.showError).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(true);
+		} finally {
+			await partial.close();
+		}
+	}, 120_000);
 
 	it("keeps submission order when an input hook delays a follow-up /compact", async () => {
 		const { InputController, ctx, editor, spies } = await createContext();

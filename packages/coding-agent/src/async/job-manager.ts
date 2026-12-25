@@ -204,8 +204,19 @@ export interface AsyncJobProcess {
 	readonly streams?: PipeStreams;
 }
 
-/** Delivery callback for a settled job's result text. */
-export type AsyncJobDeliverySink = (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
+/**
+ * Delivery callback for a settled job's result text. Answers false when it dropped the result without taking it (an
+ * owner that is disposing), and "suppressed" when it found the delivery suppressed (an acknowledgement, or a wait
+ * watching the job) and so took nothing; anything else counts as taken.
+ */
+export type AsyncJobDeliverySink = (
+	jobId: string,
+	text: string,
+	job?: AsyncJob,
+) => AsyncJobDeliveryAnswer | Promise<AsyncJobDeliveryAnswer>;
+
+/** What an {@link AsyncJobDeliverySink} did with a result. */
+export type AsyncJobDeliveryAnswer = void | boolean | "suppressed";
 
 export interface AsyncJobManagerOptions {
 	/**
@@ -255,6 +266,11 @@ interface AsyncJobDelivery {
 	lastError?: string;
 	ownerId?: string;
 	promise?: Promise<void>;
+	/**
+	 * The job row this delivery is of, as the id named it at enqueue. Every attempt, retries included, acts on that
+	 * row alone: once it was evicted or another job took the id, an attempt settles, consumes and retries nothing.
+	 */
+	row?: AsyncJob;
 	/**
 	 * Job-body metadata a sink needs to render the delivered result,
 	 * snapshotted at enqueue time. `#deliverDelivery` falls back to
@@ -586,6 +602,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				});
 			}
 		};
+		// The row is in place before the body starts: a body that throws before its first await completes the job,
+		// and queues its delivery, within this call.
+		this.#jobs.set(id, job);
 		job.promise = (async () => {
 			try {
 				const outcome = await run({
@@ -622,6 +641,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#enqueueDelivery(id, errorText);
 				}
 			}
+			// A cancelled job's outcome is stored where no one reads it, and no delivery is queued to settle it.
+			if (job.status === "cancelled") this.#settleDelivery(id, false);
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
 			else this.#scheduleEviction(id);
 			for (const listener of this.#settleListeners) {
@@ -636,7 +657,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			}
 		})();
 
-		this.#jobs.set(id, job);
 		return id;
 	}
 
@@ -763,6 +783,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	releaseForegroundJob(jobId: string): void {
 		const job = this.#jobs.get(jobId);
 		if (!job?.foreground) return;
+		// The foreground call returned the job's result, unless it cancelled the job first, which settles it undelivered.
+		if (job.status !== "cancelled") this.#settleDelivery(jobId, true);
 		if (job.endTime !== undefined) this.#discardForegroundJob(jobId);
 		else this.#releasedForegroundJobs.add(jobId);
 	}
@@ -830,11 +852,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	acknowledgeDeliveries(jobIds: string[]): number {
 		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
 		if (uniqueJobIds.length === 0) return 0;
-
 		for (const jobId of uniqueJobIds) {
-			this.#suppressedDeliveries.add(jobId);
+			// An acknowledged settled job's result reached its reader, including one a watch had held back unsettled.
+			const status = this.#jobs.get(jobId)?.status;
+			if (status === "completed" || status === "failed") this.#settleDelivery(jobId, true);
 		}
+		return this.#suppressDeliveries(uniqueJobIds);
+	}
 
+	/**
+	 * Suppresses the deliveries of `jobIds` and drops those queued; answers how many it dropped. Settles nothing: an
+	 * acknowledgement settles them delivered, an eviction undelivered.
+	 */
+	#suppressDeliveries(jobIds: readonly string[]): number {
+		for (const jobId of jobIds) this.#suppressedDeliveries.add(jobId);
 		const before = this.#deliveries.length;
 		this.#deliveries.splice(
 			0,
@@ -910,7 +941,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		let evicted = 0;
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
 			if (job.status !== "completed" && job.status !== "failed") continue;
-			this.acknowledgeDeliveries([job.id]);
+			this.#suppressDeliveries([job.id]);
 			if (this.#evictJob(job.id)) evicted += 1;
 		}
 		return evicted;
@@ -1373,7 +1404,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#deliveries.splice(index, 1);
 			this.#notifyDeliveryQueueChanged();
 			if (this.isDeliverySuppressed(selected.jobId)) {
-				this.#settleDelivery(selected.jobId, true);
+				this.#settleSuppressedDelivery(selected.jobId);
 				continue;
 			}
 
@@ -1383,6 +1414,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	isDeliverySuppressed(jobId: string): boolean {
 		return this.#suppressedDeliveries.has(jobId) || this.#watchedJobs.has(jobId);
+	}
+
+	/**
+	 * Settles the delivery of `jobId`, dropped as suppressed, as delivered once its result was acknowledged. A delivery
+	 * a wait only holds back while it watches the job stays open: the wait's end enqueues it again unless the wait took
+	 * the result. A foreground job's stays open too: its call settles it when it returns the result or cancels the job
+	 * ({@link releaseForegroundJob}), and a promotion delivers it.
+	 */
+	#settleSuppressedDelivery(jobId: string): void {
+		if (this.#suppressedDeliveries.has(jobId) && !this.#jobs.get(jobId)?.foreground)
+			this.#settleDelivery(jobId, true);
 	}
 
 	/**
@@ -1416,7 +1458,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#enqueueDelivery(jobId: string, text: string): void {
 		// Skip delivery if already acknowledged
 		if (this.isDeliverySuppressed(jobId)) {
-			this.#settleDelivery(jobId, true);
+			this.#settleSuppressedDelivery(jobId);
 			return;
 		}
 		const job = this.#jobs.get(jobId);
@@ -1426,6 +1468,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			attempt: 0,
 			nextAttemptAt: Date.now(),
 			ownerId: job?.ownerId,
+			row: job,
 			jobSnapshot: job
 				? {
 						type: job.type,
@@ -1466,7 +1509,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			const delivery = this.#deliveries[0];
 			if (this.isDeliverySuppressed(delivery.jobId)) {
 				this.#deliveries.shift();
-				this.#settleDelivery(delivery.jobId, true);
+				this.#settleSuppressedDelivery(delivery.jobId);
 				continue;
 			}
 			const waitMs = delivery.nextAttemptAt - Date.now();
@@ -1479,7 +1522,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			}
 			if (this.isDeliverySuppressed(delivery.jobId)) {
 				this.#deliveries.shift();
-				this.#settleDelivery(delivery.jobId, true);
+				this.#settleSuppressedDelivery(delivery.jobId);
 				continue;
 			}
 
@@ -1489,9 +1532,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	awaitDelivery(jobId: string): Promise<boolean> {
-		if (this.#consumedJobResults.has(jobId)) return Promise.resolve(true);
+		// The stored outcome first: a result the owner's sink dropped is still consumed, and answers false.
 		const settled = this.#deliveryOutcomes.get(jobId);
 		if (settled !== undefined) return Promise.resolve(settled);
+		if (this.#consumedJobResults.has(jobId)) return Promise.resolve(true);
 		if (!this.#jobs.has(jobId)) return Promise.resolve(false);
 		const { promise, resolve } = Promise.withResolvers<boolean>();
 		const waiters = this.#deliveryWaiters.get(jobId);
@@ -1526,6 +1570,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	#deliverDelivery(delivery: AsyncJobDelivery): Promise<void> {
+		const row = delivery.row;
 		const sink = this.#resolveDeliverySink(delivery.ownerId);
 		if (!sink) {
 			// Dead-letter: owned delivery with no live sink (session disposed or
@@ -1537,34 +1582,46 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				ownerId: delivery.ownerId,
 			});
 			delivery.promise = Promise.resolve();
-			this.#settleDelivery(delivery.jobId, false);
+			if (this.#jobs.get(delivery.jobId) === row) this.#settleDelivery(delivery.jobId, false);
 			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
 		}
 		const promise = (async () => {
 			this.#inFlightDeliveries.push(delivery);
+			// An answer that comes back after the delivery's row was evicted or replaced under the same id settles,
+			// consumes and retries nothing: the eviction settled that row, and the id's row now is another job.
 			let delivered = false;
+			let taken: AsyncJobDeliveryAnswer = true;
+			// A sink that met a wait's watch took nothing: the result stays the wait's, and is delivered again when the
+			// wait ends without taking it.
+			let held = false;
 			try {
-				await sink(
+				const current = this.#jobs.get(delivery.jobId);
+				taken = await sink(
 					delivery.jobId,
 					delivery.text,
-					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
+					current !== undefined && current === row ? current : this.#reconstructEvictedJob(delivery),
 				);
-				delivered = true;
-				// A foreground snapshot may have consumed this result while the
-				// sink receipt was parked. The receipt has now settled, so the
-				// suppression tombstone no longer needs the full retention window.
-				if (this.#consumedJobResults.has(delivery.jobId) && this.#jobs.has(delivery.jobId)) {
-					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
+				if (this.#jobs.get(delivery.jobId) === row) {
+					held = taken === "suppressed" && !this.#suppressedDeliveries.has(delivery.jobId);
+					delivered = !held;
+					// A foreground snapshot may have consumed this result while the
+					// sink receipt was parked. The receipt has now settled, so the
+					// suppression tombstone no longer needs the full retention window.
+					if (this.#consumedJobResults.has(delivery.jobId) && this.#jobs.has(delivery.jobId)) {
+						this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
+					}
 				}
 			} catch (error) {
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
-				if (!this.isDeliverySuppressed(delivery.jobId) && this.#jobs.has(delivery.jobId)) {
-					this.#queueDelivery(delivery);
-				} else {
-					this.#settleDelivery(delivery.jobId, this.isDeliverySuppressed(delivery.jobId));
+				if (this.#jobs.get(delivery.jobId) === row) {
+					if (!this.isDeliverySuppressed(delivery.jobId) && this.#jobs.has(delivery.jobId)) {
+						this.#queueDelivery(delivery);
+					} else if (this.#suppressedDeliveries.has(delivery.jobId) || !this.#jobs.has(delivery.jobId)) {
+						this.#settleDelivery(delivery.jobId, this.#suppressedDeliveries.has(delivery.jobId));
+					}
 				}
 				logger.warn("Async job completion delivery failed", {
 					jobId: delivery.jobId,
@@ -1577,6 +1634,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				if (index !== -1) this.#inFlightDeliveries.splice(index, 1);
 				if (this.#deliveries.length > 0) this.#ensureDeliveryLoop();
 			}
+			// The wait ended while the sink ran: no unwatch is left to deliver the result again.
+			if (
+				held &&
+				!this.#disposed &&
+				row !== undefined &&
+				!this.#watchedJobs.has(delivery.jobId) &&
+				!this.#consumedJobResults.has(delivery.jobId)
+			) {
+				this.#enqueueDelivery(delivery.jobId, delivery.text);
+			}
+			// The answer the delivery awaits ({@link awaitDelivery}) is false for a result the owner's sink dropped, set
+			// before the consumption below would settle it true.
+			if (delivered && taken === false) this.#settleDelivery(delivery.jobId, false);
 			// A normally delivered result is consumed only after the attempt left
 			// #inFlightDeliveries, so it can arm the short eviction grace.
 			if (delivered && !this.#consumedJobResults.has(delivery.jobId)) {

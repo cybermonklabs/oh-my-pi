@@ -25,6 +25,7 @@ import {
 	SYSTEM_PROMPT_CUSTOM_TYPE,
 	systemPromptDigest,
 } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
+import * as promptDigests from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
@@ -91,7 +92,8 @@ const DAMAGED_PROMPT_RANGES: Record<string, (entry: SessionEntry) => void> = {
 		entry.id = "bad-id00";
 	},
 	"another stored digest": entry => {
-		if (entry.type === "custom") entry.data = { ...(entry.data as object), digest: "another-digest" };
+		if (entry.type === "custom" && isRecord(entry.data) && typeof entry.data.digest === "string")
+			entry.data = { ...entry.data, digest: entry.data.digest.replace(/./g, digit => (digit === "0" ? "1" : "0")) };
 	},
 	"actual blocks disagree with the digest": entry => {
 		if (entry.type === "custom") entry.data = { ...(entry.data as object), blocks: ["unchecked blocks"] };
@@ -100,6 +102,22 @@ const DAMAGED_PROMPT_RANGES: Record<string, (entry: SessionEntry) => void> = {
 		if (entry.type === "custom") entry.data = { ...(entry.data as object), blocks: "not blocks" };
 	},
 };
+
+const DAMAGED_PROMPT_RUNS = [
+	...Object.entries(DAMAGED_PROMPT_RANGES).map(([damage, damaged]) => ({ damage, damaged, shortDigests: false })),
+	{
+		damage: "another stored digest in place of one of 13 or fewer hex digits",
+		damaged: DAMAGED_PROMPT_RANGES["another stored digest"]!,
+		shortDigests: true,
+	},
+];
+
+function forceShortPromptDigests(): void {
+	const digest = promptDigests.systemPromptDigest;
+	vi.spyOn(promptDigests, "systemPromptDigest").mockImplementation(blocks =>
+		BigInt.asUintN(52, BigInt(`0x${digest(blocks)}`)).toString(16),
+	);
+}
 
 function options(dir: TempDir, context: string): Partial<CreateAgentSessionOptions> {
 	return {
@@ -525,10 +543,12 @@ describe("stored prompts after a resume-record partial open", () => {
 		}
 	}, 60_000);
 
-	for (const [damage, damaged] of Object.entries(DAMAGED_PROMPT_RANGES)) {
+	for (const { damage, damaged, shortDigests } of DAMAGED_PROMPT_RUNS) {
 		it(`uses one recorded integrity fallback for ${damage}, and sends a real full open's prompt`, async () => {
+			if (shortDigests) forceShortPromptDigests();
 			using dir = TempDir.createSync("@omp-resume-prompt-damaged-");
 			const fixture = await seedPrompt(dir, false);
+			if (shortDigests) expect(fixture.digest.length).toBeLessThanOrEqual(13);
 			const storage = new FileSessionStorage();
 			const opened = await openAgentSession(
 				fixture.file,
@@ -1061,12 +1081,14 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 		60_000,
 	);
 
-	for (const [damage, damaged] of Object.entries(DAMAGED_PROMPT_RANGES)) {
+	for (const { damage, damaged, shortDigests } of DAMAGED_PROMPT_RUNS) {
 		it.skipIf(backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 			`${backend.kind}: uses one recorded integrity fallback for ${damage}, and sends a real full open's prompt`,
 			async () => {
+				if (shortDigests) forceShortPromptDigests();
 				using dir = TempDir.createSync("@omp-resume-prompt-damaged-");
 				const fixture = await seedPrompt(dir, false);
+				if (shortDigests) expect(fixture.digest.length).toBeLessThanOrEqual(13);
 				const store = await memoryWindowStore(backend.kind, backend.url);
 				try {
 					await installMemoryTranscript(store, await Bun.file(fixture.file).bytes());
@@ -2342,11 +2364,18 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 							};
 						} else {
 							const startupResources = scenario.kind === "same-inputs";
+							// Same inputs open without the plugins OMP_TEST_RESUME_EXTENSIONS names: in a Legion session, pi-legion's
+							// session_start registers its claim with the daemon, which the mocked fetch refuses, so the seed fails.
+							const sameInputs = startupResources ? { preloadedExtensionPaths: [] } : {};
 							const seed = await seedPrompt(
 								dir,
 								false,
 								startupResources
-									? { extensions: [declareStartupPromptReader], mergeDiscoveredSkillPaths: true }
+									? {
+											extensions: [declareStartupPromptReader],
+											mergeDiscoveredSkillPaths: true,
+											...sameInputs,
+										}
 									: { extensions: [declareStartupPromptReader] },
 								{ resources: startupResources },
 							);
@@ -2360,7 +2389,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 										? { contextFiles: [{ path: dir.join("AGENTS.md"), content: "Build with ninja." }] }
 										: scenario.kind === "operator-frame"
 											? { customSystemPrompt: "You keep the build of this repository working." }
-											: { mergeDiscoveredSkillPaths: true },
+											: { mergeDiscoveredSkillPaths: true, ...sameInputs },
 							};
 						}
 					} finally {
@@ -2387,6 +2416,9 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 						expect(actual.request.messages).toContain("stored-only-device");
 					}
 					expect(actual.request).toEqual(reference.request);
+					if (scenario.kind === "same-inputs" || scenario.kind === "held-settings") {
+						expect(actual.initialDigest).toBe(fixture.digests[0]);
+					}
 					expect(actual.phaseRanges.open).toBe(0);
 					expect(actual.phaseRanges.SDK).toBe(0);
 					expect(actual.phaseRanges.get_state).toBe(0);
@@ -2401,14 +2433,15 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 					expect(actual.phases.hooks!.perCallBytes).toEqual(expectedLines.map(line => line.bytes));
 					if (expectedLines.length > 0) expect(actual.labels[0]).toBe("stored prompt session_start");
 					expect(actual.declined).toBe(scenario.kind === "operator-frame" ? 1 : 0);
-					if (scenario.kind === "same-inputs" || scenario.kind === "held-settings") {
-						expect(actual.initialDigest).toBe(fixture.digests[0]);
-					}
 					if (scenario.kind === "same-inputs") {
 						const seed = await seedPrompts(
 							dir,
 							{ model: UNBOUND_MODEL, before: 0, after: 0, replyAfterCut: true },
-							{ extensions: [declareStartupPromptReader], mergeDiscoveredSkillPaths: true },
+							{
+								extensions: [declareStartupPromptReader],
+								mergeDiscoveredSkillPaths: true,
+								preloadedExtensionPaths: [],
+							},
 							{ resources: true },
 						);
 						const noPrompt = await startupPromptAnswers(

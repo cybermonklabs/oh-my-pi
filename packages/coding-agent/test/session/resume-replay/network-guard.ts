@@ -5,8 +5,12 @@ import net from "node:net";
 import tls from "node:tls";
 import type { Model } from "@oh-my-pi/pi-ai";
 
-/** Where the replay's models.yml routes the recorded provider: the model stand-in in the child's preload. */
-export const REPLAY_MODEL_BASE_URL = "http://model.replay.invalid";
+/**
+ * Where the replay's models.yml routes every provider: the model stand-in in the child's preload. The catalog resolves
+ * compat by host class and counts a `.local` name as a local serving backend (pi-catalog `hasLocalLoopbackBaseUrl`), as
+ * it counts the recorded gateway's cluster address, so the stand-in's name keeps that class.
+ */
+export const REPLAY_MODEL_BASE_URL = "http://model.replay.local";
 /** The stand-in accepts any credential; the provider only needs one to send its requests. */
 export const REPLAY_MODEL_STANDIN_AUTH = "replay-standin";
 

@@ -43,9 +43,33 @@ const METADATA: Record<string, true> = {
 	getTaskSiblingCandidate: true,
 };
 
-// A reader may answer asynchronously (`readReducerWindow`, `readFullRetentionMessages`); the census compares what it
-// resolves to.
+// A reader may answer asynchronously (`readReducerAsync`, `readReducerWindow`, `readFullRetentionMessages`); the census
+// compares what it resolves to.
 type Read = (manager: SessionManager) => unknown;
+
+/** Each item in the order of its census JSON, so a Map's entries and a Set's values compare whatever order holds them. */
+function sortedByCensusJson(items: readonly unknown[]): unknown[] {
+	return items
+		.map(item => [censusJson(item) ?? "", item] as const)
+		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+		.map(([, item]) => item);
+}
+
+/**
+ * A census answer as JSON with each Map written as its sorted entries and each Set as its sorted values: plain
+ * `JSON.stringify` writes both as `{}`, so a partial open's wrong credential pins would compare equal to a full open's.
+ */
+function censusJson(value: unknown): string | undefined {
+	return JSON.stringify(value, (_key, item) =>
+		item instanceof Map ? sortedByCensusJson([...item]) : item instanceof Set ? sortedByCensusJson([...item]) : item,
+	);
+}
+
+/** The record-free form of a census answer ({@link semanticSessionValue}), with its Maps and Sets as their contents. */
+function recordFreeValue(value: unknown): unknown {
+	const text = censusJson(value);
+	return semanticSessionValue(text === undefined ? undefined : JSON.parse(text));
+}
 
 /**
  * The recall turns the window reader's census case asks for: more user turns than the every-kind session holds from
@@ -75,6 +99,7 @@ const readFrozenBranchFallback: Read = manager =>
 const REDUCED: Record<string, Read> = {
 	getUsageStatistics: manager => manager.getUsageStatistics(),
 	readReducer: manager => manager.readReducer(branchFactsReducer),
+	readReducerAsync: manager => manager.readReducerAsync(branchFactsReducer, undefined),
 	getInjectedTtsrRules: manager => manager.getInjectedTtsrRules(),
 	getCredentialPins: manager => [...manager.getCredentialPins()],
 	getLastModelChangeRole: manager => manager.getLastModelChangeRole(),
@@ -93,6 +118,14 @@ const REDUCED: Record<string, Read> = {
 			memoryTranscriptReducer,
 			{ recallTurns: WINDOW_RECALL_TURNS },
 			memoryTranscriptWindow,
+			FIXED_NOW + 24 * 60 * 60_000,
+		),
+	readMaintenanceReducerWindow: manager =>
+		manager.readMaintenanceReducerWindow(
+			memoryTranscriptReducer,
+			{ recallTurns: WINDOW_RECALL_TURNS },
+			memoryTranscriptWindow,
+			"maintenance",
 			FIXED_NOW + 24 * 60 * 60_000,
 		),
 	captureReducerBranch: readFrozenBranchFallback,
@@ -165,23 +198,21 @@ describe("partial session entry-accessor census", () => {
 				});
 				try {
 					expect(manager.isHistoryLoaded(), name).toBe(false);
-					const expected = JSON.stringify(await read(full));
-					const semanticExpected = semanticSessionValue(await read(oracle));
+					const expected = censusJson(await read(full));
+					const semanticExpected = recordFreeValue(await read(oracle));
 					const fences = SessionManager.historyFenceHits.total;
 					if (mustFence) {
 						expect(() => read(manager), name).toThrow(SessionHistoryNotLoadedError);
 						expect(SessionManager.historyFenceHits.total - fences, name).toBe(1);
 						await manager.loadHistory();
 					} else {
-						expect(JSON.stringify(await read(manager)), name).toBe(expected);
-						expect(semanticSessionValue(await read(manager)), `${name}: record-free answer`).toEqual(
-							semanticExpected,
-						);
+						expect(censusJson(await read(manager)), name).toBe(expected);
+						expect(recordFreeValue(await read(manager)), `${name}: record-free answer`).toEqual(semanticExpected);
 						expect(manager.isHistoryLoaded(), name).toBe(false);
 						expect(SessionManager.historyFenceHits.total - fences, name).toBe(0);
 					}
-					expect(JSON.stringify(await read(manager)), name).toBe(expected);
-					expect(semanticSessionValue(await read(manager)), `${name}: complete record-free answer`).toEqual(
+					expect(censusJson(await read(manager)), name).toBe(expected);
+					expect(recordFreeValue(await read(manager)), `${name}: complete record-free answer`).toEqual(
 						semanticExpected,
 					);
 				} finally {

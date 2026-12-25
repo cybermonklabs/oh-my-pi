@@ -1,7 +1,31 @@
+diff --git a/packages/coding-agent/src/session/core-reducers.ts b/packages/coding-agent/src/session/core-reducers.ts
+--- a/packages/coding-agent/src/session/core-reducers.ts
++++ b/packages/coding-agent/src/session/core-reducers.ts
+@@ -4,11 +4,7 @@
+  * deferred to the first use of the registry: the reducers' modules can still be loading when this one loads.
+  */
+ import { autoresearchControlReducer } from "../autoresearch/state";
+-import {
+-	memoryTranscriptBoundSteps,
+-	memoryTranscriptReducer,
+-	memoryTranscriptSettings,
+-} from "../hindsight/memory-transcript";
++import { memoryTranscriptReducer, memoryTranscriptSettings } from "../hindsight/memory-transcript";
+ import { recallReducer } from "../memory-backend/recall-entry";
+ import { ircRostersReducer } from "../task/irc-roster-records";
+ import { todoReducer } from "../tools/todo";
+@@ -63,7 +59,6 @@ export function coreSessionReducers(): [AnySessionReducer, SessionReducerOptions
+ addSessionReducerLoader(() => {
+ 	for (const [reducer, options] of coreSessionReducers()) registerSessionReducer(reducer, options);
+ 	setCoreBoundSteps(turnPersistenceReducer, turnPersistenceBoundSteps);
+-	setCoreBoundSteps(memoryTranscriptReducer, memoryTranscriptBoundSteps);
+ 	setCoreBoundSteps(modelContextReducer, modelContextBoundSteps);
+ 	setCoreBoundSteps(usageReducer, usageBoundSteps);
+ });
 diff --git a/packages/coding-agent/test/session/resume-replay/common.ts b/packages/coding-agent/test/session/resume-replay/common.ts
 --- a/packages/coding-agent/test/session/resume-replay/common.ts
 +++ b/packages/coding-agent/test/session/resume-replay/common.ts
-@@ -16,7 +16,6 @@
+@@ -16,7 +16,6 @@ import {
  	loadExtensions,
  } from "../../../src/extensibility/extensions/loader";
  import { loadHindsightConfig } from "../../../src/hindsight/config";
@@ -9,12 +33,12 @@ diff --git a/packages/coding-agent/test/session/resume-replay/common.ts b/packag
  import { cfgMemoryBackend } from "../../../src/memory-backend/settings";
  import { carryRulesDigest } from "../../../src/session/cold-entry-policy";
  import { type AnySessionReducer, sessionReducersDigest } from "../../../src/session/session-reducers";
-@@ -320,8 +319,6 @@
-  * manager and the plugins throw; one they do not match counts as null, and the row keeps the reason for a second look.
+@@ -328,8 +327,6 @@ export function refusalOf(text: string): { reducer: string; what: string } {
+  * null, and the row keeps the reason for a second look.
   */
- export function droppedKeyClass(reducer: string, what: string): string | null {
+ export function droppedKeyClass(what: string): string | null {
 -	if (what === MEMORY_REFUSED_DROPPED) return "MEMORY_REFUSED_DROPPED";
 -	if (what === MEMORY_ACCEPTED_UNSURE) return "MEMORY_ACCEPTED_UNSURE";
  	if (/recovers a request from before the cut/.test(what)) return "stubbed rollover request";
- 	if (reducer === "pi-envoy.answers" || reducer === "pi-envoy.answers-takes") return "incomplete answers read";
  	if (
+ 		/displaced|dropped|before (its|the) retained|may have left|before its 72 hours|older than the newest|handed before the|recall text from before the cut|repeats a recall|exceeded the stored/.test(

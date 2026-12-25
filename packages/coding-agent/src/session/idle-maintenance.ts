@@ -58,7 +58,7 @@ export type IdleMaintenanceSession = SessionSettleHost &
 		| "getContextUsage"
 		| "getGoalModeState"
 		| "getTodoPhases"
-		| "runIdleCompaction"
+		| "startIdleCompaction"
 		| "promptCacheEntry"
 		| "runEphemeralTurn"
 		| "emitNotice"
@@ -217,7 +217,8 @@ export class IdleMaintenance {
 	async #armWhenQuiet(isCurrent: () => boolean): Promise<void> {
 		const session = this.#session;
 		for (;;) {
-			await session.waitForIdle();
+			// Arming timers reads nothing of the recovery's answers.
+			await session.waitForIdle({ waiter: "none" });
 			if (!isCurrent()) return;
 			if (!session.hasAdmittedSubmission) break;
 			await session.waitForAdmittedSubmissions();
@@ -229,6 +230,7 @@ export class IdleMaintenance {
 		const settled = await waitForSessionSettlement(session, {
 			isCurrent,
 			scheduledTurn: this.#options.scheduledTurn,
+			waiter: "none",
 		});
 		if (!settled || this.#isBlocked()) return;
 		this.#armRecap();
@@ -306,7 +308,7 @@ export class IdleMaintenance {
 			return;
 		}
 		this.#complete(pending, "compaction");
-		this.#session.runIdleCompaction().catch(error => {
+		this.#session.startIdleCompaction().catch(error => {
 			if (isHistoryGuardFailure(error)) {
 				this.#reportHistoryFailure("Idle compaction", error);
 				return;

@@ -533,6 +533,13 @@ function isSameRoute(a: Model, b: Model): boolean {
 	return a.provider === b.provider && a.id === b.id && Bun.deepEquals(upstreamRouting(a), upstreamRouting(b));
 }
 
+/** A run's hold on the agent, from {@link Agent.prompt} or {@link Agent.continue} until it releases it. */
+interface RunClaim {
+	readonly promise: Promise<void>;
+	readonly resolve: () => void;
+	readonly controller: AbortController;
+}
+
 export class Agent {
 	#state: AgentState = {
 		systemPrompt: [],
@@ -750,6 +757,15 @@ export class Agent {
 	 * batch ends with it.
 	 */
 	onEmptyQueuedMessageDequeue?: () => void;
+	/**
+	 * Awaited by every run while it holds the agent: after the before-run gates ({@link addBeforeRunGate}) and, for
+	 * `continue()`, after it took the queued batch it opens with. The loop then emits `agent_start` in the same step,
+	 * so what the host must settle before that event settles here. An undefined answer starts the loop without a wait.
+	 * An abort meanwhile reaches the loop through the run's signal, as an abort right after `agent_start` does. A
+	 * `reset()` meanwhile lets the agent go, and a run that no longer holds it once the wait ends starts nothing: no
+	 * event, no request. A rejection rejects `prompt()` or `continue()` with no `agent_start` and lets the agent go.
+	 */
+	beforeRunLoop?: () => Promise<void> | undefined;
 	/**
 	 * Consulted synchronously whenever queued messages are removed for delivery and
 	 * told about claimed messages that went back undelivered (see {@link QueuedMessageGate}).
@@ -2929,7 +2945,12 @@ export class Agent {
 			promptOptions = imagesOrOptions as AgentPromptOptions | undefined;
 		}
 
-		await this.#inLogContext(() => this.#runLoop(msgs, promptOptions));
+		const claim = this.#claimRun();
+		try {
+			await this.#inLogContext(() => this.#runLoop(claim, msgs, promptOptions));
+		} finally {
+			this.#releaseRun(claim);
+		}
 	}
 
 	/**
@@ -2968,14 +2989,8 @@ export class Agent {
 			if (this.#state.isStreaming) throw new AgentBusyError();
 		}
 
-		const { promise, resolve } = Promise.withResolvers<void>();
-		this.#runningPrompt = promise;
-		this.#resolveRunningPrompt = resolve;
-		const continuationAbortController = new AbortController();
-		this.#abortController = continuationAbortController;
-		this.#state.isStreaming = true;
-		this.#state.streamMessage = null;
-		this.#state.error = undefined;
+		const claim = this.#claimRun();
+		const continuationAbortController = claim.controller;
 
 		try {
 			const dequeueSignal = this.#continuationDequeueSignal(signal) ?? continuationAbortController.signal;
@@ -2991,7 +3006,7 @@ export class Agent {
 					if (!queued.some(message => pending.has(message))) continue;
 					const batch = await this.#dequeueQueuedMessagesAfterHooks(queue, dequeueSignal);
 					if (batch.length > 0 && this.#abortController === continuationAbortController) {
-						await this.#runLoop([], { dequeued: { queue, messages: batch }, firstTurnToolChoice }, signal, true);
+						await this.#runLoop(claim, [], { dequeued: { queue, messages: batch }, firstTurnToolChoice }, signal);
 						return;
 					}
 				}
@@ -2999,7 +3014,12 @@ export class Agent {
 			if (!followUpWake && this.hasHandedOffQueuedMessages()) {
 				// A model-return continuation can start on an assistant tail because
 				// its opening inputs still belong to the queue, not the transcript.
-				await this.#runLoop(unpairedToolCallTail(messages) ? undefined : [], { firstTurnToolChoice }, signal, true);
+				await this.#runLoop(
+					claim,
+					unpairedToolCallTail(messages) ? undefined : [],
+					{ firstTurnToolChoice },
+					signal,
+				);
 				return;
 			}
 			if (followUpWake) {
@@ -3017,13 +3037,13 @@ export class Agent {
 					const eligible = current && (batch.length ? [...current, ...batch] : current);
 					if (eligible && followUpWake.accept(eligible) && this.#abortController === continuationAbortController) {
 						await this.#runLoop(
+							claim,
 							[],
 							{
 								dequeued: { queue: "followUp", messages: batch, onClaimed: followUpWake.onClaimed },
 								firstTurnToolChoice,
 							},
 							signal,
-							true,
 						);
 					}
 					return;
@@ -3031,13 +3051,13 @@ export class Agent {
 				const batch = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal, followUpWake.accept);
 				if (batch.length > 0 && this.#abortController === continuationAbortController) {
 					await this.#runLoop(
+						claim,
 						[],
 						{
 							dequeued: { queue: "followUp", messages: batch, onClaimed: followUpWake.onClaimed },
 							firstTurnToolChoice,
 						},
 						signal,
-						true,
 					);
 				}
 				return;
@@ -3053,10 +3073,10 @@ export class Agent {
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(
+						claim,
 						[],
 						{ dequeued: { queue: "steering", messages: queuedSteering }, firstTurnToolChoice },
 						signal,
-						true,
 					);
 					return;
 				}
@@ -3064,10 +3084,10 @@ export class Agent {
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(
+						claim,
 						[],
 						{ dequeued: { queue: "followUp", messages: queuedFollowUp }, firstTurnToolChoice },
 						signal,
-						true,
 					);
 					return;
 				}
@@ -3080,17 +3100,17 @@ export class Agent {
 				// blocks and their results would break the provider's pairing
 				// invariant. Queued messages drain inside the resumed loop instead.
 				if (unpairedToolCallTail(messages)) {
-					await this.#runLoop(undefined, { firstTurnToolChoice }, signal, true);
+					await this.#runLoop(claim, undefined, { firstTurnToolChoice }, signal);
 					return;
 				}
 				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(
+						claim,
 						[],
 						{ dequeued: { queue: "steering", messages: queuedSteering }, firstTurnToolChoice },
 						signal,
-						true,
 					);
 					return;
 				}
@@ -3099,10 +3119,10 @@ export class Agent {
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(
+						claim,
 						[],
 						{ dequeued: { queue: "followUp", messages: queuedFollowUp }, firstTurnToolChoice },
 						signal,
-						true,
 					);
 					return;
 				}
@@ -3110,20 +3130,37 @@ export class Agent {
 				throw new Error("Cannot continue from message role: assistant");
 			}
 
-			await this.#runLoop(undefined, { firstTurnToolChoice }, signal, true);
+			await this.#runLoop(claim, undefined, { firstTurnToolChoice }, signal);
 		} finally {
-			this.#restoreUndeliveredQueuedMessages(continuationAbortController);
-			resolve();
-			if (this.#abortController === continuationAbortController) {
-				this.#state.isStreaming = false;
-				this.#state.streamMessage = null;
-				this.#state.pendingToolCalls.clear();
-				this.#abortController = undefined;
-				if (this.#runningPrompt === promise) {
-					this.#runningPrompt = undefined;
-					this.#resolveRunningPrompt = undefined;
-				}
-			}
+			this.#releaseRun(claim);
+		}
+	}
+
+	/** Holds the agent for a run: no other `prompt()` or `continue()` starts until {@link #releaseRun} lets it go. */
+	#claimRun(): RunClaim {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#runningPrompt = promise;
+		this.#resolveRunningPrompt = resolve;
+		const controller = new AbortController();
+		this.#abortController = controller;
+		this.#state.isStreaming = true;
+		this.#state.streamMessage = null;
+		this.#state.error = undefined;
+		return { promise, resolve, controller };
+	}
+
+	/** Ends `claim`'s run: requeues what it took undelivered and, unless a newer run holds the agent, lets it go. */
+	#releaseRun({ promise, resolve, controller }: RunClaim): void {
+		this.#restoreUndeliveredQueuedMessages(controller);
+		resolve();
+		if (this.#abortController !== controller) return;
+		this.#state.isStreaming = false;
+		this.#state.streamMessage = null;
+		this.#state.pendingToolCalls.clear();
+		this.#abortController = undefined;
+		if (this.#runningPrompt === promise) {
+			this.#runningPrompt = undefined;
+			this.#resolveRunningPrompt = undefined;
 		}
 	}
 
@@ -3143,30 +3180,30 @@ export class Agent {
 	 * opening turn's dequeued input rather than as prompts, because dequeued input stays the queue's
 	 * until a turn records it: a run that aborts first (e.g. while paused) leaves it for
 	 * {@link #restoreUndeliveredQueuedMessages} to requeue instead of recording it unanswered.
-	 * `firstTurnToolChoice` is {@link AgentContinueOptions.toolChoice}.
+	 * `firstTurnToolChoice` is {@link AgentContinueOptions.toolChoice}. `claim` is the caller's hold on the agent
+	 * ({@link #claimRun}): the run reads its controller and its resolve from it, never from a claim that came later.
 	 */
 	async #runLoop(
+		claim: RunClaim,
 		messages?: AgentMessage[],
 		options?: AgentPromptOptions & {
 			dequeued?: { queue: QueuedMessageQueue; messages: AgentMessage[]; onClaimed?: () => void };
 			firstTurnToolChoice?: ToolChoice;
 		},
 		continuationSignal?: AbortSignal,
-		runStateClaimed = false,
 	) {
+		const settling = this.beforeRunLoop?.();
+		if (settling) {
+			await settling;
+			// Ownership is the controller's identity: a reset() while the hook waited may have let a successor claim
+			// the agent, whose state this run must leave alone.
+			if (this.#abortController !== claim.controller) return;
+		}
 		const model = this.#state.model;
 		if (!model) throw new Error("No model configured");
 
 		let openingBatch = options?.dequeued;
-		if (!runStateClaimed) {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			this.#runningPrompt = promise;
-			this.#resolveRunningPrompt = resolve;
-			this.#abortController = new AbortController();
-		}
-		const resolveRun = this.#resolveRunningPrompt;
-		const loopAbortController = this.#abortController;
-		if (!loopAbortController) throw new Error("Agent run state was not initialized");
+		const { controller: loopAbortController, resolve: resolveRun } = claim;
 		let handedOff = this.#adoptHandedOffQueuedMessages(loopAbortController);
 		const loopSignal = continuationSignal
 			? AbortSignal.any([loopAbortController.signal, continuationSignal])
@@ -3770,7 +3807,7 @@ export class Agent {
 			this.#isPaused = false;
 			if (this.#run === run) this.#run = undefined;
 			this.#restoreUndeliveredQueuedMessages(loopAbortController);
-			resolveRun?.();
+			resolveRun();
 			if (this.#abortController === loopAbortController) {
 				this.#state.isStreaming = false;
 				this.#state.streamMessage = null;

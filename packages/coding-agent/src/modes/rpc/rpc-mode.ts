@@ -2129,7 +2129,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		dictationBridge.dispose();
 		await liveBridge.stop().catch(() => undefined);
 		await btw.close().catch(() => undefined);
-		await session.dispose({ reason, mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+		// Drain stdout only after dispose, whose final flush may still send a guard failure's notice frame; the
+		// process exits once this callback settles, and a frame left in the writer would reach no one.
+		try {
+			await session.dispose({ reason, mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+		} finally {
+			await closeRpcOutput(outputWriter, restoreHistoryFailureSink).catch(() => undefined);
+		}
 	});
 
 	const inputGate = new RpcUserInputGate();

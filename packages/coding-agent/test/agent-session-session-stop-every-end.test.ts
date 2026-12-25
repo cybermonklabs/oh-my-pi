@@ -848,7 +848,7 @@ async function withTodoContinuation(
 	vi.spyOn(TodoTracker.prototype, "checkCompletion").mockImplementationOnce(
 		async function (this: TodoTracker, message) {
 			if (compact && maintenance) {
-				work = maintenance.runAutoCompaction("threshold", false, { autoContinue: false });
+				work = maintenance.runAutoCompaction("threshold", false, { autoContinue: false, owner: "maintenance" });
 				await reached(compact.started.promise, "compaction during the todo check");
 			} else if (mode === "manual handoff") {
 				work = f.session.handoff();

@@ -32,7 +32,8 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { captureHistoryFailureSink } from "../helpers/history-failure";
+import { captureHistoryFailureSink, HISTORY_FAILURE_KINDS } from "../helpers/history-failure";
+import { PROBE_TEST_TIMEOUT_MS, runProbe } from "../helpers/probe";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 /**
@@ -1129,6 +1130,65 @@ describe("runSubprocess soft request budget", () => {
 			expect(thrown).toBeUndefined();
 			expect(received).toEqual([id]);
 			expect(reports).toEqual([]);
+		} finally {
+			await manager.dispose({ timeoutMs: 0 });
+		}
+	});
+
+	// If this regresses, a wake turn whose delivery receipt is lost with the worker link leaves the failure its result
+	// carries waiting for a delivery answer that never comes, which every ledger flush skips, and the dropped receipt
+	// is an unhandled rejection. The turn runs in a probe process: the runner would fail on that rejection first.
+	it.each(HISTORY_FAILURE_KINDS)(
+		"sends a %s of a wake turn whose delivery receipt rejects to the process sink",
+		async kind => {
+			expect(await runProbe("wake-receipt-rejection-probe.ts", kind)).toEqual({
+				receipts: 1,
+				reports: [{ work: "Subagent wake turn", failure: true }],
+				unhandled: [],
+			});
+		},
+		PROBE_TEST_TIMEOUT_MS,
+	);
+
+	// If this regresses, a wake turn that relays its output to a peer that woke it leaves its delivery receipt
+	// unobserved while the relay is on its way, and for good once the relay delivered the outcome: a receipt lost with
+	// the worker link meanwhile is an unhandled rejection. The relay delivered the outcome, so nothing reaches the sink.
+	it.each(HISTORY_FAILURE_KINDS)(
+		"leaves no rejection unhandled when a %s wake turn's delivery receipt rejects while it relays its output",
+		async kind => {
+			expect(await runProbe("wake-receipt-rejection-probe.ts", kind, "relaying")).toEqual({
+				receipts: 1,
+				reports: [],
+				unhandled: [],
+			});
+		},
+		PROBE_TEST_TIMEOUT_MS,
+	);
+
+	// If this regresses, a wake job registered under a suffixed id (an earlier job's row still holds the agent's id)
+	// takes the earlier job's delivery answer for its own, and the failure its outcome carries counts as delivered
+	// though the job manager dead-letters that outcome.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)("settles %s of a wake job under a suffixed id on that job's own delivery", async (_name, Failure) => {
+		const id = `WakeJobSuffixed${Failure.name}`;
+		const failure = new Failure("finish the wake turn");
+		const manager = new AsyncJobManager({});
+		const unregister = manager.registerDeliverySink("OwnerAgent", () => {});
+		try {
+			manager.publishCompleted(
+				"task",
+				id,
+				{ text: "an earlier turn's result" },
+				{ id, agentId: id, ownerId: "OwnerAgent" },
+			);
+			expect(await manager.awaitDelivery(id)).toBe(true);
+			unregister();
+			const { reports, thrown } = await failYieldedWakeTurn(id, manager, failure);
+			expect(thrown).toBeUndefined();
+			expect(manager.getJob(`${id}-2`)?.status).toBe("failed");
+			expect(reports).toEqual([{ work: "Subagent wake turn", error: failure }]);
 		} finally {
 			await manager.dispose({ timeoutMs: 0 });
 		}

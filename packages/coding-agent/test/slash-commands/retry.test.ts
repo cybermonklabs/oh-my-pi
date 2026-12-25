@@ -59,7 +59,7 @@ function acpRuntime({
 	const keepTurnOpenUntilIdle = vi.fn(async () => {});
 	const output = vi.fn();
 	const runtime = {
-		session: { isStreaming, retry },
+		session: { isStreaming, retry, holdRecoveryWait: () => () => {} },
 		output,
 		...(withKeepOpen ? { keepTurnOpenUntilIdle } : {}),
 	} as unknown as SlashCommandRuntime;

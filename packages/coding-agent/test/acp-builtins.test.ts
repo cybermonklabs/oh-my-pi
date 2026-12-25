@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { beforeAll, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,7 +15,13 @@ import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plug
 import type { AgentSession, AsyncJobTree } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionDumpArchive } from "@oh-my-pi/pi-coding-agent/session/session-dump-format";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	type CompactionEntry,
+	type SessionEntry,
+	USER_TODO_EDIT_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	HistoryGuardRevokedError,
 	isHistoryFailureReported,
@@ -23,7 +29,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { holdSubagentStarts, startSubagentRun } from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
-import { headlessSlashCommandHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
+import { TODO_SESSION_CHANGED } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/todo";
+import {
+	headlessSlashCommandHost,
+	sendSessionUserInput,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { tuiSlashCommandHost } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import {
@@ -33,6 +43,16 @@ import {
 	openFromCut,
 	writeSessionReadFromItsCut,
 } from "./helpers/history-failure";
+import {
+	deterministic,
+	type EveryKindSession,
+	FullReadStorage,
+	generateEveryKindSession,
+	openAgentSession,
+	openFullReference,
+	REOPEN_IDS,
+} from "./session/resume-tail-fixture";
+import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { getProjectDir, removeWithRetries, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
@@ -1231,6 +1251,173 @@ describe("wave 3 commands", () => {
 		expect(output[0]).toContain("internal scheme");
 		expect(session._todoPhases).toEqual([]);
 	});
+
+	/** What ACP's `/todo` answers and prints over `sessionManager`. */
+	async function showTodos(sessionManager: SessionManager) {
+		const { output, runtime } = createRuntime();
+		const result = await executeAcpBuiltinSlashCommand("/todo", { ...runtime, sessionManager });
+		return { result, output };
+	}
+
+	/**
+	 * A session whose newest compaction keeps no entry, so its newest to-do snapshot lies before the cut, and what
+	 * `/todo` prints on its full open.
+	 */
+	async function todosBeforeCut(dir: string) {
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir, { newest: "keeps-none-ended" });
+		const bytes = await Bun.file(fixture.file).bytes();
+		undo();
+		const full = await openFullReference(fixture.file, dir, bytes);
+		const expected = await showTodos(full).finally(() => full.close());
+		expect(expected).toEqual({ result: { consumed: true }, output: [expect.stringContaining("phase 4")] });
+		return { fixture, expected };
+	}
+
+	function openPartial(fixture: EveryKindSession, dir: string): Promise<SessionManager> {
+		return SessionManager.open(fixture.file, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+	}
+
+	/** The to-do writes among `entries`: a user's edit of the list. */
+	function todoWrites(entries: readonly SessionEntry[]): SessionEntry[] {
+		return entries.filter(entry => entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE);
+	}
+
+	/** How many to-do writes the session file at `file` holds. */
+	async function fileTodoWrites(file: string): Promise<number> {
+		const lines = (await Bun.file(file).text()).split("\n").filter(line => line.startsWith("{"));
+		return todoWrites(lines.map(line => JSON.parse(line) as SessionEntry)).length;
+	}
+
+	it("/todo: prints the list a full open prints on a session opened from its newest compaction", async () => {
+		using dir = TempDir.createSync("@omp-acp-todo-partial-");
+		const { fixture, expected } = await todosBeforeCut(dir.path());
+		const partial = await openPartial(fixture, dir.path());
+		try {
+			expect(partial.isHistoryLoaded()).toBe(false);
+			const fences = SessionManager.historyFenceHits.total;
+			expect(await showTodos(partial)).toEqual(expected);
+			expect(SessionManager.historyFenceHits.total - fences).toBe(0);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		} finally {
+			await partial.close();
+		}
+	}, 120_000);
+
+	it("/todo: reads the entries before the cut where the record no longer serves the to-do reducer", async () => {
+		using dir = TempDir.createSync("@omp-acp-todo-fence-");
+		const { fixture, expected } = await todosBeforeCut(dir.path());
+		const partial = await openPartial(fixture, dir.path());
+		const sink = captureHistoryFailureSink();
+		try {
+			expect(partial.isHistoryLoaded()).toBe(false);
+			// A clock behind the record's build: no reducer read starts from its stored states.
+			const record = (partial.getEntry(fixture.newest) as CompactionEntry).resume!;
+			setSystemTime(new Date(record.builtAt - 60 * 60_000));
+			const fences = SessionManager.historyFenceHits.total;
+			expect(await showTodos(partial)).toEqual(expected);
+			expect(SessionManager.historyFenceHits.total - fences).toBe(1);
+			expect(partial.isHistoryLoaded()).toBe(true);
+			partial.flushHistoryFailures();
+			expect(sink.reports).toEqual([]);
+		} finally {
+			setSystemTime();
+			sink.restore();
+			await partial.close();
+		}
+	}, 120_000);
+
+	it("/todo: writes no change where the session switches while the entries before the cut are read", async () => {
+		using dir = TempDir.createSync("@omp-acp-todo-switch-");
+		const { fixture } = await todosBeforeCut(dir.path());
+		const partial = await openPartial(fixture, dir.path());
+		const load = partial.loadHistory.bind(partial);
+		const loading = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		let held = false;
+		const hold = spyOn(partial, "loadHistory").mockImplementation(async reason => {
+			if (!held) {
+				held = true;
+				loading.resolve();
+				await released.promise;
+			}
+			return load(reason);
+		});
+		const sink = captureHistoryFailureSink();
+		try {
+			// A clock behind the record's build: the to-do reducer's read fences, so the command loads the older entries.
+			const record = (partial.getEntry(fixture.newest) as CompactionEntry).resume!;
+			setSystemTime(new Date(record.builtAt - 60 * 60_000));
+			const oldSessionId = partial.getSessionId();
+			const oldWrites = await fileTodoWrites(fixture.file);
+			const { output, session, runtime } = createRuntime();
+			const commits: unknown[] = [];
+			// As AgentSession.commitTodoPhases: the list is recorded in the session the manager holds.
+			session.commitTodoPhases = phases => {
+				commits.push(phases);
+				partial.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+			};
+			const command = executeAcpBuiltinSlashCommand('/todo append "Ship the fix"', {
+				...runtime,
+				sessionManager: partial,
+			});
+			await loading.promise;
+			await partial.newSession();
+			released.resolve();
+
+			const result = await command;
+			expect(partial.getSessionId()).not.toBe(oldSessionId);
+			expect(todoWrites(partial.getEntries())).toEqual([]);
+			expect(await fileTodoWrites(fixture.file)).toBe(oldWrites);
+			expect(commits).toEqual([]);
+			expect(result).toEqual({ consumed: true, failed: true });
+			expect(output).toEqual([TODO_SESSION_CHANGED]);
+			partial.flushHistoryFailures();
+			expect(sink.reports).toEqual([]);
+		} finally {
+			released.resolve();
+			hold.mockRestore();
+			setSystemTime();
+			sink.restore();
+			await partial.close();
+		}
+	}, 120_000);
+
+	it.each(["full", "partial"] as const)(
+		"/todo: two appends sent at once keep both tasks on a %s open",
+		async open => {
+			using dir = TempDir.createSync("@omp-acp-todo-concurrent-");
+			const undo = deterministic();
+			const fixture = await generateEveryKindSession(dir.path(), { newest: "keeps-none-ended" });
+			undo();
+			const reset = deterministic(REOPEN_IDS);
+			const storage = open === "full" ? new FullReadStorage() : new FileSessionStorage();
+			const opened = await openAgentSession(fixture.file, dir.path(), storage);
+			try {
+				expect(opened.manager.isHistoryLoaded()).toBe(open === "full");
+				const results = await Promise.all([
+					sendSessionUserInput(opened.session, '/todo append "Task A"'),
+					sendSessionUserInput(opened.session, '/todo append "Task B"'),
+				]);
+
+				const held = opened.session.getTodoPhases().flatMap(phase => phase.tasks.map(task => task.content));
+				const recorded = opened.manager
+					.readReducer(todoReducer, undefined)
+					.phases.flatMap(phase => phase.tasks.map(task => task.content));
+				expect(held).toEqual(["Task A", "Task B"]);
+				expect(recorded).toEqual(["Task A", "Task B"]);
+				expect(results).toEqual([
+					{ handled: "command", output: "Appended to phase 4: Task A" },
+					{ handled: "command", output: "Appended to phase 4: Task B" },
+				]);
+				expect(opened.manager.isHistoryLoaded()).toBe(open === "full");
+			} finally {
+				await opened.close();
+				reset();
+			}
+		},
+		120_000,
+	);
 
 	it("/todo edit: returns TUI-only usage message", async () => {
 		const { output, runtime } = createRuntime();

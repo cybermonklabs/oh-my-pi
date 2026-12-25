@@ -28,10 +28,13 @@ const BASELINE = {
 	nested: [],
 };
 let events: string[] = [];
+/** Settles once the mocked worktree cleanup has recorded `cleanup`. */
+let cleanedUp = Promise.withResolvers<void>();
 
 afterEach(async () => {
 	vi.restoreAllMocks();
 	events = [];
+	cleanedUp = Promise.withResolvers<void>();
 	await Promise.all(tempRoots.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });
 
@@ -59,8 +62,9 @@ function agentSession(): AgentSession {
 
 /**
  * Runs the isolated agent `id` (kept alive unless `keepAlive` is false) in patch mode in a real worktree directory.
- * Its capture reads the directory; its cleanup takes a while and then removes it, recording `cleanup` once done. `run`
- * plays the run between its registration and its result. When the run returns, `returned` is recorded.
+ * Its capture reads the directory; its cleanup takes a while and then removes it, recording `cleanup` once done and
+ * settling `cleanedUp`. `run` plays the run between its registration and its result. When the run returns, `returned`
+ * is recorded.
  */
 async function runAndRecord(
 	id: string,
@@ -88,6 +92,7 @@ async function runAndRecord(
 		await Bun.sleep(50);
 		await fs.rm(slot, { recursive: true, force: true });
 		events.push("cleanup");
+		cleanedUp.resolve();
 	});
 	vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
 		events.push("commit");
@@ -187,7 +192,7 @@ describe("isolated run's result and its release", () => {
 		expect(events).toEqual(["returned"]);
 
 		ownerJobs.resolve();
-		await Bun.sleep(150);
+		await cleanedUp.promise;
 		expect(events).toEqual(["returned", "owner jobs done", "cleanup"]);
 	});
 });

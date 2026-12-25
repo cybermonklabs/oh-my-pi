@@ -39,6 +39,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review/target";
 import { buildTextReviewPrompt } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/text-review";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import type {
 	CodeReviewAnnotation,
 	TextReviewAnnotation,
@@ -47,6 +50,7 @@ import type {
 import * as gh from "@oh-my-pi/pi-coding-agent/tools/gh";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal";
+import { deterministic, generateEveryKindSession, openFullReference } from "../../session/resume-tail-fixture";
 
 const ENTER = "\r";
 const UP = "\x1b[A";
@@ -437,6 +441,42 @@ describe("/annotate contracts", () => {
 		expect(pickedSelections[0]?.block).toBeUndefined();
 		expect(pasteToEditor.mock.calls[0]?.[0]).toContain(note);
 	});
+
+	it("picks from the whole branch of a session opened from its newest compaction, as a full open does", async () => {
+		using dir = TempDir.createSync("@omp-annotate-partial-");
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path(), { newest: "keeps-none-ended" });
+		const bytes = await Bun.file(fixture.file).bytes();
+		undo();
+		const pick = async (sessionManager: SessionManager): Promise<TextReviewSource[]> => {
+			// Up past the replayed tail steps into the earlier history, as far as the branch's first turn.
+			const { ctx } = createContext({ customKeys: [...Array.from({ length: 2000 }, () => UP), ENTER] });
+			const picked: TextReviewSource[] = [];
+			const showTextReviewOverlay = vi.fn(async (_ctx: AnnotationOverlayContext, source: TextReviewSource) => {
+				picked.push(source);
+				return undefined;
+			});
+			await runAnnotateCommand(API, "session", { ...ctx, sessionManager }, { showTextReviewOverlay });
+			return picked;
+		};
+		const full = await openFullReference(fixture.file, dir.path(), bytes);
+		const expected = await pick(full).finally(() => full.close());
+		expect(expected).toEqual([
+			expect.objectContaining({ provenance: { kind: "session", entryId: fixture.olderRequest } }),
+		]);
+
+		const partial = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(partial.isHistoryLoaded()).toBe(false);
+			const fences = SessionManager.historyFenceHits.total;
+			expect(await pick(partial)).toEqual(expected);
+			expect(SessionManager.historyFenceHits.total - fences).toBe(0);
+		} finally {
+			await partial.close();
+		}
+	}, 120_000);
 
 	it("uses the native selector for an exact code block and bypasses source summarization", async () => {
 		const code = `const value = "exact";\n${"return value;\n".repeat(280)}`;

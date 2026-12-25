@@ -81,7 +81,7 @@ import {
 	memoryWindowStore,
 	type MemoryWindowStore,
 } from "../helpers/memory-window-store";
-import { entriesReader, recordTail } from "./reducer-readers";
+import { entriesReader, memoryTranscriptBoundsOnRecord, recordTail } from "./reducer-readers";
 import { openAgentSession, openFullReference } from "./resume-tail-fixture";
 
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -901,7 +901,7 @@ for (const kind of MEMORY_STORES) {
 				const ranges = vi.spyOn(store.storage, "readBytesRange");
 				const chunks = vi.spyOn(store.storage, "readChunks");
 				const streams = { ...SessionManager.reducerStreams };
-				const answer = await readMemoryTranscript(partial, query);
+				const answer = await readMemoryTranscript(partial, query, undefined, "caller");
 				const streamed = streamsSince(streams);
 				expect(answer.appendWindow).toEqual(expected.appendWindow);
 				if (mutation === "prune-u4") {
@@ -954,7 +954,7 @@ for (const kind of MEMORY_STORES) {
 			);
 			const warn = vi.spyOn(logger, "warn");
 			const chunks = vi.spyOn(store.storage, "readChunks");
-			const answer = await readMemoryTranscript(partial, query);
+			const answer = await readMemoryTranscript(partial, query, undefined, "caller");
 			expect(defectCount(warn.mock.calls)).toBe(0);
 			expect(wholeReads(chunks.mock.calls)).toBe(0);
 			expect(answer.appendWindow).toEqual(expected.appendWindow);
@@ -1144,7 +1144,7 @@ for (const kind of MEMORY_STORES) {
 			const opened = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
 			cleanup.push(() => opened.close());
 			expect(opened.isHistoryLoaded()).toBe(true);
-			const answer = await readMemoryTranscript(opened, { recallTurns: 3 });
+			const answer = await readMemoryTranscript(opened, { recallTurns: 3 }, undefined, "caller");
 			expect(
 				answer.recallMessages!.find(message => message.role === "user" && message.content === "forward U5 target"),
 			).toBeDefined();
@@ -1361,7 +1361,7 @@ describe("memory refusal and later delivery", () => {
 			const info = vi.spyOn(logger, "info");
 			const chunks = vi.spyOn(store.storage, "readChunks");
 			const before = await store.storage.readText(store.target);
-			const actual = await readMemoryTranscript(partial, query);
+			const actual = await readMemoryTranscript(partial, query, undefined, "caller");
 			expect(actual.recallMessages).toEqual(expected.recallMessages);
 			// A defect: the disagreement warning, once, and no planned whole read at info.
 			expect(defectCount(warn.mock.calls)).toBe(1);
@@ -2006,7 +2006,9 @@ describe("SDK memory readers and range admission", () => {
 			Date.now(),
 			query,
 		);
-		expect((await readMemoryTranscript(opened, query)).recallMessages).toEqual(expected.recallMessages);
+		expect((await readMemoryTranscript(opened, query, undefined, "caller")).recallMessages).toEqual(
+			expected.recallMessages,
+		);
 	});
 
 	it("refuses an older memory-transcript record at the SDK's own start, so a resumed role's first memory read answers as a full open", async () => {
@@ -2034,7 +2036,9 @@ describe("SDK memory readers and range admission", () => {
 			Date.now(),
 			query,
 		);
-		expect((await readMemoryTranscript(partial, query)).recallMessages).toEqual(expected.recallMessages);
+		expect((await readMemoryTranscript(partial, query, undefined, "caller")).recallMessages).toEqual(
+			expected.recallMessages,
+		);
 		expect(defectCount(warn.mock.calls)).toBe(0);
 	});
 
@@ -2076,9 +2080,9 @@ describe("SDK memory readers and range admission", () => {
 		expect(opened.isHistoryLoaded()).toBe(false);
 		const chunks = vi.spyOn(storage, "readChunks");
 		const streams = { ...SessionManager.reducerStreams };
-		const recalled = (await readMemoryTranscript(opened, { recallTurns: 24 })).recallMessages!.map(
-			message => message.content.split(":")[0],
-		);
+		const recalled = (
+			await readMemoryTranscript(opened, { recallTurns: 24 }, undefined, "caller")
+		).recallMessages!.map(message => message.content.split(":")[0]);
 		expect(recalled).toEqual(
 			Array.from({ length: 24 }, (_, index) => [`oversized window turn ${index + 1}`, `answer ${index + 1}`]).flat(),
 		);
@@ -2355,7 +2359,7 @@ describe("streamed memory reads after a real partial open", () => {
 				Date.now(),
 				query,
 			);
-			const answer = await readMemoryTranscript(partial, query);
+			const answer = await readMemoryTranscript(partial, query, undefined, "caller");
 			expect([answer.retainWindow, answer.recallMessages]).toEqual([expected.retainWindow, expected.recallMessages]);
 		}
 		expect(starts).toEqual([questions[3], questions[3], questions[2], questions[2]]);
@@ -2376,7 +2380,9 @@ describe("streamed memory reads after a real partial open", () => {
 		});
 	}
 	const recalled = async (manager: SessionManager, turns = 3) =>
-		(await readMemoryTranscript(manager, { recallTurns: turns })).recallMessages!.map(message => message.content);
+		(await readMemoryTranscript(manager, { recallTurns: turns }, undefined, "caller")).recallMessages!.map(
+			message => message.content,
+		);
 
 	// What another writer can leave in the stored lines a partial open streams: lines of the same lengths with other
 	// bytes, or two lines of one length in each other's place. The stream refuses them as a disagreement, which a
@@ -2500,10 +2506,10 @@ describe("streamed memory reads after a real partial open", () => {
 		reply(manager, "answer 4");
 		await manager.flush();
 		// The second record folds on the first's state.
-		const bound = vi.spyOn(memoryTranscriptReducer as Required<typeof memoryTranscriptReducer>, "bound");
-		const second = manager.appendCompaction("summary 2", undefined, user(manager, "question 5"), 100);
-		expect(bound.mock.calls.map(([state]) => state.cutOrder !== undefined)).toEqual([true]);
-		bound.mockRestore();
+		const { value: second, onRecord } = memoryTranscriptBoundsOnRecord(() =>
+			manager.appendCompaction("summary 2", undefined, user(manager, "question 5"), 100),
+		);
+		expect(onRecord).toEqual([true]);
 		await manager.flush();
 		const bytes = await Bun.file(manager.getSessionFile()!).bytes();
 		/** The proof of the stored lines from byte `from` to byte `to`, made from every line the file holds. */
@@ -2653,7 +2659,7 @@ describe("streamed memory reads after a real partial open", () => {
 		expect(expected.documentText).toBe(["the window of op-1", "the window of op-3"].join("\n\n"));
 		const starts = streamStarts();
 		const streams = { ...SessionManager.reducerStreams };
-		const answer = await readMemoryTranscript(partial, query);
+		const answer = await readMemoryTranscript(partial, query, undefined, "caller");
 		expect([answer.documentText, answer.documentEntities]).toEqual([
 			expected.documentText,
 			expected.documentEntities,
@@ -2832,7 +2838,7 @@ describe("streamed memory reads after a real partial open", () => {
 		};
 		const operation = new SessionReducerWindowCache();
 		const read = async (options: AppendExtractOptions, cache = operation) =>
-			(await readMemoryTranscript(partial, query(options), cache)).appendWindow;
+			(await readMemoryTranscript(partial, query(options), cache, "caller")).appendWindow;
 		let want = await expected(OPTIONS);
 		expect(await read(OPTIONS)).toEqual(want);
 		expect(counted()).toEqual({ reads: 1, reuses: 0, mismatches: 0 });
@@ -2926,7 +2932,7 @@ describe("streamed memory reads after a real partial open", () => {
 			APPEND_QUERY,
 		).appendWindow;
 		const window = async (cache?: SessionReducerWindowCache) =>
-			(await readMemoryTranscript(partial, APPEND_QUERY, cache)).appendWindow;
+			(await readMemoryTranscript(partial, APPEND_QUERY, cache, "caller")).appendWindow;
 		const streams = { ...SessionManager.reducerStreams };
 		const operation = new SessionReducerWindowCache();
 		expect(await window(operation)).toEqual(expected);
@@ -2950,7 +2956,7 @@ describe("streamed memory reads after a real partial open", () => {
 			APPEND_QUERY,
 		).appendWindow;
 		const window = async (cache: SessionReducerWindowCache) =>
-			(await readMemoryTranscript(partial, APPEND_QUERY, cache)).appendWindow;
+			(await readMemoryTranscript(partial, APPEND_QUERY, cache, "caller")).appendWindow;
 		const streams = { ...SessionManager.reducerStreams };
 		const counted = () => {
 			const since = streamsSince(streams);
@@ -3010,7 +3016,7 @@ describe("streamed memory reads after a real partial open", () => {
 			APPEND_QUERY,
 		).appendWindow;
 		const window = async (cache: SessionReducerWindowCache) =>
-			(await readMemoryTranscript(partial, APPEND_QUERY, cache)).appendWindow;
+			(await readMemoryTranscript(partial, APPEND_QUERY, cache, "caller")).appendWindow;
 		const confirmed = () => store.storage.sessionClaimConfirmed!(partial.getSessionId(), store.target);
 		const streams = { ...SessionManager.reducerStreams };
 		const counted = () => {
@@ -3130,7 +3136,7 @@ describe("streamed memory reads after a real partial open", () => {
 		);
 		expect(expected.documentEntities?.map(entity => entity.text)).toEqual(["one.ts", "own.ts"]);
 		const fallbacks = { ...SessionManager.historyFallbacks };
-		const answer = await readMemoryTranscript(partial, query);
+		const answer = await readMemoryTranscript(partial, query, undefined, "caller");
 		expect(answer.documentEntities).toEqual(expected.documentEntities);
 		expect(fallbacksSince(fallbacks)).toEqual({
 			[pastReducerBound(memoryTranscriptReducer, MEMORY_ENTITIES_BEFORE_UNION).message]: 1,

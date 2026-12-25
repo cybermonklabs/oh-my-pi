@@ -141,6 +141,7 @@ import { resolveEvalBackends } from "../tools/eval-backends";
 import { isIrcEnabled } from "../irc/messaging";
 import { normalizeSchema } from "../tools/jtd-to-json-schema";
 import { buildOutputValidator, summarizeValidationFailure } from "../tools/output-schema-validator";
+import { markHandled } from "../tools/run-scope";
 import { ToolAbortError } from "../tools/tool-errors";
 import { resetYieldTurnState } from "../tools/yield";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
@@ -548,10 +549,12 @@ export interface ExecutorOptions {
 	restrictToolNames?: boolean;
 	signal?: AbortSignal;
 	/**
-	 * Aborts once no one will read the run's result (a speculative spawn its task call discarded): the guard failures
-	 * the result carries then go to the process's sink.
+	 * Whether anyone reads the run's result, where the caller does not read it itself: for a speculative spawn, true
+	 * once its task call adopts it and false once the call discards it; for a run whose result is a background job's
+	 * outcome, whether the job manager delivers that outcome. A false answer sends the carried guard failures to the
+	 * process's sink.
 	 */
-	resultDropped?: AbortSignal;
+	resultTaken?: Promise<boolean>;
 	onProgress?: (progress: AgentProgress) => void;
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
 	onToolResult?: (result: SubagentToolResult) => void;
@@ -3686,7 +3689,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
 		let wakeJob:
-			| { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult>; manager: AsyncJobManagerApi }
+			| {
+					ownerId: string;
+					outcome: PromiseWithResolvers<AsyncJobRunResult>;
+					manager: AsyncJobManagerApi;
+					// The id register claimed: `${id}-2` and on while an earlier job's row still holds `id`.
+					jobId: string;
+			  }
 			| undefined;
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
@@ -3694,7 +3703,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			if (!ownerId || !manager) return;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
 			try {
-				manager.register(
+				const jobId = manager.register(
 					"task",
 					id,
 					({ signal, reportProgress }) => {
@@ -3717,7 +3726,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						}),
 					},
 				);
-				wakeJob = { ownerId, outcome, manager };
+				wakeJob = { ownerId, outcome, manager, jobId };
 			} catch (error) {
 				logger.warn("IRC wake-turn job registration failed", {
 					id,
@@ -3905,6 +3914,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					// a relay to a waker. A cancelled wake job already ended as cancelled, so its outcome reaches no one.
 					let outcomeDelivered = false;
 					// A job's outcome is delivered once the job manager hands it to the owner's sink, not when it is queued.
+					// Observed where it is made: the relay below runs first and may deliver the outcome itself, and on a
+					// worker the receipt rejects once the link closes.
 					let jobDelivery: Promise<boolean> | undefined;
 					// A focused-user result can complete without a registered wake job;
 					// enqueue its delivery without reserving an execution slot.
@@ -3914,8 +3925,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 						try {
 							const manager = session.asyncJobManager;
-							jobDelivery = manager.awaitDelivery(
-								manager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId }),
+							jobDelivery = markHandled(
+								manager.awaitDelivery(
+									manager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId }),
+								),
 							);
 						} catch (error) {
 							logger.warn("User-resumed subagent result delivery failed", {
@@ -3944,7 +3957,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 								...(structured ? { structured } : {}),
 							});
 						}
-						if (!jobCancel.signal.aborted) jobDelivery = wakeJob.manager.awaitDelivery(id);
+						if (!jobCancel.signal.aborted)
+							jobDelivery = markHandled(wakeJob.manager.awaitDelivery(wakeJob.jobId));
 					} else if (wakeJob && yielded) {
 						const message = finalizeError instanceof Error ? finalizeError.message : String(finalizeError);
 						wakeJob.outcome.reject(new Error(`Wake turn of ${id} failed to finalize: ${message}`));
@@ -3961,7 +3975,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						});
 						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
 						else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
-						if (!jobCancel.signal.aborted) jobDelivery = wakeJob.manager.awaitDelivery(id);
+						if (!jobCancel.signal.aborted)
+							jobDelivery = markHandled(wakeJob.manager.awaitDelivery(wakeJob.jobId));
 					}
 					// Unconditional: a failed, cancelled, empty, or even un-finalized
 					// wake turn must still tell whoever woke it, or a `send await:true`
@@ -3991,7 +4006,17 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							turnMonitor.settleResultGuardFailures(outcomeDelivered);
 						} else {
 							settleDeferred = true;
-							void jobDelivery.then(delivered => turnMonitor.settleResultGuardFailures(delivered));
+							void jobDelivery.then(
+								delivered => turnMonitor.settleResultGuardFailures(delivered),
+								(receiptError: unknown) => {
+									// A receipt lost with the worker link proves no delivery.
+									logger.warn("Wake job delivery receipt failed", {
+										id,
+										error: receiptError instanceof Error ? receiptError.message : String(receiptError),
+									});
+									turnMonitor.settleResultGuardFailures(false);
+								},
+							);
 						}
 						releaseSentMarks();
 						relay.resolve();
@@ -4203,6 +4228,35 @@ export interface FollowUpTurnOptions {
 	softRequestBudgetNotice?: boolean;
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/**
+	 * Whether the turn's result reaches its reader, where the caller only passes it on: a background job's outcome is
+	 * taken once the job manager delivers it. A caller that reads the result itself omits it.
+	 */
+	resultTaken?: Promise<boolean>;
+}
+
+/**
+ * `options` with `resultTaken`, whether anyone takes the run's result, observed at once, before the run's first step:
+ * a run can end before it reads the answer (one cancelled before it starts, a turn whose session cannot be revived),
+ * and an answer that rejects (a worker link that closed) proves no reader. Each entry of a run takes its options
+ * through this.
+ */
+function observeTakenAnswer<T extends { id: string; resultTaken?: Promise<boolean> }>(options: T): T {
+	const answer = options.resultTaken;
+	if (!answer) return options;
+	return {
+		...options,
+		resultTaken: answer.then(
+			taken => taken,
+			(error: unknown) => {
+				logger.warn("Subagent run's taken answer failed", {
+					id: options.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return false;
+			},
+		),
+	};
 }
 
 /**
@@ -4236,13 +4290,14 @@ async function ensureLocalLive(id: string): Promise<AgentSession> {
  */
 export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Promise<SingleResult> {
 	const startTime = Date.now();
-	const session = await AgentLifecycleManager.global().ensureLive(options.id);
-	if (!isLocalAgentSession(session)) return runFollowUpTurnOnHome(session, withWireSignal(options));
+	const observed = observeTakenAnswer(options);
+	const session = await AgentLifecycleManager.global().ensureLive(observed.id);
+	if (!isLocalAgentSession(session)) return runFollowUpTurnOnHome(session, withWireSignal(observed));
 	// A turn of a main-homed session loads the main thread like a placed run.
 	const endMainRun = isMainThread() ? existingSubagentWorkerPool()?.beginMainRun() : undefined;
 	try {
 		// Main also runs here the follow-ups a worker routes through it, their signal in its wire form.
-		return await driveFollowUpTurn(withLocalSignal(options), session, startTime);
+		return await driveFollowUpTurn(withLocalSignal(observed), session, startTime);
 	} finally {
 		endMainRun?.();
 	}
@@ -4254,7 +4309,8 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
  */
 export async function runFollowUpTurnOnThisThread(options: FollowUpTurnOptions): Promise<SingleResult> {
 	const startTime = Date.now();
-	return driveFollowUpTurn(withLocalSignal(options), await ensureLocalLive(options.id), startTime);
+	const observed = withLocalSignal(observeTakenAnswer(options));
+	return driveFollowUpTurn(observed, await ensureLocalLive(observed.id), startTime);
 }
 
 /**
@@ -4383,6 +4439,8 @@ async function driveFollowUpTurn(
 	// As in a first run: this turn's monitor would take a wake turn's answer
 	// (or its `yield`) as this turn's result, so non-parent wakes wait for it.
 	const releaseIrcWakes = session.holdIrcWakes();
+	// Set when the turn returns to a caller that only passes its result on.
+	let resultTaken: Promise<boolean> | undefined;
 	try {
 		try {
 			outcome = await driveSessionToResult(session, monitor, message, {
@@ -4448,13 +4506,16 @@ async function driveFollowUpTurn(
 			storeMaskSettings: session.settings,
 			storeMaskCwd: options.storeMaskCwd,
 		});
-		// The caller that awaits this turn takes its result, unless the turn was cancelled: a job's cancellation stores
-		// the result where no one reads it.
-		monitor.settleResultGuardFailures(!signal?.aborted);
+		// The caller that awaits this turn takes its result, unless the turn was cancelled (a job's cancellation stores
+		// the result where no one reads it) or the caller only passes it on, whose answer then decides.
+		if (signal?.aborted) monitor.settleResultGuardFailures(false);
+		else if (options.resultTaken) resultTaken = options.resultTaken;
+		else monitor.settleResultGuardFailures(true);
 		return result;
 	} finally {
 		// A turn that threw returns no result: what it would have carried goes to the sink.
-		monitor.settleResultGuardFailures(false);
+		if (resultTaken) void resultTaken.then(taken => monitor.settleResultGuardFailures(taken));
+		else monitor.settleResultGuardFailures(false);
 		releaseIrcWakes();
 	}
 }
@@ -4526,7 +4587,7 @@ function withExtensionEntries(options: ExecutorOptions): SubagentRunOptions {
  * normalized first, so the worker, the spawn spec and a revive read each entry's scope.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
-	const run = withExtensionEntries(options);
+	const run = withExtensionEntries(observeTakenAnswer(options));
 	const pool = isMainThread() && run.settings ? subagentWorkerPool(run.settings, run.sessionStorage) : undefined;
 	return pool ? runSubprocessPlaced(pool, run, runSubprocessOnThisThread) : runSubprocessOnThisThread(run);
 }
@@ -4549,7 +4610,7 @@ export function subagentRunRequest(options: SubagentRunOptions): SubagentRunRequ
 export function runSubagentRunRequest(request: SubagentRunRequest): Promise<SingleResult> {
 	const settings: SubagentChainSettings | undefined = request.options.settings;
 	if (settings && request.rootThresholds) settings[kRootCompactionThresholds] = request.rootThresholds;
-	return runSubprocessOnThisThread(withLocalSignal(request.options));
+	return runSubprocessOnThisThread(withLocalSignal(observeTakenAnswer(request.options)));
 }
 
 /**
@@ -5816,6 +5877,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		};
 	};
 
+	// Set when a speculative spawn returns before its task call adopts or discards it.
+	let resultTaken: Promise<boolean> | undefined;
 	try {
 		const done = await runSubagent();
 		monitor.finish();
@@ -5849,11 +5912,14 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		// The caller that awaits this run takes its result, unless no one reads it: a speculative spawn its call
 		// discarded, or a detached run whose job was cancelled, which only stores the result.
-		monitor.settleResultGuardFailures(!(options.resultDropped?.aborted || (options.detached && signal?.aborted)));
+		if (options.detached && signal?.aborted) monitor.settleResultGuardFailures(false);
+		else if (options.resultTaken) resultTaken = options.resultTaken;
+		else monitor.settleResultGuardFailures(true);
 		return result;
 	} finally {
 		// A run that threw returns no result: what it would have carried goes to the sink.
-		monitor.settleResultGuardFailures(false);
+		if (resultTaken) void resultTaken.then(taken => monitor.settleResultGuardFailures(taken));
+		else monitor.settleResultGuardFailures(false);
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);

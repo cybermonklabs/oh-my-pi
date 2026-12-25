@@ -419,11 +419,24 @@ Legacy `<read-files>`/`<modified-files>` tags from summaries written by earlier 
 
 After summary generation (or hook-provided summary), agent session:
 
-1. Appends `CompactionEntry` with `appendCompaction(...)`; the handoff method commits the generated document as the entry's summary on the same session.
+1. Awaits `appendCompactionBuilt(...)` to build the resume record before appending `CompactionEntry`; the handoff method commits the generated document as the entry's summary on the same session. A cancelled build appends nothing and skips the remaining steps.
 2. Rebuilds display context from the active leaf via `buildDisplaySessionContext()`.
 3. Replaces live agent messages with rebuilt context.
 4. Synchronizes active todo phases from the rebuilt branch and closes provider sessions whose history was rewritten.
 5. Emits `session_compact` hook event.
+
+A full resume-record build yields between slices so timers, lease heartbeats and pending writes can run.
+The build captures its entry boundary before evaluating caller payloads or reducer settings.
+Payloads are copied into owned plain data, and application callbacks finish before the final validation and synchronous insertion.
+The resume record's carried copies are kept apart from the entries reducers and carry rules receive, and its stored form is prepared before that validation.
+Insertion re-checks the session's current write provenance without calling application code.
+Entry listeners and persistence run after insertion.
+
+Entries appended during the build stay outside its record and remain in the model context after the summary.
+A compaction that initially kept nothing keeps from the first new entry; a native selector that ignores that boundary uses its snapshot replay-through where needed.
+With no append, the compaction payload is unchanged.
+Another compaction appended during the build cancels the pending one.
+A boundary absent from the live branch also cancels the pending compaction when no boundary can preserve both its snapshot and the live context; ordinary entries remain stored.
 
 ## Branch summarization pipeline
 

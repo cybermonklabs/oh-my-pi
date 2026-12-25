@@ -4683,7 +4683,7 @@ export class SessionTools {
 		fences: readonly SessionHistoryNotLoadedError[],
 	): Promise<RecallState | undefined> {
 		const read = fences.reduce<() => Promise<RecallState | undefined>>(
-			(answer, fence) => () => answerHistoryFenceAsync(fence, answer),
+			(answer, fence) => () => answerHistoryFenceAsync(fence, answer, "caller"),
 			() =>
 				this.#host.sessionManager.readReducerBranchFallback(
 					recallStateReader,

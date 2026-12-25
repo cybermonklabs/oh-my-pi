@@ -69,6 +69,7 @@ import { renderDiff } from "../chrome/diff";
 import { type AnimationFrame, trimBlankEdges } from "../chrome/transcript-container";
 import { LateDiagnosticsMessageComponent } from "./late-diagnostics-message";
 import { compactRows, presentNative, TranscriptPresentationState } from "./transcript-presentation";
+import { recordCaughtError } from "../caught-errors";
 
 /** Resolves the canonical renderer key while retaining the provider's wire name in message history. */
 export function toolRenderName(wireName: string, tool: AgentTool | undefined): string {
@@ -173,6 +174,7 @@ class SafeToolRendererComponent implements Component {
 		try {
 			return this.#component.render(width);
 		} catch (err) {
+			recordCaughtError(err);
 			if (!this.#warned) {
 				this.#warned = true;
 				logger.warn("Tool renderer failed", { tool: this.#toolName, stage: this.#stage, error: String(err) });
@@ -199,6 +201,7 @@ class SafeToolRendererComponent implements Component {
 		try {
 			release.call(this.#component);
 		} catch (err) {
+			recordCaughtError(err);
 			if (!this.#warned) {
 				this.#warned = true;
 				logger.warn("Tool renderer failed", {
@@ -1900,6 +1903,7 @@ export class ToolExecutionComponent extends Container {
 							);
 						}
 					} catch (err) {
+						recordCaughtError(err);
 						logger.warn("Tool renderer failed", { tool: this.#toolName, error: String(err) });
 						// Fall back to default on error
 						this.#contentBox.addChild(new Text(theme.fg("toolTitle", theme.bold(this.#toolLabel)), 0, 0));
@@ -1939,6 +1943,7 @@ export class ToolExecutionComponent extends Container {
 						);
 					}
 				} catch (err) {
+					recordCaughtError(err);
 					logger.warn("Tool renderer failed", { tool: this.#toolName, error: String(err) });
 					// Fall back to showing raw output on error
 					const output = this.#getTextOutput();
@@ -2009,6 +2014,7 @@ export class ToolExecutionComponent extends Container {
 							);
 						}
 					} catch (err) {
+						recordCaughtError(err);
 						logger.warn("Tool renderer failed", { tool: this.#toolName, error: String(err) });
 					}
 					this.#multiFileBoxes.push(fileBox);
@@ -2066,6 +2072,7 @@ export class ToolExecutionComponent extends Container {
 							);
 						}
 					} catch (err) {
+						recordCaughtError(err);
 						logger.warn("Tool renderer failed", { tool: this.#toolName, error: String(err) });
 						// Fall back to default on error
 						this.#contentBox.addChild(new Text(theme.fg("toolTitle", theme.bold(this.#toolLabel)), 0, 0));
@@ -2095,6 +2102,7 @@ export class ToolExecutionComponent extends Container {
 							);
 						}
 					} catch (err) {
+						recordCaughtError(err);
 						logger.warn("Tool renderer failed", { tool: this.#toolName, error: String(err) });
 						// Fall back to showing raw output on error
 						const output = this.#getTextOutput();

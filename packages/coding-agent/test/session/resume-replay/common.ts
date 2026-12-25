@@ -21,6 +21,7 @@ import { cfgMemoryBackend } from "../../../src/memory-backend/settings";
 import { carryRulesDigest } from "../../../src/session/cold-entry-policy";
 import { type AnySessionReducer, sessionReducersDigest } from "../../../src/session/session-reducers";
 import { EventBus } from "../../../src/utils/event-bus";
+import { replayPluginCustomApis } from "./models-routing";
 
 /** The extensions a pod loads (pi-envoy, pi-legion), paths joined by the path delimiter, as the resume-record tests read them. */
 export const PLUGINS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path.delimiter).filter(Boolean);
@@ -219,6 +220,7 @@ export async function loadPlugins(cwd: string): Promise<{
 	owned: Map<string, Set<string>>;
 	digest: string;
 	rules: string;
+	customApis: ReadonlySet<string>;
 }> {
 	if (PLUGINS.length === 0) throw new Error("OMP_TEST_RESUME_EXTENSIONS names no plugin");
 	// Dispatch on, as the Legion pane harness configures it: its URL and token in the environment, read by pi-envoy at
@@ -250,7 +252,13 @@ export async function loadPlugins(cwd: string): Promise<{
 	const owned = new Map(
 		loaded.extensions.map(extension => [extension.path, new Set(extension.sessionReducerIds ?? [])] as const),
 	);
-	return { reducers, owned, digest: sessionReducersDigest(), rules: carryRulesDigest() };
+	return {
+		reducers,
+		owned,
+		digest: sessionReducersDigest(),
+		rules: carryRulesDigest(),
+		customApis: replayPluginCustomApis(loaded.runtime.pendingProviderRegistrations),
+	};
 }
 
 /** Each call pi-legion's capability probe made: none runs in the replay, since its host refuses every one. */
@@ -312,18 +320,17 @@ export function refusalOf(text: string): { reducer: string; what: string } {
 }
 
 /**
- * The kind of key that stays dropped a read past a reducer's bound asked about, by its reducer and `refusalOf`'s
- * `what`: an append document whose claim a dropped refusal may name, a rollover request the state kept as a stub, an
- * answers read the bounded state cannot complete, a key displaced from (or dropped out of) a kept set, or an entry
- * whose position the state does not hold. Null for a read past a bound that asks after no dropped key, such as a
- * window from the session's start or a session with no usable record. The patterns follow the reasons the session
- * manager and the plugins throw; one they do not match counts as null, and the row keeps the reason for a second look.
+ * The kind of key that stays dropped a read past a reducer's bound asked about, by `refusalOf`'s `what`: an append
+ * document whose claim a dropped refusal may name, a rollover request the state kept as a stub, a key
+ * displaced from (or dropped out of) a kept set, or an entry whose position the state does not hold. Null for a read
+ * past a bound that asks after no dropped key, such as a window from the session's start or a session with no usable
+ * record. The patterns follow the reasons the session manager and the plugins throw; one they do not match counts as
+ * null, and the row keeps the reason for a second look.
  */
-export function droppedKeyClass(reducer: string, what: string): string | null {
+export function droppedKeyClass(what: string): string | null {
 	if (what === MEMORY_REFUSED_DROPPED) return "MEMORY_REFUSED_DROPPED";
 	if (what === MEMORY_ACCEPTED_UNSURE) return "MEMORY_ACCEPTED_UNSURE";
 	if (/recovers a request from before the cut/.test(what)) return "stubbed rollover request";
-	if (reducer === "pi-envoy.answers" || reducer === "pi-envoy.answers-takes") return "incomplete answers read";
 	if (
 		/displaced|dropped|before (its|the) retained|may have left|before its 72 hours|older than the newest|handed before the|recall text from before the cut|repeats a recall|exceeded the stored/.test(
 			what,
@@ -338,42 +345,3 @@ export function droppedKeyClass(reducer: string, what: string): string | null {
 
 /** Where the build writes what the replay reads beside the working copy. */
 export const sidecarOf = (work: string) => ({ build: `${work}.build.json`, ids: `${work}.ids` });
-
-/** One compaction as the build wrote it into the working copy. */
-export interface BuiltCompaction {
-	k: number;
-	id: string;
-	/** Entries before it in file order. */
-	index: number;
-	/** Where its line starts in the working copy, and its bytes there. */
-	start: number;
-	bytes: number;
-	outcome: "record" | "left-out" | "held-out" | "sealed-out" | "none";
-	cause: string | null;
-	recordBytes: number | null;
-	idsBytes: number | null;
-	statesBytes: number | null;
-	carriedBytes: number | null;
-	/** Each reducer's state as the record stores it: its bytes of the record's JSON text, largest first. */
-	stateBytes: Record<string, number> | null;
-	/** The JSON bytes of `pi-envoy.card-times`'s state as the record stores it, and decoded. */
-	cardTimes: { storedBytes: number; decodedBytes: number } | null;
-	/**
-	 * What the build composed on: the previous compaction's record, an older one (`k=<j>`), or every entry; with why it
-	 * folded every entry (the reducers whose `exact` refused, or the patch or prune after a newer record's cut that names
-	 * an entry before it), and each newer record it passed over for such a patch or prune.
-	 */
-	base: string;
-	rebuiltBy: string | null;
-	passedOver: { k: number; by: string }[];
-	/** The append documents of `core.memory-transcript`'s stored state with `refusedUnsure`, or a pending `unsure` claim. */
-	memoryUnsure: { refusedUnsure: number; pendingUnsure: number } | null;
-	/** Where the line of the record's cut entry starts in the working copy. */
-	cutStart: number | null;
-	/** A minute after the compaction entry: the clock a pod restarted just after it resumes under. */
-	resumeAt: number;
-	/** The cards the context keeps from its first kept entry on: those the first request after a resume carries. */
-	cards: number;
-	/** Where the copy holds the newest answers list recorded before the compaction, with its structured items. */
-	answersLine: { start: number; bytes: number } | null;
-}

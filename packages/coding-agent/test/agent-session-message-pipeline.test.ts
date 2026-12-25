@@ -46,11 +46,23 @@ import { obfuscateProviderContext, SecretObfuscator } from "@oh-my-pi/pi-coding-
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import {
+	captureHistoryFailureSink,
+	HISTORY_FAILURE_KINDS,
+	keepGuard,
+	openFromCut,
+	readPastNow,
+	writeSessionReadFromItsCut,
+} from "./helpers/history-failure";
 
 function createAgent(): Agent {
 	return new Agent({
@@ -1149,6 +1161,69 @@ describe("AgentSession message pipeline", () => {
 		expect(capturedOptions?.preferWebsockets).toBeUndefined();
 		expect(capturedOptions?.providerSessionState).toBe(session.providerSessionState);
 	});
+
+	// If this regresses, an extension's side-turn usage reporter that reads its saved view, handed over as a function or
+	// answered by a getter, loses the failure: core only logs what the reporter throws, at debug, after the view released
+	// it.
+	it.each(HISTORY_FAILURE_KINDS.flatMap(kind => [[kind, "a function"] as const, [kind, "a getter"] as const]))(
+		"records a failure an extension's side-turn usage reporter lets escape: %s, as %s",
+		async (kind, form) => {
+			using dir = TempDir.createSync("@omp-side-turn-usage-");
+			const opened = await openFromCut(await writeSessionReadFromItsCut(dir.path()), dir.path());
+			const modelRegistry = createModelRegistryStub() as unknown as ModelRegistry;
+			const runner = new ExtensionRunner([], new ExtensionRuntime(), dir.path(), opened.manager, modelRegistry);
+			const session = new AgentSession({
+				extensionRunner: runner,
+				agent: new Agent({
+					initialState: { model: getBundledModel("openai", "gpt-4o-mini"), systemPrompt: [], tools: [] },
+				}),
+				sessionManager: opened.manager,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry,
+				sideStreamFn: () => {
+					const stream = new AssistantMessageEventStream();
+					const message = createAssistantMessage("Answer");
+					stream.push({ type: "text_delta", contentIndex: 0, delta: "Answer", partial: message });
+					stream.push({ type: "done", reason: "stop", message });
+					return stream;
+				},
+			});
+			const sink = captureHistoryFailureSink();
+			try {
+				await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+				const context = runner.createContext();
+				const view = context.sessionManager as SessionManager;
+				const kept = await keepGuard(view);
+				let reports = 0;
+				const onUsage = () => {
+					reports++;
+					readPastNow(kind, view, kept);
+				};
+				const result = await context.runEphemeralTurn!(
+					form === "a function"
+						? { promptText: "Question?", onUsage }
+						: {
+								promptText: "Question?",
+								get onUsage() {
+									return onUsage;
+								},
+							},
+				);
+				expect(result.replyText).toBe("Answer");
+				expect(reports).toBe(1);
+				opened.manager.flushHistoryFailures();
+				expect(sink.reports).toEqual([
+					{
+						work: expect.stringContaining("an extension did not catch"),
+						error: expect.any(kind === "fence" ? SessionHistoryNotLoadedError : HistoryGuardRevokedError),
+					},
+				]);
+			} finally {
+				sink.restore();
+				await session.dispose();
+			}
+		},
+	);
 
 	it("preserves the provider prefix when ephemeral followups append structured history", async () => {
 		const model = buildModel({

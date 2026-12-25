@@ -33,6 +33,8 @@ import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agen
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { HISTORY_FAILURE_KINDS } from "../helpers/history-failure";
+import { PROBE_TEST_TIMEOUT_MS, runProbe } from "../helpers/probe";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 const baseAgent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
@@ -471,20 +473,15 @@ describe("runSubprocess guard failures its result carries", () => {
 	);
 
 	// If this regresses, a speculative run its task call discarded marks the failure its result carries as delivered,
-	// though no one reads that result.
+	// though no one reads that result, also when the run returned before the call discarded it.
 	it.each(GUARD_FAILURES)(
-		"reports %s a discarded speculative run's result carries to the sink once",
+		"reports %s a speculative run's result carries to the sink once its call discards it",
 		async (_name, Failure) => {
 			await withSink(async sunk => {
 				const failure = new Failure("dispose the discarded task");
-				const run = new AbortController();
-				const dropped = new AbortController();
+				const taken = Promise.withResolvers<boolean>();
 				const session = mockSession(() => ({
-					prompt: async () => {
-						dropped.abort("the call was discarded");
-						run.abort(new Error("the call was discarded"));
-						return true;
-					},
+					prompt: async () => true,
 					dispose: async () => {
 						throw failure;
 					},
@@ -492,13 +489,30 @@ describe("runSubprocess guard failures its result carries", () => {
 				vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(sessionResult(session));
 				const result = await runSubprocess({
 					...baseOptions(`discarded-speculative-${Failure.name}`),
-					signal: run.signal,
-					resultDropped: dropped.signal,
+					resultTaken: taken.promise,
 				});
 				expect(result.error).toContain(failure.message);
+				expect(sunk).toEqual([]);
+				taken.resolve(false);
+				await Bun.sleep(0);
 				expect(sunk).toEqual([failure]);
 			});
 		},
+	);
+
+	// If this regresses, a speculative run whose adoption answer is lost with the worker link leaves the failure its
+	// result carries waiting for an answer that never comes, and the dropped rejection is unhandled. The run is a probe
+	// process's: the runner would fail on that rejection first.
+	it.each(HISTORY_FAILURE_KINDS)(
+		"reports a %s a speculative run carries when its adoption answer rejects",
+		async kind => {
+			expect(await runProbe("taken-answer-rejection-probe.ts", "first", kind)).toEqual({
+				carried: true,
+				sunk: [true],
+				unhandled: [],
+			});
+		},
+		PROBE_TEST_TIMEOUT_MS,
 	);
 
 	// If this regresses, a failure thrown by the run's setup fails the result but stays unreported for the ledger.
@@ -642,49 +656,90 @@ describe("runSubagentFollowUpTurn terminal errors that are not guard failures", 
 	});
 });
 
-describe("runSubprocess cleanup deferred past its deadline", () => {
+describe("runSubagentFollowUpTurn guard failures its result carries", () => {
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+	});
 	afterEach(() => {
 		vi.restoreAllMocks();
+		AgentLifecycleManager.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	// If this regresses, an ordinary error of a disposal deferred past the deadline rejects a promise nothing handles
-	// until the run collects its late cleanups, and the CLI exits on the unhandled rejection.
-	it("keeps an ordinary late disposal error quiet", async () => {
-		const unhandled: unknown[] = [];
-		const onUnhandled = (reason: unknown) => {
-			unhandled.push(reason);
-		};
-		process.on("unhandledRejection", onUnhandled);
-		try {
-			const disposal = Promise.withResolvers<void>();
-			const session = mockSession(emit => ({
-				prompt: async () => {
-					emitYield(emit);
-					return true;
-				},
-				dispose: () => disposal.promise,
-			}));
-			vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(sessionResult(session));
-			let lateCleanups: Promise<void> | undefined;
-			const result = await runSubprocess({
-				...baseOptions("late-ordinary-disposal"),
-				cleanupGraceMs: 0,
-				// The disposal fails while the run's teardown still runs, before it collects its late cleanups.
-				onRelease: async () => {
-					disposal.reject(new Error("the session store went away"));
-					await settleObservers();
-				},
-				onCleanupDeferred: completion => {
-					lateCleanups = completion;
-				},
+	// If this regresses, a follow-up turn whose result is a background job's outcome (a vibe worker's turn, a
+	// relaunched subagent's) counts the guard failure that result carries as delivered once the turn returns, though
+	// the job manager has not delivered the outcome yet and may never: the failure then reaches no sink.
+	it.each(
+		GUARD_FAILURES.flatMap(
+			([name, Failure]) =>
+				[
+					[name, "is not taken", Failure, false],
+					[name, "is taken", Failure, true],
+				] as const,
+		),
+	)(
+		"settles %s a follow-up turn's result carries once the answer says the result %s",
+		async (_name, _answer, Failure, taken) => {
+			await withSink(async sunk => {
+				const id = `follow-up-${taken ? "taken" : "untaken"}-${Failure.name}`;
+				const failure = new Failure("prompt the follow-up turn");
+				const session = mockSession(() => ({
+					setWorkPoolYieldItems: async () => {},
+					prompt: async () => {
+						throw failure;
+					},
+				}));
+				AgentRegistry.global().register({ id, displayName: id, kind: "sub", status: "idle", session });
+				const answer = Promise.withResolvers<boolean>();
+				const result = await runSubagentFollowUpTurn({
+					id,
+					agent: baseAgent,
+					message: "go on with the work",
+					storeMaskCwd: "/tmp",
+					resultTaken: answer.promise,
+				});
+				expect(result.error).toContain(failure.message);
+				await settleObservers();
+				expect({ sunk: [...sunk], reported: isHistoryFailureReported(failure) }).toEqual({
+					sunk: [],
+					reported: false,
+				});
+				answer.resolve(taken);
+				await settleObservers();
+				expect({ sunk, reported: isHistoryFailureReported(failure) }).toEqual({
+					sunk: taken ? [] : [failure],
+					reported: true,
+				});
 			});
-			await lateCleanups;
-			await settleObservers();
-			expect(result.exitCode).toBe(0);
-			expect(unhandled).toEqual([]);
-		} finally {
-			process.off("unhandledRejection", onUnhandled);
-		}
-	});
+		},
+	);
+
+	// If this regresses, a follow-up turn whose answer is lost with the worker link leaves the failure its result
+	// carries waiting for an answer that never comes, and the dropped rejection is unhandled. The turn is a probe
+	// process's: the runner would fail on that rejection first.
+	it.each(HISTORY_FAILURE_KINDS)(
+		"reports a %s a follow-up turn carries when its answer rejects",
+		async kind => {
+			expect(await runProbe("taken-answer-rejection-probe.ts", "follow-up", kind)).toEqual({
+				carried: true,
+				sunk: [true],
+				unhandled: [],
+			});
+		},
+		PROBE_TEST_TIMEOUT_MS,
+	);
+});
+
+describe("runSubprocess cleanup deferred past its deadline", () => {
+	// If this regresses, an ordinary error of a disposal deferred past the deadline rejects a promise nothing handles
+	// until the run collects its late cleanups, and the CLI exits on the unhandled rejection. The run is a probe
+	// process's: the runner would fail on that rejection first.
+	it(
+		"keeps an ordinary late disposal error quiet",
+		async () => {
+			expect(await runProbe("late-disposal-error-probe.ts")).toEqual({ exitCode: 0, unhandled: [] });
+		},
+		PROBE_TEST_TIMEOUT_MS,
+	);
 });
