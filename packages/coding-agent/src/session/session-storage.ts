@@ -690,6 +690,17 @@ export function isSessionStoreOutage(error: unknown): boolean {
 	return refusalOf(error, 0) === "outage";
 }
 
+/**
+ * Whether `error` is a statement that waited past its lock bound for another transaction: PostgreSQL
+ * `lock_not_available` (SQLSTATE 55P03), MySQL and MariaDB `ER_LOCK_WAIT_TIMEOUT` (errno 1205, also MariaDB's
+ * `NOWAIT` refusal), and MySQL's `ER_LOCK_NOWAIT` (errno 3572).
+ */
+export function isSessionStoreLockWait(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const errno = "errno" in error ? error.errno : undefined;
+	return errno === "55P03" || errno === 1205 || errno === 3572;
+}
+
 /** The kind of refusal `error` is, `depth` wrappers in; deeper than four is none. */
 function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return undefined;
@@ -839,6 +850,12 @@ export interface SessionStorage {
 	 * advances that size.
 	 */
 	readonly defersSyncPublish?: boolean;
+	/**
+	 * How long, in milliseconds from its first such failure, `SessionManager` keeps sending again the entries of a
+	 * live session whose write failed with a lock wait past its bound ({@link isSessionStoreLockWait}) before it
+	 * reports that failure: the SQL store's lease expiry. Unset: the failure is reported at once.
+	 */
+	readonly lockWaitWindowMs?: number;
 	/**
 	 * Resolve once every write this storage queued for `path` has been confirmed
 	 * by, or rejected by, the backing store. In-body backends never queue, so

@@ -268,6 +268,7 @@ interface FakeServer {
 	sessions: Map<string, number>;
 	/** Sessions whose lease this store's claim statement took. */
 	claimed: Set<string>;
+	holder: string;
 	/** How many exclusive try-locks the fake refuses before granting one. */
 	busyClaims: number;
 	/** Sessions whose lease another holder keeps fresh. */
@@ -600,6 +601,7 @@ function answer(
 	if (sql.startsWith(`INSERT INTO ${LEASES} `)) {
 		if (server.foreign.has(first)) return reply([]);
 		server.claimed.add(first);
+		server.holder = String(bound[1]);
 		return reply([{ holder: String(bound[1]) }]);
 	}
 	if (sql.startsWith(`SELECT holder FROM ${LEASES} `)) {
@@ -611,7 +613,8 @@ function answer(
 		return reply(server.foreign.has(String(sid)) ? [{ holder: "another holder" }] : []);
 	}
 	if (sql.startsWith("SELECT host, pid, CASE ")) {
-		return reply(server.foreign.has(first) ? [{ host: "elsewhere", pid: 1, stale: 0 }] : []);
+		if (server.foreign.has(first)) return reply([{ host: "elsewhere", pid: 1, stale: 0, holder: "another holder" }]);
+		return reply(server.claimed.has(first) ? [{ host: "here", pid: 2, stale: 0, holder: server.holder }] : []);
 	}
 	if (sql.startsWith(`DELETE FROM ${LEASES} `)) {
 		server.claimed.delete(first);
@@ -744,6 +747,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		readOnly: { setting: "off", reset_val: "off" },
 		sessions: new Map(),
 		claimed: new Set(),
+		holder: "",
 		busyClaims: 0,
 		foreign: new Set(),
 		heartbeatFinds: true,
@@ -1566,7 +1570,7 @@ describe("the lease", () => {
 		release?.();
 	});
 
-	it("an append whose fence waits past its bound in its first round trip (55P03) refuses as its fence would, with SessionLeaseLostError: COMMIT, release(), no warning, the claim lost", async () => {
+	it("an append whose fence waits past its bound in its first round trip (55P03), its own lease row still there, fails with that 55P03: COMMIT, release(), no close(), no warning, then a read of the lease with no lock, the claim kept, nothing written", async () => {
 		const repairs = watchRepairs();
 		const { fake, storage } = await openOnFake({}, { claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, FILE);
@@ -1576,18 +1580,39 @@ describe("the lease", () => {
 		const writer = storage.openWriter(FILE);
 		const error = await rejection(writer.append("line\n"));
 		fake.server.refuse.length = 0;
-		expect(error).toBeInstanceOf(SessionLeaseLostError);
-		expect(error).toMatchObject({ path: FILE, sessionId: ID });
-		const [refused, ...more] = fake.connections.slice(from);
+		expect(error).not.toBeInstanceOf(SessionLeaseLostError);
+		expect(error).toMatchObject({ errno: "55P03" });
+		const [timedOut, probe, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
-		expect(sqls(refused).slice(1)).toEqual(["COMMIT"]);
-		expect(ends(refused)).toEqual({ releases: 1, closes: 0 });
+		expect(sqls(timedOut).slice(1)).toEqual(["COMMIT"]);
+		expect(ends(timedOut)).toEqual({ releases: 1, closes: 0 });
+		expect(sqls(probe)).toEqual([READ_OPENING, expect.stringMatching(/^SELECT host, pid, CASE /), "COMMIT"]);
 		expect(repairs()).toEqual([]);
-		expect(storage.sessionClaimLost?.(ID)).toBe(true);
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
 		expect(fake.server.sessions.get(FILE)).toBe(size);
 		await writer.close().catch(() => undefined);
 		release?.();
 	});
+
+	for (const row of ["another holder's", "none"] as const) {
+		it(`an append whose fence waits past its bound in its first round trip (55P03), the lease row then ${row === "none" ? "gone" : "another holder's"}, refuses with SessionLeaseLostError, the claim lost, nothing written`, async () => {
+			const { fake, storage } = await openOnFake({}, { claims: true });
+			const release = await storage.acquireSessionClaim?.(ID, FILE);
+			fake.server.refuse.push({ match: HELD_LITERAL, sqlstate: "55P03" });
+			fake.server.claimed.clear();
+			if (row !== "none") fake.server.foreign.add(ID);
+			const size = fake.server.sessions.get(FILE);
+			const writer = storage.openWriter(FILE);
+			const error = await rejection(writer.append("line\n"));
+			fake.server.refuse.length = 0;
+			expect(error).toBeInstanceOf(SessionLeaseLostError);
+			expect(error).toMatchObject({ path: FILE, sessionId: ID });
+			expect(storage.sessionClaimLost?.(ID)).toBe(true);
+			expect(fake.server.sessions.get(FILE)).toBe(size);
+			await writer.close().catch(() => undefined);
+			release?.();
+		});
+	}
 
 	it("an append whose first round trip is refused before BEGIN runs, as a pooler's own refusal is, is a failed opening: COMMIT finds no transaction (answering COMMIT), close(), one warning, the append on a new connection", async () => {
 		const repairs = watchRepairs();

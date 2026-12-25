@@ -275,6 +275,7 @@ import {
 	ExpectedFileSlot,
 	FileSessionStorage,
 	isSameJournalFile,
+	isSessionStoreLockWait,
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
 	MemorySessionStorage,
@@ -347,6 +348,20 @@ export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
  * each re-reads the file, so only a writer that changes it inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
+/** The pause before each send of a lock-wait window's entries, on top of the 2 s each send's fence may wait itself. */
+const LOCK_WAIT_RESEND_MS = 250;
+
+interface LockWait {
+	readonly since: number;
+	readonly windowMs: number;
+	readonly sessionId: string;
+	readonly file: string;
+	attempts: number;
+	error: Error;
+	timer: Timer | undefined;
+	readonly ended: PromiseWithResolvers<void>;
+}
+
 /** The {@link SessionManager.historyFallbacks} reason of a write-conflict recovery's read of the whole session file. */
 export const WRITE_CONFLICT_READ = "a write found the session file changed by another writer";
 /**
@@ -2656,6 +2671,23 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	/**
+	 * The window in which a write that failed with a lock wait past its bound is sent again before the failure is
+	 * latched: on SQL storage the store fails a held claim's write that way while its lease row is still this
+	 * store's (another transaction, or this store's own heartbeat, held the row), so the session keeps its claim and
+	 * its id, and a latch at once would warn the agent of a failure the next send ends.
+	 */
+	#lockWait: LockWait | undefined;
+	/**
+	 * Set while {@link close} runs its writes: a lock wait they meet is latched at once, as the base did, since a
+	 * close that went on with entries unsaved and nothing latched would resolve as if they had landed.
+	 */
+	#closing = false;
+	/**
+	 * The lock-wait failures a window took. An indexed store's drain hands back a path's first failure later, once,
+	 * also after a send of the entries landed; such a report of one of these is no failure any more.
+	 */
+	readonly #handledLockWaits = new WeakSet<Error>();
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
 	/** Observer notifications withheld until their entries are proven durable. */
@@ -2923,6 +2955,11 @@ export class SessionManager {
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
+		const wait = this.#lockWait;
+		if (wait) {
+			const landed = this.#sessionFile === wait.file && this.#entriesStored();
+			this.#endLockWait(wait, landed ? "landed" : "left");
+		}
 	}
 
 	/**
@@ -2948,9 +2985,18 @@ export class SessionManager {
 	 * so a failure that has since cleared never stands in for the one storage
 	 * is giving now. An indeterminate failure stays latched until
 	 * {@link recoverPersistenceFromCurrentState} settles it. Observers hear
-	 * once per failure episode, so the agent is warned once.
+	 * once per failure episode, so the agent is warned once. A lock wait past
+	 * its bound ({@link isSessionStoreLockWait}) of a live session with entries
+	 * unsaved, on a store that sets {@link SessionStorage.lockWaitWindowMs}, is
+	 * latched only once that window has passed since the first such failure
+	 * and no send of the entries landed: until then the entries are sent again.
+	 * Such a failure the store reports again (its drain hands back a path's
+	 * first failure) once the entries are stored is no failure any more.
 	 */
 	#noteDiskFailure(errorLike: unknown): Error {
+		if (errorLike instanceof Error && this.#handledLockWaits.has(errorLike) && this.#entriesStored())
+			return errorLike;
+		if (this.#absorbedByLockWait(errorLike)) return toError(errorLike);
 		// A write the lease fence refused is no storage failure: the claim is lost, and the loss moves or stops the
 		// session (see #onSessionClaimLost); a subagent transcript follows its parent. Once a main session is sealed
 		// (a dispose's close), nothing moves or stops it any more, so the entries a write of its file carried are lost:
@@ -2973,6 +3019,10 @@ export class SessionManager {
 		}
 		// A queued write's conflict a recovery took over is no failure either (see #recoverQueuedConflict).
 		if (errorLike instanceof Error && this.#takenOverConflicts.has(errorLike)) return errorLike;
+		return this.#latchDiskFailure(errorLike);
+	}
+
+	#latchDiskFailure(errorLike: unknown): Error {
 		const error = toError(errorLike);
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
 		// Only an outage waits for the store to accept writes again. A
@@ -2997,6 +3047,104 @@ export class SessionManager {
 		}
 
 		return this.#diskFailure;
+	}
+
+	/**
+	 * Whether {@link #lockWait} takes `errorLike` instead of the latch. Entries count as unsaved until storage confirms
+	 * them, not until they are handed: an indexed writer reports its failure before the rejected append's confirmation
+	 * moves the frontier back over the entries.
+	 */
+	#absorbedByLockWait(errorLike: unknown): boolean {
+		const open = this.#lockWait;
+		if (!isSessionStoreLockWait(errorLike) || !this.#lockWaitLive() || this.#entriesStored()) {
+			if (open) this.#endLockWait(open, "failed", errorLike);
+			return false;
+		}
+		if (errorLike instanceof Error) this.#handledLockWaits.add(errorLike);
+		if (open) {
+			if (performance.now() - open.since >= open.windowMs) {
+				this.#endLockWait(open, "expired");
+				return false;
+			}
+			open.error = toError(errorLike);
+			forgetExternalizedImages(this.#blobs);
+			this.#scheduleLockWaitResend(open);
+			return true;
+		}
+		const windowMs = this.#storage.lockWaitWindowMs;
+		if (windowMs === undefined || this.#diskFailure) return false;
+		const wait: LockWait = {
+			since: performance.now(),
+			windowMs,
+			sessionId: this.#sessionId,
+			file: this.#sessionFile ?? "",
+			attempts: 1,
+			error: toError(errorLike),
+			timer: undefined,
+			ended: Promise.withResolvers<void>(),
+		};
+		this.#lockWait = wait;
+		logger.warn("Session write waits behind a database lock; it is sent again until it lands", {
+			sessionId: wait.sessionId,
+			sessionFile: wait.file,
+			windowMs,
+			error: wait.error.message,
+		});
+		forgetExternalizedImages(this.#blobs);
+		this.#scheduleLockWaitResend(wait);
+		return true;
+	}
+
+	#lockWaitLive(): boolean {
+		return this.#persist && !this.#released && !this.#closing && !this.#exclusiveStop && !this.#heldBasis;
+	}
+
+	/**
+	 * A send of the window's entries after {@link LOCK_WAIT_RESEND_MS}. While a send is still on its way (the entries
+	 * handed, not confirmed) the window waits for its answer even past its end, so a landing then still ends it as
+	 * landed, and a failure then latches with no second window.
+	 */
+	#scheduleLockWaitResend(wait: LockWait): void {
+		if (this.#lockWait !== wait || wait.timer) return;
+		wait.timer = setTimeout(() => {
+			wait.timer = undefined;
+			if (this.#lockWait !== wait) return;
+			if (this.#entriesStored()) {
+				this.#endLockWait(wait, "landed");
+				return;
+			}
+			if (!this.#hasUnsavedEntries()) {
+				this.#scheduleLockWaitResend(wait);
+				return;
+			}
+			const expired = performance.now() - wait.since >= wait.windowMs;
+			if (expired || !this.#lockWaitLive()) {
+				this.#endLockWait(wait, expired ? "expired" : "left");
+				this.#latchDiskFailure(wait.error);
+				return;
+			}
+			wait.attempts++;
+			void this.#sendOnce().finally(() => this.#scheduleLockWaitResend(wait));
+		}, LOCK_WAIT_RESEND_MS);
+		wait.timer.unref();
+	}
+
+	#endLockWait(wait: LockWait, outcome: "landed" | "expired" | "failed" | "left", cause?: unknown): void {
+		if (this.#lockWait !== wait) return;
+		this.#lockWait = undefined;
+		clearTimeout(wait.timer);
+		wait.timer = undefined;
+		const context: Record<string, unknown> = {
+			sessionId: wait.sessionId,
+			sessionFile: wait.file,
+			outcome,
+			elapsedMs: Math.round(performance.now() - wait.since),
+			attempts: wait.attempts,
+		};
+		if (cause !== undefined) context.error = toError(cause).message;
+		if (outcome === "landed") logger.info("Session write's wait behind a database lock ended", context);
+		else logger.warn("Session write's wait behind a database lock ended", context);
+		wait.ended.resolve();
 	}
 
 	#notifyPersistenceNotice(notice: SessionPersistenceNotice): void {
@@ -10020,36 +10168,42 @@ export class SessionManager {
 	 * ({@link SessionExclusiveStopError}) while storage does not hold every entry.
 	 * A whole rewrite that waits for the entries before the newest compaction's
 	 * cut (see {@link #rewriteWithHistory}) lands first, its move to a sibling
-	 * and that sibling's artifact copy included.
+	 * and that sibling's artifact copy included. While entries of the session
+	 * are sent again after a lock wait past its bound (see {@link #noteDiskFailure}),
+	 * this waits for that to end first: a send lands, or the store's
+	 * {@link SessionStorage.lockWaitWindowMs} passes and the failure is latched.
 	 */
 	async flush(): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
 		if (!this.#persist || !this.#sessionFile) return;
-		// A refused write found while draining may start a parent follow (see
-		// #followParentMove); its publish in the parent's sibling is flushed too.
-		for (let pass = 0; pass < 4; pass++) {
-			// Failures below are reported through the latch; whether they cost an
-			// entry is decided once everything has settled.
-			await this.#historyRewrite;
-			await this.#scheduleDiskWork(async () => {
-				const writer = this.#writer;
-				if (writer?.isOpen() && !writer.getError()) await writer.flush();
-			}).catch(() => undefined);
-			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
-			// on IndexedSessionStorage during `flushSync`) so callers relying on
-			// flush() see the write durably visible to readers.
-			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
-			}).catch(() => undefined);
-			await Promise.all(this.#pendingAppendConfirmations);
-			await this.#pendingArtifactCopy?.done;
-			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle();
-			if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#historyRewrite) break;
-			await this.#parentMoveFollow;
-			await this.#queuedConflictRecovery;
-		}
+		do {
+			if (this.#lockWait) await this.#lockWait.ended.promise;
+			// A refused write found while draining may start a parent follow (see
+			// #followParentMove); its publish in the parent's sibling is flushed too.
+			for (let pass = 0; pass < 4; pass++) {
+				// Failures below are reported through the latch; whether they cost an
+				// entry is decided once everything has settled.
+				await this.#historyRewrite;
+				await this.#scheduleDiskWork(async () => {
+					const writer = this.#writer;
+					if (writer?.isOpen() && !writer.getError()) await writer.flush();
+				}).catch(() => undefined);
+				// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
+				// on IndexedSessionStorage during `flushSync`) so callers relying on
+				// flush() see the write durably visible to readers.
+				await this.#scheduleDiskWork(async () => {
+					await this.#storage.drain(this.#sessionFile);
+				}).catch(() => undefined);
+				await Promise.all(this.#pendingAppendConfirmations);
+				await this.#pendingArtifactCopy?.done;
+				if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle();
+				if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#historyRewrite) break;
+				await this.#parentMoveFollow;
+				await this.#queuedConflictRecovery;
+			}
+		} while (this.#lockWait);
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
 	}
@@ -10059,6 +10213,9 @@ export class SessionManager {
 	 * an already-current file: large restored sessions can contain GiB of compacted
 	 * history, and Ctrl+C must not rebuild the whole JSONL string just to flush.
 	 * Throws the latched failure only while storage is not proven to hold every entry.
+	 * While entries are sent again after a lock wait past its bound (see {@link #noteDiskFailure}),
+	 * no failure is latched yet: it throws that lock wait's last error instead while
+	 * storage has not been handed every entry, and the sends go on.
 	 * After an `OMP_SESSION_EXCLUSIVE=1` stop that left an entry unsaved it throws the stop.
 	 *
 	 * While a {@link dropSession} deletes the current file this returns without
@@ -10078,6 +10235,7 @@ export class SessionManager {
 			if (writer?.isOpen() && !writer.getError()) writer.flushSync?.();
 		}
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
+		if (this.#lockWait && !this.#allEntriesHandedToStorage()) throw this.#lockWait.error;
 	}
 
 	/**
@@ -10241,6 +10399,8 @@ export class SessionManager {
 			return;
 		}
 		let failed = false;
+		if (this.#lockWait) await this.#lockWait.ended.promise;
+		this.#closing = true;
 		try {
 			await this.#closeLocked();
 		} catch (error) {
@@ -10258,6 +10418,7 @@ export class SessionManager {
 				await this.#hold();
 			throw error;
 		} finally {
+			this.#closing = false;
 			// The close's writes read older entries from the store; nothing reads them after close, also when the
 			// close fails early (a marker unlink that throws). A failed close whose transcript stays (held for a
 			// later send, see #hold, or kept for an owner that stays open, see seal's `keepEntries`) still reads

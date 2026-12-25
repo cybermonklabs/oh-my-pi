@@ -209,6 +209,9 @@ function isSessionStorage(value: unknown): value is SessionStorage {
 		const flag = Reflect.get(value, property);
 		if (flag !== undefined && typeof flag !== "boolean") return false;
 	}
+	const windowMs = Reflect.get(value, "lockWaitWindowMs");
+	if (windowMs !== undefined && !(typeof windowMs === "number" && Number.isFinite(windowMs) && windowMs > 0))
+		return false;
 	const tier = Reflect.get(value, "blobTier");
 	if (tier === undefined) return true;
 	if (tier === null || typeof tier !== "object") return false;

@@ -63,6 +63,13 @@ import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 const ID = "01a1f100-0000-7000-8000-000000000001";
 /** Short timings: a heartbeat every half second, an expiry in three. */
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
+const LOCK_WAIT_OPENED = "Session write waits behind a database lock; it is sent again until it lands";
+const LOCK_WAIT_ENDED = "Session write's wait behind a database lock ended";
+const LOCK_WAIT_ERRNOS: readonly unknown[] = ["55P03", 1205, 3572];
+
+function errnoOf(error: unknown): unknown {
+	return error instanceof Error && "errno" in error ? error.errno : undefined;
+}
 
 function sessionFile(db: LeaseDb): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
@@ -1010,6 +1017,262 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				proxy.stop();
 			}
 		}, 30_000);
+
+		it("lands an entry appended behind a 3 s lock of its lease row once the lock goes, with no persistence error, the same id and no notice", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			const { manager, notices } = await resume(storage, file);
+			await manager.flush();
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			const unlock = await db.lockLeaseRow(ID);
+			let unlockedAt = Number.POSITIVE_INFINITY;
+			const unlocking = Bun.sleep(3000).then(() => {
+				unlockedAt = performance.now();
+				return unlock();
+			});
+			let landedAt = Number.NaN;
+			try {
+				manager.appendMessage(userTurn("appended behind the lock"));
+				const landed = await until(
+					async () => ((await db.row(file))?.content ?? "").includes("appended behind the lock"),
+					15_000,
+				).then(
+					() => true,
+					() => false,
+				);
+				if (landed) landedAt = performance.now();
+			} finally {
+				await unlocking;
+			}
+			const content = (await db.row(file))?.content ?? "";
+			expect({
+				errors,
+				failure: manager.getPersistenceFailure(),
+				landedAfterTheUnlock: landedAt >= unlockedAt,
+				stored: content.split("appended behind the lock").length - 1,
+				id: manager.getSessionId(),
+				notices,
+			}).toEqual({ errors: [], failure: undefined, landedAfterTheUnlock: true, stored: 1, id: ID, notices: [] });
+			await manager.close();
+		}, 30_000);
+
+		it("reports a lock of its lease row held past one lock-wait window once, with the lock wait's error, keeping its id and its entry, and lands it with its next append once the lock goes", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const lease = { expiryMs: 3000, heartbeatMs: 300 };
+			const storage = await db.open({ lease });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			const { manager, notices } = await resume(storage, file);
+			await manager.flush();
+			const errors: Error[] = [];
+			const reported = Promise.withResolvers<number>();
+			manager.onPersistenceError(error => {
+				errors.push(error);
+				reported.resolve(performance.now());
+			});
+			const unlock = await db.lockLeaseRow(ID);
+			let reportedAfterMs = Number.NaN;
+			try {
+				const started = performance.now();
+				manager.appendMessage(userTurn("kept through the lock"));
+				reportedAfterMs =
+					(await Promise.race([reported.promise, Bun.sleep(25_000).then(() => Number.NaN)])) - started;
+			} finally {
+				await unlock();
+			}
+			const kept = manager
+				.getEntries()
+				.some(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "user" &&
+						entry.message.content === "kept through the lock",
+				);
+			expect({
+				errors: errors.map(error => LOCK_WAIT_ERRNOS.includes(errnoOf(error))),
+				failure: LOCK_WAIT_ERRNOS.includes(errnoOf(manager.getPersistenceFailure())),
+				afterTheWindow: reportedAfterMs >= lease.expiryMs,
+				id: manager.getSessionId(),
+				notices,
+				kept,
+			}).toEqual({ errors: [true], failure: true, afterTheWindow: true, id: ID, notices: [], kept: true });
+			manager.appendMessage(userTurn("appended after the lock"));
+			await manager.flush();
+			const content = (await db.row(file))?.content ?? "";
+			expect({
+				stored: [content.includes("kept through the lock"), content.includes("appended after the lock")],
+				failure: manager.getPersistenceFailure(),
+				errors: errors.length,
+			}).toEqual({ stored: [true, true], failure: undefined, errors: 1 });
+			await manager.close();
+		}, 45_000);
+
+		it("resolves a flush during a 3 s lock of its lease row once the entry it waits for lands, with no persistence error", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			const { manager, notices } = await resume(storage, file);
+			await manager.flush();
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			const unlock = await db.lockLeaseRow(ID);
+			let unlockedAt = Number.POSITIVE_INFINITY;
+			const unlocking = Bun.sleep(3000).then(() => {
+				unlockedAt = performance.now();
+				return unlock();
+			});
+			let flushed: unknown;
+			let flushedAt = Number.NaN;
+			try {
+				manager.appendMessage(userTurn("flushed behind the lock"));
+				flushed = await manager.flush().then(
+					() => "flushed",
+					(err: unknown) => err,
+				);
+				flushedAt = performance.now();
+			} finally {
+				await unlocking;
+			}
+			expect({
+				flushed,
+				afterTheUnlock: flushedAt >= unlockedAt,
+				errors,
+				stored: ((await db.row(file))?.content ?? "").includes("flushed behind the lock"),
+				id: manager.getSessionId(),
+				notices,
+			}).toEqual({ flushed: "flushed", afterTheUnlock: true, errors: [], stored: true, id: ID, notices: [] });
+			await manager.close();
+		}, 30_000);
+
+		it("ends its lock wait when a second store takes the session over meanwhile: the next send is refused, and the session moves as before", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			const { manager, notices } = await resume(storage, file);
+			manager.appendMessage(userTurn("kept in the session"));
+			await manager.flush();
+			const before = await db.row(file);
+			await db.ageLease(ID, STILL.expiryMs + 60_000);
+			let gate: GatedClient | undefined;
+			const takeover = new RegExp(`^(?:INSERT INTO|UPDATE) (?:"[^"]+"\\.)?${db.leaseTable} `);
+			const next = await db.open({
+				lease: STILL,
+				wrap: client => {
+					gate = gatedClient(client, takeover);
+					return gate.client;
+				},
+			});
+			if (!gate) throw new Error("the next store's client was not gated");
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			const warn = spyOn(logger, "warn");
+			const info = spyOn(logger, "info");
+			try {
+				gate.close();
+				const taking = next.acquireSessionClaim?.(ID, file);
+				await gate.paused();
+				manager.appendMessage(userTurn("refused once the session was taken"));
+				const opened = await until(
+					() => warn.mock.calls.some(([message]) => message === LOCK_WAIT_OPENED),
+					10_000,
+				).then(
+					() => true,
+					() => false,
+				);
+				gate.open();
+				const releaseNext = await taking;
+				await until(() => manager.getSessionId() !== ID, 15_000);
+				await manager.flush();
+				const sibling = manager.getSessionFile() ?? "";
+				const ends = [...warn.mock.calls, ...info.mock.calls]
+					.filter(([message]) => message === LOCK_WAIT_ENDED)
+					.map(([, context]) => context);
+				expect({ opened, notices, errors, taken: typeof releaseNext }).toEqual({
+					opened: true,
+					notices: [{ reason: "open-elsewhere", from: file, to: sibling }],
+					errors: [],
+					taken: "function",
+				});
+				expect(ends).toEqual([
+					expect.objectContaining({
+						outcome: "failed",
+						error: expect.stringContaining("held by another omp process"),
+					}),
+				]);
+				expect((await db.row(sibling))?.content).toContain("refused once the session was taken");
+				expect(await db.row(file)).toEqual(before);
+				await manager.close();
+				releaseNext?.();
+			} finally {
+				gate.open();
+				warn.mockRestore();
+				info.mockRestore();
+			}
+		}, 45_000);
+
+		it("throws the lock wait's error from flushSync while its entries wait for a scope load inside a lock-wait window, and lands them once the lock goes", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			const { manager, notices } = await resume(storage, file);
+			await manager.flush();
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			const warn = spyOn(logger, "warn");
+			const info = spyOn(logger, "info");
+			try {
+				const unlock = await db.lockLeaseRow(ID);
+				let thrown: unknown;
+				try {
+					manager.appendMessage(userTurn("flushed while the lock waits"));
+					await until(() => warn.mock.calls.some(([message]) => message === LOCK_WAIT_OPENED), 10_000, {
+						pollMs: 5,
+					});
+					const isLoaded = storage.isLoaded.bind(storage);
+					let unloaded = false;
+					storage.isLoaded = path => {
+						if (path !== file || unloaded) return isLoaded(path);
+						unloaded = true;
+						return false;
+					};
+					try {
+						manager.flushSync();
+					} catch (error) {
+						thrown = error;
+					}
+				} finally {
+					await unlock();
+				}
+				const landed = await until(
+					async () => ((await db.row(file))?.content ?? "").includes("flushed while the lock waits"),
+					15_000,
+				).then(
+					() => true,
+					() => false,
+				);
+				const ends = [...warn.mock.calls, ...info.mock.calls]
+					.filter(([message]) => message === LOCK_WAIT_ENDED)
+					.map(([, context]) => context?.outcome);
+				expect({
+					thrown: LOCK_WAIT_ERRNOS.includes(errnoOf(thrown)),
+					landed,
+					ends,
+					errors,
+					id: manager.getSessionId(),
+					notices,
+				}).toEqual({ thrown: true, landed: true, ends: ["landed"], errors: [], id: ID, notices: [] });
+				await manager.close();
+			} finally {
+				warn.mockRestore();
+				info.mockRestore();
+			}
+		}, 45_000);
 
 		it("moves off at once when the stall let another holder take the session, writing its paused entry there", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");

@@ -34,6 +34,7 @@ import {
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
+	isSessionStoreLockWait,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
@@ -933,6 +934,7 @@ interface LeaseLockRow {
 
 /** `lease.probe` row. */
 interface LeaseProbeRow {
+	holder: string;
 	host: string;
 	pid: number | bigint | string;
 	stale: number | bigint | string;
@@ -1246,15 +1248,23 @@ const LEASE_SWEEP_LOCK_BOUND_MS = 2000;
  * holds no claim (its fence's share lock on the row's gap) waits for the
  * server's `innodb_lock_wait_timeout`. An acquire with `waitMs` waits at
  * most what is left of that wait instead, so a write stalled for minutes
- * cannot stretch an open's 35 s. A claim that waited this long is refused,
- * the session held by the other process; a takeover still waits for a write
- * in flight that commits within it, and sees that write.
+ * cannot stretch an open's 35 s. A claim that waited this long reads the
+ * lease row with no lock: a row of this store's with a fresh heartbeat holds
+ * the claim, lapsed until the next heartbeat confirms it; another holder's
+ * row, or none, refuses it, the session held by the other process. A
+ * takeover still waits for a write in flight that commits within it, and
+ * sees that write.
  */
 const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
 /**
  * How long a write's fence waits for another transaction's lock of the
- * lease row (a takeover's update in flight): a fence that waited this long
- * refuses the write, the session held by the other process.
+ * lease row (a takeover's update in flight). A fence of a session this store
+ * holds no claim on that waited this long refuses the write, the session held
+ * by the other process. A held claim's fence that waited this long reads the
+ * lease row with no lock once the write's transaction has ended: another
+ * holder's row, or none, refuses the write and the claim is lost; a row of
+ * this store's fails the write with the lock wait's own error, and the claim
+ * stays held.
  */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
@@ -1271,18 +1281,6 @@ const NOWAIT_RETRY_MS = 50;
 const PG_SESSION_LOCK_CLASS = 0x6f6d70;
 /** A store's lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex. */
 const HOLDER_RE = /^[0-9a-f]{32}$/;
-
-/**
- * Another transaction held the lock a statement waited for past its bound:
- * PostgreSQL `lock_not_available` (SQLSTATE 55P03), MySQL and MariaDB
- * `ER_LOCK_WAIT_TIMEOUT` (errno 1205, also MariaDB's `NOWAIT` refusal), and
- * MySQL's `ER_LOCK_NOWAIT` (errno 3572).
- */
-function isLockTimeoutError(error: unknown): boolean {
-	if (!(error instanceof Error)) return false;
-	const errno = "errno" in error ? error.errno : undefined;
-	return errno === "55P03" || errno === 1205 || errno === 3572;
-}
 
 /**
  * Run `attempt`, one whole transaction that takes a lease lock with a MySQL
@@ -1304,7 +1302,7 @@ async function retryLockRefusals<T>(boundMs: number, attempt: (deadline: number)
 		try {
 			return await attempt(deadline);
 		} catch (err) {
-			if (!isLockTimeoutError(err) || performance.now() >= deadline) throw err;
+			if (!isSessionStoreLockWait(err) || performance.now() >= deadline) throw err;
 			await Bun.sleep(NOWAIT_RETRY_MS);
 		}
 	}
@@ -1318,6 +1316,20 @@ async function retryLockRefusals<T>(boundMs: number, attempt: (deadline: number)
 class FenceLockRefused extends Error {
 	constructor(readonly refusal: unknown) {
 		super("SqlSessionStorage: a fence's lock read was refused within its bound", { cause: refusal });
+	}
+}
+
+/**
+ * A held claim's fence waited past its bound. Thrown out of the write's transaction, since the lease row is read
+ * again only once that transaction has ended: a PostgreSQL transaction is aborted by the wait, and MariaDB may have
+ * rolled it back already.
+ */
+class FenceLockUndecided extends Error {
+	constructor(
+		readonly timeout: unknown,
+		readonly fence: LeaseFence,
+	) {
+		super("SqlSessionStorage: a held fence's lock wait ran past its bound", { cause: timeout });
 	}
 }
 
@@ -3171,7 +3183,7 @@ function buildLeaseQueries(
 					)
 			: undefined,
 		probe: sql(
-			`SELECT host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale ` +
+			`SELECT host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale, holder ` +
 				`FROM ${leases} WHERE session_id = @sid`,
 		),
 		sweepMarker: mysql
@@ -3529,6 +3541,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		const storage = new SqlSessionStorage(new SqlSessionStorageBackend(options));
 		storage.openOnFirstUse(describeFailure);
 		return storage;
+	}
+
+	/** {@link SessionStorage.lockWaitWindowMs}: the lease expiry, `lease.expiryMs` or {@link SESSION_LEASE_EXPIRY_MS}. */
+	get lockWaitWindowMs(): number {
+		return this.#backend.leaseExpiryMs;
 	}
 
 	get adapter(): SqlSessionStorageAdapter {
@@ -4168,6 +4185,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return this.#gate !== undefined;
 	}
 
+	get leaseExpiryMs(): number {
+		return this.#expiryMs;
+	}
+
 	/** {@link SessionStorageBackend.scopeReads}: `"scan"` on PostgreSQL without an index on `path COLLATE "C"`. */
 	get scopeReads(): "range" | "scan" {
 		return this.#scopeReads;
@@ -4352,7 +4373,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * hearing the holder once, and the session claimed then, all within
 	 * `waitMs`: while another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
-	 * its bound has passed. A claim statement that fails for another reason (the
+	 * its bound has passed, unless the lease row, read with no lock then,
+	 * is this store's with a fresh heartbeat. A claim statement that fails for another reason (the
 	 * database is unreachable) counts as held, as a file claim that cannot be
 	 * probed does: it never refuses a session, and the first write under it
 	 * runs the statement again.
@@ -4700,8 +4722,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * to right and could not test the old holder after replacing it. Every
 	 * lock wait is bounded (the claim's `lockBoundMs`, see
 	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}): a claim that waited that long behind
-	 * another transaction (the holder's write in flight) is refused, the
-	 * session held by that process. Each of its transactions may take a row
+	 * another transaction reads the lease row with no lock, and holds only
+	 * when the row is this store's with a fresh heartbeat, lapsed until the
+	 * next heartbeat confirms it; else it is refused, the session held by the
+	 * other process. Each of its transactions may take a row
 	 * this store already holds, so it waits for a heartbeat under way and a
 	 * heartbeat waits for it while it is open (see {@link #beat}); a wait
 	 * between attempts holds no transaction, and no heartbeat waits for it.
@@ -4731,6 +4755,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const { claimLock } = lease;
 		try {
 			if (claimLock) {
+				let answered = false;
 				do {
 					const result = await this.#postgres(
 						"claim",
@@ -4747,6 +4772,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					);
 					if (result !== undefined) {
 						held = result;
+						answered = true;
 						break;
 					}
 					// The busy attempt has committed without changing the lease. Sleep without a reservation.
@@ -4754,6 +4780,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (left <= 0) break;
 					await Bun.sleep(Math.min(NOWAIT_RETRY_MS, left));
 				} while (performance.now() < deadline);
+				if (!answered) return this.#claimedAfterLockWait(claim);
 			} else {
 				for (let attempt = 1; ; attempt++) {
 					try {
@@ -4786,13 +4813,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 		} catch (err) {
-			if (!isLockTimeoutError(err)) throw err;
-			// Another transaction holds the lease row (or the session's lock) for longer than a claim waits: its process holds the session.
-			logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
-			return false;
+			if (!isSessionStoreLockWait(err)) throw err;
+			return this.#claimedAfterLockWait(claim);
 		}
 		if (held) claim.validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
 		return held;
+	}
+
+	/**
+	 * Whether a claim whose statement waited past its bound holds: only when the lease row, read with no lock, is this
+	 * store's with a fresh heartbeat. Held then from the read's start only, lapsed, so its writes wait for the next
+	 * heartbeat to confirm the row. Never throws: {@link acquire} counts a claim statement that throws as held.
+	 */
+	async #claimedAfterLockWait(claim: LeaseClaim): Promise<boolean> {
+		logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
+		const probedAt = performance.now();
+		let row: LeaseProbeRow | undefined;
+		try {
+			[row] = await this.#probeLease(claim.sessionId);
+		} catch (err) {
+			logger.debug("SqlSessionStorage could not read a session lease", {
+				sessionId: claim.sessionId,
+				error: toError(err).message,
+			});
+			return false;
+		}
+		if (row?.holder !== this.#holder || rowNumber(row.stale) === 1) return false;
+		claim.validUntil = probedAt;
+		return true;
 	}
 
 	/** Mark `claim` lost, once, and tell every caller under it. */
@@ -5181,7 +5229,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (gone) deleted.push(sessionId);
 				} catch (err) {
 					// Another transaction holds the row (a heartbeat in flight): it is left.
-					if (!isLockTimeoutError(err)) throw err;
+					if (!isSessionStoreLockWait(err)) throw err;
 				}
 			}
 			return deleted;
@@ -5190,7 +5238,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// Before MariaDB 10.6 the later per-row stage runs outside that retry boundary.
 			if (retryingSweepTransaction && isRetryableConflict(err)) throw err;
 			// Marker lock or insert conflicts, and conflicts in that later stage, answer `undefined` as documented.
-			if (isLockTimeoutError(err) || isPrimaryKeyViolation(err) || isRetryableConflict(err)) return undefined;
+			if (isSessionStoreLockWait(err) || isPrimaryKeyViolation(err) || isRetryableConflict(err)) return undefined;
 			throw err;
 		}
 	}
@@ -5278,8 +5326,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * hold, PostgreSQL's fence takes the shared advisory lock instead, and
 	 * MySQL's fence locks the row or its gap.
 	 * A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
-	 * another transaction's lock (a takeover in flight), then refuses the
-	 * write: another process holds the session. On MySQL and MariaDB a fence
+	 * another transaction's lock (a takeover in flight). A fence of a session
+	 * this store holds no claim on refuses the write then: another process
+	 * holds the session. A held claim's fence throws {@link FenceLockUndecided}
+	 * then; once the transaction has ended, the lease row read with no lock
+	 * decides ({@link #heldFenceAfterLockWait}): another holder's row, or none,
+	 * refuses the write, and a row of this store's fails it with the lock
+	 * wait's own error, the claim kept. On MySQL and MariaDB a fence
 	 * read refused by another transaction's lock throws the whole transaction
 	 * away, and the write runs again from its start within that bound, so no
 	 * statement of the write ever runs after a refusal in the same
@@ -5314,6 +5367,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				);
 				return;
 			} catch (err) {
+				if (err instanceof FenceLockUndecided) throw await this.#heldFenceAfterLockWait(err.fence, err.timeout);
 				if (!(err instanceof FenceLockRefused)) throw err;
 				await Bun.sleep(NOWAIT_RETRY_MS);
 			}
@@ -5327,7 +5381,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the transaction (the login's, the database's or the server's), so the
 	 * write that follows waits as that default says. On MySQL and MariaDB a
 	 * refused read before `deadline` throws {@link FenceLockRefused}, so the
-	 * caller runs the whole transaction again; one at or past it refuses the write.
+	 * caller runs the whole transaction again. A wait at or past it refuses the
+	 * write of a session this store holds no claim on, and throws
+	 * {@link FenceLockUndecided} for a held claim's fence.
 	 */
 	async #runFences(
 		transaction: SqlSessionStorageTransaction,
@@ -5348,20 +5404,43 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if ((await this.#lockingRead(transaction, "foreign", values)).length === 0) continue;
 				}
 			} catch (err) {
-				if (!isLockTimeoutError(err)) throw err;
+				if (!isSessionStoreLockWait(err)) throw err;
 				// Nothing more runs in this transaction: MariaDB may have rolled it back already.
 				if (!postgres && performance.now() < deadline) throw new FenceLockRefused(err);
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId });
+				if (claim) throw new FenceLockUndecided(err, fence);
 			}
 			throw this.#fenceRefusal(fence);
 		}
 		if (postgres) await transaction.unsafe("SET LOCAL lock_timeout TO DEFAULT");
 	}
 
-	/** A fence's refusal of a write: its claim, if this store holds one, is lost. */
+	/**
+	 * A fence's refusal of a write, on its answer that the lease is not this
+	 * store's: its claim, if this store holds one, is lost.
+	 */
 	#fenceRefusal({ claim, sessionId, file }: LeaseFence): SessionLeaseLostError {
 		if (claim) this.#markLost(claim);
 		return new SessionLeaseLostError(file, sessionId);
+	}
+
+	/**
+	 * The error a held claim's fence that waited past its bound fails its write with: the wait's own while the lease
+	 * row, read with no lock, is this store's, else the refusal that loses the claim. A read that fails keeps the
+	 * claim too: the wait alone decides nothing.
+	 */
+	async #heldFenceAfterLockWait(fence: LeaseFence, timeout: unknown): Promise<unknown> {
+		let row: LeaseProbeRow | undefined;
+		try {
+			[row] = await this.#probeLease(fence.sessionId);
+		} catch (err) {
+			logger.debug("SqlSessionStorage could not read a session lease", {
+				sessionId: fence.sessionId,
+				error: toError(err).message,
+			});
+			return timeout;
+		}
+		return row?.holder === this.#holder ? timeout : this.#fenceRefusal(fence);
 	}
 
 	/**
@@ -5377,7 +5456,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * row's lock as the login's default says); `work` sends the second, the
 	 * append statement ({@link DialectQueries.pgAppend}); `COMMIT` is the
 	 * third. Within its bound the fence refuses as {@link #runFences} does,
-	 * and a fence whose wait passed it refuses the write the same way. A fence
+	 * and a fence whose wait passed it is decided as in {@link #fencedTransaction}. A fence
 	 * of a session id that is not canonical runs as {@link #fencedTransaction}
 	 * runs it, its values bound, in round trips of its own. An append behind a
 	 * held fence waits for a heartbeat under way, and a heartbeat waits for
@@ -5421,9 +5500,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				);
 			} catch (err) {
 				// In the first round trip only the fence waits for a lock.
-				if (!fence || fenced || !isLockTimeoutError(err)) throw err;
+				if (!fence || fenced || !isSessionStoreLockWait(err)) throw err;
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
-				throw this.#fenceRefusal(fence);
+				throw fence.claim ? await this.#heldFenceAfterLockWait(fence, err) : this.#fenceRefusal(fence);
 			}
 		});
 	}
@@ -5649,7 +5728,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				await check();
 			} catch (err) {
-				if (isLockTimeoutError(err)) continue;
+				if (isSessionStoreLockWait(err)) continue;
 				throw new Error(
 					`SqlSessionStorage: the server reports version ${this.#mysqlVersion}, so claims would lock lease rows with ${syntax}, which it refuses (${toError(err).message}). Is it the server family its version names? Open the store without claims, or point the DSN at MySQL 8.0 or later or MariaDB 10.3 or later.`,
 				);

@@ -988,7 +988,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 	);
 
 	it(
-		"refuses an append whose lease row another transaction holds past 2 s, with SessionLeaseLostError, writing nothing",
+		"fails an append whose own lease row another transaction holds past 2 s with the lock timeout (55P03) at the fence's bound, writing nothing and keeping its claim",
 		async () => {
 			await using rig = await openRig(url);
 			const { writer, stored } = await warmWriter(rig);
@@ -1001,10 +1001,10 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 				await unlock();
 			}
 			const waitedMs = performance.now() - started;
-			expect(error).toBeInstanceOf(SessionLeaseLostError);
-			expect(error).toMatchObject({ path: rig.file, sessionId: ID });
+			expect(error).not.toBeInstanceOf(SessionLeaseLostError);
+			expect(error).toMatchObject({ errno: "55P03" });
 			expect({ withinTheFenceBound: waitedMs >= 1900 && waitedMs < 4500 }).toEqual({ withinTheFenceBound: true });
-			expect(rig.storage.sessionClaimLost?.(ID)).toBe(true);
+			expect(rig.storage.sessionClaimLost?.(ID)).toBe(false);
 			await writer.close().catch(() => undefined);
 			expect((await rig.db.row(rig.file))?.content).toBe(stored);
 		},

@@ -139,6 +139,107 @@ function forgingFence(
 	};
 }
 
+function pausingBefore(client: SqlSessionStorageClient, pause: RegExp): GatedClient {
+	let gate: PromiseWithResolvers<void> | undefined;
+	let reached = Promise.withResolvers<void>();
+	const held = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (gate && pause.test(query)) {
+				reached.resolve();
+				await gate.promise;
+			}
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		client: {
+			options: client.options,
+			unsafe: held(client).unsafe,
+			transaction: callback => client.transaction(transaction => callback(held(transaction))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, held),
+		},
+		close() {
+			gate = Promise.withResolvers<void>();
+			reached = Promise.withResolvers<void>();
+		},
+		paused: () => reached.promise,
+		open() {
+			gate?.resolve();
+			gate = undefined;
+		},
+	};
+}
+
+async function lockFencedSession(db: LeaseDb, sessionId: string): Promise<() => Promise<void>> {
+	if (db.adapter !== "postgres") return db.lockLeaseRow(sessionId);
+	const locker = new SQL(db.dsn, { max: 1 });
+	const locked = Promise.withResolvers<void>();
+	const letGo = Promise.withResolvers<void>();
+	const holding = locker.begin(async transaction => {
+		await transaction.unsafe(
+			"SELECT pg_catalog.pg_advisory_xact_lock(7302512, pg_catalog.hashtext(pg_catalog.textcat($1, $2)))",
+			[`"public".${db.leaseTable}:`, sessionId],
+		);
+		locked.resolve();
+		await letGo.promise;
+	});
+	holding.catch((err: unknown) => locked.reject(err));
+	try {
+		await locked.promise;
+	} catch (error) {
+		await locker.close();
+		throw error;
+	}
+	return async () => {
+		letGo.resolve();
+		try {
+			await holding;
+		} finally {
+			await locker.close();
+		}
+	};
+}
+
+function stallingHeartbeat(leaseTable: string, ms: number) {
+	const heartbeat = new RegExp(`; UPDATE (?:"[^"]+"\\.)?${leaseTable} SET heartbeat_at = .*; COMMIT$`);
+	let armed = false;
+	const sent = Promise.withResolvers<void>();
+	const answered = Promise.withResolvers<{ ms: number; error?: unknown }>();
+	const stalled = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (!armed || values !== undefined || !heartbeat.test(query)) return connection.unsafe(query, values);
+			armed = false;
+			const started = performance.now();
+			sent.resolve();
+			try {
+				const results = await connection.unsafe(
+					`${query.slice(0, -"COMMIT".length)}SELECT pg_catalog.pg_sleep(${ms / 1000}); COMMIT`,
+				);
+				answered.resolve({ ms: performance.now() - started });
+				return results.filter((_, index) => index !== results.length - 2);
+			} catch (error) {
+				answered.resolve({ ms: performance.now() - started, error });
+				throw error;
+			}
+		},
+	});
+	return {
+		wrap: (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			transaction: callback => client.transaction(callback),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, stalled),
+		}),
+		arm() {
+			armed = true;
+		},
+		sent: () => sent.promise,
+		answered: () => answered.promise,
+	};
+}
+
 /** One backend write method, run on the claimed path `file`; `other` is the unclaimed path a rename uses. */
 interface FencedWrite {
 	name: string;
@@ -1156,6 +1257,36 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			kept?.();
 		}, 30_000);
 
+		it("holds a claim whose statement waits past its bound on this store's own fresh lease row, left by a release that gave up behind the same lock", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: { expiryMs: 60_000, heartbeatMs: 1000 } });
+			const file = sessionFile(db);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			await storage.writeText(file, transcript(ID, "owner"));
+			await storage.drain();
+			const unlock = await db.lockLeaseRow(ID);
+			let again: (() => void) | null | undefined;
+			let elapsedMs = 0;
+			try {
+				release?.();
+				await storage.drain();
+				const started = performance.now();
+				again = await storage.acquireSessionClaim?.(ID, file);
+				elapsedMs = performance.now() - started;
+			} finally {
+				await unlock();
+			}
+			expect({
+				held: again === null ? "refused" : typeof again,
+				afterItsBound: elapsedMs >= 4500,
+				lost: storage.sessionClaimLost?.(ID),
+			}).toEqual({ held: "function", afterItsBound: true, lost: false });
+			await storage.writeText(file, transcript(ID, "after the claim"));
+			await storage.drain();
+			expect((await db.row(file))?.content).toBe(transcript(ID, "after the claim"));
+			again?.();
+		}, 30_000);
+
 		for (const stale of [false, true]) {
 			it(`refuses an acquire behind a holder stalled inside a write (its lease ${stale ? "stale" : "fresh"}) once the wait ends, never later and never as held`, async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
@@ -1398,7 +1529,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 60_000);
 
-		it("refuses a write whose fence waits past its lock bound on the lease row, and counts the claim lost", async () => {
+		it("writes once a lock of its own lease row held 1 s goes, within its fence's bound, its claim kept", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -1406,6 +1537,45 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await storage.writeText(file, transcript(ID, "before"));
 			await storage.drain();
 			const unlock = await db.lockLeaseRow(ID);
+			let unlockedAt = Number.POSITIVE_INFINITY;
+			const unlocking = Bun.sleep(1000).then(() => {
+				unlockedAt = performance.now();
+				return unlock();
+			});
+			let outcome: unknown;
+			let answeredAt = 0;
+			try {
+				outcome = await Promise.race([
+					storage.writeText(file, transcript(ID, "while the row is locked")).then(
+						() => "written",
+						(err: unknown) => err,
+					),
+					Bun.sleep(10_000).then(() => "still waiting"),
+				]);
+				answeredAt = performance.now();
+			} finally {
+				await unlocking;
+			}
+			expect({
+				outcome,
+				afterTheUnlock: answeredAt >= unlockedAt,
+				lost: storage.sessionClaimLost?.(ID),
+			}).toEqual({ outcome: "written", afterTheUnlock: true, lost: false });
+			await storage.drain();
+			expect((await db.row(file))?.content).toBe(transcript(ID, "while the row is locked"));
+			release?.();
+		}, 30_000);
+
+		it("fails a write whose fence waits past its bound behind a 3 s lock of its own lease row with the lock timeout, writing nothing, its claim kept and the row still its own", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			const holders = (await db.leases(ID)).map(lease => lease.holder);
+			const unlock = await db.lockLeaseRow(ID);
+			const unlocking = Bun.sleep(3000).then(unlock);
 			let outcome: unknown;
 			let elapsedMs = 0;
 			try {
@@ -1419,15 +1589,155 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				]);
 				elapsedMs = performance.now() - started;
 			} finally {
+				await unlocking;
+			}
+			const errno = outcome instanceof Error && "errno" in outcome ? outcome.errno : undefined;
+			expect({
+				refused: outcome instanceof SessionLeaseLostError,
+				lockTimeout: ["55P03", 1205, 3572].includes(errno as string | number),
+				atItsBound: elapsedMs >= 1900 && elapsedMs < LOCK_SLACK_MS,
+				lost: storage.sessionClaimLost?.(ID),
+			}).toEqual({ refused: false, lockTimeout: true, atItsBound: true, lost: false });
+			await storage.drain().catch(() => undefined);
+			expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
+			expect((await db.leases(ID)).map(lease => lease.holder)).toEqual(holders);
+			release?.();
+		}, 30_000);
+
+		it.skipIf(adapter !== "postgres")(
+			"fails a write whose fence waits past its bound while its own heartbeat holds the lease row 5 s with the lock timeout, writing nothing, its claim kept and the row still its own",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const stall = stallingHeartbeat(db.leaseTable, 5000);
+				const storage = await db.open({ lease: { expiryMs: 20_000, heartbeatMs: 1000 }, wrap: stall.wrap });
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const holders = (await db.leases(ID)).map(lease => lease.holder);
+				stall.arm();
+				await stall.sent();
+				const started = performance.now();
+				const outcome = await storage.writeText(file, transcript(ID, "behind the heartbeat")).then(
+					() => "written",
+					(err: unknown) => err,
+				);
+				const elapsedMs = performance.now() - started;
+				const heartbeat = await stall.answered();
+				const errno = outcome instanceof Error && "errno" in outcome ? outcome.errno : undefined;
+				expect({
+					refused: outcome instanceof SessionLeaseLostError,
+					lockTimeout: errno === "55P03",
+					atItsBound: elapsedMs >= 1900 && elapsedMs < LOCK_SLACK_MS,
+					lost: storage.sessionClaimLost?.(ID),
+					heartbeatAnswered: heartbeat.error === undefined,
+					heartbeatHeldTheRow: heartbeat.ms >= 4500,
+				}).toEqual({
+					refused: false,
+					lockTimeout: true,
+					atItsBound: true,
+					lost: false,
+					heartbeatAnswered: true,
+					heartbeatHeldTheRow: true,
+				});
+				await storage.drain().catch(() => undefined);
+				expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
+				expect((await db.leases(ID)).map(lease => lease.holder)).toEqual(holders);
+				release?.();
+			},
+			30_000,
+		);
+
+		for (const stale of [false, true]) {
+			it(`refuses a write whose fence waits past its bound while another holder takes its lease row over (its heartbeat ${stale ? "stale" : "fresh"}), and counts the claim lost`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				let gate: GatedClient | undefined;
+				const probe = new RegExp(
+					`^SELECT host, pid, CASE WHEN .* FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = `,
+				);
+				const storage = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = pausingBefore(client, probe);
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the store's client was not gated");
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const placeholder = (index: number): string => (adapter === "postgres" ? `$${index}` : "?");
+				const taker = new SQL(db.dsn, { max: 1 });
+				const taken = Promise.withResolvers<void>();
+				const commit = Promise.withResolvers<void>();
+				const taking = taker.begin(async transaction => {
+					await transaction.unsafe(
+						`UPDATE ${db.leaseTable} SET holder = ${placeholder(1)}, heartbeat_at = ${DB_NOW[adapter]} - ${placeholder(2)} WHERE session_id = ${placeholder(3)}`,
+						["f".repeat(32), stale ? STILL.expiryMs + 60_000 : 0, ID],
+					);
+					taken.resolve();
+					await commit.promise;
+				});
+				taking.catch((err: unknown) => taken.reject(err));
+				let outcome: unknown;
+				try {
+					await taken.promise;
+					gate.close();
+					const written = storage.writeText(file, transcript(ID, "during the takeover")).then(
+						() => "written",
+						(err: unknown) => err,
+					);
+					await Promise.race([gate.paused(), written]);
+					commit.resolve();
+					await taking;
+					gate.open();
+					outcome = await written;
+				} finally {
+					commit.resolve();
+					gate.open();
+					await taking.catch(() => undefined);
+					await taker.close();
+				}
+				expect({
+					refused: outcome instanceof SessionLeaseLostError,
+					lost: storage.sessionClaimLost?.(ID),
+				}).toEqual({ refused: true, lost: true });
+				expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
+				release?.();
+			}, 30_000);
+		}
+
+		it("refuses at its bound a write of a store that holds no claim on the session, whose fence waits behind another transaction's lock", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			const holder = await db.open({ lease: STILL });
+			const release = await holder.acquireSessionClaim?.(ID, file);
+			await holder.writeText(file, transcript(ID, "the holder's"));
+			await holder.drain();
+			await db.ageLease(ID, STILL.expiryMs + 60_000);
+			const writer = await db.open({ lease: STILL });
+			const unlock = await lockFencedSession(db, ID);
+			let outcome: unknown;
+			let elapsedMs = 0;
+			try {
+				const started = performance.now();
+				outcome = await Promise.race([
+					writer.writeText(file, transcript(ID, "a write without a claim")).then(
+						() => "written",
+						(err: unknown) => err,
+					),
+					Bun.sleep(10_000).then(() => "still waiting"),
+				]);
+				elapsedMs = performance.now() - started;
+			} finally {
 				await unlock();
 			}
 			expect({
 				refused: outcome instanceof SessionLeaseLostError,
-				withinBound: elapsedMs < LOCK_SLACK_MS,
-				lost: storage.sessionClaimLost?.(ID),
-			}).toEqual({ refused: true, withinBound: true, lost: true });
-			await storage.drain().catch(() => undefined);
-			expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
+				atItsBound: elapsedMs >= 1900 && elapsedMs < LOCK_SLACK_MS,
+			}).toEqual({ refused: true, atItsBound: true });
+			expect((await db.row(file))?.content).toBe(transcript(ID, "the holder's"));
 			release?.();
 		}, 30_000);
 

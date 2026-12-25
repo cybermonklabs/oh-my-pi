@@ -228,11 +228,14 @@ describe.skipIf(!URL_ENV)("PostgreSQL appends: answers and stored bytes", () => 
 				// A fence that waits past its 2 s bound (55P03) on a new writer.
 				const writer = rig.storage.openWriter(rig.file);
 				unlock = await db.lockLeaseRow(ID);
+				let timedOut: unknown;
 				try {
-					await rejection(writer.append(entry(2)));
+					timedOut = await rejection(writer.append(entry(2)));
 				} finally {
 					await unlock();
 				}
+				expect(timedOut).toMatchObject({ errno: "55P03" });
+				expect(rig.storage.sessionClaimLost?.(ID)).toBe(false);
 				await writer.close().catch(() => undefined);
 				const [afterTimeout] = (await rig.client.unsafe(
 					"SELECT pg_backend_pid() AS pid, current_setting('lock_timeout') AS lock_timeout, " +
