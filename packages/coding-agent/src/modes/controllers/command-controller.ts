@@ -672,6 +672,9 @@ export class CommandController {
 				return;
 			}
 		}
+		// The startup badge sync starts the scan of a resumed session's persisted subagents without waiting for it; a
+		// collab guest's session is the host's replica, which the host scans.
+		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
 		const stats = this.ctx.session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
@@ -1038,6 +1041,8 @@ export class CommandController {
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+		// As in handleSessionCommand: the credits count a resumed session's persisted subagents once scanned.
+		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as { fetchUsageReports?: () => Promise<UsageReport[] | null> };

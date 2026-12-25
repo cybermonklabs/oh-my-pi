@@ -22,6 +22,7 @@ describe("/usage with Z.AI credit quotas", () => {
 				model: undefined,
 				settings: Settings.isolated(),
 				getSessionStats: () => ({}),
+				hydratePersistedSubagents: async () => {},
 				fetchUsageReports: async () => [report!],
 			},
 		} as never);

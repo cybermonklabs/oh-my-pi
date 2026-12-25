@@ -19753,6 +19753,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				{ trigger: options?.trigger ?? "fork", copyArtifacts: true, requireIdleFor },
 			);
 		}
+		// The fork's baseline holds the tree's spend so far, which counts a resumed session's persisted subagents only
+		// once they are scanned. A subagent session's own scan would take its children from the main tree.
+		if (this.#isMainSession()) await this.hydratePersistedSubagents();
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		const previousSessionFile = this.sessionFile;
 		const previousSessionId = this.sessionManager.getSessionId();
@@ -22542,6 +22545,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		// The new session copies the path from its root: the entries before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
+		// The copy's baseline holds the tree's spend so far, which counts a resumed session's persisted subagents only
+		// once they are scanned. A subagent session's own scan would take its children from the main tree.
+		if (options.copyArtifacts && this.#isMainSession()) await this.hydratePersistedSubagents();
 		const previousSessionFile = this.sessionFile;
 		const previousSessionId = this.sessionManager.getSessionId();
 		const requireIdleFor = options.requireIdleFor;

@@ -167,6 +167,9 @@ function renderUsageReports(
  * session-manager tallies.
  */
 export async function buildUsageReportText(runtime: SlashCommandRuntime): Promise<string> {
+	// A resumed session's persisted subagents count toward its credits only once scanned: ACP, RPC and print reach
+	// this before any scan of theirs.
+	await runtime.session.hydratePersistedSubagents();
 	const sessionAiuLines = formatSessionAiuLines(runtime.session.getSessionStats().aiu);
 	const provider = runtime.session as SlashCommandRuntime["session"] & {
 		fetchUsageReports?: () => Promise<UsageReport[] | null>;

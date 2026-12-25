@@ -13,6 +13,7 @@ const reportText = (reports: UsageReport[], extra: object = {}) =>
 			settings: Settings.isolated(),
 			fetchUsageReports: async () => reports,
 			getSessionStats: () => ({}),
+			hydratePersistedSubagents: async () => {},
 			...extra,
 		},
 	} as never);
