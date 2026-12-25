@@ -2,6 +2,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
 import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
+import { LspSession, lspSessionOwners } from "./lsp/session";
+import { cancelDeferredDiagnostics, disposeDeferredDiagnostics } from "./lsp/deferred-diagnostics";
 import { cfgDisasmBackend } from "./disasm/active";
 import { createDsmPrelude, releaseDsmReferences } from "./disasm/prelude-definition";
 import {
@@ -594,7 +596,7 @@ type McpNotificationEntry = {
 };
 
 type LateDiagnosticsDetails = {
-	files: Array<{ path: string; summary: string; errored: boolean; messages: string[] }>;
+	files: Omit<DeferredDiagnosticsEntry, "isStale">[];
 };
 
 function buildLateDiagnosticsBatchMessage(
@@ -606,15 +608,10 @@ function buildLateDiagnosticsBatchMessage(
 		summary: entry.summary,
 		messages: entry.messages,
 		errored: entry.errored,
+		incomplete: entry.incomplete,
+		unreported: entry.unreported,
 	}));
-	const details: LateDiagnosticsDetails = {
-		files: files.map(file => ({
-			path: file.path,
-			summary: file.summary,
-			errored: file.errored,
-			messages: file.messages,
-		})),
-	};
+	const details: LateDiagnosticsDetails = { files };
 	return {
 		role: "custom",
 		customType: LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
@@ -3249,6 +3246,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	};
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 
+	const lspSession = new LspSession();
 	try {
 		// Tools are built and run for the route that serves the run (the edit variant, hashline display), not for
 		// the requested model that route stands in for.
@@ -3419,6 +3417,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			emitBeforeSubagentSpawn: (event, signal) =>
 				session?.extensionRunner?.emitBeforeSubagentSpawn(event, signal) ?? Promise.resolve(undefined),
 			queueDeferredDiagnostics: entry => session?.yieldQueue.enqueue(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, entry),
+			lspSession,
 			openAsyncNotify: job => session?.openAsyncNotify(job) ?? (() => {}),
 			queueServiceNotify: entry => session?.queueServiceNotify(entry),
 			queueLaunchCompletion: notification =>
@@ -6735,6 +6734,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			names: () => {
 				if (!advisorAvailableToolNames) {
 					const probeSession = createAdvisorToolSession();
+					// This metadata-only session has no owner to release tool registrations.
+					probeSession.registerSessionChangeCallback = undefined;
 					advisorAvailableToolNames = advisorBuiltinNames.filter(name => buildAdvisorTool(name, probeSession));
 				}
 				return advisorAvailableToolNames;
@@ -7025,6 +7026,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
+		lspSessionOwners.set(session, lspSession);
+		session.addDisposer(() => {
+			disposeDeferredDiagnostics(toolSession);
+			lspSession.abort();
+		});
+		session.registerSessionChangeCallback(() => {
+			cancelDeferredDiagnostics(toolSession);
+			lspSession.cancel();
+		});
 		session.captureInitialToolSignature();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
@@ -7597,6 +7607,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					} catch (error) {
 						logger.warn("Session dispose: beginDispose failed", { error: String(error) });
 					}
+					await lspSession.dispose();
 					// Hand the process snapshots back before the teardown below disconnects this session's own MCP
 					// manager (`AgentSession.dispose`): a caller that names no session must not reach it in between.
 					processSnapshots?.release();
@@ -8130,6 +8141,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// A failed start hands the process snapshots back before its teardown disconnects its own MCP manager.
 		processSnapshots?.release();
 		try {
+			await lspSession.dispose();
 			if (hasSession) {
 				// A failed start ends the session, not the process ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
 				await session.dispose({ ownedJobsEnd: "stop" });
