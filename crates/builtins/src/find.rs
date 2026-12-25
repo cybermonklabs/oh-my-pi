@@ -4061,7 +4061,7 @@ pub mod matchers {
 					continue;
 				};
 				let stored = match file.set_times(fs::FileTimes::new().set_modified(time)) {
-					Ok(()) if file.metadata().unwrap().modified().ok() == Some(time) => true,
+					Ok(()) if file.metadata().unwrap().modified().unwrap() == time => true,
 					Ok(()) => {
 						eprintln!("year {year}: filesystem lost mtime; checking formatting helper");
 						false

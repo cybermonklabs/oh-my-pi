@@ -1097,7 +1097,7 @@ mod tests {
 				if let Err(error) = file.set_times(fs::FileTimes::new().set_modified(time)) {
 					eprintln!("year {year}: File::set_times failed ({error}); checking supplied SystemTime");
 					stored = false;
-				} else if file.metadata().unwrap().modified().ok() != Some(time) {
+				} else if file.metadata().unwrap().modified().unwrap() != time {
 					eprintln!("year {year}: filesystem lost mtime; checking supplied SystemTime");
 					stored = false;
 				}
