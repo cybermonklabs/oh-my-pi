@@ -133,6 +133,13 @@ export interface PersistedScanOptions {
 	suppressed?: Map<string, string>;
 	/** Observe refs already registered from a different root whose transcript is also present in this root. */
 	onCopiedRef?: (ref: AgentRef) => void;
+	/**
+	 * The header's session id the scanned file will hold, for a session whose file is not stored yet (a move that
+	 * copied its artifacts before its first write): the scan reads it from the file otherwise.
+	 */
+	rootSessionId?: string;
+	/** The Vibe children the scanned file's entries claim, for the same session (see {@link rootSessionId}). */
+	vibeChildIds?: ReadonlySet<string>;
 }
 
 /**
