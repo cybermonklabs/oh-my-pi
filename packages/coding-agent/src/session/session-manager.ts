@@ -78,6 +78,7 @@ import {
 	coldBoundary,
 	coldCutPathIndex,
 	coldKindOf,
+	type ReadCompactions,
 	readCompactions,
 	streamedKeptStart,
 } from "./cold-entry-policy";
@@ -858,6 +859,20 @@ export class SessionEntryIndex {
 	// change or rebuild starts a fresh array (the old one is never mutated).
 	#generation = 0;
 	#branchCache: { leaf: string | null | undefined; generation: number; branch: SessionEntry[] } | undefined;
+	/**
+	 * The branch view from a cut on ({@link branchViewFrom}), and what it was taken at: the branch view, the cut's start
+	 * on it, the compactions the cut comes from and the entries' body revision. An insert that extends the branch memo
+	 * extends this view in the same step; it is dropped with the branch memo.
+	 */
+	#fromCut:
+		| {
+				branch: readonly SessionEntry[];
+				start: number;
+				compactions: ReadCompactions["distinct"];
+				revision: number;
+				view: SessionEntry[];
+		  }
+		| undefined;
 
 	/** Empty the index, its fence too. */
 	clear(): void {
@@ -870,6 +885,7 @@ export class SessionEntryIndex {
 		this.#fence = undefined;
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#fromCut = undefined;
 	}
 
 	/**
@@ -892,6 +908,7 @@ export class SessionEntryIndex {
 		this.#fence = fence;
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#fromCut = undefined;
 	}
 
 	/** The fence path walks meet, while the session is read from a compaction's cut on. */
@@ -926,10 +943,13 @@ export class SessionEntryIndex {
 			entry.parentId !== null
 		) {
 			cache.branch.push(entry);
+			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
+			if (this.#fromCut?.branch === cache.branch) this.#fromCut.view.push(entry);
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
 		} else {
 			this.#branchCache = undefined;
+			this.#fromCut = undefined;
 		}
 
 		const bucket = this.#children.get(entry.parentId);
@@ -973,6 +993,7 @@ export class SessionEntryIndex {
 		this.#leaf = id;
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#fromCut = undefined;
 	}
 
 	/**
@@ -982,6 +1003,7 @@ export class SessionEntryIndex {
 	 */
 	detachBranchView(): void {
 		this.#branchCache = undefined;
+		this.#fromCut = undefined;
 	}
 
 	childrenOf(parentId: string): SessionEntry[] {
@@ -1020,6 +1042,30 @@ export class SessionEntryIndex {
 		const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
 		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
 		return branch;
+	}
+
+	/**
+	 * `branchView(false)` from `start`, the cut `compactions` give on it, to the leaf. The same array while the branch
+	 * view, `start`, `compactions` and `revision` (the entries' body revision) hold; an insert that extends the branch
+	 * view grows it at its end in the same step, so a holder sees what a holder of `branchView()` sees. A change of any
+	 * of them gives a new array, and an array handed out changes only by that growth. Read-only for callers, as
+	 * `branchView()`'s.
+	 */
+	branchViewFrom(start: number, compactions: ReadCompactions, revision: number): readonly SessionEntry[] {
+		const branch = this.branchView(false);
+		const memo = this.#fromCut;
+		if (
+			memo?.branch === branch &&
+			memo.start === start &&
+			memo.revision === revision &&
+			memo.compactions.length === compactions.distinct.length &&
+			memo.compactions.every((compaction, index) => compaction === compactions.distinct[index])
+		) {
+			return memo.view;
+		}
+		const view = branch.slice(start);
+		this.#fromCut = { branch, start, compactions: compactions.distinct, revision, view };
+		return view;
 	}
 
 	#walk(leaf: string | null): SessionEntry[] {
@@ -11192,11 +11238,17 @@ export class SessionManager {
 	 * than the one the context starts from), so a reader of the recent turns
 	 * reads no older body.
 	 * The whole branch when the context uses no compaction.
+	 * The array is the manager's memo, as `getBranchView()`'s is: never mutate it, and copy it to keep what it holds
+	 * across an await. It stays the same array while the branch view, the cut, the compactions the cut comes from and
+	 * the body revision hold, and an entry that extends the leaf is pushed onto it in the same step as onto the branch
+	 * view. Once any of them changes, a call returns a new array; the one handed out grows only with the branch view it
+	 * was taken from, until a call replaces it or that view is dropped.
 	 */
-	getBranchFromCut(): SessionEntry[] {
+	getBranchFromCut(): readonly SessionEntry[] {
 		if (this.#history) this.readReducer(modelContextReducer, { model: this.#coldCutModel });
 		const branch = this.#index.branchView(false);
-		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel)));
+		const compactions = readCompactions(branch, this.#coldCutModel);
+		return this.#index.branchViewFrom(coldCutPathIndex(branch, compactions), compactions, this.#bodyRevision);
 	}
 
 	/**

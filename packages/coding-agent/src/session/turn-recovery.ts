@@ -723,16 +723,21 @@ function endsOnTurn(last: LastMessage | undefined, entryId: string | undefined, 
  * what `holds` looks for: the search then stops inside it. The turn running now is usually written after that cut, but
  * a compaction appended while it runs can put its cut past the turn's entries. When the newest part does not hold the
  * entry, the history is read first and the whole branch is searched: each caller awaits this before the turn goes on.
+ *
+ * It is a copy of the branch as it stood at the call, to the leaf of that moment. The manager's views grow when an
+ * entry is appended, and the caller searches only after its await, so an entry appended meanwhile (a later reply equal
+ * to the one the recovery looks for) must not be in what it searches.
  */
 async function storedBranchFor(
 	sessionManager: SessionManager,
 	holds: (newest: readonly SessionEntry[]) => boolean,
 ): Promise<readonly SessionEntry[]> {
-	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView();
+	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView().slice();
 	const newest = sessionManager.getBranchFromCut();
-	if (holds(newest)) return newest;
+	if (holds(newest)) return newest.slice();
+	const leafId = sessionManager.getLeafId();
 	await sessionManager.loadHistory();
-	return sessionManager.getBranchView();
+	return leafId === null ? [] : sessionManager.getBranch(leafId);
 }
 
 /** How a retry saga's pending error entries are annotated when it closes. */

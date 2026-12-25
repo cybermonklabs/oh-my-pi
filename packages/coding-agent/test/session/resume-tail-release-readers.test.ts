@@ -1232,6 +1232,124 @@ describe("release readers after a partial resume", () => {
 		expect(full.stored).toContain("accepted-terminal-empty-stop");
 	}, 120_000);
 
+	/**
+	 * Where a reply equal to the accepted empty one lands, after a request of its own, while
+	 * `#discardAcceptedTerminalEmptyStop` waits on the stored branch it searches (`storedBranchFor`): in the wait on the
+	 * branch from the cut, also with another reader reading that branch again before the recovery goes on; in the wait on
+	 * the branch view of a session read whole; and as the history load resolves that a compaction past the reply needs.
+	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about.
+	 */
+	const EMPTY_STOP_INTERLEAVINGS = {
+		"from the cut": { storage: "partial", hook: "getBranchFromCut", rereads: false },
+		"from the cut, read again by another reader": { storage: "partial", hook: "getBranchFromCut", rereads: true },
+		"of a session read whole": { storage: "full", hook: "getBranchView", rereads: false },
+		"after the history load a compaction past the reply needs": {
+			storage: "partial",
+			hook: "loadHistory",
+			rereads: false,
+		},
+	} as const;
+	for (const [where, interleaving] of Object.entries(EMPTY_STOP_INTERLEAVINGS)) {
+		it(`discards the accepted empty stop it was asked about when an equal reply lands as it reads the branch ${where}`, async () => {
+			using dir = TempDir.createSync("@omp-resume-release-empty-stop-interleaved-");
+			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+			const reset = deterministic(REOPEN_IDS);
+			try {
+				const storage = interleaving.storage === "full" ? new FullReadStorage() : new FileSessionStorage();
+				const opened = await openAgentSession(f.file, f.dir, storage, retryOn(), () => sse(EMPTY_STOP_FRAMES));
+				try {
+					expect(opened.path).toBe(interleaving.storage);
+					const { manager, session } = opened;
+					const readCut = manager.getBranchFromCut.bind(manager);
+					let originalId: string | undefined;
+					let laterId: string | undefined;
+					// Called from the recovery's own read of the stored branch, before it awaits.
+					const fromRecovery = () => {
+						const stack = new Error().stack ?? "";
+						return (
+							originalId === undefined &&
+							stack.includes("storedBranchFor") &&
+							stack.includes("discardAcceptedTerminalEmptyStop")
+						);
+					};
+					// Before the recovery goes on, a request and a reply equal to the empty one land on the branch.
+					const landLaterReply = (branch: readonly SessionEntry[]) => {
+						const original = branch.findLast(
+							entry => entry.type === "message" && entry.message.role === "assistant",
+						);
+						if (original?.type !== "message" || original.message.role !== "assistant") {
+							throw new Error("Expected the accepted empty reply on the branch the recovery reads");
+						}
+						expect(original.message.content).toEqual([]);
+						originalId = original.id;
+						const reply = { ...original.message };
+						queueMicrotask(() => {
+							manager.appendMessage(user("a request written while the recovery waits"));
+							laterId = manager.appendMessage(reply);
+							if (interleaving.rereads) readCut();
+						});
+					};
+					let unsubscribe = () => {};
+					if (interleaving.hook === "loadHistory") {
+						// A compaction at the turn's end puts the cut past the reply, so the recovery loads the history first.
+						let compacted = false;
+						unsubscribe = session.subscribe(event => {
+							if (event.type !== "turn_end" || compacted) return;
+							compacted = true;
+							appendPublicCompaction({ at: "turn_end", keptFrom: "custom", rebuild: false }, session, manager);
+						});
+						const load = manager.loadHistory.bind(manager);
+						vi.spyOn(manager, "loadHistory").mockImplementation(async (...args) => {
+							const asked = fromRecovery();
+							await load(...args);
+							if (asked) landLaterReply(manager.getBranchView());
+						});
+					} else if (interleaving.hook === "getBranchView") {
+						const read = manager.getBranchView.bind(manager);
+						vi.spyOn(manager, "getBranchView").mockImplementation(() => {
+							const branch = read();
+							if (fromRecovery()) landLaterReply(branch);
+							return branch;
+						});
+					} else {
+						vi.spyOn(manager, "getBranchFromCut").mockImplementation(() => {
+							const branch = readCut();
+							if (fromRecovery()) landLaterReply(branch);
+							return branch;
+						});
+					}
+					try {
+						await session.sendCustomMessage(
+							{ customType: "test.advisor", content: "an advisor's note", display: false, attribution: "agent" },
+							{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+						);
+						await session.waitForIdle();
+					} finally {
+						unsubscribe();
+						vi.restoreAllMocks();
+					}
+					expect(originalId).toBeDefined();
+					expect(laterId).toBeDefined();
+					expect(manager.getEntry(laterId!)).toBeDefined();
+					expect(manager.isHistoryLoaded()).toBe(
+						interleaving.storage === "full" || interleaving.hook === "loadHistory",
+					);
+					const active = manager.getLoadedBranch();
+					expect(
+						active.some(entry => entry.type === "custom" && entry.customType === "accepted-terminal-empty-stop"),
+					).toBe(true);
+					// The empty reply the recovery was asked about left the branch, with the request and reply after it.
+					expect(active.some(entry => entry.id === originalId)).toBe(false);
+					expect(active.some(entry => entry.id === laterId)).toBe(false);
+				} finally {
+					await opened.close();
+				}
+			} finally {
+				reset();
+			}
+		}, 120_000);
+	}
+
 	// Two failed turns the live context keeps, a public compaction between them. The first lies before the cut, the
 	// second after it: the newest part holds one of the two kept turns, so the `held.every(...)` guard of
 	// `#continuedStamps` is what decides. The cases above keep one failed turn.
