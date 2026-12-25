@@ -71,7 +71,12 @@ const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 // `SET LOCAL` every session setting the store depends on, `search_path`
 // included (see sql-session-postgres-settings.ts), which the pool keeps within
 // that transaction.
-const SESSION_SQL_POOL_MAX = 2;
+/**
+ * How many server connections a deployed store's client may open. Exported so a test opens its store at the
+ * width production uses: a lease case run on a wider pool cannot see a defect that only appears at the cap
+ * (a heartbeat's wait queueing behind the pool, INFRA-9191), so it would be green for the wrong reason.
+ */
+export const SESSION_SQL_POOL_MAX = 2;
 const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = (2 * SESSION_LEASE_HEARTBEAT_MS) / 1000;
 
 /** A session-storage configuration the process refuses to start with. */

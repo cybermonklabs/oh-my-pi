@@ -814,9 +814,22 @@ interface LeaseQueries {
 	 * Refresh `@holder`'s leases of the `count` sessions `@sid0` … this store
 	 * still holds a live claim on, and no other row of its: a row whose
 	 * release gave up is left to expire. Returns their `session_id` (MySQL
-	 * reads them back with `heldBy`).
+	 * reads them back with `heldBy`). On PostgreSQL the rows are taken `FOR
+	 * UPDATE SKIP LOCKED`, as the sweep takes its own: a row another
+	 * transaction holds (a write's fence, a claim, a release, a sweep) is
+	 * left for the next beat instead of waited for, so a heartbeat never
+	 * waits on a row lock. A skipped row is not a lost lease, so the beat
+	 * reads {@link heldBy} as well, as MySQL's always has.
 	 */
 	heartbeat(count: number): Statement;
+	/**
+	 * The second update of a beat: every row of `@holder` among `@sid0` … that
+	 * the first update did not refresh and whose heartbeat is at least
+	 * {@link leaseSkipGraceMs} old. It waits for the row lock instead of
+	 * skipping it, so a row another writer keeps taking cannot age past its
+	 * expiry while every beat reports it held.
+	 */
+	heartbeatWaiting(count: number): Statement;
 	heldBy(count: number): Statement;
 	release: Statement;
 	/**
@@ -855,6 +868,36 @@ interface LeaseQueries {
 	 * `held` and `foreign` do.
 	 */
 	fenceText: ((claimed: boolean, sid: string, holder: string) => string[] | undefined) | undefined;
+	/**
+	 * PostgreSQL: the whole heartbeat as one simple query's statements, which
+	 * carry no bound value: the lock bound, {@link heartbeat} and
+	 * {@link heldBy}, with the holder and every session id written in as
+	 * string literals. The store sends them, its opening and its `COMMIT` in
+	 * one round trip (see `SqlSessionStorageBackend.#beat`), so the
+	 * transaction has no moment between two statements in which the client
+	 * could stall and the server could end it for idleness.
+	 * Each value is checked first against its form: `holder` a holder token
+	 * ({@link HOLDER_RE}) and every session id {@link LEASE_LITERAL_ID_RE},
+	 * neither of which can hold a quote, a backslash or a control character,
+	 * so the literal reads the same under every `standard_conforming_strings`
+	 * and `backslash_quote`. `undefined` when one fails: the beat binds its
+	 * values instead, in statements of their own.
+	 */
+	heartbeatText: ((holder: string, sessionIds: readonly string[]) => string[] | undefined) | undefined;
+	/**
+	 * PostgreSQL: the beat's second transaction, sent only when the first one
+	 * left a row of this store behind, as one simple query like
+	 * {@link heartbeatText}'s. It waits for those rows' locks inside the
+	 * beat's bound. The beat applies the first transaction's results before it
+	 * sends any of these, and sends one row to a transaction, so a wait that
+	 * times out costs neither the renewals already committed nor the losses
+	 * already found. It is not isolated from the rows behind it: at the
+	 * deployed pool width one wait runs at a time, so a wait that spends its
+	 * bound delays them within this beat, and the beat's budget bounds that.
+	 */
+	heartbeatWaitingText:
+		| ((holder: string, sessionIds: readonly string[], boundMs: number) => string[] | undefined)
+		| undefined;
 	/**
 	 * MySQL's and MariaDB's lease locks, by the form the store found at
 	 * start-up: the claim's `lock` of the row, the fences' `held` and
@@ -1245,11 +1288,56 @@ const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
 /** Bound fence waits on lease locks, which either a heartbeat or a takeover can hold. */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
- * The PostgreSQL heartbeat's local lock wait and idle-in-transaction bounds.
- * A heartbeat gives up promptly behind a conflicting claim, release or
- * sweep, and cannot keep a row locked if it stalls before COMMIT.
+ * The PostgreSQL heartbeat's local lock wait bound. The rows themselves are
+ * taken `FOR UPDATE SKIP LOCKED`, so no row lock is ever waited for; this
+ * bounds the relation locks a statement still takes, which a concurrent
+ * `ALTER TABLE` of the lease table can hold.
+ *
+ * It is no longer an idle-in-transaction bound. Until INFRA-9191 the
+ * heartbeat also set `idle_in_transaction_session_timeout` to this value and
+ * then needed two more client round trips, its UPDATE and its `COMMIT`, so
+ * any half second in which the process did not reach the socket let the
+ * server end the transaction (SQLSTATE 25P03). Measured on the deployed
+ * store on 2026-12-25, a store transaction's idle span between two
+ * statements had a median of 0.246 s, a 90th percentile of 1.336 s and a
+ * maximum of 9.707 s, every one of them waiting on the client. The
+ * heartbeat now sends its whole transaction in one round trip, so it has no
+ * such moment and needs no such bound.
  */
 const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
+/**
+ * How old a lease row may be for a beat to leave it to the next one when
+ * another transaction holds it, rather than wait for its lock now. The next
+ * beat is one heartbeat interval away, so a row this beat defers must still be
+ * inside its expiry then: the grace can be no larger than
+ * `expiryMs - heartbeatMs`, the age past which one more interval would carry
+ * the row past takeover. Within that ceiling it is half an interval, so a row
+ * refreshed in the last half interval is left and an older one is waited for.
+ *
+ * Without the ceiling a holder could defer a row that would expire before its
+ * next beat: a reviewer measured a 900 ms interval against a 1,000 ms expiry,
+ * where half the interval (450 ms) exceeded the 100 ms margin and a contender
+ * took a 348 ms-old claim at 1.017 s, one beat too late. Without the grace at
+ * all a holder could skip its way past its expiry entirely: four locks of
+ * 197-250 ms across four beats left `heartbeat_at` unchanged and a contender
+ * took the lease at 40.085 s. The floor of 1 keeps the threshold positive when
+ * the two timings are close.
+ */
+function leaseSkipGraceMs(expiryMs: number, heartbeatMs: number): number {
+	return Math.max(1, Math.min(Math.floor(heartbeatMs / 2), expiryMs - heartbeatMs));
+}
+/** How long all of one beat's waits may take together, so a beat cannot delay the next one. */
+function leaseWaitBudgetMs(heartbeatMs: number): number {
+	return Math.max(1, Math.floor(heartbeatMs / 2));
+}
+/**
+ * A session id the heartbeat may write into its statements as a string
+ * literal: no quote, no backslash, no control character, so the literal
+ * reads the same whatever `standard_conforming_strings` and
+ * `backslash_quote` are. Canonical session ids (`CANONICAL_SESSION_ID_RE`)
+ * all match; an id that does not is bound instead, in statements of its own.
+ */
+const LEASE_LITERAL_ID_RE = /^[\w.:@+=-]{1,512}$/;
 /** How often a refused lease lock can be tried again in a fresh transaction. */
 const NOWAIT_RETRY_MS = 50;
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
@@ -2267,6 +2355,7 @@ function buildQueries(
 	name: string,
 	leaseName: string,
 	leaseExpiryMs: number,
+	leaseHeartbeatMs: number,
 	schema?: string,
 ): DialectQueries {
 	// PostgreSQL statements name every table with its schema: the opening sets search_path to pg_catalog, pg_temp.
@@ -2891,6 +2980,7 @@ function buildQueries(
 						relation(foldIdentifier(leaseName)),
 						leaseName,
 						leaseExpiryMs,
+						leaseHeartbeatMs,
 					),
 		ids: {
 			createTable: mysql
@@ -3024,6 +3114,7 @@ function buildLeaseQueries(
 	resolvedLeases: string,
 	leaseName: string,
 	expiryMs: number,
+	heartbeatMs: number,
 ): LeaseQueries {
 	const sql = (template: string): Statement => statement(adapter, template);
 	const mysql = adapter === "mysql";
@@ -3051,6 +3142,39 @@ function buildLeaseQueries(
 	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
 	const heldFence = `${heldRow} FOR SHARE`;
+	// The heartbeat's statements, with the session ids and the holder either bound (`@sid0 …`, `@holder`) or
+	// written in as literals (see `heartbeatText`). On PostgreSQL the first update takes its rows
+	// `FOR UPDATE SKIP LOCKED`, as the sweep takes its own, so one row another transaction holds cannot keep the
+	// beat from refreshing every other lease of this store. The holder is checked again on the locked row, as the
+	// sweep checks its age again there.
+	const heartbeatUpdate = (ids: string, token: string): string =>
+		mysql
+			? `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = ${token} AND session_id IN (${ids})`
+			: `UPDATE ${leases} SET heartbeat_at = ${now} WHERE session_id IN (SELECT session_id FROM ${leases} ` +
+				`WHERE holder = ${token} AND session_id IN (${ids}) FOR UPDATE SKIP LOCKED) ` +
+				`AND holder = ${token} RETURNING session_id`;
+	// The rows the skip left behind that can no longer afford to wait for another beat: every row of this holder
+	// the first update did not just refresh (it set theirs to now) and whose heartbeat is at least
+	// {@link leaseSkipGraceMs} old. This one waits for the row lock, inside the beat's `lock_timeout`, and a wait
+	// is a statement in flight, so it leaves the transaction nothing to be idle in. A row the first pass cannot
+	// take is therefore attempted here rather than deferred for ever; under saturation it can still be skipped
+	// past its expiry (traced at 33.840 s over 29 contended rows and taken at 32.119 s over 31), which is the
+	// capacity limit the beat's order cannot remove. The beat applies the first pass's results before it sends any of these,
+	// and sends one row to a transaction under a shared budget, so a wait that times out commits nothing of
+	// another row and loses nothing already found; the rows behind it in that beat's queue wait for a later
+	// beat, since at the deployed pool width one wait runs at a time.
+	// As `stale()` does, this carries an explicit future arm: without it a row dated past the clock would read
+	// as fresher than the grace and be deferred for ever, where every other age test in the protocol treats it
+	// as stale. Pass 1 repairs such a row whenever it is not blocked on it; this closes the contended case.
+	const staleEnoughToWaitFor =
+		`(heartbeat_at <= ${now} - ${leaseSkipGraceMs(expiryMs, heartbeatMs)} ` +
+		`OR heartbeat_at > ${now} + ${Math.trunc(expiryMs)})`;
+	const heartbeatWaitingUpdate = (ids: string, token: string): string =>
+		`UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = ${token} AND session_id IN (${ids}) ` +
+		`AND ${staleEnoughToWaitFor} ` +
+		(mysql ? "" : " RETURNING session_id");
+	const heldByRows = (ids: string, token: string): string =>
+		`SELECT session_id FROM ${leases} WHERE holder = ${token} AND session_id IN (${ids})`;
 	// The sweep's marker is due once its heartbeat is over one sweep interval old, or that far ahead of the clock.
 	const sweepDue = (column: string) =>
 		`(${column} < ${now} - ${LEASE_SWEEP_INTERVAL_MS} OR ${column} > ${now} + ${LEASE_SWEEP_INTERVAL_MS})`;
@@ -3090,13 +3214,9 @@ function buildLeaseQueries(
 			`UPDATE ${leases} SET acquired_at = CASE WHEN holder = @holder THEN acquired_at ELSE ${now} END, ` +
 				`holder = @holder, host = @host, pid = @pid, heartbeat_at = ${now} WHERE session_id = @sid`,
 		),
-		heartbeat: count =>
-			sql(
-				`UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = @holder AND session_id IN (${sessions(count)})` +
-					(mysql ? "" : " RETURNING session_id"),
-			),
-		heldBy: count =>
-			sql(`SELECT session_id FROM ${leases} WHERE holder = @holder AND session_id IN (${sessions(count)})`),
+		heartbeat: count => sql(heartbeatUpdate(sessions(count), "@holder")),
+		heartbeatWaiting: count => sql(heartbeatWaitingUpdate(sessions(count), "@holder")),
+		heldBy: count => sql(heldByRows(sessions(count), "@holder")),
 		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
 		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
@@ -3109,6 +3229,29 @@ function buildLeaseQueries(
 					const literal = (template: string): string =>
 						template.replaceAll("@sid", `'${sid}'`).replaceAll("@holder", `'${holder}'`);
 					return claimed ? [literal(heldFence)] : [literal(sharedLock), literal(foreignRow)];
+				},
+		heartbeatText: mysql
+			? undefined
+			: (holder, sessionIds) => {
+					if (!HOLDER_RE.test(holder) || sessionIds.length === 0) return undefined;
+					if (!sessionIds.every(sid => LEASE_LITERAL_ID_RE.test(sid))) return undefined;
+					const ids = sessionIds.map(sid => `'${sid}'`).join(", ");
+					const token = `'${holder}'`;
+					return [
+						`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`,
+						heartbeatUpdate(ids, token),
+						heldByRows(ids, token),
+					];
+				},
+		heartbeatWaitingText: mysql
+			? undefined
+			: (holder, sessionIds, boundMs) => {
+					if (!HOLDER_RE.test(holder) || sessionIds.length === 0) return undefined;
+					if (!sessionIds.every(sid => LEASE_LITERAL_ID_RE.test(sid))) return undefined;
+					if (!Number.isSafeInteger(boundMs) || boundMs < 1) return undefined;
+					const ids = sessionIds.map(sid => `'${sid}'`).join(", ");
+					const token = `'${holder}'`;
+					return [`SET LOCAL lock_timeout = ${boundMs}`, heartbeatWaitingUpdate(ids, token)];
 				},
 		// MySQL 8 and MariaDB refuse a NOWAIT locking read at once instead of waiting; the store retries it within its
 		// bound. MySQL 8 spells the share lock FOR SHARE NOWAIT, MariaDB LOCK IN SHARE MODE NOWAIT.
@@ -3883,6 +4026,15 @@ interface LeaseClaim {
 	 * its writes wait for the next answered heartbeat.
 	 */
 	validUntil: number;
+	/**
+	 * How many beats in a row left this row in the waiting queue without
+	 * reaching it, because the beat's budget ran out first. A beat waits for
+	 * the rows the first pass left behind most-starved first, so a row the
+	 * budget never reaches cannot be held out for ever by rows that do get
+	 * their turn: this is an order, not an extra wait, so it costs no time.
+	 * Reset to 0 when the row gets a wait of its own or a pass refreshes it.
+	 */
+	waitStarved: number;
 	/** How long the claim may wait or retry behind another transaction (see {@link LEASE_CLAIM_LOCK_BOUND_MS}). */
 	readonly lockBoundMs: number;
 	/** A SQLite claim's OS lock, shared with every store of this process on that database file. */
@@ -4079,7 +4231,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#expiryMs = lease.expiryMs;
 		this.#heartbeatMs = lease.heartbeatMs;
 		this.#schema = this.#adapter === "postgres" ? PG_SCHEMA : undefined;
-		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, this.#schema);
+		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, lease.heartbeatMs, this.#schema);
 		this.#createTable = options.createTable !== false;
 		this.#maxRowBlobBytes = options.maxBlobBytes ?? MAX_BLOB_BYTES;
 		this.#pgStatementBytes = options.pgAppendStatementBytes ?? PG_APPEND_STATEMENT_BYTES;
@@ -4248,6 +4400,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				attempt: undefined,
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
+				waitStarved: 0,
 				lockBoundMs: Math.max(1, Math.ceil(lockBoundMs)),
 				lock,
 				after: this.#releases.get(leaseId),
@@ -4732,24 +4885,56 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Refresh the lease rows of every claim this store still holds, in one
-	 * statement, and no other row of its: a row whose release gave up (see
-	 * {@link release}) is left to expire instead of staying held while the
-	 * store lives. On PostgreSQL a heartbeat is a write of {@link #postgres}
-	 * from its first try, so the read-only check refuses it as it refuses every
-	 * write; then one message sets its lock and idle-in-transaction bounds with
-	 * `SET LOCAL` (see {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}), so no
-	 * session setting crosses a transaction-mode pool, and the update binds
-	 * the holder token and the session ids. Its row locks can last through the
-	 * runner's COMMIT round trip and conflict with a held fence's
-	 * `FOR SHARE`. A heartbeat the server ended for idleness (SQLSTATE 25P03,
-	 * the client stalled between its statements) runs once more within the
-	 * same beat, on a new connection, from its opening (see {@link #postgres});
-	 * its claims' validity still counts from the first attempt's send. A
-	 * heartbeat whose transaction or COMMIT answer is lost otherwise (the
-	 * runner closed its connection) is a failed beat: it leaves every claim
-	 * as it is until another database answer proves it held or lost, and the
-	 * next beat runs on a new connection.
+	 * Refresh the lease rows of every claim this store still holds, and no
+	 * other row of its: a row whose release gave up (see {@link release}) is
+	 * left to expire instead of staying held while the store lives.
+	 *
+	 * On PostgreSQL the whole transaction is one round trip: the write
+	 * opening, the read-only check, the lock bound, the update and the read
+	 * of the rows this store still holds, then `COMMIT`, in one simple query
+	 * (see {@link #postgres} with no `work`). A heartbeat is a write from its
+	 * first try, so the read-only check refuses it as it refuses every write,
+	 * and the opening's `SET LOCAL` keeps a transaction-mode pool's session
+	 * settings off it. Because the transaction has no moment between two
+	 * statements, a process that stalls cannot leave it idle, and the server
+	 * cannot end it for idleness (SQLSTATE 25P03): that is what this beat
+	 * used to die of, with its own
+	 * {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS} bound against a client
+	 * that was measured idle inside a transaction for as long as 9.707 s
+	 * (INFRA-9191). It also holds the lease rows' locks for no longer than
+	 * the server needs, so a write's fence waits no longer either.
+	 *
+	 * The first update takes its rows `FOR UPDATE SKIP LOCKED`: a row another
+	 * transaction holds (a write's fence under `FOR SHARE`, a claim, a
+	 * release, a sweep) does not keep the beat from refreshing every other
+	 * lease this store holds, which one blocking update did. The second
+	 * beat then sends a second transaction of its own, and only when the
+	 * first left a row behind, which waits inside the beat's `lock_timeout`
+	 * for each such row that is at least {@link leaseSkipGraceMs} old: a
+	 * skipped row is this store's, but being this store's is not being
+	 * fresh, and a holder must not be able to skip its way past its own
+	 * expiry. A wait is a statement in flight, so it leaves that transaction
+	 * nothing to be idle in; a wait that times out costs only the rows it was
+	 * for, since the first transaction's renewals are already committed, and
+	 * the next beat waits again.
+	 *
+	 * The read beside the updates, not their rows, says which claims are
+	 * still held: only a claim the database no longer holds for this store is
+	 * lost, and only a row an update refreshed carries its claim's validity
+	 * forward. MySQL has read liveness that way all along, so the two dialects
+	 * agree on which claims are lost. They do not agree on contention, and
+	 * cannot: MySQL has no `SKIP LOCKED` here and no second pass, so one
+	 * contended row makes its whole beat wait for InnoDB's own lock timeout
+	 * and then advances every held row together. That divergence is the
+	 * engines', not this store's.
+	 *
+	 * A beat whose transaction fails is a failed beat: it leaves every claim
+	 * as it is until another database answer proves it held or lost, and says
+	 * what it left. A transaction the server ended for idleness before it
+	 * reached the server at all (a connection poisoned by another client)
+	 * runs once more on a new connection, as every store transaction does;
+	 * one whose answer is lost does not, since its `COMMIT` went with it and
+	 * whether the rows were refreshed is unknown.
 	 */
 	async #beat(): Promise<void> {
 		const lease = this.#q.lease;
@@ -4762,28 +4947,144 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		try {
 			const values: Record<string, string> = { holder: this.#holder };
 			for (const [index, claim] of live.entries()) values[`sid${index}`] = claim.sessionId;
-			let refreshed: Array<{ session_id: string }> = [];
-			if (this.#adapter === "postgres") {
-				refreshed = await this.#postgres("heartbeat", "write", async transaction => {
-					await transaction.unsafe(
-						`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}; ` +
-							`SET LOCAL idle_in_transaction_session_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`,
-					);
-					return (await run(transaction, lease.heartbeat(live.length), values)) as Array<{ session_id: string }>;
+			let refreshed: Array<{ session_id: string }>;
+			let held: Array<{ session_id: string }>;
+			const text =
+				this.#adapter === "postgres"
+					? lease.heartbeatText?.(
+							this.#holder,
+							live.map(claim => claim.sessionId),
+						)
+					: undefined;
+			if (text) {
+				const answers = await this.#postgres<readonly SqlSessionStorageResult[]>(
+					"heartbeat",
+					"write",
+					undefined,
+					text,
+				);
+				// One answer per statement of `text`: the bound, the update, the read.
+				refreshed = (answers[1] ?? []) as unknown as Array<{ session_id: string }>;
+				held = (answers[2] ?? []) as unknown as Array<{ session_id: string }>;
+			} else if (this.#adapter === "postgres") {
+				// A session id no literal may hold (see `heartbeatText`): the values are bound, in statements of
+				// their own, so this beat has a moment between them. It sets no idle bound of its own; the write
+				// opening's cap, which every other write of the store runs under, is the only one.
+				[refreshed, held] = await this.#postgres("heartbeat", "write", async transaction => {
+					await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`);
+					const updated = (await run(transaction, lease.heartbeat(live.length), values)) as Array<{
+						session_id: string;
+					}>;
+					const there = (await run(transaction, lease.heldBy(live.length), values)) as Array<{
+						session_id: string;
+					}>;
+					return [updated, there];
 				});
 			} else {
 				// Two statements on their own, in no transaction: a lock wait timeout of the update (with
 				// `innodb_rollback_on_timeout` ON or OFF) fails this heartbeat alone, and leaves no transaction
 				// for the read after it to run outside. The read takes no lock.
 				await run(this.#client, lease.heartbeat(live.length), values);
-				refreshed = (await run(this.#client, lease.heldBy(live.length), values)) as Array<{ session_id: string }>;
+				refreshed = [];
+				held = (await run(this.#client, lease.heldBy(live.length), values)) as Array<{ session_id: string }>;
 			}
-			const alive = new Set(refreshed.map(row => row.session_id));
+			// The first pass's results are applied here, before anything is tried for the rows it left behind: a
+			// claim the database no longer holds for this store is lost now, and a row it refreshed carries its
+			// validity forward now, whatever happens to the rest. Nothing later in this beat may discard them.
+			// MySQL's update answers no rows, so its read carries the validity forward as well as the liveness.
+			const fresh = new Set((this.#adapter === "mysql" ? held : refreshed).map(row => row.session_id));
+			const alive = new Set(held.map(row => row.session_id));
 			const validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
+			const left: LeaseClaim[] = [];
 			for (const claim of this.#leases.values()) {
 				if (claim.state !== "held" || claim.heldRound >= round) continue;
-				if (alive.has(claim.sessionId)) claim.validUntil = Math.max(claim.validUntil, validUntil);
-				else this.#markLost(claim);
+				if (!alive.has(claim.sessionId)) this.#markLost(claim);
+				else if (fresh.has(claim.sessionId)) {
+					claim.validUntil = Math.max(claim.validUntil, validUntil);
+					claim.waitStarved = 0;
+				} else left.push(claim);
+			}
+			// Every row the first pass left behind is waited for in a transaction of its own, most urgent first
+			// (soonest to lapse), under one shared budget of half a heartbeat interval. A free row never reaches
+			// here: the first pass's FOR UPDATE SKIP LOCKED already refreshed it, which a reachability test
+			// confirms. A row here is one another writer holds, transiently (its own content write's fence) or
+			// for good (a takeover in flight); waiting for it must not delay the next beat. It does delay the rows
+			// behind it: at the deployed pool width one wait runs at a time, so a wait that spends its bound is
+			// head-of-line blocking for the rest of this beat's queue, which the next beat tries again. The
+			// budget below, not per-row isolation, is what bounds that.
+			//
+			// The order is most-starved first, then soonest to lapse. A beat fits about `budget / bound`
+			// FULL-LENGTH waits (ten at the default 10 s beat) and many more when locks clear sooner, since a
+			// wait that finds its lock already gone returns fast: a short-lock probe made 31 attempts in one
+			// beat. When more rows are contended for a full wait's length than that, a deadline-only
+			// order would give the same oldest rows every slot every beat, since a row that keeps timing out
+			// never advances its `validUntil`, and a row past the tenth would never get a turn though its lock
+			// may have cleared for most of the cycle. Counting the beats a row was left for want of budget and
+			// taking the most-starved first rotates the ATTEMPTS through the contended set: every contended row
+			// gets a wait attempt in turn, none passed over while the beat has budget to attempt it. It is an
+			// order, not an extra wait, so it moves no cost. Whether a row RENEWS is not the order's to give:
+			// that needs its lock to clear during its attempt and a beat to reach it before its expiry. A store
+			// whose rows are all contended for a full wait's length at every beat saturates at about
+			// `waits-per-beat` times the beats within an expiry (roughly thirty at the default timings), past
+			// which some attempt will not land in time whatever the order; a store whose locks clear sooner
+			// serves more, since a wait that finds its lock gone returns fast and costs far less than its bound.
+			//
+			// Two things keep the beat inside its budget whether its waits time out or succeed:
+			// - At most `concurrency` waits run at once, derived from the pool: pool - 1, so a connection is
+			//   always left for a content write, and with the deployed pool of two that is one wait at a time.
+			// - Each wait's bound is the time left to the beat's budget, computed inside #postgres AFTER it
+			//   reserves a connection, so a wait queued behind the pool's other work counts that queue against
+			//   its bound instead of starting a fresh one. A reviewer measured the old shape, whose bound was
+			//   fixed before reserve, giving all four waits a 349 ms bound though the fourth reached the server
+			//   1,279 ms later; at the two-connection cap an unlocked sibling was taken at 1,211 ms under a
+			//   1,200 ms expiry. A row the budget does not reach is left to the next beat, still owned.
+			left.sort((one, other) => other.waitStarved - one.waitStarved || one.validUntil - other.validUntil);
+			let waited = 0;
+			let unreached = 0;
+			const budgetEndsAt = sentAt + leaseWaitBudgetMs(this.#heartbeatMs);
+			const poolMax =
+				typeof this.#client.options.max === "number" && this.#client.options.max >= 1
+					? Math.floor(this.#client.options.max)
+					: 2;
+			const concurrency = Math.max(1, poolMax - 1);
+			const queue = [...left];
+			const waitFor = async (claim: LeaseClaim): Promise<void> => {
+				// It got its turn this beat, whatever the wait answers: it is no longer starved.
+				claim.waitStarved = 0;
+				try {
+					if (await this.#waitForLeaseRow(lease, claim.sessionId, budgetEndsAt)) {
+						claim.validUntil = Math.max(claim.validUntil, validUntil);
+						waited++;
+					}
+				} catch (err) {
+					logger.debug("SqlSessionStorage lease heartbeat could not wait for a row another writer held", {
+						sessionId: claim.sessionId,
+						error: toError(err).message,
+						sqlstate: pgSqlstate(err),
+					});
+				}
+			};
+			const worker = async (): Promise<void> => {
+				for (let claim = queue.shift(); claim !== undefined; claim = queue.shift()) {
+					// A new attempt starts only while the beat's budget is left; one in flight finishes under its
+					// own bound. A row not reached is left to the next beat.
+					if (performance.now() >= budgetEndsAt) {
+						// Left for want of budget: it rises toward the front of the next beat's order.
+						claim.waitStarved++;
+						unreached++;
+						continue;
+					}
+					if (claim.state === "held") await waitFor(claim);
+				}
+			};
+			await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => worker()));
+			if (left.length > 0) {
+				logger.debug("SqlSessionStorage lease heartbeat met rows another transaction held", {
+					left: left.length,
+					renewed: waited,
+					unreached,
+					held: alive.size,
+				});
 			}
 			if (performance.now() >= this.#leaseSweepAt && !this.#leaseSweeping) {
 				this.#leaseSweepAt = performance.now() + LEASE_SWEEP_INTERVAL_MS;
@@ -4802,10 +5103,55 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					});
 			}
 		} catch (err) {
-			logger.debug("SqlSessionStorage lease heartbeat failed", { error: toError(err).message });
+			// Nothing is marked lost here: a beat that did not answer proves nothing about who holds the rows.
+			logger.debug("SqlSessionStorage lease heartbeat failed", {
+				error: toError(err).message,
+				sqlstate: pgSqlstate(err),
+				claimsLeftHeld: live.length,
+			});
 		} finally {
 			this.#beating = false;
 		}
+	}
+
+	/**
+	 * Refresh one lease row of this store that a beat's first pass left behind,
+	 * waiting for the row's lock only while the row is at least
+	 * {@link leaseSkipGraceMs} old (the statement's own `WHERE`, so a row
+	 * another beat already refreshed is left alone). The lock bound is the time
+	 * left to `deadlineAt` ({@link performance.now}), computed inside
+	 * {@link #postgres} after it reserves its connection, never more than
+	 * {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS} and never less than 1: a
+	 * wait queued behind the pool's other work counts that queue against its
+	 * bound. Answers whether the row was refreshed. One row to a transaction:
+	 * a wait that times out throws, and commits nothing of another row; the
+	 * rows behind it in the beat's queue are delayed by it at the deployed
+	 * pool width, where one wait runs at a time.
+	 */
+	async #waitForLeaseRow(lease: LeaseQueries, sessionId: string, deadlineAt: number): Promise<boolean> {
+		const bound = (): number =>
+			Math.max(1, Math.min(LEASE_HEARTBEAT_TRANSACTION_BOUND_MS, Math.floor(deadlineAt - performance.now())));
+		// Whether this id goes in as a literal (any valid bound answers the same): then the whole wait is one
+		// round trip, and its bound is clamped after reserve by the thunk below.
+		if (lease.heartbeatWaitingText?.(this.#holder, [sessionId], LEASE_HEARTBEAT_TRANSACTION_BOUND_MS)) {
+			const answers = await this.#postgres<readonly SqlSessionStorageResult[]>(
+				"heartbeat",
+				"write",
+				undefined,
+				() => lease.heartbeatWaitingText?.(this.#holder, [sessionId], bound()) ?? [],
+			);
+			return ((answers[1] ?? []) as unknown as unknown[]).length > 0;
+		}
+		// A session id no literal may hold: the values are bound, in two statements, and the bound is set inside
+		// `work`, after reserve, as the opening's own cap already bounds the small gap between them.
+		const rows = await this.#postgres("heartbeat", "write", async transaction => {
+			await transaction.unsafe(`SET LOCAL lock_timeout = ${bound()}`);
+			return (await run(transaction, lease.heartbeatWaiting(1), {
+				holder: this.#holder,
+				sid0: sessionId,
+			})) as unknown[];
+		});
+		return rows.length > 0;
 	}
 
 	/**
@@ -5445,6 +5791,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * once more on a new connection, whose fence is read again. Which one it
 	 * was, {@link pgFirstRoundTripEnd} tells.
 	 *
+	 * With `after` and no `work` (a one-shot: the lease heartbeat, see
+	 * {@link #beat}), that same query also carries the `COMMIT`, so the whole
+	 * transaction is one round trip and the answers of `after` are the
+	 * result. Nothing of such a transaction waits for the client between two
+	 * statements, so the server can never end it for idleness, and it holds
+	 * no row lock while the process is busy elsewhere. The price is that a
+	 * connection that ends in that query may already have committed: a
+	 * one-shot is therefore never run again there, and its caller decides
+	 * what an unknown outcome means. A one-shot's statements carry no bound
+	 * value, as a simple query binds none.
+	 *
 	 * A failure:
 	 * - Repairless: an error in answer to the opening (a pooler's own refusal
 	 *   included; with `after`, one in answer to `BEGIN`), a connection that
@@ -5487,8 +5844,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async #postgres<T>(
 		operation: PgOperation,
 		mode: "read" | "write" | "start-up",
-		work: (transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>,
-		after?: readonly string[],
+		work:
+			| ((transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>)
+			| undefined,
+		after?: readonly string[] | (() => readonly string[]),
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		// Whether the attempt ran again once already because its connection ended in the first round trip.
@@ -5503,17 +5862,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			let state: PgTransactionState = "unopened";
 			let result: T;
 			let committed: SqlSessionStorageResult;
+			// The one-shot's own COMMIT, answered in its first and only round trip.
+			let answeredCommit: SqlSessionStorageResult | undefined;
 			try {
 				let readOnly: ReadOnlySettingsRow | undefined;
 				let answers: SqlSessionStorageResult[] = [];
-				if (after === undefined) {
+				// A thunk for `after` runs now, after reserve: a statement whose bound is the time left to a
+				// deadline (a heartbeat's wait) counts the connection-queue wait against that bound, not before it.
+				const resolvedAfter = typeof after === "function" ? after() : after;
+				if (resolvedAfter === undefined) {
 					await reserved.unsafe(opening);
 					state = "open";
 					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
 				} else {
+					// With no `work` the transaction is that one round trip, `COMMIT` included: nothing of it waits
+					// for the client, so the server can never end it for idleness.
+					const oneShot = work === undefined;
+					const statements = oneShot ? [...resolvedAfter, "COMMIT"] : resolvedAfter;
 					let first: SqlSessionStorageResult;
 					try {
-						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...after].join("; "));
+						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...statements].join("; "));
 					} catch (err) {
 						state = await pgFirstRoundTripEnd(reserved, err);
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
@@ -5522,15 +5890,25 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						if (typeof err === "object" && err !== null) this.#firstRoundTripErrors.add(err);
 						throw err;
 					}
-					state = "open";
 					// A simple query of several statements answers one result each.
 					const results = first as unknown as SqlSessionStorageResult[];
-					answers = results.slice(results.length - after.length);
+					answers = results.slice(results.length - statements.length, results.length - (oneShot ? 1 : 0));
+					// A one-shot's transaction is over here, whatever its COMMIT answered.
+					state = oneShot ? "over" : "open";
+					if (oneShot) answeredCommit = results.at(-1);
 				}
-				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
-				if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
-				result = await work(reserved, answers);
-				committed = await reserved.unsafe("COMMIT");
+				if (work === undefined) {
+					result = answers as unknown as T;
+					if (!answeredCommit) {
+						throw new Error(`SqlSessionStorage: the ${operation} transaction's COMMIT answered nothing`);
+					}
+					committed = answeredCommit;
+				} else {
+					if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
+					if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
+					result = await work(reserved, answers);
+					committed = await reserved.unsafe("COMMIT");
+				}
 			} catch (err) {
 				const sqlstate = pgSqlstate(err);
 				// Any state: the first round trip's catch sets it from its COMMIT, which flow analysis does not follow.
@@ -5550,7 +5928,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				if (left === "ended") {
 					await reserved.close();
-					if (endedOnce) throw err;
+					// A one-shot carried its own COMMIT in that query, so a connection that ended there may have
+					// committed: the outcome is unknown and nothing runs again. An ordinary first round trip
+					// commits nothing, so it does, once.
+					if (endedOnce || work === undefined) throw err;
 					endedOnce = true;
 					logger.debug("SqlSessionStorage runs an append again: its connection ended in the first round trip", {
 						operation,

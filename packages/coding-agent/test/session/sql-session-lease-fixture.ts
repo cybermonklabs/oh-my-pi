@@ -23,6 +23,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
+import { SESSION_SQL_POOL_MAX } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
@@ -98,8 +99,17 @@ export function liveLeaseClients(): number {
 	return liveClients.size;
 }
 
-function leaseClient(dsn: string): SqlClient {
-	const client = new SQL(dsn);
+/**
+ * A client of the fixture's database at the width a deployed store uses
+ * ({@link SESSION_SQL_POOL_MAX}), not Bun's default pool. A lease case run on a
+ * wider pool cannot see a defect that only appears at the cap: the round-4
+ * cadence case was green on the default pool while a heartbeat's wait queueing
+ * behind the deployed two connections let an unlocked lease expire
+ * (INFRA-9191). `max` widens it for a case that needs more connections of its
+ * own, never for one whose subject is the store's own pool.
+ */
+function leaseClient(dsn: string, max: number = SESSION_SQL_POOL_MAX): SqlClient {
+	const client = new SQL(dsn, { max });
 	liveClients.add(client);
 	return client;
 }
@@ -142,6 +152,13 @@ export interface LeaseDb extends AsyncDisposable {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;
 			load?: boolean;
+			/**
+			 * How many connections the store's client may open. Defaults to the deployed
+			 * {@link SESSION_SQL_POOL_MAX}. A case whose subject is not the store's own pool, and whose harness
+			 * holds a connection of that pool for its own purpose (a gated append, a recording proxy), widens it
+			 * and says why; such a case is not evidence about behaviour at the deployed width.
+			 */
+			poolMax?: number;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -170,7 +187,8 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
 	const table = `sl_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
 	const leaseTable = `${table}_leases`;
-	const admin = leaseClient(dsn);
+	// The fixture's own connection, outside the store's pool: it reads and locks rows while the store runs.
+	const admin = leaseClient(dsn, 1);
 	acquired.defer(() => endLeaseClient(admin));
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");
@@ -194,8 +212,8 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		dir,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
-			const client = leaseClient(storeDsn ?? dsn);
+			const { dsn: storeDsn, wrap, load, poolMax, ...storeOptions } = options;
+			const client = leaseClient(storeDsn ?? dsn, poolMax);
 			let storage: SqlSessionStorage;
 			try {
 				storage = await SqlSessionStorage.create({
@@ -242,7 +260,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1 WHERE session_id = @2`, [ms, sessionId]);
 		},
 		async lockLeaseRow(sessionId) {
-			const locker = leaseClient(dsn);
+			const locker = leaseClient(dsn, 1);
 			const locked = Promise.withResolvers<void>();
 			const unlock = Promise.withResolvers<void>();
 			const held = locker.transaction(async transaction => {

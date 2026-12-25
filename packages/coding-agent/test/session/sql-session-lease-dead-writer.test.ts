@@ -321,6 +321,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			let gate: GatedClient | undefined;
 			const holder = await db.open({
 				lease,
+				// This harness freezes one of the store's own connections inside a paused append while the
+				// store must still beat and the fence must still run, so it needs connections beyond the
+				// deployed two: not a case about the pool width.
+				poolMax: 8,
 				wrap: client => {
 					gate = gatedClient(client, fence);
 					return gate.client;
