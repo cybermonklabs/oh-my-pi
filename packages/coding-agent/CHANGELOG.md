@@ -130,6 +130,7 @@
 
 ### Fixed
 
+- A whole rewrite of a session, such as a `/move` or its rollback, keeps a rename another process made to it instead of writing back this process's older title; an auto title still never replaces a user's.
 - Remote MCP servers can recover without a restart when their first connection fails after a header command returns no value. A command failure from another request does not trigger a retry, and disconnecting or replacing the server with an on-demand config cancels its retry.
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
 - A completed assistant reply stays in the journal when the user interrupts while its request capture settles. HTTP capture skips requests whose local send throws before accepting them.

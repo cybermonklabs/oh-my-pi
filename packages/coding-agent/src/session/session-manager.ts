@@ -1691,6 +1691,12 @@ interface ForeignEntries {
 	/** How many of this manager's entries, in order from the first, the file holds before them. */
 	shared: number;
 	extendsFrontier: boolean;
+	/**
+	 * The ids of the entries the file holds, in the file's order (an id the file repeats at its first place). Set by a
+	 * whole read (`#foreignEntryScan`), where the file can hold the foreign entries between entries both writers hold,
+	 * or those in another order than `#entries`; unset, the foreign entries all go at `at`.
+	 */
+	order?: readonly string[];
 }
 
 /**
@@ -3437,7 +3443,9 @@ export class SessionManager {
 	 * transcript is not this session's journal (its first entry is not this
 	 * session's header), and the visit stops there. `at` is where they go in
 	 * `#entries` to keep the file's order: after the last entry both hold, so
-	 * this manager's entries the file lacks still follow them.
+	 * this manager's entries the file lacks still follow them; `order` lists
+	 * every entry the file holds in its order, for a file that holds them
+	 * elsewhere or this manager's entries in another order.
 	 * `extendsFrontier` reports that the file is this manager's first
 	 * `shared` entries, at least the durable frontier's, followed only by
 	 * them: another writer (a clone's original healing a missed entry) may
@@ -3456,6 +3464,8 @@ export class SessionManager {
 		let sharedInOrder = true;
 		const foreign: SessionEntry[] = [];
 		const shared = new Set<string>();
+		const order: string[] = [];
+		const listed = new Set<string>();
 		return {
 			visit: raw => {
 				if (ownJournal === undefined) {
@@ -3465,9 +3475,17 @@ export class SessionManager {
 				const entry = raw as SessionEntry;
 				if (!this.#index.has(entry.id)) {
 					foreign.push(entry);
+					if (!listed.has(entry.id)) {
+						listed.add(entry.id);
+						order.push(entry.id);
+					}
 					return true;
 				}
 				shared.add(entry.id);
+				if (!listed.has(entry.id)) {
+					listed.add(entry.id);
+					order.push(entry.id);
+				}
 				const sharedEntry = this.#index.get(entry.id);
 				if (
 					foreign.length > 0 ||
@@ -3498,7 +3516,7 @@ export class SessionManager {
 					shared.size >= durable.confirmed;
 				let at = this.#entries.length;
 				while (at > 0 && !shared.has(this.#entries[at - 1]!.id)) at--;
-				return { foreign, at, shared: shared.size, extendsFrontier };
+				return { foreign, at, shared: shared.size, extendsFrontier, order };
 			},
 		};
 	}
@@ -3514,7 +3532,10 @@ export class SessionManager {
 	 * them with the rest. A `tool_result_prune` record among them blanks the
 	 * tool results it names, and an `entry_patch` record sets its fields on
 	 * the entries it names, as a load does: the rewrite writes those effects
-	 * inline and the patch record empty.
+	 * inline and the patch record empty. A `title_change` record among them
+	 * gives this session its title when the journal's order says it stands
+	 * ({@link #adoptForeignTitle}), so a whole rewrite writes that title in
+	 * the title slot instead of the older one this manager held.
 	 */
 	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
 		const leaf = this.#index.leafId();
@@ -3531,7 +3552,9 @@ export class SessionManager {
 			kept.push(entry);
 		}
 		this.#index.setLeaf(leaf);
-		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		this.#entries = found.order
+			? this.#entriesInFileOrder(kept, found.order)
+			: [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
 		this.#expectedDiskSize = diskSize;
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
@@ -3553,6 +3576,65 @@ export class SessionManager {
 				sessionFile: this.#sessionFile,
 				adopted: kept.length,
 			});
+		this.#adoptForeignTitle(kept);
+	}
+
+	/**
+	 * `#entries` and `kept` as the file orders them (`order`), then this manager's entries the file lacks, in their
+	 * order: a rewrite then keeps the file's order, the one the journal's records are read in.
+	 */
+	#entriesInFileOrder(kept: readonly SessionEntry[], order: readonly string[]): SessionEntry[] {
+		const byId = new Map<string, SessionEntry>();
+		for (const entry of this.#entries) byId.set(entry.id, entry);
+		for (const entry of kept) byId.set(entry.id, entry);
+		const placed: SessionEntry[] = [];
+		for (const id of order) {
+			const entry = byId.get(id);
+			if (!entry) continue;
+			placed.push(entry);
+			byId.delete(id);
+		}
+		for (const entry of this.#entries) if (byId.has(entry.id)) placed.push(entry);
+		return placed;
+	}
+
+	/**
+	 * Take the title the journal's `title_change` records give once `kept`,
+	 * another writer's, joined `#entries` at their place in the journal. A
+	 * user rename among them: the last record a user wrote stands, theirs or
+	 * this manager's. Only auto titles among them: an auto title never
+	 * replaces a user's ({@link setSessionName} refuses one), so this
+	 * manager's user title stands; otherwise the last record stands. The
+	 * records read are the ones this manager holds: one read from its newest
+	 * compaction on holds every record after its cut, so the later ones. A
+	 * record holds the title as the store keeps it, a held value masked; the
+	 * slot write masks it again without nesting a marker.
+	 */
+	#adoptForeignTitle(kept: readonly SessionEntry[]): void {
+		let theirs = false;
+		let theirsUser = false;
+		for (const entry of kept) {
+			if (entry.type !== TITLE_CHANGE_ENTRY_TYPE) continue;
+			theirs = true;
+			if (entry.source === "user") theirsUser = true;
+		}
+		if (!theirs || (!theirsUser && this.#titleSource === "user")) return;
+		let last: TitleChangeEntry | undefined;
+		let lastUser: TitleChangeEntry | undefined;
+		for (const entry of this.#entries) {
+			if (entry.type !== TITLE_CHANGE_ENTRY_TYPE) continue;
+			last = entry;
+			if (entry.source === "user") lastUser = entry;
+		}
+		const taken = theirsUser ? lastUser : last;
+		if (!taken || (taken.title === this.#sessionName && taken.source === this.#titleSource)) return;
+		this.#sessionName = taken.title;
+		this.#titleSource = taken.source;
+		this.#titleUpdatedAt = taken.timestamp;
+		this.#header.title = taken.title;
+		this.#header.titleSource = taken.source;
+		if (taken.source === "user") this.#titleRevision++;
+		this.#notifySessionNameListeners();
 	}
 
 	/**
@@ -5786,9 +5868,11 @@ export class SessionManager {
 	 * Persist a title change. Its `title_change` entry is the new leaf, so it
 	 * goes through the ordinary append path; the fixed title slot is content,
 	 * rewritten in place when it can be and otherwise carried by the next full
-	 * rewrite.
+	 * rewrite. The slot gets the title as it stands after the append, which
+	 * can take in another writer's user rename over this manager's auto title
+	 * ({@link #adoptForeignTitle}).
 	 */
-	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
+	async #persistTitleChangeEntry(entry: TitleChangeEntry): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#appendToSessionFile(entry);
 		if (!this.#shouldHaveSessionFile()) return;
@@ -5808,7 +5892,11 @@ export class SessionManager {
 			await this.#rewriteAtomically();
 			return;
 		}
-		await this.#writeTitleSlot(update);
+		await this.#writeTitleSlot({
+			title: this.#sessionName,
+			source: this.#titleSource,
+			updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
+		});
 	}
 
 	/**
@@ -6486,9 +6574,10 @@ export class SessionManager {
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
-	 * sibling candidate the forward move dropped. The entries and the leaf
-	 * stay as they are, a record another writer appended that the move took
-	 * in among them. The session file goes back
+	 * sibling candidate the forward move dropped. The entries, the leaf and
+	 * the title stay as they are, a record another writer appended that the
+	 * move took in among them, and the rename such a record gives (a move
+	 * changes no title). The session file goes back
 	 * to the snapshot's own key: on a store that keeps keys as given, a
 	 * relative key's session would otherwise land at the absolute key the
 	 * resolved directory and its name make, apart from the key the restored
@@ -6515,21 +6604,20 @@ export class SessionManager {
 				`could not relocate the session back to ${snapshot.sessionDir} (${error instanceof Error ? error.message : String(error)}); the session file remains at ${movedFile}`,
 			);
 		}
-		// What the move changed goes back: the cwd, the directory, the file, the header with its title, and the
+		// What the move changed goes back: the cwd, the directory, the file, the header (its title aside), and the
 		// runtime-only fallback and stashed sibling candidate it dropped. The entries, the leaf and the journal state
 		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
 		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
-		// which a rewrite of the snapshot's entries against that size would erase.
+		// which a rewrite of the snapshot's entries against that size would erase. A move changes no title, so the
+		// title stays too: a rename such a record gave (#adoptForeignTitle) is the session's, which the snapshot's
+		// older title would overwrite in the title slot.
+		const current = this.#captureState();
 		this.restoreState({
-			...this.#captureState(),
+			...current,
 			cwd: snapshot.cwd,
 			sessionDir: snapshot.sessionDir,
 			sessionFile: snapshot.sessionFile,
-			header: snapshot.header,
-			sessionName: snapshot.sessionName,
-			titleSource: snapshot.titleSource,
-			titleUpdatedAt: snapshot.titleUpdatedAt,
-			hasTitleSlot: snapshot.hasTitleSlot,
+			header: { ...snapshot.header, title: current.header.title, titleSource: current.header.titleSource },
 			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
 			taskSiblingCandidate: snapshot.taskSiblingCandidate,
 		});
@@ -10425,11 +10513,13 @@ export class SessionManager {
 		this.#entries.push(entry);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		await this.#persistTitleChangeEntry(entry);
 		// Keep the recent-sessions title index current so welcome-screen lookups
-		// never have to content-scan this session's file.
+		// never have to content-scan this session's file, with the title that
+		// stands after the append (it can take in another writer's rename).
 		if (this.#persist && this.#storage instanceof FileSessionStorage) {
-			recordMaskedHistory(this, title, "title", stored => recordSessionTitle(this.#sessionId, stored));
+			const stands = this.#sessionName ?? title;
+			recordMaskedHistory(this, stands, "title", stored => recordSessionTitle(this.#sessionId, stored));
 		}
 
 		this.#notifySessionNameListeners();
