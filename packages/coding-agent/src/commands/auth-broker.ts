@@ -30,6 +30,9 @@ export default class AuthBroker extends Command {
 	static flags = {
 		json: Flags.boolean({ description: "Output JSON" }),
 		bind: Flags.string({ description: "Bind address for `serve` (host:port)", char: "b" }),
+		"bearer-digests-file": Flags.string({
+			description: "Load the accepted bearer digests and reread them every 500 ms (serve)",
+		}),
 		regenerate: Flags.boolean({ description: "Regenerate the bearer token" }),
 		via: Flags.string({
 			description: "SSH user@host for remote login (login --via=user@host)",
@@ -85,6 +88,7 @@ export default class AuthBroker extends Command {
 			flags: {
 				json: flags.json,
 				bind: flags.bind,
+				bearerDigestsFile: flags["bearer-digests-file"],
 				regenerate: flags.regenerate,
 				via: flags.via,
 				// `login`/`logout` reuse the legacy `provider` slot; `import` keeps `source` separate

@@ -27,7 +27,8 @@ import {
 	type OAuthRequestIdentity,
 } from "@oh-my-pi/pi-ai";
 import {
-	AuthBrokerClient,
+	type AuthBrokerClient,
+	createAuthBrokerClient,
 	loadAuthBrokerAccountPool,
 	RemoteAuthCredentialStore,
 	type SnapshotResponse,
@@ -134,10 +135,6 @@ async function ensureToken(): Promise<string> {
 	return token;
 }
 
-function createBrokerClient(brokerConfig: AuthBrokerClientConfig): AuthBrokerClient {
-	return new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
-}
-
 async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotResponse> {
 	const result = await client.fetchSnapshot();
 	if (result.status !== 200) throw new Error("Auth broker returned no initial snapshot");
@@ -157,7 +154,7 @@ async function openBrokerAuthStorage(
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
 	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
-	const client = createBrokerClient(brokerConfig);
+	const client = createAuthBrokerClient(brokerConfig);
 	const initialSnapshot = await fetchBrokerSnapshot(client);
 	const store = new RemoteAuthCredentialStore({
 		client,
@@ -561,7 +558,7 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 	}
 
 	try {
-		const snapshot = await fetchBrokerSnapshot(createBrokerClient(brokerConfig));
+		const snapshot = await fetchBrokerSnapshot(createAuthBrokerClient(brokerConfig));
 		const tokenPresent = token !== null;
 		const status = {
 			ready: tokenPresent,

@@ -25,7 +25,7 @@ import {
 	type UsageUnit,
 	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
+import { type AuthBrokerClient, createAuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
@@ -1370,7 +1370,7 @@ export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: 
 /** The configured auth broker's client, or undefined when this machine reads its own store. */
 async function resolveBrokerClient(): Promise<AuthBrokerClient | undefined> {
 	const config = await resolveAuthBrokerConfig();
-	return config ? new AuthBrokerClient({ url: config.url, token: config.token }) : undefined;
+	return config ? createAuthBrokerClient(config) : undefined;
 }
 
 /** One OAuth account as `omp usage accounts` lists it. */

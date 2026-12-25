@@ -276,7 +276,13 @@ export function createAuthStorageSettingsSync(
 				persistedSettings,
 				configValueResolver: resolveConfigValue,
 			});
-			if (activeBroker !== undefined && activeBroker?.url === next?.url && activeBroker?.token === next?.token) {
+			// A file-backed client follows its file's bearer in place, so a rotated bearer is the same connection.
+			// A change between a file and a static bearer is a new connection, even with the same URL and token.
+			const sameConnection =
+				activeBroker?.url === next?.url &&
+				activeBroker?.credentialFile === next?.credentialFile &&
+				(activeBroker?.credentialFile !== undefined || activeBroker?.token === next?.token);
+			if (activeBroker !== undefined && sameConnection) {
 				if (opened) opened.persistedSettings = persistedSettings;
 				return;
 			}

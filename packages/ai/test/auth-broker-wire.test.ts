@@ -182,6 +182,10 @@ describe("auth-broker wire surface", () => {
 	])("%s %s (authorized: %p) answers %d", async (method, pathname, authorized, status) => {
 		const res = await fetch(`${fx.handle.url}${pathname}`, { method, headers: authorized ? AUTH : {} });
 		expect(res.status).toBe(status);
+		// A static-bearer broker answers as before: no pre-route rejection marker, no cache header.
+		expect(res.headers.has("OMP-Auth-Broker-Bearer-Rejected")).toBe(false);
+		expect(res.headers.has("Cache-Control")).toBe(false);
+		await res.body?.cancel();
 	});
 
 	test("GET /v1/snapshot orders tied credential blocks by updatedAtMs", async () => {
