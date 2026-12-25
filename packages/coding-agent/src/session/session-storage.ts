@@ -429,6 +429,12 @@ export class SessionLeaseFenceTimeoutError extends Error {
 export interface SessionClaimHolder {
 	host: string;
 	pid: number;
+	/**
+	 * Set when the store read the lease row's heartbeat as expired on the database clock: older than the lease's
+	 * expiry, or more than one expiry ahead of the clock. Only a lookup of the row as it stands
+	 * ({@link SessionStorage.sessionClaimHolder}) sets it; a waiting claimant hears only a holder whose lease is live.
+	 */
+	expired?: true;
 }
 
 /** A session file's stem, `<time stamp>_<id>`, its stamp as `fileSafeTimestamp` writes it, with any extension. */
@@ -502,6 +508,15 @@ export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer
 	waitMs?: number;
 	/** Called once, when the claim must wait, with the process that holds it. */
 	onWait?: (holder: SessionClaimHolder) => void;
+	/**
+	 * Called when the claim is refused and its final attempt gave up on a lock
+	 * another database transaction held on the lease, whatever the lease row
+	 * says of its holder: its wait for the row's lock reached the attempt's
+	 * bound, or the session's lock was busy at each try until that bound ran
+	 * out. A final attempt refused for another reason (a live holder) does not
+	 * call it, whatever an earlier attempt met.
+	 */
+	onLockedOut?: () => void;
 	/** Called when the claim, once held, is lost to another holder. */
 	onLost?: () => void;
 }
@@ -1193,8 +1208,9 @@ export interface SessionStorage {
 	sessionClaimLost?(sessionId: string): boolean;
 	/**
 	 * The process that holds `sessionId`'s claim now, as its lease row names
-	 * it, or `undefined` when none does or it cannot be read. Only SQL storage
-	 * implements it: a launcher-named session that must stop says who holds it.
+	 * it (`expired` when the row's heartbeat has expired), or `undefined` when
+	 * none does or it cannot be read. Only SQL storage implements it: a
+	 * launcher-named session that must stop says who holds it.
 	 */
 	sessionClaimHolder?(sessionId: string): Promise<SessionClaimHolder | undefined>;
 	/**

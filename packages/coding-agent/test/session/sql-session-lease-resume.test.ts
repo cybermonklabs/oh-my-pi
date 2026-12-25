@@ -10,13 +10,15 @@
  * SQLite takes the kernel's lock, which needs no wait. PostgreSQL and MySQL run when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, onTestFinished } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SESSION_TRANSFER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 import {
+	DB_NOW,
 	HELD_LEASE,
 	LEASE_BACKENDS,
 	type LeaseDb,
@@ -26,6 +28,7 @@ import {
 	ROW_GUARD_MS,
 	ROW_LEASE_BACKENDS,
 	transcript,
+	until,
 } from "./sql-session-lease-fixture";
 
 // The database's lease clock and another process's heartbeat are real; fake timers cannot advance either.
@@ -35,6 +38,19 @@ import {
 const ID = Bun.randomUUIDv7();
 const EXPIRY_MS = 30_000;
 const RESUME_WAIT_MS = EXPIRY_MS + 5000;
+/**
+ * The claim's wait in the case whose holder's lease expires during it. The claim's next attempt waits at the test's
+ * gate, bounded only by {@link ROW_GUARD_MS}, so the test need not open the gate within this wait: a gate opened
+ * after it gives the claim one final attempt.
+ */
+const EXPIRING_WAIT_MS = 2 * EXPIRY_MS;
+/** How long the setup of a held session lock or lease row lock may take: a connection and one statement. */
+const LOCK_SETUP_MS = 30_000;
+/**
+ * How long a case's cleanup may take: a lock setup still under way, within {@link LOCK_SETUP_MS}, then the lock's
+ * release and the child's exit. Bun gives `onTestFinished` 5 s unless told otherwise.
+ */
+const CLEANUP_MS = LOCK_SETUP_MS + 30_000;
 
 interface Session {
 	dir: string;
@@ -78,6 +94,117 @@ function liveHolder(config: LeaseProcessConfig): LeaseProcessConfig {
 /** The exit code of `process` when it exits within `ms`, else `undefined`: for a check that it still runs. */
 async function exitOf(process: LeaseProcess, ms: number): Promise<number | undefined> {
 	return Promise.race([process.exited, Bun.sleep(ms).then(() => undefined)]);
+}
+
+/** Kill `child` if it still runs, and wait for it to exit. */
+async function killChild(child: LeaseProcess): Promise<void> {
+	if ((await exitOf(child, 0)) !== undefined) return;
+	try {
+		process.kill(child.pid, "SIGKILL");
+	} catch {
+		// It exited meanwhile.
+	}
+	await child.exited;
+}
+
+/**
+ * Clean up after the running case, also when its limit ends it while it still waits (Bun then starts the next case
+ * without unwinding it): kill `child` if it still runs, then release the lock the case takes, if any. The returned
+ * function takes the lock's setup before the case awaits it, so the cleanup owns a setup still under way: the setup
+ * ends within its own bound, holding the lock, which the cleanup releases, or failed, with its connection closed. It
+ * gives the case the lock's release, which runs at most once, so the case's own `finally` and this cleanup may both
+ * call it. Under `bun test --concurrent` Bun allows `onTestFinished` only in a serial case, so the cases that call
+ * this are `it.serial`.
+ */
+function cleanUpAfterCase(child: LeaseProcess): (setup: Promise<() => Promise<void>>) => Promise<() => Promise<void>> {
+	let held: Promise<() => Promise<void>> | undefined;
+	onTestFinished(async () => {
+		try {
+			await killChild(child);
+		} finally {
+			const release = await held?.catch(() => undefined);
+			await release?.();
+		}
+	}, CLEANUP_MS);
+	return setup => {
+		let released: Promise<void> | undefined;
+		held = setup.then(release => () => {
+			released ??= release();
+			return released;
+		});
+		return held;
+	};
+}
+
+/**
+ * Send `command`, which ends in an exclusive stop, to `child`, and wait until `child` exits: its exit code and its
+ * stderr. The wait ends on the exit; the case's limit, {@link ROW_GUARD_MS}, bounds it.
+ */
+async function stopOf(
+	child: LeaseProcess,
+	command: Record<string, unknown>,
+): Promise<{ exitCode: number; stderr: string }> {
+	// The command gets no answer: the stop ends the process first.
+	void child.run(command).catch(() => undefined);
+	const exitCode = await child.exited;
+	return { exitCode, stderr: await child.stderr() };
+}
+
+/** The stop line `stderr` holds for session {@link ID}, or `undefined` when it holds none. */
+function stopLineOf(stderr: string): string | undefined {
+	return stderr.split("\n").find(line => line.startsWith(`Session ${ID} stops (`));
+}
+
+/** The stop line of a claim whose final attempt met lock contention while the lease row names an expired holder. */
+function contentionStop(host: string, pid: number): string {
+	return (
+		`Session ${ID} stops (open-elsewhere): database lock contention blocked its final claim attempt; ` +
+		`its lease row names host ${host}, pid ${pid}, whose heartbeat has expired. ` +
+		"OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id."
+	);
+}
+
+/**
+ * Hold `sessionId`'s PostgreSQL session lock shared, in a transaction of another connection, until the returned
+ * function runs. A claim tries that advisory lock before it touches the lease row, and the fence of a write made
+ * without the session's claim holds it shared until the write's transaction ends; a claimed write's fence locks the
+ * lease row instead. The lock is tried, not waited for, and the setup is bounded: a lock held exclusively elsewhere,
+ * or a connection that does not answer within {@link LOCK_SETUP_MS}, fails the setup and closes its connection.
+ */
+async function holdSessionLock(db: LeaseDb, sessionId: string): Promise<() => Promise<void>> {
+	const client = new SQL(db.dsn, { max: 1 });
+	const locked = Promise.withResolvers<void>();
+	const unlock = Promise.withResolvers<void>();
+	const held = client.begin(async transaction => {
+		// The store's key: the lease table as PostgreSQL resolves it, then the session id.
+		const [row] = await transaction.unsafe(
+			"SELECT pg_catalog.pg_try_advisory_xact_lock_shared(7302512, pg_catalog.hashtext(pg_catalog.textcat($1, $2))) AS locked",
+			[`"public".${db.leaseTable}:`, sessionId],
+		);
+		if (row?.locked !== true) throw new Error(`session ${sessionId}'s lock is held exclusively elsewhere`);
+		locked.resolve();
+		await unlock.promise;
+	});
+	held.catch((err: unknown) => locked.reject(err));
+	try {
+		await withTimeout(
+			locked.promise,
+			LOCK_SETUP_MS,
+			`session ${sessionId}'s lock was not held within ${LOCK_SETUP_MS} ms`,
+		);
+	} catch (error) {
+		unlock.resolve();
+		await client.close({ timeout: 0 });
+		throw error;
+	}
+	return async () => {
+		unlock.resolve();
+		try {
+			await held;
+		} finally {
+			await client.close();
+		}
+	};
 }
 
 /** The header (first session entry) of the transcript `content`. */
@@ -440,6 +567,154 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					pid: failure.includes(`pid ${holder.pid})`),
 				}).toEqual({ exitCode: 1, reason: true, pid: true });
 				expect(await db.paths()).toEqual(before);
+			},
+			ROW_GUARD_MS,
+		);
+
+		for (const via of ["resume", "switch", "rpc"] as const) {
+			it.serial(
+				`with ${via === "rpc" ? "RPC open_session" : via === "switch" ? "switchSession" : "--resume"}, reports lock contention and an expired holder when a transaction still locks its lease`,
+				async () => {
+					// A holder whose process died during a write: its heartbeat expired long ago, but the write it left open
+					// on the server still locks the lease row, so no claim can take the row until the server ends that write.
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const session = await storedSession(db);
+					await db.open();
+					await db.sql(
+						`INSERT INTO ${db.leaseTable} (session_id, holder, host, pid, acquired_at, heartbeat_at) ` +
+							`VALUES (@1, @2, @3, @4, ${DB_NOW[adapter]} - 120000, ${DB_NOW[adapter]} - 120000)`,
+						[ID, "0".repeat(32), "a-dead-host", 4242],
+					);
+					// The process starts before the lock is taken, so the lock is given back before the process is disposed.
+					await using stopped = await LeaseProcess.start(session.config, db.dir.join("stopped"), EXCLUSIVE);
+					const held = cleanUpAfterCase(stopped);
+					const unlock = await held(db.lockLeaseRow(ID, LOCK_SETUP_MS));
+					try {
+						const command =
+							via === "resume"
+								? resumeById(session)
+								: {
+										op: "switch",
+										via,
+										cwd: session.cwd,
+										scratchDir: db.dir.join("scratch"),
+										file: session.file,
+										dir: session.dir,
+									};
+						const { exitCode, stderr } = await stopOf(stopped, command);
+
+						expect({
+							exitCode,
+							saysHeld: stderr.includes("another omp process holds its lease"),
+							stop: stopLineOf(stderr),
+						}).toEqual({ exitCode: 1, saysHeld: false, stop: contentionStop("a-dead-host", 4242) });
+					} finally {
+						await unlock();
+					}
+				},
+				ROW_GUARD_MS,
+			);
+		}
+
+		it.serial(
+			"reads the holder again at the stop, so a lease that expired during the wait is not called held",
+			async () => {
+				// The wait hears a live holder; that holder's lease then expires and another transaction locks the row. The
+				// claim makes no attempt meanwhile: its wait is held at a gate until the lock is on.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await db.open();
+				await db.sql(
+					`INSERT INTO ${db.leaseTable} (session_id, holder, host, pid, acquired_at, heartbeat_at) ` +
+						`VALUES (@1, @2, @3, @4, ${DB_NOW[adapter]}, ${DB_NOW[adapter]})`,
+					[ID, "1".repeat(32), "a-host-that-stops", 4343],
+				);
+				// The claimant judges the holder by its own lease, HELD_LEASE, so the row is live however slowly the test
+				// runs, until the test ages it.
+				await using opened = await LeaseProcess.start(liveHolder(session.config), db.dir.join("opened"), EXCLUSIVE);
+				const held = cleanUpAfterCase(opened);
+				const gate = db.dir.join("gate");
+				// The claim's wait hears the live holder and stops at the gate, before its next attempt.
+				const waited = opened.run({
+					op: "openWaiting",
+					file: session.file,
+					sessionDir: session.dir,
+					waitMs: EXPIRING_WAIT_MS,
+					gate,
+					gateMs: ROW_GUARD_MS,
+				});
+				await Promise.race([
+					until(() => fs.existsSync(`${gate}.waiting`), ROW_GUARD_MS, {
+						what: "the claim's wait to reach the gate",
+					}),
+					waited.then(answer => {
+						throw new Error(`the open answered before its wait reached the gate: ${JSON.stringify(answer)}`);
+					}),
+				]);
+				// The claim cannot try while it waits at the gate, so the lease is expired outright and the row is locked
+				// before the gate opens, however late the wait reached the gate.
+				await db.ageLease(ID, HELD_LEASE.expiryMs + 60_000);
+				const unlock = await held(db.lockLeaseRow(ID, LOCK_SETUP_MS));
+				try {
+					fs.writeFileSync(gate, "");
+					// The open answers once its gate opens.
+					const answer = await waited;
+					expect(answer.waiting).toBe(true);
+					const { exitCode, stderr } = await stopOf(opened, { op: "settleWaiting" });
+					const [lease] = await db.leases(ID);
+
+					expect({
+						exitCode,
+						// No claim took the row: it still names the holder whose lease expired.
+						rowKept: lease?.holder === "1".repeat(32),
+						saysHeld: stderr.includes("another omp process holds its lease"),
+						// The stop's own read of the row found its heartbeat expired.
+						stop: stopLineOf(stderr),
+					}).toEqual({
+						exitCode: 1,
+						rowKept: true,
+						saysHeld: false,
+						stop: contentionStop("a-host-that-stops", 4343),
+					});
+				} finally {
+					await unlock();
+				}
+			},
+			ROW_GUARD_MS,
+		);
+
+		it.serial.skipIf(adapter !== "postgres")(
+			"with --resume, reports lock contention and an expired holder when a transaction holds the session's lock",
+			async () => {
+				// PostgreSQL's claim tries the session's advisory lock before it touches the lease row. The lock is held
+				// shared, as the fence of a write made without the session's claim holds it while that write is open, so the
+				// claim never reaches the expired row.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await db.open();
+				await db.sql(
+					`INSERT INTO ${db.leaseTable} (session_id, holder, host, pid, acquired_at, heartbeat_at) ` +
+						`VALUES (@1, @2, @3, @4, ${DB_NOW[adapter]} - 120000, ${DB_NOW[adapter]} - 120000)`,
+					[ID, "0".repeat(32), "a-dead-host", 4242],
+				);
+				// The process starts before the lock is taken, so the lock is given back before the process is disposed.
+				await using stopped = await LeaseProcess.start(session.config, db.dir.join("stopped"), EXCLUSIVE);
+				const held = cleanUpAfterCase(stopped);
+				const unlock = await held(holdSessionLock(db, ID));
+				try {
+					const { exitCode, stderr } = await stopOf(stopped, resumeById(session));
+					const [lease] = await db.leases(ID);
+
+					expect({
+						exitCode,
+						// Only the session's lock kept the claim out: no claim took the expired row over.
+						rowKept: lease?.holder === "0".repeat(32),
+						saysHeld: stderr.includes("another omp process holds its lease"),
+						stop: stopLineOf(stderr),
+					}).toEqual({ exitCode: 1, rowKept: true, saysHeld: false, stop: contentionStop("a-dead-host", 4242) });
+				} finally {
+					await unlock();
+				}
 			},
 			ROW_GUARD_MS,
 		);

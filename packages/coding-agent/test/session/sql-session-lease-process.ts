@@ -35,11 +35,13 @@
  *   `dir` as RPC `open_session` does (`via: "rpc"`), recording every `session_start` and
  *   `session_switch` with the id it saw and when, and the manager's id once a second while it
  *   switches (as an extension's heartbeat reads it), then write one turn.
- * - `{ op: "openWaiting", file, sessionDir, waitMs, closeOnWait? }`: open the session file and start the claim an
- *   explicit resume takes (`claimOpenedSession` with `waitMs`); answer once the claim says it waits for another
+ * - `{ op: "openWaiting", file, sessionDir, waitMs, closeOnWait?, gate?, gateMs? }`: open the session file and start the claim
+ *   an explicit resume takes (`claimOpenedSession` with `waitMs`); answer once the claim says it waits for another
  *   holder (`waiting: true`), or once it settled without waiting (`waiting: false`). With `closeOnWait`, the
  *   claim's `onWait` starts closing the manager and then blocks the thread until `waitMs` has passed, so the wait
- *   is over by the time it looks at the clock again.
+ *   is over by the time it looks at the clock again. With `gate` (a file path), `onWait` writes `<gate>.waiting`
+ *   and blocks the thread until the file `gate` exists (at most `gateMs`, by default `waitMs`), so the claim makes
+ *   no further attempt until the test opens the gate; a gate opened after the wait ended leaves one final attempt.
  * - `{ op: "closeWaiting" }`: close that manager while its claim may still wait.
  * - `{ op: "settleWaiting" }`: wait for that claim to settle; `held` is whether any process, this one
  *   included, holds the session's lease then.
@@ -49,6 +51,7 @@
  * It closes its sessions and exits when stdin ends.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseArgs } from "../../src/cli/args";
 import { Settings } from "../../src/config/settings";
@@ -541,6 +544,19 @@ async function handle(command: Record<string, unknown>): Promise<Record<string, 
 					if (command.closeOnWait === true) {
 						void manager.close();
 						Bun.sleepSync(waitMs + 20);
+					}
+					// The claim calls onWait in its loop, before it sleeps and tries again: blocking here holds that attempt.
+					if (typeof command.gate === "string") {
+						fs.writeFileSync(`${command.gate}.waiting`, "");
+						const gateMs = typeof command.gateMs === "number" ? command.gateMs : waitMs;
+						const until = Date.now() + gateMs;
+						while (!fs.existsSync(command.gate) && Date.now() < until) Bun.sleepSync(20);
+						if (!fs.existsSync(command.gate)) {
+							// A gate that never opened ends the claim here: it makes no further attempt, and the answer fails.
+							const closed = new Error(`the gate ${command.gate} did not open within ${gateMs} ms`);
+							waits.reject(closed);
+							throw closed;
+						}
 					}
 					waits.resolve(true);
 				},
