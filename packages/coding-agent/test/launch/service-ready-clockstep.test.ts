@@ -5,6 +5,7 @@
 // pre-launch delay against it. Neither case may extend the ready wait past its configured budget. Real daemon IPC
 // and real waits are required here: fake timers would not exercise a wall-clock step.
 import { expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import { Process } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
@@ -123,9 +124,35 @@ it("does not cut a service's ready wait across a forward step with a broker that
 }, 30_000);
 
 /**
+ * Resolves once every thread of `pid` reads stopped (`T`) in `/proc/<pid>/task/<tid>/stat`. The daemon's stop walk
+ * makes the same read: it leaves such a process stopped, but stops one that still has a running thread itself and
+ * resumes it right after the TERM, which then ends it at once. Rejects once the process is gone. No event reports the
+ * stop to the test (the daemon reaps the service), so this reads `/proc` again until the stop shows: the pause between
+ * reads only paces them, and the case's own timeout bounds the wait.
+ */
+async function untilEveryThreadStopped(pid: number): Promise<void> {
+	const tasks = `/proc/${pid}/task`;
+	while (true) {
+		const states = await Promise.all(
+			(await fs.readdir(tasks)).map(tid =>
+				fs.readFile(`${tasks}/${tid}/stat`, "latin1").then(
+					// The state follows the thread's name, which may itself hold `)`.
+					stat => stat.charAt(stat.lastIndexOf(")") + 2),
+					// A thread that ended after the listing has no state left to read.
+					() => undefined,
+				),
+			),
+		);
+		if (states.every(state => state === undefined || state === "T")) return;
+		await Bun.sleep(5);
+	}
+}
+
+/**
  * Replaces a running service with one that never becomes ready: the replace takes the daemon's 2 s stop grace before
- * the KILL, all before the new service's launch. Once ready, the replaced service is stopped (`SIGSTOP`): its process
- * shell cannot run the `SIGTERM` handler that cancels its command, so the daemon's TERM stays pending through the grace.
+ * the KILL, all before the new service's launch. Once ready, the replaced service is stopped (`SIGSTOP`), and the
+ * replace goes out once every thread of it has stopped: its process shell cannot run the `SIGTERM` handler that cancels
+ * its command, so the daemon's TERM stays pending through the grace.
  * Returns how long the second start took from its request. With `released`, the start answers lose `launchedMsAgo`, as
  * a released broker's do.
  * With `delayBeforeLaunchMs`, hold the replacement's real open request instead
@@ -161,6 +188,8 @@ async function replaceTakes(
 		const replacedPid = replaced.daemon.pids[0];
 		if (replacedPid === undefined) throw new Error("the replaced service has no pid");
 		expect(Process.fromPid(replacedPid)?.signal(os.constants.signals.SIGSTOP)).toBe(true);
+		// Outside Linux the walk stops no process itself, and there is no `/proc` to read.
+		if (process.platform === "linux") await untilEveryThreadStopped(replacedPid);
 	}
 	const requested = performance.now();
 	const outcome = await startService(
