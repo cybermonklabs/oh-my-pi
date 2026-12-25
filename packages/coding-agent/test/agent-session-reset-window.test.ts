@@ -167,6 +167,25 @@ function queueNextTurn(session: AgentSession, content: string): Promise<boolean>
 	);
 }
 
+/** A bash run that printed `output` and exited 0. */
+function bashResult(output: string): bashExecutor.BashResult {
+	return {
+		output,
+		exitCode: 0,
+		cancelled: false,
+		truncated: false,
+		totalLines: 1,
+		totalBytes: output.length,
+		outputLines: 1,
+		outputBytes: output.length,
+	};
+}
+
+/** A python cell that printed `output` and finished. */
+function pythonResult(output: string): pythonExecutor.PythonResult {
+	return { ...bashResult(output), displayOutputs: [], stdinRequested: false };
+}
+
 describe("AgentSession run starts inside a session reset", () => {
 	const harness = useSessionHarness();
 
@@ -308,8 +327,11 @@ describe("AgentSession run starts inside a session reset", () => {
 		vi.spyOn(SessionManager.prototype, "newSession").mockRejectedValueOnce(new Error("session file write failed"));
 	}
 
-	/** Parks `/new` in the session manager's switch, after its reset point and before the new session's file exists. */
-	function sessionManagerSwitchHeld(): Hold {
+	/**
+	 * Parks `/new` in the session manager's switch, after its reset point and before the new session's file exists;
+	 * `fail` throws once opened, instead of switching.
+	 */
+	function sessionManagerSwitchHeld(fail = false): Hold {
 		const switching = hold();
 		const newSession = SessionManager.prototype.newSession;
 		vi.spyOn(SessionManager.prototype, "newSession").mockImplementationOnce(async function (
@@ -317,6 +339,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			...args: Parameters<SessionManager["newSession"]>
 		) {
 			await switching.pass();
+			if (fail) throw new Error("session file write failed");
 			return newSession.apply(this, args);
 		});
 		return switching;
@@ -2199,24 +2222,13 @@ describe("AgentSession run starts inside a session reset", () => {
 		const { session, sessionManager } = await createSession({ persisted: true });
 		await session.prompt("earlier task");
 		const output = "BASH_AFTER_CLEAR_RESET";
-		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue({
-			output,
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: output.length,
-			outputLines: 1,
-			outputBytes: output.length,
-		});
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult(output));
 		const { clearing, held } = clearHeldAfterReset(session);
 		await held.reached;
-		try {
-			await session.executeBash("echo after the reset");
-		} finally {
-			held.open();
-		}
+		const command = session.executeBash("echo after the reset");
+		held.open();
 		await clearing;
+		await command;
 		await session.waitForIdle();
 		await sessionManager.flush();
 		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
@@ -2227,26 +2239,13 @@ describe("AgentSession run starts inside a session reset", () => {
 		const { session, sessionManager } = await createSession({ persisted: true });
 		await session.prompt("earlier task");
 		const output = "PYTHON_AFTER_CLEAR_RESET";
-		vi.spyOn(pythonExecutor, "executePython").mockResolvedValue({
-			output,
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: output.length,
-			outputLines: 1,
-			outputBytes: output.length,
-			displayOutputs: [],
-			stdinRequested: false,
-		});
+		vi.spyOn(pythonExecutor, "executePython").mockResolvedValue(pythonResult(output));
 		const { clearing, held } = clearHeldAfterReset(session);
 		await held.reached;
-		try {
-			await session.executePython("print('after the reset')");
-		} finally {
-			held.open();
-		}
+		const cell = session.executePython("print('after the reset')");
+		held.open();
 		await clearing;
+		await cell;
 		await session.waitForIdle();
 		await sessionManager.flush();
 		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
@@ -2336,39 +2335,22 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(messagesWith(await rebuiltFromFile(oldFile), output)).toBe(1);
 	});
 
-	it("refuses /clear when a bash command started while it waited is still running at its reset point", async () => {
+	it("starts a bash command sent while /clear waits before its reset point once /clear is done, in the cleared conversation", async () => {
 		const { session, sessionManager } = await createSession({ persisted: true });
 		await session.prompt("earlier task");
-		const output = "BASH_STARTED_IN_CLEAR_GAP";
-		const commandEnds = hold();
-		vi.spyOn(bashExecutor, "executeBash").mockImplementationOnce(async () => {
-			await commandEnds.pass();
-			return {
-				output,
-				exitCode: 0,
-				cancelled: false,
-				truncated: false,
-				totalLines: 1,
-				totalBytes: output.length,
-				outputLines: 1,
-				outputBytes: output.length,
-			};
-		});
+		const output = "BASH_SENT_IN_CLEAR_GAP";
+		const executor = vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult(output));
 		const { clearing, open } = await clearHeldBeforeReset(session);
 		const command = session.executeBash("echo in the gap");
-		try {
-			await commandEnds.reached;
-			open();
-			expect(await clearing).toBeUndefined();
-		} finally {
-			open();
-			commandEnds.open();
-		}
+		const startedInWindow = executor.mock.calls.length;
+		open();
+		expect(await clearing).toBeDefined();
 		await command;
+		expect(startedInWindow).toBe(0);
 		await session.waitForIdle();
 		await sessionManager.flush();
-		const rebuilt = await rebuiltFromFile(sessionManager.getSessionFile());
-		expect([messagesWith(rebuilt, "earlier task"), messagesWith(rebuilt, output)]).toEqual([1, 1]);
+		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
+		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), output)).toBe(1);
 	});
 
 	it("paints records of two kinds held by /clear's window in the order they were sent", async () => {
@@ -2411,23 +2393,28 @@ describe("AgentSession run starts inside a session reset", () => {
 	});
 
 	it("records a bash result queued during a run in the conversation /clear clears", async () => {
-		const { session, sessionManager, mock } = await createSession({ persisted: true });
-		await session.prompt("earlier task");
-		const output = "BASH_QUEUED_BEFORE_CLEAR";
-		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue({
-			output,
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			totalLines: 1,
-			totalBytes: output.length,
-			outputLines: 1,
-			outputBytes: output.length,
+		const modelCall = hold();
+		const { session, sessionManager, mock } = await createSession({
+			persisted: true,
+			responses: [
+				async () => {
+					await modelCall.pass();
+					return { content: ["earlier answer"] };
+				},
+			],
 		});
-		// While a run streams, the runner queues a bash result for the next turn boundary.
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
-		await session.executeBash("echo during the run");
-		Reflect.deleteProperty(session, "isStreaming");
+		const output = "BASH_QUEUED_BEFORE_CLEAR";
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult(output));
+		const running = session.prompt("earlier task");
+		try {
+			await modelCall.reached;
+			// The run streams, so the runner queues the result for the next turn boundary.
+			await session.executeBash("echo during the run");
+		} finally {
+			modelCall.open();
+		}
+		await running;
+		await session.waitForIdle();
 		expect(await session.resetSessionContext()).toBeDefined();
 		const from = mock.calls.length;
 		await session.prompt("after the clear");
@@ -2435,5 +2422,156 @@ describe("AgentSession run starts inside a session reset", () => {
 		await sessionManager.flush();
 		expect(requestsSince(mock, from)).not.toContain(output);
 		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), output)).toBe(0);
+	});
+
+	it("starts a python cell sent while /clear waits before its reset point once /clear is done, in the cleared conversation", async () => {
+		const { session, sessionManager } = await createSession({ persisted: true });
+		await session.prompt("earlier task");
+		const output = "PYTHON_SENT_IN_CLEAR_GAP";
+		const executor = vi.spyOn(pythonExecutor, "executePython").mockResolvedValue(pythonResult(output));
+		const { clearing, open } = await clearHeldBeforeReset(session);
+		const cell = session.executePython("print('in the gap')");
+		const startedInWindow = executor.mock.calls.length;
+		open();
+		expect(await clearing).toBeDefined();
+		await cell;
+		expect(startedInWindow).toBe(0);
+		await session.waitForIdle();
+		await sessionManager.flush();
+		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
+		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), output)).toBe(1);
+	});
+
+	it("starts a bash command sent while /new waits before its reset point once /new is done, in the new session", async () => {
+		const { session, sessionManager } = await createSession({ persisted: true });
+		await session.prompt("earlier task");
+		const oldFile = sessionManager.getSessionFile();
+		const output = "BASH_SENT_BEFORE_NEW_RESET";
+		const executor = vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult(output));
+		const { starting, held } = newSessionHeldBeforeReset(session);
+		await held.reached;
+		const command = session.executeBash("echo while /new waits");
+		const startedInWindow = executor.mock.calls.length;
+		held.open();
+		expect(await starting).toBe(true);
+		await command;
+		expect(startedInWindow).toBe(0);
+		await session.waitForIdle();
+		await sessionManager.flush();
+		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
+		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), output)).toBe(1);
+		expect(messagesWith(await rebuiltFromFile(oldFile), output)).toBe(0);
+	});
+
+	it("starts a bash command sent after /new's reset point once /new is done, in the new session, while one it found running stays with the old", async () => {
+		const { session, sessionManager } = await createSession({ persisted: true });
+		await session.prompt("earlier task");
+		const found = "BASH_FOUND_RUNNING_BY_NEW";
+		const output = "BASH_SENT_AFTER_NEW_RESET";
+		const running = hold();
+		const executor = vi
+			.spyOn(bashExecutor, "executeBash")
+			.mockImplementationOnce(async () => {
+				await running.pass();
+				return bashResult(found);
+			})
+			.mockResolvedValueOnce(bashResult(output));
+		const first = session.executeBash("echo running");
+		await running.reached;
+		const switching = sessionManagerSwitchHeld();
+		const starting = session.newSession();
+		await switching.reached;
+		const second = session.executeBash("echo after the reset");
+		const startedBeforeClose = executor.mock.calls.length;
+		switching.open();
+		running.open();
+		expect(await starting).toBe(true);
+		await Promise.all([first, second]);
+		expect(startedBeforeClose).toBe(1);
+		await session.waitForIdle();
+		await sessionManager.flush();
+		const rebuilt = await rebuiltFromFile(sessionManager.getSessionFile());
+		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
+		expect([messagesWith(rebuilt, output), messagesWith(rebuilt, found)]).toEqual([1, 0]);
+	});
+
+	it("starts a python cell sent while /new waits before its reset point once /new is done, in the new session", async () => {
+		const { session, sessionManager } = await createSession({ persisted: true });
+		await session.prompt("earlier task");
+		const oldFile = sessionManager.getSessionFile();
+		const output = "PYTHON_SENT_BEFORE_NEW_RESET";
+		const executor = vi.spyOn(pythonExecutor, "executePython").mockResolvedValue(pythonResult(output));
+		const { starting, held } = newSessionHeldBeforeReset(session);
+		await held.reached;
+		const cell = session.executePython("print('while /new waits')");
+		const startedInWindow = executor.mock.calls.length;
+		held.open();
+		expect(await starting).toBe(true);
+		await cell;
+		expect(startedInWindow).toBe(0);
+		await session.waitForIdle();
+		await sessionManager.flush();
+		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
+		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), output)).toBe(1);
+		expect(messagesWith(await rebuiltFromFile(oldFile), output)).toBe(0);
+	});
+
+	it("saves every record held by /clear's window before it paints any of them", async () => {
+		const { session, sessionManager } = await createSession({ persisted: true });
+		await session.prompt("earlier task");
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		const markers = ["NOTE_SAVED_BEFORE_PAINT", "ASIDE_SAVED_BEFORE_PAINT"];
+		const savedAtPaint: boolean[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type !== "message_start" && event.type !== "message_end") return;
+			if (!markers.some(marker => JSON.stringify(event.message).includes(marker))) return;
+			const entries = sessionManager.getEntries().map(entry => JSON.stringify(entry));
+			savedAtPaint.push(markers.every(marker => entries.some(entry => entry.includes(marker))));
+		});
+		const { clearing, held } = clearHeldAfterReset(session);
+		await held.reached;
+		try {
+			// The note's sender saves and paints it; the plan-mode aside is saved and painted through the agent's events.
+			await session.sendCustomMessage({
+				customType: "reset-window-note",
+				content: markers[0],
+				display: true,
+				attribution: "agent",
+			});
+			await session.sendCustomMessage(
+				{ customType: "reset-window-note", content: markers[1], display: true, attribution: "agent" },
+				{ deliverAs: "aside" },
+			);
+		} finally {
+			held.open();
+		}
+		await clearing;
+		await session.waitForIdle();
+		unsubscribe();
+		expect(savedAtPaint).toEqual([true, true, true, true]);
+	});
+
+	it("saves a plan-mode aside held by /new's window when /new fails before its switch", async () => {
+		const { session, sessionManager } = await createSession({ persisted: true });
+		await session.prompt("earlier task");
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		const marker = "ASIDE_HELD_BY_FAILED_NEW";
+		const switching = sessionManagerSwitchHeld(true);
+		const starting = session.newSession();
+		await switching.reached;
+		try {
+			// Made and saved through the agent's events, which only an attached session saves.
+			await session.sendCustomMessage(
+				{ customType: "reset-window-note", content: marker, display: true, attribution: "agent" },
+				{ deliverAs: "aside" },
+			);
+		} finally {
+			switching.open();
+		}
+		await expect(starting).rejects.toThrow("session file write failed");
+		await session.waitForIdle();
+		await sessionManager.flush();
+		expect(messagesWith(session.agent.state.messages, marker)).toBe(1);
+		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), marker)).toBe(1);
 	});
 });

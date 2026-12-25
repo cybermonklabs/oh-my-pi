@@ -1,7 +1,7 @@
 /**
  * Fleet rows (receipts, sent rows) a native host draws the moment they happen: the session saves
  * each at once, kept out of context, even while a run is live, and after the boundary of a `/clear`
- * that is clearing the conversation.
+ * that is clearing the conversation, drawn once saved.
  */
 import { describe, expect, it, vi } from "bun:test";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
@@ -9,6 +9,7 @@ import type { AgentSessionHandle } from "../../src/session/agent-session-handle"
 import { SessionMemory } from "../../src/session/session-memory";
 import { FLEET_SENT_MESSAGE_TYPE } from "../../src/ui/fleet/types";
 import { useInteractiveMode } from "../helpers/tcodingagen17";
+import { transcriptText } from "../helpers/transcript-text";
 
 describe("fleet rows", () => {
 	const fixture = useInteractiveMode({ streaming: true });
@@ -60,5 +61,33 @@ describe("fleet rows across /clear", () => {
 		);
 		expect(boundary).toBeGreaterThan(-1);
 		expect(row).toBeGreaterThan(boundary);
+	});
+
+	it("are drawn once saved, and drawn again after /reset clears the transcript", async () => {
+		const live = {
+			activeToolExecutionUpdates: () => [],
+			prompt: vi.fn(async () => {}),
+		} as unknown as AgentSessionHandle;
+		vi.spyOn(AgentLifecycleManager.global(), "ensureLive").mockResolvedValue(live);
+		// `/reset` parks in its memory reset: after its reset point and before its boundary write.
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(async () => {
+			reached.resolve();
+			await release.promise;
+		});
+		const resetting = fixture.mode.handleResetContextCommand();
+		await reached.promise;
+		let drawnWhileHeld = "";
+		try {
+			await fixture.mode.sendToAgent("UxDialogs", "tighten the radius");
+			drawnWhileHeld = transcriptText(fixture.mode.shell);
+		} finally {
+			release.resolve();
+		}
+		await resetting;
+		await fixture.session.waitForIdle();
+		expect(drawnWhileHeld).not.toContain("tighten the radius");
+		expect(transcriptText(fixture.mode.shell)).toContain("tighten the radius");
 	});
 });

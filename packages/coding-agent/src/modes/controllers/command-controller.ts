@@ -1515,6 +1515,8 @@ export class CommandController {
 		this.ctx.updateEditorBorderColor();
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();
+		// Records `/new`'s reset window held were painted as it closed, before this clear: draw them again.
+		if (this.ctx.transcriptMessages().length > 0) this.ctx.rebuildChatFromMessages();
 
 		if (label) this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
@@ -1557,6 +1559,8 @@ export class CommandController {
 		this.ctx.updateEditorBorderColor();
 		this.ctx.clearTransientSessionUi();
 		this.ctx.resetTranscript();
+		// Records the reset window held were painted as it closed, before this clear: draw them again.
+		if (this.ctx.transcriptMessages().length > 0) this.ctx.rebuildChatFromMessages();
 		const noun = result.droppedCount === 1 ? "message" : "messages";
 		this.ctx.present(() =>
 			successLineView(`Context reset — ${result.droppedCount} ${noun} dropped; session continues.`),

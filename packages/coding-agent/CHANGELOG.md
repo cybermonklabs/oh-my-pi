@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `/clear` and `/new` no longer start a run from the old conversation while clearing it; a prompt sent meanwhile is reported as dropped. Messages and output that arrive meanwhile (IRC messages, todo reminders, bash and python results) land in the conversation they belong to, and a reload shows them there: a command's output stays with the conversation the command started in, the rest joins the new one. A `/new` that fails partway no longer carries queued messages into the cleared conversation or the new session, nor the old plan's approval into the new session ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@sjawhar](https://github.com/sjawhar)).
+- `/clear` and `/new` no longer start a run from the old conversation while clearing it; a prompt sent meanwhile is reported as dropped, and a `!` or `$` command sent meanwhile runs once they finish, in the new conversation. The output of a command started before them stays with the old conversation. Messages that arrive once the old conversation is cleared, such as todo reminders and fleet rows, appear and are saved in the new one, and a reload shows them there. A `/new` that fails partway no longer carries queued messages into the cleared conversation or the new session, nor the old plan's approval into the new session ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.11] - 2026-12-23
 

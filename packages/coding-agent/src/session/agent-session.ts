@@ -1969,7 +1969,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#sessionTransitionSettled: Promise<void> | undefined;
 	#resolveSessionTransition: (() => void) | undefined;
 	#sessionTransitionDepth = 0;
-	/** Open `/clear` and `/new` reset windows ({@link #openResetWindow}); no run starts while any is open. */
+	/** Open `/clear` and `/new` reset windows ({@link #openResetWindow}); no run or command starts while any is open. */
 	#resetWindowDepth = 0;
 	/** What the open reset windows hold ({@link ResetStashEntry}), settled when the last window closes. */
 	#resetStash: ResetStashEntry[] = [];
@@ -1979,8 +1979,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#resetPointSequence = 0;
 	/** `#resetPointStamp` when the outermost open reset window opened: a different stamp means it passed a reset point. */
 	#resetWindowOpenStamp = 0;
+	/**
+	 * Resolved once the last open reset window closes. A user command sent while one is open starts then, in the
+	 * conversation the reset leaves live, as one sent during a project move starts after it ({@link executeBash}).
+	 */
+	#resetWindowClosed?: PromiseWithResolvers<void>;
 	/** A settle put back a hidden drain's batch: the transition's end schedules that drain's turn. */
 	#drainAtTransitionEnd = false;
+	/** Set while a settle makes the held records: their paints, collected in the order held, wait for every entry. */
+	#heldPaints: (() => void)[] | undefined;
 	/** Prompts that have claimed the agent; an undo of a setup's assignment-flag clear holds only if none has since. */
 	#promptClaims = 0;
 	/** Root of this session's transition tree: transitions requested from outside any running one queue on it. */
@@ -5610,6 +5617,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
+		if (this.#heldPaints && (event.type === "message_start" || event.type === "message_end")) {
+			this.#heldPaints.push(() => void this.#emitSessionEvent(event, { detachExtensions: true }));
+			return;
+		}
 		if (event.type === "tool_execution_update") {
 			// Returned background calls have no later tool result to persist their
 			// terminal frame. Keep the latest update for future focus rebuilds;
@@ -5680,8 +5691,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * event subscriber fire-and-forget, so a `message_end`/`agent_end` handler
 	 * can still be awaiting extension/subscriber/maintenance work — and thus its
 	 * `sessionManager`/`agent.state` append — after `agent.waitForIdle()`
-	 * resolves. A reset window's held saves ({@link #queueHeldSave}) are late appends
-	 * too. Dispose drains this set so a late append lands *before* the memory release.
+	 * resolves. Dispose drains this set so a late append lands *before* the memory release.
 	 */
 	#inFlightEventHandlers = new Set<Promise<void>>();
 
@@ -6420,11 +6430,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.error("Agent event bookkeeping failed", { event: event.type, role: event.message.role, error });
 		}
 		// Turn-boundary maintenance awaits this commit before draining steering;
-		// extension notifications must not own or delay the persistence work.
+		// extension notifications must not own or delay the persistence work. A held record's entry is written in its
+		// settle, before any held record is painted, so it does not wait behind the queue.
 		const messageEndPersistence =
-			event.type === "message_end"
-				? this.#queueMessageEndPersistence(event.message, eventPromptGeneration)
-				: undefined;
+			event.type !== "message_end"
+				? undefined
+				: this.#heldPaints
+					? this.#persistMessageEnd(event.message, eventPromptGeneration)
+					: this.#queueMessageEndPersistence(event.message, eventPromptGeneration);
 
 		if (event.type !== "agent_end") {
 			try {
@@ -8501,13 +8514,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Opens a reset window for `/clear` or `/new`: until its token closes, no prompt, IRC wake, agent-initiated message
-	 * or scheduled continue starts a run, since the transition's reset would meet that run unaborted. Each window holds
-	 * a token of its own, so nested windows each lower the count once; the last to close settles what they refused.
+	 * or scheduled continue starts a run, since the transition's reset would meet that run unaborted, and a user command
+	 * waits to start. Each window holds a token of its own, so nested windows each lower the count once; the last to
+	 * close settles what they refused, then starts the commands that waited.
 	 */
 	#openResetWindow(): ResetWindow {
-		if (this.#resetWindowDepth++ === 0) this.#resetWindowOpenStamp = this.#resetPointStamp;
+		if (this.#resetWindowDepth++ === 0) {
+			this.#resetWindowOpenStamp = this.#resetPointStamp;
+			this.#resetWindowClosed = Promise.withResolvers<void>();
+		}
 		return new ResetWindow(() => {
-			if (--this.#resetWindowDepth === 0) this.#settleResetStash();
+			if (--this.#resetWindowDepth !== 0) return;
+			const closed = this.#resetWindowClosed;
+			this.#resetWindowClosed = undefined;
+			try {
+				this.#settleResetStash();
+			} finally {
+				closed?.resolve();
+			}
 		});
 	}
 
@@ -8555,8 +8579,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Makes a record that starts no turn at once, or holds it while an open reset window has passed its reset point, so
-	 * it lands in the conversation that window started ({@link #holdsIdleRecords}).
+	 * Makes, saves and paints a record that starts no turn at once, or holds it while an open reset window has passed
+	 * its reset point, so it lands in the conversation that window started ({@link #holdsIdleRecords}).
 	 */
 	recordIdle(record: IdleRecord): void {
 		if (this.#holdsIdleRecords()) {
@@ -8565,21 +8589,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		record.make?.();
 		record.save?.();
+		record.paint?.();
 	}
 
 	/**
-	 * Queues a held record's own save behind the session's message saves. A held record the agent's events make is
-	 * saved by that queue, so a save made at once could reach the session file ahead of it; queued, every held record
-	 * reaches the file in the order it was made.
+	 * Makes and saves the held records in the order held, then paints them in that order. Every entry is in the session
+	 * before any of them is painted, so a view that rebuilds from the session when it sees a paint finds it, and the
+	 * transcript shows the order the file and a reload will. A record the agent's events make has its entry written by
+	 * its `message_end` at once ({@link #processAgentEvent}) and its events painted with the rest ({@link #heldPaints}).
 	 */
-	#queueHeldSave(save: () => void): void {
-		const saved = this.#messageEndPersistenceTail
-			.then(save)
-			.catch(error => logger.warn("Reset window held save failed", { error: String(error) }));
-		this.#messageEndPersistenceTail = saved;
-		// A late append, as an event handler's save is: `waitForIdle()` and disposal wait for it.
-		this.#inFlightEventHandlers.add(saved);
-		void saved.finally(() => this.#inFlightEventHandlers.delete(saved));
+	#settleIdleRecords(records: readonly IdleRecord[]): void {
+		const paints: (() => void)[] = [];
+		this.#heldPaints = paints;
+		for (const record of records) {
+			try {
+				record.make?.();
+				record.save?.();
+				if (record.paint) paints.push(record.paint);
+			} catch (error) {
+				// A throw would leave `close()` and lose the rest of the stash.
+				logger.warn("Reset window held record failed", { error: String(error) });
+			}
+		}
+		this.#heldPaints = undefined;
+		for (const paint of paints) {
+			try {
+				paint();
+			} catch (error) {
+				logger.warn("Reset window held paint failed", { error: String(error) });
+			}
+		}
 	}
 
 	/**
@@ -8604,16 +8643,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (entry.autoArm) this.#prewalk.releaseAutoArm(entry.autoArm);
 		}
 		// Held records go first: what the give-back and the hand-back return is sent by a later turn, after them.
-		for (const { idleRecord } of kept) {
-			if (!idleRecord) continue;
-			try {
-				idleRecord.make?.();
-				if (idleRecord.save) this.#queueHeldSave(idleRecord.save);
-			} catch (error) {
-				// A throw would leave `close()` and lose the rest of the stash.
-				logger.warn("Reset window held record failed", { error: String(error) });
-			}
-		}
+		this.#settleIdleRecords(kept.flatMap(entry => (entry.idleRecord ? [entry.idleRecord] : [])));
 		this.#giveBackNextTurnMessages(kept.flatMap(entry => entry.nextTurnMessages));
 		// The drain starts its turn at the transition's end: a delay-0 task scheduled here would start inside `close()`,
 		// before the transition's hooks.
@@ -9461,7 +9491,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * clears the conversation.
 	 *
 	 * Returns `undefined` without mutating anything while a response is
-	 * streaming or a foreground bash/python execution is in flight.
+	 * streaming or a foreground bash/python execution is in flight. A command
+	 * sent while it runs starts once it is done, in the cleared conversation.
 	 */
 	async resetSessionContext(): Promise<ResetSessionContextResult | undefined> {
 		const queued = this.#enterSessionTransition(() => this.resetSessionContext());
@@ -9491,12 +9522,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		//     (mirrors newSession()).
 		this.#promptGeneration++;
 		await this.#cancelPostPromptTasks();
-		// A command's result belongs to the conversation the command started in: results queued while a run streamed
-		// are recorded in the conversation being cleared, and a command started while this waited refuses the reset,
-		// as one running at the entry does.
+		// Results a run left queued belong to the conversation being cleared, so they are recorded before the reset
+		// point. No command runs here: none did at the entry, and one sent since waits for the window to close.
 		if (this.#bash.hasPendingMessages) await this.#bash.flushPending();
 		this.#eval.flushPending();
-		if (this.isBashRunning || this.isEvalRunning) return undefined;
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
 
@@ -14216,32 +14245,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Notifies session listeners of an idle display append so the interactive transcript paints it at once, instead of
-	 * on the next rebuild. A sent append is persisted before any listener sees these events, so a transcript replay
-	 * racing it always finds it — EventController defers pre-initial-render custom paints to that replay. A held
-	 * append is painted when its window's settle makes it, in the order held with the records the agent's events make,
-	 * so the transcript shows the order the file and a reload will; its save is queued just behind. Both events reach
-	 * the listeners before `#emitSessionEvent`'s first await and extension observers are detached, so nothing is
-	 * awaited: the pair is never split by another message's events, and no observer stalls the caller.
+	 * on the next rebuild. The entry is persisted before any listener sees these events (a held append's by its window's
+	 * settle, which writes every held entry before it paints any), so a transcript replay racing the append always
+	 * finds it — EventController defers pre-initial-render custom paints to that replay. Both events reach the
+	 * listeners before `#emitSessionEvent`'s first await and extension observers are detached, so nothing is awaited:
+	 * the pair is never split by another message's events, and no observer stalls the caller.
 	 */
 	#paintIdleAppend(message: CustomMessage): void {
 		void this.#emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
 		void this.#emitSessionEvent({ type: "message_end", message }, { detachExtensions: true });
 	}
 
-	/** Appends a message that starts no turn, painted when its sender shows it, or holds both ({@link #holdsIdleRecords}). */
+	/** Appends a message that starts no turn, painted when its sender shows it, or holds it ({@link #holdsIdleRecords}). */
 	#appendIdleMessage(message: CustomMessage, paint: boolean): void {
-		if (this.#holdsIdleRecords()) {
-			this.#holdIdleRecord({
-				make: () => {
-					this.agent.appendMessage(message);
-					if (paint) this.#paintIdleAppend(message);
-				},
-				save: () => this.#saveCustomMessage(message),
-			});
-			return;
-		}
-		this.#appendCustomMessage(message);
-		if (paint) this.#paintIdleAppend(message);
+		this.recordIdle({
+			make: () => this.agent.appendMessage(message),
+			save: () => this.#saveCustomMessage(message),
+			paint: paint ? () => this.#paintIdleAppend(message) : undefined,
+		});
 	}
 
 	async #sendCustomMessage<T = unknown>(
@@ -15891,18 +15912,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
+		// Eval work the abort cancelled (a `$` cell, or the eval tool's python or JS) belongs to the conversation /new
+		// leaves, so a cell's result is recorded before the reset point, as a bash command /new finds running goes to
+		// that conversation's file. The window defers a cell sent since, so only cancelled work is waited for. A dispose
+		// ends the wait: the session is being released, so it starts no new one.
+		if (!(await this.#eval.waitForIdleUnlessDisposing())) return false;
+		this.#eval.flushPending();
 		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
 		let sessionTransitioned = false;
+		let resetPointPassed = false;
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
-			// A Python cell the abort cancelled, or one started since, belongs to the conversation /new leaves: its
-			// result is recorded before the reset point, as a bash command's goes to that conversation's file.
-			await this.#eval.waitForIdleUnlessDisposing();
-			this.#eval.flushPending();
 			try {
 				this.#releaseQueuedTtsrReservations();
 				this.#passResetPoint();
+				resetPointPassed = true;
 				this.agent.reset();
 				// The reset drops the old conversation, so its queued next-turn messages and every pending IRC record go
 				// with it now, as at the session-boundary clears below; a throw before those clears cannot carry them into
@@ -16041,9 +16066,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					else this.#advisors.reattachRecorderFeeds();
 				}
 			} finally {
-				// A committed new session keeps answering whatever failed after the commit. A no-op once
-				// reconnected, after a nested transition disconnected again, or after dispose.
-				if (sessionTransitioned) this.#reconnectToAgent(disconnectGeneration);
+				// A committed new session keeps answering whatever failed after the commit. Past the reset point the
+				// window's settle makes its held records in the conversation live now, and only an attached session saves
+				// the ones the agent's events make. A no-op once reconnected, after a nested transition disconnected
+				// again, or after dispose.
+				if (resetPointPassed) this.#reconnectToAgent(disconnectGeneration);
 			}
 		}
 	}
@@ -17443,16 +17470,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// =========================================================================
 
 	/**
-	 * Execute a bash command and retain the session/branch that owned its start.
+	 * Execute a bash command and retain the session/branch that owned its start. A command sent during a project move
+	 * or while `/clear` or `/new` resets the session starts once that is done ({@link #resetWindowClosed}).
 	 * @param command The bash command to execute
 	 * @param onChunk Optional streaming callback for output
 	 * @param options.excludeFromContext If true, command output won't be sent to LLM (!! prefix)
 	 * @param options.useUserShell If true, allow caller to request configured user-shell routing
-	 * @param options.onRecorded Receives the `bashExecution` message the run is recorded as, once it is persisted, queued or held by a reset window; a throw is logged
+	 * @param options.onRecorded Receives the `bashExecution` message the run is recorded as, once it is persisted or queued; a throw is logged
 	 */
 	executeBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {
-		if (this.#projectMoveInput)
-			return this.#projectMoveInput.promise.then(() => this.executeBash(command, onChunk, options));
+		const blocked = this.#projectMoveInput ?? this.#resetWindowClosed;
+		if (blocked) return blocked.promise.then(() => this.executeBash(command, onChunk, options));
 		return this.#bash.executeBash(command, onChunk, options);
 	}
 
@@ -17482,19 +17510,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Execute Python code in the shared kernel.
-	 * Uses the same kernel session as eval's Python backend, allowing collaborative editing.
+	 * Uses the same kernel session as eval's Python backend, allowing collaborative editing. Code sent during a project
+	 * move or while `/clear` or `/new` resets the session starts once that is done ({@link #resetWindowClosed}).
 	 * @param code The Python code to execute
 	 * @param onChunk Optional streaming callback for output
 	 * @param options.excludeFromContext If true, execution won't be sent to LLM ($$ prefix)
-	 * @param options.onRecorded Receives the `pythonExecution` message the cell is recorded as, once it is persisted, queued or held by a reset window; a throw is logged
+	 * @param options.onRecorded Receives the `pythonExecution` message the cell is recorded as, once it is persisted or queued; a throw is logged
 	 */
 	executePython(
 		code: string,
 		onChunk?: (chunk: string) => void,
 		options?: PythonExecuteOptions,
 	): Promise<PythonResult> {
-		if (this.#projectMoveInput)
-			return this.#projectMoveInput.promise.then(() => this.executePython(code, onChunk, options));
+		const blocked = this.#projectMoveInput ?? this.#resetWindowClosed;
+		if (blocked) return blocked.promise.then(() => this.executePython(code, onChunk, options));
 		return this.#eval.executePython(code, onChunk, options);
 	}
 

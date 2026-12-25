@@ -42,7 +42,7 @@ export interface BashExecuteOptions {
 	excludeFromContext?: boolean;
 	useUserShell?: boolean;
 	pty?: BashPtyOptions;
-	/** Receives the `bashExecution` message the run is recorded as, once it is persisted, queued for a mid-turn flush or held by a reset window. */
+	/** Receives the `bashExecution` message the run is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: BashExecutionMessage) => void;
 }
 
