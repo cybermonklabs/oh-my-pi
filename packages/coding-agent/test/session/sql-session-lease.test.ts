@@ -10,7 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	SESSION_OPEN_CLAIM_WAIT_MS,
@@ -1358,7 +1358,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 60_000);
 
-		it("refuses a write whose fence waits past its lock bound on the lease row, and counts the claim lost", async () => {
+		it(`refuses a write past the fence's lock bound and ${adapter === "postgres" ? "keeps" : "loses"} the claim`, async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -1382,14 +1382,47 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await unlock();
 			}
 			expect({
-				refused: outcome instanceof SessionLeaseLostError,
+				refused: adapter === "postgres" ? isSessionStoreOutage(outcome) : outcome instanceof SessionLeaseLostError,
 				withinBound: elapsedMs < LOCK_SLACK_MS,
 				lost: storage.sessionClaimLost?.(ID),
-			}).toEqual({ refused: true, withinBound: true, lost: true });
+			}).toEqual({ refused: true, withinBound: true, lost: adapter !== "postgres" });
+			if (adapter === "postgres") expect(outcome).toMatchObject({ cause: { errno: "55P03" } });
 			await storage.drain().catch(() => undefined);
 			expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
 			release?.();
 		}, 30_000);
+
+		it.skipIf(adapter !== "postgres")(
+			"refuses an append past the fence's lock bound while keeping the claim and writing nothing",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				const warm = '{"type":"late","id":"l0"}\n';
+				await storage.writeText(file, transcript(ID, "before"));
+				const writer = storage.openWriter(file);
+				await writer.append(warm);
+				const stored = transcript(ID, "before") + warm;
+				const unlock = await db.lockLeaseRow(ID);
+				const started = performance.now();
+				let error: unknown;
+				try {
+					error = await rejection(writer.append('{"type":"late","id":"l1"}\n'));
+				} finally {
+					await unlock();
+				}
+				const waitedMs = performance.now() - started;
+				expect(isSessionStoreOutage(error)).toBe(true);
+				expect(error).toMatchObject({ cause: { errno: "55P03" } });
+				expect({ withinTheFenceBound: waitedMs >= 1900 && waitedMs < 4500 }).toEqual({ withinTheFenceBound: true });
+				expect(storage.sessionClaimLost?.(ID)).toBe(false);
+				await writer.close().catch(() => undefined);
+				expect((await db.row(file))?.content).toBe(stored);
+				release?.();
+			},
+			30_000,
+		);
 
 		it.skipIf(adapter !== "postgres")(
 			"opens, claims, heartbeats, writes and releases as a login that owns none of the tables",
