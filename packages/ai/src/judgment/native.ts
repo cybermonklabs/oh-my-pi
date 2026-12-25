@@ -38,7 +38,7 @@ import { assertModelCallAllowed, guardModelRequest } from "../model-call-guard";
 import { validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
-import { redactSensitiveInObject } from "../providers/transform-messages";
+import { redactAuthBrokerFileBearersInObject, redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
 import { dispatchWhenOpen, notifyRequestDispatched } from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
@@ -563,7 +563,11 @@ export class NativeJudge implements Judge {
 		options: NativeJudgeCallOptions | undefined,
 	): Promise<JudgmentResult<Q>> {
 		const encoded = this.#wire.encode(request, this.model, options?.imageAssets);
-		const body = JSON.stringify(this.#extraBody ? { ...encoded, ...this.#extraBody } : encoded);
+		// The body leaves past the chat stream's own read of the credential file: read it here, on the
+		// body as sent, extra fields included.
+		const body = JSON.stringify(
+			redactAuthBrokerFileBearersInObject(this.#extraBody ? { ...encoded, ...this.#extraBody } : encoded),
+		);
 		const hasImages = (request.images?.length ?? 0) > 0 || Object.keys(options?.imageAssets ?? {}).length > 0;
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
 		const signal = options?.signal;

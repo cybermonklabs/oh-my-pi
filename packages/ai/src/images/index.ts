@@ -12,6 +12,7 @@ import { getProviderHooks } from "../provider-hooks";
 import { assertProviderEnabled } from "../registry/oauth";
 import { isFactoryDroidModel } from "../providers/factory-droid";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { generateFactoryDroidImage } from "./factory-droid";
 import { generateGoogleImage } from "./google-generative-ai";
 import { generateOpenAIImage } from "./openai-images";
@@ -45,7 +46,9 @@ export async function generateImage(
 ): Promise<ImageGenerationResult> {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
 	assertProviderEnabled(model.provider);
-	return guardModelRequest(model, () => dispatchImage(model, request, options));
+	// Model-written text can quote the auth-broker credential file; its bearer never leaves.
+	const masked = redactAuthBrokerFileBearersInObject(request);
+	return guardModelRequest(model, () => dispatchImage(model, masked, options));
 }
 
 /**

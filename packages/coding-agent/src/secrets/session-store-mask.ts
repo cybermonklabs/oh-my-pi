@@ -3,14 +3,15 @@ import * as path from "node:path";
 import {
 	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
 	AUTH_BROKER_TOKEN_FILE_ENV,
+	authBrokerFileBearer,
 	observeAuthBrokerFileBearer,
 	observedAuthBrokerFileBearers,
+	readAuthBrokerFileBearers,
 } from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
 import { isEnoent, isEnotdir, isFsError, logger, toError } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { RACY_STAMP_WINDOW_MS } from "../tools/racy-stamp";
 import {
-	authBrokerFileBearer,
 	collectEnvSecretValues,
 	connectionUrlPasswords,
 	type Env,
@@ -563,20 +564,51 @@ export function processSessionStoreMasker(agentDir: string): SessionStoreMasker 
 }
 
 /**
- * The mask a session's stored writes apply for `where.cwd`, or `null` while its setting is off; off,
- * no masker is built. `where.agentDir` is the session's own, whose secrets.yml its provider obfuscator
- * reads. `null`, not `undefined`, as `SessionManager.storeMask` documents.
+ * The mask a session's stored writes apply for `where.cwd`. While its setting is off, no masker is
+ * built and the mask holds only the bearers of the broker credential file ({@link brokerFileStoreMask}),
+ * or is `null` without one. `where.agentDir` is the session's own, whose secrets.yml its provider
+ * obfuscator reads. `null`, not `undefined`, as `SessionManager.storeMask` documents.
  */
 export function sessionStoreMaskFor(
 	enabled: boolean,
 	where: { readonly cwd: string; readonly agentDir: string },
 ): SessionStoreMask | null {
-	return enabled ? processSessionStoreMasker(where.agentDir).snapshot(where.cwd) : null;
+	return enabled ? processSessionStoreMasker(where.agentDir).snapshot(where.cwd) : brokerFileStoreMask();
+}
+
+/** The bearers {@link brokerFileStoreMask} last built its mask from, and that mask. */
+let brokerFileMask: { readonly bearers: string; readonly mask: SessionStoreMask } | undefined;
+
+/**
+ * The mask of a write while `secrets.maskSessionStore` is off: every bearer the broker credential
+ * file has held, read again at each write, or `null` while no credential file is set. The setting
+ * governs the other sources; a launcher that uses the file keeps the bearer out of the environment,
+ * and no setting stores it.
+ */
+export function brokerFileStoreMask(): SessionStoreMask | null {
+	const bearers = [...readAuthBrokerFileBearers()];
+	if (bearers.length === 0) return null;
+	const key = bearers.join("\0");
+	if (brokerFileMask?.bearers !== key) {
+		// As the masker does, a label that would show a held value is replaced by its position.
+		const name = bearers.some(bearer => AUTH_BROKER_TOKEN_FILE_ENV.includes(bearer))
+			? "#1"
+			: AUTH_BROKER_TOKEN_FILE_ENV;
+		const marker = `${MARKER_PREFIX}file:${name}]`;
+		const literals = new Map<string, string>();
+		for (const bearer of bearers) {
+			literals.set(bearer, marker);
+			literals.set(JSON.stringify(bearer).slice(1, -1), marker);
+		}
+		const matcher = buildSessionStoreMatcher(literals, []);
+		brokerFileMask = { bearers: key, mask: new SessionStoreMask(matcher, [{ kind: "file", name }], false) };
+	}
+	return brokerFileMask.mask;
 }
 
 /**
  * Makes the history.db `record` write of session `owner.getSessionId()`: `write` gets `text` through
- * the mask `owner.storeMask()` gives (`text` itself while masking is off). A mask that cannot be
+ * the mask `owner.storeMask()` gives (`text` itself while there is none). A mask that cannot be
  * built, or that fails on `text`, skips that write and logs it: it is never made with the value
  * unmasked, and a history.db write never fails the rename or the recap it serves.
  */
@@ -613,7 +645,7 @@ export function storeMaskingOf(settings: Settings): StoreMaskingBinding {
 	return { enabled: () => cfgSecretsMaskSessionStore.get(settings), agentDir: settings.getAgentDir() };
 }
 
-/** The mask a writer for `cwd` applies under `settings` now, or `null` while their `secrets.maskSessionStore` is off. */
+/** The mask a writer for `cwd` applies under `settings` now ({@link sessionStoreMaskFor}). */
 export function settingsStoreMask(settings: Settings, cwd: string): SessionStoreMask | null {
 	return sessionStoreMaskFor(cfgSecretsMaskSessionStore.get(settings), { cwd, agentDir: settings.getAgentDir() });
 }

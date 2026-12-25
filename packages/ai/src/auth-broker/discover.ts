@@ -38,6 +38,7 @@ import type { CredentialEncryption } from "../auth/sqlite-credential-store";
 import * as AIError from "../error";
 import { AuthBrokerClient, type FetchSnapshotResult } from "./client";
 import {
+	AUTH_BROKER_BEARER_MIN_LENGTH,
 	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
 	AUTH_BROKER_TOKEN_FILE_ENV,
 	observeAuthBrokerFileBearer,
@@ -252,6 +253,12 @@ async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientC
 			if (typeof token !== "string" || !token || /[^!-~]/.test(token)) {
 				throw new AuthBrokerCredentialFileError(
 					"must contain a nonempty bearer token without spaces or control characters",
+				);
+			}
+			// A shorter bearer is one no outbound masker holds.
+			if (token.length < AUTH_BROKER_BEARER_MIN_LENGTH) {
+				throw new AuthBrokerCredentialFileError(
+					`must contain a bearer token of at least ${AUTH_BROKER_BEARER_MIN_LENGTH} characters`,
 				);
 			}
 			if (typeof url !== "string") {

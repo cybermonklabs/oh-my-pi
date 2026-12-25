@@ -40,6 +40,7 @@ import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundle
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { isSettingsInitialized, Settings } from "../config/settings";
 import {
+	brokerFileStoreMask,
 	recordMaskedHistory,
 	type SessionStoreMask,
 	type StoreMaskingBinding,
@@ -3731,16 +3732,17 @@ export class SessionManager {
 	}
 
 	/**
-	 * The mask this manager's writes apply now, or `null` while the setting is off. Off, no source
-	 * is read and no masker is built. A manager no session bound reads the setting and the agent dir
-	 * of this thread's global settings (the instance `Settings.init` made, or a worker's mirror) and
-	 * masks nothing without them. `null`, not `undefined`, so a writer that took one mask for a whole
-	 * body can pass "no mask" on without a default parameter asking again.
+	 * The mask this manager's writes apply now. While the setting is off, no other source is read and
+	 * no masker is built: the mask holds only the broker credential file's bearers, or is `null`
+	 * without that file. A manager no session bound reads the setting and the agent dir of this
+	 * thread's global settings (the instance `Settings.init` made, or a worker's mirror) and masks
+	 * only those bearers without them. `null`, not `undefined`, so a writer that took one mask for a
+	 * whole body can pass "no mask" on without a default parameter asking again.
 	 */
 	storeMask(): SessionStoreMask | null {
 		const bound = this.#storeMasking;
 		if (bound) return sessionStoreMaskFor(bound.enabled(), { cwd: this.#cwd, agentDir: bound.agentDir });
-		if (!isSettingsInitialized()) return null;
+		if (!isSettingsInitialized()) return brokerFileStoreMask();
 		return settingsStoreMask(Settings.instance, this.#cwd);
 	}
 

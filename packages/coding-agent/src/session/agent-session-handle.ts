@@ -240,7 +240,7 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult;
 	/** Path of a session artifact, or null when it is gone. */
 	getArtifactPath(id: string): Promise<string | null>;
-	/** The mask the session's stored writes apply now (the /btw history too), or `null` while its `secrets.maskSessionStore` is off. */
+	/** The mask the session's stored writes apply now (the /btw history too); `SessionManager.storeMask` says what it holds. */
 	storeMask(): SessionStoreMask | null;
 }
 

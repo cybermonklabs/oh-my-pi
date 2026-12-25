@@ -1,6 +1,7 @@
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 import { guardModelRequest } from "../model-call-guard";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { synthesizeOpenAiSpeech } from "./openai-speech";
 import type { SpeechFormat, SpeechOptions, SpeechRequest, SpeechResult } from "./types";
 import { synthesizeXaiSpeech } from "./xai-tts";
@@ -35,6 +36,8 @@ export function synthesizeSpeech(
 	options: SpeechOptions,
 ): Promise<SpeechResult> {
 	if (request.voice === undefined && model.voice !== undefined) request = { ...request, voice: model.voice };
+	// Model-written text can quote the auth-broker credential file; its bearer never leaves.
+	request = redactAuthBrokerFileBearersInObject(request);
 	return guardModelRequest(model, () => {
 		switch (model.api) {
 			case "xai-tts":

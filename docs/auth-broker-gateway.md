@@ -359,7 +359,7 @@ Broker-backed credential storage is off unless `OMP_AUTH_BROKER_TOKEN_FILE`, `OM
 
 Resolution order in `resolveAuthBrokerConfig()`:
 
-An explicit `OMP_AUTH_BROKER_TOKEN_FILE` supplies both fields before profile, URL, or token settings are read. Its `url` must use HTTP or HTTPS without embedded credentials, a query, or a fragment. Its `token` is the bearer. Use a regular file in a trusted directory; on Unix the file must belong to the client user and have no group or other permissions. If this file is missing or invalid, startup fails instead of falling back to another broker.
+An explicit `OMP_AUTH_BROKER_TOKEN_FILE` supplies both fields before profile, URL, or token settings are read. Its `url` must use HTTP or HTTPS without embedded credentials, a query, or a fragment. Its `token` is the bearer: at least 8 printable characters, without spaces. Use a regular file in a trusted directory; on Unix the file must belong to the client user and have no group or other permissions. If this file is missing or invalid, startup fails instead of falling back to another broker. Whatever `secrets.enabled` and `secrets.maskSessionStore` say, the client masks the file's bearer, and each earlier bearer the file held, in the session store, the terminal stream and every provider request. A bearer from `OMP_AUTH_BROKER_TOKEN` or the config follows those settings, as other secret environment values do.
 
 When the file variable is not set:
 

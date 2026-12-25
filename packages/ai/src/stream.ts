@@ -64,6 +64,7 @@ import type { OpenAICompletionsOptions } from "./providers/openai-completions";
 import { withOpenAIVendorBaseUrl } from "./providers/openai-vendor-model";
 import { streamPiNative } from "./providers/pi-native-client";
 import { streamSynthetic } from "./providers/synthetic";
+import { redactAuthBrokerFileBearersInContext } from "./providers/transform-messages";
 import {
 	streamAnthropic,
 	streamAntigravityCli,
@@ -572,7 +573,9 @@ export function stream<TApi extends Api>(
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
 	return guardModelCall(model, () =>
-		withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts)),
+		withThinkingLoopGuard(model, context, options, (ctx, opts) =>
+			streamUnguarded(model, redactAuthBrokerFileBearersInContext(ctx), opts),
+		),
 	);
 }
 
@@ -933,7 +936,7 @@ export function streamSimple<TApi extends Api>(
 ): AssistantMessageEventStream {
 	return guardModelCall(model, () =>
 		withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
-			streamSimpleAttempt(model, ctx, opts),
+			streamSimpleAttempt(model, redactAuthBrokerFileBearersInContext(ctx), opts),
 		),
 	);
 }

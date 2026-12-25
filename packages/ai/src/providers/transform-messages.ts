@@ -5,6 +5,11 @@ import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import type { CatalogPolicyInputs, ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import {
+	hasObservedAuthBrokerFileBearers,
+	readAuthBrokerFileBearers,
+	redactObservedAuthBrokerFileBearers,
+} from "../auth-broker/credential-file-bearers";
+import {
 	budgetDemotedToolContext,
 	extractStructuredDemotedThinking,
 	formatDemotedToolContext,
@@ -14,6 +19,7 @@ import { ThinkingInbandScanner } from "../dialect/thinking";
 import type {
 	Api,
 	AssistantMessage,
+	Context,
 	DeveloperMessage,
 	KnownApi,
 	Message,
@@ -682,7 +688,7 @@ export function withoutUnreplayedBlocks(
 	model?: Model,
 	request?: ReplayRequestState,
 ): AssistantMessage {
-	const redacted = isCredentialRedactionActive() ? redactSensitiveCredentialsInMessages([msg])[0] : msg;
+	const redacted = isOutboundRedactionActive() ? redactSensitiveCredentialsInMessages([msg])[0] : msg;
 	const turn = redacted as AssistantMessage;
 	const { allowedName, maxLength } = toolCallNameLimits(model);
 	const keepsServerTools = replaysAnthropicServerTools(turn, model);
@@ -1022,9 +1028,9 @@ function isCredentialRedactionActive(): boolean {
 /**
  * Toggle process-wide outbound credential-pattern redaction (requests outside
  * any {@link withCredentialRedaction} scope). When disabled (the default),
- * {@link redactSensitiveCredentials} and {@link redactSensitiveInObject} are
- * pass-throughs and outbound messages/system prompts leave the process
- * unmodified.
+ * {@link redactSensitiveCredentials} and {@link redactSensitiveInObject} mask
+ * only observed broker credential-file bearers, which no policy exposes, and
+ * leave the rest of outbound messages/system prompts unmodified.
  */
 export function configureCredentialRedaction(enabled: boolean): void {
 	credentialRedactionEnabled = enabled;
@@ -1040,9 +1046,15 @@ export function withCredentialRedaction<T>(enabled: boolean, fn: () => T): T {
 	return credentialRedactionScope.run(enabled, fn);
 }
 
+/** Whether outbound text needs any rewrite: credential patterns by policy, observed credential-file bearers always. */
+function isOutboundRedactionActive(): boolean {
+	return isCredentialRedactionActive() || hasObservedAuthBrokerFileBearers();
+}
+
 export function redactSensitiveCredentials(text: string): string {
-	if (!isCredentialRedactionActive()) return text;
-	return text.replace(SENSITIVE_TOKEN_RE, match => {
+	const masked = redactObservedAuthBrokerFileBearers(text);
+	if (!isCredentialRedactionActive()) return masked;
+	return masked.replace(SENSITIVE_TOKEN_RE, match => {
 		if (!hasPlausibleCredentialEntropy(match)) return match;
 		const lower = match.toLowerCase();
 		if (lower.startsWith("gh")) {
@@ -1062,44 +1074,141 @@ export function redactSensitiveCredentials(text: string): string {
 }
 
 export function redactSensitiveInObject(val: unknown): { result: unknown; changed: boolean } {
-	if (!isCredentialRedactionActive()) return { result: val, changed: false };
+	if (!isOutboundRedactionActive()) return { result: val, changed: false };
+	return mapStrings(val, redactSensitiveCredentials);
+}
+
+/** One array or object {@link mapStrings} is inside, its entries, the next one to visit, and its copy once one changed. */
+interface StringWalkFrame {
+	readonly node: object;
+	readonly entries: ReadonlyArray<readonly [string, unknown]>;
+	index: number;
+	copy: unknown[] | Record<string, unknown> | undefined;
+}
+
+/** Whether {@link mapStrings} walks into `val`: an array or plain data object, never binary data. */
+function holdsStrings(val: unknown): val is object {
+	// Binary data holds no text; walking a buffer's indices would only cost time.
+	return val !== null && typeof val === "object" && !ArrayBuffer.isView(val) && !(val instanceof ArrayBuffer);
+}
+
+/**
+ * `val` with `redact` applied to each string it holds. Copy-on-write: history is re-redacted on every
+ * request and almost never contains a credential, so unchanged subtrees are returned as-is. The walk
+ * keeps its own stack: tool arguments can nest deeper than a recursive walk reaches.
+ */
+function mapStrings(val: unknown, redact: (text: string) => string): { result: unknown; changed: boolean } {
 	if (typeof val === "string") {
-		const redacted = redactSensitiveCredentials(val);
+		const redacted = redact(val);
 		return { result: redacted, changed: redacted !== val };
 	}
-	// Copy-on-write: history is re-redacted on every request and almost never
-	// contains a credential, so unchanged subtrees are returned as-is.
-	if (Array.isArray(val)) {
-		let result: unknown[] | undefined;
-		for (let i = 0; i < val.length; i++) {
-			const sub = redactSensitiveInObject(val[i]);
-			if (!sub.changed) continue;
-			result ??= val.slice();
-			result[i] = sub.result;
+	if (!holdsStrings(val)) return { result: val, changed: false };
+	const open = (node: object): StringWalkFrame => {
+		if (!Array.isArray(node)) return { node, entries: Object.entries(node), index: 0, copy: undefined };
+		// `forEach` skips the holes of a sparse array; the copy below keeps them.
+		const entries: Array<readonly [string, unknown]> = [];
+		node.forEach((item, i) => {
+			entries.push([String(i), item]);
+		});
+		return { node, entries, index: 0, copy: undefined };
+	};
+	const replace = (frame: StringWalkFrame, value: unknown): void => {
+		// A spread keeps an object's enumerable symbol keys, such as a schema library's markers.
+		frame.copy ??= Array.isArray(frame.node) ? frame.node.slice() : { ...(frame.node as Record<string, unknown>) };
+		const key = frame.entries[frame.index][0];
+		if (Array.isArray(frame.copy)) frame.copy[Number(key)] = value;
+		else frame.copy[key] = value;
+	};
+	const stack: StringWalkFrame[] = [open(val)];
+	for (;;) {
+		const frame = stack[stack.length - 1];
+		if (frame.index < frame.entries.length) {
+			const child = frame.entries[frame.index][1];
+			if (holdsStrings(child)) {
+				stack.push(open(child));
+				continue;
+			}
+			if (typeof child === "string") {
+				const redacted = redact(child);
+				if (redacted !== child) replace(frame, redacted);
+			}
+			frame.index++;
+			continue;
 		}
-		return result ? { result, changed: true } : { result: val, changed: false };
+		stack.pop();
+		const changed = frame.copy !== undefined;
+		const result = frame.copy ?? frame.node;
+		const parent = stack[stack.length - 1];
+		if (parent === undefined) return { result, changed };
+		if (changed) replace(parent, result);
+		parent.index++;
 	}
-	if (val !== null && typeof val === "object") {
-		const entries = Object.entries(val);
-		let result: Record<string, unknown> | undefined;
-		for (const [k, v] of entries) {
-			const sub = redactSensitiveInObject(v);
-			if (!sub.changed) continue;
-			result ??= Object.fromEntries(entries);
-			result[k] = sub.result;
-		}
-		return result ? { result, changed: true } : { result: val, changed: false };
-	}
-	return { result: val, changed: false };
 }
 
 function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
-	if (!isCredentialRedactionActive()) return messages;
-	return messages.map((msg): Message => {
+	if (!isOutboundRedactionActive()) return messages;
+	const redacted = redactMessageText(messages, redactSensitiveCredentials);
+	return hasObservedAuthBrokerFileBearers() ? withoutBearerReplayCopies(redacted) : redacted;
+}
+
+/**
+ * `context` with each credential-file bearer this process has observed masked in its system prompt,
+ * messages and active and inactive tool declarations, after the credential file is read again for a
+ * rotated bearer. Every request takes it before routing: a provider hook, an extension's API and the
+ * pi-native gateway get the context before any message transform would mask it.
+ */
+export function redactAuthBrokerFileBearersInContext(context: Context): Context {
+	readAuthBrokerFileBearers();
+	if (!hasObservedAuthBrokerFileBearers()) return context;
+	const messages = withoutBearerReplayCopies(redactMessageText(context.messages, redactObservedAuthBrokerFileBearers));
+	const systemPrompt = mapStrings(context.systemPrompt, redactObservedAuthBrokerFileBearers);
+	// A tool's description and schema can come from an extension or an MCP server at run time.
+	const tools = mapStrings(context.tools, redactObservedAuthBrokerFileBearers);
+	const inactiveTools = mapStrings(context.inactiveTools, redactObservedAuthBrokerFileBearers);
+	if (messages === context.messages && !systemPrompt.changed && !tools.changed && !inactiveTools.changed) {
+		return context;
+	}
+	const redacted: Context = { ...context, messages };
+	if (systemPrompt.changed) redacted.systemPrompt = systemPrompt.result as Context["systemPrompt"];
+	if (tools.changed) redacted.tools = tools.result as Context["tools"];
+	if (inactiveTools.changed) redacted.inactiveTools = inactiveTools.result as Context["inactiveTools"];
+	return redacted;
+}
+
+/**
+ * `value` with each credential-file bearer this process has observed masked in every string, after
+ * the credential file is read again. For a request body built outside the chat stream, such as a
+ * native judgment's.
+ */
+export function redactAuthBrokerFileBearersInObject<T>(value: T): T {
+	readAuthBrokerFileBearers();
+	if (!hasObservedAuthBrokerFileBearers()) return value;
+	return mapStrings(value, redactObservedAuthBrokerFileBearers).result as T;
+}
+
+/**
+ * `messages` where a message that still holds an observed bearer replays from its masked content:
+ * its provider-native replay copy (`providerPayload`), which an encoder would send in place of the
+ * content, is dropped, and any other field that holds the bearer is masked. A message without one
+ * keeps its replay copy and signatures; the array is the same when nothing changed.
+ */
+function withoutBearerReplayCopies(messages: Message[]): Message[] {
+	const result = messages.map((msg): Message => {
+		if (!mapStrings(msg, redactObservedAuthBrokerFileBearers).changed) return msg;
+		const { providerPayload: _replayCopy, ...rest } = msg as Message & { providerPayload?: unknown };
+		const masked = mapStrings(rest, redactObservedAuthBrokerFileBearers);
+		return (masked.changed ? masked.result : rest) as Message;
+	});
+	return result.every((msg, index) => msg === messages[index]) ? messages : result;
+}
+
+/** `messages` with `redact` applied to their text, thinking and tool-call arguments; the same array when nothing changed. */
+function redactMessageText(messages: Message[], redact: (text: string) => string): Message[] {
+	const result = messages.map((msg): Message => {
 		if (msg.role === "user" || msg.role === "developer") {
 			const userMsg = msg as UserMessage | DeveloperMessage;
 			if (typeof userMsg.content === "string") {
-				const redacted = redactSensitiveCredentials(userMsg.content);
+				const redacted = redact(userMsg.content);
 				if (redacted === userMsg.content) return msg;
 				return { ...userMsg, content: redacted } as Message;
 			}
@@ -1107,7 +1216,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let changed = false;
 			const content = contentArray.map((block): UserMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
+					const redacted = redact(block.text);
 					if (redacted !== block.text) {
 						changed = true;
 						return { ...block, text: redacted };
@@ -1123,7 +1232,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let changed = false;
 			const content = toolResultMsg.content.map((block): ToolResultMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
+					const redacted = redact(block.text);
 					if (redacted !== block.text) {
 						changed = true;
 						return { ...block, text: redacted };
@@ -1142,13 +1251,13 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let replayStateChanged = false;
 			const content = assistantMsg.content.map((block): AssistantMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
+					const redacted = redact(block.text);
 					if (redacted !== block.text) {
 						changed = true;
 						return { ...block, text: redacted };
 					}
 				} else if (block.type === "thinking") {
-					const redacted = redactSensitiveCredentials(block.thinking);
+					const redacted = redact(block.thinking);
 					if (redacted !== block.thinking) {
 						changed = true;
 						replayStateChanged = true;
@@ -1156,7 +1265,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 					}
 				} else if (block.type === "toolCall") {
 					if (block.arguments) {
-						const { result: redactedArgs, changed: argsChanged } = redactSensitiveInObject(block.arguments);
+						const { result: redactedArgs, changed: argsChanged } = mapStrings(block.arguments, redact);
 						if (argsChanged) {
 							changed = true;
 							replayStateChanged = true;
@@ -1183,6 +1292,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 
 		return msg;
 	});
+	return result.every((msg, index) => msg === messages[index]) ? messages : result;
 }
 
 /** How a request replays other models' reasoning demoted to text; provider encoders forward these from their stream options. */
