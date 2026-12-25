@@ -15,6 +15,7 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../../task";
+import type { SubagentLifecycleEvent } from "../../task/types";
 import type { EventBus } from "../../utils/event-bus";
 import type {
 	RpcSubagentEventFrame,
@@ -144,7 +145,7 @@ export class RpcSubagentRegistry {
 		this.#output = output;
 		this.#unsubscribers.push(
 			observabilityBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
-				this.handleLifecycle(data as SubagentLifecyclePayload);
+				this.handleLifecycle(data as SubagentLifecycleEvent);
 			}),
 			observabilityBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, data => {
 				this.handleProgress(data as SubagentProgressPayload);
@@ -233,14 +234,20 @@ export class RpcSubagentRegistry {
 		return false;
 	}
 
-	handleLifecycle(payload: SubagentLifecyclePayload): void {
+	handleLifecycle({ initialSessionFile, ...payload }: SubagentLifecycleEvent): void {
 		const existing = this.#subagents.get(payload.id);
-		if (existing && !hasSameOwner(payload, existing)) return;
+		if (existing && !hasSameOwner({ ...payload, sessionFile: initialSessionFile ?? payload.sessionFile }, existing)) {
+			return;
+		}
 		if (!existing && payload.status !== "started") return;
 		if (payload.status === "started") {
 			this.#staleSubagentIds.delete(payload.id);
 		}
-		const sessionFile = payload.sessionFile ?? existing?.sessionFile;
+		const sessionFile =
+			initialSessionFile === undefined ? (payload.sessionFile ?? existing?.sessionFile) : payload.sessionFile;
+		if (initialSessionFile !== undefined && sessionFile === undefined) {
+			this.#transcriptSessionFilesBySubagentId.delete(payload.id);
+		}
 		const snapshot: RpcSubagentSnapshot = {
 			id: payload.id,
 			index: payload.index,

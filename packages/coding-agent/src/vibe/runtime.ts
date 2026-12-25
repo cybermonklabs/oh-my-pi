@@ -141,6 +141,8 @@ interface VibeTurn {
 
 interface VibeRecord {
 	id: string;
+	/** Whether {@link id} is this spawn's own allocation from the session's output manager (see `#spawn`). */
+	allocatedId?: boolean;
 	cli: VibeCli;
 	ownerId: string;
 	parentSessionId: string;
@@ -858,6 +860,7 @@ export class VibeSessionRegistry {
 		const createdAt = Date.now();
 		const record: VibeRecord = {
 			id,
+			allocatedId: true,
 			cli: args.cli,
 			ownerId: scope.ownerId,
 			parentSessionId: scope.parentSessionId,
@@ -1345,6 +1348,9 @@ export class VibeSessionRegistry {
 			sessionStorage: record.childStorage,
 			persistArtifacts: Boolean(sessionFile),
 			artifactsDir,
+			// Only this spawn's own allocation names a path no earlier agent stored anything at: the record carries
+			// the allocation `#spawn` took from the session's output manager for this worker.
+			newTranscript: record.allocatedId === true,
 			enableLsp: (session.enableLsp ?? true) && cfgTaskEnableLsp.get(session.settings),
 			signal,
 			eventBus: session.eventBus,

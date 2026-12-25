@@ -490,6 +490,24 @@ export interface SessionAcquireOptions extends SessionClaimOptions {
 	onWait?: (holder: SessionClaimHolder) => void;
 }
 
+/** Expected stored bytes and, on indexed stores, the title metadata stored separately from them. */
+export interface SessionBodyFingerprint {
+	digest: string;
+	title: SessionTitleUpdate | undefined;
+}
+
+/** A carried ancestor that must still hold the body this pass published. */
+export interface SessionAncestorCondition {
+	path: string;
+	size: number;
+	fingerprint: SessionBodyFingerprint;
+}
+
+/** Digest used for atomic body comparison, including by Redis's native `sha1hex`. */
+export function sessionBodyDigest(body: string | Uint8Array): string {
+	return Bun.CryptoHasher.hash("sha1", body, "hex");
+}
+
 /**
  * Optional guards applied by {@link SessionStorage.writeTextAtomic}. The
  * backend MUST check `expectedSize` and call `commitGuard()` synchronously
@@ -499,6 +517,10 @@ export interface SessionAcquireOptions extends SessionClaimOptions {
  */
 export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
+	/** Compare the existing body under the publish fence, together with a numeric `expectedSize`. */
+	expectedBody?: SessionBodyFingerprint;
+	/** Compare these ancestors under the same publish fence as the destination. */
+	expectedAncestors?: readonly SessionAncestorCondition[];
 }
 
 /**
@@ -576,6 +598,8 @@ export interface TranscriptDirectorySnapshot {
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
+	/** Whether atomic writes can compare the destination body and the bodies of its ancestors. */
+	readonly comparesSessionBody?: boolean;
 	/**
 	 * Where the blobs a session references and cannot draw again are kept
 	 * beside the local blob store, so a session resumed on another machine
@@ -1976,6 +2000,7 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 }
 
 export class FileSessionStorage implements SessionStorage {
+	readonly comparesSessionBody = true;
 	readonly crossesWorkerBoundary = true;
 
 	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
@@ -2002,7 +2027,7 @@ export class FileSessionStorage implements SessionStorage {
 	 * first and released last, so the lockfile claim below only ever runs
 	 * while this process provably owns the name.
 	 */
-	#withPublishLock(fpath: string, task: () => void): void {
+	#withPublishLock<T>(fpath: string, task: () => T): T {
 		const lockPath = this.#publishLockPath(fpath);
 		// The lock lives beside the session file: the directory may not exist
 		// yet when the first publish creates it (writeTextSync creates it for
@@ -2013,7 +2038,7 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			this.#acquirePublishLock(fpath, lockPath);
 			try {
-				task();
+				return task();
 			} finally {
 				this.#releasePublishLock(fpath, lockPath);
 			}
@@ -2320,22 +2345,23 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
-		const fd = fs.openSync(fpath, "r+");
-		try {
-			const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
-			let offset = 0;
-			while (offset < buf.length) {
-				const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-				if (written === 0) {
-					throw new Error("Short write");
+		const target = sessionPublishTarget(fpath);
+		this.#withPublishLock(target, () => {
+			const fd = fs.openSync(target, "r+");
+			try {
+				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
+				let offset = 0;
+				while (offset < buf.length) {
+					const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+					if (written === 0) throw new Error("Short write");
+					offset += written;
 				}
-				offset += written;
+			} catch (err) {
+				throw toError(err);
+			} finally {
+				fs.closeSync(fd);
 			}
-		} catch (err) {
-			throw toError(err);
-		} finally {
-			fs.closeSync(fd);
-		}
+		});
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -2561,8 +2587,18 @@ export class FileSessionStorage implements SessionStorage {
 			// The publish lock spans the freshness check through the rename (and
 			// its EPERM fallback): a cooperating appender or rewrite cannot
 			// interleave, and appenders re-open a replaced path before writing.
-			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
+			const ancestors = options?.expectedAncestors?.map(ancestor => ({
+				...ancestor,
+				target: sessionPublishTarget(ancestor.path),
+			}));
+			const publish = () => {
+				for (const ancestor of ancestors ?? []) {
+					if (sessionPublishTarget(ancestor.path) !== ancestor.target) {
+						throw new SessionWriteConflictError(ancestor.path, ancestor.size, null);
+					}
+					this.#assertExpectedBody(ancestor.target, ancestor.size, ancestor.fingerprint);
+				}
+				this.#assertExpectedBody(target, options?.expectedSize, options?.expectedBody);
 				try {
 					this.renameSync(tempPath, target);
 					return;
@@ -2570,10 +2606,48 @@ export class FileSessionStorage implements SessionStorage {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
 					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
 				}
-			});
+			};
+			if (ancestors?.length) {
+				this.#withPublishLocks(
+					[target, ...ancestors.flatMap(ancestor => [ancestor.path, ancestor.target])],
+					publish,
+				);
+			} else this.#withPublishLock(target, publish);
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
+		}
+	}
+
+	/** Acquire each distinct publication lock in canonical pathname order. */
+	#withPublishLocks<T>(paths: string[], publish: () => T): T {
+		const keys = paths.map(file => {
+			const resolved = path.resolve(file);
+			return path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved));
+		});
+		const ordered = [...new Set(keys)].sort();
+		const hold = (index: number): T => {
+			const target = ordered[index];
+			return target === undefined ? publish() : this.#withPublishLock(target, () => hold(index + 1));
+		};
+		return hold(0);
+	}
+
+	#withStablePublishTarget<T>(fpath: string, target: string, operation: () => T): T {
+		return this.#withPublishLocks([fpath, target], () => {
+			if (sessionPublishTarget(fpath) !== target) {
+				throw new SessionLockError(fpath, "the session symlink changed before writing");
+			}
+			return operation();
+		});
+	}
+
+	#assertExpectedBody(path: string, size: number | null | undefined, fingerprint?: SessionBodyFingerprint): void {
+		this.#assertExpectedSize(path, size);
+		if (!fingerprint) return;
+		const current = fs.readFileSync(path);
+		if (sessionBodyDigest(current) !== fingerprint.digest) {
+			throw new SessionWriteConflictError(path, size ?? null, current.byteLength);
 		}
 	}
 
@@ -2668,15 +2742,12 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async rename(path: string, nextPath: string): Promise<void> {
-		try {
-			await fs.promises.rename(path, nextPath);
-		} catch (err) {
-			throw toError(err);
-		}
+		const keys = [path, nextPath, sessionPublishTarget(path), sessionPublishTarget(nextPath)];
+		this.#withPublishLocks(keys, () => fs.renameSync(path, nextPath));
 	}
 
-	unlink(path: string): Promise<void> {
-		return fs.promises.unlink(path);
+	async unlink(path: string): Promise<void> {
+		this.#withPublishLocks([path, sessionPublishTarget(path)], () => fs.unlinkSync(path));
 	}
 
 	drain(): Promise<void> {
@@ -2688,10 +2759,32 @@ export class FileSessionStorage implements SessionStorage {
 	openWriter(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
 		const lockPath = this.#publishLockPath(fpath);
 		const gatePath = this.#osGatePath(lockPath);
-		return new FileSessionStorageWriter(fpath, {
+		const writerOptions = {
 			...options,
-			publishLock: (append, landed) => this.#withAppendLock(fpath, lockPath, gatePath, append, landed),
-		});
+			publishLock: (append: () => void, landed: () => boolean) => {
+				let target = fpath;
+				this.#withAppendLock(
+					fpath,
+					lockPath,
+					gatePath,
+					() => {
+						target = sessionPublishTarget(fpath);
+						if (target === fpath) append();
+					},
+					() => target !== fpath || landed(),
+				);
+				// A writer may outlive a rename that changes its path to a symlink.
+				// Release the single pathname lock before taking the ordered pair.
+				if (target !== fpath) this.#withStablePublishTarget(fpath, target, append);
+			},
+		};
+		if (options?.flags !== "w") return new FileSessionStorageWriter(fpath, writerOptions);
+		this.ensureDirSync(path.dirname(fpath));
+		return this.#withStablePublishTarget(
+			fpath,
+			sessionPublishTarget(fpath),
+			() => new FileSessionStorageWriter(fpath, writerOptions),
+		);
 	}
 
 	/** Run a synchronous session mutation under its cross-process lock. */
@@ -3398,6 +3491,8 @@ export class MemorySessionStorage implements SessionStorage {
 	// offsets and join only the requested window.
 	#files = new Map<string, MemoryFileEntry>();
 
+	readonly comparesSessionBody = true;
+
 	#requireEntry(path: string): MemoryFileEntry {
 		const entry = this.#files.get(path);
 		if (!entry) throw memoryFileNotFound(path);
@@ -3539,6 +3634,21 @@ export class MemorySessionStorage implements SessionStorage {
 
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
 		if (options?.commitGuard && !options.commitGuard()) return Promise.resolve();
+		for (const ancestor of options?.expectedAncestors ?? []) {
+			const entry = this.#files.get(ancestor.path);
+			if (
+				entry?.size !== ancestor.size ||
+				sessionBodyDigest(materializeMemoryEntry(entry)) !== ancestor.fingerprint.digest
+			) {
+				throw new SessionWriteConflictError(ancestor.path, ancestor.size, entry?.size ?? null);
+			}
+		}
+		if (options?.expectedBody) {
+			const entry = this.#files.get(path);
+			if (!entry || sessionBodyDigest(materializeMemoryEntry(entry)) !== options.expectedBody.digest) {
+				throw new SessionWriteConflictError(path, options.expectedSize ?? null, entry?.size ?? null);
+			}
+		}
 		this.writeTextSync(path, content, { expectedSize: options?.expectedSize });
 		return Promise.resolve();
 	}

@@ -18,19 +18,29 @@
  */
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
-import { transcriptByteChunks } from "./session-loader";
+import type { SessionStorageFullRead } from "./indexed-session-storage";
+import { SESSION_TITLE_SLOT_BYTES, type SessionHeader } from "./session-entries";
+import { adoptedSessionHeader, transcriptByteChunks } from "./session-loader";
 import {
 	artifactsKeyPrefix,
 	artifactsTreeKeys,
 	artifactsTreeScope,
+	SessionWriteConflictError,
 	artifactsTreeStems,
 	LINE_STREAM_CHUNK,
 	retryRacedRead,
+	type SessionAncestorCondition,
+	sessionBodyDigest,
+	type SessionBodyFingerprint,
 	type SessionStorage,
 	type SessionStorageWriter,
 } from "./session-storage";
 import { parseTitleSlotFromContent, titleUpdateFromSlot } from "./session-title-slot";
+
+export function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
+	if (!sessionFile?.endsWith(".jsonl")) return null;
+	return sessionFile.slice(0, -".jsonl".length);
+}
 
 /**
  * Every file `storage` holds under `dir` whose name matches `pattern`
@@ -131,6 +141,7 @@ export async function copyTranscriptTree(
  * copy and throws. A full rewrite or delete of `from` between two chunks
  * removes the partial copy and copies `from` again from its start, as often
  * as {@link retryRacedRead} allows.
+ *
  */
 export async function copyTranscript(storage: SessionStorage, from: string, to: string): Promise<boolean> {
 	let head: string;
@@ -146,6 +157,150 @@ export async function copyTranscript(storage: SessionStorage, from: string, to: 
 	const title = titleUpdateFromSlot(parseTitleSlotFromContent(head));
 	if (title) await storage.updateSessionTitle(to, title);
 	return true;
+}
+
+/** The destination body this carry last published and a hint about its source. */
+export interface CarriedVersion {
+	size: number;
+	fingerprint: SessionBodyFingerprint;
+	/** Journal identity from these same source bytes. A different journal cannot replace this branch. */
+	journal: string;
+	/** What the source looked like when this body was read from it, for a pass that need not read it again. */
+	source?: { size: number; mtimeMs: number };
+}
+
+/** A body a carried copy publishes ({@link readCarriedBody}), with the version it will be once published. */
+export interface CarriedBody extends CarriedVersion {
+	/** Whole records only, so a source read between two appends publishes nothing of its torn last record. */
+	body: string;
+	parentSession: string | undefined;
+}
+
+/**
+ * The transcript at `from` as a carried copy would publish it, or `undefined` when it is gone or holds no whole
+ * record yet. The body ends at its last *complete* record: a source caught between the two writes of one append
+ * ends mid-record, and half a record is not a transcript, so the rest waits for the pass that finds it whole. A
+ * final record that is complete but carries no terminal newline is read (a load accepts it, so cutting it would
+ * drop a valid entry from every copy) and then **terminated**: the copy is a file another writer appends to, and
+ * an append at an unterminated boundary would join its record to the one before it on a single line, which the
+ * next load reads as one malformed record. The source's missing newline is the source's business.
+ */
+export async function readCarriedBody(storage: SessionStorage, from: string): Promise<CarriedBody | undefined> {
+	let text: string;
+	try {
+		text = await storage.readText(from);
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+	const terminated = text.lastIndexOf("\n") + 1;
+	const tail = text.slice(terminated);
+	const body = tail.trim().length > 0 && isCompleteRecord(tail) ? `${text}\n` : text.slice(0, terminated);
+	if (!body) return undefined;
+	const size = Buffer.byteLength(body, "utf8");
+	// The complete body lets header adoption use these exact bytes without reopening the source.
+	const header = await adoptedSessionHeader(from, storage, size, body, size);
+	if (!header) return undefined;
+	return {
+		body,
+		size,
+		fingerprint: carriedFingerprint(body),
+		journal: JSON.stringify([header.id, carriedJournalStamp(header)]),
+		parentSession: header.parentSession,
+	};
+}
+
+function carriedFingerprint(body: string): SessionBodyFingerprint {
+	return {
+		digest: sessionBodyDigest(body),
+		title: titleUpdateFromSlot(parseTitleSlotFromContent(body)),
+	};
+}
+
+/** Whether `line` is a whole record as a load reads one: a JSON value, and not the half of one a torn write left. */
+function isCompleteRecord(line: string): boolean {
+	try {
+		JSON.parse(line);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Header fields that distinguish a journal from a replacement reusing its ID. */
+export function carriedJournalStamp(header: SessionHeader): string {
+	return JSON.stringify([header.timestamp, header.cwd, header.parentSession ?? null]);
+}
+
+/**
+ * A destination parent backed by the exact stored root bytes and every successful publish below it.
+ * The only way to extend it is to publish a direct child while the same write fence checks the whole chain.
+ */
+export class CarriedDestination {
+	private constructor(
+		private readonly storage: SessionStorage,
+		private readonly parent: SessionAncestorCondition,
+		private readonly ancestors: readonly SessionAncestorCondition[],
+	) {}
+
+	static async readRoot(
+		storage: SessionStorage,
+		file: string,
+		journal: { id: string; stamp: string },
+	): Promise<CarriedDestination | undefined> {
+		if (!storage.comparesSessionBody) return undefined;
+		let snapshot: string | SessionStorageFullRead;
+		try {
+			await storage.refresh?.({ paths: [file] });
+			snapshot = await storage.readText(file, "stored");
+		} catch (error) {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		}
+		// Hash the exact stored bytes, with any separate title metadata from the same read.
+		const text = typeof snapshot === "string" ? snapshot : snapshot.text;
+		const size = Buffer.byteLength(text, "utf8");
+		const header = await adoptedSessionHeader(file, storage, size, text, size);
+		if (!header || header.id !== journal.id || carriedJournalStamp(header) !== journal.stamp) return undefined;
+		const title =
+			typeof snapshot === "string" ? titleUpdateFromSlot(parseTitleSlotFromContent(text)) : snapshot.title;
+		const fingerprint = { digest: sessionBodyDigest(text), title };
+		return new CarriedDestination(storage, { path: file, size, fingerprint }, []);
+	}
+
+	/**
+	 * The collector follows directories, so a header naming the root cannot authorize a grandchild at a deeper
+	 * path. The store checks each ancestor and the target in the same operation that installs the new bytes.
+	 * The title travels in those bytes, also supplying the separately indexed title on keyed stores.
+	 */
+	async publishChild(
+		to: string,
+		body: CarriedBody,
+		previous: CarriedVersion | null,
+	): Promise<CarriedDestination | undefined> {
+		if (previous && previous.journal !== body.journal) return undefined;
+		const stem = artifactsDirectoryFor(this.parent.path);
+		if (stem === null) return undefined;
+		const prefix = artifactsKeyPrefix(stem);
+		if (!to.startsWith(prefix) || path.basename(to) !== to.slice(prefix.length)) return undefined;
+		const ancestors = [...this.ancestors, this.parent];
+		await this.storage.load?.({ paths: [to] });
+		try {
+			await this.storage.writeTextAtomic(to, body.body, {
+				expectedSize: previous?.size ?? null,
+				expectedBody: previous?.fingerprint,
+				expectedAncestors: ancestors,
+			});
+		} catch (error) {
+			if (error instanceof SessionWriteConflictError) return undefined;
+			throw error;
+		}
+		return new CarriedDestination(
+			this.storage,
+			{ path: to, size: body.size, fingerprint: body.fingerprint },
+			ancestors,
+		);
+	}
 }
 
 /** One pass of {@link copyTranscript}: the head of `from` it copied; on any failure it removes the partial copy and throws. */

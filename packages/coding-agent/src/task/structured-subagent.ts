@@ -772,11 +772,39 @@ export async function reserveStructuredSubagentId(
 	identity: StructuredSubagentIdentity | undefined,
 ): Promise<string> {
 	if (identity?.id) return identity.id;
+	// The allocation stays with the id, unclaimed: the spawn this id is reserved for takes it
+	// ({@link reserveStructuredSubagentIdentity}), and a reservation that never spawns spends nothing.
+	return await outputManagerOf(session).allocate(sanitizeAgentId(identity?.label) ?? generateTaskName());
+}
+
+/** The session's allocator, created and kept on the session the first time a spawn needs one. */
+function outputManagerOf(session: ToolSession): AgentOutputManager {
 	const manager =
 		session.agentOutputManager ??
 		new AgentOutputManager(session.getArtifactsDir ?? (() => null), { storage: sessionTreeStorage(session) });
 	session.agentOutputManager ??= manager;
-	return manager.allocate(sanitizeAgentId(identity?.label) ?? generateTaskName());
+	return manager;
+}
+
+/**
+ * {@link reserveStructuredSubagentId} with what the caller needs to know about the id: `allocated` only for an id
+ * the session's {@link AgentOutputManager} allocated for this spawn — one this call takes from it, or one a caller
+ * reserved from it and has not spawned under yet ({@link AgentOutputManager.claimAllocation}). An id named from
+ * outside, and one whose allocation another spawn already used, are not allocated, whatever their spelling, and a
+ * spawn under them opens its transcript as always.
+ */
+export async function reserveStructuredSubagentIdentity(
+	session: ToolSession,
+	identity: StructuredSubagentIdentity | undefined,
+): Promise<{ id: string; allocated: boolean }> {
+	const manager = outputManagerOf(session);
+	// An id the caller reserved up front: only its allocator can say that this spawn is the one it was reserved
+	// for, and it says so once (`claimAllocation`). Nothing a caller passes makes an id an allocation.
+	if (identity?.id) return { id: identity.id, allocated: manager.claimAllocation(identity.id) };
+	const id = await manager.allocate(sanitizeAgentId(identity?.label) ?? generateTaskName());
+	// This spawn is the one that allocation was made for; a later spawn naming the same id is not.
+	manager.claimAllocation(id);
+	return { id, allocated: true };
 }
 
 interface ArtifactLease {
@@ -902,6 +930,8 @@ function buildExecutorOptions(
 	policy: EffectiveSubagentPolicy,
 	lease: ArtifactLease,
 	id: string,
+	/** Whether `id` is this spawn's own allocation (see {@link reserveStructuredSubagentIdentity}). */
+	allocated: boolean,
 ): ExecutorOptions {
 	const { session } = request;
 	const preparedSession = policy.preparedSession;
@@ -954,6 +984,9 @@ function buildExecutorOptions(
 		sessionStorage: lease.storage,
 		persistArtifacts: !lease.temporary,
 		artifactsDir: lease.artifactsDir,
+		// Only this spawn's own allocation names a transcript path no earlier agent stored anything at; an id the
+		// caller named itself, or one another spawn allocated, may name one.
+		newTranscript: allocated,
 		enableLsp: policy.enableLsp,
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
@@ -1163,12 +1196,13 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			? (result: SingleResult) => request.session.recordEvalSubagentUsage?.(result.usage?.output ?? 0)
 			: undefined;
 	try {
-		const id = await reserveStructuredSubagentId(request.session, {
+		const reserved = await reserveStructuredSubagentIdentity(request.session, {
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
+		const id = reserved.id;
 		if (policy.preparedSession === undefined) await refreshSkillsForAutoload(request.session, policy.agent);
-		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+		const baseOptions = buildExecutorOptions(request, policy, lease, id, reserved.allocated);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};

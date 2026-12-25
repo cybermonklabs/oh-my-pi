@@ -35,12 +35,15 @@ import {
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
 	type SessionAcquireOptions,
+	type SessionAncestorCondition,
+	type SessionBodyFingerprint,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
 	SessionWriteConflictError,
+	sessionBodyDigest,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -3953,6 +3956,7 @@ interface LeaseFence {
 }
 
 class SqlSessionStorageBackend implements SessionStorageBackend {
+	readonly comparesSessionBody = true;
 	readonly #client: SqlSessionStorageClient;
 	readonly #adapter: SqlSessionStorageAdapter;
 	readonly #table: string;
@@ -6071,6 +6075,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
 		const rows = (await this.#exclusive(() => this.#readOne("readFull", this.#q.readFull, { path }))) as ContentRow[];
+		return this.#fullReadFromRows(path, rows);
+	}
+
+	#fullReadFromRows(path: string, rows: ContentRow[]): SessionStorageFullRead | null {
 		let session: ContentRow | undefined;
 		const parts: Array<{ offset: number; content: string }> = [];
 		for (const row of rows) {
@@ -6693,6 +6701,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
@@ -6705,7 +6715,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.#withBlobRefs(named, allowGone =>
 			this.#fencedTransaction("writeFull", fences, async transaction => {
 				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+				await this.#replaceRow(
+					transaction,
+					path,
+					mtimeMs,
+					title,
+					bytes.byteLength,
+					expectedSize,
+					expectedBody,
+					expectedAncestors,
+				);
 				// A created session also drops parts orphaned under its path.
 				await this.#replaceParts(transaction, path, bytes);
 				await this.#setIdRow(transaction, path, sid);
@@ -6822,6 +6841,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title: SessionTitleUpdate | undefined,
 		byteLength: number,
 		expectedSize: number | null | undefined,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
 	): Promise<void> {
 		const row = {
 			path,
@@ -6831,20 +6852,48 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title?.updatedAt ?? null,
 			len: byteLength,
 		};
-		if (expectedSize === null) {
-			const result = await run(transaction, this.#q.insertRowIfMissing, row);
-			const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
-			if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
-			return;
+		const destination = { path, size: expectedSize, fingerprint: expectedBody };
+		const checks = expectedAncestors?.length
+			? [...expectedAncestors, destination].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+			: [destination];
+		// Lock in path order before the first consistent body read fixes MySQL's repeatable-read snapshot.
+		for (const check of checks) {
+			if (check.size === null) {
+				const result = await run(transaction, this.#q.insertRowIfMissing, row);
+				const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
+				if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
+			} else if (check.size !== undefined || expectedAncestors?.length) {
+				const actual = await this.#lockSize(transaction, check.path);
+				if (check.size !== undefined && actual !== check.size) {
+					throw new SessionWriteConflictError(check.path, check.size, actual);
+				}
+			}
 		}
-		// The size check reads `byte_len` under the row lock rather than
-		// trusting a conditional UPDATE's row count, which MySQL reports
-		// as 0 for a matched row whose values did not change.
-		if (expectedSize !== undefined) {
-			const actualSize = await this.#lockSize(transaction, path);
-			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		for (const check of checks) {
+			if (check.fingerprint && typeof check.size === "number") {
+				await this.#assertLockedBody(transaction, check.path, check.size, check.fingerprint);
+			}
 		}
-		await run(transaction, this.#q.upsertRow, row);
+		if (expectedSize !== null) await run(transaction, this.#q.upsertRow, row);
+	}
+
+	async #assertLockedBody(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		expectedSize: number,
+		expectedBody: SessionBodyFingerprint,
+	): Promise<void> {
+		const rows = (await run(transaction, this.#q.readFull, { path })) as ContentRow[];
+		const current = this.#fullReadFromRows(path, rows);
+		if (
+			!current ||
+			sessionBodyDigest(current.text) !== expectedBody.digest ||
+			current.title?.title !== expectedBody.title?.title ||
+			current.title?.source !== expectedBody.title?.source ||
+			current.title?.updatedAt !== expectedBody.title?.updatedAt
+		) {
+			throw new SessionWriteConflictError(path, expectedSize, expectedSize);
+		}
 	}
 
 	async #lockSize(transaction: SqlSessionStorageTransaction, path: string): Promise<number | null> {

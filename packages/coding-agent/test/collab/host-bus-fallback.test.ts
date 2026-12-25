@@ -94,17 +94,28 @@ describe("collab host bus fallback", () => {
 				parentToolCallId: "call-fallback",
 				index: 1,
 			});
+			hostBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+				id: "FallbackScout",
+				agent: "task",
+				agentSource: "bundled",
+				status: "completed",
+				index: 1,
+				sessionFile: "/sessions/worker-sibling.jsonl",
+				initialSessionFile: "/sessions/worker.jsonl",
+			});
 
 			const deadline = Date.now() + 5000;
-			while (Date.now() < deadline && mirrored.length === 0) {
+			while (Date.now() < deadline && mirrored.length < 2) {
 				await Bun.sleep(5);
 			}
 			// Give any duplicate emit a tick to land before counting.
 			await Bun.sleep(25);
 
-			expect(mirrored.length).toBe(1);
+			expect(mirrored).toHaveLength(2);
 			expect(mirrored[0]?.id).toBe("FallbackScout");
 			expect(mirrored[0]?.status).toBe("started");
+			expect(mirrored[1]).toMatchObject({ status: "completed", sessionFile: "/sessions/worker-sibling.jsonl" });
+			expect(mirrored[1]).not.toHaveProperty("initialSessionFile");
 		} finally {
 			guestSocket.close();
 			await host.stop("test cleanup").catch(() => {});

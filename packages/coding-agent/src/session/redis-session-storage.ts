@@ -19,6 +19,8 @@ import {
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
 	SESSION_HEADER_PREFIX_BYTES,
+	type SessionAncestorCondition,
+	type SessionBodyFingerprint,
 	SessionReadConflictError,
 	SessionWriteConflictError,
 	sessionIdRowKey,
@@ -109,10 +111,10 @@ function refusedAtDispatch(error: unknown, command: string): boolean {
 // (filling or done), else 0: the mark the client last saw (`#indexSeen`). A
 // read trusts the derived keys only where the mark reads `done:` in the same
 // script. A mark of another type fails the script's GET, before any write.
-function indexMode(baseKeys: number): string {
+function indexMode(baseKeys: number, keyCount = "#KEYS"): string {
 	return `local INDEXED = false
-if #KEYS > ${baseKeys} then
-	local mark = redis.call("GET", KEYS[#KEYS])
+if ${keyCount} > ${baseKeys} then
+	local mark = redis.call("GET", KEYS[${keyCount}])
 	INDEXED = mark ~= false
 end`;
 }
@@ -494,16 +496,35 @@ end`;
 // PATH_INDEX); ARGV the content, the session's path, its mtime, "1" with its
 // title metadata (else "0" and ""), the size the write expects the key to have
 // ("" for any, -1 for none), the new generation's token and the id the
-// content's header names ("" for none). Returns {1, the content's byte length,
-// the mark} (see indexMode); a size other than the expected writes nothing and
-// returns {0, the size or -1, the mark}. On a filling or enabled prefix every
-// actual metadata/index type and command is checked before SET. An unmarked
-// prefix keeps the base's hash reads and SET/metadata order, including errors.
+// content's header names ("" for none), then the optional previous body's digest
+// and title metadata. Further KEYS are ancestor file keys, one per ARGV group
+// of path, length, digest and title metadata. The script compares them before
+// writing the descendant. On success it returns {1, length, index mark}. A
+// failed comparison returns {0, size or -1, index mark}, with a one-based
+// ancestor index inserted before the mark when an ancestor changed.
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
-${indexMode(4)}
-${idRows("KEYS[#KEYS]")}
+local ancestors = math.floor((#ARGV - 10) / 4)
+local write_keys = #KEYS - ancestors
+${indexMode(4, "write_keys")}
+${idRows("KEYS[write_keys]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
+local function title_fields(raw)
+	if raw == "" then return end
+	local ok, value = pcall(cjson.decode, raw)
+	if not ok or type(value) ~= "table" or type(value.updatedAt) ~= "string" or value.updatedAt == "" then
+		return
+	end
+	local title = type(value.title) == "string" and value.title or nil
+	local source = (value.source == "auto" or value.source == "user") and value.source or nil
+	return value.updatedAt, title, source
+end
+local function same_title(raw, expected)
+	if raw == expected then return true end
+	local at, title, source = title_fields(raw)
+	local expected_at, expected_title, expected_source = title_fields(expected)
+	return at == expected_at and title == expected_title and source == expected_source
+end
 local expected = ARGV[6]
 if expected ~= "" then
 	local actual = -1
@@ -512,6 +533,22 @@ if expected ~= "" then
 	end
 	if actual ~= tonumber(expected) then
 		return {0, actual, INDEXED and 1 or 0}
+	end
+	if ARGV[9] and ARGV[9] ~= "" then
+		local body = redis.call("GET", KEYS[1])
+		local title = redis.call("HGET", KEYS[3], ARGV[2]) or ""
+		if not body or redis.sha1hex(body) ~= ARGV[9] or not same_title(title, ARGV[10]) then
+			return {0, actual, INDEXED and 1 or 0}
+		end
+	end
+end
+for i = 1, ancestors do
+	local at = 11 + (i - 1) * 4
+	local body = redis.call("GET", KEYS[write_keys + i])
+	local size = body and string.len(body) or -1
+	if size ~= tonumber(ARGV[at + 1]) or redis.sha1hex(body) ~= ARGV[at + 2] or
+		not same_title(redis.call("HGET", KEYS[3], ARGV[at]) or "", ARGV[at + 3]) then
+		return {0, size, i, INDEXED and 1 or 0}
 	end
 end
 redis.call("HGET", KEYS[2], ARGV[2])
@@ -1598,6 +1635,7 @@ export class RedisSessionStorage extends IndexedSessionStorage {
 }
 
 class RedisSessionStorageBackend implements SessionStorageBackend {
+	readonly comparesSessionBody = true;
 	readonly #client: RedisSessionStorageClient;
 	readonly #prefix: string;
 	readonly #scanCount: number;
@@ -2158,22 +2196,40 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
 	): Promise<void> {
 		const base = [this.#fileKey(path), this.#metaKey(), this.#titleMetaKey(), this.#generationKey()];
-		const { reply: result } = await this.#write(WRITE_FULL_SCRIPT, [...base, ...this.#indexKeys()], base, [
-			content,
-			path,
-			String(mtimeMs),
-			title ? "1" : "0",
-			title ? encodeTitleMeta(title) : "",
-			expectedSize === undefined ? "" : String(expectedSize ?? -1),
-			crypto.randomUUID(),
-			storedSessionId(content) ?? "",
-		]);
-		if (expectedSize === undefined) return;
+		const ancestorKeys = expectedAncestors?.map(ancestor => this.#fileKey(ancestor.path)) ?? [];
+		const { reply: result } = await this.#write(
+			WRITE_FULL_SCRIPT,
+			[...base, ...this.#indexKeys(), ...ancestorKeys],
+			[...base, ...ancestorKeys],
+			[
+				content,
+				path,
+				String(mtimeMs),
+				title ? "1" : "0",
+				title ? encodeTitleMeta(title) : "",
+				expectedSize === undefined ? "" : String(expectedSize ?? -1),
+				crypto.randomUUID(),
+				storedSessionId(content) ?? "",
+				expectedBody?.digest ?? "",
+				expectedBody?.title ? encodeTitleMeta(expectedBody.title) : "",
+				...(expectedAncestors?.flatMap(({ path, size, fingerprint }) => [
+					path,
+					String(size),
+					fingerprint.digest,
+					fingerprint.title ? encodeTitleMeta(fingerprint.title) : "",
+				]) ?? []),
+			],
+		);
+		if (expectedSize === undefined && !ancestorKeys.length) return;
 		const [status, size] = writeReply(result);
 		if (status === 1) return;
-		throw sizeConflict(path, expectedSize, size);
+		const ancestor =
+			Array.isArray(result) && result.length === 4 ? expectedAncestors?.[Number(result[2]) - 1] : undefined;
+		throw sizeConflict(ancestor?.path ?? path, ancestor?.size ?? expectedSize ?? null, size);
 	}
 
 	/**
