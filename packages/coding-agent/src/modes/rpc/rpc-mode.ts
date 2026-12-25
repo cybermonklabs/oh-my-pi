@@ -13,7 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type QueuedDeliveryHold, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -649,15 +649,18 @@ function isRpcAbort(command: RpcCommand): boolean {
 }
 
 /**
- * Lets an `abort` or `abort_and_prompt` frame reach a direct `compact` or `handoff` that the serial queue holds it
- * behind.
+ * Lets an `abort`, `abort_and_prompt` or `abort_and_restore_queue` frame reach a direct `compact` or `handoff` that the
+ * serial queue holds it behind.
  *
- * The pass keeps its place, so every frame behind it still waits for its answer. An `abort` or `abort_and_prompt` read
- * after the pass's frame stops the pass at once: as it is read when the pass runs, or before the pass touches the session
- * when it was read while the pass still waited. The abort frame itself then runs in its own place. An abort read while
- * startup still runs stops nothing: startup's held `compact` and `handoff` run whether or not an abort followed them.
- * `abort_and_restore_queue` stops nothing early either: it takes the queued input back before it aborts, which it can
- * only do in its own place without running ahead of earlier frames that edit that queue.
+ * The pass keeps its place, so every frame behind it still waits for its answer. An abort frame read after the pass's
+ * frame stops the pass at once: as it is read when the pass runs, or before the pass touches the session when it was
+ * read while the pass still waited. The abort frame itself then runs in its own place. An abort read while startup
+ * still runs stops nothing: startup's held `compact` and `handoff` run whether or not an abort followed them.
+ *
+ * `abort_and_restore_queue` takes the queued input back only in its own place, after any earlier frame that edits that
+ * queue. So before it stops a pass it holds back every delivery of that input ({@link QueuedDeliveryHold}), or the
+ * stopped pass's cleanup, or a prompt its barrier released, would send it to the model first. One hold per restore
+ * frame, however many passes that frame stops; {@link releaseFor} ends it once the frame has run.
  *
  * A running pass stops through its maintenance record: the signal {@link begin} returns is one the pass takes its
  * record with, so aborting it cancels the record.
@@ -667,8 +670,21 @@ export class RpcDirectPasses {
 	readonly #readAt = new WeakMap<object, number>();
 	/** The number the latest `abort` or `abort_and_prompt` read after startup was read at. */
 	#lastAbortAt = 0;
+	/** The latest `abort_and_restore_queue` read after startup, with the number it was read at. */
+	#lastRestore: { command: RpcCommand; sequence: number } | undefined;
 	/** The direct pass running now: the number its frame was read at, and the controller that stops it. */
 	#running: { sequence: number; controller: AbortController } | undefined;
+	/** Each restore frame's hold on queued delivery, until {@link releaseFor} ends it. */
+	readonly #restoreHolds = new WeakMap<object, QueuedDeliveryHold>();
+	/** The same holds, enumerable, so {@link releaseHolds} can end the ones no frame will run for. */
+	readonly #liveHolds = new Set<QueuedDeliveryHold>();
+	/** Set by {@link releaseHolds}: the holds have been swept, and no later pass may take one. */
+	#swept = false;
+	readonly #holdQueuedDelivery: () => QueuedDeliveryHold;
+
+	constructor(holdQueuedDelivery: () => QueuedDeliveryHold) {
+		this.#holdQueuedDelivery = holdQueuedDelivery;
+	}
 
 	/** Call as each frame is read, before it is queued. */
 	accept(command: RpcCommand, startupComplete: boolean): void {
@@ -676,9 +692,14 @@ export class RpcDirectPasses {
 		if (!isRecord(command)) return;
 		const sequence = ++this.#sequence;
 		this.#readAt.set(command, sequence);
-		if (!startupComplete || (command.type !== "abort" && command.type !== "abort_and_prompt")) return;
-		this.#lastAbortAt = sequence;
-		this.#running?.controller.abort(USER_INTERRUPT_LABEL);
+		if (!startupComplete) return;
+		if (command.type === "abort" || command.type === "abort_and_prompt") {
+			this.#lastAbortAt = sequence;
+			this.#stop();
+		} else if (command.type === "abort_and_restore_queue") {
+			this.#lastRestore = { command, sequence };
+			this.#stop(command);
+		}
 	}
 
 	/**
@@ -689,13 +710,58 @@ export class RpcDirectPasses {
 		const controller = new AbortController();
 		const sequence = this.#readAt.get(command) ?? this.#sequence;
 		this.#running = { sequence, controller };
-		if (this.#lastAbortAt > sequence) controller.abort(USER_INTERRUPT_LABEL);
+		const restore = this.#lastRestore;
+		// A restore frame read after this one holds the queue before it stops the pass, as it does while one runs.
+		if (restore && restore.sequence > sequence) this.#stop(restore.command);
+		else if (this.#lastAbortAt > sequence) controller.abort(USER_INTERRUPT_LABEL);
 		return controller.signal;
 	}
 
 	/** The pass whose signal this is answered. */
 	end(signal: AbortSignal): void {
 		if (this.#running?.controller.signal === signal) this.#running = undefined;
+	}
+
+	/**
+	 * End `command`'s hold on queued delivery, if it took one and it is still up. Call once the frame has run,
+	 * whatever its outcome; a disconnect that ended every hold first leaves nothing to end here.
+	 */
+	releaseFor(command: RpcCommand): void {
+		if (!isRecord(command)) return;
+		const hold = this.#restoreHolds.get(command);
+		this.#restoreHolds.delete(command);
+		if (!hold || !this.#liveHolds.delete(hold)) return;
+		hold.release();
+	}
+
+	/**
+	 * End every hold still up: the frames that took them will never run (the client is gone). The sweep is final,
+	 * so a pass that reaches its turn afterwards takes no hold: nothing would be left to end it, and the
+	 * {@link accept} path after a sweep rests on that alone, with no refusal at the call site covering it.
+	 *
+	 * The set is emptied before a single hold is released: a `releaseFor` that re-enters from inside `release()`
+	 * would otherwise still find its hold here and end it a second time.
+	 */
+	releaseHolds(): void {
+		this.#swept = true;
+		const holds = [...this.#liveHolds];
+		this.#liveHolds.clear();
+		for (const hold of holds) hold.release();
+	}
+
+	/**
+	 * Stop the pass running now. For a restore frame, hold queued delivery first, once per frame, also when the pass
+	 * is already stopping from an earlier abort: its cleanup still delivers the input the restore is about to take.
+	 */
+	#stop(restore?: RpcCommand): void {
+		const running = this.#running;
+		if (!running) return;
+		if (restore && isRecord(restore) && !this.#swept && !this.#restoreHolds.has(restore)) {
+			const hold = this.#holdQueuedDelivery();
+			this.#restoreHolds.set(restore, hold);
+			this.#liveHolds.add(hold);
+		}
+		if (!running.controller.signal.aborted) running.controller.abort(USER_INTERRUPT_LABEL);
 	}
 }
 
@@ -2284,7 +2350,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// that runs or waits before it commits, and one that comes to its turn afterwards is refused before it touches the
 	// session. Ordinary frames are not affected: they still run, in order, before the process exits.
 	const rpcInputClosed = new AbortController();
-	const directPasses = new RpcDirectPasses();
+	const directPasses = new RpcDirectPasses(() => session.agent.holdQueuedDelivery());
 
 	/**
 	 * A direct `compact` or `handoff` in its serial place, with `run` as its session call. Refusals that need no record
@@ -2292,6 +2358,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * `cancelled`), then the frame's own `refuse` (`refused` with its reason). Then the frame takes the session's
 	 * maintenance record, which an abort read after the frame or stdin closing cancels. `cancelled` when the record
 	 * was cancelled and settled so; any other failure, one that lands as it is cancelled included, is thrown.
+	 *
+	 * The closed-client refusal comes before {@link RpcDirectPasses.begin}, which a restore frame read after this
+	 * one makes take a queued-delivery hold: a pass that reaches its turn after the disconnect sweep would take a
+	 * hold nothing ends.
 	 */
 	const runDirectPass = async <T>(
 		command: RpcCommand,
@@ -2299,10 +2369,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		run: (pass: ManualPass) => Promise<T>,
 		refuse?: () => string | undefined,
 	): Promise<{ status: "cancelled" } | { status: "refused"; reason: string } | { status: "ran"; result: T }> => {
+		if (rpcInputClosed.signal.aborted) return { status: "cancelled" };
 		const stop = directPasses.begin(command);
 		let pass: ManualPass | undefined;
 		try {
-			if (stop.aborted || rpcInputClosed.signal.aborted) return { status: "cancelled" };
+			if (stop.aborted) return { status: "cancelled" };
 			const reason = refuse?.();
 			if (reason !== undefined) return { status: "refused", reason };
 			pass = session.beginManualPass(kind, "rpc", {
@@ -2395,12 +2466,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "abort_and_restore_queue": {
 				// Mirrors the TUI Esc restore: withdraw queued user input (including input the run
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
-				// abort()'s stranded-queue drain can run it.
-				const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
-				goalController.stopForHostAbort();
-				abortBuiltinCommands("RPC command aborted by host");
-				await session.abort({ reason: USER_INTERRUPT_LABEL });
-				return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxResponseBytes);
+				// abort()'s stranded-queue drain can run it. A pass this frame stopped as it was read
+				// has had the queue held since then (RpcDirectPasses), so nothing delivered it meanwhile;
+				// the hold ends here, once the queue is this frame's.
+				try {
+					const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
+					goalController.stopForHostAbort();
+					abortBuiltinCommands("RPC command aborted by host");
+					await session.abort({ reason: USER_INTERRUPT_LABEL });
+					return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxResponseBytes);
+				} finally {
+					directPasses.releaseFor(command);
+				}
 			}
 
 			case "abort_and_prompt": {
@@ -3411,23 +3488,32 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	startupComplete = true;
 	startupSettled.resolve();
 
-	await inputRead;
+	try {
+		await inputRead;
 
-	// stdin closed — RPC client is gone. Fail pending side-channel requests
-	// first so active/queued commands can settle, then drain accepted work.
-	// Its compactions and handoffs, direct or slash, were cancelled when stdin
-	// ended (`rpcInputClosed`): the drain waits for no pass, and none commits.
-	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
-	hostToolBridge.close("RPC client disconnected before host tool execution completed");
-	hostUriBridge.clear("RPC client disconnected before host URI request completed");
-	dictationBridge.dispose();
-	// Steers waiting for a subagent's next turn end now, taking their messages
-	// back, instead of holding the drains below for as long as a subagent's job
-	// runs. The roster stays live through the drains: commands the client sent
-	// before closing stdin still run against it.
-	betweenTurnSteers.abort();
-	await liveBridge.stop();
-	await inputDispatcher.drain();
+		// stdin closed — RPC client is gone. Fail pending side-channel requests
+		// first so active/queued commands can settle, then drain accepted work.
+		// Its compactions and handoffs, direct or slash, were cancelled when stdin
+		// ended (`rpcInputClosed`): the drain waits for no pass, and none commits.
+		pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
+		hostToolBridge.close("RPC client disconnected before host tool execution completed");
+		hostUriBridge.clear("RPC client disconnected before host URI request completed");
+		dictationBridge.dispose();
+		// Steers waiting for a subagent's next turn end now, taking their messages
+		// back, instead of holding the drains below for as long as a subagent's job
+		// runs. The roster stays live through the drains: commands the client sent
+		// before closing stdin still run against it.
+		betweenTurnSteers.abort();
+		await liveBridge.stop();
+		await inputDispatcher.drain();
+	} finally {
+		// Only now: a restore frame the client sent before closing stdin runs in the drain above, and its hold is
+		// what keeps a turn in that drain from sending the input it is taking back. A hold whose frame never ran
+		// ends here, so the session keeps its queued input instead of holding it for a client that is gone. In a
+		// `finally`, since a transport error on the read or a failure in the teardown above must not strand a hold
+		// on a session that goes on living (an in-process host) or into its disposal.
+		directPasses.releaseHolds();
+	}
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park
 	// the drain: tear it down now that the client is gone. A backgrounded
 	// /compact or /handoff already ended with stdin.

@@ -2,20 +2,62 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { QueuedDeliveryHold } from "@oh-my-pi/pi-agent-core";
 import { RpcDirectPasses } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { RpcCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-type AbortType = "abort" | "abort_and_prompt";
-const STOPPING_ABORTS: AbortType[] = ["abort", "abort_and_prompt"];
+type AbortType = "abort" | "abort_and_prompt" | "abort_and_restore_queue";
+const STOPPING_ABORTS: AbortType[] = ["abort", "abort_and_prompt", "abort_and_restore_queue"];
 const abortFrame = (type: AbortType): RpcCommand =>
 	(type === "abort_and_prompt" ? { type, message: "next" } : { type }) as RpcCommand;
+
+/**
+ * A {@link RpcDirectPasses} whose holds are counted: `held()` is the number up now, `taken()` every one ever taken,
+ * and `calls()` every `release()` call with the id of the hold it landed on, whether or not that hold had already
+ * ended — a second call must be visible, not swallowed by the hold's own idempotence. `onRelease` runs inside a
+ * release, for the re-entrant case.
+ */
+function passes(options: { onRelease?: (id: number, directPasses: RpcDirectPasses) => void } = {}): {
+	directPasses: RpcDirectPasses;
+	held: () => number;
+	taken: () => number;
+	calls: () => number[];
+} {
+	let held = 0;
+	let taken = 0;
+	const calls: number[] = [];
+	const directPasses = new RpcDirectPasses(() => {
+		const id = ++taken;
+		held++;
+		let ended = false;
+		const hold: QueuedDeliveryHold = {
+			stage: () => {},
+			completeStaging: () => {},
+			stagedPending: 0,
+			release: () => {
+				calls.push(id);
+				if (!ended) {
+					ended = true;
+					held--;
+				}
+				options.onRelease?.(id, directPasses);
+			},
+			get ended() {
+				return ended;
+			},
+			whenEnded: Promise.resolve(),
+		};
+		return hold;
+	});
+	return { directPasses, held: () => held, taken: () => taken, calls: () => calls };
+}
 
 describe("RpcDirectPasses", () => {
 	for (const maintenance of ["compact", "handoff"] as const) {
 		test.each(STOPPING_ABORTS)(`%s read while a direct ${maintenance} runs stops it at once`, type => {
-			const directPasses = new RpcDirectPasses();
+			const { directPasses } = passes();
 			const pass = { type: maintenance } as RpcCommand;
 			directPasses.accept(pass, true);
 			const signal = directPasses.begin(pass);
@@ -31,7 +73,7 @@ describe("RpcDirectPasses", () => {
 		test.each(STOPPING_ABORTS)(
 			`%s read while a direct ${maintenance} still waits stops it before it starts`,
 			type => {
-				const directPasses = new RpcDirectPasses();
+				const { directPasses } = passes();
 				const pass = { type: maintenance } as RpcCommand;
 				directPasses.accept(pass, true);
 				directPasses.accept({ type: "get_state" } as RpcCommand, true);
@@ -41,29 +83,46 @@ describe("RpcDirectPasses", () => {
 		);
 
 		test(`a direct ${maintenance} and an abort both read while startup runs: the pass is not stopped`, () => {
-			const directPasses = new RpcDirectPasses();
+			const { directPasses } = passes();
 			const pass = { type: maintenance } as RpcCommand;
 			directPasses.accept(pass, false);
 			directPasses.accept({ type: "abort" } as RpcCommand, false);
 			expect(directPasses.begin(pass).aborted).toBe(false);
 		});
 
-		test(`abort_and_restore_queue does not stop a direct ${maintenance}, running or waiting`, () => {
-			const directPasses = new RpcDirectPasses();
+		test(`abort_and_restore_queue stops a direct ${maintenance} and holds delivery until its own frame runs`, () => {
+			const { directPasses, held, taken } = passes();
 			const running = { type: maintenance } as RpcCommand;
 			const waiting = { type: maintenance } as RpcCommand;
+			const restore = { type: "abort_and_restore_queue" } as RpcCommand;
 			directPasses.accept(running, true);
 			directPasses.accept(waiting, true);
 			const signal = directPasses.begin(running);
-			directPasses.accept({ type: "abort_and_restore_queue" } as RpcCommand, true);
-			expect(signal.aborted).toBe(false);
+			let heldAtStop: number | undefined;
+			signal.addEventListener("abort", () => {
+				// The hold is up before the pass learns it is stopping: its cleanup cannot send the input first.
+				heldAtStop = held();
+			});
+			directPasses.accept(restore, true);
+			expect({ aborted: signal.aborted, heldAtStop, held: held() }).toEqual({
+				aborted: true,
+				heldAtStop: 1,
+				held: 1,
+			});
 			directPasses.end(signal);
-			expect(directPasses.begin(waiting).aborted).toBe(false);
+			// The pass behind it is stopped by the same frame, and takes no second hold.
+			expect({ waiting: directPasses.begin(waiting).aborted, taken: taken() }).toEqual({
+				waiting: true,
+				taken: 1,
+			});
+			directPasses.releaseFor(restore);
+			directPasses.releaseFor(restore);
+			expect({ held: held(), taken: taken() }).toEqual({ held: 0, taken: 1 });
 		});
 	}
 
 	test("one abort stops the running pass and the pass waiting behind it", () => {
-		const directPasses = new RpcDirectPasses();
+		const { directPasses } = passes();
 		const compact = { type: "compact" } as RpcCommand;
 		const handoff = { type: "handoff" } as RpcCommand;
 		directPasses.accept(compact, true);
@@ -78,11 +137,101 @@ describe("RpcDirectPasses", () => {
 	});
 
 	test("a pass read after the abort is not stopped by it", () => {
-		const directPasses = new RpcDirectPasses();
+		const { directPasses, taken } = passes();
 		directPasses.accept({ type: "abort" } as RpcCommand, true);
 		const pass = { type: "compact" } as RpcCommand;
 		directPasses.accept(pass, true);
-		expect(directPasses.begin(pass).aborted).toBe(false);
+		expect({ aborted: directPasses.begin(pass).aborted, taken: taken() }).toEqual({ aborted: false, taken: 0 });
+	});
+
+	test("abort_and_restore_queue with no pass running holds nothing", () => {
+		const { directPasses, held, taken } = passes();
+		const restore = { type: "abort_and_restore_queue" } as RpcCommand;
+		directPasses.accept(restore, true);
+		directPasses.releaseFor(restore);
+		expect({ held: held(), taken: taken() }).toEqual({ held: 0, taken: 0 });
+	});
+
+	test("a restore read while startup runs holds nothing and stops nothing", () => {
+		const { directPasses, taken } = passes();
+		const pass = { type: "compact" } as RpcCommand;
+		directPasses.accept(pass, false);
+		directPasses.accept({ type: "abort_and_restore_queue" } as RpcCommand, false);
+		expect({ aborted: directPasses.begin(pass).aborted, taken: taken() }).toEqual({ aborted: false, taken: 0 });
+	});
+
+	test("an abort_and_restore_queue read after an abort already stopped the pass still holds delivery", () => {
+		const { directPasses, held } = passes();
+		const pass = { type: "compact" } as RpcCommand;
+		const restore = { type: "abort_and_restore_queue" } as RpcCommand;
+		directPasses.accept(pass, true);
+		const signal = directPasses.begin(pass);
+		directPasses.accept({ type: "abort" } as RpcCommand, true);
+		expect({ aborted: signal.aborted, held: held() }).toEqual({ aborted: true, held: 0 });
+
+		// The pass is stopping, but its cleanup has not run yet: the queue must be held before the restore frame.
+		directPasses.accept(restore, true);
+		expect(held()).toBe(1);
+		directPasses.releaseFor(restore);
+		expect(held()).toBe(0);
+	});
+
+	test("a release that re-enters releaseFor during the sweep still ends each hold once", () => {
+		const pass = { type: "compact" } as RpcCommand;
+		const restore = { type: "abort_and_restore_queue" } as RpcCommand;
+		let reentered = false;
+		// The frame's own release lands inside the sweep's release of the same hold, as a synchronous listener on
+		// the queue change would make it: the sweep must have taken the hold out of its set before it ends it.
+		const { directPasses, held, calls } = passes({
+			onRelease: (_id, instance) => {
+				if (reentered) return;
+				reentered = true;
+				instance.releaseFor(restore);
+			},
+		});
+		directPasses.accept(pass, true);
+		directPasses.begin(pass);
+		directPasses.accept(restore, true);
+		expect(held()).toBe(1);
+
+		directPasses.releaseHolds();
+
+		expect({ reentered, calls: calls(), held: held() }).toEqual({ reentered: true, calls: [1], held: 0 });
+	});
+
+	test("a pass that begins after the sweep takes no hold", () => {
+		const { directPasses, held, taken } = passes();
+		const pass = { type: "compact" } as RpcCommand;
+		const restore = { type: "abort_and_restore_queue" } as RpcCommand;
+		// The pass is queued behind a held frame, so nothing is running when the restore is read: no hold yet.
+		directPasses.accept(pass, true);
+		directPasses.accept(restore, true);
+		expect(taken()).toBe(0);
+
+		// The client is gone and the sweep has run; the pass only now reaches its turn.
+		directPasses.releaseHolds();
+		const signal = directPasses.begin(pass);
+
+		// It is stopped, and it takes no hold: nothing would be left to end one.
+		expect({ aborted: signal.aborted, taken: taken(), held: held() }).toEqual({
+			aborted: true,
+			taken: 0,
+			held: 0,
+		});
+	});
+
+	test("releaseHolds ends a hold whose frame will never run", () => {
+		const { directPasses, held } = passes();
+		const pass = { type: "compact" } as RpcCommand;
+		const restore = { type: "abort_and_restore_queue" } as RpcCommand;
+		directPasses.accept(pass, true);
+		directPasses.begin(pass);
+		directPasses.accept(restore, true);
+		expect(held()).toBe(1);
+
+		// The client is gone before the restore frame runs: the session must not keep its queue held.
+		directPasses.releaseHolds();
+		expect(held()).toBe(0);
 	});
 });
 
@@ -103,6 +252,15 @@ type FixtureEvent = {
 	inputHeld?: boolean;
 	inputEnded?: boolean;
 	setModelHeld?: boolean;
+	call?: number;
+	turnAfterSetModel?: string;
+	hold?: string;
+	id?: number;
+	alreadyEnded?: boolean;
+	runRpcModeFailed?: string;
+	agentHeld?: boolean;
+	agentHeldAfterFrames?: boolean;
+	agentHeldAfterDispose?: boolean;
 };
 type Frame = { type?: string; id?: string; command?: string; success?: boolean; error?: string; data?: unknown };
 
@@ -124,6 +282,20 @@ async function waitForEvents(directory: string, done: (events: FixtureEvent[]) =
 		await Bun.sleep(25);
 	}
 	return readEvents(directory);
+}
+
+/**
+ * Every queued-delivery hold the fixture saw, in the order they were taken, with how many times each was released
+ * and which release calls landed on a hold that had already ended.
+ */
+function holdLedger(events: FixtureEvent[]): { taken: number[]; releases: number[]; onEndedHold: number[] } {
+	const taken = events.filter(event => event.hold === "taken").map(event => event.id ?? -1);
+	const released = events.filter(event => event.hold === "released");
+	return {
+		taken,
+		releases: taken.map(id => released.filter(event => event.id === id).length),
+		onEndedHold: released.filter(event => event.alreadyEnded).map(event => event.id ?? -1),
+	};
 }
 
 /** The fixture as a child process: frames in, response frames out in wire order. */
@@ -231,6 +403,165 @@ describe("RPC abort and a direct compact or handoff, on the wire", () => {
 			]);
 			// Only the running pass called the session.
 			expect((await readEvents(directory)).filter(event => event.sessionCall)).toEqual([{ sessionCall: "compact" }]);
+		} finally {
+			await rpc.stop();
+		}
+	}, 150_000);
+
+	// Each case puts a turn between the restore frame and the pass it stops: a held `set_model` ahead of the restore
+	// runs an ordinary turn when it is let go, so the queued input has a taker before the restore takes it back. Only
+	// the hold keeps that turn from sending it, with stdin open and after the client closed it.
+	test.each([
+		["compact", "open"],
+		["compact", "closed"],
+		["handoff", "open"],
+		["handoff", "closed"],
+	] as const)(
+		"abort_and_restore_queue behind a running %s keeps the queued input from the turn ahead of it (stdin %s)",
+		async (maintenance, stdin) => {
+			const rpc = startFixture(directory, { FIXTURE_HOLD_SET_MODEL: "1", FIXTURE_TURN_AFTER_SET_MODEL: "1" });
+			try {
+				rpc.send({ id: "pass", type: maintenance });
+				// The fixture queues "queued while the pass runs" as it enters the read the pass waits on.
+				expect((await waitForEvents(directory, events => events.some(event => event.read))).some(e => e.read)).toBe(
+					true,
+				);
+				// Queued behind the running pass, so it starts only once the restore stops that pass, and it is then
+				// held: its turn runs between the pass and the restore frame behind it.
+				rpc.send({ id: "model", type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-5" });
+				rpc.send({ id: "restore", type: "abort_and_restore_queue" });
+				if (stdin === "closed") {
+					rpc.child.stdin.end();
+					expect(
+						(await waitForEvents(directory, events => events.some(event => event.inputEnded))).some(
+							event => event.inputEnded,
+						),
+					).toBe(true);
+				}
+				expect(
+					(await waitForEvents(directory, events => events.some(event => event.setModelHeld))).some(
+						event => event.setModelHeld,
+					),
+				).toBe(true);
+				await Bun.write(path.join(directory, "release"), "");
+				const answers = await rpc.answered(["pass", "model", "restore"]);
+				const restore = answers.find(answer => answer.id === "restore");
+				const events = await readEvents(directory);
+				const requests = events.flatMap(event => (typeof event.model === "string" ? [event.model] : []));
+
+				expect(answers.map(answer => [answer.id, answer.success, answer.error])).toEqual([
+					["pass", false, CANCELLED[maintenance]],
+					["model", true, undefined],
+					["restore", true, undefined],
+				]);
+				// The turn between them ran and sent its own message, and only its own.
+				expect({
+					turn: events.filter(event => event.turnAfterSetModel === "end").length,
+					sentQueued: requests.filter(request => request.includes("queued while the pass runs")).length,
+					sentOwn: requests.filter(request => request.includes("after the hold")).length,
+				}).toEqual({ turn: 1, sentQueued: 0, sentOwn: 1 });
+				// The restore answers with exactly the input it took back.
+				expect(restore?.data).toMatchObject({ steering: [{ text: "queued while the pass runs" }], followUp: [] });
+			} finally {
+				await rpc.stop();
+			}
+		},
+		150_000,
+	);
+
+	test("a transport error on the input stream ends the holds its accepted restore frames took", async () => {
+		// The read fails instead of ending: the frames already read still run, and the read rejects out of the mode.
+		const rpc = startFixture(directory, {
+			FIXTURE_HOLD_SET_MODEL: "1",
+			FIXTURE_TURN_AFTER_SET_MODEL: "1",
+			FIXTURE_INPUT_ERROR: "1",
+		});
+		try {
+			rpc.send({ id: "pass", type: "compact" });
+			expect((await waitForEvents(directory, events => events.some(event => event.read))).some(e => e.read)).toBe(
+				true,
+			);
+			// Behind the running pass: both restores are accepted, and both wait for the held frame ahead of them.
+			rpc.send({ id: "model", type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-5" });
+			rpc.send({ id: "restore", type: "abort_and_restore_queue" });
+			rpc.send({ id: "restore2", type: "abort_and_restore_queue" });
+			rpc.child.stdin.end();
+			expect(
+				(await waitForEvents(directory, events => events.some(event => event.runRpcModeFailed))).some(
+					event => event.runRpcModeFailed,
+				),
+			).toBe(true);
+			const exited = await Promise.race([
+				rpc.child.exited.then(code => `exit ${code}`),
+				Bun.sleep(30_000).then(() => "still running"),
+			]);
+			const events = await readEvents(directory);
+			const holds = holdLedger(events);
+
+			// Three holds: the pass's own maintenance record, then one per restore frame. Each ends exactly once,
+			// and no release call lands on a hold that had already ended.
+			expect({ exited, ...holds }).toEqual({
+				exited: "exit 7",
+				taken: [1, 2, 3],
+				releases: [1, 1, 1],
+				onEndedHold: [],
+			});
+		} finally {
+			await rpc.stop();
+		}
+	}, 150_000);
+
+	test("a direct pass that reaches its turn after the disconnect sweep takes no hold", async () => {
+		// The reader's schedule: a held `set_model` ahead of the pass, so the pass runs only after the transport
+		// error has swept the holds. Its `begin()` would otherwise take one that nothing is left to end.
+		const rpc = startFixture(directory, {
+			FIXTURE_HOLD_SET_MODEL: "1",
+			FIXTURE_INPUT_ERROR: "1",
+			FIXTURE_SETTLE_AFTER_FAILURE: "1",
+		});
+		try {
+			// Startup first: `RpcDirectPasses.accept` ignores a restore frame read while startup still runs, and
+			// `set_model` can run before it. `live_stop` waits for startup and answers with no live session, so its
+			// answer is the barrier that puts the whole schedule after startup.
+			rpc.send({ id: "startup-complete", type: "live_stop" });
+			expect((await rpc.answered(["startup-complete"]))[0]?.success).toBe(true);
+			rpc.send({ id: "modelA", type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-5" });
+			expect(
+				(await waitForEvents(directory, events => events.some(event => event.setModelHeld))).some(
+					event => event.setModelHeld,
+				),
+			).toBe(true);
+			// All three wait behind the held frame; the restore is read, so it is the one a later `begin()` sees.
+			rpc.send({ id: "pass", type: "compact" });
+			rpc.send({ id: "modelB", type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-5" });
+			rpc.send({ id: "restore", type: "abort_and_restore_queue" });
+			rpc.child.stdin.end();
+			const failed = await waitForEvents(directory, events => events.some(event => event.runRpcModeFailed));
+			// Nothing holds the queue at the moment the mode gives up: the sweep has run.
+			expect(failed.find(event => event.runRpcModeFailed)?.agentHeld).toBe(false);
+
+			// Only now let the first held frame go, after the sweep. The second stays held, so the restore frame
+			// behind it is still queued when the process gives up: a hold the pass took here is left to nothing.
+			await Bun.write(path.join(directory, "release"), "");
+			expect(
+				(await waitForEvents(directory, events => events.filter(event => event.setModelHeld).length >= 2)).filter(
+					event => event.setModelHeld,
+				).length,
+			).toBeGreaterThanOrEqual(2);
+			const exited = await Promise.race([
+				rpc.child.exited.then(code => `exit ${code}`),
+				Bun.sleep(60_000).then(() => "still running"),
+			]);
+			const events = await readEvents(directory);
+			const holds = holdLedger(events);
+
+			expect({
+				exited,
+				afterFrames: events.findLast(event => event.agentHeldAfterFrames !== undefined)?.agentHeldAfterFrames,
+				afterDispose: events.findLast(event => event.agentHeldAfterDispose !== undefined)?.agentHeldAfterDispose,
+				stranded: holds.taken.filter((id, index) => holds.releases[index] === 0),
+			}).toEqual({ exited: "exit 7", afterFrames: false, afterDispose: false, stranded: [] });
+			expect(holds.onEndedHold).toEqual([]);
 		} finally {
 			await rpc.stop();
 		}

@@ -68,8 +68,10 @@ const agent = new Agent({
 const holdStartup = process.env.FIXTURE_HOLD_STARTUP === "1";
 const holdInput = process.env.FIXTURE_HOLD_INPUT === "1";
 const holdSetModel = process.env.FIXTURE_HOLD_SET_MODEL === "1";
-async function untilReleased(): Promise<void> {
-	while (!fs.existsSync(path.join(process.cwd(), "release"))) await Bun.sleep(10);
+/** Waits for the test to write `release` (the first hold) or `release<n>` (each later one), so holds can be let go one at a time. */
+async function untilReleased(n = 1): Promise<void> {
+	const file = path.join(process.cwd(), n === 1 ? "release" : `release${n}`);
+	while (!fs.existsSync(file)) await Bun.sleep(10);
 }
 // The older entries count as loaded until the startup hold ends: the runner reads them before it runs a
 // `session_start` handler with no reducer, and that read never ends here, so the hold would never be reached.
@@ -130,10 +132,20 @@ if (holdSetModel) {
 	// The session's own model is the one `set_model` finds, whatever the machine's credentials.
 	session.getAvailableModels = () => [model];
 	const setModel = session.setModel.bind(session);
+	let setModels = 0;
 	session.setModel = async (...args) => {
-		record({ setModelHeld: true });
-		await untilReleased();
-		return setModel(...args);
+		const call = ++setModels;
+		record({ setModelHeld: true, call });
+		await untilReleased(call);
+		const result = await setModel(...args);
+		// With FIXTURE_TURN_AFTER_SET_MODEL the held frame then runs an ordinary turn, before the frames behind it:
+		// a turn that takes queued input the restore behind it is about to take back would send it to the model.
+		if (process.env.FIXTURE_TURN_AFTER_SET_MODEL === "1") {
+			record({ turnAfterSetModel: "start" });
+			await session.prompt("after the hold");
+			record({ turnAfterSetModel: "end" });
+		}
+		return result;
 	};
 }
 sessionManager.isHistoryLoaded = () => !startupOver;
@@ -181,12 +193,51 @@ function untilStopped(
 	return promise;
 }
 
+// Every queued-delivery hold the session hands out, and EVERY release call on it, whether or not the hold had
+// already ended: a test reads how many holds were taken and how many times each was released, so a suppressed
+// second call cannot hide behind the hold's own idempotence.
+let holds = 0;
+const holdQueuedDelivery = agent.holdQueuedDelivery.bind(agent);
+agent.holdQueuedDelivery = () => {
+	const id = ++holds;
+	record({ hold: "taken", id });
+	const hold = holdQueuedDelivery();
+	const release = hold.release.bind(hold);
+	return Object.assign(hold, {
+		release: () => {
+			record({ hold: "released", id, alreadyEnded: hold.ended });
+			release();
+		},
+	});
+};
+
 // With a hold, stdin's end is recorded as the process reads it, so a test releases the hold only once the process
-// has seen the client go.
+// has seen the client go. With FIXTURE_INPUT_ERROR the stream fails instead of ending, as a broken transport does:
+// the frames already read still run, and the read itself rejects out of `runRpcMode`.
+const failInput = process.env.FIXTURE_INPUT_ERROR === "1";
 const input =
-	holdStartup || holdInput || holdSetModel
+	holdStartup || holdInput || holdSetModel || failInput
 		? claimRpcInput().pipeThrough(
-				new TransformStream<Uint8Array, Uint8Array>({ flush: () => record({ inputEnded: true }) }),
+				new TransformStream<Uint8Array, Uint8Array>({
+					flush: controller => {
+						record({ inputEnded: true });
+						if (failInput) controller.error(new Error("fixture transport failure"));
+					},
+				}),
 			)
 		: undefined;
-await runRpcMode(session, input ? { input } : {});
+try {
+	await runRpcMode(session, input ? { input } : {});
+} catch (error) {
+	record({ runRpcModeFailed: String(error), agentHeld: agent.isQueuedDeliveryHeld });
+	// With FIXTURE_SETTLE_AFTER_FAILURE the process stays up after the rejection until the test lets the held frame
+	// go, so the frames still queued behind it run, and their effect on the agent's holds is recorded.
+	if (process.env.FIXTURE_SETTLE_AFTER_FAILURE === "1") {
+		await untilReleased();
+		for (let turn = 0; turn < 60; turn++) await Bun.sleep(25);
+		record({ agentHeldAfterFrames: agent.isQueuedDeliveryHeld });
+	}
+	await session.dispose();
+	record({ agentHeldAfterDispose: agent.isQueuedDeliveryHeld });
+	process.exit(7);
+}

@@ -1365,14 +1365,17 @@ running.
 await admission in the background, and `dictation_start` likewise answers only
 once recording has started, so their responses may also arrive after later
 commands'. `compact` and `handoff` run in queue order like other commands, so
-every frame behind them waits for their answer. An `abort` or
-`abort_and_prompt` read after one of them stops its pass as soon as it is read
-(or, if it was read while the pass still waited, before the pass starts), and
-the pass answers as cancelled in its own place; the abort frame itself still
-runs in its own place. An abort read while startup still runs stops nothing,
-as startup's own rule says. `abort_and_restore_queue` stops nothing early: it
-takes the queued input back before it aborts, which it does in its own place,
-after the pass and after any earlier frame that edits that queue.
+every frame behind them waits for their answer. An `abort`,
+`abort_and_prompt` or `abort_and_restore_queue` read after one of them stops
+its pass as soon as it is read (or, if it was read while the pass still
+waited, before the pass starts), and the pass answers as cancelled in its own
+place; the abort frame itself still runs in its own place. An abort read while
+startup still runs stops nothing, as startup's own rule says.
+`abort_and_restore_queue` still takes the queued input back only in its own
+place, after any earlier frame that edits that queue (a
+`remove_queued_message` sent before it still finds its message). Until then
+nothing delivers that input: neither the stopped pass's cleanup nor a turn
+that starts meanwhile takes it.
 
 Closing stdin cancels `compact` and `handoff`, direct or slash, before they
 commit: a pass that runs or waits behind other frames when stdin closes answers

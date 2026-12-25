@@ -132,6 +132,7 @@
 
 - A message sent right after `/handoff` or `/compact` waits for the pass again instead of running first on the old history, also while a resumed session's stored prompt or older entries are still being read; Esc, an RPC `abort`, a closed RPC client or the session closing now stop the pass instead of letting it commit, and `/handoff` stops an idle compaction that is only reading the history instead of failing.
 - Closing RPC stdin cancels direct and slash compact and handoff requests before they commit.
+- An RPC `abort_and_restore_queue` sent while a direct `compact` or `handoff` runs now stops that pass, as `abort` already does, and the input queued meanwhile comes back in the response instead of being sent to the model by the stopped pass.
 - An ACP cancel now also stops a compaction or handoff that an extension or the SDK started while no prompt turn runs.
 - When Esc stops the turn that a finished `/compact` or `/handoff` started for the messages typed during it, and one of those messages is still waiting to be sent, a steer from the SDK, an RPC client or another agent no longer starts a turn: it waits until you send something, and goes after the waiting message.
 - Remote MCP servers can recover without a restart when their first connection fails after a header command returns no value. A command failure from another request does not trigger a retry, and disconnecting or replacing the server with an on-demand config cancels its retry.
