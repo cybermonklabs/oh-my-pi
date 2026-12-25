@@ -218,17 +218,23 @@ pub struct VprocRare {
 	/// (its program's, a `wait` for a running job) empties it, and so does
 	/// the trap's end.
 	pub chld_unreaped: Vec<Vpid>,
+	/// The drive loop's park count (`crate::sys::work::parks`) when a retry
+	/// left the vproc parked on the same key, having made no progress.
+	#[cfg(any(test, feature = "test-support"))]
+	pub retried:       Option<u64>,
 }
 
 /// [`Vproc::rare`] of a vproc that has none.
 static NO_RARE: VprocRare = VprocRare {
-	getopts:       GetoptsState::NONE,
-	procsubs:      Vec::new(),
-	coprocs:       Vec::new(),
-	restore_opts:  Vec::new(),
-	rlimits:       Vec::new(),
-	chld_held:     0,
+	getopts: GetoptsState::NONE,
+	procsubs: Vec::new(),
+	coprocs: Vec::new(),
+	restore_opts: Vec::new(),
+	rlimits: Vec::new(),
+	chld_held: 0,
 	chld_unreaped: Vec::new(),
+	#[cfg(any(test, feature = "test-support"))]
+	retried: None,
 };
 
 impl Vproc {

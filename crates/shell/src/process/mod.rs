@@ -905,10 +905,24 @@ pub fn drive(
 ) -> i32 {
 	let mut parker = Parker::new();
 	let mut callouts = Callouts::new(&parker);
+	#[cfg(any(test, feature = "test-support"))]
+	let mut blocked = None;
 	loop {
 		NativeHost::dispatch_signals(&shell.control(), root);
 		callouts.poll(shell, host, store);
-		match shell.step(&mut Cx { host: &mut *host, store: &mut *store }, Budget::default()) {
+		let step = shell.step(&mut Cx { host: &mut *host, store: &mut *store }, Budget::default());
+		// `Blocked` again with no park and no turn since the last step: the
+		// loop went round without blocking or progress.
+		#[cfg(any(test, feature = "test-support"))]
+		{
+			let mark = matches!(step, Step::Blocked)
+				.then(|| (crate::sys::work::parks(), crate::sys::work::turns()));
+			if mark.is_some() && mark == blocked {
+				crate::sys::work::spin();
+			}
+			blocked = mark;
+		}
+		match step {
 			Step::Done { run: done, status } if done == run => return status,
 			Step::Done { run, status } => callouts.on_done(shell, run, status),
 			Step::Call { id, call } => callouts.on_call(shell, host, store, id, call),
@@ -928,12 +942,33 @@ pub fn wait_runnable(parker: &mut Parker, shell: &Shell, root: Vpid, callouts: &
 	let ctl = shell.control();
 	let waker = parker.waker().clone();
 	let mut cx = Context::from_waker(&waker);
+	#[cfg(any(test, feature = "test-support"))]
+	let mut looked = None;
 	loop {
 		NativeHost::dispatch_signals(&ctl, root);
 		if ctl.poll_runnable(&mut cx).is_ready() || callouts.rung() {
 			break;
 		}
+		// Not runnable again with no park since the last look: the wait
+		// went round without blocking.
+		#[cfg(any(test, feature = "test-support"))]
+		{
+			let parks = crate::sys::work::parks();
+			if looked == Some(parks) {
+				crate::sys::work::spin();
+			}
+			looked = Some(parks);
+		}
 		parker.park(Duration::from_millis(50));
+		// A park that timed out after a wake was delivered to its waker lost
+		// that wake. `rung` after `wake_delivered`: a wake that
+		// `wake_delivered` reports finished has rung by then, so a ring that
+		// came after the park ended is still seen, and that park is not
+		// counted lost.
+		#[cfg(any(test, feature = "test-support"))]
+		if parker.timed_out() && ctl.wake_delivered() && !parker.rung() {
+			crate::sys::work::lost();
+		}
 	}
 }
 

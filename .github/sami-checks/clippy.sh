@@ -35,17 +35,20 @@ read -ra crates <<< "$SC_CLIPPY_CRATES"
 echo "TOOLCHAIN $(rustc -V) | $(cargo clippy -V)"
 
 cargo metadata --no-deps --format-version 1 > "$SC/metadata.json" || exit 1
-declare -A dir lib rc secs
-while IFS=$'\t' read -r c d l; do
+declare -A dir lib feat rc secs
+while IFS=$'\t' read -r c d l f; do
 	dir[$c]=$d
 	lib[$c]=$l
+	feat[$c]=$f
 done < <(python3 "$tool/sc.py" clippy-crates "$SC/metadata.json" "${crates[@]}")
 
 lint() { # <crate> <log>: prints "<exit> <seconds>"
-	local s r
+	local s r f=()
 	if [ "${dir[$1]}" != - ]; then find "${dir[$1]}" -type f -name '*.rs' -exec touch {} +; fi
+	# `-p` alone does not turn on the features the crate's own tests need (sc.py clippy-crates).
+	if [ "${feat[$1]}" != - ]; then f=(--features "${feat[$1]}"); fi
 	s=$(date +%s)
-	timeout -k 30 2700 cargo clippy -p "$1" --tests --no-deps --keep-going --message-format=json -- --cap-lints warn > "$2" 2>&1
+	timeout -k 30 2700 cargo clippy -p "$1" "${f[@]}" --tests --no-deps --keep-going --message-format=json -- --cap-lints warn > "$2" 2>&1
 	r=$?
 	echo "$r $(($(date +%s) - s))"
 }
