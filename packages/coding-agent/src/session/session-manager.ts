@@ -1126,6 +1126,11 @@ interface SessionManagerStateSnapshot {
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
 	entries: SessionEntry[];
+	/**
+	 * The active leaf, which a replay of `entries` does not always give: a leaf moved back with `branch()`, or one
+	 * that entries another writer appended now follow (see `#adoptForeignEntries`).
+	 */
+	leafId: string | null;
 	/** Ids of the entries whose line on disk holds {@link TRANSCRIPT_READ_CAP} bytes or more. */
 	oversizedLines: ReadonlySet<string>;
 	/** The store the cold ones among `entries` were written to; shared with the manager that captured them. */
@@ -3033,6 +3038,10 @@ export class SessionManager {
 			if (this.#index.has(entry.id)) continue;
 			// Measure the stored line before replaying foreign patch records changes its content.
 			if (diskSize >= TRANSCRIPT_READ_CAP && isOversizedEntry(entry)) this.#oversizedLines.add(entry.id);
+			// Each insert moves the leaf onto the entry it keeps, and the leaf goes back below: a branch view handed
+			// out before must not grow with entries off its branch. Detached at the first record kept, so an adoption
+			// that keeps none leaves the view, which reads in flight compare, as it was.
+			if (kept.length === 0) this.#index.detachBranchView();
 			this.#index.insert(entry);
 			kept.push(entry);
 		}
@@ -5008,6 +5017,7 @@ export class SessionManager {
 			// a rollback observe the move it is undoing.
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
+			leafId: this.#index.leafId(),
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
 		};
@@ -5102,6 +5112,8 @@ export class SessionManager {
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
+		// The leaf the snapshot had, not the newest entry the replay above leaves it on.
+		if (snapshot.leafId === null || this.#index.has(snapshot.leafId)) this.#index.setLeaf(snapshot.leafId);
 		// The copy holds the same entries in the same order, so the file still
 		// holds the snapshot's durable prefix of it.
 		this.#durable = snapshot.durable
@@ -5269,7 +5281,9 @@ export class SessionManager {
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
-	 * sibling candidate the forward move dropped. The captured header is
+	 * sibling candidate the forward move dropped. The entries and the leaf
+	 * stay as they are, a record another writer appended that the move took
+	 * in among them. The captured header is
 	 * persisted after relocation so a fresh open of the source session sees the
 	 * pre-move metadata, including workspace roots the move filtered out.
 	 * Rollbacks must not re-enter forward-move hooks, so this bypasses
@@ -5288,18 +5302,27 @@ export class SessionManager {
 				`could not relocate the session back to ${snapshot.sessionDir} (${error instanceof Error ? error.message : String(error)}); the session file remains at ${movedFile}`,
 			);
 		}
-		// The inverse moveTo already rewrote the restored source file and left
-		// #expectedDiskSize describing that on-disk body. restoreState resets it
-		// to the pre-move snapshot size, so capture the post-relocation size and
-		// reapply it — otherwise the final rewrite would compare a stale size and
-		// reject an otherwise successful rollback.
-		const relocatedDiskSize = this.#expectedDiskSize;
-		const relocatedOversizedLines = this.#oversizedLines;
-		this.restoreState(snapshot);
+		// What the move changed goes back: the cwd, the directories, the file, the header with its title, and the
+		// runtime-only fallback and stashed sibling candidate it dropped. The entries, the leaf and the journal state
+		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
+		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
+		// which a rewrite of the snapshot's entries against that size would erase.
+		this.restoreState({
+			...this.captureState(),
+			cwd: snapshot.cwd,
+			sessionDir: snapshot.sessionDir,
+			sessionStorageDirs: snapshot.sessionStorageDirs,
+			sessionFile: snapshot.sessionFile,
+			header: snapshot.header,
+			sessionName: snapshot.sessionName,
+			titleSource: snapshot.titleSource,
+			titleUpdatedAt: snapshot.titleUpdatedAt,
+			hasTitleSlot: snapshot.hasTitleSlot,
+			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
+			taskSiblingCandidate: snapshot.taskSiblingCandidate,
+		});
 		// Persist the captured header so disk and memory agree after a fresh open.
 		if (this.#persist && this.#sessionFile) {
-			this.#expectedDiskSize = relocatedDiskSize;
-			this.#oversizedLines = relocatedOversizedLines;
 			this.#durable = undefined;
 			this.#forceFileCreation = true;
 			this.#rewriteRequired = true;
