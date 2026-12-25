@@ -290,6 +290,45 @@ export class SessionLeaseUnavailableError extends Error {
 }
 
 /**
+ * A session opened from a store that takes no ownership lease (see {@link SessionStorage.leaseExemption}),
+ * without the call's explicit opt-in: another omp process could write the same session, and nothing would
+ * keep the two apart. `SessionManager` refuses a person's or an agent's resume there (a journal this process
+ * created and left included) unless the call opts in: `--allow-unleased-resume` on the command line,
+ * `allowUnleasedResume` in an RPC command, an ACP request's `_meta` or an SDK call. A program that drives a
+ * manager in process is not refused: one process writing its own store is not the case this guards, and
+ * there is nobody to tell. Nothing was written.
+ */
+export class SessionStoreUnleasedError extends Error {
+	readonly sessionId: string;
+
+	constructor(sessionId: string) {
+		super(
+			`Session ${sessionId} cannot be resumed: its session store takes no ownership lease, so another omp process ` +
+				`could write the same session. To open it anyway, pass --allow-unleased-resume to the command that opens ` +
+				`it, or set allowUnleasedResume to true in the RPC command, the ACP request's _meta or the SDK call. ` +
+				`Each command that opens a session names the flag in its own help.`,
+		);
+		this.name = "SessionStoreUnleasedError";
+		this.sessionId = sessionId;
+	}
+}
+
+/**
+ * Whether `storage` is shared and takes no ownership lease: neither `claimSession` nor
+ * `acquireSessionClaim`, and no {@link SessionStorage.leaseExemption} of a value it knows (anything else, as
+ * from a module's store, counts as none). A resume on such a store needs the call's explicit opt-in.
+ */
+export function sessionStoreTakesNoLease(storage: SessionStorage): boolean {
+	const exemption: unknown = storage.leaseExemption;
+	return (
+		!storage.claimSession &&
+		!storage.acquireSessionClaim &&
+		exemption !== "private-store" &&
+		exemption !== "claims-off"
+	);
+}
+
+/**
  * The two kinds of refused write. An outage (a full disk, a store that is down, busy or read-only for
  * now) ends when the store comes back, so a session waits for a write to land on the same store. A
  * permission refusal (a directory or database the process may not write, a read-only mount) ends only
@@ -639,6 +678,15 @@ export interface TranscriptDirectorySnapshot {
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
+	/**
+	 * Why a store that takes no ownership lease (it has neither {@link claimSession} nor
+	 * {@link acquireSessionClaim}) still needs none to resume a session: `"private-store"` when no other
+	 * process can reach its sessions (process memory, a private SQLite database), `"claims-off"` when it could
+	 * take one and its caller turned claims off (`SqlSessionStorage.create` without `claims`, documented as
+	 * behaving as before). A store that takes no lease and sets neither is shared and unleased (Redis, a
+	 * module's store): a resume on it is refused unless the call opts in ({@link SessionStoreUnleasedError}).
+	 */
+	readonly leaseExemption?: "private-store" | "claims-off";
 	/**
 	 * Where the blobs a session references and cannot draw again are kept
 	 * beside the local blob store, so a session resumed on another machine
@@ -3528,6 +3576,8 @@ function memoryFileNotFound(path: string): FsError {
 }
 
 export class MemorySessionStorage implements SessionStorage {
+	/** Process memory: no other process reaches these sessions, so a resume needs no lease. */
+	readonly leaseExemption = "private-store" as const;
 	// Each path keeps appended string chunks plus cumulative UTF-8 byte offsets.
 	// Full reads materialize the chunks into one string chunk, so repeated reads
 	// do not re-join stale history. Later appends still stay O(1) by pushing

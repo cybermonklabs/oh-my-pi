@@ -3502,6 +3502,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		return this.#backend.adapter;
 	}
 
+	/** {@link SessionStorage.leaseExemption}, as the backend's claims leave it. */
+	get leaseExemption(): "private-store" | "claims-off" | undefined {
+		return this.#backend.leaseExemption;
+	}
+
 	get table(): string {
 		return this.#backend.table;
 	}
@@ -3978,6 +3983,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #sqliteWrites: SqliteWrites | undefined;
 	/** Whether the SQLite database is private ({@link isPrivateSqliteDatabase}): its connection's alone, where no other connection commits. */
 	readonly #sqlitePrivate: boolean;
+	/** Whether the caller asked for claims, whether or not this store could set them up. */
+	readonly #claimsRequested: boolean;
 	/**
 	 * How this store claims sessions: `row`, a lease row (PostgreSQL, MySQL);
 	 * `lock`, an OS lock on the database file and session id (a SQLite file);
@@ -4102,6 +4109,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				? path.resolve(filename)
 				: undefined;
 		this.#sqlitePrivate = this.#adapter === "sqlite" && isPrivateSqliteDatabase(filename);
+		this.#claimsRequested = options.claims === true;
 		if (options.claims === true) {
 			if (this.#adapter !== "sqlite") this.#gate = "row";
 			// A private database is this connection's alone: nobody else can open its sessions.
@@ -4120,6 +4128,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Whether this store claims sessions. */
 	get claims(): boolean {
 		return this.#gate !== undefined;
+	}
+
+	/**
+	 * {@link SessionStorage.leaseExemption}: none while this store claims sessions; `"private-store"` on a private
+	 * SQLite database, which this connection alone can reach; `"claims-off"` for a store its caller told to claim
+	 * nothing (the documented `SqlSessionStorage.create({ client })` default), whose sessions a resume may still
+	 * take. A store asked for claims that could not set them up (a SQLite client whose filename is not a string) is
+	 * exempt from neither: it is shared and claims nothing, so a resume on it is refused.
+	 */
+	get leaseExemption(): "private-store" | "claims-off" | undefined {
+		if (this.#gate !== undefined) return undefined;
+		if (this.#sqlitePrivate) return "private-store";
+		return this.#claimsRequested ? undefined : "claims-off";
 	}
 
 	/** {@link SessionStorageBackend.scopeReads}: `"scan"` on PostgreSQL without an index on `path COLLATE "C"`. */

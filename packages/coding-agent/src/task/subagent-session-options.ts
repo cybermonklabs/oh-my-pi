@@ -459,13 +459,16 @@ async function buildSubagentSessionSteps(
 		if (revive) {
 			// A revive reopened this journal from the store, and the workspace-root rewrite below (and any other
 			// revive write) runs before `createAgentSession` claims the session for writing, which is where the SDK
-			// judges a resume. Take the writer claim here, before that first write: a resume whose ownership lease
-			// cannot be taken is refused now, with nothing written, instead of the rewrite finding the session owned
-			// elsewhere, diverting it to a sibling journal, and the build starting the agent under a new id while the
-			// journal the revive abandoned stays open for a second process. `createAgentSession` adopts this claim
+			// judges a resume. Take the writer claim here, before that first write: a resume this manager cannot take
+			// (its file lease could not be acquired, or its store takes no lease and nobody opted in) is refused now,
+			// with nothing written, instead of the rewrite finding the session owned elsewhere, diverting it to a
+			// sibling journal, and the build starting the agent under a new id while the journal the revive abandoned
+			// stays open for a second process. The revive is this process's own loop, so a leaseless store judges it
+			// as an entry point: its own tree consents, this process's left trees included, which is what the Agent
+			// Hub's revive of a subagent of a session left by `/new` needs. `createAgentSession` adopts this claim
 			// (its own `claimForWriting` is then a no-op), and `buildSubagentSession` gives it back for a build that
 			// fails at any step from here on.
-			progress.releaseClaim = sessionManager.claimForWriting();
+			progress.releaseClaim = sessionManager.claimForWriting({ entryPoint: true });
 		}
 		// A revive of a record that holds a spawn spec (the warm revive too) writes its file header's workspace roots
 		// once, before the build, as the roots the build uses: the policy's (at a cold revive, the live parent's, or the
@@ -475,6 +478,10 @@ async function buildSubagentSessionSteps(
 		// settings edit stays while the setting holds it. A root only the reopened header holds, which a writer of the
 		// session store can edit, is not kept. A record with no spec keeps its header's roots, as before spawn specs.
 		if (revive && !revive.legacy?.keepHeaderRoots) {
+			// This rewrites the reopened session's header, which the claim above has already judged the resume for:
+			// a revive its store refuses changes no journal. `#assertWorkspaceRewriteAllowed` still guards a
+			// workspace rewrite by a manager that took the session for writing nowhere (a program's own), which this
+			// path is no longer one of.
 			await sessionManager.setAdditionalDirectories([
 				...(spec.policy.additionalDirectories ?? []),
 				...cfgWorkspaceAdditionalDirectories.get(settings),

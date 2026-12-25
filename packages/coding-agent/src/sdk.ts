@@ -1055,6 +1055,13 @@ export interface CreateAgentSessionOptions {
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
+	/**
+	 * The call's explicit opt-in to resume `sessionManager`'s session on a store that takes no ownership lease (Redis,
+	 * a module's store), where another omp process could write the same session. Without it such a resume is refused
+	 * with `SessionStoreUnleasedError` before anything writes it. A new session, a store that leases, and a store no
+	 * other process reaches need none.
+	 */
+	allowUnleasedResume?: boolean;
 
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
@@ -2352,7 +2359,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// launch) has no loop to write anything, so the claim goes back, with that of a sibling a startup write moved
 	// the session to: left standing, it would outlive this call for the life of the process and divert the next
 	// resume of this very journal to a sibling file. A manager a running caller already owns keeps its claim.
-	startupCleanup.defer(sessionManager.claimForWriting());
+	startupCleanup.defer(
+		sessionManager.claimForWriting({ allowUnleasedResume: options.allowUnleasedResume, entryPoint: true }),
+	);
 	const restrictToolNames = options.restrictToolNames === true;
 	// Load extensions. Four paths:
 	//   1. `preloadedExtensions` (CLI): caller already loaded — reuse the

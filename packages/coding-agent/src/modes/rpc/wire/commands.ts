@@ -79,8 +79,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "open_session",
-		doc: "Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.",
-		params: { sessionDir: "string", "provider?": "string", "modelId?": "string" },
+		doc: "Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request. On a session store that takes no ownership lease (Redis, a module's store) a resume fails unless allowUnleasedResume is true.",
+		params: { sessionDir: "string", "provider?": "string", "modelId?": "string", "allowUnleasedResume?": "boolean" },
 		result: "OpenSessionResult",
 	},
 
@@ -288,8 +288,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "switch_session",
-		doc: "Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.",
-		params: { sessionPath: "string", "provider?": "string", "modelId?": "string" },
+		doc: "Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session. On a session store that takes no ownership lease (Redis, a module's store) the switch fails and keeps the current session unless allowUnleasedResume is true.",
+		params: { sessionPath: "string", "provider?": "string", "modelId?": "string", "allowUnleasedResume?": "boolean" },
 		result: "CancellationResult",
 	},
 	{

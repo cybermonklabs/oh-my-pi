@@ -231,6 +231,10 @@ function pausingFill(client: RedisClient) {
  * `omp <args>` from `/work`, its session flags resolved as the CLI resolves them (`createSessionManager`), with
  * `storage` as the process's default store and an agent directory of its own: the file of the session it opened,
  * which it then closes. A session whose recorded directory is missing opens where it is stored.
+ *
+ * Redis takes no ownership lease, so every resume the command makes here is one `omp --resume` refuses without
+ * `--allow-unleased-resume` (`SessionStoreUnleasedError`). These cases drive the resume command on purpose, to
+ * count what it sends, so they pass that flag exactly as a person resuming a Redis session must.
  */
 async function cliSession(
 	storage: RedisSessionStorage,
@@ -246,7 +250,7 @@ async function cliSession(
 	try {
 		await prepare?.();
 		const manager = await createSessionManager(
-			parseArgs(args),
+			parseArgs([...args, "--allow-unleased-resume"]),
 			"/work",
 			Settings.isolated({ "marketplace.autoUpdate": "off" }),
 			async () => "keep",

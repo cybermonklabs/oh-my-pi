@@ -59,7 +59,15 @@ export type RpcCommand =
 	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "abort_and_restore_queue" }
 	| { id?: string; type: "new_session"; parentSession?: string }
-	| { id?: string; type: "open_session"; sessionDir: string; provider?: string; modelId?: string }
+	| {
+			id?: string;
+			type: "open_session";
+			sessionDir: string;
+			provider?: string;
+			modelId?: string;
+			/** Opt in to resume on a session store that takes no ownership lease (Redis, a module's store). */
+			allowUnleasedResume?: boolean;
+	  }
 
 	// State
 	| { id?: string; type: "get_state" }
@@ -129,7 +137,15 @@ export type RpcCommand =
 	| { id?: string; type: "get_session_stats" }
 	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
 	| { id?: string; type: "export_html"; outputPath?: string }
-	| { id?: string; type: "switch_session"; sessionPath: string; provider?: string; modelId?: string }
+	| {
+			id?: string;
+			type: "switch_session";
+			sessionPath: string;
+			provider?: string;
+			modelId?: string;
+			/** Opt in to resume on a session store that takes no ownership lease (Redis, a module's store). */
+			allowUnleasedResume?: boolean;
+	  }
 	| { id?: string; type: "branch"; entryId: string }
 	| { id?: string; type: "fork"; entryId?: string }
 	| { id?: string; type: "navigate_tree"; entryId: string; summarize?: boolean; customInstructions?: string }

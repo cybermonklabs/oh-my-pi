@@ -297,8 +297,19 @@ for (const backend of BACKENDS) {
 			await world.close();
 		});
 
+		/**
+		 * `omp <args>` from the role's directory. The Redis backend takes no ownership lease, so a resume the
+		 * command makes there is refused without `--allow-unleased-resume` (`SessionStoreUnleasedError`): these
+		 * cases drive the resume command deliberately, to census what it reads, so they carry the flag a person
+		 * resuming a leaseless store must carry. A store that leases ignores it.
+		 */
 		async function cli(args: string[]): Promise<SessionManager> {
-			const manager = await createSessionManager(parseArgs(args), world.roleCwd, world.settings, refuseMovePrompt);
+			const manager = await createSessionManager(
+				parseArgs([...args, "--allow-unleased-resume"]),
+				world.roleCwd,
+				world.settings,
+				refuseMovePrompt,
+			);
 			if (!manager) throw new Error(`omp ${args.join(" ")} selected no session`);
 			managers.push(manager);
 			return manager;
@@ -403,7 +414,14 @@ for (const backend of BACKENDS) {
 				return created;
 			});
 			try {
-				await acp.loadSession({ sessionId: OTHER_ID, cwd: world.otherCwd, mcpServers: [] });
+				// Redis takes no ownership lease, so `session/load` is refused without the request's own opt-in,
+				// omp's `_meta.allowUnleasedResume`: this case loads a stored session on purpose.
+				await acp.loadSession({
+					sessionId: OTHER_ID,
+					cwd: world.otherCwd,
+					mcpServers: [],
+					_meta: { allowUnleasedResume: true },
+				});
 				const session = opened.at(-1);
 				if (!session) throw new Error("session/load opened no session");
 				expect(session.sessionManager.getSessionFile()).toBe(world.otherFile);

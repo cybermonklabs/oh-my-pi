@@ -177,3 +177,26 @@ it("runs the reopened manager's close once however many callers close it", async
 	await first;
 	expect(journalIsFree(spawned.sessionFile)).toBe(true);
 });
+
+it("judges the revive as an entry point before it writes, so a leaseless store gets to judge it", async () => {
+	const spawned = await parkedSubagent("ReviveClaimsAtEntry");
+	// The leaseless-store rule reaches a revive only when its claim says it is an entry point, and no subagent
+	// build can pass `allowUnleasedResume` instead (`task/spawn-spec.ts` records it as "N"). `createAgentSession`
+	// makes an entry-point claim of its own LATER, so this asserts the FIRST claim on this journal, which is the
+	// builder's own before its first write: a filter over every claim would pass with the flag dropped here.
+	// What the flag then decides is covered on a real leaseless store in
+	// `test/session/leaseless-store-resume.test.ts`.
+	const seen: Array<{ file: string | undefined; options: unknown }> = [];
+	const claimForWriting = SessionManager.prototype.claimForWriting;
+	vi.spyOn(SessionManager.prototype, "claimForWriting").mockImplementation(function (
+		this: SessionManager,
+		options?: { allowUnleasedResume?: boolean; entryPoint?: boolean },
+	) {
+		seen.push({ file: this.getSessionFile(), options });
+		return claimForWriting.call(this, options);
+	});
+	await env.revive(spawned.id);
+	const onThisJournal = seen.filter(claim => claim.file === spawned.sessionFile);
+	expect(onThisJournal.length).toBeGreaterThan(0);
+	expect(onThisJournal[0]?.options).toMatchObject({ entryPoint: true });
+});

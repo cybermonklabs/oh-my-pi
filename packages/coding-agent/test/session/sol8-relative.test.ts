@@ -73,7 +73,10 @@ for (const [kind, url] of configs)
 									modelRegistry: new ModelRegistry(auth, tmp.join("models.yml")),
 									agentId: "Main",
 								});
-								expect(await session.switchSession(rel)).toBe(true);
+								// An agent's switch to a stored session is refused on a store that takes no ownership
+								// lease (the Redis kind here) without the call's own opt-in: this case switches on
+								// purpose, to see which key the switch lands on. A store that leases ignores it.
+								expect(await session.switchSession(rel, { allowUnleasedResume: true })).toBe(true);
 							} else await manager.setSessionFile(rel, way === "claim" ? { claim: { waitMs: 0 } } : undefined);
 						}
 						if (shape === "missing" && way === "closed") throw Error("fail-closed open unexpectedly succeeded");

@@ -20323,6 +20323,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * `notice` event; for hosts that re-render the transcript after switching.
 			 */
 			onModelFallback?: (warning: string) => void;
+			/**
+			 * The call's explicit opt-in to resume the target on a store that takes no ownership lease (Redis, a module's
+			 * store). Without it such a switch is refused (`SessionStoreUnleasedError`) and the session stays.
+			 */
+			allowUnleasedResume?: boolean;
 		},
 	): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));
@@ -20452,6 +20457,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							pid: holder.pid,
 						}),
 				},
+				allowUnleasedResume: options?.allowUnleasedResume,
+				// A person's or an agent's switch: an RPC or ACP request, the TUI's picker, an extension's
+				// `ctx.switchSession`. A store that takes no ownership lease refuses such a resume without the
+				// call's opt-in; a program's own `SessionManager.setSessionFile` is not refused.
+				entryPoint: true,
 			});
 			// A target read from its newest compaction on answers its readers from the states its resume record
 			// stored: admit them as an open does, which reads the history before the cut when they no longer serve.

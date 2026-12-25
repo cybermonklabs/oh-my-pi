@@ -146,6 +146,8 @@ const listed = await SessionManager.list(process.cwd());
 const opened = listed[0] ? await SessionManager.open(listed[0].path) : null;
 ```
 
+On a storage that takes no ownership lease (no `claimSession` or `acquireSessionClaim`, and no `leaseExemption`: Redis, a custom shared store), another process could write the same session, so the calls that resume a person's or an agent's session are refused with `SessionStoreUnleasedError` unless they opt in: `createAgentSession({ sessionManager: opened, allowUnleasedResume: true })` and `session.switchSession(path, { allowUnleasedResume: true })`. `SessionManager.open(path, dir, storage, { allowUnleasedResume: true })` carries that opt-in to the `createAgentSession` behind it; opening alone reads only, and a program that drives the manager itself (`claimOpenedSession()`, `claimForWriting()`, `setSessionFile()`, `moveTo()`, appends) is not refused, since one process writing its own store is not the two-process case and there is nobody to tell. A custom store that no other process can reach sets `leaseExemption: "private-store"`. `SqlSessionStorage.create({ client })` without `claims` keeps its documented behaviour (`leaseExemption: "claims-off"`): it is not refused.
+
 ### Custom storage and partial memory reads
 
 A custom `SessionStorage` needs both `readChunks` and `readBytesRange(path, start, bytes)` before a resume record can admit a partial open. An `IndexedSessionStorage` backend supplies the latter through optional `readRange(path, start, bytes): Promise<Uint8Array | null>`. A backend can return `null` for a missing path; indexed storage converts it to the usual missing-file error. The memory reader also checks short stored-range reads.

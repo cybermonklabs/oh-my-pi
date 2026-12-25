@@ -369,6 +369,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
 	"--allow-home",
 	"--continue",
 	"--resume-in-cwd",
+	"--allow-unleased-resume",
 	"--from-claude",
 	"--from-codex",
 	"--no-session",

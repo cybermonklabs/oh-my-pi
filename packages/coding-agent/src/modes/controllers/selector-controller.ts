@@ -1982,7 +1982,12 @@ export class SelectorController {
 										? await storage.acquireSessionClaim(session.id, session.path)
 										: storage.claimSession
 											? storage.claimSession(session.id, session.path)
-											: () => {};
+											: // A store that takes no ownership lease answers no claim: rename only a
+												// journal a live agent loop of this process holds, since another omp
+												// process may be writing any other.
+												SessionManager.holdsJournalForWriting(session.path, storage)
+												? () => {}
+												: null;
 									if (!claim) {
 										throw new Error(
 											"Failed to rename session: it is currently in use by another omp process",
@@ -2209,7 +2214,10 @@ export class SelectorController {
 		const info = await readSessionInfo(sessionPath);
 		if (!info || !(await SessionManager.isFromRemovedWorktree(info, cwd, sessionDir))) return { sessionPath };
 		try {
-			const relocated = await SessionManager.openRelocated(sessionPath, info.cwd, cwd, sessionDir);
+			// A person's resume: the move rewrites the journal, so the store is judged before it, not at the switch.
+			const relocated = await SessionManager.openRelocated(sessionPath, info.cwd, cwd, sessionDir, {
+				entryPoint: true,
+			});
 			const movedPath = relocated.getSessionFile() ?? sessionPath;
 			await relocated.close();
 			return { sessionPath: movedPath, movedFrom: info.cwd };

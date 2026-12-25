@@ -121,7 +121,7 @@
 			},
 			{
 				"name": "open_session",
-				"doc": "Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.",
+				"doc": "Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request. On a session store that takes no ownership lease (Redis, a module's store) a resume fails unless allowUnleasedResume is true.",
 				"params": "OpenSessionParams",
 				"result": "OpenSessionResult",
 				"nullable": false,
@@ -596,7 +596,7 @@
 			},
 			{
 				"name": "switch_session",
-				"doc": "Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.",
+				"doc": "Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session. On a session store that takes no ownership lease (Redis, a module's store) the switch fails and keeps the current session unless allowUnleasedResume is true.",
 				"params": "SwitchSessionParams",
 				"result": "CancellationResult",
 				"nullable": false,
@@ -6349,6 +6349,9 @@
 				},
 				"modelId": {
 					"type": "string"
+				},
+				"allowUnleasedResume": {
+					"type": "boolean"
 				}
 			},
 			"required": [
@@ -6977,6 +6980,9 @@
 				},
 				"modelId": {
 					"type": "string"
+				},
+				"allowUnleasedResume": {
+					"type": "boolean"
 				}
 			},
 			"required": [
