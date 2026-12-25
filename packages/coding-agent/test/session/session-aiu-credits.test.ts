@@ -312,7 +312,8 @@ describe("resumed session AI credits", () => {
 			copied.resolve();
 			await reached.promise;
 			const scan = session.hydratePersistedSubagents();
-			// The held read goes on only once dispose has begun.
+			// Released any earlier, the held read could register its transcripts before dispose, and the case would
+			// not reach the scan's dispose check.
 			const beginDispose = session.beginDispose.bind(session);
 			vi.spyOn(session, "beginDispose").mockImplementation(() => {
 				beginDispose();

@@ -7,6 +7,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../../src/ui/theme/service";
@@ -143,17 +144,29 @@ it("shows an idle /handoff in the status row and commits it before a prompt sent
 	await h.handoffStarted.promise;
 	await showing(IDLE_ROW);
 
+	// The barrier the prompt waits at before it reads the history the handoff is about to replace.
+	const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+	const parked = Promise.withResolvers<{ barrier: Promise<unknown> }>();
+	vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(function (
+		this: SessionMaintenance,
+	) {
+		const barrier = waitForCleanup.call(this);
+		parked.resolve({ barrier });
+		return barrier;
+	});
 	let turnStarted = false;
 	void h.liveStarted.promise.then(() => {
 		turnStarted = true;
 	});
+	const livePrompt = h.session.prompt("Keep working on the report");
+	const { barrier } = await parked.promise;
+	expect(Bun.peek.status(barrier)).toBe("pending");
+
 	const committed = Promise.withResolvers<boolean>();
 	const unsubscribe = h.session.subscribe(event => {
 		if (event.type === "manual_compaction_end" && event.result) committed.resolve(turnStarted);
 	});
-	const livePrompt = h.session.prompt("Keep working on the report");
 	h.handoffResponse.resolve({ content: ["## Goal\nFinish the report"] });
-	// Catches a lost hold only when the turn would reach the model before the commit.
 	expect(await committed.promise).toBe(false);
 	unsubscribe();
 	await h.liveStarted.promise;

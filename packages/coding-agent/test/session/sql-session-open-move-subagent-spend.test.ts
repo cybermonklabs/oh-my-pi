@@ -110,7 +110,7 @@ it("counts the persisted subagents of a session the open moved, once its copy la
 	const { manager, sibling, session } = await openMoved(db, file, copied.promise);
 	const spend = spendReaches(session, 0.2);
 	try {
-		// The open moved it without a write: the store holds nothing at the sibling yet.
+		// An unstored sibling is the case under test: once stored, the scan would read the session's id from its file.
 		expect(manager.isSessionOnDisk()).toBe(false);
 		copied.resolve();
 		// Nothing here writes the session or reads its persisted subagents: only the session's own scan when its copy
