@@ -30,6 +30,7 @@ import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/p
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { mockFetch } from "../helpers/fetch-mock";
+import { onlySpillId } from "../helpers/spill";
 
 const tmpDirs: string[] = [];
 
@@ -1068,10 +1069,11 @@ describe("spotlight shaping of any tool", () => {
 
 		const again = await agentCall(fakeTool("board", NEXT_BOARD), run, "t2");
 
+		const id = onlySpillId(resultText(again));
 		expect(resultText(again)).toBe(
 			[
 				"board: 10 open, 2 done",
-				"… [10 lines as shown before: read local://0.log:2-11]",
+				`… [10 lines as shown before: read local://${id}.log:2-11]`,
 				"- [done] add the edit gate setting",
 			].join("\n"),
 		);

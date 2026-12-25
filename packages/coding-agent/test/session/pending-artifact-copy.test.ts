@@ -319,18 +319,19 @@ describe("the fork's own spill manager while its artifact copy runs", () => {
 		const storage = new FileSessionStorage();
 		const session = SessionManager.create(dir.path(), dir.join("sessions"), storage);
 		session.appendMessage(userMsg("keep the inherited spill"));
-		session.appendMessage(assistantMsg("local://0.log"));
 		await session.ensureOnDisk();
 		await session.flush();
-		expect(await session.saveArtifact("inherited spill bytes")).toBe("0");
-		return { session, storage };
+		const inherited = (await session.saveArtifact("inherited spill bytes"))!;
+		session.appendMessage(assistantMsg(`local://${inherited}.log`));
+		await session.flush();
+		return { session, storage, inherited };
 	}
 
 	it.each(["flush", "close"] as const)(
 		"protects a spill manager cached before the fork is written, including %s",
 		async finish => {
 			using dir = TempDir.createSync("@pi-fork-spill-readiness-");
-			const { session, storage } = await sourceWithSpill(dir);
+			const { session, storage, inherited } = await sourceWithSpill(dir);
 			const sourceFile = session.getSessionFile()!;
 			const writing = Promise.withResolvers<string>();
 			const publish = Promise.withResolvers<void>();
@@ -353,12 +354,12 @@ describe("the fork's own spill manager while its artifact copy runs", () => {
 				// Construct and cache the fork's manager during the transcript write, before the copy even starts.
 				const cached = session.getArtifactManager();
 				expect(cached.sessionDir).toBe(artifactsDir(destination));
-				const inheritedPath = path.join(cached.dir, "0.log");
+				const inheritedPath = path.join(cached.dir, `${inherited}.log`);
 				const stat = vi.spyOn(fsPromises, "stat");
 				const mkdir = vi.spyOn(fsPromises, "mkdir");
 				let lookedUp = false;
 				let saved = false;
-				lookup = session.getArtifactPath("0").then(file => {
+				lookup = session.getArtifactPath(inherited).then(file => {
 					lookedUp = true;
 					return file;
 				});
@@ -394,7 +395,7 @@ describe("the fork's own spill manager while its artifact copy runs", () => {
 				expect(await Bun.file(inheritedPath).text()).toBe("inherited spill bytes");
 				const newId = await saving;
 				expect(newId).toBeDefined();
-				expect(newId).not.toBe("0");
+				expect(newId).not.toBe(inherited);
 				const newPath = await session.getArtifactPath(newId!);
 				expect(newPath).not.toBeNull();
 				expect(await Bun.file(newPath!).text()).toBe("new fork spill bytes");
@@ -413,7 +414,7 @@ describe("the fork's own spill manager while its artifact copy runs", () => {
 
 	it("releases the reservation and discards the cached spill manager when the fork's write fails", async () => {
 		using dir = TempDir.createSync("@pi-fork-spill-readiness-");
-		const { session, storage } = await sourceWithSpill(dir);
+		const { session, storage, inherited } = await sourceWithSpill(dir);
 		const sourceFile = session.getSessionFile()!;
 		const writing = Promise.withResolvers<string>();
 		const publish = Promise.withResolvers<void>();
@@ -431,7 +432,7 @@ describe("the fork's own spill manager while its artifact copy runs", () => {
 		try {
 			const destination = await writing.promise;
 			const cached = session.getArtifactManager();
-			const lookup = session.getArtifactPath("0");
+			const lookup = session.getArtifactPath(inherited);
 			publish.resolve();
 			await expect(forked).rejects.toBe(failure);
 			writeSpy.mockRestore();
@@ -439,13 +440,14 @@ describe("the fork's own spill manager while its artifact copy runs", () => {
 			expect(await awaitSessionArtifactsCopied(destination)).toBe(true);
 			expect(await lookup).toBeNull();
 			expect(session.getArtifactManager()).not.toBe(cached);
-			expect(await session.saveArtifact("after the failed fork")).toBe("0");
+			const after = (await session.saveArtifact("after the failed fork"))!;
+			expect(after).not.toBe(inherited);
 			// Flush reports an unproven transcript write; it does not republish one. Prove that failure still
 			// surfaces without a pending-copy hang, then use the explicit recovery before the successful flush.
 			await expect(session.flush()).rejects.toBe(failure);
 			await session.recoverPersistenceFromCurrentState();
 			await session.flush();
-			expect(await Bun.file((await session.getArtifactPath("0"))!).text()).toBe("after the failed fork");
+			expect(await Bun.file((await session.getArtifactPath(after))!).text()).toBe("after the failed fork");
 		} finally {
 			publish.resolve();
 			writeSpy.mockRestore();
