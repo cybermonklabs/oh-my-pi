@@ -1422,6 +1422,7 @@ interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	readonly controller: AbortController;
 	modelMentionRecord?: AgentMessage;
 	withdrawn: boolean;
+	taken?: boolean;
 	requiresCompetingRun?: boolean;
 }
 
@@ -12620,6 +12621,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#activeProviderSessionId();
 	}
 
+	/** Session context revision for host inputs that await before entering the native prompt path. */
+	get sessionGeneration(): number {
+		return this.#sessionGeneration;
+	}
+
 	/**
 	 * Absolute path of the session's `local://` directory, which exists only once something is written there.
 	 * Follows the tools' mapping, which an SDK host or a parent session may have pinned elsewhere.
@@ -13617,7 +13623,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
-		const typedText = text;
+		const typedText = options?.typedText ?? text;
 		const onPromptQueuedAdmitted = this.#onQueuedPromptAdmitted(followUps, options?.onPromptAdmitted);
 		// A person's subagent command still runs on that subagent's local command surface.
 		if (
@@ -17322,6 +17328,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				admission.requiresCompetingRun = false;
 				this.#queuedInputAdmissions.add(admission);
 			},
+			markTaken: () => {
+				admission.taken = true;
+				admission.track();
+			},
 			trackSkillRead: () => {
 				admission.requiresCompetingRun = true;
 				this.#queuedInputAdmissions.add(admission);
@@ -17474,6 +17484,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let withdrawnAdmissions: ActiveQueuedInputAdmission[] | undefined;
 		for (const admission of this.#queuedInputAdmissions) {
 			if (!wanted.has(admission.tag) || (admission.requiresCompetingRun && !this.hasRunInProgress)) continue;
+			if (admission.taken) {
+				taken.add(admission.tag);
+				continue;
+			}
 			admission.withdrawn = true;
 			admission.finish();
 			(withdrawnAdmissions ??= []).push(admission);

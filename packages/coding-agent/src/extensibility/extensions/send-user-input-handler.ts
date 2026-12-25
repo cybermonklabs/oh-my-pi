@@ -34,7 +34,7 @@ export interface UserInputBuiltinCommand {
 	name: string;
 	aliases: readonly string[];
 	description: string;
-	/** True when only the interactive terminal runs it, so `sendUserInput` answers `terminal-only`. */
+	/** True when only the terminal runs it. A text handler may still require a particular host. */
 	terminalOnly: boolean;
 }
 
@@ -95,6 +95,8 @@ export async function sendSessionUserInput(
 	host?: SlashCommandHost,
 ): Promise<SendUserInputResult> {
 	const streamingBehavior = options?.deliverAs ?? "steer";
+	const transcriptId = session.sessionManager.getSessionId();
+	const sessionGeneration = session.sessionGeneration;
 	const tag = options?.tag;
 	let admission: PromptOptions["inputAdmission"];
 	const prepareInput: PromptOptions["prepareInput"] =
@@ -115,7 +117,7 @@ export async function sendSessionUserInput(
 			inputAdmission: admission,
 			prepareInput,
 		};
-		const result = await submitUserInput(session, text, route, host);
+		const result = await submitUserInput(session, text, route, host, transcriptId, sessionGeneration);
 		return admission?.withdrawn ? { handled: "withdrawn" } : result;
 	} catch (error) {
 		if (admission?.withdrawn) return { handled: "withdrawn" };
@@ -130,6 +132,8 @@ async function submitUserInput(
 	text: string,
 	route: UserInputRoute,
 	host: SlashCommandHost | undefined,
+	transcriptId: string,
+	sessionGeneration: number,
 ): Promise<SendUserInputResult> {
 	// The ingress hook RPC's `prompt` and interactive Enter run before anything else; a handler that
 	// forwards input through `sendUserInput` tells its own calls apart by `source`.
@@ -158,18 +162,48 @@ async function submitUserInput(
 		// not imported here because the action builders load this one while the registry initializes.
 		if (!builtin.handle) return { handled: "terminal-only" };
 		const commandHost = host ?? headlessSlashCommandHost(session);
+		const runGoalCommand = builtin.name === "goal" ? commandHost.runGoalCommand : undefined;
+		if (runGoalCommand) {
+			trackLiveQueue(session, route);
+		} else {
+			// Other local commands can have side effects as soon as their handler begins.
+			route.inputAdmission?.finish();
+			route.inputAdmission = undefined;
+		}
+		const assertGoalInputCurrent = () => {
+			if (
+				session.sessionManager.getSessionId() !== transcriptId ||
+				session.sessionGeneration !== sessionGeneration
+			) {
+				throw new Error("The session changed while the goal was being updated.");
+			}
+			if (route.inputAdmission?.withdrawn) throw new Error("The goal command was withdrawn.");
+		};
+		let releaseGoalFirstTurn: (() => void) | undefined;
+		using _firstTurnReservation = { [Symbol.dispose]: () => releaseGoalFirstTurn?.() };
 		const printed: string[] = [];
-		// A local command can have side effects as soon as its handler begins.
-		route.inputAdmission?.finish();
-		route.inputAdmission = undefined;
 		const result = await builtin.handle(parsed, {
 			session,
 			sessionManager: session.sessionManager,
 			settings: session.settings,
 			cwd: session.sessionManager.getCwd(),
 			...commandHost,
-			// After the host: the caller's origin decides, so a host built from a typed-input runtime (one that
-			// carries `origin: "outside"`) cannot mark the extension's own command as a person's.
+			runGoalCommand: runGoalCommand
+				? args =>
+						runGoalCommand(args, {
+							queued: true,
+							assertCurrent: assertGoalInputCurrent,
+							onGoalCommitted: () => {
+								// Withdrawal can still remove the objective once the native queue owns it.
+								route.inputAdmission ??= route.prepareInput?.(false);
+								route.inputAdmission?.markTaken();
+							},
+							onFirstTurnReserved: release => {
+								releaseGoalFirstTurn = release;
+							},
+						})
+				: undefined,
+			// The caller's origin overrides the typed-input host's origin.
 			origin: route.origin,
 			output: line => {
 				printed.push(line);
@@ -185,7 +219,18 @@ async function submitUserInput(
 		const output = printed.length > 0 ? { output: printed.join("\n") } : undefined;
 		if (result && "prompt" in result) {
 			trackLiveQueue(session, route);
-			await session.prompt(result.prompt, route);
+			if (releaseGoalFirstTurn) {
+				assertGoalInputCurrent();
+				await session.prompt(result.prompt, {
+					...route,
+					typedText: text,
+					expandPromptTemplates: false,
+					throwOnDrop: true,
+					onPromptAdmitted: releaseGoalFirstTurn,
+				});
+			} else {
+				await session.prompt(result.prompt, route);
+			}
 			return { handled: "prompt", ...output };
 		}
 		// `/retry` and the like start a turn without submitting a message; hosts must not treat it as local.

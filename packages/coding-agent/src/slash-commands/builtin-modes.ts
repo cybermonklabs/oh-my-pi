@@ -348,11 +348,18 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		inlineHint: "[objective]",
 		allowArgs: true,
+		acpHidden: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
+		},
+		handle: async (command, runtime) => {
+			if (!runtime.runGoalCommand) throw new Error("Goal mode is not available in this mode.");
+			const result = await runtime.runGoalCommand(command.args);
+			if (result.message) await runtime.output(result.message);
+			if (result.prompt) return { prompt: result.prompt };
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
 	},

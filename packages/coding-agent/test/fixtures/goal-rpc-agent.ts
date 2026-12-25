@@ -55,6 +55,9 @@ if (Bun.env.GOAL_RPC_MEMORY === "mnemopi") {
 const slowTurnRelease = Promise.withResolvers<void>();
 const heldJob = Promise.withResolvers<string>();
 const slowTurnStalled = Promise.withResolvers<void>();
+const slowTurnAborted = Promise.withResolvers<void>();
+const budgetAbort = Bun.env.GOAL_RPC_SCRIPT === "budget-abort";
+const typedResultReady = Promise.withResolvers<void>();
 let hookTurnArmed = false;
 let hookStallPending = false;
 const hookRelease = Promise.withResolvers<void>();
@@ -92,6 +95,66 @@ const { session } = await createAgentSession({
 	// next session_switch hook start one (/goaltest-hook-turn, /goaltest-release-hook).
 	extensions: [
 		pi => {
+			let sendingTypedInput = false;
+			pi.registerCommand("goaltest-send", {
+				description: "relay authorized typed input through the extension API",
+				handler: async args => {
+					sendingTypedInput = true;
+					try {
+						const result = await pi
+							.sendUserInput(args, { tag: "goaltest-input", origin: "outside" })
+							.catch(error => ({
+								error: error instanceof Error ? error.message : String(error),
+							}));
+						await Bun.write(path.join(cwd, "goaltest-send.json"), JSON.stringify(result));
+						typedResultReady.resolve();
+					} finally {
+						sendingTypedInput = false;
+					}
+				},
+			});
+			if (Bun.env.GOAL_RPC_TYPED_RACE === "reopen") {
+				pi.on("input", async event => {
+					if (event.source !== "extension") return;
+					const original = sessionManager.getSessionId();
+					const originalFile = sessionManager.getSessionFile();
+					if (!originalFile || !(await session.newSession()))
+						throw new Error("goaltest: could not open a new session");
+					const temporary = sessionManager.getSessionId();
+					if (!(await session.switchSession(originalFile)))
+						throw new Error("goaltest: could not reopen the session");
+					await Bun.write(
+						path.join(cwd, "goaltest-reopen.json"),
+						JSON.stringify({ original, temporary, reopened: sessionManager.getSessionId() }),
+					);
+				});
+			}
+			const withdrawGoalStatus = Bun.env.GOAL_RPC_WITHDRAW_GOAL_STATUS;
+			const withdrawGoalBudget = Bun.env.GOAL_RPC_WITHDRAW_GOAL_BUDGET;
+			if (withdrawGoalStatus) {
+				let withdrew = false;
+				pi.on("goal_updated", async (event, ctx) => {
+					if (!sendingTypedInput || withdrew || event.goal?.status !== withdrawGoalStatus) return;
+					if (withdrawGoalBudget && event.goal.tokenBudget !== Number(withdrawGoalBudget)) return;
+					withdrew = true;
+					const result = ctx.withdrawQueued?.(["goaltest-input"]);
+					await Bun.write(
+						path.join(cwd, "goaltest-withdraw.json"),
+						JSON.stringify({ ...result, goalStatus: session.getGoalModeState()?.goal.status ?? null }),
+					);
+				});
+			}
+			if (budgetAbort) {
+				pi.on("goal_updated", async event => {
+					if (sendingTypedInput && event.goal?.status === "budget-limited") await slowTurnAborted.promise;
+				});
+				pi.registerCommand("goaltest-await-typed-result", {
+					description: "wait for the typed command result even if the enclosing RPC prompt was aborted",
+					handler: async () => {
+						await typedResultReady.promise;
+					},
+				});
+			}
 			pi.registerCommand("goaltest-vibe", {
 				description: "enter vibe mode",
 				handler: async () => {
@@ -189,7 +252,8 @@ const turns: MockResponse[] =
 				{ content: ["Goal complete."] },
 			]
 		: [];
-let slowTurnPending = Bun.env.GOAL_RPC_SCRIPT === "slow" || Bun.env.GOAL_RPC_SCRIPT === "slow-idle";
+if (budgetAbort) turns.push({ content: ["Used fixture tokens."], usage: { input: 20, output: 5 } });
+let slowTurnPending = budgetAbort || Bun.env.GOAL_RPC_SCRIPT === "slow" || Bun.env.GOAL_RPC_SCRIPT === "slow-idle";
 const mock = createMockModel({
 	handler: async (context, options) => {
 		if (hookStallPending && JSON.stringify(context.messages.at(-1) ?? null).includes("goaltest hook turn")) {
@@ -201,14 +265,20 @@ const mock = createMockModel({
 			await held.promise;
 			return { content: ["Hook turn done."], ...(options?.signal?.aborted ? { delayMs: 1 } : {}) };
 		}
-		if (!slowTurnPending) return turns.shift() ?? { content: ["Nothing left to do."] };
+		const scripted = turns.shift();
+		if (scripted) return scripted;
+		if (!slowTurnPending) return { content: ["Nothing left to do."] };
 		slowTurnPending = false;
 		const signal = options?.signal;
 		const stalled = Promise.withResolvers<void>();
 		slowTurnStalled.resolve();
 		void slowTurnRelease.promise.then(stalled.resolve);
-		if (signal?.aborted) stalled.resolve();
-		else signal?.addEventListener("abort", () => stalled.resolve(), { once: true });
+		const onAbort = () => {
+			slowTurnAborted.resolve();
+			stalled.resolve();
+		};
+		if (signal?.aborted) onAbort();
+		else signal?.addEventListener("abort", onAbort, { once: true });
 		await stalled.promise;
 		// An aborted stall ends through the mock's delay path, which reports a delay under an aborted signal as an aborted request.
 		return {

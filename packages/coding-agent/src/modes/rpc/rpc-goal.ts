@@ -12,8 +12,16 @@ import type { Goal } from "../../tools/details/goal";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../../goals/state";
+import {
+	formatGoalDetails,
+	GOAL_ALREADY_ACTIVE,
+	GOAL_RESUME_FIRST,
+	parseGoalBudget,
+	parseGoalSubcommand,
+} from "../../goals/subcommand";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import { GOAL_COMPLETED_CUSTOM_TYPE } from "../../session/session-entries";
+import type { GoalCommandOptions, GoalCommandResult } from "../../slash-commands/types";
 
 /** `goal.continuationModes` value that enables automatic continuation for RPC hosts. */
 export const RPC_GOAL_CONTINUATION_MODE = "rpc";
@@ -31,10 +39,20 @@ export interface RpcGoalResult {
 	state: GoalModeState | null;
 }
 
+interface GoalCommandScope {
+	transcript: string;
+	sessionGeneration: number;
+	abortGeneration: number;
+	command?: GoalCommandOptions;
+}
+
+const SESSION_CHANGED = "The session changed while the goal was being updated.";
+
 export type RpcGoalSession = Pick<
 	AgentSession,
 	| "settings"
 	| "sessionManager"
+	| "sessionGeneration"
 	| "goalRuntime"
 	| "getGoalModeState"
 	| "setGoalModeState"
@@ -69,6 +87,9 @@ export class RpcGoalController {
 	 * aborted turn's own end cannot schedule another goal turn whatever its activity.
 	 */
 	#hostStopped = false;
+	#hostAbortGeneration = 0;
+	/** Continuation waits while a host prepares the first prompt for this transcript. */
+	#firstTurnReservations: GoalCommandScope[] = [];
 	/** A continuation has been decided and is waiting for the session to go idle. */
 	#continuationScheduled = false;
 	/** Bumped by a host abort or session change; a waiting continuation from before is void. */
@@ -118,6 +139,7 @@ export class RpcGoalController {
 	 * interrupted goal, so in practice only `goal resume`/`create` restarts it.
 	 */
 	stopForHostAbort(): void {
+		this.#hostAbortGeneration++;
 		this.#hostStopped = true;
 		this.#suppressContinuation = true;
 		this.#continuationScheduled = false;
@@ -207,28 +229,196 @@ export class RpcGoalController {
 	}
 
 	async handle(command: RpcGoalCommand): Promise<RpcGoalResult> {
+		const scope = this.#openScope();
 		await this.settled();
+		this.#assertSameTranscript(scope);
 		switch (command.op) {
 			case "get":
 				return this.#state;
 			case "create":
-				return await this.#create(command);
+				await this.#create(command, scope);
+				break;
 			case "resume":
-				return await this.#resume();
+				await this.#resume(scope);
+				break;
 			case "pause":
-				await this.#session.goalRuntime.pauseGoal();
-				await this.#exit();
-				return this.#state;
+				await this.#pause(scope);
+				break;
 			case "drop":
-				// The runtime's `goal_updated(dropped)` queues the exit.
-				await this.#session.goalRuntime.dropGoal();
-				await this.#exitTask;
-				return this.#state;
+				await this.#drop(scope);
+				break;
 			default: {
 				const op: never = command.op;
 				throw new Error(`Unknown goal op: ${String(op)}`);
 			}
 		}
+		this.#assertSameTranscript(scope);
+		return this.#state;
+	}
+
+	async runCommand(args: string, options?: GoalCommandOptions): Promise<GoalCommandResult> {
+		const scope = this.#openScope(options ?? {});
+		await this.settled();
+		this.#assertInScope(scope);
+		this.#assertCanEnter();
+		const { sub, rest } = parseGoalSubcommand(args);
+		const current = this.#session.getGoalModeState();
+		const active = current?.enabled === true;
+		const paused = !active && current?.goal.status === "paused";
+		switch (sub) {
+			case undefined:
+				if (!rest) {
+					if (current) return { message: formatGoalDetails(current) };
+					throw new Error(
+						"Usage: /goal <objective> | set <objective> | show | pause | resume | drop | budget <N|off>",
+					);
+				}
+				if (active) throw new Error(GOAL_ALREADY_ACTIVE);
+				return await this.#submitObjective(rest, current, scope);
+			case "set":
+				if (!rest) throw new Error("Usage: /goal set <objective>");
+				return await this.#submitObjective(rest, current, scope);
+			case "show":
+				return { message: current ? formatGoalDetails(current) : "No goal set." };
+			case "pause":
+				if (!active) throw new Error("No active goal to pause.");
+				await this.#pause(scope);
+				return { message: "Goal paused." };
+			case "resume":
+				if (!paused) throw new Error("No paused goal to resume.");
+				await this.#resume(scope);
+				return { message: "Goal mode resumed." };
+			case "drop":
+				if (!current) throw new Error("No goal to drop.");
+				await this.#drop(scope);
+				return { message: "Goal dropped." };
+			case "budget":
+				return await this.#budget(current, rest, scope);
+		}
+	}
+
+	#openScope(command?: GoalCommandOptions): GoalCommandScope {
+		return {
+			transcript: this.#session.sessionManager.getSessionId(),
+			sessionGeneration: this.#session.sessionGeneration,
+			abortGeneration: this.#hostAbortGeneration,
+			command,
+		};
+	}
+
+	#transcriptChanged(scope: GoalCommandScope): boolean {
+		return (
+			this.#session.sessionManager.getSessionId() !== scope.transcript ||
+			this.#session.sessionGeneration !== scope.sessionGeneration
+		);
+	}
+
+	#assertSameTranscript(scope: GoalCommandScope): void {
+		if (this.#transcriptChanged(scope)) throw new Error(SESSION_CHANGED);
+	}
+
+	#assertInScope(scope: GoalCommandScope): void {
+		this.#assertSameTranscript(scope);
+		if (this.#hostAbortGeneration !== scope.abortGeneration) throw new Error("The goal command was aborted.");
+		scope.command?.assertCurrent?.();
+	}
+
+	#mutationOptions(scope: GoalCommandScope) {
+		return {
+			assertCurrent: () => {
+				if (scope.command) this.#assertInScope(scope);
+				else this.#assertSameTranscript(scope);
+			},
+			onCommitted: scope.command?.onGoalCommitted,
+		};
+	}
+
+	async #submitObjective(
+		objective: string,
+		current: GoalModeState | undefined,
+		scope: GoalCommandScope,
+	): Promise<GoalCommandResult> {
+		const options = scope.command;
+		if (current?.goal.status === "paused" && !current.enabled) throw new Error(GOAL_RESUME_FIRST);
+		if (current?.mode === "exiting") {
+			throw new Error("The previous goal is still finishing. Try again when the current turn ends.");
+		}
+		if (this.#session.isStreaming && !options?.queued) {
+			throw new Error("The agent is busy. Send the command with a streamingBehavior, or wait for the turn to end.");
+		}
+
+		this.#firstTurnReservations.push(scope);
+		let held = true;
+		const release = () => {
+			if (!held) return;
+			held = false;
+			this.#firstTurnReservations.splice(this.#firstTurnReservations.indexOf(scope), 1);
+		};
+		const input = { objective, ...this.#mutationOptions(scope) };
+		try {
+			options?.onFirstTurnReserved?.(release);
+			if (current?.enabled) {
+				// A continuation from the old goal's turn must never lead the replacement goal.
+				this.#continuationScheduled = false;
+				this.#continuationGeneration++;
+				await this.#session.goalRuntime.replaceGoal(input);
+				input.assertCurrent();
+				this.#resetContinuation();
+				if (this.#session.isStreaming) await this.#session.sendGoalModeContext({ deliverAs: "steer" });
+			} else {
+				await this.#enter(() => this.#session.goalRuntime.createGoal(input), {
+					scope,
+					scheduleContinuation: false,
+				});
+			}
+			input.assertCurrent();
+			if (!options?.onFirstTurnReserved) release();
+			return { prompt: objective };
+		} catch (error) {
+			release();
+			throw error;
+		}
+	}
+
+	async #budget(current: GoalModeState | undefined, raw: string, scope: GoalCommandScope): Promise<GoalCommandResult> {
+		if (!current?.enabled) {
+			throw new Error(
+				current?.goal.status === "paused" ? "Resume the goal before adjusting the budget." : "No active goal.",
+			);
+		}
+		if (current.goal.status === "complete") throw new Error("Goal is already complete.");
+		if (!raw) throw new Error("Usage: /goal budget <N|off>");
+		const budget = parseGoalBudget(raw);
+		if (typeof budget === "object") throw new Error(budget.error);
+		const mutation = this.#mutationOptions(scope);
+		const canSteer = () => {
+			// After commitment a stale request skips steering and continuation, but the budget change still succeeded.
+			try {
+				mutation.assertCurrent();
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		await this.#session.goalRuntime.onBudgetMutated(budget, { ...mutation, canSteer });
+		if (canSteer()) {
+			this.#resetContinuation();
+			this.#scheduleContinuation();
+		}
+		return { message: budget === undefined ? "Goal budget cleared." : `Goal budget set to ${budget}.` };
+	}
+
+	async #pause(scope: GoalCommandScope): Promise<void> {
+		await this.#session.goalRuntime.pauseGoal(this.#mutationOptions(scope));
+		this.#queueExit(async () => {
+			if (!this.#transcriptChanged(scope)) await this.#exit();
+		});
+		await this.#exitTask;
+	}
+
+	async #drop(scope: GoalCommandScope): Promise<void> {
+		await this.#session.goalRuntime.dropGoal(this.#mutationOptions(scope));
+		await this.#exitTask;
 	}
 
 	#assertCanEnter(): void {
@@ -243,7 +433,7 @@ export class RpcGoalController {
 		}
 	}
 
-	async #create(command: RpcGoalCommand): Promise<RpcGoalResult> {
+	async #create(command: RpcGoalCommand, scope: GoalCommandScope): Promise<void> {
 		this.#assertCanEnter();
 		const objective = command.objective?.trim();
 		if (!objective) throw new Error("objective is required when op=create");
@@ -256,33 +446,50 @@ export class RpcGoalController {
 		if (current?.goal.status === "paused") {
 			throw new Error("Resume or drop the paused goal before creating another.");
 		}
-		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective, tokenBudget }));
-		return this.#state;
+		await this.#enter(
+			() => this.#session.goalRuntime.createGoal({ objective, tokenBudget, ...this.#mutationOptions(scope) }),
+			{ scope },
+		);
 	}
 
-	async #resume(): Promise<RpcGoalResult> {
+	async #resume(scope: GoalCommandScope): Promise<void> {
 		this.#assertCanEnter();
 		const current = this.#session.getGoalModeState();
-		if (current?.enabled) return this.#state;
+		if (current?.enabled) return;
 		if (current?.goal.status !== "paused") throw new Error("No paused goal to resume.");
-		await this.#enter(() => this.#session.goalRuntime.resumeGoal());
-		return this.#state;
+		await this.#enter(() => this.#session.goalRuntime.resumeGoal(this.#mutationOptions(scope)), { scope });
 	}
 
-	async #enter(start: () => Promise<GoalModeState>): Promise<void> {
-		// Only a `goal` the controller added belongs to goal mode. A `goal` the host
-		// enabled beforehand stays enabled when the goal ends.
+	async #enter(
+		start: () => Promise<GoalModeState>,
+		{ scope, scheduleContinuation = true }: { scope: GoalCommandScope; scheduleContinuation?: boolean },
+	): Promise<void> {
+		await start();
+		this.#assertSameTranscript(scope);
 		const enabledTools = this.#session.getEnabledToolNames();
-		const state = await start();
-		this.#goalToolAddedByMode = !enabledTools.includes("goal");
-		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
-		this.#session.setGoalModeState(state);
+		const added = !enabledTools.includes("goal");
+		if (added) {
+			this.#goalToolAddedByMode = true;
+			await this.#session.setActiveToolsByName([...enabledTools, "goal"]);
+		}
+		if (this.#transcriptChanged(scope) || !this.#session.getGoalModeState()) {
+			// A drop or transcript change can finish while the tool update is still running.
+			if (added && !this.#session.getGoalModeState()) {
+				const liveTools = this.#session.getEnabledToolNames();
+				this.#goalToolAddedByMode = false;
+				if (liveTools.includes("goal"))
+					await this.#session.setActiveToolsByName(liveTools.filter(name => name !== "goal"));
+			}
+			this.#assertSameTranscript(scope);
+			throw new Error("The goal was dropped while it was being set up.");
+		}
+		if (this.#hostAbortGeneration !== scope.abortGeneration) return;
 		this.#resetContinuation();
 		if (this.#session.isStreaming) {
 			await this.#session.sendGoalModeContext({ deliverAs: "steer" });
 			return;
 		}
-		this.#scheduleContinuation();
+		if (scheduleContinuation) this.#scheduleContinuation();
 	}
 
 	/** Undo only goal mode's own tool change, preserving the live roster. Idempotent. */
@@ -416,6 +623,7 @@ export class RpcGoalController {
 		const session = this.#session;
 		if (!cfgGoalContinuationModes.get(session.settings).includes(RPC_GOAL_CONTINUATION_MODE)) return false;
 		if (this.#hostStopped || this.#suppressContinuation || session.isDisposed) return false;
+		if (this.#firstTurnReservations.some(scope => !this.#transcriptChanged(scope))) return false;
 		if (session.getPlanModeState()?.enabled) return false;
 		const state = session.getGoalModeState();
 		if (!state?.enabled || state.goal.status !== "active") return false;

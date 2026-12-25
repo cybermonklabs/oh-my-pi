@@ -2384,6 +2384,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		// `/live on|off|status` typed as a `prompt`, or sent through `sendUserInput`, drive this server's live call.
 		live: liveBridge,
+		runGoalCommand: (args, commandOptions) => goalController.runCommand(args, commandOptions),
 	};
 
 	const inputGate = new RpcUserInputGate();
@@ -2402,6 +2403,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	): Promise<OrderedInputOutcome> =>
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
+			const transcriptId = session.sessionManager.getSessionId();
+			const sessionGeneration = session.sessionGeneration;
+			const stillOwnsGoalInput = () =>
+				session.sessionManager.getSessionId() === transcriptId && session.sessionGeneration === sessionGeneration;
+			let releaseGoalFirstTurn: (() => void) | undefined;
+			using _firstTurnReservation = { [Symbol.dispose]: () => releaseGoalFirstTurn?.() };
+			let goalInvocation: string | undefined;
 			const isCurrent = async () =>
 				(await isCurrentInput(command)) && !shutdownState.requested && session.sessionId === sessionId;
 			if (!(await isCurrent())) return "cancelled";
@@ -2457,6 +2465,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						settings: session.settings,
 						cwd: session.sessionManager.getCwd(),
 						...slashCommandHost,
+						runGoalCommand: args =>
+							goalController.runCommand(args, {
+								queued: command.streamingBehavior !== undefined,
+								assertCurrent: () => {
+									if (!inputGate.isCurrent(command) || shutdownState.requested) {
+										throw new Error("The goal command was cancelled.");
+									}
+									if (!stillOwnsGoalInput()) {
+										throw new Error("The session changed before the goal command ran.");
+									}
+								},
+								onFirstTurnReserved: release => {
+									releaseGoalFirstTurn = release;
+								},
+							}),
 						signal: builtinAbort.signal,
 						// An RPC client's command: input from outside the session.
 						origin: "outside",
@@ -2465,7 +2488,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
 						},
 					});
-					if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
 					if (!(await isCurrent())) return "cancelled";
 					if (builtinResult !== false) {
 						if (!("prompt" in builtinResult)) {
@@ -2482,20 +2504,27 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							}
 							return "local";
 						}
+						if (releaseGoalFirstTurn) goalInvocation = text;
 						text = builtinResult.prompt;
 					}
 				} finally {
+					if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
 					releaseSettle();
 				}
 			}
 			if (!(await isCurrent()) || !ticket) return "cancelled";
+			if (goalInvocation !== undefined && !stillOwnsGoalInput()) return "cancelled";
 			await watchAndReportPromptResult({
 				ticket,
 				startPrompt: onPromptAdmitted =>
 					session.prompt(text, {
 						images,
+						...(goalInvocation !== undefined ? { typedText: goalInvocation, expandPromptTemplates: false } : {}),
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-						onPromptAdmitted,
+						onPromptAdmitted: () => {
+							releaseGoalFirstTurn?.();
+							onPromptAdmitted();
+						},
 						onPromptQueued: queued => promptResults.queued(ticket, queued),
 						throwOnDrop: true,
 						origin: "outside",
