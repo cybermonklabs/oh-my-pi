@@ -114,6 +114,8 @@ describe("buildAvailableSlashCommands", () => {
 		const acp = toAcpAvailableCommands(commands).map(command => command.name);
 		expect(acp).not.toContain("live");
 		expect(acp).toContain("compact");
-		expect(acp).toHaveLength(commands.length - 1);
+		// ACP has no goal controller to run /goal, so it is hidden beside /live; every other command is offered.
+		const hidden = commands.map(command => command.name).filter(name => !acp.includes(name));
+		expect(hidden.sort()).toEqual(["goal", "live"]);
 	});
 });
