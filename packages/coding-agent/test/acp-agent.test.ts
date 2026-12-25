@@ -5284,3 +5284,45 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		}
 	}, 20_000);
 });
+
+describe("ACP opt-in to resume on a session store that takes no ownership lease", () => {
+	it("passes _meta.allowUnleasedResume to the switch of session/load, session/resume and session/fork, and nothing without it", async () => {
+		const switches: Array<{ allowUnleasedResume?: boolean } | undefined> = [];
+		const harness = await createHarness({
+			decorateSession: session => {
+				const switchSession = session.switchSession.bind(session);
+				session.switchSession = async (sessionPath: string, options?: { allowUnleasedResume?: boolean }) => {
+					switches.push(options);
+					return await switchSession(sessionPath);
+				};
+			},
+		});
+		/** A session stored on disk with two messages, each loaded once. */
+		const stored = async (): Promise<string> => {
+			const session = new FakeAgentSession(harness.cwdA);
+			session.sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+			session.sessionManager.appendMessage(makeAssistantMessage("reply", "reasoning"));
+			await session.sessionManager.ensureOnDisk();
+			await session.sessionManager.flush();
+			await session.sessionManager.close();
+			return session.sessionId;
+		};
+		const request = async (meta?: Record<string, unknown>) => ({
+			sessionId: await stored(),
+			cwd: harness.cwdA,
+			mcpServers: [],
+			...(meta ? { _meta: meta } : {}),
+		});
+		const optIn = { allowUnleasedResume: true };
+		await harness.agent.loadSession(await request());
+		await harness.agent.loadSession(await request(optIn));
+		await harness.agent.resumeSession(await request());
+		await harness.agent.resumeSession(await request(optIn));
+		await harness.agent.unstable_forkSession(await request());
+		await harness.agent.unstable_forkSession(await request(optIn));
+		// Only `true` opts in.
+		await harness.agent.loadSession(await request({ allowUnleasedResume: "yes" }));
+		expect(switches).toEqual([undefined, optIn, undefined, optIn, undefined, optIn, undefined]);
+		await harness.agent.dispose();
+	});
+});

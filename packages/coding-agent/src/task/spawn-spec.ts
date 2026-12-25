@@ -342,6 +342,8 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	// At a revive, the main session the agent's registry record names (a cold revive's default: the live root's).
 	rootSessionId: "L",
 	sessionManager: "L",
+	// A subagent's transcript goes on as its tree does on a store that takes no lease (`SessionManager`): no build passes it.
+	allowUnleasedResume: "N",
 	localProtocolOptions: "L",
 	settings: "S over L",
 	settingsManager: "N",

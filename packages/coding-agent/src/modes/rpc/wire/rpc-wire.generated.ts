@@ -1622,6 +1622,7 @@ export interface OpenSessionParams {
 	sessionDir: string;
 	provider?: string;
 	modelId?: string;
+	allowUnleasedResume?: boolean;
 }
 
 export interface SetFastModeParams {
@@ -1834,6 +1835,7 @@ export interface SwitchSessionParams {
 	sessionPath: string;
 	provider?: string;
 	modelId?: string;
+	allowUnleasedResume?: boolean;
 }
 
 export interface BranchParams {

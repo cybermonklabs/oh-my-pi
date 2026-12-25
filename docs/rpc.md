@@ -138,7 +138,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "abort_and_prompt", message: string, images?: ImageContent[] }`
 - `{ id?, type: "abort_and_restore_queue" }`
 - `{ id?, type: "new_session", parentSession?: string }`
-- `{ id?, type: "open_session", sessionDir: string, provider?: string, modelId?: string }`
+- `{ id?, type: "open_session", sessionDir: string, provider?: string, modelId?: string, allowUnleasedResume?: boolean }`
 
 ### Protocol
 
@@ -243,7 +243,7 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_session_stats" }`
 - `{ id?, type: "get_session_lease", sessionIds: string[] }` → `data: { held: string[], unknown: string[] }`: which sessions a running omp (this process included) owns, probed without taking their ownership leases. Ids in neither list are free; `unknown` ids could not be probed. `omp session lease --json -- <id>...` answers the same without an RPC child (`--` keeps ids starting with `-` from parsing as options).
 - `{ id?, type: "export_html", outputPath?: string }`
-- `{ id?, type: "switch_session", sessionPath: string, provider?: string, modelId?: string }`
+- `{ id?, type: "switch_session", sessionPath: string, provider?: string, modelId?: string, allowUnleasedResume?: boolean }`
 - `{ id?, type: "branch", entryId: string }`
 - `{ id?, type: "fork", entryId?: string }`
 - `{ id?, type: "navigate_tree", entryId: string, summarize?: boolean, customInstructions?: string }` → `data: { cancelled: boolean, aborted?: true, editorText?: string }`
@@ -410,6 +410,8 @@ To bind with a specific model instead, pass `provider` and `modelId` together, a
 	"modelId": "claude-sonnet-4-5"
 }
 ```
+
+On a session store that takes no ownership lease (Redis, a module's store), another omp process could write the same session, so `open_session` and `switch_session` refuse to resume a session there unless the command carries `allowUnleasedResume: true`: `Session <id> cannot be resumed: its session store takes no ownership lease, so another omp process could write the same session. To open it anyway, pass --allow-unleased-resume to the command that opens it, or set allowUnleasedResume to true in the RPC command, the ACP request's _meta or the SDK call. Each command that opens a session names the flag in its own help.` Nothing is written before the refusal and the previous session stays active. The opt-in applies to that command only; a fresh session needs none, and neither does a store that leases (file, SQL with claims) or one no other process reaches.
 
 ### `remove_queued_message` payload
 

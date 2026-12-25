@@ -67,6 +67,10 @@ export const launchHelp = {
 		"resume-in-cwd": Flags.boolean({
 			description: "Keep the launch directory with a named --resume or --restore without moving the session file",
 		}),
+		"allow-unleased-resume": Flags.boolean({
+			description:
+				"Resume on a session store that takes no ownership lease (Redis, a module's store), although another omp process could write the same session",
+		}),
 		restore: Flags.string({
 			description:
 				"Resume a session as --resume does, then go on with what its last process left unfinished (the interrupted turn and the subagents it was running)",
