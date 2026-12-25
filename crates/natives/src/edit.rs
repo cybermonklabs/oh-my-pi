@@ -284,6 +284,34 @@ pub struct RecordedFile {
 	pub stamp: Option<String>,
 }
 
+/// Every store JS made in this process, on any thread: worker threads load
+/// this same library, so one thread's count covers the stores of all. Weak
+/// handles: the list never keeps a store alive.
+static LIVE_STORES: parking_lot::Mutex<LiveStores> =
+	parking_lot::Mutex::new(LiveStores { stores: Vec::new(), prune_at: LIVE_STORES_MIN_PRUNE });
+
+/// Length at which [`LiveStores::add`] first drops the handles of dropped
+/// stores.
+const LIVE_STORES_MIN_PRUNE: usize = 64;
+
+struct LiveStores {
+	stores:   Vec<omp_edit::WeakEditStore>,
+	/// The list drops dead handles when it reaches this length, then sets it
+	/// to twice what is left (64 at least): sampled or not, it holds at most
+	/// twice the stores live at its last pruning.
+	prune_at: usize,
+}
+
+impl LiveStores {
+	fn add(&mut self, store: omp_edit::WeakEditStore) {
+		if self.stores.len() >= self.prune_at {
+			self.stores.retain(omp_edit::WeakEditStore::is_live);
+			self.prune_at = (self.stores.len() * 2).max(LIVE_STORES_MIN_PRUNE);
+		}
+		self.stores.push(store);
+	}
+}
+
 /// Session-scoped snapshots, clipboard registers, and the no-op loop guard.
 #[napi]
 #[derive(Default)]
@@ -295,7 +323,25 @@ pub struct EditStore {
 impl EditStore {
 	#[napi(constructor)]
 	pub fn new() -> Self {
-		Self::default()
+		let store = Self::default();
+		LIVE_STORES.lock().add(store.inner.downgrade());
+		store
+	}
+
+	/// Bytes every live store made in this process retains, each as
+	/// `retainedBytes` counts it, whatever thread made it.
+	#[napi]
+	pub fn process_retained_bytes() -> f64 {
+		let mut live = LIVE_STORES.lock();
+		let mut total = 0usize;
+		live.stores.retain(|store| match store.retained_bytes() {
+			Some(bytes) => {
+				total += bytes;
+				true
+			},
+			None => false,
+		});
+		total as f64
 	}
 
 	/// Record `text` (any line endings) as the current snapshot of
@@ -408,6 +454,14 @@ impl EditStore {
 	#[napi]
 	pub fn clear(&self) {
 		self.inner.clear();
+	}
+
+	/// Estimated bytes the store's snapshots retain, with the displayed lines
+	/// recorded on them: the figure its byte ceiling bounds. The displayed-line
+	/// ranges kept for evicted snapshots are outside it. Zero once closed.
+	#[napi]
+	pub fn retained_bytes(&self) -> f64 {
+		self.inner.retained_bytes() as f64
 	}
 
 	/// Empty the store and drop every later write: its owner released it.

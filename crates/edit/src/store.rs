@@ -3,7 +3,7 @@
 use std::{
 	collections::{BTreeSet, HashMap, VecDeque},
 	path::Path,
-	sync::Arc,
+	sync::{Arc, Weak},
 };
 
 use parking_lot::Mutex;
@@ -288,6 +288,24 @@ pub struct EditStore {
 	inner: Arc<Mutex<StoreState>>,
 }
 
+/// A handle on an [`EditStore`] that does not keep it alive: a count of the
+/// live stores holds these, so it never extends a store's life.
+#[derive(Clone)]
+pub struct WeakEditStore(Weak<Mutex<StoreState>>);
+
+impl WeakEditStore {
+	/// Whether the store is still alive (some [`EditStore`] handle holds it).
+	pub fn is_live(&self) -> bool {
+		self.0.strong_count() > 0
+	}
+
+	/// The store's [`EditStore::retained_bytes`], or `None` once it was
+	/// dropped.
+	pub fn retained_bytes(&self) -> Option<usize> {
+		self.0.upgrade().map(|inner| inner.lock().retained_bytes)
+	}
+}
+
 impl EditStore {
 	/// Construct a store with production retention limits.
 	pub fn new() -> Self {
@@ -307,6 +325,11 @@ impl EditStore {
 	/// apply through.
 	pub fn fork(&self) -> Self {
 		Self { inner: Arc::new(Mutex::new(self.inner.lock().clone())) }
+	}
+
+	/// A handle that does not keep this store alive.
+	pub fn downgrade(&self) -> WeakEditStore {
+		WeakEditStore(Arc::downgrade(&self.inner))
 	}
 
 	/// Record normalized text under a canonical path and return its tag. A
@@ -607,6 +630,13 @@ impl EditStore {
 			.filter(|v| v.snapshot.hash == hash)
 			.map(|v| v.snapshot.path.clone())
 			.collect()
+	}
+
+	/// Estimated bytes the store's snapshots retain, with the displayed lines
+	/// recorded on them: the figure its byte ceiling bounds. The displayed-line
+	/// ranges kept for evicted snapshots are outside it.
+	pub fn retained_bytes(&self) -> usize {
+		self.inner.lock().retained_bytes
 	}
 
 	/// Remove one path's history.
@@ -1195,6 +1225,39 @@ mod tests {
 		assert!(store.head(&disk("cjk")).is_none());
 		store.record(&disk("emoji"), &"😀".repeat(1_100), None);
 		assert!(store.head(&disk("emoji")).is_none());
+	}
+
+	#[test]
+	fn retained_bytes_follow_records_lookups_and_clear() {
+		let store = EditStore::new();
+		assert_eq!(store.retained_bytes(), 0);
+		store.record(&disk("a"), &"a".repeat(4_096), Some(&[1, 2, 3]));
+		let one = store.retained_bytes();
+		assert!(one >= 4_096);
+		// A lookup changes nothing it holds; a second identical display neither.
+		assert!(store.head(&disk("a")).is_some());
+		store.record_seen_lines(&disk("a"), &file_hash(&"a".repeat(4_096)), &[1, 2, 3]);
+		assert_eq!(store.retained_bytes(), one);
+		store.record(&disk("b"), &"b".repeat(4_096), None);
+		assert!(store.retained_bytes() > one);
+		store.clear();
+		assert_eq!(store.retained_bytes(), 0);
+	}
+
+	#[test]
+	fn weak_handle_reads_bytes_without_keeping_the_store_alive() {
+		let store = EditStore::new();
+		let weak = store.downgrade();
+		store.record(&disk("a"), &"a".repeat(4_096), None);
+		assert!(weak.is_live());
+		assert_eq!(weak.retained_bytes(), Some(store.retained_bytes()));
+		// A clone is the same store; only the last handle's drop ends it.
+		let other = store.clone();
+		drop(store);
+		assert!(weak.is_live());
+		drop(other);
+		assert!(!weak.is_live());
+		assert_eq!(weak.retained_bytes(), None);
 	}
 
 	#[test]

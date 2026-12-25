@@ -16,6 +16,17 @@ export function getEditStore(session: ToolSession): EditStore {
 	return state.editStore;
 }
 
+/**
+ * Bytes every live read-snapshot store of this process retains, each as its native store counts it. The native addon
+ * lists the stores, so the count covers every thread: a worker thread's subagent too. `null` when the loaded addon
+ * (`native`, the loaded `EditStore` class unless given) cannot count them, as one built before the count existed
+ * cannot: a sample then reports the gap instead of failing.
+ */
+export function estimateEditStoreBytes(native: typeof EditStore = EditStore): number | null {
+	const count: unknown = Reflect.get(native, "processRetainedBytes");
+	return typeof count === "function" ? (count.call(native) as number) : null;
+}
+
 const SEEN_ROW_PREFIX = /^[ *]?(\d+)(?:-(\d+))?:/;
 
 /**

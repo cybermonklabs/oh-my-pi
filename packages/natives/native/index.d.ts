@@ -250,6 +250,11 @@ export declare class EditSession {
 export declare class EditStore {
   constructor()
   /**
+   * Bytes every live store made in this process retains, each as
+   * `retainedBytes` counts it, whatever thread made it.
+   */
+  static processRetainedBytes(): number
+  /**
    * Record `text` (any line endings) as the current snapshot of
    * `absolutePath` and return its 4-hex tag.
    */
@@ -289,6 +294,12 @@ export declare class EditStore {
   invalidate(absolutePath: string): void
   relocate(from: string, to: string): void
   clear(): void
+  /**
+   * Estimated bytes the store's snapshots retain, with the displayed lines
+   * recorded on them: the figure its byte ceiling bounds. The displayed-line
+   * ranges kept for evicted snapshots are outside it. Zero once closed.
+   */
+  retainedBytes(): number
   /** Empty the store and drop every later write: its owner released it. */
   close(): void
 }
