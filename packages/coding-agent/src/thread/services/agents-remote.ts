@@ -185,12 +185,16 @@ export function reviveTableEntriesForTests(id: string): number {
 }
 
 /** Revive from the named entry, or let main fall back to cold revival if it is gone. */
-async function reviveParked(expected: AgentRef, entry: ParkedReviveEntry): Promise<AgentSessionHandle> {
+async function reviveParked(
+	expected: AgentRef,
+	entry: ParkedReviveEntry,
+	wait?: AbortSignal,
+): Promise<AgentSessionHandle> {
 	const parked = parkedRevives.get(entry.token);
 	if (parked?.agentId !== entry.agentId) {
 		throw new WarmReviveInputsMissingError(`This worker keeps no revive state of ${entry.agentId}'s adoption`);
 	}
-	return runReviver(parked.revive, expected);
+	return runReviver(parked.revive, expected, wait);
 }
 
 /** Drop only the named adoption's entry. */
