@@ -24,7 +24,11 @@ import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { cfgTaskMaxRecursionDepth, cfgTaskSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskMaxRecursionDepth,
+	cfgTaskMaxRuntimeMs,
+	cfgTaskSoftRequestBudget,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
@@ -43,10 +47,12 @@ import {
 	type ReviveEnv,
 	recordFrames,
 	spawnerOptions,
+	storedWakeLimit,
 	SPAWN_TASK,
 	taskSpawn,
 	userTexts,
 	WAKE_BODY,
+	wakeRelayBody,
 } from "./revive-harness";
 
 /** The id, parent id and prompt id the edited record claims. */
@@ -515,14 +521,20 @@ describe("a cold revive of a record whose stored wake limit was edited to none, 
 	const id = "StoredNoLimit";
 	let env: ReviveEnv | undefined;
 	let frames: LifecycleFrame[] = [];
+	let storedLimit: number | undefined;
 
 	beforeAll(async () => {
-		const opened = await spawnAndPark(id, { "task.maxRuntimeMs": 2_000 });
+		// The live limit under test is set after the spawn: set before it, it would also time the spawn's own run,
+		// which a host stall can hold past it. The spawn stores a limit far above it, for the edit to remove.
+		const opened = await spawnAndPark(id, { "task.maxRuntimeMs": 60_000 });
 		env = opened.env;
 		frames = recordFrames(env.eventBus);
 		await editStoredSpawnSpecs(opened.sessionFile, spec => {
 			part(spec, "wake").maxRuntimeMs = 0;
 		});
+		// The live limit ends the turn whatever the record holds, so only the reader shows that the edit took.
+		storedLimit = await storedWakeLimit(opened.sessionFile);
+		cfgTaskMaxRuntimeMs.override(opened.env.settings, 2_000);
 		env.dropWarmReviver(id);
 	}, 60_000);
 
@@ -532,12 +544,15 @@ describe("a cold revive of a record whose stored wake limit was edited to none, 
 
 	it("wake.maxRuntimeMs: the woken turn ends at the live limit, and omp logs it", async () => {
 		if (!env) throw new Error("The test process did not start");
+		expect(storedLimit).toBe(0);
 		const warn = vi.spyOn(logger, "warn");
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		env.respond = holdWake;
 		const from = frames.length;
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
-		expectEndedAtLimit(await heldTurn(frames, id, from), 2_000);
+		await expectEndedAtLimit(await heldTurn(frames, id, from), beforeArm, 2_000, () => wakeRelayBody(sends, id));
 		expect(limitLogged(warn, id, 2_000)).toBe(true);
 	}, 30_000);
 });
