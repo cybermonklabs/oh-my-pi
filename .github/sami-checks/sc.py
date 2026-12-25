@@ -4,6 +4,9 @@
   sc.py plan                       GITHUB_OUTPUT lines: the commit, the rows and jobs that run, the job matrices, the controls
   sc.py shard WHO N K META WEIGHTS the omp-shell test binaries of shard N of K, one "id<TAB>path" a line
   sc.py ts-small                   the small TypeScript suites, one "unit<TAB>dir<TAB>bound<TAB>args" a line
+  sc.py ts-native                  the native and integration TypeScript suites, in the same form
+  sc.py ts-drift TREE              the ts-native row's unit TS_DRIFT_UNIT (JSON): each TypeScript suite TREE's ci.yml runs
+                                           (scripts/ci-test-ts.ts's modes from its own --dry-run in TREE) that no row runs
   sc.py libtest LOG EXIT SECS ROW UNIT WHO   one libtest binary's result (JSON on stdout)
   sc.py nextest JUNIT EXIT SECS ROW UNIT WHO one nextest run's result
   sc.py gv-control LOG EXIT SECS ROW UNIT WHO the map-limit control: gv-libtest, UNKNOWN unless each ORPHAN_CONTROL_TESTS test ran
@@ -30,8 +33,8 @@
   sc.py selftest                           the counters and the summary against hand-made inputs
   sc.py docs UNIT STREAM LOG EXIT SECS     `cargo doc --message-format=json -p omp-shell`: each broken intra-doc link (docs.sh)
   sc.py changelog LOG EXIT SECS FILES DIFF WRITE_EXIT  `fix-changelogs.ts --check`: each CHANGELOG it would rewrite (changelog.sh)
-  sc.py plant WHAT TREE                    the docs, changelog, rustfmt, membench, builtins-lint or bazel-lock row's control: puts its
-                                           planted fault in TREE
+  sc.py plant WHAT TREE                    the docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, ts-small or
+                                           ts-native row's control: puts its planted fault in TREE
   sc.py rustfmt-workspaces                 the manifests of the cargo workspaces the rustfmt row checks, one a line
   sc.py rustfmt UNIT LOG EXIT SECS TREE [BASE_LOG BASE_EXIT BASE_TREE BASE_SHA FORK_DIFF]
                                            one workspace's `cargo fmt --all --check -v -- -v`, each place sorted by the same
@@ -96,12 +99,15 @@ step whose job did not run reads NOT RUN, which is no gap.
 """
 
 import fnmatch
+import glob
 import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -112,12 +118,47 @@ SET_WHO = ("runner", "root")
 WORKSPACE_PARTS = 2
 CODING_AGENT_SHARDS = 10
 # The small TypeScript suites, run one after another in one job (ts.sh small reads this):
-# (unit, directory in the tree, bound in seconds, `bun test` arguments).
+# (unit, directory in the tree, bound in seconds, `bun test` arguments). From omptype on they are
+# the rest of upstream's ci.yml test_workspace, each run as that job runs it: a package as its
+# scripts/ci-test-ts.ts runs one, `bun test` in its directory at the width it asks for (TS_NATIVE
+# says why), and the one file the job's own step runs from the root.
 TS_SMALL = (
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
+    # From here, and in TS_NATIVE: ten times the first measured run (CI run 51751894150), 300 s or more, in minutes.
+    ("omptype", "packages/omptype", 300, ["--parallel=8"]),
+    ("catalog", "packages/catalog", 300, ["--parallel=8"]),
+    ("ai", "packages/ai", 420, ["--parallel=8"]),
+    ("snapcompact", "packages/snapcompact", 300, ["--parallel=8"]),
+    ("agent", "packages/agent", 1260, ["--parallel=8"]),
+    ("stats", "packages/stats", 300, ["--parallel=8"]),
+    ("metaharness", "packages/metaharness", 300, ["--parallel=8"]),
+    ("test-preload", ".", 300, ["scripts/test-preload.test.ts"]),
 )
+# The native and integration TypeScript suites, upstream's ci.yml test_ts_native, in the same form
+# and run as its scripts/ci-test-ts.ts runs them (ts.sh native reads this); the project tool's test
+# runs from the root with .omp/tools' own install (the job's step). Each width is the one upstream's
+# runner asks for, since sami runs one suite at a time and that runner's budget (budgetedParallel,
+# applyChunkBudget) grants a lone process the width it asks for; its CI's pool of 4 at a time is not
+# what these rows run.
+TS_NATIVE = (
+    ("tui", "packages/tui", 300, ["--parallel=4"]),
+    ("collab-web", "packages/collab-web", 300, ["--parallel=4"]),
+    ("typescript-edit-benchmark", "packages/typescript-edit-benchmark", 300, ["--parallel=4"]),
+    (".omp/tests", ".", 300, ["--parallel=1", "./.omp/tests/tui.test.ts"]),
+)
+# The ts-native row's other unit (sc.py ts-drift): each TypeScript suite the tree's own ci.yml runs
+# must be one a row runs, so that a suite a rebase brings is not left unrun. What a mode of
+# upstream's runner (TS_RUNNER) runs is read from that runner's own --dry-run in the tree, with the
+# pool width upstream's jobs give it (TS_RUNNER_ENV), and never from the runner's source.
+TS_DRIFT_UNIT = "upstream's TS lists"
+TS_RUNNER = "scripts/ci-test-ts.ts"
+TS_RUNNER_ENV = {"OMP_TEST_CONCURRENCY": "4"}
+TS_CI_FILE = ".github/workflows/ci.yml"
+# The files `bun test` finds by name (https://bun.com/docs/test/discovery): `*.test.*`, `*_test.*`,
+# `*.spec.*` and `*_spec.*`, each in js, jsx, ts, tsx, mjs, cjs, mts or cts.
+BUN_TEST_FILE = re.compile(r"(\.test|_test|\.spec|_spec)\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$")
 PI_SHELL = "omp-shell"
 # The gVisor rows (sami-checks-gvisor.yml): the omp-shell set, one libtest process per binary, over
 # GV_SET_SHARDS shards (its run of the lib binary is also the one-process lib row), and omp-builtins
@@ -189,6 +230,7 @@ ROWS = (
     ("omp-builtins, nextest default profile", "builtins"),
     ("workspace, nextest (not omp-shell, omp-builtins)", "workspace"),
     ("TypeScript suites", "ts-small"),
+    ("TypeScript native and integration suites (upstream test_ts_native), and upstream's TypeScript lists", "ts-native"),
     ("coding-agent --isolate", "ts-ca"),
     ("check:ts", "checkts"),
     ("macOS: omp-shell, platform checks", "macos"),
@@ -251,7 +293,7 @@ SEED_CONTROL_EVERY = 5
 # The rows whose results hold their passing tests' output (libtest logs, JUnit reports), which the
 # skip prints row's run-time unit reads (sc.py skip-lines, passing_outputs). The gVisor set shards
 # also hold the gVisor lib and map-limit rows' logs.
-TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-ca", "gv-set-uid1000",
+TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "gv-set-uid1000",
                     "gv-set-root", "gv-builtins-uid1000", "gv-builtins-root")
 
 
@@ -284,7 +326,7 @@ def all_job_names():
     names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()]
     # macos-bash is no job: it skips the macOS legs' Homebrew bash install (the platform checks'
     # skip_bash_install), whose check must then stop the legs, so the macOS row reads UNKNOWN.
-    names += ["ts-small", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
+    names += ["ts-small", "ts-native", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
     names += [m["name"] for m in gvisor_matrix()]
     names += ["docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock"]
     return names
@@ -312,6 +354,7 @@ def row_work():
         "builtins": entries("builtins", builtins_matrix()),
         "workspace": entries("workspace", workspace_matrix()),
         "ts-small": one("ts-small"),
+        "ts-native": one("ts-native"),
         "ts-ca": entries("ts-ca", ts_matrix()),
         "checkts": one("checkts"),
         "clippy": one("clippy"),
@@ -471,8 +514,8 @@ def cmd_plan():
         print(f"{k}={v}")
 
 
-def cmd_ts_small():
-    for unit, d, bound, args in TS_SMALL:
+def cmd_ts_units(units):
+    for unit, d, bound, args in units:
         print("\t".join([unit, d, str(bound)] + args))
 
 
@@ -1464,6 +1507,9 @@ def expected_units(build_dir):
             exp.append(("workspace", f"part {p}/{WORKSPACE_PARTS}", who))
     for unit, _, _, _ in TS_SMALL:
         exp.append(("ts-small", unit, "runner"))
+    for unit, _, _, _ in TS_NATIVE:
+        exp.append(("ts-native", unit, "runner"))
+    exp.append(("ts-native", TS_DRIFT_UNIT, "runner"))
     for s in range(1, CODING_AGENT_SHARDS + 1):
         exp.append(("ts-ca", f"shard {s}/{CODING_AGENT_SHARDS}", "runner"))
     exp.append(("checkts", "check:ts", "runner"))
@@ -4891,9 +4937,9 @@ def selftest():
                 else:
                     os.environ[k] = v
 
-    # The docs, changelog, rustfmt, membench and builtins-lint rows. The plan takes `plant` as one of them or nothing.
+    # The rows with a control (PLANTS). The plan takes `plant` as one of them or nothing.
     for plant_in, ok in (("", True), ("docs", True), ("changelog", True), ("rustfmt", True), ("membench", True), ("builtins-lint", True),
-                         ("bazel-lock", True),
+                         ("bazel-lock", True), ("ts-small", True), ("ts-native", True),
                          ("both", False)):
         r = plan_out(plant=plant_in)
         check(f"plan with plant={plant_in!r}", isinstance(r, dict) and r.get("plant") == plant_in, ok)
@@ -4944,6 +4990,7 @@ def selftest():
     for rows, want_rows, want_jobs in (
             ("docs,changelog", "docs,changelog", ["docs", "changelog"]),
             ("ts-ca", "ts-ca", ["natives", "ts-ca"]),
+            ("ts-native", "ts-native", ["natives", "ts-native"]),
             ("set-root", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("lib4", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("rust_test", "rust_test", ["build", "natives", "seed-linux", "rust-test", "rust-test-drift",
@@ -4951,9 +4998,9 @@ def selftest():
             ("rust_test_macos", "rust_test_macos", ["build", "seed-macos", "rust-test-macos"]),
             ("gv-orphan-root", "gv-set-uid1000,gv-set-root,gv-lib4-uid1000,gv-lib4-root,gv-orphan-uid1000,gv-orphan-root",
              ["tools", "build", "gvisor"]),
-            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-ca,skipforms," + ",".join(
+            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-native,ts-ca,skipforms," + ",".join(
                 k for k in ROW_KEYS if k.startswith("gv-")),
-             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-ca", "gvisor", "skip-forms"]),
+             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "gvisor", "skip-forms"]),
             ("windows", "windows", ["platforms"]),
             ("rustfmt", "rustfmt", ["rustfmt"]),
             ("membench", "membench", ["membench"]),
@@ -4975,13 +5022,16 @@ def selftest():
     for rows, silent, plant, ok in (("changelog", "", "docs", False), ("docs", "", "docs", True),
                                     ("docs", "set-root-2", "", False), ("set-root", "set-root-2", "", True),
                                     ("windows", "macos-bash", "", False), ("macos", "macos-bash", "", True),
-                                    ("docs", "platforms", "", False), ("windows", "platforms", "", True)):
+                                    ("docs", "platforms", "", False), ("windows", "platforms", "", True),
+                                    ("ts-small", "", "ts-native", False), ("ts-native", "", "ts-native", True),
+                                    ("ts-native", "", "ts-small", False), ("ts-small", "", "ts-small", True)):
         r = plan_out(rows=rows, silent=silent, plant=plant)
         check(f"plan: rows={rows} with silent={silent!r} plant={plant!r}",
               (r.get("silent"), r.get("plant")) if isinstance(r, dict) else "does not run" in r and repr(silent or plant) in r,
               (silent, plant) if ok else True)
-    check("docs, changelog, rustfmt, membench, builtins-lint and bazel-lock are job names silent takes",
-          {"docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock"} <= set(all_job_names()), True)
+    check("docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, ts-small and ts-native are job names silent takes",
+          {"docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock", "ts-small", "ts-native"} <= set(all_job_names()),
+          True)
     # Each plant lands where the job's tool reads it.
     ptree = os.path.join(d, "ptree")
     for what, body in (("docs", "//! omp-shell\n#![allow(x)]\nmod a;\npub mod bash;\npub mod b;\n"),
@@ -5030,6 +5080,377 @@ def selftest():
         cmd_plant("bazel-lock", ptree)
     check("the bazel-lock plant", (open(p).read(), buf.getvalue()),
           (f"[workspace]\nmembers = []\n{PLANTS['bazel-lock'][1]}\n", f"PLANT bazel-lock: Cargo.toml:3: {PLANTS['bazel-lock'][1]}\n"))
+    # The ts-native row's drift unit (sc.py ts-drift) on a hand-made tree: its ci.yml, package.json files
+    # and test files, and its runner's --dry-run output given by hand for each mode (the selftest runs no
+    # bun). This base's jobs and dry runs read PASS, naming each suite it compared; a suite the rows run
+    # and upstream does not is no failure; a test file or directory upstream runs and no row runs is a
+    # failure naming it alone, however ci.yml reaches it; a command that names bun and is not one it
+    # reads or one its tables hold, a dry run or a flag it cannot read, is UNKNOWN, never PASS, unless a
+    # suite it did read fails.
+    def dry(*commands):
+        """A --dry-run's output: each (label, argv) as the runner's printCommandHeader prints it."""
+        return "".join(f"\n==> {label}\n$ {argv}\n" for label, argv in commands)
+
+    def package_run(p, width):
+        return p, f"bun test --only-failures --parallel={width} --timeout=120000"
+
+    ws_out = dry(*(package_run(f"packages/{p}", 2) for p in ("omptype", "utils", "catalog", "ai", "snapcompact", "agent",
+                                                             "mnemopi", "stats", "metaharness")))
+    native_out = dry(*(package_run(f"packages/{p}", 1) for p in ("natives", "tui", "collab-web", "typescript-edit-benchmark")),
+                     (".omp/tests (project-local TUI debug tool)",
+                      "bun test --only-failures ./.omp/tests/tui.test.ts --parallel=1 --timeout=120000"))
+    base_runs = {
+        "workspace": (0, ws_out, ""),
+        "native": (0, native_out, ""),
+        "coding-agent-native": (0, dry(
+            ("packages/coding-agent (native/tooling/browser/unit bucket; 3 files; parallel=1 chunk 1/2; 2 files)",
+             "bun test --only-failures test/a.test.ts 'test/b c.test.ts' --parallel=1 --timeout=120000"),
+            ("packages/coding-agent (native/tooling/browser/unit bucket; 3 files; parallel=1 chunk 2/2; 1 files)",
+             "bun test --only-failures test/tools/d.test.ts --parallel=1 --timeout=120000")), ""),
+    }
+    base_scripts = {
+        "ci:check:full": "bun run check:ts",
+        "check:ts": "bun run check:tools && bun run --filter './packages/*' --sequential --if-present check:types",
+        "check:tools": "oxlint .",
+        "build:native": "bun --cwd=packages/natives run build",
+        "ci:test:ts:workspace": "bun scripts/ci-test-ts.ts workspace",
+        "ci:test:ts:native": "bun scripts/ci-test-ts.ts native",
+        "ci:test:coding-agent:native": "bun scripts/ci-test-ts.ts coding-agent-native",
+    }
+    base_packages = {"packages/a": {"check:types": "bun check --no-script -p tsconfig.json"},
+                     "packages/natives": {"build": "napi build"}}
+    # The files a filtered unit (natives, utils, mnemopi: `test`) or ts.sh ca must be seen to run.
+    base_files = ("packages/natives/test/a.test.ts", "packages/utils/test/a.test.ts", "packages/mnemopi/test/a.test.ts",
+                  "packages/coding-agent/test/a.test.ts", "packages/coding-agent/test/b c.test.ts",
+                  "packages/coding-agent/test/tools/d.test.ts")
+    # Beside the test jobs, commands that name bun and run no test, as this base's ci.yml has them: an
+    # addon smoke script that a here-document writes and a variable runs, a lookup of bun, an array
+    # that holds `$!`, a pwsh step, a command a matrix value names, and a cd after the last bun.
+    base_ci = "\n".join([
+        "jobs:",
+        "  check:",
+        "    steps:",
+        "      - run: bun run ci:check:full",
+        "  native_addons:",
+        "    steps:",
+        "      - shell: bash",
+        "        run: |",
+        "          cat > \"$RUNNER_TEMP/smoke-addons.js\" <<'EOF'",
+        "          for (const f of process.argv.slice(2)) require(f);",
+        "          EOF",
+        "          loader=node",
+        "          if command -v bun >/dev/null 2>&1; then loader=bun; fi",
+        "          \"$loader\" \"$RUNNER_TEMP/smoke-addons.js\" \\",
+        "            \"$PWD/natives.node\"",
+        "          bun run build:native 2>&1",
+        "          pids=()",
+        "          pids+=(\"$!\")",
+        "  smoke:",
+        "    strategy:",
+        "      matrix:",
+        "        include:",
+        "          - binary: omp-linux-x64",
+        "    steps:",
+        "      - env: {\"BINARY\": \"binaries/${{ matrix.binary }}\"}",
+        "        run: '\"$BINARY\" --version'",
+        "      - shell: pwsh",
+        "        run: $runtimeDir = Join-Path $env:RUNNER_TEMP \"omp-smoke\"",
+        "  test_workspace:",
+        "    steps:",
+        "      - uses: actions/checkout@v6",
+        "      - run: |",
+        "          bun run ci:test:ts:workspace",
+        "          bun test scripts/test-preload.test.ts",
+        "  test_ts_native:",
+        "    steps:",
+        "      - run: bun install --cwd .omp/tools --frozen-lockfile",
+        "      - run: bun run ci:test:ts:native",
+        "  test_coding_agent_native:",
+        "    steps:",
+        "      - run: bun run ci:test:coding-agent:native",
+        "  release:",
+        "    steps:",
+        "      - run: |",
+        "          bun scripts/codesign.ts sign \"$BINARY\"",
+        "          cd homebrew-tap",
+        "          git push origin HEAD:main",
+        ""])
+    dtree = os.path.join(d, "dtree")
+
+    def drift(ci=base_ci, scripts=base_scripts, runs=base_runs, packages=base_packages, files=()):
+        """ts_drift on dtree: CI its ci.yml (None: none), SCRIPTS its root package.json's scripts, PACKAGES
+        its workspace packages' {directory: scripts}, FILES test files beside base_files, RUNS its runner's
+        dry runs {mode: (exit, stdout, stderr)}. Returns the result and the modes the runner was run for."""
+        shutil.rmtree(dtree, ignore_errors=True)
+        made = {"package.json": json.dumps({"workspaces": ["packages/*"], "scripts": scripts})}
+        made.update({f"{p}/package.json": json.dumps({"name": f"@x/{os.path.basename(p)}", "scripts": s})
+                     for p, s in packages.items()})
+        made.update({f: "" for f in base_files + tuple(files)})
+        if ci is not None:
+            made[TS_CI_FILE] = ci
+        for rel, body in made.items():
+            os.makedirs(os.path.dirname(os.path.join(dtree, rel)), exist_ok=True)
+            open(os.path.join(dtree, rel), "w").write(body)
+        asked = []
+
+        def runner(tree, mode):
+            asked.append((tree, mode))
+            return runs.get(mode, (1, "", f"error: Unknown mode {mode}"))
+
+        return ts_drift(dtree, runner), sorted(m for t, m in asked if t == dtree)
+
+    def job(name, *steps, defaults=None, env=None):
+        """A ci.yml job: each step (its run, its working directory or None[, {other key: value}]), its
+        defaults' directory, its env."""
+        lines = [f"  {name}:"] + (["    defaults:", "      run:", f"        working-directory: {defaults}"] if defaults else [])
+        lines += [f"    env: {json.dumps(env)}"] if env else []
+        lines.append("    steps:")
+        for run, wd, *more in steps:
+            lines += [f"      - run: {json.dumps(run)}"] + ([f"        working-directory: {wd}"] if wd else [])
+            lines += [f"        {k}: {json.dumps(v)}" for extra in more for k, v in extra.items()]
+        return "\n".join(lines) + "\n"
+
+    def gap(job_name, suite, via):
+        return f"upstream's {TS_CI_FILE} job {job_name} runs {suite} ({via}), which no sami-checks row runs"
+
+    r, asked = drift()
+    check("ts-drift: this base's jobs and dry runs read PASS, naming what it compared, its runner run once for each mode",
+          (r["row"], r["unit"], r["status"], r["failures"], asked, [s for s in (
+              "job test_workspace: bun run ci:test:ts:workspace > bun scripts/ci-test-ts.ts workspace (9: packages/omptype; ",
+              "job test_workspace: bun test scripts/test-preload.test.ts (1: . (filters: scripts/test-preload.test.ts))",
+              "> bun scripts/ci-test-ts.ts native (5: packages/natives; packages/tui; packages/collab-web; "
+              "packages/typescript-edit-benchmark; .omp/tests/tui.test.ts)",
+              "(2: packages/coding-agent (filters: test/a.test.ts, test/b c.test.ts); packages/coding-agent (filters: "
+              "test/tools/d.test.ts))") if s not in r["note"]]),
+          ("ts-native", TS_DRIFT_UNIT, "PASS", [], ["coding-agent-native", "native", "workspace"], []))
+    planted_drift, _ = drift(runs=dict(base_runs, workspace=(0, ws_out + dry(package_run(TS_PLANT_PACKAGE, 2)), "")))
+    check("ts-drift: a mode whose dry run lists a package no row runs (the ts-native plant's) reads FAIL naming it alone",
+          (planted_drift["status"], planted_drift["failures"]),
+          ("FAIL", [gap("test_workspace", TS_PLANT_PACKAGE, "bun run ci:test:ts:workspace > bun scripts/ci-test-ts.ts workspace")]))
+    r, _ = drift(runs=dict(base_runs, workspace=(0, ws_out.replace(dry(package_run("packages/utils", 2)), ""), "")))
+    check("ts-drift: a suite the rows run and upstream does not is no failure", (r["status"], r["failures"]), ("PASS", []))
+    moved_native = native_out.replace("$ bun test --only-failures --parallel=1",
+                                      "$ bun test --only-failures --cwd=../nowhere --parallel=1", 2)
+    r, _ = drift(runs=dict(base_runs, native=(0, moved_native, "")))
+    check("ts-drift: a dry run's --cwd= moves its suite, which the label's directory's unit then does not run",
+          (r["status"], r["failures"]),
+          ("FAIL", [gap("test_ts_native", "packages/nowhere", "bun run ci:test:ts:native > bun scripts/ci-test-ts.ts native")]))
+    for what, run, said in (
+            ("a line it cannot place", (0, ws_out + "warning: no timing history\n", ""),
+             "its line 28 is no command header: 'warning: no timing history'"),
+            ("a command whose label names no directory", (0, dry(("rust (cargo nextest; skipped if no Rust changes)",
+                                                                  "bun scripts/run-rs-task.ts test:rs")), ""),
+             "a label that names no directory it knows"),
+            ("a command that is no bun test", (0, dry(("packages/x", "bun scripts/run-rs-task.ts test:rs")), ""), "is no `bun test`"),
+            ("a header with no command", (0, ws_out + "\n==> packages/x\n", ""), "has no command"),
+            ("a flag it does not read", (0, dry(("packages/x", "bun test --only-failures --bail packages")), ""),
+             "the `bun test` flag --bail, which it does not read"),
+            ("an absolute path", (0, dry(("packages/x", "bun test /tmp/a.test.ts")), ""), "which is absolute"),
+            ("an exit of 1", (1, ws_out, "error: Cannot find package '@oh-my-pi/pi-utils'"),
+             "it ended 1: error: Cannot find package '@oh-my-pi/pi-utils'"),
+            ("no command", (0, "", ""), "it printed no command"),
+            ("a runner that could not be started", (None, "", "[Errno 2] No such file or directory: 'bun'"),
+             "it could not be started: [Errno 2]")):
+        r, _ = drift(runs=dict(base_runs, workspace=run))
+        check(f"ts-drift: a dry run with {what} reads UNKNOWN, naming it", (r["status"], r["failures"], said in r["note"]),
+              ("UNKNOWN", [], True))
+    for what, ci, files, scripts, want in (
+            ("a new job's `bun test` of a file", base_ci + job("test_new", ("bun test scripts/x.test.ts", None)),
+             ("scripts/x.test.ts",), base_scripts, [gap("test_new", "scripts/x.test.ts", "bun test scripts/x.test.ts")]),
+            ("`bun --cwd DIR test`", base_ci + job("test_new", ("bun --cwd packages/x test", None)), (), base_scripts,
+             [gap("test_new", "packages/x", "bun --cwd packages/x test")]),
+            ("a working directory from the workflow's defaults",
+             "defaults:\n  run:\n    working-directory: packages/x\njobs:\n" + job("t", ("bun test ./test/y.test.ts", None)), (),
+             base_scripts, [gap("t", "packages/x/test/y.test.ts", "bun test ./test/y.test.ts")]),
+            ("one from its job's defaults, and a step's own over it",
+             base_ci + job("t", ("bun test", None), ("bun test", "packages/z"), defaults="packages/y"), (), base_scripts,
+             [gap("t", "packages/y", "bun test"), gap("t", "packages/z", "bun test")]),
+            ("bun through a variable of the job's env",
+             base_ci + job("t", ('"$B" test ./scripts/x.test.ts', None), env={"B": "bun"}), ("scripts/x.test.ts",), base_scripts,
+             [gap("t", "scripts/x.test.ts", "'$B' test ./scripts/x.test.ts")]),
+            ("a script named like a file (extra.ts), found as the script first",
+             base_ci + job("t", ("bun run extra.ts", None)), ("scripts/x.test.ts",),
+             dict(base_scripts, **{"extra.ts": "bun test ./scripts/x.test.ts"}),
+             [gap("t", "scripts/x.test.ts", "bun run extra.ts > bun test ./scripts/x.test.ts")]),
+            ("a coding-agent test under src, which ts.sh ca's find does not run",
+             base_ci + job("t", ("bun --cwd packages/coding-agent test ./src/x.test.ts", None)), (), base_scripts,
+             [gap("t", "packages/coding-agent/src/x.test.ts", "bun --cwd packages/coding-agent test ./src/x.test.ts")]),
+            ("a coding-agent .test.js under test, which ts.sh ca's find does not run",
+             base_ci + job("t", ("bun --cwd packages/coding-agent test ./test/x.test.js", None)), (), base_scripts,
+             [gap("t", "packages/coding-agent/test/x.test.js", "bun --cwd packages/coding-agent test ./test/x.test.js")]),
+            ("a utils test under src whose path the utils unit's filter `test` does not hold",
+             base_ci + job("t", ("bun --cwd packages/utils test ./src/a.spec.ts", None)), (), base_scripts,
+             [gap("t", "packages/utils/src/a.spec.ts", "bun --cwd packages/utils test ./src/a.spec.ts")])):
+        r, _ = drift(ci, scripts, files=files)
+        check(f"ts-drift: {what} of a suite no row runs reads FAIL naming it", (r["status"], r["failures"]), ("FAIL", want))
+    r, _ = drift(base_ci + job("t", ("bun --cwd packages/utils test ./src/a.test.ts", None)))
+    check("ts-drift: a utils test under src whose path the utils unit's filter `test` holds is one that unit runs",
+          (r["status"], r["failures"]), ("PASS", []))
+    r, asked = drift(base_ci + job("t", ("bun run ci:test:extra", None)),
+                     dict(base_scripts, **{"ci:test:extra": "bun run ci:test:inner",
+                                           "ci:test:inner": "OMP_X=1 bun scripts/ci-test-ts.ts extra --full"}),
+                     dict(base_runs, extra=(0, dry(package_run("packages/extra", 4)), "")))
+    check("ts-drift: a `bun run` script that runs a mode of the runner, through another script, reads FAIL naming its suite",
+          (r["status"], r["failures"], "extra" in asked),
+          ("FAIL", [gap("t", "packages/extra",
+                        "bun run ci:test:extra > bun run ci:test:inner > bun scripts/ci-test-ts.ts extra --full")], True))
+    r, _ = drift(packages=dict(base_packages, **{"packages/b": {"check:types": "bun test"}}))
+    check("ts-drift: the script a --filter runs is read in each package it names",
+          (r["status"], r["failures"]),
+          ("FAIL", [gap("check", "packages/b", "bun run ci:check:full > bun run check:ts > bun run --filter './packages/*' "
+                                               "--sequential --if-present check:types (in packages/b) > bun test")]))
+    r, _ = drift(scripts=dict(base_scripts, **{"ci:test:ts:workspace": "bun scripts/ci-test-typescript.ts workspace"}))
+    check("ts-drift: a renamed runner reads UNKNOWN, naming it, never a file that runs no test",
+          (r["status"], r["failures"], "scripts/ci-test-typescript.ts, which is no script of" in r["note"]), ("UNKNOWN", [], True))
+    for what, run, said in (
+            ("a word the shell expands", "for f in a b; do bun test $f; done", "`bun test` argument '$f', a word the shell expands"),
+            ("a script name from a variable", 'SCRIPT=ci:extra; bun run "$SCRIPT"',
+             "the `bun run` name '$SCRIPT' is a word the shell expands"),
+            ("a bun command from a variable", 'CMD=test; bun "$CMD" x.test.ts', "bun's command '$CMD' is a word the shell expands"),
+            ("eval", "eval 'bun test x.test.ts'", "it names bun in 'bun test x.test.ts', a word eval is given"),
+            ("sh -c", 'sh -c "bun test x.test.ts"', "it names bun in 'bun test x.test.ts', a word sh is given"),
+            ("bunx of a binary it does not know", "bunx vitest run",
+             "the package binary vitest, which the drift unit does not know runs no test"),
+            ("bun x of one", "bun x vitest run", "the package binary vitest, which the drift unit does not know runs no test"),
+            ("a file it does not know", "bun scripts/other.ts", "scripts/other.ts, which is no script of"),
+            ("a cd before it", "cd packages/x && bun test", "it runs after a cd"),
+            ("a wrapper that gives bun words of its own", "xargs bun test < files.txt", "it names bun in 'bun', a word xargs is given"),
+            ("a command variable it does not know", '"$TOOL" test x.test.ts',
+             "its command $TOOL is a variable whose value it does not know"),
+            ("bun given through a prefix assignment", "PM=bun make test", "it gives bun to the command through its environment"),
+            ("a here-document that names bun", "bash <<EOF\nbun test x.test.ts\nEOF", "a line of a here-document that names bun"),
+            ("a line shlex cannot split that names bun", "echo 'bun", "a line shlex cannot split that names bun"),
+            ("a `bun test` flag it does not know, given as --flag=value", "bun test --bail=1 scripts/x.test.ts",
+             "the `bun test` flag --bail, which it does not read"),
+            ("a flag that may take the next word", "bun test -t name scripts/x.test.ts",
+             "the `bun test` flag -t, which it does not read"),
+            ("a bun flag it does not read", "bun --smol test", "the bun flag --smol, which it does not read")):
+        r, _ = drift(base_ci + job("t", (run, None)))
+        check(f"ts-drift: a command with {what} reads UNKNOWN, naming it", (r["status"], r["failures"], said in r["note"]),
+              ("UNKNOWN", [], True))
+    r, _ = drift(base_ci + job("t", ("bun test x.test.ts", None, {"shell": "pwsh"})))
+    check("ts-drift: a step in another shell that names bun reads UNKNOWN, naming it",
+          (r["status"], "runs in pwsh, which it reads only for bun, and names bun" in r["note"]), ("UNKNOWN", True))
+    check("ts-drift: a unit whose arguments it cannot model makes the rows unreadable",
+          (ts_unit_selectors([("odd", "packages/odd", 1, ["--bail"])])[1],
+           ts_unit_selectors([("mix", ".", 1, ["./a.test.ts", "b"])])[1]),
+          ("the unit odd: the `bun test` flag --bail, which it does not read",
+           "the unit mix: `bun test` with both paths and filters, whose mix it does not model"))
+    r, _ = drift(None)
+    check("ts-drift: no ci.yml reads UNKNOWN, naming it", (r["status"], f"{TS_CI_FILE}: it is not in the tree" in r["note"]),
+          ("UNKNOWN", True))
+    r, _ = drift("jobs: [unclosed\n")
+    check("ts-drift: a ci.yml yq cannot read reads UNKNOWN, with yq's words",
+          (r["status"], f"{TS_CI_FILE}: yq could not read it: Error:" in r["note"]), ("UNKNOWN", True))
+    r, _ = drift("jobs:\n" + job("lint", ("bun run check:tools", None)))
+    check("ts-drift: a ci.yml in which it finds no suite reads UNKNOWN",
+          (r["status"], f"{TS_CI_FILE} runs no TypeScript suite it can find" in r["note"]), ("UNKNOWN", True))
+    r, _ = drift(base_ci + job("test_new", ("bun test scripts/x.test.ts", None)), files=("scripts/x.test.ts",),
+                 runs=dict(base_runs, native=(1, "", "error: x")))
+    check("ts-drift: a suite it read that no row runs outranks a dry run it could not read",
+          (r["status"], r["failures"], "not read: " in r["note"]),
+          ("FAIL", [gap("test_new", "scripts/x.test.ts", "bun test scripts/x.test.ts")], True))
+    # The runner's own invocation (ts_runner_output), with a stand-in for bun on PATH that prints its
+    # directory, its arguments and its pool width; and with no bun there at all.
+    fake_bin = os.path.join(d, "fake-bin")
+    os.makedirs(fake_bin)
+    open(os.path.join(fake_bin, "bun"), "w").write(
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$(pwd -P)\" \"$*\" \"$OMP_TEST_CONCURRENCY\"\nexit 3\n")
+    os.chmod(os.path.join(fake_bin, "bun"), 0o755)
+    kept_path = os.environ.get("PATH", "")
+    try:
+        os.environ["PATH"] = fake_bin + os.pathsep + kept_path
+        ran = ts_runner_output(dtree, "workspace")
+        os.environ["PATH"] = os.path.join(d, "no-bin")
+        not_ran = ts_runner_output(dtree, "workspace")
+    finally:
+        os.environ["PATH"] = kept_path
+    check("ts-drift: the runner runs as `bun scripts/ci-test-ts.ts MODE --dry-run` in the tree with a pool of 4; no bun reads UNKNOWN",
+          (ran, not_ran[0], ts_runner_suites(*not_ran)[1].startswith("it could not be started: ")),
+          ((3, f"{os.path.realpath(dtree)}|{TS_RUNNER} workspace --dry-run|4\n", ""), None, True))
+    exp_ts = [(row, unit) for row, unit, _ in expected_units(build)[0] if row in ("ts-small", "ts-native")]
+    check("expected_units: the TypeScript rows' units, upstream's test_workspace and test_ts_native suites and the drift unit",
+          ([u for row, u in exp_ts if row == "ts-small"], [u for row, u in exp_ts if row == "ts-native"]),
+          (["natives", "utils", "mnemopi", "omptype", "catalog", "ai", "snapcompact", "agent", "stats", "metaharness", "test-preload"],
+           ["tui", "collab-web", "typescript-edit-benchmark", ".omp/tests", "upstream's TS lists"]))
+
+    # The TypeScript rows' plants, on a hand-made tree with each unit's place: in each bun unit of the
+    # row, one failing test holding the needle where the unit's own arguments find it, every other file
+    # as it was; for ts-native also the extra package, first in the runner's list (the dry run that then
+    # prints it is the drift case above).
+    def finds(d0, args, path):
+        """Whether `bun test ARGS` run in D0 runs the test file PATH (both relative to the tree): a file
+        under an argument that is no flag, or any under D0 when there is none."""
+        rel = os.path.relpath(path, d0)
+        pos = [os.path.normpath(a) for a in args if not a.startswith("-")]
+        return (not rel.startswith("..") and bool(BUN_TEST_FILE.search(rel))
+                and (not pos or any(rel == q or rel.startswith(q + "/") for q in pos)))
+
+    runner_ts = "// The fast packages.\nconst fastWorkspacePackages = [\n\t\"packages/omptype\",\n];\n"
+
+    def ts_tree(name):
+        """A tree with each TypeScript unit's test file or directory, and a runner with its list."""
+        t = os.path.join(d, name)
+        for _, d0, _, args in TS_SMALL + TS_NATIVE:
+            files = [a for a in args if BUN_TEST_FILE.search(a)]
+            for f in files:
+                p = os.path.join(t, d0, f)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                open(p, "w").write('import { test } from "bun:test";\n\ntest("its own", () => {});\n')
+            if not files:
+                os.makedirs(os.path.join(t, d0, *[a for a in args if not a.startswith("-")]), exist_ok=True)
+        os.makedirs(os.path.join(t, os.path.dirname(TS_RUNNER)), exist_ok=True)
+        open(os.path.join(t, TS_RUNNER), "w").write(runner_ts)
+        return t
+
+    def tree_files(t):
+        return {os.path.relpath(os.path.join(dp, f), t): open(os.path.join(dp, f)).read() for dp, _, fs in os.walk(t) for f in fs}
+
+    for row, units in (("ts-small", TS_SMALL), ("ts-native", TS_NATIVE)):
+        t = ts_tree(f"plant-{row}")
+        before = tree_files(t)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            cmd_plant(row, t)
+        after = tree_files(t)
+        changed = sorted(p for p in after if after[p] != before.get(p))
+        planted = [p for p in changed if p != TS_RUNNER]
+        found = {u: [p for p in planted if finds(d0, args, p)] for u, d0, _, args in units}
+        check(f"the {row} plant: each unit's arguments find one planted test, and each planted test is a unit's",
+              ({u: len(v) for u, v in found.items()}, sorted(p for v in found.values() for p in v) == planted),
+              ({u: 1 for u, *_ in units}, True))
+        check(f"the {row} plant: a test file a unit names keeps its text, the planted test after it; a new file holds that "
+              "test alone; the test's name holds the needle the summary reads",
+              ([p for p in planted if after[p] != (before[p] + f"\n{TS_PLANT_IMPORT}\n{TS_PLANT_TEST}\n" if p in before
+                                                     else f"{TS_PLANT_IMPORT}\n\n{TS_PLANT_TEST}\n")],
+               PLANTS[row][2] in TS_PLANT_TEST.split('"')[1], buf.getvalue().count(f"PLANT {row}: ")),
+              ([], True, len(units) + (row == "ts-native")))
+        if row == "ts-small":
+            check("the ts-small plant leaves upstream's runner as it was", TS_RUNNER in changed, False)
+        else:
+            check("the ts-native plant: its package first in the runner's list",
+                  (after[TS_RUNNER], f"PLANT ts-native: {TS_DRIFT_UNIT}: {TS_RUNNER}:3: \"{TS_PLANT_PACKAGE}\"," in buf.getvalue()),
+                  (runner_ts.replace("= [\n", f"= [\n\t\"{TS_PLANT_PACKAGE}\",\n", 1), True))
+    t = ts_tree("plant-gone")
+    shutil.rmtree(os.path.join(t, TS_NATIVE[0][1]))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_plant("ts-native", t)
+        stopped_plant = None
+    except SystemExit as e:
+        stopped_plant = str(e.code)
+    check("the ts-native plant with a unit's directory missing stops the job, naming it", stopped_plant,
+          f"::error::{TS_NATIVE[0][1]}, where the ts-native unit {TS_NATIVE[0][0]} looks for tests, is not in the tree: no place "
+          "for its plant")
+    t = ts_tree("plant-no-list")
+    open(os.path.join(t, TS_RUNNER), "w").write("const otherPackages = [];\n")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_plant("ts-native", t)
+        stopped_plant = None
+    except SystemExit as e:
+        stopped_plant = str(e.code)
+    check("the ts-native plant with no list in the runner stops the job, naming it", stopped_plant,
+          f"::error::{TS_RUNNER} has no array {TS_PLANT_LIST} for the ts-native plant")
     # A unified diff's first change in each file; a removed line that starts `-- ` is no header.
     dfile = os.path.join(d, "c.diff")
     open(dfile, "w").write("--- a/p/x.md\n+++ b/p/x.md\n@@ -3,5 +3,3 @@\n ## [Unreleased]\n \n-### Planted\n--- dashes\n"
@@ -5429,6 +5850,30 @@ def selftest():
           (f"**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming `@@//Cargo.toml:`: "
            f"`{BAZEL_LOCK_UNIT}`." in out, rc), (True, 1))
     json.dump(result("bazel-lock", BAZEL_LOCK_UNIT, "runner", "PASS", "0", 1, 19), open(os.path.join(res2, blk), "w"))
+    # The ts-native row's control: each of its units must read FAIL naming the needle, the drift unit
+    # with the result it gives the planted tree above; a drift unit that misses the package is a control
+    # that failed, named.
+    tn = {}
+    for f in os.listdir(res2):
+        r = json.load(open(os.path.join(res2, f)))
+        if r["row"] == "ts-native":
+            tn[r["unit"]] = f
+    tn_units = [u for u, *_ in TS_NATIVE] + [TS_DRIFT_UNIT]
+    planted_case = "sc-planted-failing-test.test.ts::" + TS_PLANT_TEST.split('"')[1]
+    for u, *_ in TS_NATIVE:
+        json.dump(result("ts-native", u, "runner", "FAIL", "1", 1, 3, 1, failures=[planted_case]), open(os.path.join(res2, tn[u]), "w"))
+    json.dump(planted_drift, open(os.path.join(res2, tn[TS_DRIFT_UNIT]), "w"))
+    rc, out = summary2(rows_env="ts-native", plant_env="ts-native")
+    check("summary: a planted ts-native run that each unit names, the drift unit by the planted package",
+          (f"The control caught it: the row reads FAIL, and each of its units ({', '.join(f'`{u}`' for u in tn_units)}) "
+           f"names `{TS_PLANT}`." in out, rc), (True, 1))
+    json.dump(result("ts-native", TS_DRIFT_UNIT, "runner", "PASS", 0, 0, 1), open(os.path.join(res2, tn[TS_DRIFT_UNIT]), "w"))
+    rc, out = summary2(rows_env="ts-native", plant_env="ts-native")
+    check("summary: a planted ts-native run whose drift unit does not name the planted package",
+          (f"**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming `{TS_PLANT}`: `{TS_DRIFT_UNIT}`."
+           in out, rc), (True, 1))
+    for u in tn_units:
+        json.dump(result("ts-native", u, "runner", "PASS", 0, 1, passed=1), open(os.path.join(res2, tn[u]), "w"))
     rc, out = summary2(drop=[f for f in docs_i.values() if os.path.exists(os.path.join(res2, f))] + log_i)
     check("summary: no docs or changelog result", ("| rustdoc intra-doc links (omp-shell) | **UNKNOWN** | 0 / 0 / 0 / 2 |" in out,
           "| CHANGELOG format (fix-changelogs --check) | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out,
@@ -6142,8 +6587,11 @@ def selftest():
           "2 UNKNOWN, a fault outranking a row that could not be read, 2 for a summary that stopped), the known and flaky "
           "entries, skip-forms and skip-lines with their controls, the gVisor rows and their known skips, the "
           "docs and changelog rows with their planted controls, the builtins-lint row's lift, readers, sorting "
-          "and plant, the bazel-lock row's reading of Bazel and its plant, the Rust tests' rows from their jobs' "
-          "conclusions, the row selection (its jobs from the workflow's needs, the cut's every row, a control "
+          "and plant, the bazel-lock row's reading of Bazel and its plant, the ts-native row's reading of upstream's "
+          "ci.yml and its runner's dry runs (PASS, a suite no row runs however ci.yml reaches it, UNKNOWN for a command "
+          "that names bun and that it does not know, or output it cannot read whole) and both TypeScript rows' plants, "
+          "the Rust tests' rows from their jobs' conclusions, the row selection (its jobs from the workflow's needs, "
+          "the cut's every row, a control "
           "on a row that does not run), the summary's NOT RUN rows and verdict line, its first-seen comparison "
           "with the previous cut's report (a new finding listed, one at both cuts not, UNKNOWN for a report that "
           "is missing or does not parse, the plant's control, and the run previous-report fetches), and that "
@@ -6172,7 +6620,8 @@ CHANGELOG_FILE = re.compile(r"^  (\S+): (\d+ promoted item\(s\), .*)$", re.M)
 # target root (rustfmt_plant_target), so each unit of the row must name it; the memory bench's shell
 # gets a 1 MiB reserve in a list its kernel keeps (Shell::create, just after the kernel is made),
 # which the shell's drop frees, so the bench's shell line must read MISS; omp-builtins' library root
-# gets two consts (BUILTINS_LINT_PLANT_LINES), one for each unit of the builtins-lint row.
+# gets two consts (BUILTINS_LINT_PLANT_LINES), one for each unit of the builtins-lint row; each unit of
+# a TypeScript row gets a test that fails, and the ts-native row's drift unit a suite no row runs.
 # The builtins-lint row (builtins-lint.sh): the crate the clippy row lints only under its own
 # opt-outs and the rustfmt row never reads (rustfmt.toml ignores it), under both tools with those
 # opt-outs lifted for the check (builtins_lint_lift). Two units, clippy and rustfmt.
@@ -6184,6 +6633,17 @@ BUILTINS_LINT_UNITS = ("clippy", "rustfmt")
 BUILTINS_LINT_PLANT = "SC_BUILTINS_LINT_PLANT"
 BUILTINS_LINT_PLANT_LINES = (f"pub const {BUILTINS_LINT_PLANT}_CLIPPY: &'static str = \"planted\";",
                              f"pub const {BUILTINS_LINT_PLANT}_FMT:u8=0;")
+# The TypeScript rows' control (plant_ts): one test that fails, its name holding TS_PLANT, in each bun
+# unit of the row where the unit's `bun test` arguments find it: at the end of the test file they name,
+# under a namespace import of its own so that it cannot clash with the file's imports, or else in a
+# new file in the directory they name. The ts-native row's drift unit gets TS_PLANT_PACKAGE first in
+# TS_PLANT_LIST of upstream's runner: a package that runner's workspace mode then prints and no row
+# runs, which the drift unit must name.
+TS_PLANT = "sc-planted-failing-test"
+TS_PLANT_IMPORT = 'import * as scPlant from "bun:test";'
+TS_PLANT_TEST = f'scPlant.test("{TS_PLANT}: the row\'s control", () => scPlant.expect("planted").toBe("caught"));'
+TS_PLANT_PACKAGE = f"packages/{TS_PLANT}"
+TS_PLANT_LIST = "fastWorkspacePackages"
 PLANTS = {
     "docs": ("crates/shell/src/lib.rs", "/// See [`NoSuchItemPlanted`].", "NoSuchItemPlanted"),
     "changelog": ("packages/browser-relay/CHANGELOG.md", "### Planted empty heading", "Planted empty heading"),
@@ -6193,6 +6653,11 @@ PLANTS = {
     # One comment line at the end of the root Cargo.toml, a file the lock records by its sha256: Bazel
     # must then name it, and the row's failure for it starts `@@//Cargo.toml:`.
     "bazel-lock": ("Cargo.toml", "# sami-checks plant: bazel-lock", "@@//Cargo.toml:"),
+    "ts-small": (f"the end of each unit's test file, or a new {TS_PLANT}.test.ts where the unit's `bun test` looks",
+                 TS_PLANT_TEST, TS_PLANT),
+    "ts-native": (f"the end of each bun unit's test file, or a new {TS_PLANT}.test.ts where the unit's `bun test` looks "
+                  f"(and {TS_PLANT_PACKAGE} to {TS_PLANT_LIST} in {TS_RUNNER}, for the drift unit)",
+                  TS_PLANT_TEST, TS_PLANT),
 }
 # The line of Shell::create the membench plant goes after: the kernel the shell owns is made there.
 MEMBENCH_PLANT_AT = "let mut k = Kernel::new("
@@ -7276,6 +7741,627 @@ def plant_bazel_lock(tree):
     print(f"PLANT bazel-lock: {path}:{body.count(chr(10))}: {text}")
 
 
+# The ts-native row's drift unit (ts.sh native: sc.py ts-drift TREE). It fails closed: each command of
+# ci.yml, and of each package.json script one reaches, that names bun in any way is one it reads (`bun
+# test`, a script, upstream's runner) or one these tables say runs no test; any other reads UNKNOWN, so
+# a new tool or a renamed runner joins a table only after someone has read it. How upstream's runner
+# labels each command its --dry-run prints (printCommandHeader: `==> <label>`, then `$ <argv>`), and so
+# the directory that command runs in: a coding-agent chunk (codingAgentTestCommands), the project
+# tool's test, run from the root (projectToolTestCommand), and a package, whose label is its directory
+# (workspaceTestCommand). A command whose label has another form is one the unit cannot place.
+TS_RUNNER_LABELS = (
+    (re.compile(r"(packages/coding-agent) \(.*\)"), r"\1"),
+    (re.compile(r"\.omp/tests \(project-local TUI debug tool\)"), "."),
+    (re.compile(r"([\w.-]+(?:/[\w.-]+)*)"), r"\1"),
+)
+# Bun's own commands that run no test, each one ci.yml or a script it reaches runs at 85c1c4ce.
+BUN_NO_TEST_SUBCOMMANDS = {
+    "install": "installs packages (ci.yml's test and release jobs; .omp/tools' for test_ts_native)",
+    "check": "type-checks a tsconfig (each package's check:types, which ci:check:full reaches)",
+}
+# Files `bun FILE` runs that run no test, relative to the tree, each one ci.yml or a script it reaches
+# runs at 85c1c4ce, and each read for what it does. An entry with `$` is the word as ci.yml writes it.
+BUN_NO_TEST_FILES = {
+    "$RUNNER_TEMP/smoke-addons.js": "native_addons' smoke script, which its here-document writes: loads each .node file",
+    "packages/browser-relay/scripts/build-extension.ts": "builds the browser extension (release_github)",
+    "packages/coding-agent/src/cli.ts": "the omp CLI, which ci:test:smoke runs for --version, --help and --smoke-test",
+    "packages/collab-web/scripts/build-app.ts": "bundles the collab web app (check's collab:web:build)",
+    "scripts/ci-build-upload.ts": "uploads a release's binaries (release_build)",
+    "scripts/ci-release-build-binaries.ts": "compiles the release binaries (release_binary)",
+    "scripts/ci-release-checksums.ts": "writes a release's checksums file (release_github)",
+    "scripts/ci-release-notes.ts": "writes release notes from the CHANGELOGs (release_github)",
+    "scripts/ci-release-publish.ts": "publishes the packages (release_npm, release_native_leaves)",
+    "scripts/ci-update-brew-formula.ts": "renders the Homebrew formula (release_brew)",
+    "scripts/codesign.ts": "signs release files (release_binary, release_github)",
+    "scripts/gen-bazel-lock.ts": "checks or refreshes MODULE.bazel.lock (bazel_lock)",
+    "scripts/gen-clippy-bazelrc.ts": "checks the generated Bazel clippy policy (release_gate)",
+    "scripts/gen-prompts.ts": "generates the prompt templates' declarations (ci:check:full's gen:prompts)",
+}
+# Package binaries `bun run BIN`, `bun x BIN` or `bunx BIN` runs that run no test. None is needed at
+# 85c1c4ce: its scripts run oxlint and oxfmt directly, not through bun.
+BUN_NO_TEST_BINARIES = {}
+# Shell commands that name bun only to look it up.
+SHELL_NAMES_ONLY = {("command", "-v"): "prints how the shell would run a name and runs nothing (native_addons)"}
+# The flags it reads, by kind: "value" takes one (`--f=v` or `--f v`), "optional" one only as `--f=v`,
+# "switch" none (https://bun.com/docs/test, https://bun.com/docs/test/parallel); each is one ci.yml,
+# a script it reaches, the runner's dry runs or a TypeScript unit passes at 85c1c4ce, beside `bun
+# test --cwd`, which moves a dry run's suite. Any other flag reads UNKNOWN.
+BUN_GLOBAL_FLAGS = {"--cwd": "value"}
+BUN_TEST_FLAGS = {"--only-failures": "switch", "--isolate": "optional", "--parallel": "optional", "--timeout": "value",
+                  "--cwd": "value"}
+BUN_RUN_FLAGS = {"--cwd": "value", "--filter": "value", "--if-present": "switch", "--sequential": "switch"}
+# ts.sh ca's own selection: each *.test.ts and *.test.tsx file under this directory (find -name).
+TS_CA_TESTS = "packages/coding-agent/test"
+# The words that may stand before a command and leave its words as they are: shell keywords, and the
+# wrappers that give it no argument of their own.
+SHELL_LEADERS = frozenset(("then", "do", "else", "elif", "if", "while", "until", "!", "{", "time", "exec", "nohup"))
+SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+SHELL_VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+# A word whose value the shell or Actions gives only when it runs (a variable, a command, a glob, a
+# home directory, an expression).
+SHELL_EXPANDS = re.compile(r"[$`*?\[~]")
+# Bun named anywhere in a word or a line: bun, a path to it, a word that starts with bun (bunx), or one
+# inside a quoted string (eval, sh -c), at the start of a shell token or after a `/`, `=` or quote.
+BUN_MENTION = re.compile(r"(?<![\w.-])bun")
+
+
+def shell_commands(text):
+    """The simple commands of shell TEXT, each the list of its words: split at `&&`, `||`, `;`, `|`,
+    `&`, parentheses and line ends (a backslash-newline joins two lines), each redirection left out. A
+    line shlex cannot split, and each line of a here-document, is given as (what it is, the line), for
+    the caller to read for bun."""
+    out, heredoc = [], None
+    for line in text.replace("\\\n", " ").splitlines():
+        if heredoc is not None:
+            if line.strip() == heredoc:
+                heredoc = None
+            else:
+                out.append(("a line of a here-document", line))
+            continue
+        lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        try:
+            words = list(lex)
+        except ValueError:
+            out.append(("a line shlex cannot split", line))
+            continue
+        cmd, k = [], 0
+        while k < len(words):
+            w = words[k]
+            if w == "<<":
+                # `<<-EOF` reads as `<<` and `-EOF`: its body may be indented with tabs.
+                end = words[k + 1] if k + 1 < len(words) else ""
+                heredoc = end[1:] if end.startswith("-") else end
+                k += 2
+            elif re.fullmatch(r"[<>]+&?|&>>?", w):
+                k += 2
+            elif w.isdigit() and k + 1 < len(words) and re.fullmatch(r"[<>]+&?", words[k + 1]):
+                k += 1
+            elif SHELL_ASSIGNMENT.fullmatch(w) and words[k + 1:k + 2] == ["("]:
+                # An array (`tags=(a b)`, `pids+=("$!")`): one assignment word, not a subshell.
+                end = words.index(")", k) if ")" in words[k:] else len(words)
+                cmd.append(w + "(" + " ".join(words[k + 2:end]) + ")")
+                k = end + 1
+            elif not w.strip("();<>|&"):
+                out += [cmd] if cmd else []
+                cmd, k = [], k + 1
+            else:
+                cmd.append(w)
+                k += 1
+        out += [cmd] if cmd else []
+    return out
+
+
+def package_json(tree, d):
+    """TREE/D/package.json as a dict, or None when it cannot be read as one."""
+    try:
+        pj = json.load(open(os.path.join(tree, d, "package.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return pj if isinstance(pj, dict) else None
+
+
+def workspace_dirs(tree, wd, filters):
+    """The package directories a `bun run --filter` runs its script in: each one with a package.json
+    that a path glob of FILTERS (`./...`, from WD) names; (None, why) for a filter of another form."""
+    dirs = set()
+    for f in filters:
+        if not f.startswith(("./", "../")):
+            return None, f"the `bun run` filter {f!r}, which is no path glob"
+        dirs |= {os.path.relpath(p, tree) for p in glob.glob(os.path.join(tree, wd, f))
+                 if os.path.isfile(os.path.join(p, "package.json"))}
+    return sorted(dirs), None
+
+
+def ts_unread(ctx, via, why):
+    ctx["unread"].append(f"{TS_CI_FILE} {' > '.join(via)}: {why}")
+
+
+def read_flags(args, kinds, what):
+    """The flags at the start of ARGS, read by KINDS (BUN_*_FLAGS): ({flag: value or True}, the words after
+    them), or (None, why) for a flag it does not read, one that lacks its value, or a value the shell expands."""
+    flags, k = {}, 0
+    while k < len(args) and args[k].startswith("-"):
+        flag, eq, value = args[k].partition("=")
+        kind = kinds.get(flag)
+        if kind is None:
+            return None, f"the {what} flag {flag}, which it does not read"
+        if kind == "switch" and eq:
+            return None, f"the {what} flag {flag}, which takes no value"
+        if kind == "value" and not eq:
+            if k + 1 >= len(args):
+                return None, f"the {what} flag {flag} has no value"
+            value, k = args[k + 1], k + 1
+        # A `bun run --filter` glob is bun's own, quoted for it; anywhere else a glob is the shell's.
+        if re.search(r"[$`]" if flag == "--filter" else SHELL_EXPANDS, value):
+            return None, f"the {what} flag {flag}'s value {value!r} is a word the shell expands"
+        flags[flag] = value if (eq or kind == "value") else True
+        k += 1
+    return (flags, args[k:]), None
+
+
+def bun_test_selector(args, cwd):
+    """What `bun test ARGS`, run in CWD, runs: (cwd, the paths it names, its filters), relative to the
+    tree, as bun reads them: a positional argument that starts with `./` or `/` is a path, any other a
+    filter. (None, why) for a flag BUN_TEST_FLAGS does not hold, a word the shell expands, an absolute
+    path or one that names no test file, or both paths and filters, whose mix it does not model."""
+    paths, filters, positional, rest = [], [], [], list(args)
+    while rest:
+        read, why = read_flags(rest, BUN_TEST_FLAGS, "`bun test`")
+        if why:
+            return None, why
+        flags, rest = read
+        if "--cwd" in flags:
+            cwd = os.path.normpath(os.path.join(cwd, flags["--cwd"]))
+        positional += rest[:1]
+        rest = rest[1:]
+    for w in positional:
+        if SHELL_EXPANDS.search(w):
+            return None, f"`bun test` argument {w!r}, a word the shell expands"
+        if w.startswith("/"):
+            return None, f"`bun test` path {w!r}, which is absolute"
+        if w.startswith("./"):
+            if not BUN_TEST_FILE.search(w):
+                return None, f"`bun test` path {w!r}, which names no test file"
+            paths.append(os.path.normpath(os.path.join(cwd, w)))
+        else:
+            filters.append(w)
+    if paths and filters:
+        return None, "`bun test` with both paths and filters, whose mix it does not model"
+    return (cwd, tuple(sorted(paths)), tuple(sorted(filters))), None
+
+
+def ts_shell(text, wd, via, ctx, chain=frozenset(), variables=None):
+    """Reads shell TEXT, run in WD (relative to the tree), for each command that names bun, as
+    ts_command reads one. VARIABLES holds the values each variable may have here ({name: [value]}: the
+    workflow's env, then this text's own assignments), so that a command word like `"$loader"` is read
+    as each of them. VIA is the job and the commands that led here; CHAIN the scripts on the way, so
+    that a loop of them ends."""
+    variables = {name: list(values) for name, values in (variables or {}).items()}
+    moved = False
+    for cmd in shell_commands(text):
+        if isinstance(cmd, tuple):
+            if BUN_MENTION.search(cmd[1]):
+                ts_unread(ctx, via, f"{cmd[0]} that names bun: {cmd[1].strip()[:200]!r}")
+            continue
+        k, given = 0, []
+        while k < len(cmd) and (cmd[k] in SHELL_LEADERS or SHELL_ASSIGNMENT.match(cmd[k])):
+            given += [cmd[k]] if SHELL_ASSIGNMENT.match(cmd[k]) else []
+            k += 1
+        words, here = cmd[k:], via + [shlex.join(cmd[k:] or cmd)]
+        if not words:
+            for a in given:
+                name, _, value = a.partition("=")
+                name = name.rstrip("+")
+                variables.setdefault(name, []).append(value)
+            continue
+        if any(BUN_MENTION.search(a.partition("=")[2]) for a in given):
+            ts_unread(ctx, here, "it gives bun to the command through its environment")
+        elif words[0] in ("cd", "pushd", "popd"):
+            moved = True
+        elif tuple(words[:2]) not in SHELL_NAMES_ONLY:
+            ref = SHELL_VARIABLE.fullmatch(words[0])
+            if ref is None:
+                ts_command(words, wd, here, ctx, chain, variables, moved)
+            elif (ref[1] or ref[2]) not in variables:
+                ts_unread(ctx, here, f"its command {words[0]} is a variable whose value it does not know")
+            else:
+                for value in dict.fromkeys(variables[ref[1] or ref[2]]):
+                    ts_command([value] + words[1:], wd, here, ctx, chain, variables, moved)
+
+
+def ts_command(words, wd, via, ctx, chain, variables, moved):
+    """One simple command (WORDS, its command word first) in WD: bun or bunx is read (ts_bun, or
+    BUN_NO_TEST_BINARIES for bunx); any other command that names bun in a word, or through a variable
+    that holds bun, reads UNKNOWN, as does one whose command word holds a variable or a command (which
+    may be bun; a glob there, as in a `case` pattern, may not)."""
+    holds_bun = {name for name, values in variables.items() if any(BUN_MENTION.search(v) for v in values)}
+    command = os.path.basename(words[0])
+    if re.search(r"[$`]", words[0]):
+        return ts_unread(ctx, via, f"its command {words[0]!r} holds a variable or a command")
+    if not command.startswith("bun"):
+        named = [w for w in words[1:] if BUN_MENTION.search(w)
+                 or any((m[1] or m[2]) in holds_bun for m in SHELL_VARIABLE.finditer(w))]
+        if named:
+            ts_unread(ctx, via, f"it names bun in {named[0]!r}, a word {words[0]} is given")
+        return
+    if moved:
+        return ts_unread(ctx, via, "it runs after a cd, which it does not follow")
+    if SHELL_EXPANDS.search(wd):
+        return ts_unread(ctx, via, f"its working directory {wd!r} is given only when it runs")
+    if command == "bun":
+        ts_bun(words[1:], wd, via, ctx, chain)
+    elif command == "bunx":
+        ts_binary(words[1:], via, ctx)
+    else:
+        ts_unread(ctx, via, f"{words[0]}, a command it does not know")
+
+
+def ts_bun(args, wd, via, ctx, chain):
+    """One `bun ARGS` run in WD: `bun test` (its suite to ctx["suites"]), `bun run` (ts_bun_run), `bun x`
+    (ts_binary), a subcommand BUN_NO_TEST_SUBCOMMANDS names, else a name as ts_bun_name finds it."""
+    read, why = read_flags(args, BUN_GLOBAL_FLAGS, "bun")
+    if why:
+        return ts_unread(ctx, via, why)
+    flags, rest = read
+    wd = os.path.normpath(os.path.join(wd, flags.get("--cwd", ".")))
+    if not rest:
+        return ts_unread(ctx, via, "bun with no command")
+    sub, rest = rest[0], rest[1:]
+    if SHELL_EXPANDS.search(sub):
+        if sub not in BUN_NO_TEST_FILES:
+            ts_unread(ctx, via, f"bun's command {sub!r} is a word the shell expands")
+        return
+    if sub == "test":
+        suite, why = bun_test_selector(rest, wd)
+        if why:
+            ts_unread(ctx, via, why)
+        else:
+            ctx["suites"].append((via, suite))
+    elif sub == "run":
+        ts_bun_run(rest, wd, via, ctx, chain)
+    elif sub == "x":
+        ts_binary(rest, via, ctx)
+    elif sub not in BUN_NO_TEST_SUBCOMMANDS:
+        ts_bun_name(sub, rest, wd, via, ctx, chain, binaries=False)
+
+
+def ts_bun_run(args, wd, via, ctx, chain):
+    """`bun run ARGS` in WD: each name as ts_bun_name finds it, or, with --filter, each package's script
+    of that name in the packages the filter names."""
+    read, why = read_flags(args, BUN_RUN_FLAGS, "`bun run`")
+    if why:
+        return ts_unread(ctx, via, why)
+    flags, rest = read
+    wd = os.path.normpath(os.path.join(wd, flags.get("--cwd", ".")))
+    if not rest:
+        return ts_unread(ctx, via, "`bun run` with no name")
+    # `--sequential` runs each name as a script; else the words after the name are its arguments.
+    names, extra = (rest, []) if "--sequential" in flags else (rest[:1], rest[1:])
+    expands = [n for n in names if SHELL_EXPANDS.search(n)]
+    if expands:
+        return ts_unread(ctx, via, f"the `bun run` name {expands[0]!r} is a word the shell expands")
+    if "--filter" not in flags:
+        for name in names:
+            ts_bun_name(name, extra, wd, via, ctx, chain, binaries=True)
+        return
+    dirs, why = workspace_dirs(ctx["tree"], wd, [flags["--filter"]])
+    if why:
+        return ts_unread(ctx, via, why)
+    for d in dirs:
+        scripts = (package_json(ctx["tree"], d) or {}).get("scripts")
+        for name in names:
+            if isinstance(scripts, dict) and name in scripts:
+                ts_script(d, name, scripts[name], extra, via[:-1] + [f"{via[-1]} (in {d})"], ctx, chain)
+
+
+def ts_bun_name(name, args, wd, via, ctx, chain, binaries):
+    """NAME as `bun run NAME` finds it in WD: an exact script of WD's package.json, else a file (the
+    runner, whose mode ts_runner_mode records, or one BUN_NO_TEST_FILES names), else, for `bun run`
+    (BINARIES), a binary BUN_NO_TEST_BINARIES names. Anything else reads UNKNOWN, naming it."""
+    pj = package_json(ctx["tree"], wd)
+    if pj is None and os.path.exists(os.path.join(ctx["tree"], wd, "package.json")):
+        return ts_unread(ctx, via, f"{os.path.join(wd, 'package.json')}, where a script {name} could be, cannot be read")
+    scripts = (pj or {}).get("scripts")
+    if isinstance(scripts, dict) and name in scripts:
+        return ts_script(wd, name, scripts[name], args, via, ctx, chain)
+    path = os.path.normpath(os.path.join(wd, name))
+    if path == TS_RUNNER:
+        return ts_runner_mode(args, via, ctx)
+    if path in BUN_NO_TEST_FILES or (binaries and name in BUN_NO_TEST_BINARIES):
+        return
+    ts_unread(ctx, via, f"{name}, which is no script of {os.path.join(wd, 'package.json')}, not the runner, and no file"
+                        + (" or binary" if binaries else "") + " the drift unit knows runs no test")
+
+
+def ts_script(d, name, script, args, via, ctx, chain):
+    """The package.json script NAME of D, run with ARGS after it, read as shell text in D."""
+    if not isinstance(script, str):
+        return ts_unread(ctx, via, f"the script {name} of {os.path.join(d, 'package.json')} is no command")
+    if (d, name) not in chain:
+        ts_shell(" ".join([script] + [shlex.quote(a) for a in args]), d, via, ctx, chain | {(d, name)})
+
+
+def ts_binary(args, via, ctx):
+    """`bun x ARGS` or `bunx ARGS`: a package binary BUN_NO_TEST_BINARIES names, else UNKNOWN."""
+    if not args or args[0].startswith("-") or SHELL_EXPANDS.search(args[0]):
+        return ts_unread(ctx, via, f"a package binary it cannot name ({shlex.join(args[:1]) or 'none'})")
+    if args[0] not in BUN_NO_TEST_BINARIES:
+        ts_unread(ctx, via, f"the package binary {args[0]}, which the drift unit does not know runs no test")
+
+
+def ts_runner_mode(args, via, ctx):
+    """The mode of upstream's runner ARGS give it, as the runner reads them: the first that does not
+    start `--`, else `all`."""
+    mode = next((a for a in args if not a.startswith("--")), "all")
+    if SHELL_EXPANDS.search(mode):
+        return ts_unread(ctx, via, f"the runner's mode {mode!r} is a word the shell expands")
+    ctx["modes"].append((via, mode))
+
+
+def ts_runner_output(tree, mode):
+    """Upstream's runner's `--dry-run` of MODE in TREE, with TS_RUNNER_ENV: (exit, stdout, stderr), the
+    exit None when it could not be started (stderr then says why)."""
+    try:
+        p = subprocess.run(["bun", TS_RUNNER, mode, "--dry-run"], cwd=tree, capture_output=True, text=True,
+                           env=dict(os.environ, **TS_RUNNER_ENV))
+    except OSError as e:
+        return None, "", str(e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def ts_runner_suites(exit_code, out, err):
+    """The suites one dry run of upstream's runner printed: ([(label, suite)], None), each suite as
+    bun_test_selector gives it; (None, why) when it did not end 0, printed no command, or printed a line
+    that is not a command it can place."""
+    if exit_code != 0:
+        said = [line.strip() for line in err.splitlines() if line.strip()]
+        why = next((line for line in said if "error" in line.lower()), said[-1] if said else "nothing on stderr")
+        return None, (f"it could not be started: {why}" if exit_code is None else f"it ended {exit_code}: {why}")[:400]
+    suites, label = [], None
+    for n, line in enumerate(out.splitlines(), 1):
+        if label is None:
+            if line.startswith("==> "):
+                label = line[len("==> "):]
+            elif line.strip():
+                return None, f"its line {n} is no command header: {line[:200]!r}"
+            continue
+        if not line.startswith("$ "):
+            return None, f"its line {n} is not the command of {label!r}: {line[:200]!r}"
+        cwd = next((os.path.normpath(m.expand(template)) for pattern, template in TS_RUNNER_LABELS
+                    for m in [pattern.fullmatch(label)] if m), None)
+        if cwd is None or cwd.startswith(".."):
+            return None, f"its command {label!r}, a label that names no directory it knows"
+        try:
+            argv = shlex.split(line[2:])
+        except ValueError as e:
+            return None, f"its line {n} cannot be split ({e})"
+        if argv[:2] != ["bun", "test"]:
+            return None, f"its command {label!r} is no `bun test`: {line[2:202]!r}"
+        suite, why = bun_test_selector(argv[2:], cwd)
+        if why:
+            return None, f"its command {label!r}: {why}"
+        suites.append((label, suite))
+        label = None
+    if label is not None:
+        return None, f"its last command header {label!r} has no command"
+    return (suites, None) if suites else (None, "it printed no command")
+
+
+def bun_finds(rel, filters):
+    """Whether `bun test` with FILTERS finds the file REL, relative to the directory it runs in: a test
+    file by name, outside node_modules and hidden directories, whose path holds one of the filters."""
+    parts = rel.split("/")
+    return (bool(BUN_TEST_FILE.search(parts[-1])) and not any(p.startswith(".") or p == "node_modules" for p in parts[:-1])
+            and (not filters or any(f in rel for f in filters)))
+
+
+def ts_unit_selectors(units):
+    """[(unit, its suite as bun_test_selector reads it)] of UNITS (TS_SMALL, TS_NATIVE), or (None, why)
+    for one whose arguments it cannot model."""
+    out = []
+    for unit, d, _, args in units:
+        suite, why = bun_test_selector(args, os.path.normpath(d))
+        if why:
+            return None, f"the unit {unit}: {why}"
+        out.append((unit, suite))
+    return out, None
+
+
+def ts_row_runs_file(path, selectors):
+    """Whether a row runs the test file PATH (relative to the tree): ts.sh ca's find (TS_CA_TESTS), a
+    path a unit names, or a file a unit's discovery finds in its directory."""
+    if path.startswith(TS_CA_TESTS + "/") and path.endswith((".test.ts", ".test.tsx")):
+        return True
+    for _, (cwd, paths, filters) in selectors:
+        if paths:
+            if path in paths:
+                return True
+        elif cwd == "." or path.startswith(cwd + "/"):
+            if bun_finds(path if cwd == "." else path[len(cwd) + 1:], filters):
+                return True
+    return False
+
+
+def bun_test_files(tree, cwd, listed):
+    """The test files `bun test` finds under TREE/CWD, relative to the tree: by name, outside
+    node_modules and hidden directories, through links to directories but not round a cycle. LISTED
+    keeps each directory's list."""
+    if cwd not in listed:
+        found, seen = [], set()
+        for dp, dirs, files in os.walk(os.path.join(tree, cwd), followlinks=True):
+            real = os.path.realpath(dp)
+            if real in seen:
+                dirs[:] = []
+                continue
+            seen.add(real)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "node_modules")
+            found += [os.path.relpath(os.path.join(dp, f), tree) for f in sorted(files) if BUN_TEST_FILE.search(f)]
+        listed[cwd] = found
+    return listed[cwd]
+
+
+def ts_suite_gaps(tree, suite, selectors, listed):
+    """What of SUITE (cwd, paths, filters) no row runs: each path no row runs; for a directory or
+    filters, nothing when a unit runs the same directory with the same filters or with none, else each
+    file bun finds there that no row runs, or the suite itself when bun finds none."""
+    cwd, paths, filters = suite
+    if paths:
+        return [p for p in paths if not ts_row_runs_file(p, selectors)]
+    if any(c == cwd and not p and f in ((), filters) for _, (c, p, f) in selectors):
+        return []
+    files = [p for p in bun_test_files(tree, cwd, listed) if bun_finds(p if cwd == "." else p[len(cwd) + 1:], filters)]
+    if not files:
+        return [cwd + (f" (filters: {', '.join(filters)})" if filters else "")]
+    return [p for p in files if not ts_row_runs_file(p, selectors)]
+
+
+def run_defaults(body):
+    """The `defaults.run` of a workflow or a job: {working-directory, shell}, each it sets."""
+    defaults = body.get("defaults") if isinstance(body, dict) else None
+    run = defaults.get("run") if isinstance(defaults, dict) else None
+    return run if isinstance(run, dict) else {}
+
+
+def ts_suite_name(suite):
+    """A suite for the note: its paths, or its directory and its first two filters."""
+    cwd, paths, filters = suite
+    more = f", and {len(filters) - 2} more" if len(filters) > 2 else ""
+    return ", ".join(paths) if paths else cwd + (f" (filters: {', '.join(filters[:2])}{more})" if filters else "")
+
+
+def ts_drift(tree, runner=ts_runner_output):
+    """The ts-native row's unit TS_DRIFT_UNIT: each test file or directory a TypeScript suite of the
+    tree's TS_CI_FILE runs (each run step of each job, read by ts_shell in its working directory) that
+    no row runs (ts_suite_gaps) is a failure; what a mode of upstream's runner runs is what RUNNER, its
+    dry run in TREE, prints. A step in another shell than bash is read only for bun, which makes it
+    UNKNOWN. A suite a row runs and upstream does not is none. A command or a dry run it cannot read
+    whole, a unit it cannot model, or a ci.yml in which it finds no suite makes the unit UNKNOWN, named,
+    unless a suite it did read fails it; PASS names each suite it compared."""
+    start = time.monotonic()
+    ctx = {"tree": tree, "suites": [], "modes": [], "unread": []}
+    selectors, why = ts_unit_selectors(TS_SMALL + TS_NATIVE)
+    if why:
+        ctx["unread"].append(f"the TypeScript rows: {why}")
+    path, flow, why = os.path.join(tree, TS_CI_FILE), None, "it is not in the tree"
+    if os.path.isfile(path):
+        try:
+            flow, why = json.loads(subprocess.run(["yq", "-o=json", ".", path], capture_output=True, text=True,
+                                                  check=True).stdout), None
+        except subprocess.CalledProcessError as e:
+            why = f"yq could not read it: {first_line(e.stderr) or e}"
+        except (OSError, ValueError) as e:
+            why = f"yq could not read it: {e}"
+    if why is None and not (isinstance(flow, dict) and isinstance(flow.get("jobs"), dict)):
+        why = "it has no jobs to read"
+    if why:
+        ctx["unread"].append(f"{TS_CI_FILE}: {why}")
+    else:
+        def matrix_values(body):
+            """{key: [value]} of a job's strategy.matrix: each list's values, and each include entry's."""
+            strategy = body.get("strategy")
+            matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+            out = {}
+            for key, values in matrix.items() if isinstance(matrix, dict) else ():
+                if isinstance(values, list) and key != "exclude":
+                    for entry in values if key == "include" else [{key: v} for v in values]:
+                        for k, v in entry.items() if isinstance(entry, dict) else ():
+                            out.setdefault(k, []).append(str(v))
+            return out
+
+        def env(body, matrix):
+            """{name: [value]} of an `env:`, each `${{ matrix.KEY }}` in a value read as each value the
+            job's matrix gives KEY; any other expression stays, a word the shell cannot know."""
+            given = body.get("env") if isinstance(body, dict) else None
+            out = {}
+            for name, value in given.items() if isinstance(given, dict) else ():
+                values = [str(value)]
+                for key in dict.fromkeys(re.findall(r"\$\{\{\s*matrix\.(\w+)\s*\}\}", str(value))):
+                    pattern = re.compile(r"\$\{\{\s*matrix\." + key + r"\s*\}\}")
+                    values = [pattern.sub(lambda _, m=m: m, v) for v in values for m in matrix.get(key, [])] or values
+                out[str(name)] = values
+            return out
+
+        for job, body in flow["jobs"].items():
+            body = body if isinstance(body, dict) else {}
+            defaults = {**run_defaults(flow), **run_defaults(body)}
+            windows = "windows" in str(body.get("runs-on", "")).lower()
+            for n, step in enumerate(body.get("steps") or [], 1):
+                if not (isinstance(step, dict) and isinstance(step.get("run"), str)):
+                    continue
+                via = [f"job {job}"]
+                shell = str(step.get("shell") or defaults.get("shell") or ("pwsh" if windows else "bash"))
+                if shell.split()[0] not in ("bash", "sh"):
+                    if BUN_MENTION.search(step["run"]):
+                        ts_unread(ctx, via, f"its step {step.get('name') or n} runs in {shell}, which it reads only for bun, "
+                                            "and names bun")
+                    continue
+                wd = os.path.normpath(str(step.get("working-directory") or defaults.get("working-directory") or "."))
+                matrix = matrix_values(body)
+                ts_shell(step["run"], wd, via, ctx, variables={**env(flow, matrix), **env(body, matrix), **env(step, matrix)})
+    dry, listed = {}, {}
+    for via, mode in ctx["modes"]:
+        if mode not in dry:
+            dry[mode] = ts_runner_suites(*runner(tree, mode))
+        suites, why = dry[mode]
+        if why:
+            ts_unread(ctx, via, f"upstream's runner's --dry-run of {mode}: {why}")
+        else:
+            ctx["suites"] += [(via, s) for _, s in suites]
+    unread = ctx["unread"] or ([] if ctx["suites"] else [f"{TS_CI_FILE} runs no TypeScript suite it can find"])
+    fails, groups = [], {}
+    for via, suite in ctx["suites"]:
+        groups.setdefault(tuple(via), []).append(ts_suite_name(suite))
+        for gap in ts_suite_gaps(tree, suite, selectors, listed) if selectors is not None else []:
+            f = f"upstream's {TS_CI_FILE} {via[0]} runs {gap} ({' > '.join(via[1:])}), which no sami-checks row runs"
+            if f not in fails:
+                fails.append(f)
+    status = "FAIL" if fails else "UNKNOWN" if unread else "PASS"
+    compared = []
+    for via, s in groups.items():
+        more = f", and {len(s) - 12} more" if len(s) > 12 else ""
+        compared.append(f"{via[0]}: {' > '.join(via[1:])} ({len(s)}: {'; '.join(s[:12])}{more})")
+    note = "; ".join(([f"not read: {'; '.join(unread)}"] if unread else [])
+                     + (["each TypeScript suite upstream's ci.yml runs is one a sami-checks row runs"] if status == "PASS" else [])
+                     + ["compared " + "; ".join(compared) if compared else "nothing compared"])
+    return result("ts-native", TS_DRIFT_UNIT, "runner", status, 0, time.monotonic() - start, int(status == "PASS"), len(fails),
+                  failures=fails, note=note)
+
+
+def plant_ts(row, tree):
+    """The ts-small or ts-native row's plant (TS_PLANT_TEST) in each bun unit of the row: at the end of
+    the first test file its arguments name, else in a new file in the first directory they name (the
+    unit's own when they name none); for ts-native also TS_PLANT_PACKAGE, first in upstream's runner's
+    TS_PLANT_LIST. A place that is not there stops the job, so the control cannot pass quietly."""
+    for unit, d, _, args in TS_SMALL if row == "ts-small" else TS_NATIVE:
+        files = [a for a in args if BUN_TEST_FILE.search(a)]
+        if files:
+            path = os.path.normpath(os.path.join(d, files[0]))
+            p = os.path.join(tree, path)
+            if not os.path.isfile(p):
+                sys.exit(f"::error::{path}, the test file of the {row} unit {unit}, is not in the tree: no place for its plant")
+            body = open(p, encoding="utf-8").read()
+            body += ("" if body.endswith("\n") else "\n") + f"\n{TS_PLANT_IMPORT}\n{TS_PLANT_TEST}\n"
+        else:
+            where = os.path.normpath(os.path.join(d, *[a for a in args if not a.startswith("-")][:1]))
+            if not os.path.isdir(os.path.join(tree, where)):
+                sys.exit(f"::error::{where}, where the {row} unit {unit} looks for tests, is not in the tree: no place for its plant")
+            path = os.path.join(where, f"{TS_PLANT}.test.ts")
+            p = os.path.join(tree, path)
+            body = f"{TS_PLANT_IMPORT}\n\n{TS_PLANT_TEST}\n"
+        open(p, "w", encoding="utf-8").write(body)
+        print(f"PLANT {row}: {unit}: {path}:{body.count(chr(10))}: {TS_PLANT_TEST}")
+    if row == "ts-native":
+        p = os.path.join(tree, TS_RUNNER)
+        text = open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
+        m = re.search(rf"^[ \t]*const[ \t]+{TS_PLANT_LIST}\b[^=\n]*=[ \t]*\[", text, re.M)
+        if m is None:
+            sys.exit(f"::error::{TS_RUNNER} has no array {TS_PLANT_LIST} for the ts-native plant")
+        line = f'"{TS_PLANT_PACKAGE}",'
+        open(p, "w", encoding="utf-8").write(f"{text[:m.end()]}\n\t{line}{text[m.end():]}")
+        print(f"PLANT ts-native: {TS_DRIFT_UNIT}: {TS_RUNNER}:{text[:m.end()].count(chr(10)) + 2}: {line}")
+
+
 def cmd_plant(what, tree):
     """Puts a row's planted fault (PLANTS) in TREE and prints where."""
     if what == "rustfmt":
@@ -7284,6 +8370,8 @@ def cmd_plant(what, tree):
         return plant_builtins_lint(tree)
     if what == "bazel-lock":
         return plant_bazel_lock(tree)
+    if what in ("ts-small", "ts-native"):
+        return plant_ts(what, tree)
     path, text, _ = PLANTS[what]
     p = os.path.join(tree, path)
     lines = open(p, encoding="utf-8").read().split("\n")
@@ -7311,7 +8399,12 @@ def main(argv):
     elif c == "shard":
         cmd_shard(*a)
     elif c == "ts-small":
-        cmd_ts_small()
+        cmd_ts_units(TS_SMALL)
+    elif c == "ts-native":
+        cmd_ts_units(TS_NATIVE)
+    elif c == "ts-drift":
+        tree, = a
+        print(json.dumps(ts_drift(tree)))
     elif c == "libtest":
         print(json.dumps(parse_libtest(*a)))
     elif c == "nextest":
