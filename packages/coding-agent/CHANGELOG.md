@@ -113,6 +113,7 @@
 
 ### Fixed
 
+- On SQL session storage, an `OMP_SESSION_EXCLUSIVE=1` stop no longer says that "another omp process holds its lease" when the holder its lease row names has stopped renewing it. A refused claim's stop reads the row again, also after its wait heard a live holder, and names the holder with a note when its heartbeat has expired. When the claim's final attempt met database lock contention (the open write of a process that died, say), the stop says so, also when it could not name a holder and also for a session that RPC `open_session` or `switchSession` opens. A stop whose reason would claim a live holder says that this process does not hold the lease when that holder's heartbeat has expired.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

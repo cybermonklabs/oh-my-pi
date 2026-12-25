@@ -391,6 +391,12 @@ export class SessionLeaseLostError extends Error {
 export interface SessionClaimHolder {
 	host: string;
 	pid: number;
+	/**
+	 * Set when the lease row's heartbeat had expired on the database clock when it was read: the process the row
+	 * names stopped renewing the lease. Only a lookup of the row as it stands ({@link SessionStorage.sessionClaimHolder})
+	 * sets it; a waiting claimant hears only a holder whose lease is live.
+	 */
+	expired?: true;
 }
 
 /** A session file's stem, `<time stamp>_<id>`, its stamp as `fileSafeTimestamp` writes it, with any extension. */
@@ -464,6 +470,14 @@ export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer
 	waitMs?: number;
 	/** Called once, when the claim must wait, with the process that holds it. */
 	onWait?: (holder: SessionClaimHolder) => void;
+	/**
+	 * Called when the claim is refused and its final attempt gave up because
+	 * another database transaction held a lock on the lease (its row, or the
+	 * session's lock) through that attempt's bound, whatever the lease row says
+	 * of its holder. A final attempt refused for another reason (a live holder)
+	 * does not call it, whatever an earlier attempt met.
+	 */
+	onLockedOut?: () => void;
 	/** Called when the claim, once held, is lost to another holder. */
 	onLost?: () => void;
 }
@@ -815,8 +829,9 @@ export interface SessionStorage {
 	sessionClaimLost?(sessionId: string): boolean;
 	/**
 	 * The process that holds `sessionId`'s claim now, as its lease row names
-	 * it, or `undefined` when none does or it cannot be read. Only SQL storage
-	 * implements it: a launcher-named session that must stop says who holds it.
+	 * it (`expired` when the row's heartbeat has expired), or `undefined` when
+	 * none does or it cannot be read. Only SQL storage implements it: a
+	 * launcher-named session that must stop says who holds it.
 	 */
 	sessionClaimHolder?(sessionId: string): Promise<SessionClaimHolder | undefined>;
 	/**
