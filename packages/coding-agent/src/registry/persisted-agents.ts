@@ -142,6 +142,17 @@ export interface PersistedScanOptions {
 	live?: Map<string, LiveOwnedEntry>;
 	/** Observe refs already registered from a different root whose transcript is also present in this root. */
 	onCopiedRef?: (ref: AgentRef) => void;
+	/**
+	 * The header's session id the scanned file will hold, for a session the store does not hold a file for yet (a move
+	 * at open on SQL storage writes nothing until the session's first write): the scan reads it from the file otherwise.
+	 */
+	rootSessionId?: string;
+	/**
+	 * The Vibe children the scanned file's entries claim, for the same session (see {@link rootSessionId}). Called
+	 * at the scan's first classification of a transcript, not before the scan's own awaits, so an entry appended while
+	 * it waits is claimed too.
+	 */
+	vibeChildIds?: () => ReadonlySet<string>;
 }
 
 /**

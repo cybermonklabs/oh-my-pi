@@ -1,16 +1,25 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	pendingArtifactCopyInto,
+	SessionArtifactsPendingError,
+} from "@oh-my-pi/pi-coding-agent/session/artifact-copies";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { generateSession } from "./resume-tail-fixture";
 
 /** Usage carrying a billing frame (`aiuNano`), a recorded miss (`missing`), or neither (a legacy transcript). */
 function usage(totalTokens: number, aiuNano?: number, missing?: boolean): Usage {
@@ -46,6 +55,12 @@ function reply(opts: {
 	};
 }
 
+/** A reply billed `total` dollars. */
+function priced(total: number): AssistantMessage {
+	const message = reply({});
+	return { ...message, usage: { ...message.usage, cost: { ...message.usage.cost, total } } };
+}
+
 function credits(manager: SessionManager): { nano: number; unknownCalls: number } {
 	const stats = manager.getUsageStatistics();
 	return { nano: stats.aiuNano, unknownCalls: stats.aiuUnknownCalls };
@@ -60,7 +75,7 @@ async function writeSession(file: string, cwd: string, replies: AssistantMessage
 		{ type: "message", id: "e0", parentId: null, timestamp, message: user },
 		...replies.map((message, i) => ({ type: "message", id: `e${i + 1}`, parentId: `e${i}`, timestamp, message })),
 	];
-	await fs.mkdir(path.dirname(file), { recursive: true });
+	await fs.promises.mkdir(path.dirname(file), { recursive: true });
 	await Bun.write(file, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
 }
 
@@ -127,8 +142,10 @@ describe("session AI-credit accounting", () => {
 
 describe("resumed session AI credits", () => {
 	const sessions: AgentSession[] = [];
+	const owners: SessionManager[] = [];
 	afterEach(async () => {
 		await Promise.all(sessions.splice(0).map(session => session.dispose()));
+		await Promise.all(owners.splice(0).map(owner => owner.close()));
 	});
 
 	// A session switch restores the transcript's model, which needs a credential.
@@ -182,5 +199,158 @@ describe("resumed session AI credits", () => {
 		expect(await hydratedAiu(session)).toEqual({ nano: 12_000_000_000, unknownCalls: 0 });
 		expect(await session.switchSession(fileA)).toBe(true);
 		expect(await hydratedAiu(session)).toEqual({ nano: 3_000_000_000, unknownCalls: 1 });
+	});
+
+	/**
+	 * A resumed root billed 1.0 whose `Worker` cost 0.2, moved to a sibling at its first write because another manager
+	 * here holds its journal. The background copy of its artifacts into the sibling waits for `copied`.
+	 */
+	async function movedWhileCopying(name: string, copied: Promise<void>): Promise<AgentSession> {
+		const file = await writeRoot(name, [priced(1)], [priced(0.2)]);
+		const owner = await SessionManager.open(file);
+		owners.push(owner);
+		owner.appendMessage({ role: "user", content: "owner", timestamp: 2 });
+		await owner.flush();
+		const cp = fs.promises.cp.bind(fs.promises);
+		vi.spyOn(fs.promises, "cp").mockImplementation(async (source, destination, options) => {
+			if (path.basename(source.toString()) === name) await copied;
+			return cp(source, destination, options);
+		});
+		const session = await resume(file);
+		session.sessionManager.appendMessage({ role: "user", content: "resumed", timestamp: 3 });
+		await session.sessionManager.ensureOnDisk();
+		expect(session.sessionFile).not.toBe(file);
+		return session;
+	}
+
+	it("counts a moved session's persisted subagents once a copy held past the move wait lands, with no read after it", async () => {
+		const copied = Promise.withResolvers<void>();
+		const counted = Promise.withResolvers<void>();
+		let stop = (): void => {};
+		try {
+			const session = await movedWhileCopying("held-past-wait", copied.promise);
+			const warn = vi.spyOn(logger, "warn");
+			await session.hydratePersistedSubagents();
+			// The read gave up on the held copy, so the copy is opened only once that is seen.
+			const failures = warn.mock.calls
+				.filter(([message]) => message === "Persisted subagent cost hydration failed")
+				.map(([, context]) => (context as { error?: string } | undefined)?.error);
+			expect(failures).toContain(String(new SessionArtifactsPendingError(session.sessionFile!)));
+			expect(session.getSubagentTreeSpend().cost).toBe(0);
+			// `Worker` is registered before its history, which carries the spend, is read: wait for the count itself.
+			stop = AgentRegistry.global().onChange(() => {
+				if (Math.abs(session.getSubagentTreeSpend().cost - 0.2) < 1e-10) counted.resolve();
+			});
+			copied.resolve();
+			// Nothing reads the persisted subagents from here: only a scan the session starts when its copy lands can.
+			await counted.promise;
+			const own = path.join(session.sessionFile!.slice(0, -".jsonl".length), "Worker.jsonl");
+			expect(AgentRegistry.global().get("Worker")?.sessionFile).toBe(own);
+		} finally {
+			stop();
+			copied.resolve();
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("registers nothing from a scan that dispose overtakes", async () => {
+		const file = await writeRoot("dispose-overtakes", [priced(1)], [priced(0.2)]);
+		const session = await resume(file);
+		const stem = file.slice(0, -".jsonl".length);
+		const reached = Promise.withResolvers<void>();
+		const resumed = Promise.withResolvers<void>();
+		try {
+			// Hold the scan at its listing of the folder, which it reads just before it registers `Worker`.
+			const readdir = fs.promises.readdir.bind(fs.promises);
+			const listing = async (target: fs.PathLike, options: { withFileTypes: true }) => {
+				if (path.resolve(target.toString()) === stem) {
+					reached.resolve();
+					await resumed.promise;
+				}
+				return readdir(target, options);
+			};
+			vi.spyOn(fs.promises, "readdir").mockImplementation(listing as typeof fs.promises.readdir);
+			const scan = session.hydratePersistedSubagents();
+			await reached.promise;
+			// The held listing goes on only once dispose has begun.
+			const beginDispose = session.beginDispose.bind(session);
+			vi.spyOn(session, "beginDispose").mockImplementation(() => {
+				beginDispose();
+				resumed.resolve();
+			});
+			await session.dispose();
+			await scan;
+			const worker = path.join(stem, "Worker.jsonl");
+			expect(
+				AgentRegistry.global()
+					.list()
+					.filter(ref => ref.sessionFile === worker)
+					.map(ref => ref.id),
+			).toEqual([]);
+		} finally {
+			resumed.resolve();
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("leaves the main tree's count of a subagent session's parked children as it was once that session's copy lands", async () => {
+		const file = await writeRoot("parent", [priced(1)], [reply({})]);
+		const sessionsDir = path.join(tempDir.path(), "sessions");
+		// `Worker`'s own child, parked under `Worker`'s artifacts: the main tree counts it.
+		await writeSession(path.join(sessionsDir, "parent", "Worker", "Grand.jsonl"), tempDir.path(), [priced(0.2)]);
+		const main = await resume(file);
+		try {
+			await main.hydratePersistedSubagents();
+			expect(main.getSubagentTreeSpend().cost).toBeCloseTo(0.2, 10);
+			const model = getBundledModel("github-copilot", "claude-sonnet-4.5");
+			if (!model) throw new Error("Expected a bundled Copilot Claude model");
+			const worker = new AgentSession({
+				agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: await SessionManager.open(path.join(sessionsDir, "parent", "Worker.jsonl")),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: new ModelRegistry(authStorage),
+				evalToolSession: {
+					cwd: tempDir.path(),
+					taskDepth: 1,
+					getRootSessionId: () => main.sessionManager.getSessionId(),
+				} as unknown as ToolSession,
+			});
+			sessions.push(worker);
+			const scans = vi.spyOn(persistedAgents, "registerPersistedSubagents");
+			// A fork of the subagent session at its reply copies its artifacts, `Grand` among them, into the fork's.
+			expect(await worker.fork("e1")).toBe(true);
+			await pendingArtifactCopyInto(worker.sessionFile!);
+			// A landing scan starts after the copy and any scan already running, which this session has none of, with no
+			// I/O in between: one macrotask later it has started if it ever will.
+			await setImmediate();
+			const landing = scans.mock.calls.flatMap(([, root], call) =>
+				root === worker.sessionFile ? [scans.mock.results[call]!.value as Promise<void>] : [],
+			);
+			await Promise.all(landing);
+			expect({ landingScans: landing.length, mainTree: main.getSubagentTreeSpend().cost }).toEqual({
+				landingScans: 0,
+				mainTree: 0.2,
+			});
+		} finally {
+			vi.restoreAllMocks();
+			AgentRegistry.global().unregister("Grand");
+		}
+	});
+
+	it("scans a root a read skipped, for want of its older entries, at a later read", async () => {
+		// Read from its newest compaction on: the entries before the cut stay in the file until something loads them.
+		const dir = path.join(tempDir.path(), "partial");
+		const generated = await generateSession(dir, 1.25 * 1024 * 1024, { lastBefore: 300 * 1024 });
+		await writeSession(path.join(generated.file.slice(0, -".jsonl".length), "Worker.jsonl"), dir, [priced(0.2)]);
+		const session = await resume(generated.file);
+		expect(session.sessionManager.isHistoryLoaded()).toBe(false);
+		// With its file gone from the store, the older entries a scan of it would read are nowhere the scan may read.
+		const away = `${generated.file}.away`;
+		fs.renameSync(generated.file, away);
+		await session.hydratePersistedSubagents();
+		expect(session.getSubagentTreeSpend().cost).toBe(0);
+		fs.renameSync(away, generated.file);
+		await session.hydratePersistedSubagents();
+		expect(session.getSubagentTreeSpend().cost).toBeCloseTo(0.2, 10);
 	});
 });

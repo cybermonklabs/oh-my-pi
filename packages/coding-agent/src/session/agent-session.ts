@@ -403,6 +403,7 @@ import {
 } from "../utils/title-card";
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
+import { persistedVibeChildIds } from "../vibe/lifecycle";
 import type { VibeModeState } from "../vibe/state";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
@@ -459,6 +460,7 @@ import type {
 } from "./agent-session-types";
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { AppendOnlyResponses } from "./append-only-responses";
+import { pendingArtifactCopyInto } from "./artifact-copies";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice } from "./attachment-source-notice";
@@ -4804,7 +4806,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(
 			this.sessionManager.onPersistenceNotice(notice => {
 				const from = this.sessionManager.movedOffSessionId(notice);
-				if (from) this.#followSessionCopy(from);
+				if (!from) return;
+				this.#followSessionCopy(from);
+				this.#hydrateWhenCopyLands();
 			}),
 		);
 		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed. The gate is
@@ -22616,7 +22620,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						copyArtifacts: options.copyArtifacts,
 						subagentTree,
 					});
-					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
+					if (options.copyArtifacts) {
+						this.#carrySubagentTree(previousSessionId);
+						this.#hydrateWhenCopyLands();
+					}
 				}
 				await this.#secrets.load(this.sessionManager.readReducer(secretIdsReducer));
 				this.#recordActivation();
@@ -23468,8 +23475,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * subagents count while the observers attached by {@link attachSubagentObservers} track them.
 	 */
 	getSubagentTreeSpend(): AgentTreeSpend {
-		const tools = this.#evalToolSession;
-		const isMain = (tools?.taskDepth ?? 0) === 0 && tools?.getRootSessionId?.() === undefined;
+		const isMain = this.#isMainSession();
 		return sumSubagentTreeCost({
 			refs: AgentRegistry.global().list(),
 			observers: this.#subagentObservers,
@@ -23477,6 +23483,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rootSessionId: isMain ? this.sessionManager.getSessionId() : undefined,
 			sessionCosts: this.#subagentSpend,
 		});
+	}
+
+	#isMainSession(): boolean {
+		const tools = this.#evalToolSession;
+		return (tools?.taskDepth ?? 0) === 0 && tools?.getRootSessionId?.() === undefined;
 	}
 
 	/**
@@ -23502,7 +23513,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * history) as parked registry refs, so a resumed tree's spend counts before anything opens the Agent
 	 * Hub. Scans once per stay on a root: switching away and back scans again (another root's scan may have
 	 * re-targeted shared ids), and a scan cut short by the switch, or one that failed (a moved session whose
-	 * artifacts are still being copied in), is not kept as done, so the next call scans again. Never rejects.
+	 * artifacts are still being copied in), is not kept as done, so the next call scans again. A file the store does
+	 * not hold yet (a move at open on SQL storage writes nothing until the session's first write) is scanned with
+	 * what a scan would read from it, the session's id and the Vibe children its entries claim, taken from memory;
+	 * until the session holds every entry it is not scanned, and not kept as done, since reading the older entries
+	 * would read the file another writer holds. After dispose a scan registers nothing. Never rejects.
 	 */
 	hydratePersistedSubagents(): Promise<void> {
 		const root = this.sessionFile;
@@ -23513,11 +23528,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const promise: Promise<void> = this.sessionManager
 			.isSessionOnDisk()
 			.then(async onDisk => {
-				if (!onDisk || this.sessionFile !== root) return;
+				if (this.sessionFile !== root || (!onDisk && !this.sessionManager.isHistoryLoaded())) return;
 				scanned = true;
 				await registerPersistedSubagents(AgentRegistry.global(), root, {
-					shouldContinue: () => this.sessionFile === root,
+					shouldContinue: () => !this.isDisposed && this.sessionFile === root,
 					storage: this.sessionManager.getStorage(),
+					...(onDisk
+						? {}
+						: {
+								rootSessionId: this.sessionManager.getSessionId(),
+								vibeChildIds: () => persistedVibeChildIds(this.sessionManager.getEntriesView()),
+							}),
 				});
 			})
 			.catch(error => {
@@ -23525,13 +23546,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("Persisted subagent cost hydration failed", { rootSessionFile: root, error: String(error) });
 			})
 			.then(() => {
-				// A file not yet on disk, a failed scan, or one the switch cut short is scanned again by a later call.
 				if ((!scanned || failed || this.sessionFile !== root) && this.#subagentHydration?.promise === promise) {
 					this.#subagentHydration = undefined;
 				}
 			});
 		this.#subagentHydration = { root, promise };
 		return promise;
+	}
+
+	/**
+	 * Once the artifact copy a move or branch started into this main session's file lands, scan that file again in
+	 * the background: a scan that gave up on the copy keeps nothing, no reader is sure to come after the landing, and
+	 * the scan's registry events bring the status line up to date. A subagent session's scan would name it, not the
+	 * main session, as the root of the children it registers, which drops them from the main session's tree.
+	 */
+	#hydrateWhenCopyLands(): void {
+		const root = this.sessionFile;
+		const copied = root && this.#isMainSession() ? pendingArtifactCopyInto(root) : undefined;
+		if (!copied) return;
+		void copied.then(async () => {
+			await this.#subagentHydration?.promise;
+			if (!this.isDisposed && this.sessionFile === root) await this.hydratePersistedSubagents();
+		});
 	}
 
 	#goalUsage(): GoalTokenUsage {

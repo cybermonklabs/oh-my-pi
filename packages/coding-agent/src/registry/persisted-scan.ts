@@ -609,13 +609,17 @@ export async function scanPersistedSubagents(
 	// A copy still running past the wait throws, so the caller's roster stays retryable instead of caching a part.
 	if (!(await awaitSessionArtifactsCopied(sessionFile, shouldContinue))) return;
 	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
-	let vibeOwnedIds: Promise<Set<string>> | undefined;
-	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
+	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined;
+	const vibeOwned = () =>
+		(vibeOwnedIds ??= options.vibeChildIds
+			? Promise.resolve(options.vibeChildIds())
+			: readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	// A subagent's own transcript names that subagent's session in its header, which is no main session's.
 	const scanner = options.rootParentId === undefined ? undefined : registry.get(options.rootParentId);
-	let rootSessionId: Promise<string | undefined> | undefined;
+	let rootSessionId: Promise<string | undefined> | undefined =
+		options.rootSessionId === undefined ? undefined : Promise.resolve(options.rootSessionId);
 	const readRootSessionId = () =>
 		(rootSessionId ??=
 			options.rootParentId !== undefined && scanner?.kind !== "main"
