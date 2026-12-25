@@ -9,7 +9,7 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
-import { AgentBusyError, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, eventOrderOf, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model, ServiceTierByFamily, Usage } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -1374,6 +1374,11 @@ interface SubagentRunMonitor {
 	hasUsage(): boolean;
 	yieldCalled(): boolean;
 	/**
+	 * How many yields this monitor has recorded as the result, ever: a later reset of {@link yieldCalled} (an async
+	 * result that supersedes the yield) does not take one back.
+	 */
+	yieldsRecorded(): number;
+	/**
 	 * Latch or clear the reminder ladder's forced final `yield`. While set, the
 	 * next accepted `yield` is terminal even when it carries incremental
 	 * section labels, so a model pinned to `yield` by `toolChoice` cannot
@@ -1439,6 +1444,11 @@ interface SubagentRunMonitor {
 	 * further work started. Source for `yield`'s data-less finalize.
 	 */
 	lastReportTurnText(): string | undefined;
+	/**
+	 * How many report turns this monitor has seen end their reply with `stop`, ever: answers a message-result run
+	 * delivers ({@link lastReportTurnText}). Later work that clears the report text does not take one back.
+	 */
+	answersGiven(): number;
 	/** Whether any assistant message ended while this monitor was attached. */
 	sawAssistantMessage(): boolean;
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
@@ -1550,6 +1560,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// following the last such call qualifies. A text-less yield turn may still
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
+	// Answers given, ever: report turns whose reply ended with `stop`. Only grows.
+	let answersGiven = 0;
+	// Yields recorded as the result, ever. Only grows.
+	let yieldsRecorded = 0;
 	let sawAssistantMessage = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 	/**
@@ -1911,6 +1925,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			yieldCallPending = false;
 			if (yieldCalled) {
 				yieldInvalidatedByAsync = false;
+				yieldsRecorded++;
 				yieldAcceptedAt = Date.now();
 				// Submitted: the remaining work is finalization (or waiting on owned
 				// async jobs), so stop showing the last stale self-estimate.
@@ -2213,6 +2228,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 
 			case "message_update": {
 				if (event.message?.role !== "assistant") break;
+				// A reply from outside the task's runs is no output of the task.
+				if (eventOrderOf(event)?.external === true) break;
 				const assistantEvent = (
 					event as AgentEvent & {
 						assistantMessageEvent?: { type?: string; delta?: string };
@@ -2236,7 +2253,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			case "message_end": {
 				// Extract text from assistant and toolResult messages (not user prompts)
 				const role = event.message?.role;
-				if (role === "assistant") {
+				// A reply from outside the task's runs is no answer, report, request or output of the task.
+				if (role === "assistant" && eventOrderOf(event)?.external !== true) {
 					assistantStreaming = false;
 					sawAssistantMessage = true;
 					progress.requests += 1;
@@ -2270,9 +2288,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						// text after the last one is a report; without such text, prior
 						// prose predates that work and is invalidated.
 						const text = turnText.join("\n");
-						if (startedMoreWork) lastReportTurnText = undefined;
-						else if (text.trim()) lastReportTurnText = text;
-						else if (completedServerWork) lastReportTurnText = undefined;
+						if (startedMoreWork || (!text.trim() && completedServerWork)) {
+							lastReportTurnText = undefined;
+						} else if (text.trim()) {
+							lastReportTurnText = text;
+							if (isRecord(event.message) && event.message.stopReason === "stop") answersGiven++;
+						}
 					}
 					// A yield awaiting validation suppresses the budget check for
 					// its own turn (#5006). Defer it rather than drop it: every
@@ -2434,7 +2455,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// cancelled/aborted children can surface "last activity" instead of
 		// "(no output)".
 		try {
-			const lastContent = session.getLastAssistantMessage()?.content;
+			const lastContent = session.getLastAssistantMessage({ runsOnly: true })?.content;
 			if (Array.isArray(lastContent)) {
 				const text = lastContent
 					.map(block => (block.type === "text" && typeof block.text === "string" ? block.text : ""))
@@ -2455,6 +2476,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		accumulatedUsage,
 		hasUsage: () => hasUsage,
 		yieldCalled: () => yieldCalled,
+		yieldsRecorded: () => yieldsRecorded,
 		markFinalYieldForced: (forced: boolean) => {
 			finalYieldForced = forced;
 		},
@@ -2538,6 +2560,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		captureSalvage,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: () => lastReportTurnText,
+		answersGiven: () => answersGiven,
 		sawAssistantMessage: () => sawAssistantMessage,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
@@ -2699,6 +2722,33 @@ async function driveSessionToResult(
 
 	// A run whose route hook let no request go out leaves its stop here; one recorded before this drive is not its.
 	const routeStopAtStart = session.lastRouteStop;
+	// So does a retry this drive's task could not run past; one left before this drive is not its. Until this drive
+	// delivered (a yield, or a message-result answer, given during it), it is the task's outcome while it comes after the
+	// newest reply that arrived (the session orders them); once it delivered, a later failure does not take the result
+	// back. Delivery is latched for the drive: a later reset of the yield or the report text does not undo it.
+	const retryFailureAtStart = session.unresolvedRetryFailure;
+	const deliveriesAtStart = structured ? monitor.yieldsRecorded() : monitor.answersGiven();
+	const driveDelivered = () => (structured ? monitor.yieldsRecorded() : monitor.answersGiven()) > deliveriesAtStart;
+	const taskRetryFailure = () => {
+		const failure = session.unresolvedRetryFailure;
+		return failure !== retryFailureAtStart ? failure : undefined;
+	};
+	const outrankingRetryFailure = () => {
+		if (driveDelivered()) return undefined;
+		const failure = taskRetryFailure();
+		return failure && session.retryFailureOutranks(failure) ? failure : undefined;
+	};
+	// The transcript's last reply, unless the newest reply that arrived is part of a kept failure from after this drive
+	// delivered (that failure's own reply, or the reply its retry's own run ended with before sending anything; the
+	// session's record of it, which a transcript rebuild does not replace): such a reply is not the task's, and decides
+	// no reminder, barrier or result. Every reader of the task's last reply reads it through this.
+	const lastTaskReply = () => {
+		// The task's runs' reply: one from outside them (an external event's) is never its outcome.
+		const last = session.getLastAssistantMessage({ runsOnly: true });
+		if (!last || !driveDelivered()) return last;
+		const failure = taskRetryFailure();
+		return failure && session.isNewestReplyOf(failure) ? undefined : last;
+	};
 
 	try {
 		try {
@@ -2748,11 +2798,12 @@ async function driveSessionToResult(
 					if (monitor.yieldCalled() || abortSignal.aborted) break;
 				}
 				// Skip reminders when the model returned a terminal error (e.g.
-				// rate-limit cap hit, auth failure). Re-prompting would just
-				// hit the same wall, multiplying the failure noise without
-				// any chance of producing a yield.
-				const lastBeforeReminder = session.getLastAssistantMessage();
-				if (lastBeforeReminder?.stopReason === "error") break;
+				// rate-limit cap hit, auth failure), or when this task's retry of
+				// an error could not run. Re-prompting would just hit the same
+				// wall, multiplying the failure noise without any chance of
+				// producing a yield.
+				const lastBeforeReminder = lastTaskReply();
+				if (lastBeforeReminder?.stopReason === "error" || outrankingRetryFailure()) break;
 				// A turn waiting on owner work is a scheduling pause. The outer
 				// barrier settles that work before a reminder counts against it.
 				if (!budgetStop && session.hasPendingAsyncWork()) break;
@@ -2835,7 +2886,8 @@ async function driveSessionToResult(
 				if (
 					!monitor.yieldCalled() &&
 					(monitor.budgetStopRequested() ||
-						session.getLastAssistantMessage()?.stopReason === "error" ||
+						lastTaskReply()?.stopReason === "error" ||
+						outrankingRetryFailure() ||
 						!session.hasPendingAsyncWork())
 				)
 					break;
@@ -2885,9 +2937,17 @@ async function driveSessionToResult(
 			await awaitAbortable(session.waitForIdle());
 		}
 
-		const lastAssistant = session.getLastAssistantMessage();
-		if (lastAssistant) {
-			if (lastAssistant.stopReason === "aborted") {
+		// A retry that could not run (no route took it, its run could not start, its continuation was skipped) took the
+		// task's failed request out of the transcript. Until this drive delivered, while that kept failure comes after the
+		// newest reply that arrived, it is the outcome in both result modes, whatever the transcript's last reply is (an
+		// earlier task's answer, an older abort or tool call): that reply decides nothing.
+		const retryFailure = outrankingRetryFailure();
+		// Once the drive delivered, a later kept failure is not the outcome, nor is the reply its retry's own run ended with
+		// before sending anything (part of that failure): the delivered result stands.
+		const taskReply = lastTaskReply();
+		const outcomeReply = retryFailure ? undefined : taskReply;
+		if (outcomeReply) {
+			if (outcomeReply.stopReason === "aborted") {
 				if (!monitor.yieldCalled() || monitor.runtimeLimitExceeded()) {
 					aborted = monitor.isAbortedRun();
 					if (aborted) {
@@ -2898,20 +2958,21 @@ async function driveSessionToResult(
 						// over the misleading "Cancelled by caller".
 						abortReasonText ??= monitor.hasExplicitAbortReason()
 							? monitor.resolveAbortReasonText()
-							: lastAssistant.errorMessage?.trim() || monitor.resolveAbortReasonText();
+							: outcomeReply.errorMessage?.trim() || monitor.resolveAbortReasonText();
 					}
 					exitCode = 1;
 				}
-			} else if (lastAssistant.stopReason === "error") {
+			} else if (outcomeReply.stopReason === "error") {
 				exitCode = 1;
-				error ??= attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant);
+				error ??= attributeSubagentError(errorDisplayText(outcomeReply), outcomeReply);
 			}
 		}
 
 		// A budget-stopped run that still produced no result (no yield, or no
 		// clean final message) is a budget abort: surface the precise reason
-		// instead of a generic missing-result failure.
-		const delivered = structured ? monitor.yieldCalled() : lastAssistant?.stopReason === "stop";
+		// instead of a generic missing-result failure. A message-result drive
+		// that gave its answer during the drive delivered, whatever came after.
+		const delivered = structured ? monitor.yieldCalled() : driveDelivered() || outcomeReply?.stopReason === "stop";
 		if (!delivered && monitor.budgetStopRequested() && !aborted) {
 			aborted = true;
 			abortReasonText ??= monitor.resolveAbortReasonText();
@@ -2924,6 +2985,14 @@ async function driveSessionToResult(
 		if (!delivered && refusal && !aborted) {
 			exitCode = 1;
 			error ??= refusal.message;
+		}
+
+		// The kept failure, with why its retry could not run (a route stop, a usage refusal, a walk that found no route,
+		// how the retry's own run ended before it sent anything).
+		if (retryFailure && !aborted) {
+			exitCode = 1;
+			const attributed = attributeSubagentError(errorDisplayText(retryFailure.error), retryFailure.error);
+			error ??= retryFailure.reason ? `${attributed}\n${retryFailure.reason}` : attributed;
 		}
 
 		// No route could serve the run (every route cooling past the wait bound, or none that holds the context):
@@ -3656,7 +3725,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			AgentRegistry.global().markRunEnded(id, session);
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
-			const lastAssistant = session.getLastAssistantMessage();
+			const lastAssistant = session.getLastAssistantMessage({ runsOnly: true });
 			const yielded = turnMonitor.yieldCalled();
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = turnMonitor.abortKind() === "budget";

@@ -28,6 +28,7 @@ import {
 	type AgentContext,
 	type AgentContinueOptions,
 	type AgentEvent,
+	type AgentEventOrder,
 	type AgentMessage,
 	type AgentModelCall,
 	type AgentPreModelCallResult,
@@ -46,7 +47,9 @@ import {
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
 	currentToolExecution,
+	eventOrderOf,
 	type InputMessageReplacements,
+	isLaterEventOrder,
 	onToolExecutionEnd,
 	type PreparedInputContext,
 	type PreparedInputThinking,
@@ -59,6 +62,7 @@ import {
 	type ToolChoiceDirective,
 	type ToolExecution,
 	unpairedToolCallTail,
+	withEventOrder,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	type CompactionPreparation,
@@ -664,10 +668,13 @@ import {
 } from "./turn-persistence";
 import {
 	MODEL_FALLBACK_NOTICE_TYPE,
+	type RequestBodyReadTimeoutRecovery,
 	type RetryFallbackStateSnapshot,
+	type RetryPark,
 	type RouteHolds,
 	TurnRecovery,
 	type TurnRecoveryHost,
+	type UnresolvedRetryFailure,
 } from "./turn-recovery";
 import { YieldQueue } from "./yield-queue";
 
@@ -675,7 +682,7 @@ export * from "./agent-session-events";
 export * from "./agent-session-types";
 export { ModelCooldownError } from "./model-router";
 export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
-export type { RouteHolds } from "./turn-recovery";
+export type { RouteHolds, UnresolvedRetryFailure } from "./turn-recovery";
 
 const SESSION_STOP_CONTINUATION_CAP = 8;
 /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
@@ -1046,6 +1053,71 @@ type AgentRunStopState = {
 	ownContinuationSequence?: number;
 };
 
+/** The steps of a run end's routine ({@link AgentSession} `#routeEndedFailure`), in order. */
+const ROUTE_STEPS = [
+	"usage",
+	"next-route",
+	"goal",
+	"unexpected-stop",
+	"reasonless-abort",
+	"aborted",
+	"body-read-timeout",
+	"fireworks",
+	"retryable",
+	"decided-elsewhere",
+	"terminal",
+] as const;
+type RouteStep = (typeof ROUTE_STEPS)[number];
+
+/** The branch of the `retryable` step whose policy a decision parked in. */
+type RetryableBranch = "retryable" | "committed-text-rate-limit" | "hard-error";
+
+/**
+ * Where a run end's routine goes on: a step and, for a resume, the checkpoint inside it, the policy call the decision
+ * parked at with the state that call saved. A resume re-enters there, never at the step's start.
+ */
+type RouteCursor = {
+	readonly step: RouteStep;
+	readonly checkpoint?: { readonly branch?: RetryableBranch; readonly replayUnsafe?: boolean };
+};
+
+/**
+ * How a retry policy the routine called went: retried, parked, cancelled (its end decides nothing), decided elsewhere
+ * (a newer run's evidence or another decider's attempt answers for the failure), declined.
+ */
+type RoutePolicyResult = "retried" | "parked" | "cancelled" | "decided-elsewhere" | "declined";
+
+/** How a step of the routine ended: on to the next step, done (the end is published), or parked. */
+type RouteStepResult = "next" | "done" | "parked";
+
+/** A failure's decision parks at most this often; then it is decided without waiting on a newer live run. */
+const MAX_FAILURE_PARKS = 3;
+
+/**
+ * What the routine of a run's end reads and writes ({@link AgentSession} `#routeEndedFailure`): the run's last reply and
+ * where it stands, the end token that decides for it (a resume's once it resumes), the end it publishes, and what its
+ * steps found so far.
+ */
+type FailureRoute = {
+	readonly msg: AssistantMessage;
+	readonly order: AgentEventOrder;
+	end: number | undefined;
+	readonly stopState: AgentRunStopState;
+	readonly deferredEnd: DeferredAgentEnd;
+	readonly ttsrAbortPendingAtAgentEnd: boolean;
+	readonly emptyOutputRecovery: "continue" | "terminal" | undefined;
+	readonly activeGoal: boolean;
+	readonly log: (route: string, extra?: Record<string, unknown>) => void;
+	checkedCompaction: boolean;
+	compactionResult: typeof COMPACTION_CHECK_NONE;
+	resolvedInterruptedToolTurn: "reasonless-abort" | "stream-stall" | undefined;
+	requestBodyTimeoutTerminal: boolean;
+	/** The end went out as continuing: a resume publishes it again only as a stop. */
+	published: boolean;
+	/** How often the failure's decision parked. */
+	parks: number;
+};
+
 /** How a settle describes what happens next; see {@link AgentSession} `#settleAgentEnd`. */
 type AgentEndSettleOptions = { willContinue?: boolean; awaitingAsyncWork?: boolean };
 
@@ -1151,6 +1223,19 @@ type ScheduledAgentContinueOptions = {
 	hasQueuedInput?: () => boolean;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
 	onError?: (error: unknown) => void;
+	/** The continuation's claim ran to its end: with `onSkip` and `onError`, exactly one of the three is called. */
+	onCompleted?: () => void;
+	/**
+	 * The scheduler's own claim boundary for follow-up work it carries ({@link TurnRecovery.holdEnd}'s receipt, a TTSR
+	 * child's): checked with nothing awaited before the claim; false claims nothing, as a skip.
+	 */
+	mayClaim?: () => boolean;
+	/**
+	 * Called with the ordinal of the run that serves this continuation as that run claims the agent
+	 * ({@link AgentContinueOptions.onRunClaimed}): its own run's, or, coalesced onto a continuation already scheduled,
+	 * that one's.
+	 */
+	onRunClaimed?: (runOrdinal: number) => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
 	/**
@@ -1166,6 +1251,8 @@ type ScheduledAgentContinueRequest = {
 	options: ScheduledAgentContinueOptions;
 	stopState: AgentRunStopState;
 	generation: number;
+	/** The follow-up work receipt its scheduled task carries ({@link TurnRecovery.registerSuccessor}), if any. */
+	receipt?: number;
 };
 
 type AgentContinueOutcome =
@@ -1282,10 +1369,15 @@ type TurnObservation = {
 	turnError: unknown;
 };
 
+/** The run a scheduled continuation claims the agent with, and who waits to learn its ordinal. */
+type ContinueRunClaim = { ordinal: number | undefined; watchers: Array<(runOrdinal: number) => void> };
+
 type ActiveAgentContinue = {
 	schedulerToken: number;
 	turnEnded: boolean;
 	source: string;
+	/** The run this continuation claims the agent with ({@link ScheduledAgentContinueOptions.onRunClaimed}). */
+	runClaim: ContinueRunClaim;
 	coalescedSources: Map<string, (() => boolean) | undefined>;
 	promise: Promise<AgentContinueOutcome>;
 };
@@ -3788,6 +3880,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
+			trackRecoveryTask: task => this.#trackPostPromptTask(task),
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
@@ -4217,7 +4310,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
-			schedulePostPromptTask: (task, options) => this.#schedulePostPromptTask(task, options),
+			// The interruption's own record makes its work follow-up work of the interrupted run's end ({@link TtsrCoordinator.bindToEnd}).
+			schedulePostPromptTask: (task, options) =>
+				this.#recovery.outsideEnds(() => this.#schedulePostPromptTask(task, options)),
+			holdEnd: (token, work) => this.#recovery.holdEnd(token, work),
+			isSuccessorCancelled: receipt => this.#recovery.isSuccessorCancelled(receipt),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			promptGeneration: () => this.#promptGeneration,
 			ruleJudge: () => this.ruleJudge(),
@@ -4773,6 +4870,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Always subscribe to agent events for internal handling
 		// (session persistence, hooks, auto-compaction, retry logic)
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
+		// Every exit of every run reaches the retry ownership; never detached (a report after disposal is harmless).
+		this.agent.setRunObserver(this.#recovery.runObserver);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
 		this.addDisposer(this.sessionManager.onPersistenceError(() => this.#queuePersistenceFailureMessage()));
@@ -5482,6 +5581,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The stop the session's last blocked run ended with: its route hook let no request go out. */
 	get lastRouteStop(): AgentRouteStop | undefined {
 		return this.#lastRouteStop;
+	}
+
+	/**
+	 * The provider error the newest retry started from, while no reply to a newer request has produced output, with the
+	 * route refusal that ended that retry when no route could take it. The retry took the error out of the replay
+	 * transcript, so when the retry could not run (no route took it, its run could not start, its continuation was
+	 * skipped) the transcript holds no final reply and this is the outcome ({@link retryFailureOutranks}). A new task
+	 * leaves it: compare it with its value when the task started to read only the task's own.
+	 */
+	get unresolvedRetryFailure(): UnresolvedRetryFailure | undefined {
+		return this.#recovery.unresolvedRetryFailure;
+	}
+
+	/**
+	 * Whether the newest assistant reply whose message_end arrived is part of `failure` ({@link unresolvedRetryFailure}):
+	 * its own reply, or the reply its retry's own run ended with before sending anything. The session's record of that
+	 * reply, not the transcript object: a transcript rebuild copies a failed reply, and the copy is still this reply.
+	 */
+	isNewestReplyOf(failure: UnresolvedRetryFailure): boolean {
+		const last = this.#lastReply?.message;
+		return last !== undefined && (last === failure.error || last === failure.retryRunEnd);
+	}
+
+	/**
+	 * Whether `failure` ({@link unresolvedRetryFailure}) comes after the newest assistant reply whose message_end arrived,
+	 * so it, not the transcript's last reply, is the outcome: that reply is the failure itself or the reply its retry's
+	 * own run ended with before sending anything, or it stands before the failure among the agent's runs and requests
+	 * ({@link eventOrderOf}). Whatever its stop reason and wherever the transcript holds it: an earlier task's answer, an
+	 * older abort or tool call, a rebuilt copy.
+	 */
+	retryFailureOutranks(failure: UnresolvedRetryFailure): boolean {
+		const last = this.#lastReply;
+		if (!last || this.isNewestReplyOf(failure)) return true;
+		return isLaterEventOrder(failure.order, last.order);
 	}
 
 	/**
@@ -6367,8 +6500,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	// Track last assistant message for auto-compaction check
-	#lastAssistantMessage: AssistantMessage | undefined = undefined;
+	/**
+	 * The run's last assistant reply, with where it stands among the agent's runs and requests ({@link eventOrderOf}),
+	 * for its `agent_end` maintenance, which takes it as the end arrives.
+	 */
+	#lastAssistantReply: { message: AssistantMessage; order: AgentEventOrder } | undefined = undefined;
+	/**
+	 * The newest assistant reply whose message_end arrived, in any run, with where it stands ({@link eventOrderOf}):
+	 * what a kept retry failure is ordered against ({@link retryFailureOutranks}).
+	 */
+	#lastReply: { message: AssistantMessage; order: AgentEventOrder } | undefined;
+	/** Assistant replies from outside the agent's runs (an external event's): no run's answer, no evidence. */
+	readonly #externalReplies = new WeakSet<AgentMessage>();
 	/**
 	 * Tool calls emitted by assistant turns of the current agent run. A mid-turn
 	 * transcript rebuild keeps only these unpaired calls live; calls left unpaired
@@ -6426,7 +6569,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (this.#drainedAsideRun && !this.agent.state.isStreaming) this.#clearDrainedAsideRun(this.#drainedAsideRun);
 		}
-		const processing = this.#dispatchAgentEvent(event);
+		// Each event is handled outside the end routine whose follow-up work started the run: a handler's own follow-up
+		// work belongs to no end, and an `agent_end` opens its own.
+		const processing = this.#recovery.outsideEnds(() => this.#dispatchAgentEvent(event));
 		this.#inFlightEventHandlers.add(processing);
 		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
 		return processing;
@@ -6504,51 +6649,98 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if ((event.type === "message_start" || event.type === "message_end") && isAdvisorCard(event.message)) {
 				this.#advisors.trackCardEvent(processing);
 			}
+			// A reply that answered the open retry took that retry as its message_end arrived (`noteReplyEnd` below), and
+			// its handling publishes the retry's end. Whatever ends that handling (a newer prompt, a throw), it is published.
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				const reply = event.message;
+				return processing.finally(() =>
+					this.#recovery
+						.publishAnsweredRetry(reply)
+						.catch(error =>
+							logger.error("Publishing the end of an answered retry threw", { error: toError(error).message }),
+						),
+				);
+			}
 			return processing;
 		}
 		const generation = this.#activeAgentPromptGeneration;
 		const promptSequence = this.#promptSequence;
 		// The core appends a newer run's messages to this array while this run's maintenance can still be running.
-		const endSnapshot = { messages: [...this.agent.state.messages], turnId: Math.max(0, this.#turnIndex - 1) };
+		const endSnapshot: {
+			messages: AgentMessage[];
+			turnId: number;
+			ttsrInterrupted?: boolean;
+			runEnd?: boolean;
+		} = {
+			messages: [...this.agent.state.messages],
+			turnId: Math.max(0, this.#turnIndex - 1),
+		};
 		const stopState = this.#agentRunStopState;
+		// The run's end begins here, before the first await: its routine decides for the run under this token, and a
+		// TTSR interruption of the run waits as follow-up work of this end (this end is then the interrupted run's).
+		const endOrder = eventOrderOf(event);
+		const endToken = this.#recovery.beginRunEnd(endOrder);
+		endSnapshot.runEnd = endOrder !== undefined && !endOrder.external;
+		endSnapshot.ttsrInterrupted = this.#ttsr.bindToEnd(endToken, endSnapshot.runEnd ? endOrder?.run : undefined);
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#trackPostPromptTask(promise);
 		this.#inFlightAgentEndMaintenance.add(promise);
+		let maintenanceFailure: { error: unknown } | undefined;
 		try {
-			// Maintenance starts now, not behind the revocation ack: it classifies this run's end
-			// against live abort state, and a deferred start lets `abort()` settle first, so a
-			// deliberate empty abort reads as a reasonless one and is auto-retried.
-			await Promise.all([this.#processAgentEvent(event, endSnapshot), computerControlRevocation]);
-		} catch (error) {
-			// Post-turn maintenance (compaction, pruning rewrites, hooks) threw before
-			// publishing the settle. Without it the run never reports idle and every
-			// surface keeps showing a working turn that will never finish.
-			const message = toError(error).message;
-			logger.error("agent_end maintenance failed", { error: message });
-			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
-			if (!this.#settledAgentEnds.has(event)) {
-				// A superseded end keeps its own copy; the live array may hold the newer run's messages.
-				const messages = this.#ownsLiveHistory(stopState, promptSequence)
-					? [...this.agent.state.messages]
-					: endSnapshot.messages;
-				if (!this.#sessionStopPasses.has(event)) {
-					const lastAssistantMessage = event.messages.findLast(
-						(message): message is AssistantMessage => message.role === "assistant",
-					);
-					await this.#settleStoppedAgentEnd(
-						stopState,
-						{ event, messages, lastAssistantMessage, generation, promptSequence, turnId: endSnapshot.turnId },
-						"maintenance-failed",
-					);
-				} else {
-					await this.#settleAgentEnd(event, messages);
+			await this.#recovery.withinEnd(endToken, async () => {
+				try {
+					// Maintenance starts now, not behind the revocation ack: it classifies this run's end
+					// against live abort state, and a deferred start lets `abort()` settle first, so a
+					// deliberate empty abort reads as a reasonless one and is auto-retried.
+					await Promise.all([this.#processAgentEvent(event, endSnapshot), computerControlRevocation]);
+				} catch (error) {
+					maintenanceFailure = { error };
+					// Post-turn maintenance (compaction, pruning rewrites, hooks) threw before
+					// publishing the settle. Without it the run never reports idle and every
+					// surface keeps showing a working turn that will never finish.
+					const message = toError(error).message;
+					logger.error("agent_end maintenance failed", { error: message });
+					this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
+					if (!this.#settledAgentEnds.has(event)) {
+						// A superseded end keeps its own copy; the live array may hold the newer run's messages.
+						const messages = this.#ownsLiveHistory(stopState, promptSequence)
+							? [...this.agent.state.messages]
+							: endSnapshot.messages;
+						if (!this.#sessionStopPasses.has(event)) {
+							const lastAssistantMessage = event.messages.findLast(
+								(message): message is AssistantMessage => message.role === "assistant",
+							);
+							await this.#settleStoppedAgentEnd(
+								stopState,
+								{
+									event,
+									messages,
+									lastAssistantMessage,
+									generation,
+									promptSequence,
+									turnId: endSnapshot.turnId,
+								},
+								"maintenance-failed",
+							);
+						} else {
+							await this.#settleAgentEnd(event, messages);
+						}
+					}
 				}
-			}
+			});
 		} finally {
-			this.#inFlightAgentEndMaintenance.delete(promise);
-			resolve();
-			// This turn's end is published: an end it held open settles if nothing else owes it.
-			this.#settleCancelledContinuation();
+			try {
+				// The end is over, failed or not, before its promise resolves: an attempt it still owns goes to the
+				// follow-up work it registered or closes, and a failure it parked may resume.
+				await this.#recovery.endRunEnd(endToken, maintenanceFailure);
+			} catch (error) {
+				logger.error("Ending a run's end routine threw", { error: toError(error).message });
+			} finally {
+				this.#inFlightAgentEndMaintenance.delete(promise);
+				resolve();
+				// This turn's end is published: an end it held open settles if nothing else owes it.
+				this.#settleCancelledContinuation();
+			}
 		}
 	};
 
@@ -7112,12 +7304,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#processAgentEvent = async (
 		event: AgentEvent,
-		endSnapshot?: { messages: AgentMessage[]; turnId: number },
+		endSnapshot?: { messages: AgentMessage[]; turnId: number; ttsrInterrupted?: boolean; runEnd?: boolean },
 	): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
 		const stopState = this.#agentRunStopState;
 		const eventPromptSequence = this.#promptSequence;
+		// Where the event stands among the agent's runs and requests, as the agent stamped it when it sent it: the
+		// handling below can end after newer runs or requests started, and the order still places it. An event the agent
+		// did not send stands where the agent is now, as one from outside its runs.
+		const replyOrder: AgentEventOrder = eventOrderOf(event) ?? {
+			run: this.agent.eventOrdinal,
+			ordinal: this.agent.eventOrdinal,
+			external: true,
+		};
+		// The run's own last reply, taken as its end arrives, before any await: a newer run's reply can take the slot
+		// while this end's maintenance waits, and another run's reply is not this end's.
+		const endRun = event.type === "agent_end" ? eventOrderOf(event)?.run : undefined;
+		const lastReply = this.#lastAssistantReply;
+		const endReply =
+			event.type === "agent_end" && (endRun === undefined || lastReply?.order.run === endRun)
+				? lastReply
+				: undefined;
+		// The end routine this agent_end runs in ({@link #dispatchAgentEvent}): its retry decisions carry this token.
+		const endToken = event.type === "agent_end" ? this.#recovery.currentEnd : undefined;
 		if (event.type === "agent_end") {
+			if (endReply) this.#lastAssistantReply = undefined;
 			stopState.deferredEnd = undefined;
 			stopState.droppedContinuation = undefined;
 			if (this.#activeAgentContinue) this.#activeAgentContinue.turnEnded = true;
@@ -7177,12 +7388,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#reportQueuedMessageTaken(event.message);
 		}
 		// Track the settled assistant turn synchronously as well: agent_end
-		// maintenance reads `#lastAssistantMessage`, and when a turn's events all
+		// maintenance reads `#lastAssistantReply`, and when a turn's events all
 		// land in one tick its handler can run before this handler's post-emit
 		// bookkeeping — leaving maintenance looking at the previous (e.g.
 		// toolUse) assistant message and skipping settle-only work.
 		if (event.type === "message_end" && event.message.role === "assistant") {
-			this.#lastAssistantMessage = event.message;
+			this.#lastAssistantReply = { message: event.message, order: replyOrder };
+			// An external reply never settles a retry nor stands for a run: it does not outrank a kept failure.
+			if (replyOrder.external) this.#externalReplies.add(event.message);
+			else this.#lastReply = { message: event.message, order: replyOrder };
+			// A reply with output to a request sent after the open retry's failure answers that retry: it is over now,
+			// before this reply's handling (which can end late) or a newer failure decides anything.
+			this.#recovery.noteReplyEnd(event.message, replyOrder);
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
 			}
@@ -7320,6 +7537,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const deobfuscatedContent = deobfuscateAssistantContent(obfuscator, message.content);
 			if (deobfuscatedContent !== message.content) {
 				displayEvent = { ...event, message: { ...message, content: deobfuscatedContent } };
+				// The copy keeps where the event stands: its subscribers tell a run's reply from an external one.
+				const order = eventOrderOf(event);
+				if (order) withEventOrder(displayEvent, order);
 			}
 		}
 
@@ -7459,7 +7679,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = assistantMsg.timestamp;
 					}
 				}
-				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
+				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg, replyOrder);
 				// Broker deployments: report this request's burn so the broker can
 				// attribute token usage per install. No-op with a local auth store.
 				this.#modelRegistry.authStorage.usage.observe({
@@ -7570,20 +7790,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// took it), a retry it continued ends with it, and a fresh persistent session writes its file so
 			// closing before any assistant reply does not lose the prompt the run recorded.
 			if (event.stop) {
-				await this.#recovery.endRetryOnRouteStop(event.stop);
+				await this.#recovery.endRetryOnRouteStop(event.stop, endToken);
 				await this.settleInFlightMessagePersistence();
 				if (event.messages.length > 0) await this.sessionManager.ensureOnDisk();
 			}
 			const settledMessages = event.messages;
-			// TTSR retry work runs concurrently and clears the live flag before
-			// maintenance can emit agent_end, so preserve the state at settle entry.
-			const ttsrAbortPendingAtAgentEnd = this.#ttsr.abortPending;
+			// TTSR retry work runs concurrently and clears the live flag before maintenance can emit agent_end, so a
+			// run's own end reads whether the interruption bound to it (its run matched); an end of no run reads the flag
+			// as it stood at settle entry.
+			const ttsrAbortPendingAtAgentEnd = endSnapshot.runEnd
+				? endSnapshot.ttsrInterrupted === true
+				: this.#ttsr.abortPending;
 			await this.#goalRuntime.onAgentEnd({ currentUsage: () => this.#goalUsage() });
 			const fallbackAssistant = settledMessages.findLast(
 				(message): message is AssistantMessage => message.role === "assistant",
 			);
-			const msg = this.#lastAssistantMessage ?? fallbackAssistant;
-			this.#lastAssistantMessage = undefined;
+			const msg = endReply?.message ?? fallbackAssistant;
+			// Where the reply stands among the agent's runs and requests, which orders this end's retry decisions; a run
+			// that ended with no message_end stands where its end does.
+			const order = endReply?.order ?? replyOrder;
 			const end: DeferredAgentEnd = {
 				event,
 				messages: endSnapshot.messages,
@@ -7597,6 +7822,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#settleContinuingAgentEnd(stopState, end, options);
 			if (!msg) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
+				// The open retry's own run ended with no reply (a deadline passed before its first request): that ends it.
+				await this.#recovery.endRetryRunWithoutReply(endToken);
 				logger.debug("agent_end maintenance routing", {
 					reason: "no-assistant-message",
 					goalModeEnabled: this.#goalModeState?.enabled === true,
@@ -7775,7 +8002,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool_result and corrupts message history. The handler also
 			// schedules its own retry, so a real empty stop never needs the
 			// active-goal threshold pre-empt below.
-			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg);
+			// A cancelled end decides nothing: no empty-stop prune, reminder or continuation, nor anything after.
+			if (endToken !== undefined && this.#recovery.isEndCancelled(endToken)) {
+				await stop("aborted");
+				return;
+			}
+			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg, endToken);
+			if (emptyOutputRecovery === "cancelled") {
+				// The end was cancelled while the stop's drop was written: it decides nothing more.
+				await stop("aborted");
+				return;
+			}
 			if (emptyOutputRecovery === "continue") {
 				maintenanceRoute("empty-stop-handled");
 				await settleContinuing({ willContinue: true });
@@ -7788,224 +8025,441 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				maintenanceRoute("empty-stop-retry-cap");
 			}
 
-			// Record quota exhaustion before deciding whether this failed turn may be
-			// replayed. Visible/side-effecting output then remains terminal while its
-			// credential is still blocked or rotated exactly once.
-			await this.#recovery.recordUsageLimitOutcome(msg);
-			if (msg.stopReason === "error" && (await this.#recovery.continueOnNextRoute(msg))) {
-				maintenanceRoute("model-cooldown-next-route");
-				await settleContinuing({ willContinue: true });
-				return;
-			}
-
-			let compactionResult = COMPACTION_CHECK_NONE;
-			let checkedCompaction = false;
-			if (activeGoal) {
-				// Payload rejections get a pre-compaction chain consult; checkCompaction()'s overflow path commits a remedy before returning (#9235).
-				if (AIError.isPayloadRejection(msg) && this.#recovery.isHardErrorFallbackEligible(msg)) {
-					const didRetry = await this.#recovery.handleRetryableError(msg, { hardErrorFallback: true });
-					if (didRetry) {
-						await settleContinuing({ willContinue: true });
-						return;
-					}
-				}
-				maintenanceRoute("active-goal-pre-empt-checkCompaction");
-				const compactionTask = this.#maintenance.checkCompaction(msg);
-				this.#trackPostPromptTask(compactionTask);
-				compactionResult = await compactionTask;
-				checkedCompaction = true;
-				if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
-					// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
-					if (
-						compactionResult.automaticContinuationBlocked &&
-						(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
-					) {
-						await this.#recovery.persistTerminalEmptyErrorTurn(msg);
-					}
-					// Like the error tail it skips: a dead end that took the stored turn out of the live context
-					// records the drop, so a rebuild drops the turn too.
-					await this.#recovery.recordDroppedTurn(msg);
-					maintenanceRoute("active-goal-pre-empt-compaction-handled", {
-						continuationScheduled: compactionResult.continuationScheduled,
-						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
-					});
-					this.#recovery.resolveRetry();
-					if (compactionResult.continuationScheduled) await settleContinuing({ willContinue: true });
-					else await stop("active-goal-compaction-blocked");
-					return;
-				}
-			}
-
-			if (await this.#recovery.handleUnexpectedAssistantStop(msg)) {
-				maintenanceRoute("unexpected-stop-handled");
-				await settleContinuing({ willContinue: true });
-				return;
-			}
-
-			const resolvedInterruptedToolTurn = this.#recovery.classifyResolvedInterruptedToolTurn(msg);
-			if (this.#recovery.isRetryableReasonlessAbort(msg) || resolvedInterruptedToolTurn === "reasonless-abort") {
-				const didRetry = await this.#recovery.handleRetryableError(
+			await this.#routeEndedFailure(
+				{
 					msg,
-					resolvedInterruptedToolTurn === "reasonless-abort"
-						? { allowModelFallback: false, preserveFailedTurn: true }
-						: { allowModelFallback: false },
-				);
-				if (didRetry) {
-					await settleContinuing({ willContinue: true });
-					return;
-				}
-			}
+					order,
+					end: endToken,
+					stopState,
+					deferredEnd: end,
+					ttsrAbortPendingAtAgentEnd,
+					emptyOutputRecovery,
+					activeGoal,
+					log: maintenanceRoute,
+					checkedCompaction: false,
+					compactionResult: COMPACTION_CHECK_NONE,
+					resolvedInterruptedToolTurn: undefined,
+					requestBodyTimeoutTerminal: false,
+					published: false,
+					parks: 0,
+				},
+				{ step: "usage" },
+			);
+		}
+	};
 
-			// A deliberate abort should settle the current turn, not trigger queued
-			// continuations — except TTSR self-repair, which already scheduled a
-			// hidden retry while #ttsrAbortPending is still true.
-			if (msg.stopReason === "aborted") {
+	/**
+	 * The routine of a run's end, from `from` (`usage` for a fresh end): each step decides, hands on to the next, or
+	 * parks the failure's decision on a newer live run that has not sent yet. A parked routine publishes its end as
+	 * continuing and finishes at once; its resume (a tracked recovery task under the resume's token, once that run ended
+	 * or was retired without sending and this end finished) re-enters at the parked step's checkpoint. No step waits on
+	 * another run, and a cancelled end stops at once, with no compaction or fallback.
+	 */
+	async #routeEndedFailure(route: FailureRoute, from: RouteCursor): Promise<void> {
+		let checkpoint = from.checkpoint;
+		for (let index = ROUTE_STEPS.indexOf(from.step); index < ROUTE_STEPS.length; index++) {
+			// A cancelled end decides nothing: it stops before any step's effect.
+			if (this.#routeCancelled(route)) {
+				await this.#routeStop(route, "aborted");
+				return;
+			}
+			const result = await this.#runRouteStep(route, ROUTE_STEPS[index]!, checkpoint);
+			checkpoint = undefined;
+			if (result === "next") continue;
+			if (result === "parked") await this.#routeContinuing(route);
+			return;
+		}
+	}
+
+	/** Resumes a parked failure's routine at its checkpoint; its decisions now carry the resume's token. */
+	async #resumeEndedFailure(route: FailureRoute, cursor: RouteCursor, token: number): Promise<void> {
+		route.end = token;
+		route.log("resume-parked-failure", { step: cursor.step });
+		await this.#routeEndedFailure(route, cursor);
+	}
+
+	/** Publishes the end as continuing, once: a resumed routine that parked or retried again publishes nothing more. */
+	async #routeContinuing(route: FailureRoute): Promise<void> {
+		if (route.published) return;
+		route.published = true;
+		await this.#settleContinuingAgentEnd(route.stopState, route.deferredEnd, { willContinue: true });
+	}
+
+	/** Publishes the end as stopped: also after a continuing publication, as a deferred end can. */
+	#routeStop(route: FailureRoute, stop: StopRoute): Promise<void> {
+		return this.#settleStoppedAgentEnd(route.stopState, route.deferredEnd, stop);
+	}
+
+	/** Whether the routine's end (or resume) was cancelled: it then decides nothing more. */
+	#routeCancelled(route: FailureRoute): boolean {
+		return route.end !== undefined && this.#recovery.isEndCancelled(route.end);
+	}
+
+	/**
+	 * Calls a retry policy of the routine's `cursor` step as the failure's decider: with the end token, the failure's
+	 * order, and a park whose resume re-enters this checkpoint. How the decision went; a decision that went elsewhere is
+	 * noted on the route.
+	 */
+	async #routePolicy(
+		route: FailureRoute,
+		cursor: RouteCursor,
+		call: (options: { order: AgentEventOrder; end: number | undefined; park: RetryPark }) => Promise<boolean>,
+	): Promise<RoutePolicyResult> {
+		const park: RetryPark = {
+			mayDefer: route.end !== undefined && route.parks < MAX_FAILURE_PARKS,
+			resume: token =>
+				this.#resumeEndedFailure(
+					route,
+					{ step: cursor.step, checkpoint: { ...cursor.checkpoint, replayUnsafe: park.replayUnsafe } },
+					token,
+				),
+		};
+		if (await call({ order: route.order, end: route.end, park })) return "retried";
+		switch (park.outcome) {
+			case "deferred":
+				route.parks++;
+				return "parked";
+			case "cancelled":
+				return "cancelled";
+			case "superseded":
+			case "not-owner":
+				return "decided-elsewhere";
+		}
+		return "declined";
+	}
+
+	/**
+	 * Goes on after a policy: a retry publishes the end as continuing, a cancelled end stops, a failure decided
+	 * elsewhere publishes continuing with no recovery of its own, a decline goes on.
+	 */
+	async #afterRoutePolicy(route: FailureRoute, result: RoutePolicyResult): Promise<RouteStepResult> {
+		switch (result) {
+			case "retried":
+				await this.#routeContinuing(route);
+				return "done";
+			case "parked":
+				return "parked";
+			case "cancelled":
+				await this.#routeStop(route, "aborted");
+				return "done";
+			case "decided-elsewhere":
+				await this.#routeDecidedElsewhere(route);
+				return "done";
+			case "declined":
+				return "next";
+		}
+	}
+
+	/**
+	 * A failure a newer run's evidence followed, or one another decider's attempt answers for, ends nothing here: what
+	 * that run or attempt does arms, advances or closes the retry, and the end settles as continuing, with no compaction,
+	 * prune or fallback of its own. The failed turn stays where it is: one with content was stored at its message_end,
+	 * and a content-less one, which no request carries, is not appended after the newer request's input.
+	 */
+	async #routeDecidedElsewhere(route: FailureRoute): Promise<void> {
+		route.log("superseded-failure", { ordinal: route.order.ordinal, newestOrdinal: this.agent.eventOrdinal });
+		await this.#routeContinuing(route);
+	}
+
+	/** One step of the routine; `checkpoint` set: a resume enters the step at its policy call. */
+	async #runRouteStep(
+		route: FailureRoute,
+		step: RouteStep,
+		checkpoint: RouteCursor["checkpoint"],
+	): Promise<RouteStepResult> {
+		const { msg } = route;
+		switch (step) {
+			case "usage":
+				// Record quota exhaustion before deciding whether this failed turn may be
+				// replayed. Visible/side-effecting output then remains terminal while its
+				// credential is still blocked or rotated exactly once.
+				await this.#recovery.recordUsageLimitOutcome(msg);
+				return "next";
+			case "next-route": {
+				if (msg.stopReason !== "error") return "next";
+				const result = await this.#routePolicy(route, { step, checkpoint: {} }, options =>
+					this.#recovery.continueOnNextRoute(msg, options),
+				);
+				if (result === "retried") route.log("model-cooldown-next-route");
+				return this.#afterRoutePolicy(route, result);
+			}
+			case "goal":
+				return this.#routeGoal(route, checkpoint !== undefined);
+			case "unexpected-stop":
+				if (!(await this.#recovery.handleUnexpectedAssistantStop(msg, route.end))) return "next";
+				route.log("unexpected-stop-handled");
+				await this.#routeContinuing(route);
+				return "done";
+			case "reasonless-abort": {
+				if (checkpoint === undefined) {
+					route.resolvedInterruptedToolTurn = this.#recovery.classifyResolvedInterruptedToolTurn(msg);
+				}
+				const preserveFailedTurn = route.resolvedInterruptedToolTurn === "reasonless-abort";
+				if (checkpoint === undefined && !(this.#recovery.isRetryableReasonlessAbort(msg) || preserveFailedTurn)) {
+					return "next";
+				}
+				const result = await this.#routePolicy(route, { step, checkpoint: {} }, options =>
+					this.#recovery.handleRetryableError(
+						msg,
+						preserveFailedTurn
+							? { allowModelFallback: false, preserveFailedTurn: true, ...options }
+							: { allowModelFallback: false, ...options },
+					),
+				);
+				return this.#afterRoutePolicy(route, result);
+			}
+			case "aborted":
+				// A deliberate abort should settle the current turn, not trigger queued
+				// continuations — except TTSR self-repair, which already scheduled a
+				// hidden retry while #ttsrAbortPending is still true.
+				if (msg.stopReason !== "aborted") return "next";
 				// A TTSR self-repair retry goes on; any other abort ends the retry saga it cut short.
-				if (ttsrAbortPendingAtAgentEnd) this.#recovery.resolveRetry();
-				else await this.#recovery.resolveAbortedRetry(msg);
+				if (route.ttsrAbortPendingAtAgentEnd) this.#recovery.releaseRetry(route.end);
+				else await this.#recovery.resolveAbortedRetry(msg, route.order, route.end);
 				this.#resetSessionStopContinuationState();
-				if (ttsrAbortPendingAtAgentEnd) await settleContinuing({ willContinue: true });
-				else await stop("aborted");
-				return;
+				if (route.ttsrAbortPendingAtAgentEnd) await this.#routeContinuing(route);
+				else await this.#routeStop(route, "aborted");
+				return "done";
+			case "body-read-timeout": {
+				// What the timeout's handling said, set inside the policy call.
+				const timeout: { recovery: RequestBodyReadTimeoutRecovery } = { recovery: "not-applicable" };
+				const result = await this.#routePolicy(route, { step, checkpoint: {} }, async options => {
+					timeout.recovery = checkpoint
+						? await this.#recovery.resumeResponsesRequestBodyReadTimeout(
+								msg,
+								checkpoint.replayUnsafe === true,
+								options,
+							)
+						: await this.#recovery.handleResponsesRequestBodyReadTimeout(msg, options);
+					return timeout.recovery === "handled-retry";
+				});
+				if (result === "retried") route.log("responses-request-body-timeout-retry");
+				// A terminal timeout takes no other policy.
+				if (timeout.recovery === "handled-terminal") route.requestBodyTimeoutTerminal = true;
+				return this.#afterRoutePolicy(route, result);
 			}
-			const requestBodyTimeoutRecovery = await this.#recovery.handleResponsesRequestBodyReadTimeout(msg);
-			if (requestBodyTimeoutRecovery === "handled-retry") {
-				maintenanceRoute("responses-request-body-timeout-retry");
-				await settleContinuing({ willContinue: true });
-				return;
-			}
-			const requestBodyTimeoutTerminal = requestBodyTimeoutRecovery === "handled-terminal";
-			// Fireworks Fast variants degrade to their base model on a failed turn —
-			// including hard router errors the generic retry classifier rejects — so
-			// run this gate before the standard retryability check.
-			if (!requestBodyTimeoutTerminal && this.#recovery.isFireworksFastFallbackEligible(msg)) {
-				const didRetry = await this.#recovery.handleRetryableError(msg, { fireworksFastFallback: true });
-				if (didRetry) {
-					await settleContinuing({ willContinue: true });
-					return;
-				}
-			}
-			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
-			if (!requestBodyTimeoutTerminal && (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg))) {
-				const didRetry = await this.#recovery.handleRetryableError(
-					msg,
-					resumeResolvedStreamStall ? { preserveFailedTurn: true } : undefined,
+			case "fireworks": {
+				// Fireworks Fast variants degrade to their base model on a failed turn —
+				// including hard router errors the generic retry classifier rejects — so
+				// run this gate before the standard retryability check.
+				if (route.requestBodyTimeoutTerminal) return "next";
+				if (checkpoint === undefined && !this.#recovery.isFireworksFastFallbackEligible(msg)) return "next";
+				const result = await this.#routePolicy(route, { step, checkpoint: {} }, options =>
+					this.#recovery.handleRetryableError(msg, { fireworksFastFallback: true, ...options }),
 				);
-				if (didRetry) {
-					await settleContinuing({ willContinue: true });
-					return;
+				return this.#afterRoutePolicy(route, result);
+			}
+			case "retryable":
+				return this.#routeRetryable(route, checkpoint?.branch);
+			case "decided-elsewhere": {
+				// The terminal check of a failure no policy retried: one a newer run's evidence followed is decided
+				// elsewhere, and a cancelled end decides nothing and stops.
+				if (msg.stopReason !== "error") return "next";
+				const decision = this.#recovery.decideTerminal(route.order, route.end);
+				if (decision === "cancelled") {
+					await this.#routeStop(route, "aborted");
+					return "done";
 				}
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleMalformedFunctionCallStop(msg)) {
+				if (decision !== "superseded") return "next";
+				await this.#routeDecidedElsewhere(route);
+				return "done";
+			}
+			case "terminal":
+				await this.#routeTerminal(route);
+				return "done";
+		}
+	}
+
+	/**
+	 * The active-goal step: a payload rejection's pre-compaction chain consult (its checkpoint), then the pre-empting
+	 * compaction, which a cancelled end does not run.
+	 */
+	async #routeGoal(route: FailureRoute, atCheckpoint: boolean): Promise<RouteStepResult> {
+		if (!route.activeGoal) return "next";
+		const { msg } = route;
+		// Payload rejections get a pre-compaction chain consult; checkCompaction()'s overflow path commits a remedy before returning (#9235).
+		if (atCheckpoint || (AIError.isPayloadRejection(msg) && this.#recovery.isHardErrorFallbackEligible(msg))) {
+			const result = await this.#routePolicy(route, { step: "goal", checkpoint: {} }, options =>
+				this.#recovery.handleRetryableError(msg, { hardErrorFallback: true, ...options }),
+			);
+			if (result !== "declined") return this.#afterRoutePolicy(route, result);
+		}
+		if (route.end !== undefined && this.#recovery.isEndCancelled(route.end)) {
+			await this.#routeStop(route, "aborted");
+			return "done";
+		}
+		route.log("active-goal-pre-empt-checkCompaction");
+		const compactionTask = this.#maintenance.checkCompaction(msg);
+		this.#trackPostPromptTask(compactionTask);
+		const compactionResult = await compactionTask;
+		if (this.#routeCancelled(route)) {
+			await this.#routeStop(route, "aborted");
+			return "done";
+		}
+		route.compactionResult = compactionResult;
+		route.checkedCompaction = true;
+		if (!compactionResult.continuationScheduled && !compactionResult.automaticContinuationBlocked) return "next";
+		// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
+		if (
+			compactionResult.automaticContinuationBlocked &&
+			(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
+		) {
+			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+		}
+		// Like the error tail it skips: a dead end that took the stored turn out of the live context
+		// records the drop, so a rebuild drops the turn too.
+		await this.#recovery.recordDroppedTurn(msg);
+		route.log("active-goal-pre-empt-compaction-handled", {
+			continuationScheduled: compactionResult.continuationScheduled,
+			automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
+		});
+		this.#recovery.releaseRetry(route.end);
+		if (compactionResult.continuationScheduled) await this.#routeContinuing(route);
+		else await this.#routeStop(route, "active-goal-compaction-blocked");
+		return "done";
+	}
+
+	/** The retryable step: the branch the failure takes (its checkpoint on resume), and that branch's policy. */
+	async #routeRetryable(route: FailureRoute, resumeBranch: RetryableBranch | undefined): Promise<RouteStepResult> {
+		if (route.requestBodyTimeoutTerminal) return "next";
+		const { msg } = route;
+		const resumeResolvedStreamStall = route.resolvedInterruptedToolTurn === "stream-stall";
+		let branch = resumeBranch;
+		if (!branch) {
+			if (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg)) {
+				branch = "retryable";
+			} else if (this.#recovery.handleMalformedFunctionCallStop(msg)) {
 				// A malformed call with committed text cannot be replayed, but it
 				// never executed anything either: keep the turn and continue with a
 				// corrective reminder rather than stopping on a pinned error.
-				maintenanceRoute("malformed-function-call-handled");
-				await settleContinuing({ willContinue: true });
-				return;
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.isCommittedTextRateLimit(msg)) {
+				route.log("malformed-function-call-handled");
+				await this.#routeContinuing(route);
+				return "done";
+			} else if (this.#recovery.isCommittedTextRateLimit(msg)) {
 				// A rate limit after text rendered: the turn cannot be sent again, so wait
 				// it out on this model and continue the answer from where it stopped.
-				const didRetry = await this.#recovery.handleRetryableError(msg, { continueCommittedText: true });
-				if (didRetry) {
-					await settleContinuing({ willContinue: true });
-					return;
-				}
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
+				branch = "committed-text-rate-limit";
+			} else if (this.#recovery.handleCommittedTextStreamStall(msg)) {
 				// The stream died after text rendered: replay would duplicate it and
 				// a trailing assistant prefill is rejected, so keep the partial turn
 				// and continue from where it stopped.
-				maintenanceRoute("committed-text-stream-stall-continued");
-				await settleContinuing({ willContinue: true });
-				return;
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.isHardErrorFallbackEligible(msg)) {
+				route.log("committed-text-stream-stall-continued");
+				await this.#routeContinuing(route);
+				return "done";
+			} else if (this.#recovery.isHardErrorFallbackEligible(msg)) {
 				// A non-retryable hard error on a model covered by a configured
 				// fallback chain: retrying the SAME model is pointless, but a
 				// DIFFERENT model is a fresh chance — consult the chain before
 				// surfacing the failure. #handleRetryableError bails out (no
 				// backoff-retry of the failing model) when no switch happens.
-				const didRetry = await this.#recovery.handleRetryableError(msg, { hardErrorFallback: true });
-				if (didRetry) {
-					await settleContinuing({ willContinue: true });
-					return;
-				}
+				branch = "hard-error";
+			} else {
+				return "next";
 			}
-			// Classifier refusals are persisted-skipped above; also prune the trailing
-			// stub from active context so the next turn's prompt does not replay it.
-			// Keep a reference for post-settle readers (print mode, task executor via
-			// getLastAssistantMessage) — pruning made the terminal error invisible to
-			// anything inspecting agent state after prompt() resolved.
-			// Fall through to the standard error tail so `session_stop` hooks (block,
-			// continue, telemetry) still fire — matching the pre-fix flow for
-			// `stopReason === "error"`.
-			if (this.#recovery.isClassifierRefusal(msg)) {
-				this.#prunedTerminalFailure = msg;
-				this.#recovery.removeAssistantMessageFromActiveContext(msg);
-			} else if (!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
-				// No retry, fallback, or compaction continuation fired: this errored
-				// turn ends the run. #persistSessionMessageIfMissing dropped it as an
-				// empty error turn, so record it here — otherwise the JSONL stops at
-				// the last tool result and the provider's errorMessage is lost (#6249).
-				// Idempotent and a no-op for non-empty turns. Content-less overflow
-				// rejections stay live-UI only per the auto-compaction progress guard:
-				// persisting one would replay an empty assistant turn on reload.
-				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
-			}
-			this.#recovery.resolveRetry();
-
-			if (!checkedCompaction) {
-				maintenanceRoute("bottom-checkCompaction");
-				const compactionTask = this.#maintenance.checkCompaction(msg);
-				this.#trackPostPromptTask(compactionTask);
-				compactionResult = await compactionTask;
-			}
-			if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
-				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
-			}
-			// A dead end or a terminal timeout that took the stored turn out of the live context leaves no retry to
-			// record it: record the drop, so a rebuild drops the turn too.
-			await this.#recovery.recordDroppedTurn(msg);
-			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
-			if (compactionResult.continuationScheduled) {
-				await settleContinuing({ willContinue: true });
-				return;
-			}
-			// Stop-time todo reconciliation only fires at a text-only final stop. A run
-			// that ends still mid-tool-use (deadline hit, context full, etc.) skips the
-			// reminder so we don't pile a follow-up onto an already in-flight turn.
-			// Mid-run sync is handled separately via #takeMidRunTodoNudge so a long
-			// tool-use loop still gets prodded to keep the live HUD honest (issue #3651).
-			const hasToolCalls = msg.content.some(content => content.type === "toolCall");
-			if (hasToolCalls) {
-				await stop("trailing-tool-call");
-				return;
-			}
-			// Do not restart the run after a compaction dead end.
-			if (compactionResult.automaticContinuationBlocked) {
-				await stop("compaction-blocked");
-				return;
-			}
-			// A capped empty stop still has stopReason "stop"; built-in reminders
-			// must not restart it after recovery has declared the turn terminal.
-			if (msg.stopReason !== "error" && emptyOutputRecovery !== "terminal") {
-				if (this.#enforceRewindBeforeYield()) {
-					await settleContinuing({ willContinue: true });
-					return;
-				}
-				const planModeContinuationScheduled = await this.#enforcePlanModeDecisionAtSettle();
-				if (planModeContinuationScheduled) {
-					await settleContinuing({ willContinue: true });
-					return;
-				}
-				const todoContinuationScheduled =
-					this.#stopTimeTodoRemindersEnabled && (await this.#todo.checkCompletion(msg));
-				if (todoContinuationScheduled) {
-					await settleContinuing({ willContinue: true });
-					return;
-				}
-			}
-			await stop("normal");
 		}
-	};
+		const branchOptions =
+			branch === "retryable"
+				? resumeResolvedStreamStall
+					? { preserveFailedTurn: true }
+					: {}
+				: branch === "committed-text-rate-limit"
+					? { continueCommittedText: true }
+					: { hardErrorFallback: true };
+		const result = await this.#routePolicy(route, { step: "retryable", checkpoint: { branch } }, options =>
+			this.#recovery.handleRetryableError(msg, { ...branchOptions, ...options }),
+		);
+		return this.#afterRoutePolicy(route, result);
+	}
+
+	/** The terminal step: the error tail, compaction, and the stop-time reminders. */
+	async #routeTerminal(route: FailureRoute): Promise<void> {
+		const { msg } = route;
+		// Classifier refusals are persisted-skipped above; also prune the trailing
+		// stub from active context so the next turn's prompt does not replay it.
+		// Keep a reference for post-settle readers (print mode, task executor via
+		// getLastAssistantMessage) — pruning made the terminal error invisible to
+		// anything inspecting agent state after prompt() resolved.
+		// Fall through to the standard error tail so `session_stop` hooks (block,
+		// continue, telemetry) still fire — matching the pre-fix flow for
+		// `stopReason === "error"`.
+		if (this.#recovery.isClassifierRefusal(msg)) {
+			this.#prunedTerminalFailure = msg;
+			this.#recovery.removeAssistantMessageFromActiveContext(msg);
+		} else if (!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
+			// No retry, fallback, or compaction continuation fired: this errored
+			// turn ends the run. #persistSessionMessageIfMissing dropped it as an
+			// empty error turn, so record it here — otherwise the JSONL stops at
+			// the last tool result and the provider's errorMessage is lost (#6249).
+			// Idempotent and a no-op for non-empty turns. Content-less overflow
+			// rejections stay live-UI only per the auto-compaction progress guard:
+			// persisting one would replay an empty assistant turn on reload.
+			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+		}
+		this.#recovery.releaseRetry(route.end);
+
+		if (!route.checkedCompaction) {
+			if (this.#routeCancelled(route)) {
+				await this.#routeStop(route, "aborted");
+				return;
+			}
+			route.log("bottom-checkCompaction");
+			const compactionTask = this.#maintenance.checkCompaction(msg);
+			this.#trackPostPromptTask(compactionTask);
+			route.compactionResult = await compactionTask;
+		}
+		// The compaction awaited: a cancelled end records and settles nothing more of its own.
+		if (this.#routeCancelled(route)) {
+			await this.#routeStop(route, "aborted");
+			return;
+		}
+		const compactionResult = route.compactionResult;
+		if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
+			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+		}
+		// A dead end or a terminal timeout that took the stored turn out of the live context leaves no retry to
+		// record it: record the drop, so a rebuild drops the turn too.
+		await this.#recovery.recordDroppedTurn(msg);
+		await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult, route.order, route.end);
+		if (compactionResult.continuationScheduled) {
+			await this.#routeContinuing(route);
+			return;
+		}
+		// Stop-time todo reconciliation only fires at a text-only final stop. A run
+		// that ends still mid-tool-use (deadline hit, context full, etc.) skips the
+		// reminder so we don't pile a follow-up onto an already in-flight turn.
+		// Mid-run sync is handled separately via #takeMidRunTodoNudge so a long
+		// tool-use loop still gets prodded to keep the live HUD honest (issue #3651).
+		const hasToolCalls = msg.content.some(content => content.type === "toolCall");
+		if (hasToolCalls) {
+			await this.#routeStop(route, "trailing-tool-call");
+			return;
+		}
+		// Do not restart the run after a compaction dead end.
+		if (compactionResult.automaticContinuationBlocked) {
+			await this.#routeStop(route, "compaction-blocked");
+			return;
+		}
+		// A capped empty stop still has stopReason "stop"; built-in reminders
+		// must not restart it after recovery has declared the turn terminal.
+		if (msg.stopReason !== "error" && route.emptyOutputRecovery !== "terminal") {
+			if (this.#enforceRewindBeforeYield()) {
+				await this.#routeContinuing(route);
+				return;
+			}
+			const planModeContinuationScheduled = await this.#enforcePlanModeDecisionAtSettle();
+			if (planModeContinuationScheduled) {
+				await this.#routeContinuing(route);
+				return;
+			}
+			const todoContinuationScheduled =
+				this.#stopTimeTodoRemindersEnabled && (await this.#todo.checkCompletion(msg));
+			if (todoContinuationScheduled) {
+				await this.#routeContinuing(route);
+				return;
+			}
+		}
+		await this.#routeStop(route, "normal");
+	}
 
 	#ensurePostPromptTasksPromise(): void {
 		if (this.#postPromptTasksPromise) return;
@@ -8036,31 +8490,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#schedulePostPromptTask(
-		task: (signal: AbortSignal) => Promise<void>,
-		options?: { delayMs?: number; generation?: number; onSkip?: (reason: PostPromptSkipReason) => void },
-	): void {
+		task: (signal: AbortSignal, receipt: number | undefined) => Promise<void>,
+		options?: {
+			delayMs?: number;
+			generation?: number;
+			onSkip?: (reason: PostPromptSkipReason) => void;
+			/** Runs once the task is over, whatever ended it: a skip, a rejected delay, a throw, or its own end. */
+			onFinally?: () => void;
+		},
+	): Promise<void> | undefined {
+		// Follow-up work of a cancelled end decides nothing: it is refused here, as a skip, and the caller sees no task.
+		const scope = this.#recovery.currentEnd;
+		if (scope !== undefined && this.#recovery.isEndCancelled(scope)) {
+			options?.onSkip?.("aborted");
+			options?.onFinally?.();
+			return undefined;
+		}
 		const delayMs = options?.delayMs ?? 0;
 		const signal = this.#postPromptTasksAbortController.signal;
+		// Follow-up work of the end routine (or resume) whose scope schedules it: an attempt that end leaves to its
+		// follow-up work waits for this task's end.
+		const receipt = this.#recovery.registerSuccessor(scope);
 		const scheduled = (async () => {
-			if (delayMs > 0) {
-				try {
-					await scheduler.wait(delayMs, { signal });
-				} catch {
-					if (signal.aborted) options?.onSkip?.("aborted");
+			try {
+				if (delayMs > 0) {
+					try {
+						await scheduler.wait(delayMs, { signal });
+					} catch {
+						if (signal.aborted) options?.onSkip?.("aborted");
+						return;
+					}
+				}
+				if (signal.aborted) {
+					options?.onSkip?.("aborted");
 					return;
 				}
+				if (options?.generation !== undefined && this.#promptGeneration !== options.generation) {
+					options.onSkip?.("stale-generation");
+					return;
+				}
+				// The retry this follow-up work carries on was cancelled during the delay (a public abortRetry changes
+				// neither the signal nor the generation): nothing runs.
+				if (receipt !== undefined && this.#recovery.isSuccessorCancelled(receipt)) {
+					options?.onSkip?.("aborted");
+					return;
+				}
+				await task(signal, receipt);
+			} finally {
+				try {
+					options?.onFinally?.();
+				} finally {
+					if (receipt !== undefined) this.#recovery.successorDone(receipt);
+				}
 			}
-			if (signal.aborted) {
-				options?.onSkip?.("aborted");
-				return;
-			}
-			if (options?.generation !== undefined && this.#promptGeneration !== options.generation) {
-				options.onSkip?.("stale-generation");
-				return;
-			}
-			await task(signal);
 		})();
 		this.#trackPostPromptTask(scheduled);
+		return scheduled;
 	}
 
 	#skipAgentContinue(reason: AgentContinueSkipReason, request: ScheduledAgentContinueRequest): void {
@@ -8089,6 +8574,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} else if (outcome.status === "failed") {
 			this.#recordDroppedContinuation(request.stopState, request.generation);
 			request.options.onError?.(outcome.error);
+		} else {
+			request.options.onCompleted?.();
 		}
 	}
 
@@ -8111,10 +8598,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Runs `agent.continue()` under the single continuation preparation rule: if the run reaches its first model call
 	 * with no governing preparation (neither an open turn's nor a delivered batch's), the before-model-call hook applies
 	 * a wake preparation; if the attempt ends without starting a run (`agent_start`), any preparation it committed is
-	 * cleared so a later agent-only batch never reuses it. Resolves false, claiming nothing, when the session is
-	 * disposed before the claim.
+	 * cleared so a later agent-only batch never reuses it. Resolves `unavailable`, claiming nothing, when the session is
+	 * disposed before the claim, and `declined` when `mayClaim` (checked at the claim boundary, with nothing awaited
+	 * before the claim) refuses.
 	 */
-	async #continueAgent(signal?: AbortSignal, options?: AgentContinueOptions): Promise<boolean> {
+	async #continueAgent(
+		signal?: AbortSignal,
+		options?: AgentContinueOptions,
+		mayClaim?: () => boolean,
+	): Promise<"claimed" | "unavailable" | "declined"> {
 		if (this.agent.state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -8126,7 +8618,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.applyPendingPrompt("stored prompt first request");
 		// The caller's turn observer and the awaits above reach outside callbacks that can end the session: a queued
 		// turn never starts on a disposed session.
-		if (this.#isDisposed) return false;
+		if (this.#isDisposed) return "unavailable";
+		if (mayClaim && !mayClaim()) return "declined";
 		const epochBefore = this.#runEpoch;
 		const preparedBefore = this.#preparedRun;
 		this.#continueNeedsWakePreparation = true;
@@ -8146,7 +8639,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#tools.clearTurnSystemPromptOverride();
 			}
 		}
-		return true;
+		return "claimed";
 	}
 
 	/**
@@ -8328,7 +8821,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal: AbortSignal,
 		request: ScheduledAgentContinueRequest,
 		coalescedSources: ActiveAgentContinue["coalescedSources"],
-		onStart?: () => void,
+		onStart: (() => void) | undefined,
+		/** The run this continuation claims the agent with: its watchers learn its ordinal at the claim. */
+		runClaim: ContinueRunClaim,
 	): Promise<AgentContinueOutcome> {
 		const hasQueuedInput = request.options.hasQueuedInput;
 		const hasIndependentWork = () => {
@@ -8390,13 +8885,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (isAutomaticRetry && request.options.shouldContinue && !request.options.shouldContinue()) {
 						return { status: "skipped", reason: "should-continue-false" };
 					}
-					const claimed = await this.#continueAgent(signal, {
-						toolChoice: request.options.toolChoice,
-						followUpWake: taggedFollowUpWake
-							? { accept: this.#canWakeForTaggedFollowUp, onClaimed: onStart }
-							: undefined,
-					});
-					if (!claimed) return { status: "skipped", reason: "session-unavailable" };
+					// The claim boundary, checked again with nothing awaited before the claim: no continuation whose
+					// follow-up work was cancelled with its retry claims (one held in applyPendingPrompt included). A
+					// retry's continuation also needs its attempt's continuation to still own it, the scheduler not to
+					// have cancelled it, and no newer prompt to have begun.
+					const successorLive = () =>
+						(request.receipt === undefined || !this.#recovery.isSuccessorCancelled(request.receipt)) &&
+						(!request.options.mayClaim || request.options.mayClaim());
+					const mayClaim = isAutomaticRetry
+						? () =>
+								successorLive() &&
+								!signal.aborted &&
+								(request.options.generation === undefined ||
+									this.#promptGeneration === request.options.generation) &&
+								(!request.options.shouldContinue || request.options.shouldContinue())
+						: request.receipt !== undefined || request.options.mayClaim
+							? successorLive
+							: undefined;
+					const claimed = await this.#continueAgent(
+						signal,
+						{
+							toolChoice: request.options.toolChoice,
+							followUpWake: taggedFollowUpWake
+								? { accept: this.#canWakeForTaggedFollowUp, onClaimed: onStart }
+								: undefined,
+							onRunClaimed: runOrdinal => {
+								runClaim.ordinal = runOrdinal;
+								for (const watcher of runClaim.watchers.splice(0)) watcher(runOrdinal);
+							},
+						},
+						mayClaim,
+					);
+					if (claimed === "declined") {
+						return { status: "skipped", reason: successorLive() ? "should-continue-false" : "aborted" };
+					}
+					if (claimed === "unavailable") return { status: "skipped", reason: "session-unavailable" };
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -8506,10 +9029,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {
+	/** Schedules `options`' continuation; false when a cancelled end's scope refused it (its skip was reported). */
+	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): boolean {
+		// Exactly one terminal callback per request (a skip, a failure, a completed claim), whatever ends it.
+		let finished = false;
+		const once =
+			<A extends unknown[]>(callback: ((...args: A) => void) | undefined) =>
+			(...args: A): void => {
+				if (finished) return;
+				finished = true;
+				callback?.(...args);
+			};
 		const request: ScheduledAgentContinueRequest = {
 			schedulerToken: ++this.#agentContinueSchedulerToken,
-			options,
+			options: {
+				...options,
+				onSkip: once(options.onSkip),
+				onError: once(options.onError),
+				onCompleted: once(options.onCompleted),
+			},
 			stopState: this.#agentRunStopState,
 			generation: options.generation ?? this.#promptGeneration,
 		};
@@ -8517,8 +9055,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			source: options.source,
 			schedulerToken: request.schedulerToken,
 		});
-		this.#schedulePostPromptTask(
-			async signal => {
+		const scheduled = this.#schedulePostPromptTask(
+			async (signal, receipt) => {
+				request.receipt = receipt;
 				const canStart = options.shouldContinue ?? options.hasQueuedInput;
 				// Defense in depth: if compaction/handoff slipped onto the post-prompt queue
 				// alongside us (e.g. via a scheduler we don't own), refuse to start a fresh
@@ -8539,6 +9078,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!active) break;
 					if (!active.turnEnded) {
 						active.coalescedSources.set(options.source, options.hasQueuedInput);
+						// The active continuation's run serves this request too.
+						if (options.onRunClaimed) {
+							if (active.runClaim.ordinal !== undefined) options.onRunClaimed(active.runClaim.ordinal);
+							else active.runClaim.watchers.push(options.onRunClaimed);
+						}
 						logger.debug("agent.continue coalesced after scheduling", {
 							source: options.source,
 							schedulerToken: request.schedulerToken,
@@ -8584,11 +9128,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							observation = this.#startTurnObservation(options.turnRecords ?? []);
 						}
 					: undefined;
-				const promise = this.#runAgentContinue(signal, request, coalescedSources, onStart);
+				const runClaim: ContinueRunClaim = {
+					ordinal: undefined,
+					watchers: options.onRunClaimed ? [options.onRunClaimed] : [],
+				};
+				const promise = this.#runAgentContinue(signal, request, coalescedSources, onStart, runClaim);
 				const attempt: ActiveAgentContinue = {
 					schedulerToken: request.schedulerToken,
 					turnEnded: false,
 					source: options.source,
+					runClaim,
 					coalescedSources,
 					promise,
 				};
@@ -8615,8 +9164,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				delayMs: options.delayMs,
 				generation: options.generation,
 				onSkip: reason => this.#skipAgentContinue(reason, request),
+				// A delay that rejected with no abort, or a throw before any outcome: the request still ends, once.
+				onFinally: () => {
+					if (!finished) this.#skipAgentContinue("session-unavailable", request);
+				},
 			},
 		);
+		return scheduled !== undefined;
 	}
 
 	#scheduleCompactionContinuation(options: {
@@ -8627,13 +9181,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}): boolean {
 		if (options.suppressContinuation) return false;
 		if (this.#hasDrainableQueuedMessages()) {
-			this.#scheduleAgentContinue({
+			return this.#scheduleAgentContinue({
 				source: "compaction-queued-message",
 				delayMs: 100,
 				generation: options.generation,
 				hasQueuedInput: () => this.#hasDrainableQueuedMessages(),
 			});
-			return true;
 		}
 		if (!options.autoContinue) return false;
 		const activeGoal = this.#goalModeState?.enabled === true && this.#goalModeState.goal.status === "active";
@@ -8644,7 +9197,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#scheduleAutoContinuePrompt(generation: number): boolean {
 		// Capture the run that is current when this continuation is scheduled.
 		const stopState = this.#agentRunStopState;
-		const continuePrompt = async (): Promise<boolean | CostCapRefusal> => {
+		const continuePrompt = async (mayClaim: (() => boolean) | undefined): Promise<boolean | CostCapRefusal> => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
 			// delegate-via-tasks / phased-todo reminders on this auto-resumed turn. This runs
 			// at invocation (past the abort check below), so an aborted continuation queues
@@ -8670,38 +9223,53 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						stopState.ownContinuationSequence = this.#promptSequence;
 						this.#adoptOwnContinuationSequence(stopState, stopState.deferredEnd);
 					},
+					mayClaim,
 				},
 			);
 		};
-		this.#schedulePostPromptTask(
-			async signal => {
+		const scheduled = this.#schedulePostPromptTask(
+			async (signal, receipt) => {
+				// Follow-up work cancelled with the retry it carries on (a public abortRetry while it waits) claims nothing
+				// and hands nothing on: checked after each wait, and at the claim of the continuation it schedules.
+				const successorLive = () => receipt === undefined || !this.#recovery.isSuccessorCancelled(receipt);
 				await Promise.resolve();
 				if (signal.aborted) return;
+				if (!successorLive()) {
+					this.#settleCancelledContinuation();
+					return;
+				}
 				if (this.#hasDrainableQueuedMessages()) {
 					// The rewrite has committed. Let its caller clear the rewrite marker before scheduling.
 					if (this.#maintenance.isRewritingHistory) {
 						await Bun.sleep(0);
 						if (signal.aborted) return;
+						if (!successorLive()) {
+							this.#settleCancelledContinuation();
+							return;
+						}
 					}
 					this.#scheduleAgentContinue({
 						source: "auto-continue-queued-message",
 						generation,
 						hasQueuedInput: () => this.#hasDrainableQueuedMessages(),
+						mayClaim: successorLive,
 					});
 					return;
 				}
 				let started = false;
 				try {
-					started = (await continuePrompt()) === true;
+					started = (await continuePrompt(receipt === undefined ? undefined : successorLive)) === true;
 				} finally {
-					// Dropped before its run started (a cost-cap refusal included): the run's end still gets its stop
-					// pass and terminal settle.
-					if (!started) this.#recordDroppedContinuation(stopState, generation);
+					// Cancelled with its retry: a skip, and an end held open for it settles if nothing else owes it.
+					// Otherwise dropped before its run started (a cost-cap refusal included): the run's end still gets
+					// its stop pass and terminal settle.
+					if (!started && !successorLive()) this.#settleCancelledContinuation();
+					else if (!started) this.#recordDroppedContinuation(stopState, generation);
 				}
 			},
 			{ generation },
 		);
-		return true;
+		return scheduled !== undefined;
 	}
 
 	/**
@@ -8733,7 +9301,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Wait for retry, TTSR resume, and any background continuation to settle.
 	 * Loops because a TTSR continuation can trigger a retry (or vice-versa),
 	 * and fire-and-forget `agent.continue()` may still be streaming after
-	 * the TTSR resume gate resolves.
+	 * the TTSR resume gate resolves. A taken saga's end write that still runs
+	 * (a newer saga may hold the retry promise) is waited for here, never by
+	 * an abort's `#cancelPostPromptTasks`.
 	 */
 	async #waitForPostPromptRecovery(generation?: number): Promise<void> {
 		while (true) {
@@ -8745,6 +9315,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const retryPromise = this.#recovery.retryPromise;
 			if (retryPromise) {
 				await retryPromise;
+				continue;
+			}
+			if (this.#recovery.hasSagaEndWrites) {
+				await this.#recovery.waitForSagaEndWrites();
 				continue;
 			}
 			const ttsrResumeGate = this.#ttsr.resumeGate;
@@ -8910,12 +9484,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { args, additionalContext, deadlineMs };
 	}
 
-	/** Find the last assistant message in agent state (including aborted ones) */
-	#findLastAssistantMessage(): AssistantMessage | undefined {
+	/** Find the last assistant message in agent state (including aborted ones); `runsOnly` skips external replies. */
+	#findLastAssistantMessage(runsOnly = false): AssistantMessage | undefined {
 		const messages = this.agent.state.messages;
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const msg = messages[i];
-			if (msg.role === "assistant") {
+			if (msg.role === "assistant" && !(runsOnly && this.#externalReplies.has(msg))) {
 				return msg as AssistantMessage;
 			}
 		}
@@ -10016,6 +10590,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		// Attempts no live run owns wait for this disposal's cancellation, which settles them with its stop or cut-off.
+		this.#recovery.beginDispose();
 		// Disposal is the one cancellation no resume follows: the records below are flushed into
 		// the transcript with no turn, and #resumeStrandedIrcAsides refuses from here on. Decide
 		// the end an earlier run left open for that turn now, while listeners are still attached,
@@ -10332,6 +10908,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Keep that wave alive through this session's process teardown, including
 		// commands that started under a session id this one has since replaced.
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
+		// Past the bounded drain no run's exit can settle an attempt any longer: the cancellation closes whatever is open.
+		this.#recovery.abortRetry({ cutOff: !stop, final: true });
 		// The agent has stopped, or is past the drain deadline, and forwarding detaches below: no
 		// turn can publish its own end from here, so none may be left open.
 		this.#publishOpenContinuationTerminal();
@@ -10961,7 +11539,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!this.agent.state.isStreaming &&
 				this.#inFlightEventHandlers.size === 0 &&
 				this.#abortUnwinds.size === 0 &&
-				this.#postPromptTasks.size === 0
+				this.#postPromptTasks.size === 0 &&
+				!this.#recovery.hasSagaEndWrites
 			) {
 				return;
 			}
@@ -11012,10 +11591,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Most recent settled assistant message. A classifier-refusal turn pruned
 	 * from active context at settle is still reported until the next run
 	 * starts, so terminal-outcome consumers (print mode, task executor) see
-	 * the refusal error rather than the previous turn — or nothing.
+	 * the refusal error rather than the previous turn — or nothing. `runsOnly`
+	 * skips replies from outside the agent's runs (an external event's): a
+	 * task's outcome is its runs' reply, never an external one.
 	 */
-	getLastAssistantMessage(): AssistantMessage | undefined {
-		return this.#prunedTerminalFailure ?? this.#findLastAssistantMessage();
+	getLastAssistantMessage(options?: { runsOnly?: boolean }): AssistantMessage | undefined {
+		return this.#prunedTerminalFailure ?? this.#findLastAssistantMessage(options?.runsOnly === true);
 	}
 	/** Current effective system prompt blocks (includes any per-turn extension modifications) */
 	get systemPrompt(): string[] {
@@ -14244,6 +14825,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			followUpBatch?: PromptFollowUps;
 			/** A hidden drain's take shares this run's claim but is released by the drain's own finally. */
 			queuedTake?: NextTurnTake;
+			/**
+			 * Scheduled follow-up work's claim boundary ({@link TurnRecovery.promptAgentWithIdleRetry}): checked right
+			 * before each claim; false claims nothing. A caller's own prompt passes none.
+			 */
+			mayClaim?: () => boolean;
 		},
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
@@ -14596,22 +15182,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nonMessageTokens,
 				cutoffCount: this.messages.length + messages.length,
 			});
+			let claimed = false;
 			try {
-				await this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-					// Only this prompt's successful claim wakes steers parked on its dispatch.
-					this.#wakeDispatchLiveWaiters();
-					unstartedRun = undefined;
-					if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
-					if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
-					options?.followUpBatch?.release();
-					this.#promptSentWithheldChanges = true;
-					// The level this turn's classification resolved is kept now: a turn canceled before its run went
-					// live keeps none.
-					this.#models.commitAutoThinkingLevel();
-				});
+				claimed = await this.#recovery.promptAgentWithIdleRetry(
+					messages,
+					agentPromptOptions,
+					() => {
+						// Only this prompt's successful claim wakes steers parked on its dispatch.
+						this.#wakeDispatchLiveWaiters();
+						unstartedRun = undefined;
+						if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
+						if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
+						options?.followUpBatch?.release();
+						this.#promptSentWithheldChanges = true;
+						// The level this turn's classification resolved is kept now: a turn canceled before its run went
+						// live keeps none.
+						this.#models.commitAutoThinkingLevel();
+					},
+					options?.mayClaim,
+				);
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
 			}
+			// Refused at the claim boundary (follow-up work cancelled with its retry): no run, nothing claimed.
+			if (!claimed) return false;
 			if (!options?.skipPostPromptRecoveryWait) {
 				await this.#waitForPostPromptRecovery(generation);
 			}
@@ -15632,14 +16226,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#scheduledHiddenNextTurnGeneration = generation;
 		this.#schedulePostPromptTask(
-			async () => {
+			async (_signal, receipt) => {
 				if (this.#scheduledHiddenNextTurnGeneration === generation) {
 					this.#scheduledHiddenNextTurnGeneration = undefined;
 				}
 				const stopState = this.#agentRunStopState;
 				const pendingEnd = stopState.hiddenContinuationEnd;
 				const end = pendingEnd?.promptSequence === this.#promptSequence ? pendingEnd : undefined;
-				const prompt = this.#promptQueuedHiddenNextTurnMessages();
+				// Follow-up work cancelled with the retry it carries on claims nothing ({@link #promptWithMessage}).
+				const prompt = this.#promptQueuedHiddenNextTurnMessages(
+					receipt === undefined ? undefined : () => !this.#recovery.isSuccessorCancelled(receipt),
+				);
 				// The attempt advances the sequence before awaiting setup. It owns that
 				// sequence, but a later prompt supersedes the end it would have continued.
 				if (end) end.promptSequence = this.#promptSequence;
@@ -15692,7 +16289,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return take;
 	}
 
-	async #promptQueuedHiddenNextTurnMessages(): Promise<boolean> {
+	async #promptQueuedHiddenNextTurnMessages(mayClaim?: () => boolean): Promise<boolean> {
 		const take = this.#takePromptNextTurnMessages();
 		const message = take.messages[take.messages.length - 1];
 		try {
@@ -15704,6 +16301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					prependMessages,
 					skipPostPromptRecoveryWait: true,
 					queuedTake: take,
+					mayClaim,
 				})) === true
 			);
 		} finally {

@@ -104,6 +104,7 @@ import toolFreeTurnPrompt from "./prompts/tool-free-turn.md" with { type: "text"
 import type {
 	AgentContext,
 	AgentEvent,
+	AgentEventOrder,
 	AgentInputPreparation,
 	AgentLoopConfig,
 	AgentMessage,
@@ -499,6 +500,72 @@ function snapshotAssistantContentBlock(block: AssistantContentBlock): AssistantC
 			return snap;
 		}
 	}
+}
+
+/** The model request each assistant `message_end` event answers ({@link AgentLoopConfig.beginModelRequest}). */
+const modelRequestsByEvent = new WeakMap<AgentEvent, number>();
+
+/**
+ * The number of the model request an assistant `message_end` event answers, as
+ * {@link AgentLoopConfig.beginModelRequest} gave it when the request went out
+ * (`Agent.modelRequests`). Undefined for an event no request produced: a gate's
+ * stop, an abort before the model call, any other message. The number rides
+ * the event, so a reply whose handling ends after newer requests is still
+ * ordered by its own request.
+ */
+export function modelRequestOf(event: AgentEvent): number | undefined {
+	return modelRequestsByEvent.get(event);
+}
+
+/** Marks `event` as the reply to model request `request` ({@link modelRequestOf}); returns it. */
+export function withModelRequest<E extends AgentEvent>(event: E, request: number | undefined): E {
+	if (request !== undefined) modelRequestsByEvent.set(event, request);
+	return event;
+}
+
+/** Where each event an agent run emitted stands ({@link eventOrderOf}). */
+const eventOrders = new WeakMap<AgentEvent, AgentEventOrder>();
+
+/**
+ * Where `event` stands among its agent's runs and model requests ({@link AgentEventOrder}), as the agent stamped it when
+ * it sent it: every event an `Agent` sends carries one, a run's first setup failure or abort included, and one sent from
+ * outside its runs is marked external. Undefined for an event no agent sent.
+ */
+export function eventOrderOf(event: AgentEvent): AgentEventOrder | undefined {
+	return eventOrders.get(event);
+}
+
+/** Stamps `event` with `order` ({@link eventOrderOf}); returns it. */
+export function withEventOrder<E extends AgentEvent>(event: E, order: AgentEventOrder): E {
+	eventOrders.set(event, order);
+	return event;
+}
+
+/**
+ * Whether `a` comes after `b`: a later ordinal (a newer run or request), or at the same ordinal an event that answers no
+ * request after the reply that answers it (a run's abort or setup failure follows the reply to its newest request).
+ */
+export function isLaterEventOrder(a: AgentEventOrder, b: AgentEventOrder): boolean {
+	if (a.ordinal !== b.ordinal) return a.ordinal > b.ordinal;
+	return a.request === undefined && b.request !== undefined;
+}
+
+/** A run `Agent.reset` left behind asked to send: it sends nothing more ({@link AgentLoopConfig.isRunRetired}). */
+export class RunRetiredError extends Error {
+	constructor() {
+		super("The run was left behind by a reset; it sends nothing more");
+		this.name = "RunRetiredError";
+	}
+}
+
+/** Whether the provider's own message carries output: a non-empty text, thinking or tool-call block. */
+function carriesProviderOutput(message: AssistantMessage): boolean {
+	return message.content.some(
+		block =>
+			block.type === "toolCall" ||
+			(block.type === "text" && block.text.trim().length > 0) ||
+			(block.type === "thinking" && block.thinking.trim().length > 0),
+	);
 }
 
 function snapshotAssistantMessage(message: AssistantMessage): AssistantMessage {
@@ -2254,6 +2321,8 @@ async function runLoopBody(
 						preparedProviderCall.perCallMessagesSent = rebuilt.perCallMessagesSent;
 					});
 				};
+				// Past every gate: this model call is a request of its own, and its reply carries the number.
+				const request = config.beginModelRequest?.();
 				try {
 					message = await streamAssistantResponse(
 						currentContext,
@@ -2350,6 +2419,7 @@ async function runLoopBody(
 						toolFreeTurn,
 						toolFreeContinuation,
 						endedArgStreams,
+						request,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -2437,7 +2507,9 @@ async function runLoopBody(
 					message = snapshotAssistantMessage(message);
 					currentContext.messages.push(message);
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
-					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
+					stream.push(
+						withModelRequest({ type: "message_end", message: snapshotAssistantMessage(message) }, request),
+					);
 				}
 				newMessages.push(message);
 				answeredInRun = true;
@@ -3073,6 +3145,8 @@ async function streamAssistantResponse(
 	hardNoneToolChoice = false,
 	/** Gets each argument stream whose arguments completed, with its call id; the caller settles them. */
 	endedArgStreams?: Map<AgentToolArgStream, string>,
+	/** The request's number ({@link AgentLoopConfig.beginModelRequest}): its reply's `message_end` carries it. */
+	request?: number,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const {
@@ -3180,6 +3254,8 @@ async function streamAssistantResponse(
 	const captureOnResponse: AgentLoopConfig["onResponse"] = (response, modelInfo) => {
 		capturedHeaders = response.headers;
 		perCallMessagesSent?.();
+		// The provider answered this request: it left.
+		config.onRequestEvidence?.();
 		return userOnResponse?.(response, modelInfo);
 	};
 
@@ -3255,18 +3331,31 @@ async function streamAssistantResponse(
 			// be asked again without end, or send a cancelled request where
 			// nothing else reads the signal; it fails the attempt instead.
 			finalRequestSignal?.throwIfAborted();
+			// A run `Agent.reset` left behind sends nothing more: refusing here fails the attempt, where a probe that
+			// only read closed would be asked again without end.
+			if (config.isRunRetired?.()) throw new RunRetiredError();
 			await callerHold?.();
 			if (!agentPauseGate.paused) break;
 			await waitForProcessPause(config, finalRequestSignal);
 		}
 		finalRequestSignal?.throwIfAborted();
+		if (config.isRunRetired?.()) throw new RunRetiredError();
 	};
 	// Awaiting the hold proves only that the gate was open when it answered.
 	// The transport reads this in the same synchronous step that sends, so a
 	// `/pause` that engages in the microtasks after the answer still stops
-	// the request.
+	// the request, and so does a reset that retired the run (the hold then refuses when asked again).
 	beforeDispatch.isClosed = () =>
-		agentPauseGate.paused || finalRequestSignal?.aborted === true || callerHold?.isClosed?.() === true;
+		agentPauseGate.paused ||
+		finalRequestSignal?.aborted === true ||
+		config.isRunRetired?.() === true ||
+		callerHold?.isClosed?.() === true;
+	// The transport accepted the request: it left.
+	beforeDispatch.onDispatch = () => config.onRequestEvidence?.();
+
+	// A transport that reads no hold (a test double, a custom stream function) still gets no request from a run a
+	// reset left behind.
+	if (config.isRunRetired?.()) throw new RunRetiredError();
 
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
@@ -3365,6 +3454,7 @@ async function streamAssistantResponse(
 					config,
 					stream,
 					requestSignal,
+					request,
 				);
 				await finishChat(aborted);
 				return aborted;
@@ -3405,8 +3495,11 @@ async function streamAssistantResponse(
 
 					const event = next.value;
 					if (event.type === "done" || event.type === "error") {
+						const providerMessage = await response.result();
+						// Output the provider produced is evidence the request left; read before any local rewrite.
+						if (carriesProviderOutput(providerMessage)) config.onRequestEvidence?.();
 						let finalMessage = recoverTransientErrorToolTurn(
-							retainCompletedToolCalls(await response.result(), completedToolCallIds),
+							retainCompletedToolCalls(providerMessage, completedToolCallIds),
 							context.tools ?? [],
 						);
 						if (harmonyMitigationEnabled) {
@@ -3419,6 +3512,7 @@ async function streamAssistantResponse(
 										partialMessage,
 										stream,
 										`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
+										request,
 									);
 									context.messages.pop();
 									addedPartial = false;
@@ -3487,7 +3581,12 @@ async function streamAssistantResponse(
 						if (!addedPartial) {
 							stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
 						}
-						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
+						stream.push(
+							withModelRequest(
+								{ type: "message_end", message: snapshotAssistantMessage(finalMessage) },
+								request,
+							),
+						);
 						await finishChat(finalMessage);
 						speculationSettled = true;
 						providerStreamSettled = true;
@@ -3702,8 +3801,10 @@ async function streamAssistantResponse(
 			}
 
 			try {
+				const providerMessage = await response.result();
+				if (carriesProviderOutput(providerMessage)) config.onRequestEvidence?.();
 				let trailing = recoverTransientErrorToolTurn(
-					retainCompletedToolCalls(await response.result(), completedToolCallIds),
+					retainCompletedToolCalls(providerMessage, completedToolCallIds),
 					context.tools ?? [],
 				);
 				if (harmonyMitigationEnabled) {
@@ -3716,6 +3817,7 @@ async function streamAssistantResponse(
 								partialMessage,
 								stream,
 								`Discarded after GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`,
+								request,
 							);
 							context.messages.pop();
 							addedPartial = false;
@@ -3765,7 +3867,9 @@ async function streamAssistantResponse(
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
 				}
 				await appendCursorToolResults();
-				stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
+				stream.push(
+					withModelRequest({ type: "message_end", message: snapshotAssistantMessage(trailing) }, request),
+				);
 				await finishChat(trailing);
 				speculationSettled = true;
 				providerStreamSettled = true;
@@ -3867,12 +3971,18 @@ function emitDiscardedHarmonyPartial(
 	partialMessage: AssistantMessage | null,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	errorMessage: string,
+	request: number | undefined,
 ): void {
 	if (!partialMessage) return;
-	stream.push({
-		type: "message_end",
-		message: snapshotAssistantMessage({ ...partialMessage, stopReason: "error", errorMessage }),
-	});
+	stream.push(
+		withModelRequest(
+			{
+				type: "message_end",
+				message: snapshotAssistantMessage({ ...partialMessage, stopReason: "error", errorMessage }),
+			},
+			request,
+		),
+	);
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {
@@ -3921,6 +4031,8 @@ function emitAbortedAssistantMessage(
 	config: AgentLoopConfig,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	requestSignal: AbortSignal | undefined,
+	/** The model request the abort cut off, if one went out ({@link modelRequestOf}). */
+	request?: number,
 ): AssistantMessage {
 	const model = config.getModel?.() ?? config.model;
 	const errorMessage = abortReasonText(requestSignal);
@@ -3965,7 +4077,7 @@ function emitAbortedAssistantMessage(
 		context.messages.push(abortedMessage);
 		stream.push({ type: "message_start", message: snapshotAssistantMessage(abortedMessage) });
 	}
-	stream.push({ type: "message_end", message: snapshotAssistantMessage(abortedMessage) });
+	stream.push(withModelRequest({ type: "message_end", message: snapshotAssistantMessage(abortedMessage) }, request));
 	return abortedMessage;
 }
 
