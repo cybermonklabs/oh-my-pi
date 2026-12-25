@@ -222,6 +222,104 @@ interface IndexEntry {
 	unconfirmed?: true;
 }
 
+/**
+ * What the listings of a store's keys find in each directory (a `path.resolve`d one): `files`, the keys
+ * {@link childKeyName} names one segment inside it, and `dirs`, the names {@link childDirNames} gives inside it, each in
+ * the order a scan of the index finds them. A directory no key lies in or below has neither.
+ */
+interface KeyListings {
+	files: Map<string, string[]>;
+	dirs: Map<string, Set<string>>;
+}
+
+/**
+ * The index of a store's keys, with what the listings find in each directory ({@link KeyListings}), worked out on the
+ * first ask after a key came or went. They are worked out only while every key resolves alike from any working
+ * directory (an absolute path; on Windows one with a drive or a UNC root): while another key is held, there are none,
+ * and the listings scan the keys.
+ */
+class KeyIndex extends Map<string, IndexEntry> {
+	/** `undefined` until worked out since the keys last changed; `null` while a key resolves by context. */
+	#listings: KeyListings | null | undefined;
+
+	override set(key: string, entry: IndexEntry): this {
+		if (this.#listings !== undefined && !super.has(key)) this.#listings = undefined;
+		return super.set(key, entry);
+	}
+
+	override delete(key: string): boolean {
+		const deleted = super.delete(key);
+		if (deleted) this.#listings = undefined;
+		return deleted;
+	}
+
+	override clear(): void {
+		this.#listings = undefined;
+		super.clear();
+	}
+
+	/** What the listings find in each directory, or `undefined` while a key resolves by context. */
+	listings(): KeyListings | undefined {
+		if (this.#listings === undefined) {
+			const files = new Map<string, string[]>();
+			const dirs = new Map<string, Set<string>>();
+			const resolvedDirs = new Map<string, string>();
+			// The spelled directories whose names above them are in `dirs`: keys that share one add nothing more.
+			const walked = new Set<string>();
+			let alike = true;
+			for (const key of super.keys()) {
+				if (!keyResolvesAlike(key)) {
+					alike = false;
+					break;
+				}
+				const parent = path.dirname(key);
+				let resolvedParent = resolvedDirs.get(parent);
+				if (resolvedParent === undefined) {
+					resolvedParent = path.resolve(parent);
+					resolvedDirs.set(parent, resolvedParent);
+				}
+				const name = path.basename(key);
+				if (name && !name.includes("/") && !name.includes("\\")) {
+					const inDir = files.get(resolvedParent);
+					if (inDir) inDir.push(key);
+					else files.set(resolvedParent, [key]);
+				}
+				if (walked.has(parent)) continue;
+				walked.add(parent);
+				// As childDirNames: up from the key's directory to the first name it rejects, the first name each
+				// resolved directory above gets.
+				const named = new Set<string>();
+				for (let child = parent; ;) {
+					const up = path.dirname(child);
+					if (up === child) break;
+					const childName = path.basename(child);
+					if (!childName || childName.includes("/") || childName.includes("\\")) break;
+					const resolvedUp = path.resolve(up);
+					if (!named.has(resolvedUp)) {
+						named.add(resolvedUp);
+						const names = dirs.get(resolvedUp);
+						if (names) names.add(childName);
+						else dirs.set(resolvedUp, new Set([childName]));
+					}
+					child = up;
+				}
+			}
+			// Kept only once whole: a build that threw is done again on the next ask.
+			this.#listings = alike ? { files, dirs } : null;
+		}
+		return this.#listings ?? undefined;
+	}
+}
+
+/**
+ * Whether `key` names the same file from any working directory under `paths`' rules: an absolute POSIX path, or on
+ * Windows a path with a drive and a root, or a UNC path with its server and share. A key that is not depends on the
+ * working directory, or on Windows on the current drive or a drive's own working directory.
+ */
+export function keyResolvesAlike(key: string, paths: typeof path = path): boolean {
+	return paths.sep === "/" ? paths.isAbsolute(key) : /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/]+)/.test(key);
+}
+
 interface EnqueueOptions {
 	trackDrain: boolean;
 	/**
@@ -483,7 +581,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #backend: SessionStorageBackend;
 	/** The bodies of this store's full writes. */
 	readonly #bodies: FullBodies;
-	readonly #index = new Map<string, IndexEntry>();
+	readonly #index = new KeyIndex();
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
@@ -786,8 +884,12 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	listFilesSync(dir: string, pattern: string): string[] {
 		const resolvedDir = path.resolve(dir);
-		const out: string[] = [];
 		const segments = pattern.split("/").length;
+		const listings = segments === 1 ? this.#index.listings() : undefined;
+		if (listings) {
+			return (listings.files.get(resolvedDir) ?? []).filter(key => matchesGlob(path.basename(key), pattern));
+		}
+		const out: string[] = [];
 		for (const key of this.#index.keys()) {
 			const name = childKeyName(resolvedDir, key, segments);
 			if (name === undefined || !matchesGlob(name, pattern)) continue;
@@ -797,7 +899,27 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	listDirsSync(dir: string): string[] {
-		return childDirNames(path.resolve(dir), this.#index.keys());
+		const resolvedDir = path.resolve(dir);
+		const listings = this.#index.listings();
+		return listings ? [...(listings.dirs.get(resolvedDir) ?? [])] : childDirNames(resolvedDir, this.#index.keys());
+	}
+
+	/**
+	 * {@link SessionStorage.listsNothingSync}: no key lies in or below `dir`, so neither listing has one to name. A
+	 * store whose listings are not this class's (a subclass's, or a stand-in's), or whose keys are not all absolute,
+	 * answers false.
+	 */
+	listsNothingSync(dir: string): boolean {
+		if (
+			this.listFilesSync !== IndexedSessionStorage.prototype.listFilesSync ||
+			this.listDirsSync !== IndexedSessionStorage.prototype.listDirsSync
+		) {
+			return false;
+		}
+		const listings = this.#index.listings();
+		if (!listings) return false;
+		const resolvedDir = path.resolve(dir);
+		return !listings.files.has(resolvedDir) && !listings.dirs.has(resolvedDir);
 	}
 
 	listAllSync(): string[] {
