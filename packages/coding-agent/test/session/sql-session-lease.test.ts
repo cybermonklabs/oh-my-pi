@@ -369,17 +369,28 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 
 		it.skipIf(adapter !== "sqlite")(
-			"lets two stores of one process that reach one new database through two spellings take turns, without a busy-timeout stall",
+			"lets two stores of one process that reach one new database through two spellings take turns",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				// A database file that does not exist yet, opened first through a symlink to it.
 				const target = db.dir.join("fresh.db");
 				const alias = db.dir.join("fresh-alias.db");
 				fs.symlinkSync(target, alias);
-				const throughAlias = await db.open({ dsn: `sqlite://${alias}`, claims: false });
-				const direct = await db.open({ dsn: `sqlite://${target}`, claims: false });
+				const transactions: Array<"begin" | "commit"> = [];
+				const observeWrites = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+					options: client.options,
+					async unsafe(query, values) {
+						if (query === "BEGIN IMMEDIATE") transactions.push("begin");
+						const result = await client.unsafe(query, values);
+						if (query === "COMMIT") transactions.push("commit");
+						return result;
+					},
+					transaction: callback => client.transaction(callback),
+					end: () => client.end?.() ?? Promise.resolve(),
+				});
+				const throughAlias = await db.open({ dsn: `sqlite://${alias}`, claims: false, wrap: observeWrites });
+				const direct = await db.open({ dsn: `sqlite://${target}`, claims: false, wrap: observeWrites });
 
-				const started = performance.now();
 				const writes: Promise<void>[] = [];
 				for (let n = 0; n < 8; n++) {
 					writes.push(throughAlias.writeText(db.dir.join(`alias-${n}.jsonl`), transcript(ID, `alias ${n}`)));
@@ -387,10 +398,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				}
 				const outcomes = await Promise.allSettled(writes);
 
-				expect({
-					failed: outcomes.filter(outcome => outcome.status === "rejected").length,
-					stalled: performance.now() - started > 3000,
-				}).toEqual({ failed: 0, stalled: false });
+				expect(outcomes.filter(outcome => outcome.status === "rejected")).toEqual([]);
+				expect(transactions).toEqual(writes.flatMap(() => ["begin", "commit"]));
 			},
 			60_000,
 		);
