@@ -584,6 +584,7 @@ import type { SessionContext, TranscriptSessionContextOptions } from "./session-
 import {
 	buildSessionContext,
 	CONTINUE_REMINDER_MESSAGE_TYPE,
+	dropOrphanedSyntheticToolResults,
 	getRestorableSessionModels,
 	isOrphanedSyntheticResult,
 	isTranscriptEntry,
@@ -12565,10 +12566,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * patched entry, or carrier of one, takes the context's message, or a patched note's own projection where the
 	 * context leaves it out; a patched entry the context replays that `live` held only as a carried turn is put after
 	 * the message of the entry before it in the context (a continuation keeps a failed reply), and so is each turn a
-	 * replaced carrier carried that the context keeps; a tool result whose call no reply holds any more, which the
-	 * context leaves out, is dropped (a patch removed the call). Every other message stays where it is, also one the
-	 * context leaves out: a failed reply that turn recovery keeps and its continue reminder (a patch of its content
-	 * reaches it in place), a message only the live context holds. A message stands for the entry
+	 * replaced carrier carried that the context keeps; synthetic tool results whose calls are absent after replay
+	 * are dropped. Real tool results, replies and continue reminders held by turn recovery, and messages only the
+	 * live context holds stay where they are. A message stands for the entry
 	 * {@link #storedEntryIdOf} names.
 	 */
 	#replayedForeignPatches(
@@ -12579,24 +12579,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (patched.size === 0) return undefined;
 		const carriedOf = (message: AgentMessage): string[] =>
 			(getLeftOutTurns(message) ?? []).map(turn => projectedEntryId(turn) ?? "");
-		const callsOf = (messages: readonly AgentMessage[]): Set<string> => {
-			const calls = new Set<string>();
-			for (const message of messages) {
-				if (message.role !== "assistant") continue;
-				for (const block of message.content) if (block.type === "toolCall") calls.add(block.id);
-			}
-			return calls;
-		};
 		const builtById = new Map<string, number>();
 		built.forEach((message, index) => {
 			const entryId = projectedEntryId(message);
 			if (entryId !== undefined && !builtById.has(entryId)) builtById.set(entryId, index);
 		});
-		const liveCalls = callsOf(live);
 		// The patched entries `live` holds only as left-out turns of a carrier: the ones a continuation can put back. An
 		// entry it holds in no form it can name (a loop's object of a reply it could not link) is never added again.
 		const liveCarried = new Set(live.flatMap(carriedOf));
-		const builtCalls = callsOf(built);
 		// The stored message of each patched entry on the branch: its fields say whether a retry's recovery leaves it out.
 		const storedPatched = new Map<string, AgentMessage>();
 		for (const entry of this.sessionManager.getLoadedBranch()) {
@@ -12611,14 +12601,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const entryId = this.#storedEntryIdOf(message);
 			const at = entryId === undefined ? undefined : builtById.get(entryId);
 			if (entryId !== undefined && at === undefined) {
-				const orphanResult =
-					message.role === "toolResult" &&
-					!liveCalls.has(message.toolCallId) &&
-					!builtCalls.has(message.toolCallId);
+				const becameMetadata = patched.has(entryId) && this.sessionManager.getEntry(entryId)?.type === "custom";
 				const stored = storedPatched.get(entryId);
 				const retriedLeftOut =
 					stored?.role === "assistant" && stored.retryRecovery !== undefined && stored.continued !== true;
-				if (retriedLeftOut || orphanResult) {
+				if (becameMetadata || retriedLeftOut) {
 					changed = true;
 					continue;
 				}
@@ -12677,6 +12664,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outIds.splice(place, 0, entryId);
 			changed = true;
 		}
+		if (dropOrphanedSyntheticToolResults(out)) changed = true;
 		return changed ? out : undefined;
 	}
 

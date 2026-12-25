@@ -16,7 +16,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { toEntryPatchData } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as sessionManager from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
@@ -39,13 +39,13 @@ function fakeKey(): string {
 async function openPartly(
 	dir: string,
 	from?: number,
-): Promise<{ file: string; manager: SessionManager; storage: FileSessionStorage }> {
+): Promise<{ file: string; manager: sessionManager.SessionManager; storage: FileSessionStorage }> {
 	const undo = deterministic(from);
 	const { file } = await generateEveryKindSession(dir);
 	undo();
 	const storage = new FileSessionStorage();
-	const before = { ...SessionManager.transcriptLoads };
-	const manager = await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
+	const before = { ...sessionManager.SessionManager.transcriptLoads };
+	const manager = await sessionManager.SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
 	expect(pathSince(before)).toBe("partial");
 	return { file, manager, storage };
 }
@@ -234,7 +234,10 @@ describe("another writer's append to a session read from its newest compaction o
 			spyOn(manager, "loadHistory").mockRejectedValueOnce(unread).mockRejectedValueOnce(unread);
 
 			const failure = { message: expect.stringContaining("Cannot read the older entries"), cause: unread };
-			await expect(manager.takeInForeignWrites()).rejects.toMatchObject(failure);
+			const error = await manager.takeInForeignWrites().catch((error: unknown) => error);
+			expect(typeof sessionManager.SessionForeignPatchHistoryUnreadError).toBe("function");
+			expect(error).toBeInstanceOf(sessionManager.SessionForeignPatchHistoryUnreadError);
+			expect(error).toMatchObject(failure);
 			expect(manager.getEntry(patchId)?.type).toBe("custom");
 			expect(manager.isHistoryLoaded()).toBe(false);
 			await expect(manager.takeInForeignWrites()).rejects.toMatchObject(failure);

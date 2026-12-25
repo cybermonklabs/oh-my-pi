@@ -6,6 +6,29 @@ export interface StoredSessionLine {
 	readonly bytes: number;
 }
 
+// A line's digest is kept beside its record, by the record's identity: a record goes into resume records and other
+// JSON a store writes, which a digest has no place in.
+const lineDigests = new WeakMap<StoredSessionLine, bigint>();
+
+/** The digest of a stored line's bytes, its line ending included: `bytes` as stored, or as UTF-8 text. */
+export function lineBytesDigest(bytes: Uint8Array | string): bigint {
+	return BigInt(Bun.hash.wyhash(typeof bytes === "string" ? Buffer.from(bytes, "utf8") : bytes));
+}
+
+/** `line`, with the digest of `bytes` (the line's bytes as stored, its line ending included) kept for it. */
+export function withLineDigest(line: StoredSessionLine, bytes: Uint8Array | string): StoredSessionLine {
+	lineDigests.set(line, lineBytesDigest(bytes));
+	return line;
+}
+
+/**
+ * The digest kept for `line` ({@link withLineDigest}), where its reader or writer had its bytes: what tells a line
+ * another writer rewrote in place from the one this manager knows. `undefined` when none was kept.
+ */
+export function storedLineDigest(line: StoredSessionLine): bigint | undefined {
+	return lineDigests.get(line);
+}
+
 // Parsing keeps provenance off the JSON objects. Migration, patching and cold conversion keep the same object.
 const parsedLines = new WeakMap<object, StoredSessionLine>();
 

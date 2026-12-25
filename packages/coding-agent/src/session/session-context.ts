@@ -462,6 +462,25 @@ export function isOrphanedSyntheticResult(branch: () => readonly SessionEntry[],
 	return true;
 }
 
+/** Remove synthetic placeholders whose calls are absent from the messages that will be replayed. */
+export function dropOrphanedSyntheticToolResults(messages: AgentMessage[]): boolean {
+	const emittedToolCallIds = new Set<string>();
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		for (const block of message.content) {
+			if (block.type === "toolCall") emittedToolCallIds.add(block.id);
+		}
+	}
+	let dropped = false;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (!isSyntheticToolResultMessage(message) || emittedToolCallIds.has(message.toolCallId)) continue;
+		messages.splice(i, 1);
+		dropped = true;
+	}
+	return dropped;
+}
+
 /**
  * The newest compaction on `path` allowed by the replay policy and readable by
  * `model`, or null when there is none. Without a model, only the replay policy
@@ -1185,34 +1204,8 @@ export function buildSessionContext(
 		}
 	}
 
-	// Heal a session whose history already carries an orphaned synthetic result:
-	// a not-executed placeholder whose `tool_use` is in no assistant turn on this
-	// path. A refused turn was dropped at persist time while the placeholders its
-	// calls produced were stored, so every later request replayed them as bare
-	// user messages — and the provider's refusal text used to be quoted inside
-	// them, which made the classifier refuse the next turn too, forever.
-	// Nothing below re-pairs such a result: the dangling-call pass
-	// above strips unanswered calls, never unanchored results.
-	//
-	// The predicate is the pairing itself, so it cannot miss a case or invent
-	// one: keep every result whose call is present, drop only a synthetic
-	// not-executed result whose call is absent. A real tool result is never
-	// synthetic, so it is never a candidate however its turn was stored.
-	if (!options?.transcript) {
-		const emittedToolCallIds = new Set<string>();
-		for (const message of messages) {
-			if (message.role !== "assistant") continue;
-			for (const block of message.content) {
-				if (block.type === "toolCall") emittedToolCallIds.add(block.id);
-			}
-		}
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const message = messages[i];
-			if (!isSyntheticToolResultMessage(message)) continue;
-			if (emittedToolCallIds.has(message.toolCallId)) continue;
-			messages.splice(i, 1);
-		}
-	}
+	// A refused turn can leave a synthetic result behind. Drop it before it is sent as a standalone user message.
+	if (!options?.transcript) dropOrphanedSyntheticToolResults(messages);
 
 	return {
 		messages,

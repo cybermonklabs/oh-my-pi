@@ -2823,7 +2823,7 @@ describe("snapcompact archive read by another model", () => {
 		expect(variant.deref()).toBeUndefined();
 	});
 
-	it.each(["control", "variant", "archive"])(
+	it.each(["control", "variant", "archive", "rewrite"])(
 		"keeps another process's compaction write through its own no-reasoning variant store (%s)",
 		async scenario => {
 			const root = path.join(tempDir, `archive-variant-race-${scenario}`);
@@ -2835,7 +2835,7 @@ describe("snapcompact archive read by another model", () => {
 			const compaction = latestCompaction(manager);
 			const note = "FOREIGN_VARIANT_VALUE";
 			const replacementArchive =
-				scenario === "archive"
+				scenario === "archive" || scenario === "rewrite"
 					? await renderArchive(compaction.firstKeptEntryId, "FOREIGN_REPLACED_ARCHIVE ")
 					: undefined;
 			const preserveData = replacementArchive?.preserveData ?? compaction.preserveData!;
@@ -2865,12 +2865,22 @@ describe("snapcompact archive read by another model", () => {
 				`
 import * as fs from "node:fs";
 import { toEntryPatchData } from ${JSON.stringify(patchModule)};
-const [file, payload] = process.argv.slice(2);
+const [file, payload, mode] = process.argv.slice(2);
 const lines = fs.readFileSync(file, "utf8").trimEnd().split("\\n");
+const patches = JSON.parse(fs.readFileSync(payload, "utf8"));
+if (mode === "rewrite") {
+	const { entryId, entry } = patches[0];
+	const at = lines.findIndex(line => JSON.parse(line).id === entryId);
+	if (at < 0) throw new Error("The journal has no compaction to rewrite");
+	lines[at] = JSON.stringify({ ...JSON.parse(lines[at]), ...entry });
+	fs.writeFileSync(file, lines.join("\\n") + "\\n");
+	process.stdout.write(JSON.stringify({ id: entryId, pid: process.pid }));
+	process.exit(0);
+}
 const record = {
 	type: "custom", customType: "entry_patch", id: crypto.randomUUID().slice(0, 8),
 	parentId: JSON.parse(lines.at(-1)).id, timestamp: new Date().toISOString(),
-	data: toEntryPatchData(JSON.parse(fs.readFileSync(payload, "utf8"))),
+	data: toEntryPatchData(patches),
 };
 fs.appendFileSync(file, JSON.stringify(record) + "\\n");
 process.stdout.write(JSON.stringify({ id: record.id, pid: process.pid }));
@@ -2886,7 +2896,7 @@ process.stdout.write(JSON.stringify({ id: record.id, pid: process.pid }));
 				localWrites++;
 				if (firstAttempt && scenario !== "control") {
 					firstAttempt = false;
-					const child = Bun.spawn([process.execPath, childScript, sessionFile, childData], {
+					const child = Bun.spawn([process.execPath, childScript, sessionFile, childData, scenario], {
 						stdout: "pipe",
 						stderr: "pipe",
 					});
@@ -2945,13 +2955,13 @@ process.stdout.write(JSON.stringify({ id: record.id, pid: process.pid }));
 				expect(evidence.requests).toBe(1);
 				if (scenario !== "control") {
 					expect(foreignPid).not.toBe(process.pid);
-					expect(evidence.patches.some(record => record.foreign)).toBe(true);
+					if (scenario !== "rewrite") expect(evidence.patches.some(record => record.foreign)).toBe(true);
 				}
 				expect(evidence.liveReplacement).toBe(scenario !== "control");
 				expect(evidence.providerReplacement).toBe(scenario !== "control");
 				expect({ variant: evidence.durableReplacement, archive: evidence.durableNewArchive }).toEqual({
 					variant: scenario !== "control",
-					archive: scenario === "archive",
+					archive: scenario === "archive" || scenario === "rewrite",
 				});
 			} finally {
 				await reopened.close();

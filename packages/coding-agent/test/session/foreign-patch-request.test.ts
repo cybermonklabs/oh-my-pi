@@ -90,12 +90,19 @@ const backends: Backend[] = [
 
 /**
  * What the other writer commits: entry patches, and a prune record of tool results. With `unbreak`, it first drops
- * the line a writer broke off (see `seedAndResume`), so its own write is an append, not a whole rewrite.
+ * the line a writer broke off (see `seedAndResume`), so its own write is an append, not a whole rewrite. With
+ * `rewrite`, it rewrites the journal whole instead: by hand, the stored text with each `replace` pair's first value
+ * replaced by its second and, with `swap`, the two lines holding its two values swapped, written over the journal,
+ * or, on SQL storage, by a session manager that patches and then calls
+ * `rewriteEntries`, which writes the patch's effect into the entry's own line. With `probe`, it appends a record that
+ * changes no entry (after the hand rewrite, when there is one).
  */
 interface Commit {
 	patches: unknown[];
 	prune?: { results: { entryId: string; notice: string; prunedAt: number }[] };
 	unbreak?: boolean;
+	rewrite?: { replace: [string, string][]; swap?: [string, string]; by: "hand" | "manager" };
+	probe?: boolean;
 }
 
 /**
@@ -111,37 +118,77 @@ function writerScript(): string {
 		`import { SessionManager } from ${JSON.stringify(SESSION_MANAGER_MODULE)};`,
 		`import { SqlSessionStorage } from ${JSON.stringify(SQL_STORAGE_MODULE)};`,
 		"const work = JSON.parse(process.argv[2]);",
-		"if (work.adapter === 'file') {",
-		"	if (work.commit.unbreak) {",
-		'		const kept = fs.readFileSync(work.file, "utf8").split("\\n").filter(line => !line.includes(\'"id":"broken0\'));',
-		'		fs.writeFileSync(work.file, kept.join("\\n"));',
+		"const rewrite = work.commit.rewrite;",
+		"const replaced = text => {",
+		"	for (const [from, to] of rewrite.replace) {",
+		"		if (!text.includes(from)) throw new Error(`The journal does not hold ${from}`);",
+		"		text = text.replaceAll(from, to);",
 		"	}",
-		'	const text = fs.readFileSync(work.file, "utf8");',
-		'	let parentId = JSON.parse(text.trimEnd().split("\\n").at(-1)).id;',
-		"	const lines = [];",
-		"	const append = fields => {",
-		'		const id = crypto.randomUUID().replaceAll("-", "").slice(0, 8);',
-		"		lines.push(JSON.stringify({ ...fields, id, parentId, timestamp: new Date().toISOString() }));",
-		"		parentId = id;",
-		"	};",
-		'	append({ type: "custom", customType: "entry_patch", data: toEntryPatchData(work.commit.patches) });',
-		'	if (work.commit.prune) append({ type: "custom", customType: "tool_result_prune", data: work.commit.prune });',
-		'	fs.appendFileSync(work.file, lines.join("\\n") + "\\n");',
+		"	if (rewrite.swap) {",
+		'		const lines = text.split("\\n");',
+		"		const [a, b] = rewrite.swap.map(marker => lines.findIndex(line => line.includes(marker)));",
+		'		if (a < 0 || b < 0) throw new Error("The journal does not hold both lines to swap");',
+		"		[lines[a], lines[b]] = [lines[b], lines[a]];",
+		'		text = lines.join("\\n");',
+		"	}",
+		"	return text;",
+		"};",
+		"const record = (fields, parentId) => ({",
+		"	...fields,",
+		'	id: crypto.randomUUID().replaceAll("-", "").slice(0, 8),',
+		"	parentId,",
+		"	timestamp: new Date().toISOString(),",
+		"});",
+		"/** The rewritten text, with the probe record after its last line when asked. */",
+		"const handRewritten = text => {",
+		"	let next = replaced(text);",
+		'	const last = JSON.parse(next.trimEnd().split("\\n").at(-1)).id;',
+		'	if (work.commit.probe) next += JSON.stringify(record({ type: "custom", customType: "probe", data: {} }, last)) + "\\n";',
+		"	return next;",
+		"};",
+		"if (work.adapter === 'file') {",
+		"	if (rewrite) {",
+		'		fs.writeFileSync(work.file, handRewritten(fs.readFileSync(work.file, "utf8")));',
+		"	} else {",
+		"		if (work.commit.unbreak) {",
+		'			const kept = fs.readFileSync(work.file, "utf8").split("\\n").filter(line => !line.includes(\'"id":"broken0\'));',
+		'			fs.writeFileSync(work.file, kept.join("\\n"));',
+		"		}",
+		'		const text = fs.readFileSync(work.file, "utf8");',
+		'		let parentId = JSON.parse(text.trimEnd().split("\\n").at(-1)).id;',
+		"		const lines = [];",
+		"		const append = fields => {",
+		'			const id = crypto.randomUUID().replaceAll("-", "").slice(0, 8);',
+		"			lines.push(JSON.stringify({ ...fields, id, parentId, timestamp: new Date().toISOString() }));",
+		"			parentId = id;",
+		"		};",
+		'		if (work.commit.probe) append({ type: "custom", customType: "probe", data: {} });',
+		'		else append({ type: "custom", customType: "entry_patch", data: toEntryPatchData(work.commit.patches) });',
+		'		if (work.commit.prune) append({ type: "custom", customType: "tool_result_prune", data: work.commit.prune });',
+		'		fs.appendFileSync(work.file, lines.join("\\n") + "\\n");',
+		"	}",
 		"} else {",
 		"	const client = new SQL(work.url);",
 		"	const storage = await SqlSessionStorage.create({ client, table: work.table, adapter: work.adapter, claims: false });",
-		"	if (work.commit.unbreak) {",
-		"		const text = await storage.readText(work.file);",
-		'		await storage.writeText(work.file, text.split("\\n").filter(line => !line.includes(\'"id":"broken0\')).join("\\n"));',
+		"	if (rewrite?.by === 'hand') {",
+		"		await storage.writeText(work.file, handRewritten(await storage.readText(work.file)));",
 		"		await storage.drain();",
+		"	} else {",
+		"		if (work.commit.unbreak) {",
+		"			const text = await storage.readText(work.file);",
+		'			await storage.writeText(work.file, text.split("\\n").filter(line => !line.includes(\'"id":"broken0\')).join("\\n"));',
+		"			await storage.drain();",
+		"		}",
+		"		const manager = await SessionManager.open(work.file, path.dirname(work.file), storage, { suppressBreadcrumb: true, throwIfMissing: true });",
+		"		await manager.patchEntries(work.commit.patches);",
+		'		if (work.commit.prune) manager.appendCustomEntry("tool_result_prune", work.commit.prune);',
+		'		if (work.commit.probe) manager.appendCustomEntry("probe", {});',
+		"		if (rewrite) await manager.rewriteEntries();",
+		"		await manager.flush();",
+		"		await storage.drain();",
+		'		if (manager.getSessionFile() !== work.file) throw new Error("The writer changed the session key");',
+		"		await manager.close();",
 		"	}",
-		"	const manager = await SessionManager.open(work.file, path.dirname(work.file), storage, { suppressBreadcrumb: true, throwIfMissing: true });",
-		"	await manager.patchEntries(work.commit.patches);",
-		'	if (work.commit.prune) manager.appendCustomEntry("tool_result_prune", work.commit.prune);',
-		"	await manager.flush();",
-		"	await storage.drain();",
-		'	if (manager.getSessionFile() !== work.file) throw new Error("The writer changed the session key");',
-		"	await manager.close();",
 		"	await client.end();",
 		"}",
 		"process.stdout.write(JSON.stringify({ pid: process.pid }));",
@@ -225,15 +272,23 @@ for (const backend of backends) {
 		 * A session with an answered tool call, a note that holds a secret and a failed reply the context carries on
 		 * the prompt before it; this session resumes it. With `synthetic`, the tool call's result is a placeholder
 		 * for a call that never ran, as an aborted turn leaves one; with `emptyResult`, its text is empty. With
-		 * `failedCall`, the failed reply made a tool call, which a result answers.
+		 * `failedCall`, the failed reply made a tool call, which a result answers; with `labels`, the note has those
+		 * labels, one record each, in that order.
 		 */
 		async function seedAndResume(
-			options: { synthetic?: boolean; malformed?: boolean; emptyResult?: boolean; failedCall?: boolean } = {},
+			options: {
+				synthetic?: boolean;
+				malformed?: boolean;
+				emptyResult?: boolean;
+				failedCall?: boolean;
+				labels?: string[];
+			} = {},
 		): Promise<{
 			file: string;
 			manager: SessionManager;
 			call: string;
 			result: string;
+			done: string;
 			note: string;
 			failed: string;
 		}> {
@@ -268,8 +323,9 @@ for (const backend of backends) {
 				...(options.synthetic ? { details: { __synthetic: true, source: "assistant_stop_aborted" } } : {}),
 				timestamp: Date.now(),
 			});
-			reply("seed tool complete", "stop");
+			const done = reply("seed tool complete", "stop");
 			const note = creator.appendCustomMessageEntry("secret_note", REVOKED_NOTE, true);
+			for (const label of options.labels ?? []) creator.appendLabelChange(note, label);
 			user("seed failed input");
 			const failed = reply(FAILED_G, "error", options.failedCall === true, FAILED_CALL);
 			if (options.failedCall) {
@@ -300,7 +356,7 @@ for (const backend of backends) {
 				throwIfMissing: true,
 			});
 			manager.claimForWriting();
-			return { file, manager, call, result, note, failed };
+			return { file, manager, call, result, done, note, failed };
 		}
 
 		/** The other writer commits `commit` to `file` and exits. */
@@ -1019,5 +1075,630 @@ for (const backend of backends) {
 			},
 			60_000,
 		);
+
+		/** The text of the note as the live messages hold it. */
+		function liveNoteOf(agentSession: AgentSession): unknown {
+			const note = agentSession.messages.find(
+				message => message.role === "custom" && message.customType === "secret_note",
+			);
+			return note && "content" in note ? note.content : undefined;
+		}
+
+		/** The text blocks of the message entry `id` holds. */
+		function textOfEntry(manager: SessionManager, id: string): string[] {
+			const entry = manager.getEntries().find(candidate => candidate.id === id);
+			if (entry?.type !== "message" || !("content" in entry.message)) return [];
+			const content = entry.message.content;
+			if (typeof content === "string") return [content];
+			return content.flatMap(part => (part.type === "text" ? [part.text] : []));
+		}
+
+		/** `elidedOutputTokens` of the message entry `id` holds. */
+		function elidedOf(manager: SessionManager, id: string): unknown {
+			const entry = manager.getEntries().find(candidate => candidate.id === id);
+			return entry?.type === "message" && "elidedOutputTokens" in entry.message
+				? entry.message.elidedOutputTokens
+				: undefined;
+		}
+
+		const rewriters = backend.adapter === "file" ? (["hand"] as const) : (["hand", "manager"] as const);
+		it.each(rewriters.map(by => ({ by })))(
+			"takes in a note another writer rewrote in place ($by), for the first request, the live messages and the journal",
+			async ({ by }) => {
+				const { file, manager, note } = await seedAndResume();
+				const { fetchProbe, payloads } = probe(["RUN_COMPLETE"]);
+				const agentSession = session(manager, fetchProbe);
+				convertToLlm(agentSession.messages);
+				const leaf = manager.getLeafId();
+				const writer = await commitElsewhere(file, {
+					patches: by === "manager" ? [{ entryId: note, entry: { content: "SAFE_NOTE" } }] : [],
+					rewrite: { replace: [[REVOKED_NOTE, "SAFE_NOTE"]], by },
+				});
+
+				await agentSession.prompt("first prompt after the rewrite");
+				await agentSession.waitForIdle();
+				await manager.flush();
+				await storage.drain();
+
+				const first = payloads[0] ?? "";
+				const prompted = manager
+					.getEntries()
+					.find(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "user" &&
+							JSON.stringify(entry.message.content).includes("first prompt after the rewrite"),
+					);
+				const journal = await storage.readText(file);
+				expect({
+					otherProcess: writer !== process.pid,
+					sameJournal: manager.getSessionFile() === file,
+					requests: payloads.length,
+					oldSent: first.includes(REVOKED_NOTE),
+					newSent: first.includes("SAFE_NOTE"),
+					liveNote: liveNoteOf(agentSession),
+					promptParent: prompted?.parentId,
+					journalOld: journal.includes(REVOKED_NOTE),
+					journalNew: journal.includes("SAFE_NOTE"),
+				}).toEqual({
+					otherProcess: true,
+					sameJournal: true,
+					requests: 1,
+					oldSent: false,
+					newSent: true,
+					liveNote: "SAFE_NOTE",
+					promptParent: leaf,
+					journalOld: false,
+					journalNew: true,
+				});
+			},
+			60_000,
+		);
+
+		it.each(
+			backend.adapter === "file"
+				? ["append-only", "resized-rewrite", "same-boundary-rewrite", "retired-entry"]
+				: ["retired-entry"],
+		)(
+			"sends only journal records visible to the foreign-write reader (%s)",
+			async scenario => {
+				const { file, manager, note } = await seedAndResume();
+				const { fetchProbe, payloads } = probe(["RUN_COMPLETE", "RUN_COMPLETE"]);
+				const agentSession = session(manager, fetchProbe);
+				convertToLlm(agentSession.messages);
+				const oldMarker = REVOKED_NOTE;
+				const sameLength = "REPLACEMENT".padEnd(oldMarker.length + 5, "_");
+				expect(sameLength.length - oldMarker.length).toBe(" tool".length);
+				expect(sameLength).not.toBe(oldMarker);
+				const newMarker = scenario === "same-boundary-rewrite" ? sameLength : "VISIBLE_NOTE_REPLACEMENT";
+				const original = await storage.readText(file);
+				const lastOriginalLine = original.trimEnd().split("\n").at(-1)!;
+				const noteLine = original.split("\n").find(line => line.includes(oldMarker));
+				if (!noteLine) throw new Error("Seeded note line missing");
+				expect(lastOriginalLine).not.toContain(oldMarker);
+				const record = JSON.parse(noteLine) as { id: string; parentId: string | null; timestamp: string };
+				expect(record.id).toBe(note);
+				const retired = JSON.stringify({
+					type: "custom",
+					customType: "retired_note",
+					data: {},
+					id: record.id,
+					parentId: record.parentId,
+					timestamp: record.timestamp,
+				});
+				const commit: Commit = {
+					patches: [],
+					probe: scenario === "append-only" || scenario === "same-boundary-rewrite",
+				};
+				if (scenario === "retired-entry") commit.rewrite = { replace: [[noteLine, retired]], by: "hand" };
+				else if (scenario === "same-boundary-rewrite") {
+					commit.rewrite = {
+						replace: [
+							[oldMarker, newMarker],
+							["seed tool input", "seed input"],
+						],
+						by: "hand",
+					};
+				} else if (scenario !== "append-only") commit.rewrite = { replace: [[oldMarker, newMarker]], by: "hand" };
+				const writer = await commitElsewhere(file, commit);
+				const landed = await storage.readText(file);
+				const offset = original.indexOf(lastOriginalLine);
+				const boundarySame = landed.slice(offset, offset + lastOriginalLine.length) === lastOriginalLine;
+				if (scenario === "same-boundary-rewrite") {
+					expect(boundarySame).toBe(true);
+					expect(landed.slice(offset + lastOriginalLine.length + 1).trim()).toContain('"customType":"probe"');
+				}
+				expect(Buffer.byteLength(landed)).not.toBe(Buffer.byteLength(original));
+				expect(writer).not.toBe(process.pid);
+				const observedDiskMarker =
+					scenario === "append-only" ? oldMarker : scenario === "retired-entry" ? null : newMarker;
+				if (observedDiskMarker) expect(landed).toContain(observedDiskMarker);
+				await agentSession.prompt("First request after the second writer.");
+				await agentSession.waitForIdle();
+				await agentSession.prompt("Second request after the second writer.");
+				await agentSession.waitForIdle();
+				await manager.flush();
+				const reloaded = await SessionManager.open(file, path.dirname(file), storage, {
+					suppressBreadcrumb: true,
+					throwIfMissing: true,
+				});
+				try {
+					const diskContext = JSON.stringify(reloaded.buildSessionContext().messages);
+					const flags = (raw: string) => ({ old: raw.includes(oldMarker), replacement: raw.includes(newMarker) });
+					const evidence = {
+						scenario,
+						writer,
+						reader: process.pid,
+						boundarySame,
+						originalBytes: Buffer.byteLength(original),
+						landedBytes: Buffer.byteLength(landed),
+						actualEntry: manager.getEntry(note)?.type,
+						expectedEntry: reloaded.getEntry(note)?.type,
+						live: flags(JSON.stringify(agentSession.messages)),
+						disk: flags(diskContext),
+						requests: payloads.map(flags),
+					};
+					const expected = {
+						old: scenario === "append-only",
+						replacement: scenario !== "append-only" && scenario !== "retired-entry",
+					};
+					expect(evidence.disk).toEqual(expected);
+					expect(evidence.actualEntry).toBe(evidence.expectedEntry);
+					// A cancelling-length rewrite leaves the frontier where an ordinary append would leave it.
+					const requestExpected =
+						scenario === "same-boundary-rewrite" ? { old: true, replacement: false } : expected;
+					expect(evidence.requests).toEqual([requestExpected, requestExpected]);
+					expect(evidence.live).toEqual(requestExpected);
+				} finally {
+					await reloaded.close();
+				}
+			},
+			60_000,
+		);
+
+		it.each([
+			{ result: "a synthetic result", synthetic: true },
+			{ result: "a real result", synthetic: false },
+		])(
+			"replays a retired assistant with $result during the next request",
+			async ({ synthetic }) => {
+				const { file, manager, call } = await seedAndResume({ synthetic });
+				const reply = "seed calling the tool";
+				const { fetchProbe, payloads } = probe(["TOOL", "RUN_COMPLETE"]);
+				const agentSession = session(manager, fetchProbe, async () => {
+					const text = await storage.readText(file);
+					const line = text.split("\n").find(line => line.includes(`"id":"${call}"`));
+					if (!line) throw new Error("Expected the assistant with the original tool call");
+					const { id, parentId, timestamp } = JSON.parse(line) as {
+						id: string;
+						parentId: string | null;
+						timestamp: string;
+					};
+					const metadata = JSON.stringify({
+						type: "custom",
+						customType: "retired_reply",
+						id,
+						parentId,
+						timestamp,
+					});
+					await commitElsewhere(file, { patches: [], rewrite: { replace: [[line, metadata]], by: "hand" } });
+				});
+
+				await agentSession.prompt("Run the tool while another writer retires its old reply.");
+				await agentSession.waitForIdle();
+				await manager.flush();
+				expect(manager.getEntry(call)?.type).toBe("custom");
+				expect(payloads).toHaveLength(2);
+				expect(payloads.map(payload => payload.includes(reply))).toEqual([true, false]);
+				expect(payloads.map(payload => payload.includes(RESULT))).toEqual([true, !synthetic]);
+				expect(payloads[1]).toContain("LIVE_TOOL_RESULT");
+				expect(shapeOf(agentSession.messages).includes(`toolResult:${RESULT}`)).toBe(!synthetic);
+			},
+			60_000,
+		);
+
+		it("keeps the foreign note when a prepared patch loses the publish race", async () => {
+			const { file, manager, note } = await seedAndResume();
+			const { fetchProbe, payloads } = probe(["RUN_COMPLETE"]);
+			const agentSession = session(manager, fetchProbe);
+			const safe = "FOREIGN_COMMITTED_VALUE";
+			const prepared = "PREPARED_STALE_VALUE";
+			let foreignPid: number | undefined;
+			const patchEntries = manager.patchEntries.bind(manager);
+			spyOn(manager, "patchEntries").mockImplementationOnce(async patches => {
+				// The ordinary method receives the prepared value only after the conditional caller has chosen it.
+				expect(patches).toEqual([{ entryId: note, entry: { content: prepared } }]);
+				foreignPid = await commitElsewhere(file, { patches: [{ entryId: note, entry: { content: safe } }] });
+				await patchEntries(patches);
+			});
+			await manager.patchEntriesWith(() => [{ entryId: note, entry: { content: prepared } }]);
+			await manager.flush();
+			await storage.drain();
+			await agentSession.prompt("Observe the conditional patch result.");
+			await agentSession.waitForIdle();
+			await manager.flush();
+			const reopened = await SessionManager.open(file, path.dirname(file), storage, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			try {
+				const observed = (current: SessionManager) => {
+					const entry = current.getEntry(note);
+					return entry?.type === "custom_message" ? entry.content : entry?.type;
+				};
+				const request = payloads[0] ?? "";
+				const evidence = {
+					adapter: backend.adapter,
+					foreignPid,
+					readerPid: process.pid,
+					requests: payloads.length,
+					sameJournal: manager.getSessionFile() === file,
+					active: observed(manager),
+					durable: observed(reopened),
+					safe: request.includes(safe),
+					stale: request.includes(prepared),
+				};
+				expect(foreignPid).not.toBe(process.pid);
+				expect({
+					active: evidence.active,
+					durable: evidence.durable,
+					safe: evidence.safe,
+					stale: evidence.stale,
+					requests: evidence.requests,
+					sameJournal: evidence.sameJournal,
+				}).toEqual({
+					active: safe,
+					durable: safe,
+					safe: true,
+					stale: false,
+					requests: 1,
+					sameJournal: true,
+				});
+			} finally {
+				await reopened.close();
+			}
+		}, 60_000);
+
+		it.skipIf(backend.adapter !== "file")(
+			"keeps sending after an unmergeable inline-edit rewrite moves to a sibling",
+			async () => {
+				const { file, manager } = await seedAndResume();
+				const localReply = "REPLY KEPT AFTER LOCAL SHAKE";
+				const foreignReply = "REWRITE KEPT IN THE ORIGINAL JOURNAL";
+				const thinking = "Reasoning removed by the local shake.";
+				manager.appendMessage({ role: "user", content: "Seed the reply to shake.", timestamp: Date.now() });
+				manager.appendMessage({
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking },
+						{ type: "text", text: localReply },
+					],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					timestamp: Date.now(),
+					usage,
+					stopReason: "stop",
+				});
+				await manager.flush();
+				const { fetchProbe, payloads } = probe(["RUN_COMPLETE", "RUN_COMPLETE"]);
+				const agentSession = session(manager, fetchProbe);
+				const rewrite = manager.rewriteEntries.bind(manager);
+				spyOn(manager, "rewriteEntries").mockImplementationOnce(async () => {
+					await commitElsewhere(file, {
+						patches: [],
+						rewrite: { replace: [[localReply, foreignReply]], by: "hand" },
+					});
+					await rewrite();
+				});
+				expect((await agentSession.shake("thinking")).thinkingBlocksDropped).toBe(1);
+				const sibling = manager.getSessionFile()!;
+				expect(sibling).not.toBe(file);
+				for (const prompt of ["first after the sibling move", "second after the sibling move"]) {
+					await agentSession.prompt(prompt);
+					await agentSession.waitForIdle();
+				}
+				await manager.flush();
+				expect(payloads).toHaveLength(2);
+				expect(payloads.every(payload => payload.includes(localReply))).toBe(true);
+				const original = await storage.readText(file);
+				expect(original).toContain(foreignReply);
+				expect(original).toContain(thinking);
+				const writtenSibling = await storage.readText(sibling);
+				expect(writtenSibling).not.toContain(thinking);
+				expect(writtenSibling).toContain("second after the sibling move");
+			},
+			60_000,
+		);
+
+		it("keeps this session's patch of a reply's other field when another writer rewrote the reply's text", async () => {
+			const { file, manager, done } = await seedAndResume();
+			const { fetchProbe, payloads } = probe(["RUN_COMPLETE"]);
+			const agentSession = session(manager, fetchProbe);
+			await manager.patchEntries([{ entryId: done, message: { elidedOutputTokens: 7 } }]);
+			await manager.flush();
+			await storage.drain();
+			await commitElsewhere(file, {
+				patches: [],
+				rewrite: { replace: [["seed tool complete", "SEED TOOL REWRITTEN"]], by: "hand" },
+			});
+
+			await agentSession.prompt("prompt after the reply's rewrite");
+			await agentSession.waitForIdle();
+
+			const first = payloads[0] ?? "";
+			expect({
+				text: textOfEntry(manager, done),
+				elided: elidedOf(manager, done),
+				newSent: first.includes("SEED TOOL REWRITTEN"),
+				oldSent: first.includes("seed tool complete"),
+			}).toEqual({ text: ["SEED TOOL REWRITTEN"], elided: 7, newSent: true, oldSent: false });
+		}, 60_000);
+
+		it("lets this session's later patch stand over the other writer's earlier one, as a reload after its write does", async () => {
+			const { file, manager, note } = await seedAndResume();
+			const { fetchProbe, payloads } = probe(["RUN_COMPLETE"]);
+			const agentSession = session(manager, fetchProbe);
+			// The other writer's record lands first; this session, which has not read it, patches the same field.
+			await commitElsewhere(file, { patches: [{ entryId: note, entry: { content: "THEIRS_NOTE" } }] });
+			await manager.patchEntries([{ entryId: note, entry: { content: "OWN_NOTE" } }]);
+			await manager.flush();
+			await storage.drain();
+
+			await agentSession.prompt("prompt after both patches");
+			await agentSession.waitForIdle();
+			await manager.flush();
+			await storage.drain();
+
+			const first = payloads[0] ?? "";
+			const reopened = await SessionManager.open(file, path.dirname(file), storage, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			const reloaded = reopened.getEntries().find(entry => entry.id === note);
+			await reopened.close();
+			expect({
+				liveNote: liveNoteOf(agentSession),
+				ownSent: first.includes("OWN_NOTE"),
+				theirsSent: first.includes("THEIRS_NOTE"),
+				reloaded: reloaded?.type === "custom_message" ? reloaded.content : undefined,
+			}).toEqual({ liveNote: "OWN_NOTE", ownSent: true, theirsSent: false, reloaded: "OWN_NOTE" });
+		}, 60_000);
+
+		it("takes in a shared patch record the other writer retargeted: the former target goes back to its line", async () => {
+			const { file, manager, call, done } = await seedAndResume();
+			const { fetchProbe } = probe(["RUN_COMPLETE"]);
+			const agentSession = session(manager, fetchProbe);
+			await manager.patchEntries([{ entryId: done, message: { elidedOutputTokens: 9 } }]);
+			await manager.flush();
+			await storage.drain();
+			// The record's target id is replaced in its own line (the ids are as long as each other), and a value
+			// before it grows, so the stored size changes with nothing appended.
+			await commitElsewhere(file, {
+				patches: [],
+				rewrite: {
+					replace: [
+						[`"entryId":"${done}"`, `"entryId":"${call}"`],
+						["seed tool input", "seed tool input, rewritten"],
+					],
+					by: "hand",
+				},
+			});
+
+			await agentSession.prompt("prompt after the retargeted record");
+			await agentSession.waitForIdle();
+
+			expect({ former: elidedOf(manager, done), retargeted: elidedOf(manager, call) }).toEqual({
+				former: undefined,
+				retargeted: 9,
+			});
+		}, 60_000);
+
+		it("applies the other writer's prune before its patch of one tool result, as a load does", async () => {
+			const { file, manager, result } = await seedAndResume();
+			const { fetchProbe, payloads } = probe(["RUN_COMPLETE"]);
+			const agentSession = session(manager, fetchProbe);
+			// In the file the patch comes first, then the prune.
+			await commitElsewhere(file, {
+				patches: [{ entryId: result, message: { content: [{ type: "text", text: "PATCHED_RESULT" }] } }],
+				prune: { results: [{ entryId: result, notice: "PRUNE_NOTICE", prunedAt: Date.now() }] },
+			});
+
+			await agentSession.prompt("prompt after the prune and the patch");
+			await agentSession.waitForIdle();
+
+			const first = payloads[0] ?? "";
+			expect({
+				patched: first.includes("PATCHED_RESULT"),
+				notice: first.includes("PRUNE_NOTICE"),
+				original: first.includes(RESULT),
+			}).toEqual({ patched: true, notice: false, original: false });
+		}, 60_000);
+
+		it("takes in a label another writer rewrote in place", async () => {
+			const { file, manager, note } = await seedAndResume({ labels: ["OLD_LABEL"] });
+			const { fetchProbe } = probe(["RUN_COMPLETE"]);
+			const agentSession = session(manager, fetchProbe);
+			await commitElsewhere(file, {
+				patches: [],
+				rewrite: { replace: [["OLD_LABEL", "RENAMED_LABEL"]], by: "hand" },
+			});
+
+			await agentSession.prompt("prompt after the label's rewrite");
+			await agentSession.waitForIdle();
+
+			expect(manager.getLabel(note)).toBe("RENAMED_LABEL");
+		}, 60_000);
+
+		it("folds an in-place title record from the title the manager held before the rewrite", async () => {
+			const { file, manager } = await seedAndResume();
+			try {
+				await manager.setSessionName("Earlier user title", "user");
+				await manager.setSessionName("Current user title", "user");
+				await manager.flush();
+				const before = manager.getSessionName();
+				await commitElsewhere(file, {
+					patches: [],
+					rewrite: {
+						replace: [
+							[
+								'"title":"Current user title","source":"user","previousTitle":"Earlier user title"',
+								'"title":"Rewritten automatic title","source":"auto","previousTitle":"Earlier user title"',
+							],
+						],
+						by: "hand",
+					},
+				});
+
+				const tookIn = await manager.takeInForeignWrites();
+				await manager.flush();
+				const reopened = await SessionManager.open(file, path.dirname(file), storage, {
+					suppressBreadcrumb: true,
+					throwIfMissing: true,
+				});
+				try {
+					expect({ before, tookIn, live: manager.getSessionName(), reopened: reopened.getSessionName() }).toEqual({
+						before: "Current user title",
+						tookIn: true,
+						live: "Earlier user title",
+						reopened: "Earlier user title",
+					});
+				} finally {
+					await reopened.close();
+				}
+			} finally {
+				await manager.close();
+			}
+		}, 60_000);
+
+		it("gives the label a reload gives when another writer swapped two label records of one entry", async () => {
+			const { file, manager, note } = await seedAndResume({ labels: ["LABEL_FIRST", "LABEL_LAST"] });
+			const { fetchProbe } = probe(["RUN_COMPLETE"]);
+			const agentSession = session(manager, fetchProbe);
+			const before = manager.getLabel(note);
+			// The later record now comes first in the file, so a load gives the other one; the first label grows, so
+			// the stored size changes with nothing appended.
+			await commitElsewhere(file, {
+				patches: [],
+				rewrite: {
+					replace: [['"label":"LABEL_FIRST"', '"label":"LABEL_FIRST_GROWN"']],
+					swap: ['"label":"LABEL_FIRST_GROWN"', '"label":"LABEL_LAST"'],
+					by: "hand",
+				},
+			});
+
+			await agentSession.prompt("prompt after the swap");
+			await agentSession.waitForIdle();
+			await manager.flush();
+			await storage.drain();
+			const reopened = await SessionManager.open(file, path.dirname(file), storage, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			const reloaded = reopened.getLabel(note);
+
+			expect({ before, live: manager.getLabel(note), reloaded }).toEqual({
+				before: "LABEL_LAST",
+				live: "LABEL_FIRST_GROWN",
+				reloaded: "LABEL_FIRST_GROWN",
+			});
+		}, 60_000);
+
+		it.skipIf(backend.adapter !== "file")(
+			"takes in another writer's plain append by its bytes alone, with no whole read or write",
+			async () => {
+				const { file, manager } = await seedAndResume();
+				const sizeBefore = storage.statSync(file).size;
+				await commitElsewhere(file, { patches: [], probe: true });
+				const appended = storage.statSync(file).size - sizeBefore;
+				const ranges: number[] = [];
+				const readRange = storage.readTextRangeSync!.bind(storage);
+				spyOn(storage, "readTextRangeSync").mockImplementation((at: string, start: number, end: number) => {
+					ranges.push(end - start);
+					return readRange(at, start, end);
+				});
+				let wholeReads = 0;
+				for (const name of ["readText", "readTextSync", "readChunks", "readTextFrom"] as const) {
+					const read = (storage as unknown as Record<string, (...args: unknown[]) => unknown>)[name]?.bind(
+						storage,
+					);
+					if (!read) continue;
+					spyOn(storage as unknown as Record<string, (...args: unknown[]) => unknown>, name).mockImplementation(
+						(...args: unknown[]) => {
+							wholeReads++;
+							return read(...args);
+						},
+					);
+				}
+				let wholeWrites = 0;
+				for (const name of ["writeTextSync", "writeLinesSync", "writeTextAtomic", "writeLinesAtomic"] as const) {
+					const write = (storage as unknown as Record<string, (...args: unknown[]) => unknown>)[name]?.bind(
+						storage,
+					);
+					if (!write) continue;
+					spyOn(storage as unknown as Record<string, (...args: unknown[]) => unknown>, name).mockImplementation(
+						(...args: unknown[]) => {
+							wholeWrites++;
+							return write(...args);
+						},
+					);
+				}
+
+				manager.appendCustomEntry("local_probe", {});
+				await manager.flush();
+
+				expect({
+					probes: manager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "probe")
+						.length,
+					// Bounded reads only: the head, which names the session; the frontier's last line, which proves it is
+					// where this session wrote it; the appended bytes.
+					reads: ranges.length,
+					appendedRead: ranges.includes(appended),
+					wholeReads,
+					wholeWrites,
+				}).toEqual({ probes: 1, reads: 3, appendedRead: true, wholeReads: 0, wholeWrites: 0 });
+			},
+			60_000,
+		);
+
+		it("names no entry when the other writer only appends, before and after a take-in", async () => {
+			const { file, manager, note } = await seedAndResume();
+			const { fetchProbe, payloads } = probe(["RUN_COMPLETE", "RUN_COMPLETE", "RUN_COMPLETE"]);
+			const agentSession = session(manager, fetchProbe);
+			const named: string[] = [];
+			manager.onForeignEntryPatches(ids => named.push(...ids));
+
+			await commitElsewhere(file, { patches: [], probe: true });
+			await agentSession.prompt("first prompt");
+			await agentSession.waitForIdle();
+			const afterAppend = [...named];
+			await commitElsewhere(file, {
+				patches: [],
+				rewrite: { replace: [[REVOKED_NOTE, "SAFE_NOTE"]], by: "hand" },
+			});
+			await agentSession.prompt("second prompt");
+			await agentSession.waitForIdle();
+			const afterRewrite = [...named];
+			await commitElsewhere(file, { patches: [], probe: true });
+			await agentSession.prompt("third prompt");
+			await agentSession.waitForIdle();
+
+			expect({
+				afterAppend,
+				rewriteNamesNote: afterRewrite.includes(note),
+				afterSecondAppend: named.slice(afterRewrite.length),
+				firstOld: (payloads[0] ?? "").includes(REVOKED_NOTE),
+				secondNew: (payloads[1] ?? "").includes("SAFE_NOTE"),
+				probes: manager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "probe")
+					.length,
+			}).toEqual({
+				afterAppend: [],
+				rewriteNamesNote: true,
+				afterSecondAppend: [],
+				firstOld: true,
+				secondNew: true,
+				probes: 2,
+			});
+		}, 60_000);
 	});
 }
