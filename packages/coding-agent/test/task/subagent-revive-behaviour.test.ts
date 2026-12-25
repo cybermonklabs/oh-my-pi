@@ -38,6 +38,7 @@ import { assertPerCallModelApproved } from "@oh-my-pi/pi-coding-agent/task/model
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { cfgTaskMaxEffort, cfgTaskMaxRuntimeMs } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { readSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ThreadId } from "@oh-my-pi/pi-coding-agent/thread/identity";
@@ -58,6 +59,7 @@ import {
 	heldTurn,
 	holdWake,
 	type LifecycleFrame,
+	LIMIT_WARNING,
 	type LiveParent,
 	LOOKUP_TOOL,
 	lastToolResult,
@@ -75,6 +77,7 @@ import {
 	type ToolResultText,
 	userTexts,
 	WAKE_BODY,
+	wakeRelayBody,
 } from "./revive-harness";
 
 /** The alias a spawn names its role by; `modelRoles.task` maps it. */
@@ -161,6 +164,36 @@ function spawnBuildOptions(env: ReviveEnv, id: string) {
 	const build = env.builds.find(candidate => candidate.options.agentId === id);
 	if (!build) throw new Error(`${id} was never built`);
 	return build.options;
+}
+
+/**
+ * The runtime limit of a spawn whose record a describe checks for the limit the spawn ran under, before it edits that
+ * record to the limit under test: well above the longest host stall these tests have shown (14.8 s).
+ */
+const SPAWN_LIMIT_MS = 60_000;
+
+/** The wake limit that the newest spawn record of `sessionFile` holds, as a revive reads it. */
+async function storedWakeLimit(sessionFile: string): Promise<number | undefined> {
+	const init = (await SessionManager.peekSessionInit(sessionFile))?.init;
+	if (!init) throw new Error(`${sessionFile} holds no session_init`);
+	return readSpawnSpec(init).wake?.maxRuntimeMs;
+}
+
+/**
+ * Gives each spawn record of `sessionFile` the wake limit `maxRuntimeMs`, which its revived turn runs under. Set at the
+ * spawn, a short limit would also time the spawn's own run, which a host stall can hold past it. A record that the
+ * revive's reader takes as malformed would leave the turn under the live limit, so the edit must read back.
+ */
+async function storeWakeLimit(sessionFile: string, maxRuntimeMs: number): Promise<void> {
+	await editStoredSpawnSpecs(sessionFile, spec => {
+		const wake = spec.wake;
+		if (!isRecord(wake)) throw new Error("The stored spawn spec has no wake part");
+		wake.maxRuntimeMs = maxRuntimeMs;
+	});
+	const stored = await storedWakeLimit(sessionFile);
+	if (stored !== maxRuntimeMs) {
+		throw new Error(`A revive of ${sessionFile} reads the wake limit ${stored}, not ${maxRuntimeMs}`);
+	}
 }
 
 describe("a task subagent spawned with LSP off, under idle cache warming", () => {
@@ -335,17 +368,46 @@ describe("a session-local model switch in the transcript", () => {
 	}, 30_000);
 });
 
-describe("a wake limit of 2000 ms at spawn, the live setting 0 at the revive", () => {
+describe("a spawn its runtime limit stops", () => {
+	let env: ReviveEnv | undefined;
+	let failure: unknown;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess({ "task.maxRuntimeMs": 50 });
+		env = opened.env;
+		// The model holds every request until it is aborted, so the limit always ends the spawn.
+		env.respond = () => HELD;
+		try {
+			await env.spawn(taskSpawn(env, opened.root.toolSession, "StoppedAtLimit"));
+		} catch (error) {
+			failure = error;
+		}
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("the spawn's failure names the runtime limit", () => {
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("Subagent runtime limit exceeded (task.maxRuntimeMs=50)");
+	});
+});
+
+describe(`a wake limit of ${SPAWN_LIMIT_MS} ms at spawn, its record edited to 2000 ms, the live setting 0 at the revive`, () => {
 	const id = "WakeLimit";
 	let env: ReviveEnv | undefined;
 	let frames: LifecycleFrame[] = [];
+	let storedLimit: number | undefined;
 
 	beforeAll(async () => {
-		const opened = await openTestProcess({ "task.maxRuntimeMs": 2_000 });
+		const opened = await openTestProcess({ "task.maxRuntimeMs": SPAWN_LIMIT_MS });
 		env = opened.env;
 		frames = recordFrames(env.eventBus);
 		const options = { description: "wake limit row", parentToolCallId: "call-wake-limit" };
-		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, options));
+		const spawned = await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, options));
+		storedLimit = await storedWakeLimit(spawned.sessionFile);
+		await storeWakeLimit(spawned.sessionFile, 2_000);
 		env.dropWarmReviver(id);
 		cfgTaskMaxRuntimeMs.override(env.settings, 0);
 	}, 60_000);
@@ -354,26 +416,33 @@ describe("a wake limit of 2000 ms at spawn, the live setting 0 at the revive", (
 		await env?.close();
 	}, 30_000);
 
-	it("wake limit: the cold-revived wake turn ends at the spawn's limit, its frames carrying the spawn's agent source, description and parentToolCallId", async () => {
+	it("wake limit: the spawn's record holds the limit of the setting it ran under", () => {
+		expect(storedLimit).toBe(SPAWN_LIMIT_MS);
+	});
+
+	it("wake limit: the cold-revived wake turn ends at the limit its record holds, its frames carrying the spawn's agent source, description and parentToolCallId", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		env.respond = holdWake;
 		const from = frames.length;
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
 		const turn = await heldTurn(frames, id, from);
 		expect(turn.started.agentSource).toBe("bundled");
 		expect(turn.started.description).toBe("wake limit row");
 		expect(turn.started.parentToolCallId).toBe("call-wake-limit");
-		expectEndedAtLimit(turn, 2_000);
+		await expectEndedAtLimit(turn, beforeArm, 2_000, () => wakeRelayBody(sends, id));
 		expect(limitLogged(warn, id, 2_000)).toBe(true);
 	}, 30_000);
 });
 
-describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the setting 0", () => {
+describe(`a spawn's own limit of ${SPAWN_LIMIT_MS} ms through runStructuredSubagent, its record edited to 3000 ms, the setting 0`, () => {
 	const id = "OwnLimit";
 	let env: ReviveEnv | undefined;
 	let frames: LifecycleFrame[] = [];
+	let storedLimit: number | undefined;
 
 	beforeAll(async () => {
 		const opened = await openTestProcess();
@@ -391,7 +460,7 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 			assignment: SPAWN_TASK,
 			agent: "task",
 			model: SPAWN_MODEL,
-			maxRuntimeMs: 3_000,
+			maxRuntimeMs: SPAWN_LIMIT_MS,
 			identity: { id },
 			parentToolCallId: "call-own-limit",
 			keepAlive: true,
@@ -400,6 +469,9 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 			throw new Error(`Spawn of ${id} failed: ${execution.result.error ?? execution.result.abortReason}`);
 		}
 		await env.park(id);
+		const sessionFile = path.join(execution.artifactsDir, `${id}.jsonl`);
+		storedLimit = await storedWakeLimit(sessionFile);
+		await storeWakeLimit(sessionFile, 3_000);
 		env.dropWarmReviver(id);
 	}, 60_000);
 
@@ -407,14 +479,20 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 		await env?.close();
 	}, 30_000);
 
-	it("a spawn's own limit: the cold-revived wake turn ends at the limit the spawn was given", async () => {
+	it("a spawn's own limit: the spawn's record holds the limit it was given", () => {
+		expect(storedLimit).toBe(SPAWN_LIMIT_MS);
+	});
+
+	it("a spawn's own limit: the cold-revived wake turn ends at the limit its record holds", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		env.respond = holdWake;
 		const from = frames.length;
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
-		expectEndedAtLimit(await heldTurn(frames, id, from), 3_000);
+		await expectEndedAtLimit(await heldTurn(frames, id, from), beforeArm, 3_000, () => wakeRelayBody(sends, id));
 		expect(limitLogged(warn, id, 3_000)).toBe(true);
 	}, 30_000);
 });
@@ -755,17 +833,17 @@ describe("a killed subagent revived cold by an IRC send", () => {
 	let frames: LifecycleFrame[] = [];
 
 	beforeAll(async () => {
-		const opened = await openTestProcess({
-			"task.maxRuntimeMs": 2_000,
-			modelRoles: { default: SPAWN_MODEL, task: SPAWN_MODEL },
-		});
+		const opened = await openTestProcess({ modelRoles: { default: SPAWN_MODEL, task: SPAWN_MODEL } });
 		env = opened.env;
 		env.addModel("mock-role-moved");
 		frames = recordFrames(env.eventBus);
-		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
+		const spawned = await spawnAndPark(
+			env,
+			taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }),
+		);
+		await storeWakeLimit(spawned.sessionFile, 2_000);
 		await env.kill(id);
 		env.settings.setModelRole("task", ROLE_MOVED_MODEL);
-		cfgTaskMaxRuntimeMs.override(env.settings, 0);
 	}, 60_000);
 
 	afterAll(async () => {
@@ -775,14 +853,16 @@ describe("a killed subagent revived cold by an IRC send", () => {
 	it("killed agent: an IRC send revives it cold on the spec's model, LSP value and wake limit", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		env.respond = holdWake;
 		const from = frames.length;
 		const first = env.nextRequest();
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
 		expect((await first).model).toBe(SPAWN_MODEL);
 		expect(env.builds.findLast(build => build.options.agentId === id)?.options.enableLsp).toBe(false);
-		expectEndedAtLimit(await heldTurn(frames, id, from), 2_000);
+		await expectEndedAtLimit(await heldTurn(frames, id, from), beforeArm, 2_000, () => wakeRelayBody(sends, id));
 		expect(limitLogged(warn, id, 2_000)).toBe(true);
 	}, 30_000);
 });
@@ -824,13 +904,8 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	const id = "WorkerHomed";
 	const marker = `omp-test-worker-homed-${Bun.randomUUIDv7("hex")}`;
 	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
-	/**
-	 * The spawn's runtime limit, which its spec stores and the wake turn after the cold revive ends at. The spawn's own
-	 * run, which builds the session in a fresh worker before its one request, runs under it too: about 1.0-1.6 s on an
-	 * idle machine and over 2 s with the test held to three quarters of one CPU, so 2 s failed under load. It stays
-	 * under the 10 s that {@link expectEndedAtLimit} allows the wake turn.
-	 */
-	const spawnLimitMs = 5_000;
+	/** The limit of the wake turn after the cold revive, which the spawn's record is edited to hold. */
+	const wakeLimitMs = 5_000;
 	const agent: AgentDefinition = {
 		name: "task",
 		description: "worker-homed fixture agent",
@@ -840,6 +915,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	};
 	const requests: WireRequest[] = [];
 	const savedEnv: Record<string, string | undefined> = {};
+	const limitRecords: logger.LogEvent[] = [];
 	let frames: LifecycleFrame[] = [];
 	let root = "";
 	let server: Bun.Server<undefined> | undefined;
@@ -848,6 +924,8 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	let jobs: AsyncJobManager | undefined;
 	let rootSession: AgentSession | undefined;
 	let homeBeforeExit: ThreadId | undefined;
+	let storedLimit: number | undefined;
+	let unregisterLimitSink: (() => void) | undefined;
 
 	/** The subagent's own turns carry `marker` in their system prompt; a wake turn's request is held until aborted. */
 	async function answer(request: Request): Promise<Response> {
@@ -881,6 +959,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		const home = path.join(root, "home");
 		const agentDir = path.join(home, ".omp", "agent");
 		const cwd = path.join(root, "work");
+		const artifactsDir = path.join(root, "artifacts");
 		await fs.mkdir(agentDir, { recursive: true });
 		await fs.mkdir(cwd, { recursive: true });
 		// Workers read these at start-up, so they are set before the pool spawns any.
@@ -918,7 +997,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		const settings = Settings.isolated({
 			"task.agentIdleTtlMs": 0,
 			"task.completionProbe": false,
-			"task.maxRuntimeMs": spawnLimitMs,
+			"task.maxRuntimeMs": SPAWN_LIMIT_MS,
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"todo.enabled": false,
@@ -954,7 +1033,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 			costGate: new CostGate(settings, 0, () => {}),
 			asyncJobManager: jobs,
 			eventBus,
-			artifactsDir: path.join(root, "artifacts"),
+			artifactsDir,
 			enableLsp: false,
 			enableMCP: false,
 			taskDepth: 0,
@@ -971,6 +1050,9 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		if (!worker) throw new Error(`No worker homes ${id}`);
 		worker.terminate("worker exited after the park");
 		await waitFor(() => pool?.forThread(homeThread)?.alive !== true);
+		const sessionFile = path.join(artifactsDir, `${id}.jsonl`);
+		storedLimit = await storedWakeLimit(sessionFile);
+		await storeWakeLimit(sessionFile, wakeLimitMs);
 		// The live state at the revive: the role moved, the wake limit off.
 		settings.setModelRole("task", "fake/fake-model-2");
 		cfgTaskMaxRuntimeMs.override(settings, 0);
@@ -995,9 +1077,16 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 			}),
 			() => 0,
 		);
+		// The revived turn runs in a worker, whose logger sends each record to main's sinks rather than through main's
+		// `logger.warn`.
+		unregisterLimitSink = logger.registerLogSink(record => {
+			if (record.message === LIMIT_WARNING) limitRecords.push(record);
+		});
 	}, 120_000);
 
 	afterAll(async () => {
+		unregisterLimitSink?.();
+		vi.restoreAllMocks();
 		await AgentLifecycleManager.global().dispose();
 		setSubagentWorkerPoolForTests(undefined);
 		pool?.dispose();
@@ -1015,9 +1104,15 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		if (root) await removeWithRetries(root);
 	}, 30_000);
 
-	it("worker-homed: after its worker exits, an IRC send revives it cold in a worker on the spawn's model and LSP value, and its wake turn ends at the spawn's limit", async () => {
+	it("worker-homed: the spawn's record, written in its worker, holds the limit of the setting it ran under", () => {
+		expect(storedLimit).toBe(SPAWN_LIMIT_MS);
+	});
+
+	it("worker-homed: after its worker exits, an IRC send revives it cold in a worker on the spawn's model and LSP value, and its wake turn ends at the limit its record holds", async () => {
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		const from = frames.length;
 		const sentAt = requests.length;
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
 		const revived = AgentRegistry.global().get(id)?.session;
@@ -1031,11 +1126,14 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		expect(wake?.model).toBe("fake-model");
 		// The agent lists `lsp`, which the spawn's LSP setting kept out; the revive keeps it out.
 		expect(wake?.toolNames).not.toContain("lsp");
-		// The spawn's limit, with the spawn's agent source, description and parentToolCallId.
+		// The record's limit, with the spawn's agent source, description and parentToolCallId.
 		expect(turn.started.agentSource).toBe("bundled");
 		expect(turn.started.description).toBe("worker-homed row");
 		expect(turn.started.parentToolCallId).toBe("call-worker-homed");
-		expectEndedAtLimit(turn, spawnLimitMs);
+		await expectEndedAtLimit(turn, beforeArm, wakeLimitMs, () => wakeRelayBody(sends, id));
+		expect(
+			limitRecords.some(record => record.context?.id === id && record.context.maxRuntimeMs === wakeLimitMs),
+		).toBe(true);
 	}, 30_000);
 });
 
@@ -1048,7 +1146,7 @@ describe("omp --restore of a subagent its process left mid-turn", () => {
 	let frames: LifecycleFrame[] = [];
 
 	beforeAll(async () => {
-		const opened = await openTestProcess({ "task.maxRuntimeMs": 2_000 });
+		const opened = await openTestProcess();
 		env = opened.env;
 		frames = recordFrames(env.eventBus);
 		const main = SessionManager.create(env.cwd, path.join(env.root, "sessions"));
@@ -1065,14 +1163,14 @@ describe("omp --restore of a subagent its process left mid-turn", () => {
 			parentToolCallId: "call-restore",
 		};
 		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, options));
-		// The process died after the next prompt was written and before any answer.
 		const childFile = path.join(artifactsDir, `${id}.jsonl`);
+		await storeWakeLimit(childFile, 2_000);
+		// The process died after the next prompt was written and before any answer.
 		const child = await SessionManager.open(childFile, undefined, undefined, { suppressBreadcrumb: true });
 		child.appendMessage({ role: "user", content: interrupted, timestamp: Date.now() });
 		await child.close();
-		// `omp --restore` is a new process: a new lifecycle manager with the cold reviver, the setting 0.
+		// `omp --restore` is a new process: a new lifecycle manager with the cold reviver, the setting at its default 0.
 		env.restart(opened.root);
-		cfgTaskMaxRuntimeMs.override(env.settings, 0);
 		jobs = new AsyncJobManager({ maxRunningJobs: 4 });
 		const cwd = env.cwd;
 		root = {
@@ -1094,19 +1192,24 @@ describe("omp --restore of a subagent its process left mid-turn", () => {
 		await env?.close();
 	}, 30_000);
 
-	it("omp --restore: the restored turn ends at the spawn's limit, its frames carrying the spawn's agent source, description, index and parentToolCallId", async () => {
+	it("omp --restore: the restored turn ends at the limit its record holds, its frames carrying the spawn's agent source, description, index and parentToolCallId", async () => {
 		if (!env || !root) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
 		env.respond = request => (userTexts(request).some(text => text.includes(interrupted)) ? HELD : undefined);
 		const from = frames.length;
+		const beforeArm = performance.now();
 		const outcome = await restoreSession(root, { eventBus: env.eventBus, subagentEventBus: env.subagentEventBus });
 		expect(outcome.subagents).toEqual([id]);
+		const job = jobs?.getJob(id);
 		const turn = await heldTurn(frames, id, from);
 		expect(turn.started.agentSource).toBe("bundled");
 		expect(turn.started.description).toBe("restore row");
 		expect(turn.started.index).toBe(2);
 		expect(turn.started.parentToolCallId).toBe("call-restore");
-		expectEndedAtLimit(turn, 2_000);
+		await expectEndedAtLimit(turn, beforeArm, 2_000, async () => {
+			await job?.promise;
+			return job?.errorText;
+		});
 		expect(limitLogged(warn, id, 2_000)).toBe(true);
 	}, 30_000);
 });

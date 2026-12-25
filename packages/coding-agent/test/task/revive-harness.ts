@@ -37,7 +37,7 @@ import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { sessionLocalProtocolOptions } from "@oh-my-pi/pi-coding-agent/internal-urls/context";
-import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { MCPManager, type MCPToolScope } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { type AdoptedReviver, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -256,7 +256,7 @@ export const HELD_TURN_BOUND_MS = 12_000;
 /** The answer of a model that holds a request until the turn is aborted. */
 export const HELD: MockResponse = { delayMs: 120_000, content: ["late"] };
 
-/** One lifecycle frame of a subagent, with the time it was seen. */
+/** One lifecycle frame of a subagent, with the `performance.now()` time it was seen. */
 export interface LifecycleFrame {
 	id: string;
 	status: string;
@@ -279,7 +279,7 @@ export function recordFrames(bus: EventBus): LifecycleFrame[] {
 			description: payload.description,
 			parentToolCallId: payload.parentToolCallId,
 			index: payload.index,
-			at: Date.now(),
+			at: performance.now(),
 		});
 	});
 	return frames;
@@ -289,8 +289,6 @@ export function recordFrames(bus: EventBus): LifecycleFrame[] {
 export interface HeldTurn {
 	started: LifecycleFrame;
 	ended: LifecycleFrame | undefined;
-	/** From the `started` frame to the end; undefined when the turn had not ended within the bound. */
-	elapsedMs: number | undefined;
 }
 
 /**
@@ -299,26 +297,53 @@ export interface HeldTurn {
  * for a worker-homed subagent), so the wait polls the frames on the platform clock rather than a fake one.
  */
 export async function heldTurn(frames: LifecycleFrame[], id: string | undefined, from: number): Promise<HeldTurn> {
-	const startDeadline = Date.now() + HELD_TURN_BOUND_MS;
+	const startDeadline = performance.now() + HELD_TURN_BOUND_MS;
 	for (;;) {
 		const after = frames.slice(from).filter(frame => id === undefined || frame.id === id);
 		const started = after.find(frame => frame.status === "started");
 		if (started) {
 			const ended = after.find(frame => frame.status !== "started" && frame.at >= started.at);
-			if (ended) return { started, ended, elapsedMs: ended.at - started.at };
-			if (Date.now() - started.at > HELD_TURN_BOUND_MS) return { started, ended: undefined, elapsedMs: undefined };
-		} else if (Date.now() > startDeadline) {
+			if (ended) return { started, ended };
+			if (performance.now() - started.at > HELD_TURN_BOUND_MS) return { started, ended: undefined };
+		} else if (performance.now() > startDeadline) {
 			throw new Error(`No turn of ${id ?? "any subagent"} started`);
 		}
 		await Bun.sleep(20);
 	}
 }
 
-/** The held turn ended at its limit: an `aborted` frame `minMs` to 10 s after it started. */
-export function expectEndedAtLimit(turn: HeldTurn, minMs: number): void {
-	expect(turn.ended?.status).toBe("aborted");
-	expect(turn.elapsedMs).toBeGreaterThanOrEqual(minMs);
-	expect(turn.elapsedMs).toBeLessThanOrEqual(10_000);
+/**
+ * The held turn ended at its runtime limit of `maxRuntimeMs`: the limit's own reason, naming `maxRuntimeMs`, ended
+ * it, and its `aborted` frame came no sooner than `maxRuntimeMs` after the request that led to the arm. `beforeArm` is
+ * a `performance.now()` stamp taken before that request, so a stall of the test's thread can only lengthen the time;
+ * the bound catches a limit that ends the turn short by more than the revive takes, not any shorter arm. It calls
+ * `reason` only after the status check, so a turn that never ended fails at the held-turn bound.
+ */
+export async function expectEndedAtLimit(
+	turn: HeldTurn,
+	beforeArm: number,
+	maxRuntimeMs: number,
+	reason: () => Promise<string | undefined>,
+): Promise<void> {
+	const ended = turn.ended;
+	expect(ended?.status).toBe("aborted");
+	expect(await reason()).toContain(`Subagent runtime limit exceeded (task.maxRuntimeMs=${maxRuntimeMs})`);
+	expect(ended ? ended.at - beforeArm : undefined).toBeGreaterThanOrEqual(maxRuntimeMs);
+}
+
+/**
+ * The body of the relay with which `id` answered the agent whose IRC message woke its turn, among the sends that
+ * `sends` recorded on the process's bus. The relay goes out after the turn's `aborted` frame, so the read polls for
+ * it up to the held-turn bound; undefined when none came.
+ */
+export async function wakeRelayBody(sends: Mock<IrcBusApi["send"]>, id: string): Promise<string | undefined> {
+	const deadline = performance.now() + HELD_TURN_BOUND_MS;
+	for (;;) {
+		const relay = sends.mock.calls.find(([message]) => message.from === id && message.wakeRelay === true);
+		if (relay) return relay[0].body;
+		if (performance.now() > deadline) return undefined;
+		await Bun.sleep(20);
+	}
 }
 
 /** omp's log holds the runtime limit's line for `id` with `maxRuntimeMs`. */
@@ -906,7 +931,10 @@ export class ReviveEnv {
 	/** Run a kept-alive subagent to its result; its session stays live and adopted. */
 	async spawn(options: ExecutorOptions): Promise<SpawnedSubagent> {
 		const result = await runSubprocess(options);
-		if (result.exitCode !== 0) throw new Error(`Spawn of ${options.id} failed: ${result.error ?? result.stderr}`);
+		// An aborted run (its runtime limit, a kill) names why in abortReason and leaves error unset.
+		if (result.exitCode !== 0) {
+			throw new Error(`Spawn of ${options.id} failed: ${result.error ?? result.abortReason ?? result.stderr}`);
+		}
 		const lastRequest = this.requests.at(-1);
 		if (!lastRequest) throw new Error(`Spawn of ${options.id} sent no request`);
 		return { id: options.id, sessionFile: path.join(this.artifactsDir, `${options.id}.jsonl`), lastRequest };

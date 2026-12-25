@@ -18,7 +18,11 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { cfgWorkspaceAdditionalDirectories } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { cfgTaskMaxRecursionDepth, cfgTaskSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskMaxRecursionDepth,
+	cfgTaskMaxRuntimeMs,
+	cfgTaskSoftRequestBudget,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
 import {
@@ -37,6 +41,7 @@ import {
 	spawnerOptions,
 	userTexts,
 	WAKE_BODY,
+	wakeRelayBody,
 } from "./revive-harness";
 
 /** The id, parent id and prompt id the edited record claims. */
@@ -366,12 +371,16 @@ describe("a cold revive of a record whose stored wake limit was edited to none, 
 	let frames: LifecycleFrame[] = [];
 
 	beforeAll(async () => {
-		const opened = await spawnAndPark(id, { "task.maxRuntimeMs": 2_000 });
+		// The live limit under test is set after the spawn: set before it, it would also time the spawn's own run,
+		// which a host stall can hold past it. The spawn stores a limit well above the longest stall these tests have
+		// shown (14.8 s), for the edit to remove.
+		const opened = await spawnAndPark(id, { "task.maxRuntimeMs": 60_000 });
 		env = opened.env;
 		frames = recordFrames(env.eventBus);
 		await editStoredSpawnSpecs(opened.sessionFile, spec => {
 			part(spec, "wake").maxRuntimeMs = 0;
 		});
+		cfgTaskMaxRuntimeMs.override(opened.env.settings, 2_000);
 		env.dropWarmReviver(id);
 	}, 60_000);
 
@@ -382,11 +391,13 @@ describe("a cold revive of a record whose stored wake limit was edited to none, 
 	it("wake.maxRuntimeMs: the woken turn ends at the live limit, and omp logs it", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		env.respond = holdWake;
 		const from = frames.length;
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
-		expectEndedAtLimit(await heldTurn(frames, id, from), 2_000);
+		await expectEndedAtLimit(await heldTurn(frames, id, from), beforeArm, 2_000, () => wakeRelayBody(sends, id));
 		expect(limitLogged(warn, id, 2_000)).toBe(true);
 	}, 30_000);
 });
