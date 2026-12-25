@@ -134,7 +134,11 @@ export interface SessionStorageBackend {
 	 * also once `byteLength` bytes have come: the storage checks a guarded
 	 * rewrite's commit guard again at that end, and fails the stream when the
 	 * guard no longer passes. A stream that fails or yields a different byte
-	 * count replaces nothing.
+	 * count replaces nothing. `again`, when given, yields the same bytes as
+	 * `chunks`, from the start, on each call: a backend may read the body once
+	 * through it before it reads `chunks`, to decide what to write (SQL
+	 * storage on PostgreSQL finds the stored parts the body leaves as they
+	 * are).
 	 * Optional: without it the storage reads the spooled body back whole and
 	 * calls {@link writeFull}, and a full rewrite whose spool cannot be used
 	 * fails.
@@ -146,6 +150,7 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		again?: () => AsyncIterable<Uint8Array>,
 	): Promise<void>;
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
