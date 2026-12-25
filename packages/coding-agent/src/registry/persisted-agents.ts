@@ -499,16 +499,32 @@ async function readPersistedAgentHistory(
 }
 
 /**
- * Nested-repo patch files the isolation runner wrote beside a transcript,
- * picked out of the directory listing the scan already holds:
- * `<id>.nested-<n>-<path>.patch`, in capture order.
+ * Names of the nested-repo patch files the isolation runner wrote beside
+ * transcripts (`<id>.nested-<n>-<path>.patch`), by the stem of the transcript
+ * each belongs to, in listing order. Picked out of the directory listing the
+ * scan already holds, once per directory rather than once per transcript.
  */
-function nestedPatchFilesFor(dir: string, transcriptName: string, entries: readonly fs.Dirent[]): string[] {
-	const prefix = `${transcriptName.slice(0, -".jsonl".length)}.nested-`;
-	return entries
-		.filter(entry => entry.isFile() && entry.name.startsWith(prefix) && entry.name.endsWith(".patch"))
-		.map(entry => entry.name)
-		.sort((a, b) => Number.parseInt(a.slice(prefix.length), 10) - Number.parseInt(b.slice(prefix.length), 10))
+function nestedPatchNamesByStem(entries: readonly fs.Dirent[]): Map<string, string[]> {
+	const byStem = new Map<string, string[]>();
+	for (const entry of entries) {
+		const name = entry.name;
+		if (!name.endsWith(".patch") || !name.includes(".nested-") || !entry.isFile()) continue;
+		// A stem can itself hold ".nested-": the name belongs to every stem it starts with that way.
+		for (let at = name.indexOf(".nested-"); at !== -1; at = name.indexOf(".nested-", at + 1)) {
+			const stem = name.slice(0, at);
+			const names = byStem.get(stem);
+			if (names) names.push(name);
+			else byStem.set(stem, [name]);
+		}
+	}
+	return byStem;
+}
+
+/** The nested-repo patch files of the transcript `<stem>.jsonl` in `dir`, in capture order. */
+function nestedPatchFiles(dir: string, stem: string, byStem: ReadonlyMap<string, readonly string[]>): string[] {
+	const start = `${stem}.nested-`.length;
+	return [...(byStem.get(stem) ?? [])]
+		.sort((a, b) => Number.parseInt(a.slice(start), 10) - Number.parseInt(b.slice(start), 10))
 		.map(name => path.join(dir, name));
 }
 
@@ -1633,13 +1649,10 @@ export async function registerRestoreTranscript(
 		if (!replaceableParkedRef(existing, rootSessionFile)) return unavailable();
 	}
 	const dir = path.dirname(sessionFile);
-	const localEntries = await localDirEntries(dir);
+	const patchNames = nestedPatchNamesByStem(await localDirEntries(dir));
+	const stem = path.basename(sessionFile).slice(0, -".jsonl".length);
 	const [metadata, rootId] = await Promise.all([
-		readPersistedAgentMetadata(
-			sessionFile,
-			nestedPatchFilesFor(dir, path.basename(sessionFile), localEntries),
-			storage,
-		),
+		readPersistedAgentMetadata(sessionFile, nestedPatchFiles(dir, stem, patchNames), storage),
 		rootSessionId(),
 	]);
 	if (metadata.incomplete || (await transcriptTombstoned(sessionFile))) return unavailable();
@@ -1843,8 +1856,8 @@ async function registerPersistedSubagentsFromDir(
 	// storage; a fault reading it propagates the same way. Listed only once
 	// this scan registers a transcript from here: an awaited listing is an
 	// event-loop turn, and a rescan of a tree whose refs are registered needs none.
-	let localEntries: Promise<fs.Dirent[]> | undefined;
-	const readLocalEntries = () => (localEntries ??= localDirEntries(dir));
+	let localPatchNames: Promise<Map<string, string[]>> | undefined;
+	const readNestedPatchNames = () => (localPatchNames ??= localDirEntries(dir).then(nestedPatchNamesByStem));
 	if (!shouldContinue() || (names.length === 0 && !directorySnapshot)) return;
 	const dirs = storage.listDirsSync(dir, directorySnapshot);
 	if (names.length === 0) return;
@@ -2116,7 +2129,7 @@ async function registerPersistedSubagentsFromDir(
 			const tombstoned = await transcriptTombstoned(sessionFile);
 			if (!shouldContinue()) return;
 			const [metadata, rootId] = await Promise.all([
-				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await readLocalEntries()), storage),
+				readPersistedAgentMetadata(sessionFile, nestedPatchFiles(dir, fsId, await readNestedPatchNames()), storage),
 				rootSessionId(),
 			]);
 			clock.lastYield = performance.now();

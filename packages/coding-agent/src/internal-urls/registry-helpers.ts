@@ -52,10 +52,10 @@ export function resetRegisteredArtifactDirsForTests(): void {
  * ordering is preserved unchanged.
  */
 export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): string[] {
-	const dirs: string[] = [];
+	// A set keeps first-insertion order and dedupes each dir in constant time.
+	const dirs = new Set<string>();
 	const addDir = (dir: string | null | undefined) => {
-		if (!dir) return;
-		if (!dirs.includes(dir)) dirs.push(dir);
+		if (dir) dirs.add(dir);
 	};
 	if (options?.preferredDir) addDir(options.preferredDir);
 	for (const ref of AgentRegistry.global().list()) {
@@ -63,7 +63,7 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
 		if (ref.sessionFile) addDir(ref.sessionFile.slice(0, -6));
 	}
 	for (const dir of extraArtifactsDirs) addDir(dir);
-	return dirs;
+	return [...dirs];
 }
 
 /**
@@ -130,7 +130,17 @@ export async function sessionFilesFromDisk(
 	};
 	// A key-indexed store lists only directories it loaded; each artifacts dir is loaded once, with its subtree.
 	await storage.load?.({ dirs });
-	for (const dir of dirs) scan(dir, 0);
+	for (const dir of dirs) {
+		// Most registered agents are leaves whose artifacts dir never got a
+		// child: a store that knows a listing of one names nothing is spared
+		// listing it, and the dir counts as walked, as a listing would leave it.
+		// A snapshot walk observes every dir it is given.
+		if (!snapshot && !seenDirs.has(dir) && storage.listsNothingSync?.(dir)) {
+			seenDirs.add(dir);
+			continue;
+		}
+		scan(dir, 0);
+	}
 	return found;
 }
 

@@ -156,6 +156,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	existsConfirmedSync: true,
 	writeLinesSync: true,
 	readStoredSize: true,
+	listsNothingSync: true,
 	trackTranscriptDirectories: true,
 	trackTranscriptIndex: true,
 	refresh: true,

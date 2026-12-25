@@ -622,6 +622,17 @@ export interface SessionStorage {
 	 * empty; any other fault throws, as in {@link listFilesSync}.
 	 */
 	listDirsSync(dir: string, snapshot?: TranscriptDirectorySnapshot): string[];
+	/**
+	 * True when the store knows, without listing `dir`, that {@link listFilesSync}
+	 * and {@link listDirsSync} of it would name nothing and throw nothing: `dir`
+	 * is loaded and its index holds no key either listing would name. False
+	 * when they would name something, or the store cannot tell. A walk handed
+	 * many directories (every registered agent's artifacts directory, most of
+	 * which never got a child) skips those it says so of. File storage has no
+	 * such index: a probe of the file system would answer at another moment
+	 * than the listings, and without their faults, so it lists every directory.
+	 */
+	listsNothingSync?(dir: string): boolean;
 	/** File-directory evidence, when this storage can detect changes made by another process. */
 	trackTranscriptDirectories?(): TranscriptDirectorySnapshot | undefined;
 	/** Capture loaded transcript rows; after refresh, compare size and time only for unregistered paths. */
