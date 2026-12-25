@@ -3,11 +3,16 @@
 // A model without image input must get the archive's kept text in place of frames, as must one whose catalog rule says
 // it reads that text better (DeepSeek V4.1 Flash), and a model that reads another frame shape best the archive
 // re-rendered in its own. The original stays intact.
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { Agent, type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { compactionArchiveKey } from "@oh-my-pi/pi-coding-agent/session/archive-key";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -137,18 +142,41 @@ function startSession(
 	return harness.createTestSession({ model, sessionManager, registry, mock, settings, agent: { convertToLlm } });
 }
 
+/** Archived turns long enough to image the middle even without their reasoning; `tag` marks each reply. */
+function archivedTurns(tag = ""): Message[] {
+	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
+	return Array.from({ length: 40 }, (_, i): Message[] => [
+		{ role: "user", content: `turn ${i}: ${filler}`, timestamp: Date.now() },
+		gptReply([
+			{ type: "thinking", thinking: `${REASONING} ${i}: ${filler}\n\n${REASONING} ${i} continued: ${filler}` },
+			{ type: "text", text: `reply ${i}: ${tag}${filler}` },
+		]),
+	]).flat();
+}
+
+/** An archive of {@link archivedTurns} (`tag` marking each reply) rendered under GPT, reasoning included, that keeps
+ *  `keptId` on. */
+async function renderArchive(keptId: string, tag?: string): Promise<snapcompact.CompactionResult> {
+	const fileOps = snapcompact.createFileOps();
+	const messagesToSummarize = archivedTurns(tag);
+	return snapcompact.compact(
+		{ firstKeptEntryId: keptId, messagesToSummarize, turnPrefixMessages: [], tokensBefore: 100_000, fileOps },
+		{ model: gpt },
+	);
+}
+
+/** The newest compaction entry on `sessionManager`'s branch. */
+function latestCompaction(sessionManager: SessionManager): CompactionEntry {
+	const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+	if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
+	return entry;
+}
+
 /** Seeds an archive rendered under `archiveModel` into `sessionManager` (`summary` replaces its summary, as an
  *  extension may). */
 async function seedArchive(sessionManager: SessionManager, summary?: string, archiveModel: Model = gpt) {
 	const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
-	const messagesToSummarize = Array.from({ length: 40 }, (_, i): Message[] => [
-		{ role: "user", content: `turn ${i}: ${filler}`, timestamp: Date.now() },
-		gptReply([
-			{ type: "thinking", thinking: `${REASONING} ${i}: ${filler}\n\n${REASONING} ${i} continued: ${filler}` },
-			{ type: "text", text: `reply ${i}: ${filler}` },
-		]),
-	]).flat();
+	const messagesToSummarize = archivedTurns();
 	const fileOps = snapcompact.createFileOps();
 	const rendered = await snapcompact.compact(
 		{ firstKeptEntryId: keptId, messagesToSummarize, turnPrefixMessages: [], tokensBefore: 100_000, fileOps },
@@ -335,6 +363,575 @@ describe("snapcompact archive read by another model", () => {
 			expectOriginalIntact(reader);
 
 			await turn(reader, archiveModel, { contains: [REASONING], frames: "original" });
+		},
+	);
+
+	it("re-renders for a model that reads another frame shape best the archive a patch puts in place of the one it read", async () => {
+		const { session, sessionManager } = await setup(gpt);
+		const compaction = latestCompaction(sessionManager);
+		const shaped = async () =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, gemini));
+		const before = await shaped();
+		expect(before.images.length).toBeGreaterThan(0);
+
+		const TAG = "REPLACED-ARCHIVE ";
+		const replacement = await renderArchive(compaction.firstKeptEntryId, TAG);
+		await sessionManager.patchEntries([
+			{ entryId: compaction.id, entry: { preserveData: replacement.preserveData } },
+		]);
+		const after = await shaped();
+		expect(after.text).toContain(`reply 0: ${TAG}`);
+		expect(after.images.length).toBeGreaterThan(0);
+		expect(after.images).not.toEqual(before.images);
+	});
+
+	it("gives Claude no reasoning, and stores nothing, when a patch removes the archive while its variant renders", async () => {
+		const { session, sessionManager } = await setup(gpt);
+		const compaction = latestCompaction(sessionManager);
+		const render = snapcompact.compact;
+		vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
+			// The archive goes, its slot stays: what the reader holds of it is checked, not assumed.
+			await sessionManager.patchEntries([
+				{ entryId: compaction.id, entry: { preserveData: { [snapcompact.PRESERVE_KEY]: {} } } },
+			]);
+			return render(...args);
+		});
+		expectText(await sideRequestText(session, claude), [], NO_REASONING);
+		// No variant was written into the compaction the patch left without an archive.
+		expect(compaction.preserveData?.[snapcompact.PRESERVE_KEY]).toEqual({});
+
+		// The next request finds no archive: the summary without reasoning, and no frames.
+		const after = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		expectText(after.text, [], NO_REASONING);
+		expect(after.images).toEqual([]);
+	});
+
+	it("sends Claude the no-reasoning variant of the archive a patch puts in place of the one it read", async () => {
+		const { session, sessionManager } = await setup(gpt);
+		const compaction = latestCompaction(sessionManager);
+		const request = async () =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		const before = await request();
+		expect(before.images.length).toBeGreaterThan(0);
+
+		const TAG = "REPLACED-ARCHIVE ";
+		const replacement = await renderArchive(compaction.firstKeptEntryId, TAG);
+		await sessionManager.patchEntries([
+			{ entryId: compaction.id, entry: { preserveData: replacement.preserveData } },
+		]);
+		const after = await request();
+		expectText(after.text, [`reply 0: ${TAG}`], NO_REASONING);
+		expect(after.images.length).toBeGreaterThan(0);
+		expect(after.images).not.toEqual(before.images);
+	});
+
+	it("sends and stores the variant of an archive a patch puts in place while the variant of the one before renders", async () => {
+		const { session, sessionManager } = await setup(gpt);
+		const compaction = latestCompaction(sessionManager);
+		const TAG = "REPLACED-ARCHIVE ";
+		const replacement = await renderArchive(compaction.firstKeptEntryId, TAG);
+		const render = snapcompact.compact;
+		vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
+			await sessionManager.patchEntries([
+				{ entryId: compaction.id, entry: { preserveData: replacement.preserveData } },
+			]);
+			return render(...args);
+		});
+		const first = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		expectText(first.text, [], NO_REASONING);
+		// The variant stored beside the archive in place is its own, and the request that saw the archive change read it.
+		const variant = storedArchive(sessionManager).archive.withoutThinking;
+		expect(variant && snapcompact.archiveSourceText(variant.archive)).toContain(`reply 0: ${TAG}`);
+		expect(first.images.length).toBeGreaterThan(0);
+		expect(first.images).toEqual(variant?.archive.frames.map(frame => frame.data) ?? []);
+	});
+
+	/** A no-reasoning variant of `marker` as text, as another writer may store one beside an archive. */
+	function textVariant(marker: string): { summary: string; archive: snapcompact.Archive } {
+		const text = `¶ai: ${marker}`;
+		return {
+			summary: EXTENSION_SUMMARY,
+			archive: { frames: [], totalChars: text.length, truncatedChars: 0, text, textHead: text },
+		};
+	}
+
+	/** `compaction`'s preserveData with `variant` stored beside its archive, which stays as it is. */
+	function withVariant(compaction: CompactionEntry, variant: unknown): Record<string, unknown> {
+		const slot = compaction.preserveData?.[snapcompact.PRESERVE_KEY];
+		return {
+			...compaction.preserveData,
+			[snapcompact.PRESERVE_KEY]: { ...(slot as object), withoutThinking: variant },
+		};
+	}
+
+	const VARIANT_MARKER = "variant-only marker: deployment window confirmed";
+
+	it("sends Claude the no-reasoning variant a patch stores beside an archive in place of the one it rendered", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		const request = async () =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		// The first request renders the variant and stores it.
+		expect((await request()).images.length).toBeGreaterThan(0);
+
+		await sessionManager.patchEntries([
+			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(VARIANT_MARKER)) } },
+		]);
+		const after = await request();
+		expect(after.text).toContain(VARIANT_MARKER);
+		expect(after.images).toEqual([]);
+	});
+
+	it("keeps the variant another writer stores beside an archive while this session renders its own", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		const render = snapcompact.compact;
+		vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
+			await sessionManager.patchEntries([
+				{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(VARIANT_MARKER)) } },
+			]);
+			return render(...args);
+		});
+		// The request that saw the variant change sends the stored one.
+		expectText(await sideRequestText(session, claude), [VARIANT_MARKER], NO_REASONING);
+		expect(storedArchive(sessionManager).archive.withoutThinking?.archive.text).toContain(VARIANT_MARKER);
+		expect(await sideRequestText(session, claude)).toContain(VARIANT_MARKER);
+	});
+
+	it("finds the archive a patch puts in place after the session reads its file again", async () => {
+		const sessionManager = SessionManager.create(harness.harnessDir().path(), harness.harnessDir().join("reload"));
+		harness.onDispose(() => sessionManager.close());
+		const { session } = await setup(gpt, EXTENSION_SUMMARY, sessionManager);
+		await sessionManager.ensureOnDisk();
+		const TAG = "REPLACED-ARCHIVE ";
+		expect(await sideRequestText(session, deepseek)).not.toContain(TAG);
+
+		// A reload installs entries read again from the file.
+		const before = latestCompaction(sessionManager);
+		await sessionManager.setSessionFile(sessionManager.getSessionFile()!);
+		const reloaded = latestCompaction(sessionManager);
+		expect(reloaded).not.toBe(before);
+		const replacement = await renderArchive(reloaded.firstKeptEntryId, TAG);
+		await sessionManager.patchEntries([{ entryId: reloaded.id, entry: { preserveData: replacement.preserveData } }]);
+		expect(await sideRequestText(session, deepseek)).toContain(`reply 39: ${TAG}`);
+	});
+
+	it("stores no variant of the archive it rendered beside another a reload and a patch put in place meanwhile", async () => {
+		const sessionManager = SessionManager.create(
+			harness.harnessDir().path(),
+			harness.harnessDir().join("reload-render"),
+		);
+		harness.onDispose(() => sessionManager.close());
+		const { session } = await setup(gpt, EXTENSION_SUMMARY, sessionManager);
+		await sessionManager.ensureOnDisk();
+		const TAG = "REPLACED-ARCHIVE ";
+		const replacement = await renderArchive(latestCompaction(sessionManager).firstKeptEntryId, TAG);
+		const render = snapcompact.compact;
+		// While the variant renders, the file is read again and the compaction read back gets another archive.
+		vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
+			await sessionManager.setSessionFile(sessionManager.getSessionFile()!);
+			const reloaded = latestCompaction(sessionManager);
+			await sessionManager.patchEntries([
+				{ entryId: reloaded.id, entry: { preserveData: replacement.preserveData } },
+			]);
+			return render(...args);
+		});
+		// The request that saw the entry read back sends the variant of the archive in place.
+		expectText(await sideRequestText(session, claude), [`reply 0: ${TAG}`], NO_REASONING);
+		// The archive in place stays, with no variant of the one before beside it.
+		const { archive } = storedArchive(sessionManager);
+		expect(archive.text).toContain(`reply 0: ${TAG}`);
+		const variant = archive.withoutThinking;
+		expect(variant === undefined || snapcompact.archiveSourceText(variant.archive)?.includes(TAG)).toBe(true);
+	});
+
+	it("gives Claude the no-reasoning variant of an archive with reasoning a patch puts in place of one without", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const text = "¶user: when is the deployment window?\n¶ai: on Friday";
+		const plain: snapcompact.Archive = {
+			frames: [],
+			totalChars: text.length,
+			truncatedChars: 0,
+			text,
+			textHead: text,
+		};
+		expect(snapcompact.archiveIncludesThinking(EXTENSION_SUMMARY, plain)).toBe(false);
+		const compactionId = sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100, {
+			preserveData: { [snapcompact.PRESERVE_KEY]: plain },
+		});
+		const { session } = startSession(sessionManager, gpt);
+		const request = async () =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		expect((await request()).text).not.toContain(REASONING);
+
+		// An archive Claude reads with no re-shaping (text only), with reasoning: only the decision keeps that out.
+		const reasoned = `¶think: ${REASONING}\n¶ai: on Monday`;
+		const withReasoning: snapcompact.Archive = {
+			frames: [],
+			totalChars: reasoned.length,
+			truncatedChars: 0,
+			text: reasoned,
+			textHead: reasoned,
+		};
+		expect(snapcompact.archiveIncludesThinking(EXTENSION_SUMMARY, withReasoning)).toBe(true);
+		await sessionManager.patchEntries([
+			{ entryId: compactionId, entry: { preserveData: { [snapcompact.PRESERVE_KEY]: withReasoning } } },
+		]);
+		const after = await request();
+		expectText(after.text, [EXTENSION_FACT, "on Monday"], ["on Friday", ...NO_REASONING]);
+	});
+
+	/**
+	 * SessionMaintenance on GPT over `sessionManager`'s context, with the host a local count needs, and the summary its
+	 * local count of a request to `model` reads ({@link SessionMaintenance.contextFitsModel}).
+	 */
+	function localCounts(sessionManager: SessionManager) {
+		const messages = sessionManager.buildSessionContext().messages;
+		const agent = new Agent({ initialState: { model: gpt, systemPrompt: [], tools: [], messages } });
+		const host = {
+			agent,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			model: () => gpt,
+			messages: () => agent.state.messages,
+			nonMessageTokenSource: () => ({}),
+			sessionManager,
+			buildDisplaySessionContext: (model: Model = gpt) => sessionManager.buildSessionContext({ model }),
+			getContextUsage: () => undefined,
+			getContextAnswer: () => undefined,
+		} as unknown as SessionMaintenanceHost;
+		const maintenance = new SessionMaintenance(host);
+		const counted: AgentMessage[] = [];
+		const countMessages = Tokenizer.prototype.countMessages;
+		vi.spyOn(Tokenizer.prototype, "countMessages").mockImplementation(function (this: Tokenizer, ...args) {
+			counted.push(...args[0]);
+			return countMessages.apply(this, args);
+		});
+		const summaryOf = (list: readonly AgentMessage[]) => list.find(message => message.role === "compactionSummary");
+		return {
+			messages,
+			maintenance,
+			/** The summary a request to `model` swaps in. */
+			sent: async (model: Model) => summaryOf(await maintenance.messagesForModel(messages, model)),
+			/** The summary a local count of a request to `model` reads. */
+			counted: (model: Model) => {
+				counted.length = 0;
+				maintenance.contextFitsModel(model);
+				return summaryOf(counted);
+			},
+		};
+	}
+
+	it("no longer counts locally the re-render a model that reads another shape had of an archive a patch replaced", async () => {
+		const sessionManager = SessionManager.inMemory();
+		await seedArchive(sessionManager);
+		const counts = localCounts(sessionManager);
+		const shaped = await counts.sent(gemini);
+		expect(shaped).not.toBe(counts.messages.find(message => message.role === "compactionSummary"));
+		// The control: the count reads the re-render Gemini's request settled on.
+		expect(counts.counted(gemini)).toBe(shaped);
+
+		const compaction = latestCompaction(sessionManager);
+		const replacement = await renderArchive(compaction.firstKeptEntryId, "REPLACED-ARCHIVE ");
+		await sessionManager.patchEntries([
+			{ entryId: compaction.id, entry: { preserveData: replacement.preserveData } },
+		]);
+		expect(counts.counted(gemini)).not.toBe(shaped);
+	});
+
+	// Claude stores its variant drawn in its own shape; a Claude configured to read another re-renders that variant.
+	const reshapedClaude: Model = { ...claude, snapcompactShape: { variant: "8x8u-bw", frameSize: 1536 } };
+
+	it("reads back none of the variant it stores for Claude across Claude's requests", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const variantReads = vi.spyOn(snapcompact, "viewWithoutThinking");
+		for (let call = 0; call < 3; call++) {
+			expectText(await sideRequestText(session, claude), [EXTENSION_FACT], NO_REASONING);
+		}
+		// The first request rendered the variant and stored it beside the archive: the stored copy is the view it holds,
+		// so the archive keeps its key and no request reads that copy back.
+		expect(storedArchive(sessionManager).archive.withoutThinking).toBeDefined();
+		expect(variantReads).not.toHaveBeenCalled();
+	});
+
+	it("re-renders for a Claude that reads another shape the variant a patch stores beside the archive", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		const request = async (model: Model) =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, model));
+		expect((await request(claude)).images.length).toBeGreaterThan(0);
+		const before = await request(reshapedClaude);
+		expectText(before.text, [EXTENSION_FACT], [VARIANT_MARKER, ...NO_REASONING]);
+
+		await sessionManager.patchEntries([
+			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(VARIANT_MARKER)) } },
+		]);
+		// The variant in place is read as it is: the re-render decided for the one before is not kept.
+		expectText((await request(reshapedClaude)).text, [VARIANT_MARKER], NO_REASONING);
+	});
+
+	it("does not count locally the re-render of a variant another patch replaced while it rendered", async () => {
+		const sessionManager = SessionManager.inMemory();
+		await seedArchive(sessionManager, EXTENSION_SUMMARY);
+		const counts = localCounts(sessionManager);
+		const original = counts.messages.find(message => message.role === "compactionSummary");
+		// Claude stores its variant; the Claude that reads another shape starts re-rendering it.
+		await counts.sent(claude);
+		const compaction = latestCompaction(sessionManager);
+		const scan = snapcompact.scanRenderability;
+		const patched = vi.spyOn(snapcompact, "scanRenderability").mockImplementationOnce(async (...args) => {
+			// Another writer stores a variant that reads as text, which needs no re-shaping.
+			await sessionManager.patchEntries([
+				{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(VARIANT_MARKER)) } },
+			]);
+			return scan(...args);
+		});
+		// The request that saw the variant change reads the stored one.
+		expect(JSON.stringify(await counts.sent(reshapedClaude))).toContain(VARIANT_MARKER);
+		expect(patched).toHaveBeenCalled();
+		// The local count reads no re-render of the variant before: the summary as built, the stored variant unswapped.
+		expect(counts.counted(reshapedClaude)).toBe(original);
+	});
+
+	it("no longer counts locally a re-render of the variant another patch replaced", async () => {
+		const sessionManager = SessionManager.inMemory();
+		await seedArchive(sessionManager, EXTENSION_SUMMARY);
+		const counts = localCounts(sessionManager);
+		// Claude stores its variant; the Claude that reads another shape re-renders it, which its local count reads.
+		await counts.sent(claude);
+		const shaped = await counts.sent(reshapedClaude);
+		expect(counts.counted(reshapedClaude)).toBe(shaped);
+
+		const compaction = latestCompaction(sessionManager);
+		await sessionManager.patchEntries([
+			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(VARIANT_MARKER)) } },
+		]);
+		expect(counts.counted(reshapedClaude)).not.toBe(shaped);
+	});
+
+	// A summary built while its compaction held an archive carries that archive's blocks: once a patch removes the
+	// archive, no reader gets them, whether its summary text names reasoning or not.
+	it("gives GPT, DeepSeek and Claude the summary without the archive it was built with once a patch removes it", async () => {
+		const { session, sessionManager, archive } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		expect(requestContent(await session.convertMessagesToLlm(session.messages, undefined, gpt)).images).not.toEqual(
+			[],
+		);
+		expect(await sideRequestText(session, deepseek)).toContain(imagedReply(archive));
+
+		await sessionManager.patchEntries([{ entryId: compaction.id, entry: { preserveData: {} } }]);
+		for (const model of [gpt, deepseek, claude]) {
+			const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, model));
+			expectText(sent.text, [EXTENSION_FACT], ["HISTORY", REASONING]);
+			expect(sent.images).toEqual([]);
+		}
+	});
+
+	it("sends a summary whose compaction the branch no longer holds as it was built", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		// A run's own copy of the messages, taken while the compaction was on the branch, which holds its frames.
+		const held = [...session.messages];
+		const summary = held.find(message => message.role === "compactionSummary");
+		expect(summary?.role === "compactionSummary" && summary.images?.length).toBeGreaterThan(0);
+
+		// The branch moves back before the compaction: no compaction on it has the summary's text and time, which is not
+		// a removed archive.
+		sessionManager.branch(compaction.firstKeptEntryId);
+		expect(sessionManager.getBranchView().some(entry => entry.id === compaction.id)).toBe(false);
+		const sent = requestContent(await session.convertMessagesToLlm(held, undefined, gpt));
+		expect(sent.images.length).toBeGreaterThan(0);
+	});
+
+	it("sends Claude's main loop no frames or reasoning of an archive a patch removed", async () => {
+		const { session, sessionManager, mock, archive } = await setup(claude, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		await session.prompt("Continue.");
+		expect(requestContent(mock.calls.at(-1)?.context.messages).images.length).toBeGreaterThan(0);
+
+		await sessionManager.patchEntries([{ entryId: compaction.id, entry: { preserveData: {} } }]);
+		await session.prompt("Again.");
+		const sent = requestContent(mock.calls.at(-1)?.context.messages);
+		expectText(sent.text, [EXTENSION_FACT], ["HISTORY", REASONING, imagedReply(archive)]);
+		expect(sent.images).toEqual([]);
+	});
+
+	it("sends a model that reads another frame shape no frames of an archive a patch removes while it re-renders", async () => {
+		const { session, sessionManager, archive } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		const scan = snapcompact.scanRenderability;
+		vi.spyOn(snapcompact, "scanRenderability").mockImplementationOnce(async (...args) => {
+			await sessionManager.patchEntries([{ entryId: compaction.id, entry: { preserveData: {} } }]);
+			return scan(...args);
+		});
+		const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, gemini));
+		expectText(sent.text, [EXTENSION_FACT], ["HISTORY", imagedReply(archive)]);
+		expect(sent.images).toEqual([]);
+	});
+
+	it("re-renders for a model that reads another frame shape the archive it read, not one a patch put in place while it rendered", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		const original = compaction.preserveData;
+		const TAG = "REPLACED-ARCHIVE ";
+		const replacement = await renderArchive(compaction.firstKeptEntryId, TAG);
+		const scan = snapcompact.scanRenderability;
+		const compact = snapcompact.compact;
+		// While the shape renders, another archive is put in place; the render reads the entry after that, then the
+		// first archive's own object is put back in place before the render ends.
+		vi.spyOn(snapcompact, "scanRenderability").mockImplementationOnce(async (...args) => {
+			await sessionManager.patchEntries([
+				{ entryId: compaction.id, entry: { preserveData: replacement.preserveData } },
+			]);
+			return scan(...args);
+		});
+		vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
+			const rendered = await compact(...args);
+			compaction.preserveData = original;
+			return rendered;
+		});
+		const request = async () =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, gemini));
+		const first = await request();
+		expect(compaction.preserveData).toBe(original);
+		expect(first.images.length).toBeGreaterThan(0);
+		expect(first.text).not.toContain(`reply 0: ${TAG}`);
+		const next = await request();
+		expect(next.text).not.toContain(`reply 0: ${TAG}`);
+		expect(next.images).toEqual(first.images);
+	});
+
+	it("gives an archive another key once the blob a frame names becomes readable, and the same one until then", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const rendered = await renderArchive(keptId);
+		const archive = rendered.preserveData?.[snapcompact.PRESERVE_KEY] as snapcompact.Archive;
+		// A first frame named by a reference to a blob no store holds yet.
+		const bytes = Buffer.concat([
+			Buffer.from(archive.frames[0]!.data, "base64"),
+			crypto.getRandomValues(new Uint8Array(64)),
+		]);
+		const hash = new Bun.SHA256().update(bytes).digest("hex");
+		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100, {
+			details: rendered.details,
+			preserveData: {
+				[snapcompact.PRESERVE_KEY]: {
+					...archive,
+					frames: archive.frames.map((frame, index) =>
+						index === 0 ? { ...frame, data: `blob:sha256:${hash}` } : frame,
+					),
+				},
+			},
+			method: "snapcompact",
+		});
+		const compaction = latestCompaction(sessionManager);
+		const resolves = (data: string) => sessionManager.resolveFrameData(data) !== undefined;
+		const before = compactionArchiveKey(compaction, resolves);
+		// Nothing changed: the same entry object, the same slot, no write.
+		expect(compactionArchiveKey(compaction, resolves)).toBe(before);
+
+		sessionManager.putBlobSync(bytes);
+		const after = compactionArchiveKey(compaction, resolves);
+		expect(after).not.toBe(before);
+		expect(compactionArchiveKey(compaction, resolves)).toBe(after);
+	});
+
+	it("gives an archive another key once a patch writes text that differs only in a lone surrogate", () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const textArchive = (text: string) => ({
+			[snapcompact.PRESERVE_KEY]: { frames: [], totalChars: text.length, truncatedChars: 0, text, textHead: text },
+		});
+		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100, {
+			preserveData: textArchive("¶ai: marker \uD800 end"),
+		});
+		const compaction = latestCompaction(sessionManager);
+		const before = compactionArchiveKey(compaction);
+		compaction.preserveData = textArchive("¶ai: marker \uFFFD end");
+		expect(compactionArchiveKey(compaction)).not.toBe(before);
+	});
+
+	it("gives an archive another key once its image is written in place of a reference the store cannot read", () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const image = Buffer.from("frame image bytes").toString("base64");
+		const hash = new Bun.SHA256().update(Buffer.from(image, "base64")).digest("hex");
+		const withFrame = (data: string) => ({
+			[snapcompact.PRESERVE_KEY]: {
+				frames: [{ data, mimeType: "image/png", width: 1, height: 1, chars: 1 }],
+				totalChars: 1,
+				truncatedChars: 0,
+			},
+		});
+		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100, {
+			preserveData: withFrame(`blob:sha256:${hash}`),
+		});
+		const compaction = latestCompaction(sessionManager);
+		// The store holds no blob under the reference.
+		const resolves = (data: string) => !data.startsWith("blob:");
+		const unreadable = compactionArchiveKey(compaction, resolves);
+		compaction.preserveData = withFrame(image);
+		expect(compactionArchiveKey(compaction, resolves)).not.toBe(unreadable);
+		// A reference the store reads digests as the image it names: the same archive.
+		compaction.preserveData = withFrame(`blob:sha256:${hash}`);
+		const readable = compactionArchiveKey(compaction);
+		compaction.preserveData = withFrame(image);
+		expect(compactionArchiveKey(compaction)).toBe(readable);
+	});
+
+	// The next commit's cases, which fail until a summary is linked to its own compaction entry (compaction-summary
+	// link): a summary keeps the blocks of the archive it was built with, which readers that take it as built still
+	// get after a patch replaces that archive; and a summary is matched to its compaction by text and time, which two
+	// compactions written in the same millisecond share.
+	it.failing(
+		"gives GPT and DeepSeek the archive a patch puts in place of the one their summary was built with",
+		async () => {
+			const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+			const compaction = latestCompaction(sessionManager);
+			// An archive that reads as text whole: DeepSeek takes it as the summary carries it.
+			const REPLACED = "replacement archive: deployment window moved";
+			const text = `¶user: when is the deployment window?\n¶ai: ${REPLACED}`;
+			const replacement: snapcompact.Archive = {
+				frames: [],
+				totalChars: text.length,
+				truncatedChars: 0,
+				text,
+				textHead: text,
+			};
+			await sessionManager.patchEntries([
+				{ entryId: compaction.id, entry: { preserveData: { [snapcompact.PRESERVE_KEY]: replacement } } },
+			]);
+			for (const model of [gpt, deepseek]) {
+				const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, model));
+				expectText(sent.text, [EXTENSION_FACT, REPLACED], ["reply 0:"]);
+				expect(sent.images).toEqual([]);
+			}
+		},
+	);
+
+	it.failing(
+		"gives a summary its own compaction's archive only, not an older one's with the same text and time",
+		async () => {
+			setSystemTime(new Date("2026-12-25T00:00:00.000Z"));
+			try {
+				const sessionManager = SessionManager.inMemory();
+				await seedArchive(sessionManager, EXTENSION_SUMMARY);
+				const keptId = sessionManager.appendMessage({
+					role: "user",
+					content: "Later turn.",
+					timestamp: Date.now(),
+				});
+				sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
+				const [older, newer] = sessionManager.getBranch().filter(entry => entry.type === "compaction");
+				expect(newer!.timestamp).toBe(older!.timestamp);
+				const { session } = startSession(sessionManager, gpt);
+
+				const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+				expect(sent.text).toContain(EXTENSION_FACT);
+				expect(sent.images).toEqual([]);
+			} finally {
+				setSystemTime();
+			}
 		},
 	);
 
@@ -543,4 +1140,276 @@ describe("snapcompact archive read by another model", () => {
 			expect(seen).toEqual(atRequest);
 		},
 	);
+
+	/** A file-backed session under the harness directory, closed when the test ends. */
+	function fileSession(name: string): SessionManager {
+		const sessionManager = SessionManager.create(harness.harnessDir().path(), harness.harnessDir().join(name));
+		harness.onDispose(() => sessionManager.close());
+		return sessionManager;
+	}
+
+	/** A full collection once the current job ends, so the weak references made in it keep none of their targets. */
+	async function collectGarbage(): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await promise;
+		Bun.gc(true);
+	}
+
+	/** A weak reference to an object nothing else holds: the control that a collection ran. */
+	function weakRefToUnattached(): WeakRef<object> {
+		return new WeakRef({ unattached: true });
+	}
+
+	/** Weak references to the archive slot `compaction` holds now and to that archive's key. */
+	function weakRefsToArchive(compaction: CompactionEntry): { slot: WeakRef<object>; key: WeakRef<object> } {
+		const slot = compaction.preserveData?.[snapcompact.PRESERVE_KEY];
+		const key = compactionArchiveKey(compaction);
+		if (typeof slot !== "object" || slot === null || !key) throw new Error("Expected an archive slot and its key");
+		return { slot: new WeakRef(slot), key: new WeakRef(key) };
+	}
+
+	/** A weak reference to the no-reasoning variant stored beside `compaction`'s archive. */
+	function weakRefToStoredVariant(compaction: CompactionEntry): WeakRef<object> {
+		const slot = compaction.preserveData?.[snapcompact.PRESERVE_KEY] as { withoutThinking?: unknown } | undefined;
+		const variant = slot?.withoutThinking;
+		if (typeof variant !== "object" || variant === null) throw new Error("Expected a stored variant");
+		return new WeakRef(variant);
+	}
+
+	/** A newer compaction, kept from a turn appended now, that the session's context is built from again. */
+	function compactAgain(sessionManager: SessionManager, session: AgentSession): void {
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Later turn.", timestamp: Date.now() });
+		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Later work.", keptId, 100);
+		session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+	}
+
+	it("keeps none of an archive a patch removes alive, nor its key once a newer compaction follows", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		const request = async () => requestContent(await session.convertMessagesToLlm(session.messages, undefined, gpt));
+		expect((await request()).images.length).toBeGreaterThan(0);
+		const archive = weakRefsToArchive(compaction);
+
+		await sessionManager.patchEntries([{ entryId: compaction.id, entry: { preserveData: {} } }]);
+		// A request after the removal reads the compaction again; its key's record goes with the archive.
+		await request();
+		expect(compactionArchiveKey(compaction)).toBeUndefined();
+		const control = weakRefToUnattached();
+		await collectGarbage();
+		expect(control.deref()).toBeUndefined();
+		expect(archive.slot.deref()).toBeUndefined();
+
+		// The summary built with the archive gives way to a newer one: nothing derived from the removed archive is kept
+		// for the compaction that held it.
+		compactAgain(sessionManager, session);
+		expect((await request()).text).toContain(EXTENSION_FACT);
+		const laterControl = weakRefToUnattached();
+		await collectGarbage();
+		expect(laterControl.deref()).toBeUndefined();
+		expect(archive.key.deref()).toBeUndefined();
+	});
+
+	it("keeps none of an older compaction's archive alive once its body goes to the cold store", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY, fileSession("retention-cold"));
+		await sessionManager.ensureOnDisk();
+		const older = latestCompaction(sessionManager);
+		const request = async () => requestContent(await session.convertMessagesToLlm(session.messages, undefined, gpt));
+		expect((await request()).images.length).toBeGreaterThan(0);
+		const archive = weakRefsToArchive(older);
+		const inline = (slot: unknown) =>
+			(slot as snapcompact.Archive).frames.every(frame => !frame.data.startsWith("blob:"));
+		expect(inline(older.preserveData?.[snapcompact.PRESERVE_KEY])).toBe(true);
+
+		// The newer compaction's cut lies past the older one, whose body the context build sends to the cold store.
+		compactAgain(sessionManager, session);
+		expect(Object.getOwnPropertyDescriptor(older, "preserveData")?.get).toBeDefined();
+		expect((await request()).text).toContain(EXTENSION_FACT);
+		const control = weakRefToUnattached();
+		await collectGarbage();
+		expect(control.deref()).toBeUndefined();
+		expect(archive.slot.deref()).toBeUndefined();
+		// Read back from the store, its frames name blobs in place of their data: the same archive, under the same key.
+		expect(inline(older.preserveData?.[snapcompact.PRESERVE_KEY])).toBe(false);
+		expect(compactionArchiveKey(older)).toBe(archive.key.deref());
+	});
+
+	it("keeps none of the variant Claude stored beside an archive alive once its compaction's body goes cold", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY, fileSession("retention-variant"));
+		await sessionManager.ensureOnDisk();
+		const older = latestCompaction(sessionManager);
+		const request = async (model: Model) =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, model));
+		// The first request renders the variant and stores it; the second reads it as the session's own; the Claude that
+		// reads another shape re-renders it and keeps that re-render for its local counts.
+		expect((await request(claude)).images.length).toBeGreaterThan(0);
+		expect((await request(claude)).text).not.toContain(REASONING);
+		expect((await request(reshapedClaude)).text).not.toContain(REASONING);
+		const variant = weakRefToStoredVariant(older);
+
+		compactAgain(sessionManager, session);
+		expect(Object.getOwnPropertyDescriptor(older, "preserveData")?.get).toBeDefined();
+		for (const model of [claude, reshapedClaude]) expect((await request(model)).text).toContain(EXTENSION_FACT);
+		const control = weakRefToUnattached();
+		await collectGarbage();
+		expect(control.deref()).toBeUndefined();
+		expect(variant.deref()).toBeUndefined();
+	});
+
+	it("gives each of two compactions that hold one archive object the view of its own summary, and of what is written into it", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const rendered = await renderArchive(keptId);
+		const FIRST = "first compaction: the deployment is paused";
+		const SECOND = "second compaction: the deployment resumed";
+		const compact = (summary: string, kept: string) =>
+			sessionManager.appendCompaction(`Earlier work, summarized by an extension: ${summary}.`, summary, kept, 100, {
+				details: rendered.details,
+				preserveData: rendered.preserveData,
+				method: "snapcompact",
+			});
+		compact(FIRST, keptId);
+		const first = latestCompaction(sessionManager);
+		// No variant is stored beside the archive, so both compactions keep the one object.
+		const refuse = vi.spyOn(sessionManager, "patchEntries").mockRejectedValue(new Error("store refused"));
+		const { session } = startSession(sessionManager, gpt);
+		const request = async (model: Model) =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, model));
+		for (const model of [deepseek, claude, reshapedClaude]) expect((await request(model)).text).toContain(FIRST);
+
+		// A later compaction holds the same preserveData object under a summary of its own.
+		compact(SECOND, sessionManager.appendMessage({ role: "user", content: "Later turn.", timestamp: Date.now() }));
+		expect(latestCompaction(sessionManager)).not.toBe(first);
+		expect(latestCompaction(sessionManager).preserveData).toBe(first.preserveData);
+		session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		const forText = await request(deepseek);
+		const forClaude = await request(claude);
+		const forReshaped = await request(reshapedClaude);
+		for (const sent of [forText, forClaude, forReshaped]) {
+			expect(sent.text).toContain(SECOND);
+			expect(sent.text).not.toContain(FIRST);
+		}
+		// DeepSeek reads the archive's reasoning; Claude reads none.
+		expect(forClaude.text).not.toContain(REASONING);
+		expect(forReshaped.text).not.toContain(REASONING);
+
+		// Another archive's fields written into the shared slot and passed back through the first compaction (a patch
+		// keeps an object the entry holds): the second, which holds the same object, reads them too.
+		refuse.mockRestore();
+		const IN_PLACE = "IN-PLACE-ARCHIVE ";
+		const other = await renderArchive(keptId, IN_PLACE);
+		const slot = first.preserveData?.[snapcompact.PRESERVE_KEY] as Record<string, unknown>;
+		for (const field of Object.keys(slot)) delete slot[field];
+		Object.assign(slot, other.preserveData?.[snapcompact.PRESERVE_KEY]);
+		await sessionManager.patchEntries([{ entryId: first.id, entry: { preserveData: first.preserveData } }]);
+		const written = await request(deepseek);
+		expect(written.text).toContain(SECOND);
+		expect(written.text).toContain(`reply 39: ${IN_PLACE}`);
+	});
+
+	it("stores a valid no-reasoning variant in place of a malformed one beside the archive", async () => {
+		const sessionManager = SessionManager.inMemory();
+		await seedArchive(sessionManager, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		// A variant with no summary, which the archive reads past: a reader renders one.
+		const malformed = { ...textVariant("malformed variant"), summary: "" };
+		await sessionManager.patchEntries([
+			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, malformed) } },
+		]);
+		expect(snapcompact.getPreservedArchive(compaction.preserveData)?.withoutThinking).toBeUndefined();
+		const { session } = startSession(sessionManager, gpt);
+		const compact = snapcompact.compact;
+		const render = vi.spyOn(snapcompact, "compact");
+		const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		expect(sent.text).not.toContain(REASONING);
+		expect(render).toHaveBeenCalledTimes(1);
+		const stored = snapcompact.getPreservedArchive(latestCompaction(sessionManager).preserveData)?.withoutThinking;
+		expect(stored?.summary).toContain(EXTENSION_FACT);
+		expect(sent.images.length).toBeGreaterThan(0);
+		expect(sent.images).toEqual(stored?.archive.frames.map(frame => frame.data) ?? []);
+
+		// Another session reads the variant stored in its place without rendering one.
+		const other = startSession(sessionManager, gpt);
+		const again = requestContent(await other.session.convertMessagesToLlm(other.session.messages, undefined, claude));
+		expect(again.images).toEqual(sent.images);
+		expect(render).toHaveBeenCalledTimes(1);
+
+		// Another writer repairs a malformed variant in place, in the object the entry holds, while this session renders
+		// one: its repair stays.
+		const repaired = SessionManager.inMemory();
+		await seedArchive(repaired, EXTENSION_SUMMARY);
+		const target = latestCompaction(repaired);
+		render.mockClear();
+		await repaired.patchEntries([
+			{ entryId: target.id, entry: { preserveData: withVariant(target, { ...malformed }) } },
+		]);
+		const REPAIRED = "variant-only marker: repaired in place";
+		render.mockImplementationOnce(async (...args) => {
+			const slot = target.preserveData?.[snapcompact.PRESERVE_KEY] as { withoutThinking: object };
+			Object.assign(slot.withoutThinking, textVariant(REPAIRED));
+			await repaired.patchEntries([{ entryId: target.id, entry: { preserveData: target.preserveData } }]);
+			return compact(...args);
+		});
+		const writer = startSession(repaired, gpt);
+		const read = requestContent(
+			await writer.session.convertMessagesToLlm(writer.session.messages, undefined, claude),
+		);
+		expect(read.text).not.toContain(REASONING);
+		expect(render).toHaveBeenCalledTimes(1);
+		const kept = snapcompact.getPreservedArchive(latestCompaction(repaired).preserveData)?.withoutThinking;
+		expect(kept?.archive.text).toContain(REPAIRED);
+		// The request that saw it reads the summary again and sends that variant, as the next request does.
+		expect(read.text).toContain(REPAIRED);
+		const next = requestContent(
+			await writer.session.convertMessagesToLlm(writer.session.messages, undefined, claude),
+		);
+		expect(next.text).toContain(REPAIRED);
+		expect(render).toHaveBeenCalledTimes(1);
+	});
+
+	it("reads the archive a patch writes into the objects the entry already holds", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		const request = async (model: Model) =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, model));
+		const IN_PLACE = "IN-PLACE-ARCHIVE ";
+		expect((await request(deepseek)).text).not.toContain(IN_PLACE);
+
+		// Another archive's fields written into the slot the entry holds, and that object passed back: a patch keeps an
+		// object the entry already holds.
+		const rendered = await renderArchive(compaction.firstKeptEntryId, IN_PLACE);
+		const slot = compaction.preserveData?.[snapcompact.PRESERVE_KEY] as Record<string, unknown>;
+		for (const field of Object.keys(slot)) delete slot[field];
+		Object.assign(slot, rendered.preserveData?.[snapcompact.PRESERVE_KEY]);
+		await sessionManager.patchEntries([{ entryId: compaction.id, entry: { preserveData: compaction.preserveData } }]);
+		expect(compaction.preserveData?.[snapcompact.PRESERVE_KEY]).toBe(slot);
+		expect((await request(deepseek)).text).toContain(`reply 39: ${IN_PLACE}`);
+	});
+
+	it("reads the archive an in-place update of the compaction's body writes, and one a rewrite after an in-place edit does", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		const request = async () =>
+			requestContent(await session.convertMessagesToLlm(session.messages, undefined, deepseek));
+		/** Writes `tag`'s archive's fields into the slot the compaction holds, keeping that object. */
+		const writeInto = async (tag: string) => {
+			const rendered = await renderArchive(compaction.firstKeptEntryId, tag);
+			return (entry: SessionEntry) => {
+				if (entry.type !== "compaction") throw new Error("Expected the compaction");
+				const slot = entry.preserveData?.[snapcompact.PRESERVE_KEY] as Record<string, unknown>;
+				for (const field of Object.keys(slot)) delete slot[field];
+				Object.assign(slot, rendered.preserveData?.[snapcompact.PRESERVE_KEY]);
+			};
+		};
+		expect((await request()).text).not.toContain("UPDATED-");
+
+		const UPDATED = "UPDATED-BODY ";
+		sessionManager.updateEntryBody(compaction.id, await writeInto(UPDATED));
+		expect((await request()).text).toContain(`reply 39: ${UPDATED}`);
+
+		const REWRITTEN = "UPDATED-REWRITE ";
+		(await writeInto(REWRITTEN))(compaction);
+		await sessionManager.rewriteEntries();
+		expect((await request()).text).toContain(`reply 39: ${REWRITTEN}`);
+	});
 });

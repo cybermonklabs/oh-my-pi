@@ -33,6 +33,7 @@ import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
+import { noteArchiveWrite } from "./archive-key";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
@@ -8768,6 +8769,8 @@ export class SessionManager {
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.notifyBodyMutated();
+		// An in-place update can change a snapcompact archive inside the objects an entry holds.
+		noteArchiveWrite();
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#rewriteRequired = true;
 		await this.#rewriteAtomically();
@@ -8805,6 +8808,8 @@ export class SessionManager {
 			return { target, patch };
 		});
 		for (const { target, patch } of changes) setPatchedFields(target, patch);
+		// A patch that passes an entry's own `preserveData` back keeps that object, changed in place.
+		if (changes.some(({ patch }) => patch.entry?.preserveData !== undefined)) noteArchiveWrite();
 		const rewrite = patches.some(patch => this.#oversizedLines.has(patch.entryId));
 		if (!rewrite) {
 			this.#bodyRevision++;
@@ -9204,6 +9209,7 @@ export class SessionManager {
 		if (!entry) throw new Error(`Entry ${id} not found`);
 		const wasCold = hydrateColdEntry(entry);
 		const result = update(entry);
+		if (entry.type === "compaction") noteArchiveWrite();
 		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
 		return result;
 	}

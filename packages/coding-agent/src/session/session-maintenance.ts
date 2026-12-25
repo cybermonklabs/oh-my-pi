@@ -106,6 +106,7 @@ import { isCompleteReadResult } from "../tools/read-supersede";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
+import { compactionArchiveKey, type FrameResolves, isStoredVariant, storedVariantKey } from "./archive-key";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import { findCompactMode } from "./compact-modes";
 import {
@@ -843,6 +844,12 @@ function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 	return message.method === undefined || message.method === "snapcompact";
 }
 
+/** The no-reasoning variant stored beside `entry`'s archive (`withoutThinking`), as its slot holds it. */
+function storedVariant(entry: CompactionEntry): unknown {
+	const slot = entry.preserveData?.[snapcompact.PRESERVE_KEY];
+	return isRecord(slot) ? slot.withoutThinking : undefined;
+}
+
 /**
  * Tokens an imaged snapcompact archive in `shape` bills outside its frames: its
  * two text edges (one frame's capacity each, ~4 chars per token with 15% for
@@ -911,28 +918,57 @@ export class SessionMaintenance {
 	#incompleteRecoveryAttempts = 0;
 	/** Latest rollover boundary that already received its pre-threshold notebook reminder. */
 	#experimentalNotesReminderBoundaryId: string | undefined;
-	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
-	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
-	/** Each archive's text view for readers of text in place of frames, keyed by reader, model and text budget
-	 *  (`null`: the original already reads as text). */
-	readonly #withoutFramesViews = new WeakMap<CompactionEntry, Map<string, snapcompact.ArchiveView | null>>();
-	/** Each archive's re-renders in image readers' frame shapes, keyed by shape, frame cap and reasoning policy. */
-	readonly #shapedRenders = new WeakMap<CompactionEntry, Map<string, Promise<ShapedRender>>>();
-	/** The view each image reader ({@link #shapedViewKey}) reads of each archive ({@link #viewInShape}); `null`: the
-	 *  frames it already gets. */
-	readonly #shapedViews = new WeakMap<CompactionEntry, Map<string, Promise<snapcompact.ArchiveView | null>>>();
-	/** Settled re-shaped views by reader ({@link #shapedViewKey}), then by the compaction entry each re-shapes, with
-	 *  the summary message local counts read for it ({@link #messagesAsRead}). */
+	/** Whether a frame's image can be read in this session's blob store: an archive key counts it ({@link FrameResolves}). */
+	readonly #frameResolves: FrameResolves = data => this.#host.sessionManager.resolveFrameData(data) !== undefined;
+	/** Each archive's no-reasoning view, rendered (or failed closed) once per archive ({@link compactionArchiveKey}), with
+	 *  the key of the variant stored beside it when it was ({@link storedVariantKey}: nothing of the variant is held) and
+	 *  the view once it settles. */
+	readonly #withoutThinkingViews = new WeakMap<
+		object,
+		{ variant: object | undefined; view: Promise<snapcompact.ArchiveView>; settled?: snapcompact.ArchiveView }
+	>();
+	/** Each archive's text view for readers of text in place of frames ({@link compactionArchiveKey}), keyed by reader,
+	 *  model and text budget (`null`: the original already reads as text). */
+	readonly #withoutFramesViews = new WeakMap<object, Map<string, snapcompact.ArchiveView | null>>();
+	/** Each archive's re-renders in image readers' frame shapes ({@link compactionArchiveKey}), keyed by shape, frame
+	 *  cap and reasoning policy. */
+	readonly #shapedRenders = new WeakMap<object, Map<string, Promise<ShapedRender>>>();
+	/** The view each image reader ({@link #shapedViewKey}) reads of each archive ({@link #viewInShape},
+	 *  {@link compactionArchiveKey}), decided for the frames it would otherwise read (`shown`); `null`: the frames it
+	 *  already gets. */
+	readonly #shapedViews = new WeakMap<
+		object,
+		Map<string, { shown: snapcompact.Archive | undefined; view: Promise<snapcompact.ArchiveView | null> }>
+	>();
+	/** Settled re-shaped views by reader ({@link #shapedViewKey}), then by the archive each re-shapes
+	 *  ({@link compactionArchiveKey}), with the variant stored beside it then and the summary message local counts read
+	 *  for it ({@link #messagesAsRead}). */
 	readonly #settledShapedViews = new Map<
 		string,
-		WeakMap<CompactionEntry, { view: snapcompact.ArchiveView; message?: CompactionSummaryMessage }>
+		WeakMap<
+			object,
+			{ view: snapcompact.ArchiveView; variant: object | undefined; message?: CompactionSummaryMessage }
+		>
 	>();
-	/** The compaction entry behind each archive summary message, once found. */
-	readonly #summaryEntries = new WeakMap<CompactionSummaryMessage, CompactionEntry>();
-	/** The entry list on which no archive backed each summary message, so lookups on it are not repeated. */
-	readonly #archivelessSummaries = new WeakMap<CompactionSummaryMessage, readonly SessionEntry[]>();
-	/** Whether each legendless archive summary message may replay reasoning ({@link #mayReplayThinking}). */
-	readonly #replaysThinking = new WeakMap<CompactionSummaryMessage, boolean>();
+	/** The compaction entry behind each archive summary message, once found, with the archive it held
+	 *  ({@link compactionArchiveKey}) and the body revision it was last known to hold it at. */
+	readonly #summaryEntries = new WeakMap<
+		CompactionSummaryMessage,
+		{ entry: CompactionEntry; archive: object; revision: number }
+	>();
+	/**
+	 * The entry list, and the entries' body revision, on which no archive backed each summary message, so lookups on
+	 * them are not repeated, and whether its compaction was on the list holding none (`removed`: a patch removed it).
+	 * The branch view keeps its identity across a patch, so the revision is what tells that a patch may have given a
+	 * compaction an archive in place.
+	 */
+	readonly #archivelessSummaries = new WeakMap<
+		CompactionSummaryMessage,
+		{ entries: readonly SessionEntry[]; revision: number; removed: boolean }
+	>();
+	/** Whether each legendless archive summary message may replay reasoning ({@link #mayReplayThinking}), and the
+	 *  archive that was decided for. */
+	readonly #replaysThinking = new WeakMap<CompactionSummaryMessage, { archive: object; replays: boolean }>();
 	/** Reader copies whose frames are not the original's: a text view, or frames re-shaped for one reader. */
 	readonly #redrawnCopies = new WeakSet<AgentMessage>();
 	/** Reader copies of archive summary messages keyed by the original message, then by {@link ArchiveReader.key},
@@ -943,10 +979,18 @@ export class SessionMaintenance {
 	>();
 	/** The original summary message behind each reader copy, restored for readers that read the original. */
 	readonly #originalSummaries = new WeakMap<AgentMessage, CompactionSummaryMessage>();
-	/** How far each live message list was scanned for summaries to swap, and for which kind of reader. */
+	/** How far each live message list was scanned for summaries to swap, for which kind of reader, at which body
+	 *  revision, and the summaries that prefix held: a patch since can add, remove or replace their archives, so a scan
+	 *  at another revision visits them again. */
 	readonly #summaryScans = new WeakMap<
 		readonly AgentMessage[],
-		{ key: string; length: number; first: AgentMessage | undefined }
+		{
+			key: string;
+			length: number;
+			first: AgentMessage | undefined;
+			bodyRevision: number;
+			summaries: readonly AgentMessage[];
+		}
 	>();
 	readonly #host: SessionMaintenanceHost;
 	get #model(): Model | undefined {
@@ -3389,7 +3433,8 @@ export class SessionMaintenance {
 		const reader = archiveReader(model);
 		if (!reader.withoutFrames) return undefined;
 		const live = this.#host.messages();
-		const unscanned = live.slice(this.#summaryScanStart(live, this.#summaryScanKey(model, reader)));
+		const scan = this.#priorScan(live, this.#summaryScanKey(model, reader));
+		const unscanned = this.#unscannedMessages(live, scan, this.#host.sessionManager.bodyRevision);
 		const read = this.#messagesAsRead(unscanned, this.#host.sessionManager.getBranchView(), model);
 		if (read === unscanned) return undefined;
 		const opts = { excludeEncryptedReasoning: true } as const;
@@ -5885,6 +5930,7 @@ export class SessionMaintenance {
 		model: Model,
 		maxFrames: number,
 		includeThinking: boolean,
+		preserveData: CompactionEntry["preserveData"] = entry.preserveData,
 	): Promise<snapcompact.CompactionResult> {
 		const details = entry.details as snapcompact.CompactionDetails | undefined;
 		const fileOps = snapcompact.createFileOps();
@@ -5898,7 +5944,7 @@ export class SessionMaintenance {
 				turnPrefixMessages: [],
 				tokensBefore: entry.tokensBefore,
 				previousSummary: entry.summary,
-				previousPreserveData: entry.preserveData,
+				previousPreserveData: preserveData,
 				fileOps,
 			},
 			{
@@ -5943,10 +5989,11 @@ export class SessionMaintenance {
 			? [this.#host.agent.state.messages, activeMessages]
 			: [this.#host.agent.state.messages];
 		const scanned = lists.map(list => list.length);
-		const replacements = await this.#summaryReplacements(
-			model,
-			...lists.map(list => list.slice(this.#summaryScanStart(list, scanKey))),
-		);
+		// Read before the awaits: a patch while they run makes the next scan visit these summaries again.
+		const bodyRevision = this.#host.sessionManager.bodyRevision;
+		const scans = lists.map(list => this.#priorScan(list, scanKey));
+		const visits = lists.map((list, index) => this.#unscannedMessages(list, scans[index], bodyRevision));
+		const replacements = await this.#summaryReplacements(model, ...visits);
 		if (isCurrent?.() === false) return;
 		if (replacements.size > 0) {
 			// Re-read after the awaits: the agent may have appended messages meanwhile.
@@ -5966,15 +6013,38 @@ export class SessionMaintenance {
 			}
 		}
 		lists.forEach((list, index) => {
-			this.#summaryScans.set(list, { key: scanKey, length: scanned[index]!, first: list[0] });
+			const scan = scans[index];
+			const kept = scan?.bodyRevision === bodyRevision ? scan.summaries : [];
+			const visited = visits[index]!.flatMap(message =>
+				message.role === "compactionSummary" ? [replacements.get(message) ?? message] : [],
+			);
+			this.#summaryScans.set(list, {
+				key: scanKey,
+				length: scanned[index]!,
+				first: list[0],
+				bodyRevision,
+				summaries: [...kept, ...visited],
+			});
 		});
 	}
 
-	/** Where a scan of `list` for summaries to swap starts: past the prefix already
-	 *  scanned for the same reader and budget, unless the list was cleared or refilled. */
-	#summaryScanStart(list: readonly AgentMessage[], scanKey: string): number {
+	/** The record of the prefix of `list` already scanned for summaries to swap for the same reader and budget, unless
+	 *  the list was cleared or refilled since. */
+	#priorScan(list: readonly AgentMessage[], scanKey: string) {
 		const scan = this.#summaryScans.get(list);
-		return scan?.key === scanKey && scan.first === list[0] && scan.length <= list.length ? scan.length : 0;
+		return scan?.key === scanKey && scan.first === list[0] && scan.length <= list.length ? scan : undefined;
+	}
+
+	/** The messages of `list` a scan for summaries visits: all of them without a `scan` of its prefix, else those
+	 *  appended since, with the summaries that prefix held once the entries' bodies changed (`bodyRevision`). */
+	#unscannedMessages(
+		list: readonly AgentMessage[],
+		scan: { length: number; bodyRevision: number; summaries: readonly AgentMessage[] } | undefined,
+		bodyRevision: number,
+	): AgentMessage[] {
+		if (!scan) return list.slice();
+		const appended = list.slice(scan.length);
+		return scan.bodyRevision === bodyRevision ? appended : [...scan.summaries, ...appended];
 	}
 
 	/** Key of a summary scan for `reader`: the views it swaps in are fitted to `model`'s window ({@link #viewWithoutFrames})
@@ -6015,21 +6085,20 @@ export class SessionMaintenance {
 
 	/**
 	 * Whether `message` may replay reasoning: its summary declares `¶think:` scopes, or the archive behind it
-	 * keeps them ({@link snapcompact.archiveIncludesThinking}). Decided once per message; a summary no archive
-	 * backs is looked up again only once the branch changes.
+	 * keeps them ({@link snapcompact.archiveIncludesThinking}). Decided once per message and archive; a summary no
+	 * archive backs is looked up again only once the branch changes, or a patch changes an entry's body.
 	 */
 	#mayReplayThinking(message: CompactionSummaryMessage): boolean {
 		if (snapcompact.summaryIncludesThinking(message.summary)) return true;
 		if (!mayHoldArchive(message)) return false;
-		const known = this.#replaysThinking.get(message);
-		if (known !== undefined) return known;
 		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
-		if (!entry) return false;
-		const replays = snapcompact.archiveIncludesThinking(
-			message.summary,
-			snapcompact.getPreservedArchive(entry.preserveData)!,
-		);
-		this.#replaysThinking.set(message, replays);
+		const archiveKey = entry && this.#archiveKey(entry);
+		const known = this.#replaysThinking.get(message);
+		if (archiveKey && known?.archive === archiveKey) return known.replays;
+		const archive = entry && archiveKey ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
+		if (!archive || !archiveKey) return false;
+		const replays = snapcompact.archiveIncludesThinking(message.summary, archive);
+		this.#replaysThinking.set(message, { archive: archiveKey, replays });
 		return replays;
 	}
 
@@ -6063,7 +6132,10 @@ export class SessionMaintenance {
 			} else if (!reader.withoutFrames) {
 				// A copy redrawn for another reader goes back to the original unless this reader has its own.
 				const entry = settled && mayHoldArchive(original) ? this.#archiveEntry(original, entries) : undefined;
-				const slot = entry && settled?.get(entry);
+				const archiveKey = entry && this.#archiveKey(entry);
+				const settledView = archiveKey ? settled?.get(archiveKey) : undefined;
+				// Settled beside the variant stored then: another stored since reads differently.
+				const slot = entry && settledView?.variant === this.#variantKey(entry) ? settledView : undefined;
 				if (slot) wanted = slot.message ??= this.#readerMessage(original, slot.view, reader, true);
 				else if (this.#redrawnCopies.has(message)) wanted = original;
 			}
@@ -6075,21 +6147,61 @@ export class SessionMaintenance {
 	}
 
 	/** The compaction entry among `entries` whose snapcompact archive `message` was built from; an entry list
-	 *  without one is scanned once. */
+	 *  without one is scanned once per body revision. A hit holds while the body revision does, and after a patch while
+	 *  the entry still holds the archive it was found with ({@link compactionArchiveKey}): a patch that removes or
+	 *  replaces it makes the entry be looked up again. */
 	#archiveEntry(message: CompactionSummaryMessage, entries: readonly SessionEntry[]): CompactionEntry | undefined {
+		const manager = this.#host.sessionManager;
+		const revision = manager.bodyRevision;
 		const cached = this.#summaryEntries.get(message);
-		if (cached) return cached;
-		if (this.#archivelessSummaries.get(message) === entries) return undefined;
-		const entry = entries.findLast(
-			(entry): entry is CompactionEntry =>
-				entry.type === "compaction" &&
-				entry.summary === message.summary &&
-				new Date(entry.timestamp).getTime() === message.timestamp &&
-				snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
-		);
-		if (entry) this.#summaryEntries.set(message, entry);
-		else this.#archivelessSummaries.set(message, entries);
-		return entry;
+		if (cached) {
+			// The entry the manager still indexes under its id (a reload installs others), holding the archive it was
+			// found with (a patch can remove or replace it).
+			if (
+				manager.getEntry(cached.entry.id) === cached.entry &&
+				(cached.revision === revision || this.#archiveKey(cached.entry) === cached.archive)
+			) {
+				cached.revision = revision;
+				return cached.entry;
+			}
+			this.#summaryEntries.delete(message);
+		}
+		const miss = this.#archivelessSummaries.get(message);
+		if (miss?.entries === entries && miss.revision === revision) return undefined;
+		// The newest compaction with the summary's text and time that holds an archive; whether one is held without.
+		let removed = false;
+		const entry = entries.findLast((candidate): candidate is CompactionEntry => {
+			if (
+				candidate.type !== "compaction" ||
+				candidate.summary !== message.summary ||
+				new Date(candidate.timestamp).getTime() !== message.timestamp
+			) {
+				return false;
+			}
+			if (snapcompact.getPreservedArchive(candidate.preserveData) !== undefined) return true;
+			removed = true;
+			return false;
+		});
+		const archive = entry && this.#archiveKey(entry);
+		if (entry && archive) this.#summaryEntries.set(message, { entry, archive, revision });
+		else this.#archivelessSummaries.set(message, { entries, revision, removed });
+		return archive ? entry : undefined;
+	}
+
+	/** The key of the archive `entry` holds ({@link compactionArchiveKey}), its frames read in this session's store. */
+	#archiveKey(entry: CompactionEntry): object | undefined {
+		return compactionArchiveKey(entry, this.#frameResolves);
+	}
+
+	/** The key of the variant stored beside `entry`'s archive ({@link storedVariantKey}), read as {@link #archiveKey}. */
+	#variantKey(entry: CompactionEntry): object | undefined {
+		return storedVariantKey(entry, this.#frameResolves);
+	}
+
+	/** Whether the last lookup of `message`'s archive ({@link #archiveEntry}) found its compaction holding none: a
+	 *  patch removed it. A compaction the list does not hold (one being committed) is not. */
+	#archiveRemoved(message: CompactionSummaryMessage): boolean {
+		return this.#archivelessSummaries.get(message)?.removed === true;
 	}
 
 	/** `message` rebuilt from the archive view `reader` reads, or `message` itself when that is the original. */
@@ -6099,24 +6211,43 @@ export class SessionMaintenance {
 		reader: ArchiveReader,
 	): Promise<CompactionSummaryMessage> {
 		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
+		const archiveKey = entry && this.#archiveKey(entry);
 		let view: snapcompact.ArchiveView | undefined;
-		if (entry) {
+		if (entry && archiveKey) {
 			if (reader.withoutFrames) {
 				view = this.#viewWithoutFrames(entry, reader, model);
 			} else {
+				// While a view of it renders, a patch removes or replaces the archive or stores another variant beside it
+				// (the session's own stored copy of the view aside), or a reload installs another entry: read the summary
+				// again.
+				const variant = this.#variantKey(entry);
+				const changed = (shown: snapcompact.ArchiveView | undefined) =>
+					this.#archiveKey(entry) !== archiveKey ||
+					this.#host.sessionManager.getEntry(entry.id) !== entry ||
+					(this.#variantKey(entry) !== variant && !(shown && isStoredVariant(shown, storedVariant(entry))));
 				if (reader.excludeThinking && this.#mayReplayThinking(message)) {
 					view = await this.#viewWithoutThinking(entry, model);
+					if (changed(view)) return this.#readerSummary(message, model, reader);
 				}
 				const shaped = await this.#viewInShape(entry, model, view?.archive);
+				if (changed(view)) return this.#readerSummary(message, model, reader);
 				if (shaped) return this.#readerMessage(message, shaped, reader, true);
 			}
-		} else if (reader.excludeThinking && snapcompact.summaryIncludesThinking(message.summary)) {
-			// No archive behind it (e.g. archive text a summarizer folded into a plain
-			// summary): scrub the summary text itself and keep no blocks.
-			view = {
-				summary: snapcompact.textWithoutThinking(message.summary),
-				archive: { frames: [], totalChars: 0, truncatedChars: 0 },
-			};
+		} else {
+			const blocks = message.blocks !== undefined || message.images !== undefined;
+			if (
+				reader.excludeThinking
+					? blocks || snapcompact.summaryIncludesThinking(message.summary)
+					: blocks && this.#archiveRemoved(message)
+			) {
+				// No archive behind it (archive text a summarizer folded into a plain summary, or an archive a patch
+				// removed, whose blocks the summary was built with): keep no blocks, which may hold reasoning and a removed
+				// archive's frames; a reader that refuses reasoning reads the summary text scrubbed.
+				view = {
+					summary: reader.excludeThinking ? snapcompact.textWithoutThinking(message.summary) : message.summary,
+					archive: { frames: [], totalChars: 0, truncatedChars: 0 },
+				};
+			}
 		}
 		return view ? this.#readerMessage(message, view, reader) : message;
 	}
@@ -6178,14 +6309,17 @@ export class SessionMaintenance {
 	): snapcompact.ArchiveView | undefined {
 		const targetTokens = this.#archiveTextBudget(model);
 		const key = `${reader.key}|${model.provider}/${model.id}|${targetTokens}`;
-		let views = this.#withoutFramesViews.get(entry);
+		const archiveKey = this.#archiveKey(entry);
+		if (!archiveKey) return undefined;
+		let views = this.#withoutFramesViews.get(archiveKey);
 		if (!views) {
 			views = new Map();
-			this.#withoutFramesViews.set(entry, views);
+			this.#withoutFramesViews.set(archiveKey, views);
 		}
 		let view = views.get(key);
 		if (view === undefined) {
-			const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+			const archive = snapcompact.getPreservedArchive(entry.preserveData);
+			if (!archive) return undefined;
 			if (keepsFrames(reader, archive)) {
 				views.set(key, null);
 				return undefined;
@@ -6213,24 +6347,53 @@ export class SessionMaintenance {
 		return view ?? undefined;
 	}
 
-	#viewWithoutThinking(entry: CompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
-		let view = this.#withoutThinkingViews.get(entry);
-		if (!view) {
-			view = this.#renderViewWithoutThinking(entry, model);
-			this.#withoutThinkingViews.set(entry, view);
+	/**
+	 * {@link #renderViewWithoutThinking} once per archive; `undefined` when `entry` holds none. A variant a patch has
+	 * stored beside the archive since (another writer's) is read in place of the view held, unless it is that view, as
+	 * the copy this session stores is ({@link isStoredVariant}).
+	 */
+	#viewWithoutThinking(entry: CompactionEntry, model: Model): Promise<snapcompact.ArchiveView> | undefined {
+		const archiveKey = this.#archiveKey(entry);
+		if (!archiveKey) return undefined;
+		const variant = this.#variantKey(entry);
+		const known = this.#withoutThinkingViews.get(archiveKey);
+		if (
+			known &&
+			(known.variant === variant || (known.settled && isStoredVariant(known.settled, storedVariant(entry))))
+		) {
+			known.variant = variant;
+			return known.view;
 		}
+		const archive = snapcompact.getPreservedArchive(entry.preserveData);
+		if (!archive) return undefined;
+		const view = this.#renderViewWithoutThinking(entry, archive, archiveKey, variant, model);
+		const record: {
+			variant: object | undefined;
+			view: Promise<snapcompact.ArchiveView>;
+			settled?: snapcompact.ArchiveView;
+		} = { variant, view };
+		void view.then(settled => {
+			record.settled = settled;
+		});
+		this.#withoutThinkingViews.set(archiveKey, record);
 		return view;
 	}
 
 	/**
-	 * The no-reasoning view of `entry`'s archive. One the entry lacks is
+	 * The no-reasoning view of `archive`, the archive `entry` holds (`archiveKey`), beside which the variant `variant`
+	 * names was stored when the render began ({@link storedVariantKey}). One the entry lacks is
 	 * re-rendered locally from the archive's source at its frame count and
 	 * stored next to the original (`Archive.withoutThinking`), which stays
 	 * intact for readers that keep reasoning and for other branches. When the
 	 * render fails, the text-only form without frames is read instead.
 	 */
-	async #renderViewWithoutThinking(entry: CompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
-		const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+	async #renderViewWithoutThinking(
+		entry: CompactionEntry,
+		archive: snapcompact.Archive,
+		archiveKey: object,
+		variant: object | undefined,
+		model: Model,
+	): Promise<snapcompact.ArchiveView> {
 		const details = entry.details as Partial<snapcompact.CompactionDetails> | undefined;
 		// The stored variant, the original when it carries no reasoning, else the
 		// text-only form without frames.
@@ -6254,6 +6417,17 @@ export class SessionMaintenance {
 				error: error instanceof Error ? error.message : String(error),
 			});
 			return readableView();
+		}
+		// A reload of the session while the render ran installs another entry object, and a patch meanwhile may have
+		// removed or replaced the archive it renders, or stored a variant beside it (another writer's, or a repair written
+		// in place): the variant is stored beside that archive only, and only in place of the one stored when the render
+		// began, a malformed one or none.
+		if (
+			this.#host.sessionManager.getEntry(entry.id) !== entry ||
+			this.#archiveKey(entry) !== archiveKey ||
+			this.#variantKey(entry) !== variant
+		) {
+			return view;
 		}
 		const preserveData = entry.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
@@ -6288,8 +6462,9 @@ export class SessionMaintenance {
 		model: Model,
 		maxFrames: number,
 		includeThinking: boolean,
+		preserveData: CompactionEntry["preserveData"] = entry.preserveData,
 	): Promise<snapcompact.ArchiveView> {
-		const result = await this.#rerenderSnapcompactArchive(entry, model, maxFrames, includeThinking);
+		const result = await this.#rerenderSnapcompactArchive(entry, model, maxFrames, includeThinking, preserveData);
 		const rendered = snapcompact.getPreservedArchive(result.preserveData);
 		if (!rendered) throw new Error("The re-render produced no archive");
 		return { summary: snapcompact.viewSummary(entry.summary, result.summary, !includeThinking), archive: rendered };
@@ -6321,15 +6496,25 @@ export class SessionMaintenance {
 		model: Model,
 		shown: snapcompact.Archive | undefined,
 	): Promise<snapcompact.ArchiveView | undefined> {
-		let views = this.#shapedViews.get(entry);
+		const archiveKey = this.#archiveKey(entry);
+		if (!archiveKey) return undefined;
+		// The variant stored beside the archive as the shape is decided for `shown`, read before anything renders: local
+		// counts read the shape only beside that variant, not beside one a patch stores while it renders.
+		const variant = this.#variantKey(entry);
+		let views = this.#shapedViews.get(archiveKey);
 		if (!views) {
 			views = new Map();
-			this.#shapedViews.set(entry, views);
+			this.#shapedViews.set(archiveKey, views);
 		}
 		const readerKey = this.#shapedViewKey(model);
-		let view = views.get(readerKey);
+		// Decided for the frames the reader would otherwise read (`shown`): another variant stored since gives others.
+		const known = views.get(readerKey);
+		let view = known && known.shown === shown ? known.view : undefined;
 		if (!view) {
-			const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+			// What the shape is decided from and rendered from, read once: a patch during the render's awaits leaves it.
+			const preserveData = entry.preserveData;
+			const archive = snapcompact.getPreservedArchive(preserveData);
+			if (!archive) return undefined;
 			// The legend declares reasoning scopes only when the reader keeps them and the archive has them.
 			const includeThinking =
 				snapcompact.readerIncludesThinking(model) && snapcompact.archiveIncludesThinking(entry.summary, archive);
@@ -6337,7 +6522,7 @@ export class SessionMaintenance {
 			// short lost its newest end, which the frames still hold.
 			const source =
 				archive.text && !isPersistenceTruncatedString(archive.text)
-					? snapcompact.renderabilityProbeText("", entry.preserveData, entry.summary, includeThinking)
+					? snapcompact.renderabilityProbeText("", preserveData, entry.summary, includeThinking)
 					: undefined;
 			const shape = source
 				? snapcompact.resolveShapeForText(source, model, cfgSnapcompactShape.get(this.#host.settings))
@@ -6361,15 +6546,15 @@ export class SessionMaintenance {
 			if (!source || !shape || maxFrames < 1) {
 				view = Promise.resolve(null);
 			} else {
-				let renders = this.#shapedRenders.get(entry);
+				let renders = this.#shapedRenders.get(archiveKey);
 				if (!renders) {
 					renders = new Map();
-					this.#shapedRenders.set(entry, renders);
+					this.#shapedRenders.set(archiveKey, renders);
 				}
 				const renderKey = `${includeThinking}|${maxFrames}|${JSON.stringify(shape)}`;
 				let render = renders.get(renderKey);
 				if (!render) {
-					render = this.#renderInShape(entry, source, model, maxFrames, includeThinking);
+					render = this.#renderInShape(entry, preserveData, source, model, maxFrames, includeThinking);
 					renders.set(renderKey, render);
 				}
 				// A source no frames can draw reads as text within this reader's own budget, as compaction falls back
@@ -6382,7 +6567,7 @@ export class SessionMaintenance {
 							: outcome,
 				);
 			}
-			views.set(readerKey, view);
+			views.set(readerKey, { shown, view });
 		}
 		const settled = await view;
 		if (!settled) return undefined;
@@ -6391,13 +6576,17 @@ export class SessionMaintenance {
 			settledViews = new WeakMap();
 			this.#settledShapedViews.set(readerKey, settledViews);
 		}
-		if (settledViews.get(entry)?.view !== settled) settledViews.set(entry, { view: settled });
+		const settledView = settledViews.get(archiveKey);
+		if (settledView?.view !== settled || settledView.variant !== variant) {
+			settledViews.set(archiveKey, { view: settled, variant });
+		}
 		return settled;
 	}
 
 	/** {@link #rerenderedView} for {@link #viewInShape}, as a {@link ShapedRender}. */
 	async #renderInShape(
 		entry: CompactionEntry,
+		preserveData: CompactionEntry["preserveData"],
 		source: string,
 		model: Model,
 		maxFrames: number,
@@ -6405,7 +6594,9 @@ export class SessionMaintenance {
 	): Promise<ShapedRender> {
 		try {
 			if (!(await snapcompact.scanRenderability(source)).isSafe) return "undrawable";
-			const view = await this.#rerenderedView(entry, model, maxFrames, includeThinking);
+			// The archive `source` was read from, not the one the entry holds after the await: the render is kept under
+			// that archive's key.
+			const view = await this.#rerenderedView(entry, model, maxFrames, includeThinking, preserveData);
 			return view.archive.frames.length > 0 ? view : "undrawable";
 		} catch (error) {
 			logger.warn("Snapcompact archive render in the reader's frame shape failed; sending the frames it has", {
