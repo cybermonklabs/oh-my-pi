@@ -21,9 +21,9 @@ import {
 	type LeaseDb,
 	LeaseProcess,
 	openLeaseDb,
+	ROW_GUARD_MS,
 	STILL,
 	transcript,
-	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
 
@@ -230,66 +230,70 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere,
 		// and the claim keeps the moved path until that release ends.
-		it("moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			const movedTo: PathMarker = ["moved-while-released-", randomTag()];
-			// Made where it is used, so no frame of the case holds the moved path through the heap count below.
-			const moved = (): string => db.dir.join("outside", `${movedTo[0]}${movedTo[1]}.jsonl`);
-			// A subagent transcript's path, which the session's name still puts under its claim.
-			const artifact = path.join(file.slice(0, -".jsonl".length), "queued-subagent.jsonl");
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			if (!release) throw new Error("the store refused the claim of its session");
-			await using other = await LeaseProcess.start(
-				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
-				db.dir.join("other"),
-			);
-			// The claim's last release waits for the store's queued writes under it; here that wait lasts until `settled`.
-			const confirmWrites = storage.confirmWrites.bind(storage);
-			const settled = Promise.withResolvers<void>();
-			let settling = false;
-			const pause = vi.spyOn(storage, "confirmWrites").mockImplementation(async target => {
-				settling = true;
-				await settled.promise;
-				return confirmWrites(target);
-			});
-			let otherHoldsWhileSettling: boolean | undefined;
-			let writes: { moved: FencedWrite; artifact: FencedWrite } | undefined;
-			let movedPathsHeld: number | undefined;
-			try {
-				release();
-				await until(() => settling, 10_000, { what: "the last release to wait for the claim's queued writes" });
-				otherHoldsWhileSettling = (await other.run({ op: "claim", sessionId: ID, path: file })).held;
-				await storage.rename(file, moved());
-				if (adapter !== "sqlite") {
-					await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-					// The moved file is written with the session's own transcript, as the move left it there.
-					writes = {
-						moved: await writeFenced(storage, moved(), ID),
-						artifact: await writeFenced(storage, artifact),
-					};
-				}
-				// With its rows and its index entry gone, only the claim, still settling its last release, could name
-				// the moved path: on SQLite, where no write is fenced, this count is what shows the path left it.
-				await removeRows(db, moved());
-				await storage.refresh();
-				[movedPathsHeld] = await settledPathCounts([{ marker: movedTo, atMost: 0 }]);
-			} finally {
-				pause.mockRestore();
-				settled.resolve();
+		it(
+			"moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				const movedTo: PathMarker = ["moved-while-released-", randomTag()];
+				// Made where it is used, so no frame of the case holds the moved path through the heap count below.
+				const moved = (): string => db.dir.join("outside", `${movedTo[0]}${movedTo[1]}.jsonl`);
+				// A subagent transcript's path, which the session's name still puts under its claim.
+				const artifact = path.join(file.slice(0, -".jsonl".length), "queued-subagent.jsonl");
+				await storage.writeText(file, transcript(ID, "before"));
 				await storage.drain();
-			}
-			const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved() })).held;
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				if (!release) throw new Error("the store refused the claim of its session");
+				await using other = await LeaseProcess.start(
+					{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
+					db.dir.join("other"),
+				);
+				// The claim's last release waits for the store's queued writes under it; here that wait lasts until `settled`.
+				const confirmWrites = storage.confirmWrites.bind(storage);
+				const settled = Promise.withResolvers<void>();
+				const settling = Promise.withResolvers<void>();
+				const pause = vi.spyOn(storage, "confirmWrites").mockImplementation(async target => {
+					settling.resolve();
+					await settled.promise;
+					return confirmWrites(target);
+				});
+				let otherHoldsWhileSettling: boolean | undefined;
+				let writes: { moved: FencedWrite; artifact: FencedWrite } | undefined;
+				let movedPathsHeld: number | undefined;
+				try {
+					release();
+					await settling.promise;
+					otherHoldsWhileSettling = (await other.run({ op: "claim", sessionId: ID, path: file })).held;
+					await storage.rename(file, moved());
+					if (adapter !== "sqlite") {
+						await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
+						// The moved file is written with the session's own transcript, as the move left it there.
+						writes = {
+							moved: await writeFenced(storage, moved(), ID),
+							artifact: await writeFenced(storage, artifact),
+						};
+					}
+					// With its rows and its index entry gone, only the claim, still settling its last release, could name
+					// the moved path: on SQLite, where no write is fenced, this count is what shows the path left it.
+					await removeRows(db, moved());
+					await storage.refresh();
+					[movedPathsHeld] = await settledPathCounts([{ marker: movedTo, atMost: 0 }]);
+				} finally {
+					pause.mockRestore();
+					settled.resolve();
+					await storage.drain();
+				}
+				const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved() })).held;
 
-			expect({ otherHoldsWhileSettling, writes, movedPathsHeld, otherHoldsMoved }).toEqual({
-				otherHoldsWhileSettling: false,
-				writes: adapter === "sqlite" ? undefined : { moved: "stored", artifact: "lease lost" },
-				movedPathsHeld: 0,
-				otherHoldsMoved: true,
-			});
-		}, 60_000);
+				expect({ otherHoldsWhileSettling, writes, movedPathsHeld, otherHoldsMoved }).toEqual({
+					otherHoldsWhileSettling: false,
+					writes: adapter === "sqlite" ? undefined : { moved: "stored", artifact: "lease lost" },
+					movedPathsHeld: 0,
+					otherHoldsMoved: true,
+				});
+			},
+			ROW_GUARD_MS,
+		);
 	});
 }

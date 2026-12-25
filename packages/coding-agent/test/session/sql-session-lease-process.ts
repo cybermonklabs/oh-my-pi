@@ -25,6 +25,8 @@
  * - `{ op: "resume", args, cwd, sessionStart?, settings?, turns? }`: run the CLI's `createSessionManager`
  *   on `args` with `settings` (with the store as the default storage), optionally start an agent
  *   session whose extension records the session id at `session_start`, then write `turns` turns (1).
+ *   With `LeaseProcessConfig.ageLeaseOnWait`, the real acquisition ages its lease through SQL after the CLI's
+ *   own wait callback and before the next poll, on a clock advanced only by its requested polling steps.
  * - `{ op: "defaultSessionDir", cwd }`: the session directory this process's home gives `cwd`.
  * - `{ op: "create", cwd, sessionDir }`: start a new session there and write one turn, claiming it at
  *   that first write.
@@ -46,6 +48,7 @@
  *
  * It closes its sessions and exits when stdin ends.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
 import { parseArgs } from "../../src/cli/args";
 import { Settings } from "../../src/config/settings";
@@ -60,7 +63,11 @@ import {
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "../../src/session/session-storage";
-import { SqlSessionStorage } from "../../src/session/sql-session-storage";
+import {
+	SqlSessionStorage,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageTransaction,
+} from "../../src/session/sql-session-storage";
 import { SQL } from "bun";
 import { openTestSqlClient } from "../helpers/sql-session-storage";
 
@@ -75,6 +82,54 @@ interface Config {
 	holderLookupMs?: number;
 	/** See `LeaseProcessConfig.durable`. */
 	durable?: boolean;
+	/** See `LeaseProcessConfig.ageLeaseOnWait`. */
+	ageLeaseOnWait?: { adapter: "postgres" | "mysql"; ms: number };
+}
+
+interface AcquisitionClock {
+	active: boolean;
+	now: number;
+	aging: Promise<void> | undefined;
+}
+
+const acquisitionClock = new AsyncLocalStorage<AcquisitionClock>();
+
+/**
+ * Driver callbacks must retain real time even when a product acquisition awaits their SQL. Only the product's
+ * transaction callback re-enters the acquisition context; pool work, statements and connection cleanup do not.
+ */
+function clockIsolatedClient(client: SqlSessionStorageClient): SqlSessionStorageClient {
+	const reserve = client.reserve?.bind(client);
+	const executor = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe: (query, values) => acquisitionClock.exit(async () => await connection.unsafe(query, values)),
+	});
+	return {
+		options: client.options,
+		unsafe: executor(client).unsafe,
+		transaction(callback) {
+			const clock = acquisitionClock.getStore();
+			return acquisitionClock.exit(() =>
+				client.transaction(connection => {
+					return clock
+						? acquisitionClock.run(clock, () => callback(executor(connection)))
+						: callback(executor(connection));
+				}),
+			);
+		},
+		...(reserve
+			? {
+					async reserve() {
+						const connection = await acquisitionClock.exit(async () => await reserve());
+						return {
+							...executor(connection),
+							release: () => acquisitionClock.exit(() => connection.release()),
+							close: () => acquisitionClock.exit(() => connection.close()),
+						};
+					},
+				}
+			: {}),
+		end: () => acquisitionClock.exit(() => client.end?.() ?? Promise.resolve()),
+	};
 }
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
@@ -82,7 +137,7 @@ const connect = (): InstanceType<typeof SQL> => (config.durable ? new SQL(config
 const client = config.storage === "file" ? undefined : connect();
 const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 	? await SqlSessionStorage.create({
-			client,
+			client: config.ageLeaseOnWait ? clockIsolatedClient(client) : client,
 			table: config.table,
 			leaseTable: config.leaseTable,
 			claims: true,
@@ -169,6 +224,98 @@ async function startAgentSession(manager: SessionManager, cwd: string) {
 	return { session, events };
 }
 
+/**
+ * The killed-holder row controls only this acquisition's polling steps, not the CLI's wait value or SQL results.
+ * An unrelated async chain delegates to the original clocks, and timers created by the acquisition are detached.
+ */
+function ageLeaseOnAcquisitionWait(adapter: "postgres" | "mysql", ms: number): () => void {
+	if (!storage.acquireSessionClaim) throw new Error("the resume has no SQL acquisition to coordinate");
+	const acquire = storage.acquireSessionClaim;
+	let attached = true;
+	storage.acquireSessionClaim = async (sessionId, sessionPath, options) => {
+		storage.acquireSessionClaim = acquire;
+		attached = false;
+		const nowAsGiven = performance.now;
+		const nowDescriptor = Object.getOwnPropertyDescriptor(performance, "now");
+		const sleepAsGiven = Bun.sleep;
+		const sleepDescriptor = Object.getOwnPropertyDescriptor(Bun, "sleep");
+		const intervalAsGiven = globalThis.setInterval;
+		const timeoutAsGiven = globalThis.setTimeout;
+		const clock: AcquisitionClock = { active: true, now: nowAsGiven.call(performance), aging: undefined };
+		try {
+			// A non-configurable own property rejects `configurable: true`; keep every attribute as found instead.
+			Object.defineProperty(performance, "now", {
+				configurable: nowDescriptor?.configurable ?? true,
+				enumerable: nowDescriptor?.enumerable ?? false,
+				writable: nowDescriptor?.writable ?? true,
+				value: () => {
+					const current = acquisitionClock.getStore();
+					return current?.active ? current.now : nowAsGiven.call(performance);
+				},
+			});
+			Object.defineProperty(Bun, "sleep", {
+				configurable: sleepDescriptor?.configurable ?? true,
+				enumerable: sleepDescriptor?.enumerable ?? false,
+				writable: sleepDescriptor?.writable ?? true,
+				value: (...args: Parameters<typeof Bun.sleep>) => {
+					const current = acquisitionClock.getStore();
+					const delay = args[0];
+					if (!current?.active || typeof delay !== "number") return sleepAsGiven(...args);
+					return (async () => {
+						if (current.aging) await current.aging;
+						else await acquisitionClock.exit(() => sleepAsGiven(...args));
+						current.now += delay;
+					})();
+				},
+			});
+			globalThis.setInterval = ((...args: Parameters<typeof setInterval>) =>
+				acquisitionClock.exit(() => intervalAsGiven(...args))) as typeof setInterval;
+			globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) =>
+				acquisitionClock.exit(() => timeoutAsGiven(...args))) as typeof setTimeout;
+			return await acquisitionClock.run(clock, () =>
+				acquire.call(storage, sessionId, sessionPath, {
+					...options,
+					onLost: options?.onLost ? () => acquisitionClock.exit(() => options.onLost?.()) : undefined,
+					onWait: holder => {
+						acquisitionClock.exit(() => options?.onWait?.(holder));
+						if (clock.aging) return;
+						const placeholders = adapter === "postgres" ? ["$1", "$2"] : ["?", "?"];
+						clock.aging = acquisitionClock.exit(async () => {
+							const ager = new SQL(config.dsn);
+							try {
+								await ager.unsafe(
+									`UPDATE ${config.leaseTable} SET heartbeat_at = heartbeat_at - ${placeholders[0]} ` +
+										`WHERE session_id = ${placeholders[1]}`,
+									[ms, sessionId],
+								);
+							} finally {
+								await ager.end();
+							}
+						});
+						// The next acquisition poll awaits this promise; avoid an early unhandled rejection if it fails.
+						void clock.aging.catch(() => undefined);
+					},
+				}),
+			);
+		} finally {
+			clock.active = false;
+			try {
+				await clock.aging;
+			} finally {
+				globalThis.setTimeout = timeoutAsGiven;
+				globalThis.setInterval = intervalAsGiven;
+				if (sleepDescriptor) Object.defineProperty(Bun, "sleep", sleepDescriptor);
+				else Reflect.deleteProperty(Bun, "sleep");
+				if (nowDescriptor) Object.defineProperty(performance, "now", nowDescriptor);
+				else Reflect.deleteProperty(performance, "now");
+			}
+		}
+	};
+	return () => {
+		if (attached) storage.acquireSessionClaim = acquire;
+	};
+}
+
 async function resume(command: Record<string, unknown>): Promise<Record<string, unknown>> {
 	const args = command.args as string[];
 	const cwd = String(command.cwd);
@@ -180,7 +327,13 @@ async function resume(command: Record<string, unknown>): Promise<Record<string, 
 		return write(chunk, ...rest);
 	}) as typeof process.stderr.write;
 	let manager: SessionManager | undefined;
+	let restoreAcquisition: (() => void) | undefined;
 	try {
+		const aging = config.ageLeaseOnWait;
+		if (aging) {
+			delete config.ageLeaseOnWait;
+			restoreAcquisition = ageLeaseOnAcquisitionWait(aging.adapter, aging.ms);
+		}
 		manager = await createSessionManager(
 			parseArgs(args),
 			cwd,
@@ -188,6 +341,7 @@ async function resume(command: Record<string, unknown>): Promise<Record<string, 
 		);
 	} finally {
 		process.stderr.write = write;
+		restoreAcquisition?.();
 	}
 	if (!manager) throw new Error("createSessionManager returned no session");
 	adopt(manager);

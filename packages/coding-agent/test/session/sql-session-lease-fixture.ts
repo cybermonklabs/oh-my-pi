@@ -21,7 +21,7 @@ import {
 	type SqlSessionStorageOptions,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
 import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
 
@@ -165,6 +165,11 @@ export interface LeaseDb extends AsyncDisposable {
 	lockLeaseRow(sessionId: string): Promise<() => Promise<void>>;
 	/** Drop the fixture's tables and close its clients; narrows AsyncDisposable's PromiseLike to Promise. */
 	[Symbol.asyncDispose](): Promise<void>;
+	/**
+	 * A dead client's autocommit heartbeat may still run on the server; aging must wait until its connections end.
+	 * This matches proxy ports only over a direct TCP route, without a pooler or address translation.
+	 */
+	connectedPorts(ports: readonly number[]): Promise<number[]>;
 }
 
 /**
@@ -253,6 +258,16 @@ export async function openLeaseDb(
 		},
 		async ageLease(sessionId, ms) {
 			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1 WHERE session_id = @2`, [ms, sessionId]);
+		},
+		async connectedPorts(ports) {
+			if (adapter === "sqlite") throw new Error("a SQLite database has no server connections");
+			if (ports.length === 0) return [];
+			const query =
+				adapter === "postgres"
+					? "SELECT client_port AS port FROM pg_catalog.pg_stat_activity WHERE client_port IS NOT NULL"
+					: "SELECT SUBSTRING_INDEX(HOST, ':', -1) AS port FROM information_schema.PROCESSLIST";
+			const listed = new Set((await sql(query)).map(row => Number(row.port)));
+			return ports.filter(port => listed.has(port));
 		},
 		async lockLeaseRow(sessionId) {
 			const locker = leaseClient(dsn, durable);
@@ -553,6 +568,8 @@ interface ProxyPair {
 	timer: Timer | undefined;
 	/** The parser of what this connection's client sends, while the proxy records (see {@link TcpProxy.recordPostgres}). */
 	wire: PostgresFrontendParser | undefined;
+	/** A late upstream connection must close even if its client already ended. */
+	clientClosed: boolean;
 }
 
 /** One statement a PostgreSQL client ran through a recording {@link TcpProxy}, as the wire carried it. */
@@ -663,6 +680,7 @@ export class TcpProxy {
 	#delayMs = 0;
 	#record: WireRecord | undefined;
 	#connections = 0;
+	readonly #upstreamPorts: number[] = [];
 
 	private constructor(upstream: Upstream) {
 		this.#server = Bun.listen<ProxyPair>({
@@ -676,6 +694,7 @@ export class TcpProxy {
 						delayed: [],
 						timer: undefined,
 						wire: this.#record ? new PostgresFrontendParser(++this.#connections, this.#record) : undefined,
+						clientClosed: false,
 					};
 					client.data = pair;
 					this.#pairs.add(pair);
@@ -701,7 +720,9 @@ export class TcpProxy {
 					void connecting.then(
 						socket => {
 							pair.toUpstream.socket = socket;
+							this.#upstreamPorts.push(socket.localPort);
 							if (!this.#frozen) this.#flush(pair.toUpstream);
+							if (pair.clientClosed) socket.end();
 						},
 						() => client.end(),
 					);
@@ -714,6 +735,7 @@ export class TcpProxy {
 				},
 				drain: client => this.#flush(client.data.toClient, client),
 				close: client => {
+					client.data.clientClosed = true;
 					client.data.toUpstream.socket?.end();
 					this.#pairs.delete(client.data);
 				},
@@ -736,6 +758,14 @@ export class TcpProxy {
 			return TcpProxy.start({ unix: path.join(socketDir, `.s.PGSQL.${parsed.port || "5432"}`) });
 		}
 		return TcpProxy.start({ hostname: parsed.hostname, port: Number(parsed.port) });
+	}
+
+	/**
+	 * Over direct TCP these local ports identify the client's connections in the server's connection list.
+	 * Unix sockets, poolers and address translation do not preserve that identity.
+	 */
+	upstreamPorts(): number[] {
+		return [...this.#upstreamPorts];
 	}
 
 	/** `url` with its host and port replaced by this proxy's. */
@@ -829,6 +859,12 @@ export class TcpProxy {
 	}
 }
 
+/** A hang guard, not a correctness deadline, for rows awaiting a lease, heartbeat, claim or process. */
+export const ROW_GUARD_MS = 1_125_000;
+
+/** Expiry and self-fence outlast the row even when the holder's heartbeat is delayed. */
+export const HELD_LEASE = { expiryMs: ROW_GUARD_MS * 3, heartbeatMs: ROW_GUARD_MS };
+
 const PROCESS_SCRIPT = path.join(import.meta.dir, "sql-session-lease-process.ts");
 
 /** The configuration a {@link LeaseProcess} opens its store with. */
@@ -847,6 +883,8 @@ export interface LeaseProcessConfig {
 	holderLookupMs?: number;
 	/** Open the store's client with `new SQL`, keeping SQLite's default (FULL), as `openLeaseDb`'s `durable` does. */
 	durable?: boolean;
+	/** Child-local killed-holder transition: keep the caller's wait, then age by `ms` after its real wait callback. */
+	ageLeaseOnWait?: { adapter: "postgres" | "mysql"; ms: number };
 }
 
 /** What a {@link LeaseProcess} answers each command with. */
@@ -992,8 +1030,16 @@ export class LeaseProcess implements AsyncDisposable {
 	async [Symbol.asyncDispose](): Promise<void> {
 		if (this.#child.exitCode !== null || this.#child.signalCode !== null) return;
 		this.#child.stdin.end();
-		const exited = await Promise.race([this.#child.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
-		if (!exited) this.#child.kill("SIGKILL");
-		await this.#child.exited;
+		const timeout = new Error(`lease process ${this.#child.pid} exit timed out`);
+		try {
+			await withTimeout(this.#child.exited, ROW_GUARD_MS, timeout);
+		} catch (error) {
+			if (error !== timeout) throw error;
+			this.#child.kill("SIGKILL");
+			await this.#child.exited;
+			throw new Error(
+				`lease process ${this.#child.pid} did not exit within ${ROW_GUARD_MS} ms of the end of its stdin`,
+			);
+		}
 	}
 }
