@@ -19,8 +19,9 @@
  * - A retry that starts while an earlier retry's close writes keeps its own retry promise and refusal walk: the
  *   earlier close's end resolved the promise the new retry had reused, and cleared the new retry's walk.
  *
- * This base saves the retry's outcome through `rewriteEntries()`, not an `entry_patch` record: the holds below wrap
- * that real persistence method and detect each newly assigned `retryRecovery` object.
+ * The holds below wrap `SessionManager.patchEntries`, through which the retry's close writes its outcome. The tool
+ * after the retry also goes on once the retry has ended: a close whose write the hold does not see ends the retry
+ * first, and the test then fails on its count of held writes, not at its timeout.
  *
  * SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
@@ -51,6 +52,8 @@ const STILL = { expiryMs: 600_000, heartbeatMs: 300_000 };
 /** A rate limit as a model gateway answers a team it holds back. */
 const RATE_LIMITED =
 	'429 {"type":"error","error":{"type":"rate_limit_error","message":"rate_limit_error: priority guard: the team is held back; retry after 1 s"}}';
+/** The same rate limit with a wait longer than any test: the model it holds back cools while the test runs. */
+const RATE_LIMITED_FOR_AN_HOUR = RATE_LIMITED.replace("retry after 1 s", "retry after 3600 s");
 const TOOL_RESULT = "MARKER-TOOL-RESULT";
 const FIRST_ANSWER = "MARKER-FIRST-TURN-ANSWER";
 const SECOND_ANSWER = "MARKER-SECOND-TURN-ANSWER";
@@ -151,22 +154,6 @@ function recordRefusals(storage: SqlSessionStorage, file: string): Refusal[] {
 	return refusals;
 }
 
-/** Each close assigns fresh outcome objects; unrelated rewrites keep those same objects. */
-function retryOutcomeWrites(manager: SessionManager): () => boolean {
-	const seen = new WeakSet<object>();
-	return () => {
-		let changed = false;
-		for (const entry of manager.getBranchView()) {
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-			const outcome = entry.message.retryRecovery;
-			if (!outcome || seen.has(outcome)) continue;
-			seen.add(outcome);
-			changed = true;
-		}
-		return changed;
-	};
-}
-
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -259,11 +246,10 @@ async function retriedTurnAndNext(
 	const outcomePending = Promise.withResolvers<void>();
 	const nextReplySettled = Promise.withResolvers<void>();
 	if (options.holdOutcome) {
-		const writesOutcome = retryOutcomeWrites(manager);
-		const rewriteEntries = manager.rewriteEntries.bind(manager);
-		manager.rewriteEntries = async () => {
-			const outcome = armed && writesOutcome();
-			const writing = rewriteEntries();
+		const patchEntries = manager.patchEntries.bind(manager);
+		manager.patchEntries = (async (patches: Parameters<SessionManager["patchEntries"]>[0]) => {
+			const writing = patchEntries(patches);
+			const outcome = armed && patches.some(patch => patch.message?.retryRecovery !== undefined);
 			if (outcome && outcomeWrites++ === 0) {
 				outcomeHeld = "held";
 				outcomePending.resolve();
@@ -271,7 +257,7 @@ async function retriedTurnAndNext(
 				outcomeHeld = "held until the next reply settled";
 			}
 			await writing;
-		};
+		}) as SessionManager["patchEntries"];
 	}
 
 	const retryEnded = Promise.withResolvers<void>();
@@ -284,10 +270,11 @@ async function retriedTurnAndNext(
 		execute: async () => {
 			// The tool after the retry finishes while the retry's rewrite publishes. A build whose retry makes no
 			// full write closes the retry first, and the tool goes on then. With `holdOutcome` the tool does not wait
-			// for the retry to close: it goes on once the outcome's write is pending (or a full write is held).
+			// for the retry to close: it goes on once the outcome's write is pending (or a full write is held), or
+			// once the retry has ended, which comes first only when the hold did not see the outcome's write.
 			if (toolRuns++ === 0) {
 				await (options.holdOutcome
-					? Promise.race([outcomePending.promise, rewriteHeld.promise])
+					? Promise.race([outcomePending.promise, rewriteHeld.promise, retryEnded.promise])
 					: Promise.race([rewriteHeld.promise, retryEnded.promise]));
 			}
 			return { content: [{ type: "text" as const, text: TOOL_RESULT }], details: {} };
@@ -389,19 +376,14 @@ async function retriedTurnAndNext(
 	};
 }
 
-/** A classifier refusal, as Anthropic's stop details report one. */
-const REFUSAL = {
-	content: [],
-	stopReason: "error" as const,
-	stopDetails: { type: "refusal" as const, category: "cyber", explanation: "Declined." },
-	errorMessage: "Refusal (cyber): Declined.",
-};
-
 /**
  * The first retry (a 429 on model A, which walks to B) closes while its outcome write is held; meanwhile the reply
- * after the tool is a classifier refusal on B, which starts a second retry that walks to C. The held write goes on
- * once the second retry has started, so the first close ends inside the second retry. C refuses too, and its chain
- * names only B, which the second retry already left: the walk ends there unless the first close cleared it.
+ * after the tool is a classifier refusal on B, which starts a second retry. That retry asks B once more, then walks
+ * to C. The held write goes on when the second retry first asks C, so the first close ends inside the second retry,
+ * after that retry's walk has left B. C refuses too. Its chain names only B, which the walk has left, and A, the
+ * requested model a walk returns to once its cooldown ends, cools for the whole test (its 429 asks for an hour): the
+ * retry ends waiting for A. A first close that cleared the walk puts B back, and B, which cools for less time after
+ * its refusal, is then the model the retry ends waiting for.
  */
 async function secondRetryDuringClose(db: LeaseDb): Promise<{
 	observed: Record<string, unknown>;
@@ -422,24 +404,33 @@ async function secondRetryDuringClose(db: LeaseDb): Promise<{
 	const selectorA = `${modelA.provider}/${modelA.id}`;
 	const selectorB = `${modelB.provider}/${modelB.id}`;
 	const selectorC = `${modelC.provider}/${modelC.id}`;
+	/** The letter these comments give a selector: A, B or C. */
+	const letter = (selector: string): string =>
+		selector === selectorA ? "A" : selector === selectorB ? "B" : selector === selectorC ? "C" : selector;
 
-	// The first retry's outcome write stays pending, once it has started, until the second retry has started.
+	// The first retry's outcome write stays pending, once it has started, until the second retry first asks C. The
+	// held write must be the first close's: taken before any retry has ended and before C was asked. A later write
+	// that the hold takes does not count.
 	let armed = false;
 	let outcomeWrites = 0;
+	const requested: string[] = [];
+	const retries: boolean[] = [];
+	let heldWrite: { retriesEndedBefore: number; askedCBefore: boolean } | undefined;
+	let askedCBeforeFirstEnd: boolean | undefined;
 	const outcomePending = Promise.withResolvers<void>();
-	const secondRetryStarted = Promise.withResolvers<void>();
+	const secondRetryAskedC = Promise.withResolvers<void>();
 	const firstRetryEnded = Promise.withResolvers<void>();
-	const writesOutcome = retryOutcomeWrites(manager);
-	const rewriteEntries = manager.rewriteEntries.bind(manager);
-	manager.rewriteEntries = async () => {
-		const outcome = armed && writesOutcome();
-		const writing = rewriteEntries();
+	const patchEntries = manager.patchEntries.bind(manager);
+	manager.patchEntries = (async (patches: Parameters<SessionManager["patchEntries"]>[0]) => {
+		const writing = patchEntries(patches);
+		const outcome = armed && patches.some(patch => patch.message?.retryRecovery !== undefined);
 		if (outcome && outcomeWrites++ === 0) {
+			heldWrite = { retriesEndedBefore: retries.length, askedCBefore: requested.includes(selectorC) };
 			outcomePending.resolve();
-			await secondRetryStarted.promise;
+			await secondRetryAskedC.promise;
 		}
 		await writing;
-	};
+	}) as SessionManager["patchEntries"];
 
 	let toolRuns = 0;
 	const readTool: AgentTool = {
@@ -449,23 +440,26 @@ async function secondRetryDuringClose(db: LeaseDb): Promise<{
 		parameters: type({ "path?": "string" }),
 		execute: async () => {
 			// The tool goes on once the first retry's outcome write is pending; it does not wait for the retry to end.
-			if (toolRuns++ === 0) await outcomePending.promise;
+			// A retry that ends first had a write the hold missed, and the test then fails on `heldWrite`.
+			if (toolRuns++ === 0) await Promise.race([outcomePending.promise, firstRetryEnded.promise]);
 			return { content: [{ type: "text" as const, text: TOOL_RESULT }], details: {} };
 		},
 	};
 
-	const requested: string[] = [];
 	let retryStarts = 0;
+	let finalError: string | undefined;
 	let retryingAfterFirstEnded: boolean | undefined;
 	const mock = createMockModel({
 		handler: async () => {
 			const n = requested.length;
 			const model = requested[n - 1];
-			if (n === 1) return { throw: RATE_LIMITED };
+			if (n === 1) return { throw: RATE_LIMITED_FOR_AN_HOUR };
 			if (n === 2) return { content: [{ type: "toolCall", name: "read", arguments: { path: "notes.txt" } }] };
-			if (retryStarts >= 2 && retryingAfterFirstEnded === undefined) {
-				// The second retry's first request. The first close has published its end; its `finally` runs
-				// before the next turn of the event loop, and then the second retry must still be open.
+			if (model === selectorC && retryStarts >= 2 && retryingAfterFirstEnded === undefined) {
+				// The second retry's first request to C: its walk has left B. The held write goes on, the first close
+				// publishes its end, its `finally` runs before the next turn of the event loop, and then the second
+				// retry must still be open.
+				secondRetryAskedC.resolve();
 				await firstRetryEnded.promise;
 				const nextTurn = Promise.withResolvers<void>();
 				setImmediate(nextTurn.resolve);
@@ -476,7 +470,14 @@ async function secondRetryDuringClose(db: LeaseDb): Promise<{
 			if (model === selectorB && requested.includes(selectorC)) {
 				return { content: [FIRST_ANSWER], stopReason: "stop" };
 			}
-			return REFUSAL;
+			// A classifier refusal, as Anthropic's stop details report one, naming the model that refused.
+			const by = letter(model);
+			return {
+				content: [],
+				stopReason: "error" as const,
+				stopDetails: { type: "refusal" as const, category: "cyber", explanation: `Declined by ${by}.` },
+				errorMessage: `Refusal (cyber): Declined by ${by}.`,
+			};
 		},
 	});
 	const authStorage = createInMemoryAuthStorage();
@@ -508,31 +509,35 @@ async function secondRetryDuringClose(db: LeaseDb): Promise<{
 		modelRegistry: new ModelRegistry(authStorage),
 	});
 	mockSchedulerWaitWithClock();
-	const retries: boolean[] = [];
 	session.subscribe((event: AgentSessionEvent) => {
 		if (event.type === "auto_retry_start") {
 			armed = true;
-			if (++retryStarts === 2) secondRetryStarted.resolve();
+			retryStarts++;
 		}
 		if (event.type === "auto_retry_end") {
 			retries.push(event.success);
+			askedCBeforeFirstEnd ??= requested.includes(selectorC);
+			if (event.finalError !== undefined) finalError = event.finalError;
 			firstRetryEnded.resolve();
 		}
 	});
 
 	await session.prompt("Read notes.txt, then answer.");
-	// Let a held write go (a build where the second retry never started), so nothing waits on the hold.
-	secondRetryStarted.resolve();
+	// Let a held write go (a build where the second retry never asked C), so nothing waits on the hold.
+	secondRetryAskedC.resolve();
 	await session.waitForIdle();
 	await manager.flush().catch(() => undefined);
-	const firstC = requested.indexOf(selectorC);
+	const waitedFor = finalError?.match(/^Every model this turn can use is cooling; the soonest, (\S+) /)?.[1];
 	return {
 		manager,
 		session,
 		observed: {
-			outcomeHeld: outcomeWrites > 0 && retryStarts >= 2,
+			heldWrite,
+			askedCBeforeFirstEnd,
 			retryingAfterFirstEnded,
-			askedBAfterC: firstC >= 0 && requested.slice(firstC + 1).includes(selectorB),
+			// The models asked, in order, and the one the retry ended waiting for (or its error, if it ended otherwise).
+			route: requested.map(letter),
+			endedWaitingFor: waitedFor === undefined ? finalError : letter(waitedFor),
 			retried: retries,
 		},
 	};
@@ -592,14 +597,18 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 		// If this regresses, the first close's end resolves the retry promise of the retry that started during its
 		// write (the session stops reporting a retry while that retry runs), or clears that retry's refusal walk (the
-		// walk asks a model it already left, B -> C -> B).
+		// walk goes back to B, which it already left: it asks B, or, while B cools after its refusal, the retry ends
+		// waiting for B instead of A).
 		it("keeps a retry that starts while an earlier retry's close writes open, with its refusal walk", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const { observed, manager, session } = await secondRetryDuringClose(db);
 			expect(observed).toEqual({
-				outcomeHeld: true,
+				// The first close's write, held from before any retry ended or C was asked; the first retry ends after C.
+				heldWrite: { retriesEndedBefore: 0, askedCBefore: false },
+				askedCBeforeFirstEnd: true,
 				retryingAfterFirstEnded: true,
-				askedBAfterC: false,
+				route: ["A", "B", "B", "B", "C"],
+				endedWaitingFor: "A",
 				retried: [true, false],
 			});
 			await session.dispose();
