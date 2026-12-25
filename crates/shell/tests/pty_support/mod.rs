@@ -1798,14 +1798,61 @@ pub fn differential(
 	mut drive: impl FnMut(&mut Pty) -> io::Result<()>,
 ) -> io::Result<(String, String)> {
 	let mut screens = Vec::with_capacity(2);
-	for spawn in [obash, zsh] {
+	for (name, spawn) in [("obash", obash), ("zsh", zsh)] {
 		let mut pty = spawn.spawn()?;
-		drive(&mut pty)?;
+		if let Err(e) = drive(&mut pty) {
+			let pid = pty.pid();
+			eprintln!("DIAG {name} session failed: {e}");
+			eprintln!("DIAG {name} screen:\n{}\nDIAG end of screen", pty.screen().contents());
+			eprintln!("DIAG {name} processes from {pid}:\n{}\nDIAG end of processes", process_tree(pid));
+			let later = pty.read_until("st=", Duration::from_secs(20)).is_ok();
+			eprintln!("DIAG {name} st= within 20 s more: {later}");
+			eprintln!("DIAG {name} screen after:\n{}\nDIAG end of screen", pty.screen().contents());
+			eprintln!("DIAG {name} processes after:\n{}\nDIAG end of processes", process_tree(pid));
+			return Err(e);
+		}
 		screens.push(pty.screen().contents());
 	}
 	let zsh = screens.pop().unwrap_or_default();
 	let obash = screens.pop().unwrap_or_default();
 	Ok((obash, zsh))
+}
+
+/// `ps` rows of `root` and every process below it, by parent id.
+fn process_tree(root: i32) -> String {
+	let out = match std::process::Command::new("ps")
+		.args(["-A", "-o", "pid=,ppid=,pgid=,stat=,wchan=,etime=,command="])
+		.output()
+	{
+		Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+		Err(e) => return format!("ps failed: {e}"),
+	};
+	let rows: Vec<(i32, i32, &str)> = out
+		.lines()
+		.filter_map(|l| {
+			let mut it = l.split_whitespace();
+			let pid = it.next()?.parse().ok()?;
+			let ppid = it.next()?.parse().ok()?;
+			Some((pid, ppid, l))
+		})
+		.collect();
+	let mut keep = vec![root];
+	let mut i = 0;
+	while i < keep.len() {
+		let p = keep[i];
+		for &(pid, ppid, _) in &rows {
+			if ppid == p && !keep.contains(&pid) {
+				keep.push(pid);
+			}
+		}
+		i += 1;
+	}
+	rows
+		.iter()
+		.filter(|(pid, ..)| keep.contains(pid))
+		.map(|(.., l)| *l)
+		.collect::<Vec<_>>()
+		.join("\n")
 }
 
 /// Bytes typed on terminal `tty` that no reader has taken yet; `None`
