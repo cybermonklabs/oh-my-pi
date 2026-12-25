@@ -54,7 +54,7 @@ async function fixture(
 	run: (a: SessionStorage, b: SessionStorage, cwd: string) => Promise<void>,
 ) {
 	await using cleanup = new AsyncDisposableStack();
-	const temp = cleanup.adopt(TempDir.createSync("rv5-sol-"), dir => dir.removeSync());
+	const temp = cleanup.adopt(TempDir.createSync("@rv5-sol-"), dir => dir.removeSync());
 	useAgentDir(cleanup, temp.join("agent"));
 	const db = c.kind === "redis" ? undefined : cleanup.use(await openLeaseDb(c.kind, c.url!));
 	const client = c.kind === "redis" ? new RedisClient(c.url!) : undefined;

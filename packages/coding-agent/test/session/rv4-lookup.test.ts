@@ -32,7 +32,7 @@ for (const c of configs)
 				`a whole-id lookup reads its ${mode} table candidate: ${c.kind} ${scope}`,
 				async () => {
 					await using cleanup = new AsyncDisposableStack();
-					const temp = cleanup.adopt(TempDir.createSync("rv4-lookup-"), dir => dir.removeSync());
+					const temp = cleanup.adopt(TempDir.createSync("@rv4-lookup-"), dir => dir.removeSync());
 					useAgentDir(cleanup, temp.join("agent"));
 					const db = c.kind === "redis" ? undefined : cleanup.use(await openLeaseDb(c.kind, c.url!));
 					const client = c.kind === "redis" ? new RedisClient(c.url!) : undefined;
