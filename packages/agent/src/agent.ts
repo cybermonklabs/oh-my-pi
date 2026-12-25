@@ -528,9 +528,18 @@ function upstreamRouting(model: Model): unknown[] {
 	];
 }
 
-/** Whether `a` and `b` are one route: the same provider, model id and upstream routing. */
+/**
+ * Whether `a` and `b` are one route: the same provider, model id, API and upstream routing. The API is part of it: the
+ * history a request reads (the compaction boundary it can replay) and the provider state follow the API, and a run's
+ * history is built for its route.
+ */
 function isSameRoute(a: Model, b: Model): boolean {
-	return a.provider === b.provider && a.id === b.id && Bun.deepEquals(upstreamRouting(a), upstreamRouting(b));
+	return (
+		a.provider === b.provider &&
+		a.id === b.id &&
+		a.api === b.api &&
+		Bun.deepEquals(upstreamRouting(a), upstreamRouting(b))
+	);
 }
 
 export class Agent {
@@ -2111,7 +2120,7 @@ export class Agent {
 		}
 		if (choice.model === from) return {};
 		const resumedTail = unpairedToolCallTail(this.#state.messages);
-		this.setModel(choice.model);
+		this.setModel(choice.model, choice.adopted === true ? { resolved: true } : undefined);
 		const to = this.#state.model ?? choice.model;
 		run.model = to;
 		const stop = await this.#onRouteChange?.({ from, to, signal });
@@ -2226,23 +2235,35 @@ export class Agent {
 	 * and a host its route choice between runs. A run in flight keeps its route: every request of the run goes to the
 	 * model it started on or its hook installed, whatever this writes meanwhile.
 	 */
-	setModel(model: Model) {
-		// Sessions may start with no model selected (`initialState.model: undefined`).
-		const resolved = this.#modelResolver && model ? this.#modelResolver(model) : model;
+	setModel(model: Model, options?: { resolved?: boolean }) {
+		// Sessions may start with no model selected (`initialState.model: undefined`). `options.resolved` marks a
+		// model the caller already ran the resolver on (a route hook's `adopted` choice): resolving it again would
+		// move a non-idempotent resolver off the route the caller installed.
+		const resolved = model ? (options?.resolved ? model : this.resolveModel(model)) : model;
 		this.#state.model = resolved;
 		this.#syncTokenizer(resolved);
+	}
+
+	/**
+	 * The model the agent adopts for `model` ({@link setModel}, {@link refitModel}): `model` through the model resolver
+	 * when one is set ({@link setModelResolver}), which may put it on another route. A host that compares the route
+	 * serving with a model it asks for compares this.
+	 */
+	resolveModel(model: Model): Model {
+		return this.#modelResolver ? this.#modelResolver(model) : model;
 	}
 
 	/**
 	 * Refits the agent's model with `model`, newer metadata of the same route (a context window a setting or a probe
 	 * changed), adopted through the model resolver as {@link setModel} adopts a model; a run in flight on that route goes
 	 * on with it. Returns false, and changes nothing, when `model` or the model the resolver makes of it is another
-	 * route, or the agent holds no model: a refit never changes the route, the agent's or a run's.
+	 * route ({@link isSameRoute}: another API is one), or the agent holds no model: a refit never changes the route, the
+	 * agent's or a run's, so a run's requests always read the history built for its API.
 	 */
 	refitModel(model: Model): boolean {
 		const current = this.#state.model;
 		if (!current || !isSameRoute(current, model)) return false;
-		const refitted = this.#modelResolver ? this.#modelResolver(model) : model;
+		const refitted = this.resolveModel(model);
 		if (!isSameRoute(current, refitted)) return false;
 		this.#state.model = refitted;
 		this.#syncTokenizer(refitted);
@@ -2268,7 +2289,7 @@ export class Agent {
 	 * Route every model this agent adopts through `resolver` (e.g. to fit a
 	 * shared catalog row to this agent's own settings) from now on, and refit the
 	 * current one with it ({@link refitModel}): a resolver that would move the
-	 * current model to another route (another upstream) leaves it, and a run in
+	 * current model to another route (another upstream or API) leaves it, and a run in
 	 * flight, on its route; the next model the agent adopts takes the resolver's.
 	 * `undefined` adopts models as given from now on.
 	 */

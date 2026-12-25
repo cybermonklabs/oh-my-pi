@@ -1661,6 +1661,13 @@ export interface AssistantMessage {
 	 * builds the upstream request the same way).
 	 */
 	promptCacheModelKey?: string;
+	/**
+	 * The route the request went out on, as the session names routes (the model's API and its routed selector);
+	 * stamped at message_end beside {@link promptCacheModelKey} and persisted with the message. That key names only
+	 * the wire the request reached, so two catalog rows of one model that send the same wire to one endpoint share it
+	 * and this key tells them apart. A turn written before this field carries none.
+	 */
+	servingRouteKey?: string;
 }
 
 export interface ToolResultMessage<TDetails = unknown> {

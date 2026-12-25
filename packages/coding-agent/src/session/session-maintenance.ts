@@ -74,10 +74,7 @@ import { resolveCacheRetention } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
-import {
-	isSameModelTurn,
-	shouldDropTruncatedThinkingOnlyAssistant,
-} from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { isReplyLeftOut, markReplyLeftOut, type ReplyLeftOutCarrier } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -89,7 +86,7 @@ import { isRecord, jsonDeepEquals, logger, prompt, Snowflake, toError } from "@o
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { writeArtifact } from "./artifacts";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting } from "../config/model-resolver";
+import { isSameServingRoute, servingRouteKey } from "../config/model-resolver";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensibility/extensions";
@@ -152,10 +149,12 @@ import {
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
+import { resolveKimiApiFormat } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData } from "./tool-result-prunes";
 import { sessionMessagePersistenceKey } from "./turn-persistence";
+import { isTurnOnRoute, isTurnOnRouteOrOwnApi } from "./turn-route";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -210,7 +209,11 @@ function hasConfiguredCompactionMethod(settings: CompactionSettings): boolean {
 	return resolveCompactionMethodOrder(settings.methodOrder).length > 0;
 }
 
-/** Kept Claude thinking (Anthropic Messages or Bedrock Converse) requires compaction by the same live model. */
+/**
+ * Kept Claude thinking (Anthropic Messages or Bedrock Converse) requires compaction by the same live model. An OpenAI
+ * Responses payload requires a live model whose own API replays it: a same-provider model on another API reads the
+ * history behind it instead.
+ */
 function canUseLiveProviderNativeCompaction(
 	candidate: Model,
 	liveModel: Model,
@@ -220,6 +223,7 @@ function canUseLiveProviderNativeCompaction(
 	return (
 		candidate.provider === liveModel.provider &&
 		(!requiresSameModel || (candidate.api === liveModel.api && candidate.id === liveModel.id)) &&
+		canReplayRemoteCompactionFrom(candidate, liveModel) &&
 		shouldUseProviderNativeCompaction(candidate, settings)
 	);
 }
@@ -521,11 +525,12 @@ export interface SessionMaintenanceHost {
 	sideStreamFn: StreamFn;
 	/**
 	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
-	 * model of `models` and its chain, in order, passing over the routes of `tried` and the routes the summary's own
-	 * walk skips after OpenAI refused it (`walk`, `refusal-walk.ts`). It waits for the soonest cooldown only while
-	 * every one of them cools, within `retry.maxDelayMs`; past it, a `ModelCooldownError` that names the soonest.
-	 * With none that can serve and none cooling, the first model the router passed over for its key alone;
-	 * undefined when there is none (a model the turn's own tests pass over is no permission to send).
+	 * model of `models` and its chain, in order, passing over the routes of `tried` (each a {@link servingRouteKey})
+	 * and the routes the summary's own walk skips after OpenAI refused it (`walk`, `refusal-walk.ts`). It waits for
+	 * the soonest cooldown only while every one of them cools, within `retry.maxDelayMs`; past it, a
+	 * `ModelCooldownError` that names the soonest. With none that can serve and none cooling, the first model the
+	 * router passed over for its key alone; undefined when there is none (a model the turn's own tests pass over is no
+	 * permission to send).
 	 */
 	chooseSideRoute(
 		models: readonly Model[],
@@ -2180,7 +2185,6 @@ export class SessionMaintenance {
 
 		const sourceLeafId = entries.at(-1)?.id;
 		const sourceSessionId = this.#host.sessionId();
-		const sourceModel = `${model.provider}/${model.id}`;
 		let hookCompaction: CompactionResult | undefined;
 		let fromExtension = false;
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
@@ -2202,7 +2206,8 @@ export class SessionMaintenance {
 			!this.#usesExperimentalContextManagement() ||
 			this.#host.sessionId() !== sourceSessionId ||
 			this.#host.sessionManager.getBranch().at(-1)?.id !== sourceLeafId ||
-			(this.#model && `${this.#model.provider}/${this.#model.id}` !== sourceModel)
+			// The preparation's readable boundary follows the model's API: another route of it reads another history.
+			(this.#model && !isSameServingRoute(this.#model, model))
 		) {
 			throw new CompactionCancelledError(undefined, { cause: signalController.signal.reason });
 		}
@@ -2212,7 +2217,7 @@ export class SessionMaintenance {
 			!this.#usesExperimentalContextManagement() ||
 			this.#host.sessionId() !== sourceSessionId ||
 			this.#host.sessionManager.getBranch().at(-1)?.id !== sourceLeafId ||
-			(this.#model && `${this.#model.provider}/${this.#model.id}` !== sourceModel)
+			(this.#model && !isSameServingRoute(this.#model, model))
 		) {
 			throw new CompactionCancelledError(undefined, { cause: signalController.signal.reason });
 		}
@@ -2282,7 +2287,6 @@ export class SessionMaintenance {
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		const sourceLeafId = branch.at(-1)?.id;
 		const sourceSessionId = this.#host.sessionId();
-		const sourceModel = `${model.provider}/${model.id}`;
 
 		this.cancelSpeculation();
 		this.#autoCompactionAbortController?.abort();
@@ -2361,7 +2365,7 @@ export class SessionMaintenance {
 				!this.#usesExperimentalContextManagement() ||
 				this.#host.sessionId() !== sourceSessionId ||
 				this.#host.sessionManager.getBranch().at(-1)?.id !== sourceLeafId ||
-				(this.#model && `${this.#model.provider}/${this.#model.id}` !== sourceModel)
+				(this.#model && !isSameServingRoute(this.#model, model))
 			) {
 				await this.#emitLifecycleEvent(
 					{
@@ -2768,9 +2772,9 @@ export class SessionMaintenance {
 		});
 	}
 
-	/** Identity of `model`'s native speculation in the current session. */
+	/** Identity of `model`'s native speculation in the current session: the native lane follows the model's API. */
 	#nativeSpeculationKey(model: Model): string {
-		return `${this.#host.sessionManager.getSessionId()}/${model.provider}/${model.id}`;
+		return `${this.#host.sessionManager.getSessionId()}/${servingRouteKey(model)}`;
 	}
 
 	/** Whether `model`'s native speculation already failed for good this cycle. */
@@ -3514,9 +3518,10 @@ export class SessionMaintenance {
 		// Skip overflow check if the message came from a different model.
 		// This handles the case where user switched from a smaller-context model (e.g. opus)
 		// to a larger-context model (e.g. codex) - the overflow error from the old model
-		// shouldn't trigger compaction for the new model.
+		// shouldn't trigger compaction for the new model. The same model on another API is
+		// another route, with its own window and payload limits.
 		const sameModel =
-			this.#model && assistantMessage.provider === this.#model.provider && assistantMessage.model === this.#model.id;
+			!!this.#model && isTurnOnRoute(assistantMessage, this.#model, resolveKimiApiFormat(this.#host.settings));
 		// This handles the case where an error was kept after compaction (in the "kept" region).
 		// The error shouldn't trigger another compaction since we already compacted.
 		// Example: opus fails -> switch to codex -> compact -> switch back to opus -> opus error
@@ -3785,7 +3790,7 @@ export class SessionMaintenance {
 				failedWindow > 0 &&
 				contextWindow > failedWindow &&
 				promotionTarget &&
-				modelsAreEqual(promotionTarget, this.#model) &&
+				isSameServingRoute(promotionTarget, this.#model) &&
 				AIError.isContextOverflow(assistantMessage, failedWindow)
 			) {
 				this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
@@ -4084,9 +4089,9 @@ export class SessionMaintenance {
 		const currentModel = this.#model;
 		if (!currentModel) return false;
 		// The overflow/length error may have come from a model the user already
-		// switched away from; only promote when the failing turn was this model.
-		if (assistantMessage.provider !== currentModel.provider || assistantMessage.model !== currentModel.id)
-			return false;
+		// switched away from, or from this model's route on another API; only
+		// promote when the failing turn was this route.
+		if (!isTurnOnRoute(assistantMessage, currentModel, resolveKimiApiFormat(this.#host.settings))) return false;
 		return this.#promoteContextModel();
 	}
 
@@ -4136,7 +4141,9 @@ export class SessionMaintenance {
 		// Judge the window this session would actually run the target with.
 		const candidate = configured && this.#host.modelRegistry.fitContextWindow(configured, this.#host.settings);
 		if (!candidate) return undefined;
-		if (modelsAreEqual(candidate, currentModel)) return undefined;
+		// The configured target can be this model's own selector on another API, a route of its own with its own
+		// window; only the route this session already serves is no promotion.
+		if (isSameServingRoute(candidate, currentModel)) return undefined;
 		if (candidate.contextWindow == null || candidate.contextWindow <= contextWindow) return undefined;
 		// A larger window only helps when the target reads this same context. One
 		// that cannot replay the compaction it stands on reads the history behind
@@ -4169,12 +4176,18 @@ export class SessionMaintenance {
 		availableModels = availableModels.map(model => registry.fitContextWindow(model, settings));
 		const candidates: Model[] = [];
 		const seen = new Set<string>();
+		// Selectors of the models in `seen`: the largest-context fallback is another model. The same model on another
+		// API shares its credentials, cooldown and refusal family, so it is no fallback for it.
+		const seenSelectors = new Set<string>();
 
 		const addCandidate = (model: Model | undefined): void => {
 			if (!model) return;
-			const key = `${model.provider}/${model.id}`;
+			// A route on another API is another candidate: a filter that rejects one route of a model must not drop
+			// the same model's route on another API with it.
+			const key = servingRouteKey(model);
 			if (seen.has(key)) return;
 			seen.add(key);
+			seenSelectors.add(`${model.provider}/${model.id}`);
 			// `seen` still tracks rejected models so the largest-context fallback
 			// scan below doesn't reintroduce them; the filter just suppresses
 			// inclusion in this caller's candidate chain.
@@ -4194,7 +4207,7 @@ export class SessionMaintenance {
 
 		const sortedByContext = [...availableModels].sort((a, b) => (b.contextWindow ?? 0) - (a.contextWindow ?? 0));
 		for (const model of sortedByContext) {
-			if (!seen.has(`${model.provider}/${model.id}`)) {
+			if (!seenSelectors.has(`${model.provider}/${model.id}`)) {
 				addCandidate(model);
 				break;
 			}
@@ -4247,7 +4260,7 @@ export class SessionMaintenance {
 				break;
 			}
 			if (!candidate) break;
-			triedRoutes.add(formatModelStringWithRouting(candidate));
+			triedRoutes.add(servingRouteKey(candidate));
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 			if (!apiKey) continue;
 			if (
@@ -5006,7 +5019,7 @@ export class SessionMaintenance {
 		const usageDescribesModel =
 			this.#model?.api === model.api &&
 			modelsAreEqual(this.#model, model) &&
-			(!anchor || isSameModelTurn(anchor.message, model));
+			(!anchor || isTurnOnRouteOrOwnApi(anchor.message, model, resolveKimiApiFormat(this.#host.settings)));
 		const readerMessages = this.#messagesAsRead(messages, branch, model);
 		if (!usageDescribesModel) {
 			// No usage describes the request, so count all of it. The local floor leaves to usage the
@@ -6641,7 +6654,7 @@ export class SessionMaintenance {
 						break;
 					}
 					if (!candidate) break;
-					triedRoutes.add(formatModelStringWithRouting(candidate));
+					triedRoutes.add(servingRouteKey(candidate));
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					if (

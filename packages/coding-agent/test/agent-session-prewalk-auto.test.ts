@@ -169,10 +169,28 @@ describe("AgentSession auto-prewalk", () => {
 		/** `todo.eager`, which adds a first-turn reminder before the judge answers. */
 		todoEager?: "preferred" | "always";
 		beforeStream?: (context: Context, options?: SimpleStreamOptions) => Promise<void>;
+		/** The API the host chose for the primary: one the catalog does not list for that selector. */
+		primaryApi?: Api;
+		/**
+		 * Re-read the model's catalog description at each discovery landing, as a host that named its model does
+		 * (`rebindModelAfterDiscovery`). Also gives the fixture `setCatalogApi` and `landDiscovery`.
+		 */
+		rebindModelAfterDiscovery?: boolean;
+		/**
+		 * A prewalk hand-off a previous session recorded, which startup replays: the journal keeps the selector and
+		 * no API, so a revived session decides from its live model whether that hand-off is spent.
+		 */
+		recordedHandoff?: Model;
+		/**
+		 * What preparing a selected model answers (`ModelRegistry.refreshSelectedModelMetadata`), as a backend that
+		 * describes a model only once it is up does: the selection installs this, not the catalog row.
+		 */
+		prepareModel?: (model: Model) => Model;
 	}
 
 	function prepareFixture(options: FixtureOptions) {
-		const primary = modelOrThrow("claude-sonnet-4-5");
+		const catalogPrimary = modelOrThrow("claude-sonnet-4-5");
+		const primary = options.primaryApi ? ({ ...catalogPrimary, api: options.primaryApi } as Model) : catalogPrimary;
 		const target = options.target ?? modelOrThrow("claude-sonnet-4-6");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -202,6 +220,36 @@ describe("AgentSession auto-prewalk", () => {
 
 	function createFixture(responses: MockResponse[], options: FixtureOptions = {}) {
 		const { primary, target, settings, modelRegistry } = prepareFixture(options);
+		// What the catalog answers per selector, which a discovery landing may move while the session runs, and the
+		// landing listeners the session registers (captured before it is built).
+		const catalogRows = new Map<string, Partial<Model>>();
+		const discoveryLandings: Array<() => void> = [];
+		const patchCatalogRow = (model: Model, patch: Partial<Model>) => {
+			const key = `${model.provider}/${model.id}`;
+			const next = { ...catalogRows.get(key), ...patch };
+			for (const [field, value] of Object.entries(next)) {
+				if (value === undefined) delete next[field as keyof Model];
+			}
+			if (Object.keys(next).length === 0) catalogRows.delete(key);
+			else catalogRows.set(key, next);
+		};
+		if (options.rebindModelAfterDiscovery) {
+			const find = modelRegistry.find.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) => {
+				const row = find(provider, id);
+				const patch = catalogRows.get(`${provider}/${id}`);
+				return row && patch ? ({ ...row, ...patch } as Model) : row;
+			});
+			const onDiscoveryLanded = modelRegistry.onDiscoveryLanded.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "onDiscoveryLanded").mockImplementation(listener => {
+				discoveryLandings.push(listener);
+				return onDiscoveryLanded(listener);
+			});
+		}
+		if (options.prepareModel) {
+			const prepare = options.prepareModel;
+			vi.spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => prepare(model));
+		}
 		const mock = createMockModel({ responses });
 		const requested: string[] = [];
 		const efforts: Array<string | undefined> = [];
@@ -233,9 +281,16 @@ describe("AgentSession auto-prewalk", () => {
 			},
 		});
 		const startupTarget = options.startupArm === true ? target : options.startupArm || undefined;
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		if (options.recordedHandoff) {
+			sessionManager.appendModelChange(
+				`${options.recordedHandoff.provider}/${options.recordedHandoff.id}`,
+				PREWALK_MODEL_CHANGE_ROLE,
+			);
+		}
 		const created = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(tempDir.path()),
+			sessionManager,
 			settings,
 			modelRegistry,
 			toolRegistry,
@@ -243,6 +298,7 @@ describe("AgentSession auto-prewalk", () => {
 			prewalk: startupTarget ? { target: startupTarget, thinkingLevel: Effort.Low } : undefined,
 			agentKind: options.agentKind,
 			suppressAutoPrewalk: options.suppressAutoPrewalk,
+			rebindModelAfterDiscovery: options.rebindModelAfterDiscovery,
 		});
 		session = created;
 		const notices: string[] = [];
@@ -270,6 +326,17 @@ describe("AgentSession auto-prewalk", () => {
 			customs,
 			contexts,
 			notices,
+			/** What the catalog answers for `model`'s selector; `undefined` restores the bundled row's API. */
+			setCatalogApi: (model: Model, api: Api | undefined) => patchCatalogRow(model, { api }),
+			/** A re-description of `model`'s row that leaves its route alone. */
+			setCatalogContextWindow: (model: Model, contextWindow: number) => patchCatalogRow(model, { contextWindow }),
+			/** Land a discovery pass and let the description refresh it starts settle. */
+			landDiscovery: async () => {
+				for (const listener of discoveryLandings) listener();
+				const settled = Promise.withResolvers<void>();
+				setImmediate(settled.resolve);
+				await settled.promise;
+			},
 			ctx,
 		};
 	}
@@ -903,11 +970,34 @@ describe("AgentSession auto-prewalk", () => {
 						});
 						await withTimeout(mutationReached.promise, 2_000, "the tool registry mutation did not start");
 					}
+					// The withdrawal puts the target back as the requested model; the aborting run stays on the primary.
+					const restored = Promise.withResolvers<void>();
+					const unsubscribeRestore = f.session.subscribe(event => {
+						if (event.type === "model_changed" && f.session.requestedModel?.id === f.target.id)
+							restored.resolve();
+					});
 					expect(f.session.withdrawQueued([tag], { forInterrupt: true })).toEqual({
 						withdrawn: [expect.objectContaining({ tag, state: "dequeued" })],
 						taken: [],
 					});
 					const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+					if (selection === "none") {
+						try {
+							await withTimeout(restored.promise, 2_000, "the withdrawal did not restore the target");
+							for (let turn = 0; turn < 20; turn++) {
+								const yielded = Promise.withResolvers<void>();
+								setImmediate(yielded.resolve);
+								await yielded.promise;
+							}
+						} finally {
+							unsubscribeRestore();
+						}
+						// The inherited key names the target's route: the primary route the aborting run is on holds none of it.
+						expect(f.session.model?.id).toBe(f.primary.id);
+						expect(f.session.agent.promptCacheKey).toBeUndefined();
+					} else {
+						unsubscribeRestore();
+					}
 					if (selection === "during rollback") {
 						expect(f.session.model?.id).toBe(f.primary.id);
 						const selectionReached = Promise.withResolvers<void>();
@@ -966,6 +1056,157 @@ describe("AgentSession auto-prewalk", () => {
 				}
 			},
 		);
+
+		it("P2: a withdrawal whose restored model a host resolver serves on another API does not put the inherited cache key on that API", async () => {
+			stubJudge([PREWALK, PREWALK]);
+			const f = await createSdkFixture([
+				toolCall("todo", "todo", { op: "view" }),
+				toolCall("write", "write", { path: "prewalk.txt", content: "fixed" }),
+				done("handoff"),
+				done("existing run"),
+				done("next request"),
+			]);
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+			const inherited = f.session.sessionId;
+			expect(await f.session.fork()).toBe(true);
+			expect(f.session.sessionManager.getHeader()?.providerPromptCacheKey).toBe(inherited);
+
+			const firstReached = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const credentialReached = Promise.withResolvers<Model>();
+			const releaseCredential = Promise.withResolvers<string>();
+			const pending = "plan a separate fix for the stale lock";
+			let holdCredential = false;
+			const remove = f.session.agent.addBeforeModelCall(async context => {
+				const request = JSON.stringify(context.messages);
+				if (request.includes(pending)) holdCredential = true;
+				else if (request.includes("independent work before cache rollback")) {
+					firstReached.resolve();
+					await releaseFirst.promise;
+				}
+			});
+			f.session.agent.getApiKey = model => () => {
+				if (!holdCredential) return "test-key";
+				credentialReached.resolve(model);
+				return releaseCredential.promise;
+			};
+			const running = f.session.agent.prompt("independent work before cache rollback");
+			const tag = "bridge-msg-1";
+			try {
+				await withTimeout(firstReached.promise, 2_000, "the existing run did not reach its gate");
+				expect(await sendSessionUserInput(f.session, pending, { tag, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				releaseFirst.resolve();
+				await withTimeout(credentialReached.promise, 2_000, "follow-up did not reach credentials");
+				// The host's resolver serves the model the withdrawal restores on another API than the one whose cache
+				// the inherited key names.
+				f.session.agent.setModelResolver(model =>
+					model.provider === f.target.provider && model.id === f.target.id
+						? ({ ...model, api: "openai-completions" } as Model)
+						: model,
+				);
+				expect(f.session.withdrawQueued([tag], { forInterrupt: true })).toEqual({
+					withdrawn: [expect.objectContaining({ tag, state: "dequeued" })],
+					taken: [],
+				});
+				const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				releaseCredential.resolve("test-key");
+				await aborting;
+				await running;
+				await f.session.waitForIdle();
+				remove();
+				await f.session.agent.prompt("an unrelated request after rollback");
+				expect(f.requested.at(-1)).toBe(f.target.id);
+				expect(f.session.model?.api).toBe("openai-completions");
+				expect(f.calls.at(-1)?.options?.promptCacheKey).not.toBe(inherited);
+			} finally {
+				releaseFirst.resolve();
+				releaseCredential.resolve("test-key");
+				remove();
+				await running;
+			}
+		});
+
+		it("P2: a key the prewalk took while a host resolver served its model on another API is not restored on the requested route", async () => {
+			stubJudge([PREWALK, PREWALK]);
+			const f = await createSdkFixture([
+				toolCall("todo", "todo", { op: "view" }),
+				toolCall("write", "write", { path: "prewalk.txt", content: "fixed" }),
+				done("handoff"),
+				done("existing run"),
+				done("next request"),
+			]);
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+			const inherited = f.session.sessionId;
+			expect(await f.session.fork()).toBe(true);
+			expect(f.session.sessionManager.getHeader()?.providerPromptCacheKey).toBe(inherited);
+
+			const firstReached = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const credentialReached = Promise.withResolvers<Model>();
+			const releaseCredential = Promise.withResolvers<string>();
+			const pending = "plan a separate fix for the stale lock";
+			let holdCredential = false;
+			const remove = f.session.agent.addBeforeModelCall(async context => {
+				const request = JSON.stringify(context.messages);
+				if (request.includes(pending)) holdCredential = true;
+				else if (request.includes("independent work before cache rollback")) {
+					firstReached.resolve();
+					await releaseFirst.promise;
+				}
+			});
+			f.session.agent.getApiKey = model => () => {
+				if (!holdCredential) return "test-key";
+				credentialReached.resolve(model);
+				return releaseCredential.promise;
+			};
+			const running = f.session.agent.prompt("independent work before cache rollback");
+			const tag = "bridge-msg-1";
+			try {
+				await withTimeout(firstReached.promise, 2_000, "the existing run did not reach its gate");
+				// The host's resolver serves the target on another API, and the agent adopts it: the inherited key is
+				// on that route when the follow-up's prewalk takes it.
+				f.session.agent.setModelResolver(model =>
+					model.provider === f.target.provider && model.id === f.target.id
+						? ({ ...model, api: "openai-completions" } as Model)
+						: model,
+				);
+				const serving = f.session.model;
+				if (!serving) throw new Error("Expected the serving model");
+				f.session.agent.setModel(serving);
+				expect(f.session.model?.api).toBe("openai-completions");
+				expect(f.session.agent.promptCacheKey).toBe(inherited);
+				expect(await sendSessionUserInput(f.session, pending, { tag, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				releaseFirst.resolve();
+				await withTimeout(credentialReached.promise, 2_000, "follow-up did not reach credentials");
+				// The resolver goes away: the withdrawal restores the requested target on its catalog API.
+				f.session.agent.setModelResolver(model => model);
+				expect(f.session.withdrawQueued([tag], { forInterrupt: true })).toEqual({
+					withdrawn: [expect.objectContaining({ tag, state: "dequeued" })],
+					taken: [],
+				});
+				const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				releaseCredential.resolve("test-key");
+				await aborting;
+				await running;
+				await f.session.waitForIdle();
+				remove();
+				await f.session.agent.prompt("an unrelated request after rollback");
+				expect(f.requested.at(-1)).toBe(f.target.id);
+				expect(f.session.model?.api).toBe(f.target.api);
+				expect(f.calls.at(-1)?.options?.promptCacheKey).not.toBe(inherited);
+			} finally {
+				releaseFirst.resolve();
+				releaseCredential.resolve("test-key");
+				remove();
+				await running;
+			}
+		});
 
 		it("a later positive task plans on the planning model and hands off again", async () => {
 			stubJudge([PREWALK, PREWALK]);
@@ -1048,6 +1289,68 @@ describe("AgentSession auto-prewalk", () => {
 			await f.session.prompt("task two");
 
 			expect(f.requested.at(-1)).toBe(f.target.id);
+		});
+
+		/** `model` on an API it is not on: the catalog's description of its selector on another API. */
+		function onAnotherApi(model: Model): Model {
+			return {
+				...model,
+				api: model.api === "openai-completions" ? "anthropic-messages" : "openai-completions",
+			} as Model;
+		}
+
+		it("/prewalk for the armed target's model resolved on another API is not the armed target", async () => {
+			const f = createFixture([]);
+			expect(f.session.armPrewalk(f.target, Effort.Low)).toBe(true);
+			// The catalog re-described the selector on another API; the armed handoff would still serve the first row.
+			const reResolved = onAnotherApi(f.target);
+			expect(f.session.armPrewalk(reResolved, Effort.Low)).toBe(false);
+		});
+
+		it("a restart toward the armed target's model resolved on another API is rejected before the model changes", async () => {
+			const f = createFixture([]);
+			expect(f.session.armPrewalk(f.target, Effort.Low)).toBe(true);
+			const reResolved = onAnotherApi(f.target);
+			expect(await f.session.restartPrewalk(f.primary, undefined, reResolved, Effort.Low)).toBe("rejected");
+			expect(f.session.model?.id).toBe(f.primary.id);
+		});
+
+		// A restart restores the planning model, as a hand-off's return does: both carry the API provenance its
+		// chooser gave it, so a discovery that re-describes the selector does not move the restored model.
+		it("keeps the host's API on the planning model a restart restores", async () => {
+			const hostApi = "openai-completions" as const;
+			const f = createFixture([], { primaryApi: hostApi, rebindModelAfterDiscovery: true });
+			expect(f.session.requestedModel?.api).toBe(hostApi);
+			// The catalog agrees with the host's API when the restart restores the planning model, so only the
+			// provenance the restore carries tells the two apart later.
+			f.setCatalogApi(f.primary, hostApi);
+			expect(await f.session.restartPrewalk(f.primary, undefined, f.target, undefined)).toBe("armed");
+			expect(f.session.requestedModel?.api).toBe(hostApi);
+			// Discovery lands the catalog back on the row the host chose against: the chooser's API stays.
+			f.setCatalogApi(f.primary, undefined);
+			await f.landDiscovery();
+			expect(f.session.requestedModel?.api).toBe(hostApi);
+		});
+
+		it("a prewalk from a model to the same model on another API is a handoff, not a no-op", async () => {
+			const f = createFixture([]);
+			const otherApi = onAnotherApi(f.primary);
+			const level = f.session.configuredThinkingLevel();
+			// Control: the same model on the same API is a no-op.
+			expect(f.session.armPrewalk(f.primary, level)).toBe(false);
+			expect(f.session.armPrewalk(otherApi, level)).toBe(true);
+		});
+
+		it("a prewalk from a model to the same model pinned to an upstream is a handoff, not a no-op", async () => {
+			const f = createFixture([]);
+			const level = f.session.configuredThinkingLevel();
+			// The same provider, id and API through an aggregator, pinned to one upstream: another route.
+			const pinned = {
+				...f.primary,
+				baseUrl: "https://openrouter.ai/api/v1",
+				compat: { ...f.primary.compat, openRouterRouting: { only: ["amazon-bedrock"] } },
+			} as Model;
+			expect(f.session.armPrewalk(pinned, level)).toBe(true);
 		});
 
 		it("/new returns an auto handoff to its planning model", async () => {
@@ -1133,6 +1436,372 @@ describe("AgentSession auto-prewalk", () => {
 			await f.session.prompt(TASK);
 
 			expect(f.requested.slice(boundary)).toEqual([f.primary.id, f.primary.id, f.target.id]);
+		});
+	});
+
+	/**
+	 * A hand-off puts the planning model aside, and the catalog may agree with a chosen API while the hand-off runs.
+	 * The restore must put the model's API provenance back with the model, or the next discovery landing moves a
+	 * chosen API to whatever row the catalog carries by then.
+	 */
+	describe("API provenance across a handoff", () => {
+		/** An API the bundled rows are not on, so the catalog and a chooser can disagree about a selector. */
+		const OTHER_API = "openai-completions" as const;
+
+		it("keeps the host's API on the planning model the next task returns to", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], {
+				auto: "on",
+				primaryApi: OTHER_API,
+				rebindModelAfterDiscovery: true,
+			});
+			// The host chose the primary on an API the catalog does not list for its selector.
+			expect(f.session.requestedModel?.api).toBe(OTHER_API);
+
+			await f.session.prompt("task one");
+			expect(f.session.model?.id).toBe(f.target.id);
+
+			// The catalog agrees with the host's API while the hand-off runs.
+			f.setCatalogApi(f.primary, OTHER_API);
+			await f.session.prompt("task two");
+			expect(f.session.requestedModel?.id).toBe(f.primary.id);
+
+			// Discovery lands the catalog back on the row the host chose against.
+			f.setCatalogApi(f.primary, undefined);
+			await f.landDiscovery();
+
+			expect(f.session.requestedModel?.id).toBe(f.primary.id);
+			expect(f.session.requestedModel?.api).toBe(OTHER_API);
+		});
+
+		it("keeps the handoff target's API when a tagged follow-up's restore is withdrawn", async () => {
+			stubJudge([PREWALK, PREWALK]);
+			const f = createFixture([...cycle(), done("independent request"), ...cycle()], {
+				auto: "on",
+				rebindModelAfterDiscovery: true,
+				beforeStream: async () => {
+					// The arm has resolved its target from the catalog and the hand-off has not taken it yet: the
+					// catalog moves that selector to another API, so the target's API is the arm's own from here.
+					if (f.requested.length === 1) f.setCatalogApi(f.target, OTHER_API);
+				},
+			});
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+			expect(f.session.requestedModel?.api).toBe(f.target.api);
+
+			// The catalog agrees with the target again while the tagged follow-up runs.
+			f.setCatalogApi(f.target, undefined);
+			const independent = "independent work before a follow-up";
+			const followUp = "start another planning task";
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const credentialsEntered = Promise.withResolvers<Model>();
+			const credentials = Promise.withResolvers<string>();
+			let holdCredentials = false;
+			const removeGate = f.session.agent.addBeforeModelCall(async context => {
+				const messages = JSON.stringify(context.messages);
+				if (messages.includes(followUp)) holdCredentials = true;
+				else if (messages.includes(independent)) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			f.session.agent.getApiKey = model => () => {
+				if (!holdCredentials) return "test-key";
+				credentialsEntered.resolve(model);
+				return credentials.promise;
+			};
+			const running = f.session.agent.prompt(independent);
+			const tag = "bridge-msg-1";
+			try {
+				await withTimeout(entered.promise, 2_000, "the independent request did not reach its model gate");
+				expect(await sendSessionUserInput(f.session, followUp, { tag, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				release.resolve();
+				await withTimeout(credentialsEntered.promise, 2_000, "the follow-up did not reach credentials");
+				expect(f.session.requestedModel?.id).toBe(f.primary.id);
+				const result = f.session.withdrawQueued([tag], { forInterrupt: true });
+				const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				credentials.resolve("test-key");
+				await aborting;
+				await running;
+				await f.session.waitForIdle();
+				expect(result?.withdrawn).toEqual([expect.objectContaining({ state: "dequeued" })]);
+				expect(f.session.requestedModel?.id).toBe(f.target.id);
+
+				// Discovery lands the catalog back on the row the arm's target disagreed with.
+				f.setCatalogApi(f.target, OTHER_API);
+				await f.landDiscovery();
+
+				expect(f.session.requestedModel?.id).toBe(f.target.id);
+				expect(f.session.requestedModel?.api).toBe(f.target.api);
+			} finally {
+				release.resolve();
+				credentials.resolve("test-key");
+				removeGate();
+				if (f.session.isStreaming) await f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		});
+
+		it("control: a catalog-sourced API still follows the catalog after a handoff's return", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], { auto: "on", rebindModelAfterDiscovery: true });
+			await f.session.prompt("task one");
+			expect(f.session.model?.id).toBe(f.target.id);
+
+			await f.session.prompt("task two");
+			expect(f.session.requestedModel?.id).toBe(f.primary.id);
+			expect(f.session.requestedModel?.api).toBe(f.primary.api);
+
+			// Nobody chose this model's API, so the re-described row is the one to follow.
+			f.setCatalogApi(f.primary, OTHER_API);
+			await f.landDiscovery();
+
+			expect(f.session.requestedModel?.api).toBe(OTHER_API);
+		});
+
+		it("keeps the host's API when a tagged follow-up's return to the planning model commits", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("independent request"), done("follow-up")], {
+				auto: "on",
+				primaryApi: OTHER_API,
+				rebindModelAfterDiscovery: true,
+			});
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+
+			// The catalog agrees with the host's API while the hand-off runs.
+			f.setCatalogApi(f.primary, OTHER_API);
+			const independent = "independent work before a follow-up";
+			const followUp = "start another planning task";
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const credentialsEntered = Promise.withResolvers<Model>();
+			const credentials = Promise.withResolvers<string>();
+			let holdCredentials = false;
+			const removeGate = f.session.agent.addBeforeModelCall(async context => {
+				const messages = JSON.stringify(context.messages);
+				if (messages.includes(followUp)) holdCredentials = true;
+				else if (messages.includes(independent)) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			f.session.agent.getApiKey = model => () => {
+				if (!holdCredentials) return "test-key";
+				credentialsEntered.resolve(model);
+				return credentials.promise;
+			};
+			const running = f.session.agent.prompt(independent);
+			try {
+				await withTimeout(entered.promise, 2_000, "the independent request did not reach its model gate");
+				expect(
+					await sendSessionUserInput(f.session, followUp, { tag: "bridge-msg-1", deliverAs: "followUp" }),
+				).toEqual({ handled: "prompt" });
+				release.resolve();
+				await withTimeout(credentialsEntered.promise, 2_000, "the follow-up did not reach credentials");
+				// The follow-up is delivered, so the return to the planning model commits.
+				credentials.resolve("test-key");
+				await running;
+				await f.session.waitForIdle();
+				expect(f.session.requestedModel?.id).toBe(f.primary.id);
+
+				// Discovery lands the catalog back on the row the host chose against.
+				f.setCatalogApi(f.primary, undefined);
+				await f.landDiscovery();
+
+				expect(f.session.requestedModel?.id).toBe(f.primary.id);
+				expect(f.session.requestedModel?.api).toBe(OTHER_API);
+			} finally {
+				release.resolve();
+				credentials.resolve("test-key");
+				removeGate();
+				if (f.session.isStreaming) await f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		});
+
+		it("keeps the host's API when discovery lands inside the restoring write", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], {
+				auto: "on",
+				primaryApi: OTHER_API,
+				rebindModelAfterDiscovery: true,
+			});
+			await f.session.prompt("task one");
+			expect(f.session.model?.id).toBe(f.target.id);
+
+			// The catalog agrees with the host's API while the hand-off runs.
+			f.setCatalogApi(f.primary, OTHER_API);
+			let landedInsideWrite = false;
+			const unsubscribe = f.session.subscribe(event => {
+				if (event.type !== "model_changed" || landedInsideWrite) return;
+				if (f.session.requestedModel?.id !== f.primary.id) return;
+				// The restoring write has written the planning model and has not returned yet: the catalog moves
+				// back and a discovery pass lands from this very `model_changed`.
+				landedInsideWrite = true;
+				f.setCatalogApi(f.primary, undefined);
+				void f.landDiscovery();
+			});
+			try {
+				await f.session.prompt("task two");
+			} finally {
+				unsubscribe();
+			}
+
+			expect(landedInsideWrite).toBe(true);
+			expect(f.session.requestedModel?.id).toBe(f.primary.id);
+			expect(f.session.requestedModel?.api).toBe(OTHER_API);
+		});
+	});
+
+	/**
+	 * Which route a hand-off owns. The selector names a model, not a route: the same selector on another API is
+	 * another route, so a session there is not where the hand-off put it, at startup or while it runs.
+	 */
+	describe("handoff route identity", () => {
+		const OTHER_API = "openai-completions" as const;
+		const onOtherApi = (model: Model): Model => ({ ...model, api: OTHER_API }) as Model;
+
+		it("keeps a revived handoff armed when the session resumed on another API of its target's selector", async () => {
+			const armed = onOtherApi(modelOrThrow("claude-sonnet-4-5"));
+			const f = createFixture([], { startupArm: armed, recordedHandoff: armed });
+
+			// The journal recorded this selector, but the session resumed on the catalog's route for it, not the
+			// armed one: the hand-off never happened here, so the arm stands.
+			expect(f.session.model?.api).toBe(f.primary.api);
+			expect(f.session.getPrewalkState()?.target.api).toBe(OTHER_API);
+		});
+
+		it("control: a revived handoff whose own route the session resumed on is still spent", async () => {
+			const armed = onOtherApi(modelOrThrow("claude-sonnet-4-5"));
+			const f = createFixture([], { primaryApi: OTHER_API, startupArm: armed, recordedHandoff: armed });
+
+			expect(f.session.model?.api).toBe(OTHER_API);
+			expect(f.session.getPrewalkState()).toBeUndefined();
+		});
+
+		it("leaves the next task on a handoff target discovery moved to another API", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], { auto: "on", rebindModelAfterDiscovery: true });
+			await f.session.prompt("task one");
+			expect(f.session.model?.id).toBe(f.target.id);
+
+			// Discovery re-describes the target's selector onto another API: another route, which this hand-off
+			// never chose and the session now serves.
+			f.setCatalogApi(f.target, OTHER_API);
+			await f.landDiscovery();
+			expect(f.session.requestedModel?.api).toBe(OTHER_API);
+
+			await f.session.prompt("task two");
+
+			expect(f.session.requestedModel?.id).toBe(f.target.id);
+			expect(f.session.requestedModel?.api).toBe(OTHER_API);
+			expect(f.requested.at(-1)).toBe(f.target.id);
+		});
+
+		it("control: the next task still returns to its planning model after a catalog re-description that keeps the route", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], { auto: "on", rebindModelAfterDiscovery: true });
+			await f.session.prompt("task one");
+			expect(f.session.model?.id).toBe(f.target.id);
+
+			// The same route, re-described: a smaller context window, which route identity does not read.
+			f.setCatalogContextWindow(f.target, 123_456);
+			await f.landDiscovery();
+			expect(f.session.requestedModel?.contextWindow).toBe(123_456);
+
+			await f.session.prompt("task two");
+
+			expect(f.session.requestedModel?.id).toBe(f.primary.id);
+			expect(f.requested.at(-1)).toBe(f.primary.id);
+		});
+
+		it("leaves the next task alone while a fallback serves the handoff target's requested route", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], { auto: "on" });
+			await f.session.prompt("task one");
+			expect(f.session.requestedModel?.id).toBe(f.target.id);
+
+			// What a router does between runs when the hand-off target cannot serve: the target stays requested
+			// while another route serves.
+			const fallback = modelOrThrow("claude-opus-4-6");
+			f.session.agent.setModel(fallback);
+			expect(f.session.model?.id).toBe(fallback.id);
+
+			await f.session.prompt("task two");
+
+			expect(f.session.requestedModel?.id).toBe(f.target.id);
+			expect(f.requested.at(-1)).toBe(f.target.id);
+		});
+
+		it("control: the next task returns to its planning model while the handoff target's own route serves", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], { auto: "on" });
+			await f.session.prompt("task one");
+			expect(f.session.requestedModel?.id).toBe(f.target.id);
+
+			// The same write, with the route the hand-off chose: the lever is the route, not the write.
+			f.session.agent.setModel(f.target);
+			expect(f.session.model?.id).toBe(f.target.id);
+
+			await f.session.prompt("task two");
+
+			expect(f.session.requestedModel?.id).toBe(f.primary.id);
+			expect(f.requested.at(-1)).toBe(f.primary.id);
+		});
+
+		it("returns the next task to its planning model after a handoff a resolver served on another API", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], { auto: "on" });
+			// The host serves this target on another API on purpose, from before the hand-off takes it.
+			f.session.agent.setModelResolver(model =>
+				model.provider === f.target.provider && model.id === f.target.id
+					? ({ ...model, api: OTHER_API } as Model)
+					: model,
+			);
+
+			await f.session.prompt("task one");
+			// The hand-off succeeded: it asked for the catalog row and got the resolver's route for it.
+			expect(f.session.requestedModel?.id).toBe(f.target.id);
+			expect(f.session.requestedModel?.api).toBe(f.target.api);
+			expect(f.session.model?.api).toBe(OTHER_API);
+
+			await f.session.prompt("task two");
+
+			expect(f.session.requestedModel?.id).toBe(f.primary.id);
+			expect(f.requested.at(-1)).toBe(f.primary.id);
+		});
+
+		it("returns the next task to its planning model when preparing the target changes the resolver's answer", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			// The window a backend reports for this target only once it is up, which no catalog row carries.
+			const LOADED_WINDOW = 987_654;
+			const f = createFixture([...cycle(), done("two")], {
+				auto: "on",
+				prepareModel: model =>
+					model.provider === f.target.provider && model.id === f.target.id
+						? ({ ...model, contextWindow: LOADED_WINDOW } as Model)
+						: model,
+			});
+			// The host picks the API from the window it is given: the catalog row keeps its own API, the model as
+			// prepared goes to the other one. Nothing can predict that from the row.
+			f.session.agent.setModelResolver(model =>
+				model.contextWindow === LOADED_WINDOW ? ({ ...model, api: OTHER_API } as Model) : model,
+			);
+
+			await f.session.prompt("task one");
+			// The hand-off succeeded on the route its prepared target resolved to.
+			expect(f.session.requestedModel?.id).toBe(f.target.id);
+			expect(f.session.requestedModel?.contextWindow).toBe(LOADED_WINDOW);
+			expect(f.session.model?.api).toBe(OTHER_API);
+
+			await f.session.prompt("task two");
+
+			expect(f.session.requestedModel?.id).toBe(f.primary.id);
+			expect(f.requested.at(-1)).toBe(f.primary.id);
 		});
 	});
 

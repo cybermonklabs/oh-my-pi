@@ -5412,22 +5412,58 @@ export class ModelRegistry {
 	 * owner never hides that write, nor drops the owner's answer to it. A mirror whose link to the owner closed or
 	 * timed out keeps, of its own cooldown and the write, the one that stands.
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown {
-		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+	suppressSelector(
+		selector: string,
+		untilMs: number,
+		cause?: string,
+		walkOnly?: true,
+		routeKey?: string,
+	): SelectorCooldown {
+		const name = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+		const proposed: SelectorCooldown = {
+			untilMs,
+			cause,
+			...(walkOnly ? { walkOnly } : {}),
+			...(routeKey !== undefined ? { routeKey } : {}),
+		};
 		const standing: SelectorCooldown =
-			this.#owner?.suppressSelector(key, untilMs, cause, walkOnly) ??
-			(walkOnly ? { untilMs, cause, walkOnly } : { untilMs, cause });
-		const existing = this.#suppressedSelectors.get(key);
-		if (existing && cooldownStands(existing, standing.untilMs, standing.walkOnly)) return existing;
-		this.#suppressedSelectors.set(key, standing);
-		this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, standing]] });
-		return standing;
+			this.#owner?.suppressSelector(name, untilMs, cause, walkOnly, routeKey) ?? proposed;
+		// Each route of a name keeps its own record beside the name's own, so two endpoints of one model can cool at
+		// once, each until its own deadline, and neither write ends the other. The record is filed under the scope it
+		// holds, not the scope the write asked for: an owner that answers a route write with a model-wide record of
+		// its own (a usage limit, a content refusal) files it on the name key, where a sibling route's read finds
+		// it, rather than on this request's route key, where no read of another route would.
+		const key = suppressionKey(name, standing.routeKey);
+		const existing = this.#liveCooldown(key);
+		const kept = existing && cooldownStands(existing, standing.untilMs, standing.walkOnly) ? existing : standing;
+		if (kept === standing) {
+			this.#suppressedSelectors.set(key, standing);
+			this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, standing]] });
+		}
+		// A record of the name holds every route of it, so a route write never narrows one that outranks it: the
+		// caller hears the cooldown its route actually waits for.
+		if (kept.routeKey === undefined) return kept;
+		const held = this.#liveCooldown(name);
+		return held && cooldownStands(held, kept.untilMs, kept.walkOnly) ? held : kept;
 	}
 
-	/** Records the owner's cooldown of `key` unless a running one here stands against it ({@link cooldownStands}). */
+	/** The record under `key` while it runs; one that has ended is dropped and answers undefined. */
+	#liveCooldown(key: string): SelectorCooldown | undefined {
+		const cooldown = this.#suppressedSelectors.get(key);
+		if (!cooldown) return undefined;
+		if (cooldown.untilMs > Date.now()) return cooldown;
+		this.#suppressedSelectors.delete(key);
+		return undefined;
+	}
+
+	/**
+	 * Records the owner's cooldown of `key` unless a running one here outranks it strictly
+	 * ({@link cooldownStands}, ties to the owner): a mirror's job is to match the owner, so an owner record at the
+	 * deadline the mirror holds, of a kind or scope the mirror's does not have, replaces it.
+	 */
 	#adoptOwnerCooldown(key: string, cooldown: SelectorCooldown): void {
-		const existing = this.#suppressedSelectors.get(key);
-		if (existing && cooldownStands(existing, cooldown.untilMs, cooldown.walkOnly)) return;
+		const existing = this.#liveCooldown(key);
+		if (existing && cooldownStands(existing, cooldown.untilMs, cooldown.walkOnly, false)) return;
 		this.#suppressedSelectors.set(key, cooldown);
 	}
 
@@ -5446,19 +5482,26 @@ export class ModelRegistry {
 		return this.selectorSuppression(selector)?.untilMs;
 	}
 
-	/** The running cooldown of a selector (its deadline, cause and kind), or undefined when none runs. */
-	selectorSuppression(selector: string): SelectorCooldown | undefined {
-		const normalizedSelector = normalizeSuppressedSelector(
-			selector,
-			(provider, id) => this.find(provider, id) !== undefined,
-		);
-		const suppression = this.#suppressedSelectors.get(normalizedSelector);
-		if (!suppression) return undefined;
-		if (suppression.untilMs <= Date.now()) {
-			this.#suppressedSelectors.delete(normalizedSelector);
-			return undefined;
+	/**
+	 * The running cooldown of a selector (its deadline, cause and kind), or undefined when none runs. With
+	 * `routeKey` ({@link servingRouteKey}: the API too), the cooldown a request on that route waits for: the
+	 * stricter of the route's own record and the one that holds every route of the name, so a record of another
+	 * route of the selector holds nothing here. Every reader that decides where a request goes — the send guard
+	 * and the model router — asks with the route it would send to. Without it the answer is the strictest record
+	 * under the name whatever route it holds, which is what a reader that only reports a cooling name needs.
+	 */
+	selectorSuppression(selector: string, routeKey?: string): SelectorCooldown | undefined {
+		const name = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+		const held = this.#liveCooldown(name);
+		if (routeKey !== undefined) return strictestCooldown(this.#liveCooldown(suppressionKey(name, routeKey)), held);
+		const routePrefix = suppressionKey(name, "");
+		let standing = held;
+		// Reading an ended record drops it; a map iteration carries on over a key it has already visited.
+		for (const key of this.#suppressedSelectors.keys()) {
+			if (!key.startsWith(routePrefix)) continue;
+			standing = strictestCooldown(this.#liveCooldown(key), standing);
 		}
-		return suppression;
+		return standing;
 	}
 
 	/**
@@ -5498,20 +5541,56 @@ export interface SelectorCooldown {
 	 * router records one for a usage limit of a model that has no other candidate (`model-router.ts`).
 	 */
 	readonly walkOnly?: true;
+	/**
+	 * The serving route this cooldown holds ({@link servingRouteKey}: the API too), when it holds only that one row
+	 * of the selector: a transient failure of an endpoint (a 503, a timed rate limit) cools the route it came from,
+	 * not the same model on another API, which is another route a resolver may serve on. Undefined holds every row
+	 * of the selector's name: a usage limit, an account-policy denial or a content refusal the whole account or
+	 * model shares. The record's own key follows this field, so a read for one route sees the name's record beside
+	 * that route's own and waits for the stricter of the two.
+	 */
+	readonly routeKey?: string;
+}
+
+/**
+ * The key a cooldown of `name` is kept under: the name itself for a record that holds every route of it, and the
+ * name with the route for one that holds a single serving route, so the routes of a name cool side by side. The
+ * separator cannot appear in a normalized selector, and the key still starts with the selector, which
+ * {@link ModelRegistry} reads when it drops a provider's ended cooldowns.
+ */
+function suppressionKey(name: string, routeKey: string | undefined): string {
+	return routeKey === undefined ? name : `${name}\u0000${routeKey}`;
+}
+
+/** The stricter of two running cooldowns ({@link cooldownStands}), or whichever one of them runs. */
+function strictestCooldown(
+	a: SelectorCooldown | undefined,
+	b: SelectorCooldown | undefined,
+): SelectorCooldown | undefined {
+	if (!a) return b;
+	if (!b) return a;
+	return cooldownStands(a, b.untilMs, b.walkOnly) ? a : b;
 }
 
 /**
  * Whether the running cooldown `existing` stands against a new one that ends at `untilMs`: one that holds every
  * request stands over a walk-only one, whichever ends later, and of two of one kind the one that ends as late or
  * later. A cooldown that has ended stands against none, and a new one that has ended replaces none, so an owner batch
- * older than the cooldown a mirror kept from the owner's answer never drops that cooldown.
+ * older than the cooldown a mirror kept from the owner's answer never drops that cooldown. With `onTie` false the
+ * new one takes an equal deadline of its kind: a mirror adopting the owner's record matches it rather than keeping
+ * its own older view of the same deadline.
  */
-function cooldownStands(existing: SelectorCooldown, untilMs: number, walkOnly: true | undefined): boolean {
+function cooldownStands(
+	existing: SelectorCooldown,
+	untilMs: number,
+	walkOnly: true | undefined,
+	onTie = true,
+): boolean {
 	const now = Date.now();
 	if (existing.untilMs <= now) return false;
 	if (untilMs <= now) return true;
 	if (existing.walkOnly !== walkOnly) return existing.walkOnly !== true;
-	return existing.untilMs >= untilMs;
+	return onTie ? existing.untilMs >= untilMs : existing.untilMs > untilMs;
 }
 
 /**
@@ -5526,7 +5605,13 @@ export interface ModelRegistryOwner {
 	 * {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. Answers with the
 	 * cooldown that stands there, or undefined when the owner could not answer (its link closed or timed out).
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown | undefined;
+	suppressSelector(
+		selector: string,
+		untilMs: number,
+		cause?: string,
+		walkOnly?: true,
+		routeKey?: string,
+	): SelectorCooldown | undefined;
 	/** {@link ModelRegistry.clearSuppressedSelectors} on the owner. */
 	clearSuppressedSelectors(): void;
 	/** {@link ModelRegistry.commandKeyRetryAfterMs} on the owner. */

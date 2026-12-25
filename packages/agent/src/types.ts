@@ -249,7 +249,17 @@ export interface AgentRouteStop {
  *   unpaired tool calls runs first, so their results pair with them). Its `agent_end` carries `stop`.
  */
 export type AgentRouteChoice =
-	| { model: Model; thinkingLevel?: Effort; disableReasoning?: boolean }
+	| {
+			model: Model;
+			thinkingLevel?: Effort;
+			disableReasoning?: boolean;
+			/**
+			 * `model` is the resolver's own result, which the host read before it answered
+			 * ({@link Agent.resolveModel}): the agent installs it as it is. Resolving it again would move a resolver
+			 * that does not answer its own output with itself off the route the host chose.
+			 */
+			adopted?: boolean;
+	  }
 	| { wait: number }
 	| { blocked: AgentRouteStop };
 

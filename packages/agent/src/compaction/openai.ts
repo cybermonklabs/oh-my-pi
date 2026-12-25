@@ -419,6 +419,9 @@ export interface RemoteCompactionResponse {
 export function shouldUseOpenAiRemoteCompaction(model: Model): boolean {
 	if (model.remoteCompaction?.enabled === false) return false;
 	const compactionApi = model.remoteCompaction?.api ?? model.api;
+	// `/responses/compact` takes and returns Responses items, so only a Responses-family lane (the model's own API or
+	// its `remoteCompaction.api` override) sends it, whatever the provider.
+	if (!isOpenAiRemoteCompactionApi(compactionApi)) return false;
 	// ChatGPT's Codex backend exposes V2 compaction on /codex/responses, but
 	// does not expose the OpenAI V1 /responses/compact endpoint. Only use the
 	// V1 path for Codex when an explicit compatible endpoint was configured.
@@ -428,8 +431,7 @@ export function shouldUseOpenAiRemoteCompaction(model: Model): boolean {
 	if (model.provider === "openai") return true;
 	// Amazon Bedrock's OpenAI routes serve `/responses/compact` without an opt-in.
 	if (compactionApi === "openai-responses" && isBedrockOpenAIUrl(model.baseUrl)) return true;
-	if (model.remoteCompaction?.enabled !== true) return false;
-	return isOpenAiRemoteCompactionApi(compactionApi);
+	return model.remoteCompaction?.enabled === true;
 }
 
 function resolveOpenAiCompactEndpoint(model: Model): string {

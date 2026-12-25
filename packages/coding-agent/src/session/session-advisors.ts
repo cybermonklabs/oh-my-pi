@@ -43,7 +43,6 @@ import { isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import {
@@ -83,8 +82,10 @@ import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelString,
 	formatModelStringWithRouting,
+	isSameServingRoute,
 	resolveAdvisorRoleSelection,
 	resolveModelOverride,
+	servingRouteKey,
 } from "../config/model-resolver";
 import { MODEL_ROLES } from "../config/model-roles";
 import { serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/service-tier";
@@ -355,12 +356,15 @@ interface ActiveAdvisor {
 	 */
 	requested: { model: Model; thinkingLevel: ThinkingLevel; autoThinking: boolean };
 	/**
-	 * Routes that made a classifier refusal on the content the advisor holds: its route hook passes
-	 * over them until a compaction, a handoff or a new conversation replaces that content.
+	 * Models that made a classifier refusal on the content the advisor holds, by selector
+	 * ({@link formatModelStringWithRouting}): the refusal judges that content for the model, not for one of its
+	 * APIs, so every row of it is passed over until a compaction, a handoff or a new conversation replaces the
+	 * content.
 	 */
 	refusedRoutes: Set<string>;
 	/**
-	 * Routes the advisor's record site walked away from in the batch being retried: its route hook passes
+	 * Routes the advisor's record site walked away from in the batch being retried, by {@link servingRouteKey} (the
+	 * API too, so the same model's row on another API stays open): its route hook passes
 	 * over them until the batch ends (served or failed), so a batch whose routes keep failing ends.
 	 */
 	heldRoutes: Set<string>;
@@ -1305,6 +1309,9 @@ export class SessionAdvisors {
 			config.name,
 			slug,
 			formatModelStringWithRouting(model),
+			// A row of the model on another API is another route: the advisor's history, provider state and cache
+			// follow the API ({@link isSameServingRoute}), so the runtime is rebuilt on it.
+			model.api,
 			thinkingLevel,
 			tools,
 			instructions,
@@ -2076,8 +2083,9 @@ export class SessionAdvisors {
 		for (const advisor of this.#advisors) {
 			// An `auto` advisor on its requested route, and an advisor on a route its chain named `:auto`, follow the
 			// primary's effort; a fallback route a concrete or bare entry named keeps the effort that entry gave it.
-			const onRequestedRoute =
-				formatModelStringWithRouting(advisor.model) === formatModelStringWithRouting(advisor.requested.model);
+			// Routes compare with their API ({@link isSameServingRoute}): the requested model's row on another API is
+			// another route.
+			const onRequestedRoute = isSameServingRoute(advisor.model, advisor.requested.model);
 			const followsPrimary = onRequestedRoute ? advisor.requested.autoThinking : advisor.routeAutoThinking;
 			if (!followsPrimary || advisor.runtime.disposed) continue;
 			const next =
@@ -2127,7 +2135,9 @@ export class SessionAdvisors {
 		const candidates: RouteCandidate[] = [first];
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return candidates;
-		const routes = new Set([formatModelStringWithRouting(requested)]);
+		// A route is the route string with its API ({@link servingRouteKey}): a chain entry that resolves to the
+		// requested model's row on another API is another candidate, not the requested one again.
+		const routes = new Set([servingRouteKey(requested)]);
 		const registry = this.#host.modelRegistry;
 		// The advisor role's chain, then each named model's own chain, as for the session's candidates.
 		const walked: Array<{ selector: string; model: Model }> = [{ selector, model: requested }];
@@ -2139,7 +2149,7 @@ export class SessionAdvisors {
 						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
 						registry.find(entry.provider, entry.id);
 					if (!model) continue;
-					const route = formatModelStringWithRouting(model);
+					const route = servingRouteKey(model);
 					if (routes.has(route)) continue;
 					routes.add(route);
 					// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor; on a
@@ -2164,9 +2174,13 @@ export class SessionAdvisors {
 	 * batch's maintenance gives it a history it reads ({@link #maintainAdvisorContext}).
 	 */
 	#advisorExcludes(advisor: ActiveAdvisor, model: Model): boolean {
-		const route = formatModelStringWithRouting(model);
 		if (advisor.refusalWalk.skips(model)) return true;
-		return advisor.refusedRoutes.has(route) || advisor.heldRoutes.has(route);
+		// A refusal belongs to the model and covers its rows on every API; a route the batch walked away from is one
+		// serving route ({@link servingRouteKey}), so the same model's row on another API is still open.
+		return (
+			advisor.refusedRoutes.has(formatModelStringWithRouting(model)) ||
+			advisor.heldRoutes.has(servingRouteKey(model))
+		);
 	}
 
 	/**
@@ -2204,7 +2218,9 @@ export class SessionAdvisors {
 			batchTokens;
 		const fitting = new Map<string, boolean>();
 		return model => {
-			const route = formatModelStringWithRouting(model);
+			// Keyed by the route with its API: two rows of one selector can have different windows and schema
+			// policies, so each is judged on its own ({@link servingRouteKey}).
+			const route = servingRouteKey(model);
 			let fit = fitting.get(route);
 			if (fit === undefined) {
 				const tokens = compactionContextTokens(
@@ -2299,7 +2315,8 @@ export class SessionAdvisors {
 				? candidate.thinkingLevel
 				: (candidate.thinkingLevel ?? advisor.requested.thinkingLevel);
 			const level = resolveThinkingLevelForModel(model, named) ?? ThinkingLevel.Inherit;
-			if (formatModelStringWithRouting(model) !== formatModelStringWithRouting(request.model)) {
+			// Another route, the requested model's row on another API too ({@link isSameServingRoute}), is installed.
+			if (!isSameServingRoute(model, request.model)) {
 				advisor.routeFromLevel = advisor.thinkingLevel;
 				advisor.thinkingLevel = level;
 				return { model, thinkingLevel: toReasoningEffort(level) };
@@ -2354,7 +2371,9 @@ export class SessionAdvisors {
 		advisor.model = change.to;
 		const toRoute = formatModelStringWithRouting(change.to);
 		this.#host.settings.getStorage()?.recordModelUsage(toRoute);
-		if (toRoute === formatModelStringWithRouting(advisor.requested.model)) {
+		// A run back on the requested route ends the fallback; its row on another API is a route of its own
+		// ({@link isSameServingRoute}), so a move to it is announced like any other fallback.
+		if (isSameServingRoute(change.to, advisor.requested.model)) {
 			advisor.routedFallback = undefined;
 			return;
 		}
@@ -2381,12 +2400,10 @@ export class SessionAdvisors {
 	async #advisorHasUsableRouteNow(advisor: ActiveAdvisor, model: Model, signal?: AbortSignal): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
-		const currentRoute = formatModelStringWithRouting(model);
 		const next = await this.#host.modelRouter().choose({
 			candidates: this.#advisorRouteCandidates(advisor),
 			excludes: candidate =>
-				formatModelStringWithRouting(candidate.model) === currentRoute ||
-				this.#advisorExcludes(advisor, candidate.model),
+				isSameServingRoute(candidate.model, model) || this.#advisorExcludes(advisor, candidate.model),
 			keySessionId: advisor.providerSessionId,
 			signal,
 		});
@@ -2509,8 +2526,6 @@ export class SessionAdvisors {
 		const timedRateLimit = !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
 		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
 
-		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
-
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		// A usage-limit or timed rate-limit error with no sibling credential and no
 		// usable model fallback is not automatically fatal: wait out the block and
@@ -2542,13 +2557,12 @@ export class SessionAdvisors {
 		// until this walk: the route that walk chose has taken the batch, and this one may go back to it once its
 		// cooldown ends (or wait for it), as the session's walk does (`TurnRecovery.#routeAfterFailure`).
 		const currentRoute = formatModelStringWithRouting(currentModel);
-		advisor.heldRoutes.delete(formatModelStringWithRouting(advisor.requested.model));
+		advisor.heldRoutes.delete(servingRouteKey(advisor.requested.model));
 		const router = this.#host.modelRouter();
 		const next = await router.choose({
 			candidates: this.#advisorRouteCandidates(advisor),
 			excludes: candidate =>
-				formatModelStringWithRouting(candidate.model) === currentRoute ||
-				this.#advisorExcludes(advisor, candidate.model),
+				isSameServingRoute(candidate.model, currentModel) || this.#advisorExcludes(advisor, candidate.model),
 			keySessionId: advisor.providerSessionId,
 			signal,
 		});
@@ -2570,11 +2584,21 @@ export class SessionAdvisors {
 			if (refusal && !cyberPolicyRefusal) router.recordFailure(currentModel, failure);
 			return waitOrDecline();
 		}
-		if (!cyberPolicyRefusal) router.recordFailure(currentModel, failure);
+		// What the failure says decides the record's scope (`ModelRouter.recordFailure`): a usage limit the account
+		// spent, an account-policy denial and a classifier refusal of this content hold for every row of the model
+		// (`modelWide`); a failure of the route alone (a provider error, a timed rate limit) cools the serving route
+		// it came from, so the same model on another API, which the walk may have gone to, still serves. The failed
+		// route is recorded whatever the walk chose, as the session's walk records it
+		// (`TurnRecovery.#routeAfterFailure`), down to recording for an answer that names a cooldown to wait out
+		// rather than a route to serve on.
+		const modelWideFailure = usageLimit || accountPolicyDenial || refusal;
+		if (!cyberPolicyRefusal) {
+			router.recordFailure(currentModel, modelWideFailure ? { ...failure, modelWide: true } : failure);
+		}
 		if (next.kind === "model" || next.kind === "wait") {
 			// The batch does not go back to a fallback it walked away from, even once its cooldown ends, so a batch whose
 			// fallbacks keep failing ends; the requested model is held until the next walk (above).
-			advisor.heldRoutes.add(currentRoute);
+			advisor.heldRoutes.add(servingRouteKey(currentModel));
 			advisor.routePassReason = errorMessage;
 			return "switched";
 		}
@@ -2726,10 +2750,9 @@ export class SessionAdvisors {
 		// provider-native compaction: a route that cannot replay one gets the batch on a fresh context at the current
 		// primary cursor (the runtime's re-prime), which every route reads.
 		const routeNow = this.#advisorRouteNow(advisor, fits);
-		let advisorModel =
-			formatModelStringWithRouting(routeNow) === formatModelStringWithRouting(agent.state.model)
-				? agent.state.model
-				: routeNow;
+		// The agent's own object stands for the route only on the same API ({@link isSameServingRoute}): a row of the
+		// route on another API reads another history, so its replay is judged for that row.
+		let advisorModel = isSameServingRoute(routeNow, agent.state.model) ? agent.state.model : routeNow;
 		if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) return true;
 		if (fits(advisorModel)) return false;
 		const compactionMethod = this.#advisorCompactionMethod();

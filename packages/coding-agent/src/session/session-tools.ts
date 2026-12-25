@@ -12,7 +12,6 @@ import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	isRecord,
 	isStringList,
@@ -27,7 +26,7 @@ import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelString } from "../config/model-resolver";
+import { formatModelString, isSameServingRoute } from "../config/model-resolver";
 import {
 	all as allSettings,
 	type AnySetting,
@@ -3227,7 +3226,9 @@ export class SessionTools {
 	/** The model the Model line names while the requests go to `model` ({@link promptModelString}). */
 	#modelLineFor(model: Model | undefined): string | undefined {
 		const kept = this.#keptModelLine;
-		if (kept && modelsAreEqual(model, kept.requests)) return kept.line;
+		// The kept line reuses the prompt cache of the route the requests go to: a row of that model on another API is
+		// another route ({@link isSameServingRoute}), which holds none of it.
+		if (kept && model && isSameServingRoute(model, kept.requests)) return kept.line;
 		return model && formatModelString(model);
 	}
 
@@ -3283,7 +3284,8 @@ export class SessionTools {
 				return;
 			}
 			const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
-			const requestsMoved = !modelsAreEqual(previousModel, currentModel);
+			// A switch to the same model on another API moves the requests too ({@link isSameServingRoute}).
+			const requestsMoved = !previousModel || !currentModel || !isSameServingRoute(previousModel, currentModel);
 			if (requestsMoved) this.#keptModelLine = undefined;
 			// The system prompt selects model-specific policy even when it does not display the model id.
 			const modelChanged = requestsMoved && this.#promptModelKeyFor(currentModel) !== this.#promptModelKey;
