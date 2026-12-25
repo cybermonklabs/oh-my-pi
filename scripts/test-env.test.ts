@@ -340,6 +340,7 @@ describe("test environment", () => {
 	it("removes the machine's names and keeps what a process needs to run", () => {
 		for (const name of [
 			"PI_CONFIG_FILES",
+			"PI_PYTHON_SKIP_CHECK",
 			"OMP_AUTH_BROKER_TOKEN",
 			"CLAUDE_CONFIG_DIR",
 			// Provider credentials now declared in catalog KDL, not literal TS environment reads.
@@ -354,7 +355,14 @@ describe("test environment", () => {
 		]) {
 			expect({ name, removed: isMachineEnvName(name) }).toEqual({ name, removed: true });
 		}
-		for (const name of ["PATH", "HOME", "PI_TEST_RUNTIME", "OMP_TEST_TIMEOUT", "GITHUB_ACTIONS"]) {
+		for (const name of [
+			"PATH",
+			"HOME",
+			"PI_TEST_RUNTIME",
+			"OMP_TEST_TIMEOUT",
+			"GITHUB_ACTIONS",
+			"PI_PYTHON_INTEGRATION",
+		]) {
 			expect({ name, removed: isMachineEnvName(name) }).toEqual({ name, removed: false });
 		}
 	});
