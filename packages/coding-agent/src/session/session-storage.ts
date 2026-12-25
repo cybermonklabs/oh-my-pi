@@ -853,9 +853,16 @@ export interface SessionStorage {
 	/**
 	 * How long, in milliseconds from its first such failure, `SessionManager` keeps sending again the entries of a
 	 * live session whose write failed with a lock wait past its bound ({@link isSessionStoreLockWait}) before it
-	 * reports that failure: the SQL store's lease expiry. Unset: the failure is reported at once.
+	 * reports that failure: the SQL store's lease expiry. Unset: the failure is reported at once. Set together with
+	 * {@link lockWaitSettleMs}.
 	 */
 	readonly lockWaitWindowMs?: number;
+	/**
+	 * How long, in milliseconds, `SessionManager` waits past {@link lockWaitWindowMs} for a send still on its way
+	 * before it reports the failure: the longest a write of this store waits for a lock it does not get (the SQL
+	 * store's fence bound). Set together with {@link lockWaitWindowMs}.
+	 */
+	readonly lockWaitSettleMs?: number;
 	/**
 	 * Resolve once every write this storage queued for `path` has been confirmed
 	 * by, or rejected by, the backing store. In-body backends never queue, so

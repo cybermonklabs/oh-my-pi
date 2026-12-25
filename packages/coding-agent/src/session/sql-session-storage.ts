@@ -3548,6 +3548,15 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		return this.#backend.leaseExpiryMs;
 	}
 
+	/**
+	 * {@link SessionStorage.lockWaitSettleMs}: the fence's lock bound on every adapter, which PostgreSQL's
+	 * `SET LOCAL lock_timeout` sets and MySQL's and MariaDB's retries of a refused `NOWAIT` read run within
+	 * ({@link LEASE_FENCE_LOCK_BOUND_MS}, see {@link #fencedTransaction} and {@link #runFences}).
+	 */
+	get lockWaitSettleMs(): number {
+		return LEASE_FENCE_LOCK_BOUND_MS;
+	}
+
 	get adapter(): SqlSessionStorageAdapter {
 		return this.#backend.adapter;
 	}

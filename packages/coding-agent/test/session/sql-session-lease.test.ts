@@ -1573,7 +1573,28 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 
 		it("fails a write whose fence waits past its bound behind a 3 s lock of its own lease row with the lock timeout, writing nothing, its claim kept and the row still its own", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
+			const attempts: number[] = [];
+			let recording = false;
+			const storage = await db.open({
+				lease: STILL,
+				wrap: client => {
+					const watch = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+						unsafe(query, values) {
+							if (recording && query.includes(db.leaseTable) && /holder = .*NOWAIT/.test(query)) {
+								attempts.push(performance.now());
+							}
+							return executor.unsafe(query, values);
+						},
+					});
+					return {
+						options: client.options,
+						unsafe: (query, values) => client.unsafe(query, values),
+						transaction: callback => client.transaction(transaction => callback(watch(transaction))),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, watch),
+					};
+				},
+			});
 			const file = sessionFile(db);
 			const release = await storage.acquireSessionClaim?.(ID, file);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -1585,6 +1606,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			let elapsedMs = 0;
 			try {
 				const started = performance.now();
+				recording = true;
 				outcome = await Promise.race([
 					storage.writeText(file, transcript(ID, "while the row is locked")).then(
 						() => "written",
@@ -1593,6 +1615,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					Bun.sleep(10_000).then(() => "still waiting"),
 				]);
 				elapsedMs = performance.now() - started;
+				recording = false;
 			} finally {
 				await unlocking;
 			}
@@ -1603,6 +1626,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				atItsBound: elapsedMs >= 1900 && elapsedMs < LOCK_SLACK_MS,
 				lost: storage.sessionClaimLost?.(ID),
 			}).toEqual({ refused: false, lockTimeout: true, atItsBound: true, lost: false });
+			if (adapter === "mysql") {
+				const retryMs = (attempts.at(-1) ?? Number.NaN) - (attempts[0] ?? Number.NaN);
+				expect(attempts.length).toBeGreaterThan(1);
+				expect(retryMs).toBeGreaterThanOrEqual(storage.lockWaitSettleMs - 100);
+				expect(retryMs).toBeLessThan(storage.lockWaitSettleMs + 250);
+			}
 			await storage.drain().catch(() => undefined);
 			expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
 			expect((await db.leases(ID)).map(lease => lease.holder)).toEqual(holders);
@@ -2007,6 +2036,48 @@ describe("SqlSessionStorage start-up on tables another login made", () => {
 				adapter === "postgres" ? 0 : 6,
 			);
 		});
+	}
+});
+
+describe("SqlSessionStorage NOWAIT fence retry budget without a server", () => {
+	for (const [server, version, errno, locking] of [
+		["mysql", "8.4.13", 3572, "FOR SHARE NOWAIT"],
+		["mariadb", "10.11.6-MariaDB", 1205, "LOCK IN SHARE MODE NOWAIT"],
+	] as const) {
+		it(`uses the ${server} fence's executed retry budget as its settle allowance`, async () => {
+			const base = ownerMadeSchemaClient("mysql", []);
+			const attempts: Array<{ at: number; sql: string }> = [];
+			const timeout = Object.assign(new Error("row is locked"), { errno });
+			const watch = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+				unsafe(sql, values) {
+					if (sql === "SELECT VERSION() AS version") return Promise.resolve([{ version }]);
+					if (sql.includes("holder <>") && sql.endsWith("NOWAIT") && values?.includes(ID)) {
+						attempts.push({ at: performance.now(), sql });
+						return Promise.reject(timeout);
+					}
+					return executor.unsafe(sql, values);
+				},
+			});
+			const client: SqlSessionStorageClient = {
+				options: base.options,
+				unsafe: watch(base).unsafe,
+				transaction: callback => base.transaction(transaction => callback(watch(transaction))),
+				...reserveWrapped(base, watch),
+			};
+			const storage = await SqlSessionStorage.create({ client, claims: true });
+			const file = `/sessions/p/2026-12-25T00-00-00-000Z_${ID}.jsonl`;
+			const started = performance.now();
+			const error = await rejection(storage.writeText(file, transcript(ID, "blocked")));
+			const elapsedMs = performance.now() - started;
+			const retryMs = (attempts.at(-1)?.at ?? Number.NaN) - (attempts[0]?.at ?? Number.NaN);
+			expect(error).toBeInstanceOf(SessionLeaseLostError);
+			expect(attempts.length).toBeGreaterThan(1);
+			expect(attempts.every(attempt => attempt.sql.endsWith(locking))).toBe(true);
+			expect(retryMs).toBeGreaterThanOrEqual(storage.lockWaitSettleMs - 100);
+			expect(retryMs).toBeLessThan(storage.lockWaitSettleMs + 250);
+			expect(elapsedMs).toBeLessThan(storage.lockWaitSettleMs + 350);
+			await storage.drain().catch(() => undefined);
+		}, 10_000);
 	}
 });
 

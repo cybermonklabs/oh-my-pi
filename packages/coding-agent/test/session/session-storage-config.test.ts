@@ -593,18 +593,43 @@ describe("resolveSessionStorage", () => {
 		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
 	});
 
-	for (const [label, value] of [
-		["a string", '"30000"'],
-		["zero", "0"],
-		["NaN", "NaN"],
-		["Infinity", "Infinity"],
-		["negative", "-1"],
+	for (const [property, other] of [
+		["lockWaitWindowMs", "lockWaitSettleMs: 2000"],
+		["lockWaitSettleMs", "lockWaitWindowMs: 30000"],
 	] as const) {
-		it(`refuses a storage whose lockWaitWindowMs is ${label}`, async () => {
-			const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "bad-window.mjs");
+		for (const [label, value] of [
+			["a string", '"30000"'],
+			["zero", "0"],
+			["NaN", "NaN"],
+			["Infinity", "Infinity"],
+			["negative", "-1"],
+		] as const) {
+			it(`refuses a storage whose ${property} is ${label}`, async () => {
+				const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "bad-lock-wait.mjs");
+				await Bun.write(
+					modulePath,
+					`export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), { ${property}: ${value}, ${other} });\n`,
+				);
+				const error = await rejection(
+					resolveSessionStorage({
+						settings: Settings.isolated(),
+						env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+					}),
+				);
+				expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+			});
+		}
+	}
+
+	for (const [only, value] of [
+		["lockWaitWindowMs", 30000],
+		["lockWaitSettleMs", 2000],
+	] as const) {
+		it(`refuses a storage that sets ${only} without the other of the pair`, async () => {
+			const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "half-lock-wait.mjs");
 			await Bun.write(
 				modulePath,
-				`export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), { lockWaitWindowMs: ${value} });\n`,
+				`export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), { ${only}: ${value} });\n`,
 			);
 			const error = await rejection(
 				resolveSessionStorage({
@@ -615,19 +640,6 @@ describe("resolveSessionStorage", () => {
 			expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
 		});
 	}
-
-	it("accepts a storage whose lockWaitWindowMs is a positive number", async () => {
-		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "window.mjs");
-		await Bun.write(
-			modulePath,
-			"export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), { lockWaitWindowMs: 30000 });\n",
-		);
-		const storage = await resolveSessionStorage({
-			settings: Settings.isolated(),
-			env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
-		});
-		expect(storage.lockWaitWindowMs).toBe(30000);
-	});
 
 	it("a provider that takes only the required methods' plain options keeps every entry through appends, a title, a whole rewrite, close and reopen", async () => {
 		const dir = makeTempDir("@pi-storage-provider-plain-");
