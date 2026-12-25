@@ -199,8 +199,11 @@ export interface AgentSessionHandle {
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
-	/** Dispose the session and release its resources. */
-	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
+	/**
+	 * Dispose the session and release its resources. When `wait` aborts, the caller has stopped
+	 * waiting and a worker-homed session can release the worker hold for its reply.
+	 */
+	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
 
 /** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */
