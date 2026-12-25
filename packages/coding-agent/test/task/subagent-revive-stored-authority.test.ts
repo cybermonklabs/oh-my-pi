@@ -37,6 +37,7 @@ import {
 	spawnerOptions,
 	userTexts,
 	WAKE_BODY,
+	wakeRelayBody,
 } from "./revive-harness";
 
 /** The id, parent id and prompt id the edited record claims. */
@@ -382,11 +383,13 @@ describe("a cold revive of a record whose stored wake limit was edited to none, 
 	it("wake.maxRuntimeMs: the woken turn ends at the live limit, and omp logs it", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		env.respond = holdWake;
 		const from = frames.length;
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
-		expectEndedAtLimit(await heldTurn(frames, id, from), 2_000);
+		expectEndedAtLimit(await heldTurn(frames, id, from), beforeArm, 2_000, await wakeRelayBody(sends, id));
 		expect(limitLogged(warn, id, 2_000)).toBe(true);
 	}, 30_000);
 });

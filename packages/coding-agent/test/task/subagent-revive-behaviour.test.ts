@@ -75,6 +75,7 @@ import {
 	type ToolResultText,
 	userTexts,
 	WAKE_BODY,
+	wakeRelayBody,
 } from "./revive-harness";
 
 /** The alias a spawn names its role by; `modelRoles.task` maps it. */
@@ -357,15 +358,17 @@ describe("a wake limit of 2000 ms at spawn, the live setting 0 at the revive", (
 	it("wake limit: the cold-revived wake turn ends at the spawn's limit, its frames carrying the spawn's agent source, description and parentToolCallId", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		env.respond = holdWake;
 		const from = frames.length;
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
 		const turn = await heldTurn(frames, id, from);
 		expect(turn.started.agentSource).toBe("bundled");
 		expect(turn.started.description).toBe("wake limit row");
 		expect(turn.started.parentToolCallId).toBe("call-wake-limit");
-		expectEndedAtLimit(turn, 2_000);
+		expectEndedAtLimit(turn, beforeArm, 2_000, await wakeRelayBody(sends, id));
 		expect(limitLogged(warn, id, 2_000)).toBe(true);
 	}, 30_000);
 });
@@ -410,11 +413,13 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 	it("a spawn's own limit: the cold-revived wake turn ends at the limit the spawn was given", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		env.respond = holdWake;
 		const from = frames.length;
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
-		expectEndedAtLimit(await heldTurn(frames, id, from), 3_000);
+		expectEndedAtLimit(await heldTurn(frames, id, from), beforeArm, 3_000, await wakeRelayBody(sends, id));
 		expect(limitLogged(warn, id, 3_000)).toBe(true);
 	}, 30_000);
 });
@@ -775,14 +780,16 @@ describe("a killed subagent revived cold by an IRC send", () => {
 	it("killed agent: an IRC send revives it cold on the spec's model, LSP value and wake limit", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		env.respond = holdWake;
 		const from = frames.length;
 		const first = env.nextRequest();
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
 		expect((await first).model).toBe(SPAWN_MODEL);
 		expect(env.builds.findLast(build => build.options.agentId === id)?.options.enableLsp).toBe(false);
-		expectEndedAtLimit(await heldTurn(frames, id, from), 2_000);
+		expectEndedAtLimit(await heldTurn(frames, id, from), beforeArm, 2_000, await wakeRelayBody(sends, id));
 		expect(limitLogged(warn, id, 2_000)).toBe(true);
 	}, 30_000);
 });
@@ -828,7 +835,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	 * The spawn's runtime limit, which its spec stores and the wake turn after the cold revive ends at. The spawn's own
 	 * run, which builds the session in a fresh worker before its one request, runs under it too: about 1.0-1.6 s on an
 	 * idle machine and over 2 s with the test held to three quarters of one CPU, so 2 s failed under load. It stays
-	 * under the 10 s that {@link expectEndedAtLimit} allows the wake turn.
+	 * under the bound of {@link heldTurn}'s wait for the wake turn's end.
 	 */
 	const spawnLimitMs = 5_000;
 	const agent: AgentDefinition = {
@@ -998,6 +1005,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	}, 120_000);
 
 	afterAll(async () => {
+		vi.restoreAllMocks();
 		await AgentLifecycleManager.global().dispose();
 		setSubagentWorkerPoolForTests(undefined);
 		pool?.dispose();
@@ -1016,8 +1024,10 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	}, 30_000);
 
 	it("worker-homed: after its worker exits, an IRC send revives it cold in a worker on the spawn's model and LSP value, and its wake turn ends at the spawn's limit", async () => {
+		const sends = vi.spyOn(IrcBus.global(), "send");
 		const from = frames.length;
 		const sentAt = requests.length;
+		const beforeArm = performance.now();
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
 		expect(receipt.outcome).toBe("revived");
 		const revived = AgentRegistry.global().get(id)?.session;
@@ -1035,7 +1045,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		expect(turn.started.agentSource).toBe("bundled");
 		expect(turn.started.description).toBe("worker-homed row");
 		expect(turn.started.parentToolCallId).toBe("call-worker-homed");
-		expectEndedAtLimit(turn, spawnLimitMs);
+		expectEndedAtLimit(turn, beforeArm, spawnLimitMs, await wakeRelayBody(sends, id));
 	}, 30_000);
 });
 
@@ -1099,14 +1109,17 @@ describe("omp --restore of a subagent its process left mid-turn", () => {
 		const warn = vi.spyOn(logger, "warn");
 		env.respond = request => (userTexts(request).some(text => text.includes(interrupted)) ? HELD : undefined);
 		const from = frames.length;
+		const beforeArm = performance.now();
 		const outcome = await restoreSession(root, { eventBus: env.eventBus, subagentEventBus: env.subagentEventBus });
 		expect(outcome.subagents).toEqual([id]);
+		const job = jobs?.getJob(id);
 		const turn = await heldTurn(frames, id, from);
 		expect(turn.started.agentSource).toBe("bundled");
 		expect(turn.started.description).toBe("restore row");
 		expect(turn.started.index).toBe(2);
 		expect(turn.started.parentToolCallId).toBe("call-restore");
-		expectEndedAtLimit(turn, 2_000);
+		await job?.promise;
+		expectEndedAtLimit(turn, beforeArm, 2_000, job?.errorText);
 		expect(limitLogged(warn, id, 2_000)).toBe(true);
 	}, 30_000);
 });
