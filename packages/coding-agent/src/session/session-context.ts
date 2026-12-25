@@ -336,6 +336,12 @@ export interface BuildSessionContextOptions {
 	 * a compaction's cut on passes one that throws there ({@link PathFence}).
 	 */
 	fence?: PathFence;
+	/**
+	 * Read only the values the path records (models, thinking level, service tier, TTSR rules, mode) and no message.
+	 * The bounded state of {@link modelContextReducer} keeps every entry these values come from, so this read needs
+	 * no entry from before its cut.
+	 */
+	withoutMessages?: boolean;
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
@@ -583,6 +589,18 @@ export function buildSessionContext(
 		compaction = getReadableCompactionEntry(path, options?.model, options?.allowOpenAiNativeCompactionReplay);
 	}
 	const injectedTtsrRules = Array.from(injectedTtsrRulesSet);
+	if (options?.withoutMessages) {
+		return {
+			messages: [],
+			thinkingLevel,
+			configuredThinkingLevel,
+			serviceTier,
+			models,
+			injectedTtsrRules,
+			mode,
+			modeData,
+		};
+	}
 
 	// Index on the path of the latest `/clear` boundary, or -1 when none. The
 	// collapsed live transcript and the model-context rebuild start emission
@@ -1362,7 +1380,9 @@ export const modelContextReducer: ModelContextReducer = {
 	bound: boundModelContext,
 	read(state, _now, options) {
 		const leaf = state.path.at(-1);
-		if (state.bound !== undefined) checkModelContextBound(state.path, state.bound, options);
+		if (state.bound !== undefined && !options?.withoutMessages) {
+			checkModelContextBound(state.path, state.bound, options);
+		}
 		return buildSessionContext(state.path, leaf?.id ?? null, undefined, options);
 	},
 	validate: (state): state is ModelContextState =>

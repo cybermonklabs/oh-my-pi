@@ -3394,6 +3394,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!isSettingsInitialized()) return;
 		const memoryBefore = await memoryBeforeCwdMove(this.session);
 		await settings.reloadForCwd(cwd);
+		// An extension reducer's declaration can read these settings: admit the session's stored reader states again
+		// under them before the memory rebind below reads any.
+		await this.sessionManager.admitHistory();
 		const warning = await rebindMemoryBackendForCwd(this.session, memoryBefore);
 		if (warning) onWarning(warning);
 	}

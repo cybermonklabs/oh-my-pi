@@ -137,6 +137,73 @@ describe("the model context's bound", () => {
 		expect(path.some(entry => entry.id === second)).toBe(true);
 		expectFencedThenFull(s, first, modelContextReducer, undefined, buildSessionContext([...path], path.at(-1)!.id));
 	});
+
+	it("reads the values a resume restores with no message and no entry from before the cut", () => {
+		const s = SessionManager.inMemory();
+		s.appendModelChange("anthropic/claude-sonnet-4-5");
+		s.appendModelChange("openai/gpt-5.4", "smol");
+		s.appendThinkingLevelChange("high");
+		s.appendServiceTierChange({ openai: "flex" });
+		s.appendTtsrInjection(["early-rule"]);
+		s.appendModeChange("plan");
+		const early = s.appendMessage(user("an early request"));
+		s.appendMessage(assistant("an early answer"));
+		s.appendMessage(user("a middle request"));
+		const first = s.appendCompaction("one", undefined, s.appendMessage(user("kept one")), 10);
+		s.appendMessage(assistant("after the first"));
+		// A later compaction keeps an entry from before the first's cut, which the first record's context needs.
+		s.appendCompaction("two", undefined, early, 10);
+		s.appendMessage(user("next"));
+		onlyThisRecord(s, first);
+		const path = s.getBranch();
+		expect(() => readFromRecord(s, first, modelContextReducer, undefined)).toThrow(SessionHistoryNotLoadedError);
+		const full = buildSessionContext([...path], path.at(-1)!.id);
+		const { messages, ...values } = readFromRecord(s, first, modelContextReducer, { withoutMessages: true });
+		expect(messages).toEqual([]);
+		expect(values).toEqual({
+			thinkingLevel: full.thinkingLevel,
+			configuredThinkingLevel: full.configuredThinkingLevel,
+			serviceTier: full.serviceTier,
+			models: full.models,
+			injectedTtsrRules: full.injectedTtsrRules,
+			mode: full.mode,
+			modeData: full.modeData,
+		});
+		expect(values.models).toEqual({ default: "anthropic/claude-sonnet-4-5", smol: "openai/gpt-5.4" });
+	});
+
+	// The default model a session without an explicit one gets from its newest assistant reply, and the explicit one
+	// no later reply overrides, read from the record as from every entry.
+	it.each([
+		{
+			name: "the newest reply before the cut",
+			explicit: false,
+			replyAfterCut: false,
+			default: "anthropic/anthropic-model",
+		},
+		{ name: "a reply after the cut", explicit: false, replyAfterCut: true, default: "openai/openai-model" },
+		{
+			name: "an explicit default before the cut",
+			explicit: true,
+			replyAfterCut: true,
+			default: "anthropic/claude-sonnet-4-5",
+		},
+	])("reads the default model from $name", ({ explicit, replyAfterCut, default: expected }) => {
+		const s = SessionManager.inMemory();
+		if (explicit) s.appendModelChange("anthropic/claude-sonnet-4-5");
+		s.appendMessage(user("first"));
+		s.appendMessage(assistant("an older reply", "openai"));
+		s.appendMessage(user("second"));
+		s.appendMessage(assistant("the newest reply before the cut", "anthropic"));
+		const first = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 10);
+		if (replyAfterCut) s.appendMessage(assistant("a reply after the cut", "openai"));
+		s.appendMessage(user("next"));
+		onlyThisRecord(s, first);
+		const path = s.getBranch();
+		const full = buildSessionContext([...path], path.at(-1)!.id);
+		expect(full.models.default).toBe(expected);
+		expect(readFromRecord(s, first, modelContextReducer, { withoutMessages: true }).models).toEqual(full.models);
+	});
 });
 
 describe("the usage window's bound", () => {

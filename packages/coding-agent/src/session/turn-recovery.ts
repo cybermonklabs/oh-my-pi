@@ -2930,13 +2930,15 @@ export class TurnRecovery {
 	 * A route appears once (routes compare as strings, `@upstream` included). With model fallback off (or
 	 * disabled for the session), `requested` and its Standard model alone. While the session serves on a
 	 * fallback of `requested`, its requested model, that candidate is a return (`returning`): a walk-only
-	 * cooldown holds it.
+	 * cooldown holds it. `selected`: read as {@link onRequestedModelChanged} leaves the state for a selection of
+	 * `requested` between runs, where no fallback the session served on is its own any more, so nothing is a return.
 	 */
-	routeCandidates(requested: Model): RouteCandidate[] {
+	routeCandidates(requested: Model, options?: { selected?: boolean }): RouteCandidate[] {
 		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.thinkingLevel());
 		const first: RouteCandidate = { model: requested, spelling: requestedSelector, requested: true };
 		const sessionRequested = this.#host.requestedModel();
 		if (
+			options?.selected !== true &&
 			this.#fallbackRouted &&
 			sessionRequested !== undefined &&
 			formatModelStringWithRouting(sessionRequested) === formatModelStringWithRouting(requested)
@@ -3028,9 +3030,10 @@ export class TurnRecovery {
 		// The request walk whose refusal the choice reads: the saga's own for the turn's walk; a side request (a
 		// compaction summary's walk, a handoff) passes its own.
 		refusal: RefusalWalk = this.#refusalWalk,
+		options?: { selected?: boolean },
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
-		const candidates = this.routeCandidates(requested);
+		const candidates = this.routeCandidates(requested, options);
 		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
 		// (not cooling, not held back by the turn) holds it; when none does, each stays a candidate and the run
 		// compacts to fit the route it takes (or stops on the overflow).
@@ -3101,6 +3104,15 @@ export class TurnRecovery {
 					}
 				: undefined,
 		};
+	}
+
+	/**
+	 * {@link routeRequest} for a selection of `requested` between runs, read as the selection will leave the state
+	 * ({@link onRequestedModelChanged}): a check that reads ahead of the selection asks for the route the selection
+	 * will serve.
+	 */
+	selectionRouteRequest(requested: Model): Omit<RouteRequest<RouteCandidate>, "signal"> {
+		return this.routeRequest(requested, undefined, undefined, { selected: true });
 	}
 
 	/**
