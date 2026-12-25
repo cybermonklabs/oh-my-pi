@@ -39,6 +39,12 @@
 //! `--pretty-print`, `--help`, `--version`, `-c`, `-s`, `-i`, `-l`, set flags,
 //! `-o`/`-O`. Invoked as `sh`, the shell starts in posix mode.
 //!
+//! Built with omp-shell's `test-support` feature and run with
+//! `PI_SHELL_WORK=PATH` in its environment, obash counts its engine's work
+//! into the file `PATH` (`omp_shell::sys::work`) for a test in another
+//! process to read, and its shell does not inherit the variable. The shell
+//! runs as without it.
+//!
 //! The entry point is C's `main` (`#![no_main]`): std's runtime setup sets
 //! `SIGPIPE` to ignored before a Rust `main`, while bash keeps the
 //! disposition it was started with (a pipeline stage killed by `SIGPIPE`
@@ -236,6 +242,16 @@ extern "C" fn main(
 /// or test modes this is [`process::main`]; otherwise the test modes run on
 /// the pieces it is made of.
 fn obash() -> i32 {
+	#[cfg(all(unix, feature = "test-support"))]
+	if let Some(path) = std::env::var_os(omp_shell::sys::work::ENV) {
+		// SAFETY: obash has started no thread yet.
+		unsafe { std::env::remove_var(omp_shell::sys::work::ENV) };
+		// Before any thread starts, so that every count reaches the file.
+		if let Err(err) = omp_shell::sys::work::publish(std::path::Path::new(&path)) {
+			eprintln!("obash: {}: {err}", std::path::Path::new(&path).display());
+			return 2;
+		}
+	}
 	#[cfg(feature = "alloc-stats")]
 	let _alloc_stats = alloc_stats::Report::from_env();
 	let (clap_args, argv) = split_args(std::env::args_os().collect());

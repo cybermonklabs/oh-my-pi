@@ -151,6 +151,8 @@ pub fn rewatch(slot: &mut Option<Watch>, fd: RawFd, events: i16, waker: &Waker) 
 /// polls ready but took nothing, where a readiness watch would fire at once.
 #[cfg(target_os = "linux")]
 pub fn wake_after(waker: &Waker, after: Duration) -> io::Result<()> {
+	#[cfg(any(test, feature = "test-support"))]
+	crate::sys::work::timer();
 	POLLER.timer(Instant::now() + after, waker)
 }
 
@@ -281,6 +283,8 @@ impl Poller {
 			let _ = (&*wake).write(&[1]);
 		}
 		let ended = polling.ended;
+		#[cfg(any(test, feature = "test-support"))]
+		crate::sys::work::waited();
 		#[cfg(test)]
 		FORGET_WAITS.set(FORGET_WAITS.get() + 1);
 		while polling.ended == ended {
@@ -415,6 +419,8 @@ fn run(mut wake: PipeReader) {
 		let now = Instant::now();
 		POLLER.timers.lock().retain(|(at, waker)| {
 			if *at <= now {
+				#[cfg(any(test, feature = "test-support"))]
+				crate::sys::work::timer();
 				woken.push(waker.clone());
 				false
 			} else {

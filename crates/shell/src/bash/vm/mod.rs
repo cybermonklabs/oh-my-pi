@@ -2804,6 +2804,8 @@ impl Shell {
 			if cont.is_none() {
 				self.rr = (i + 1) % self.procs.len();
 			}
+			#[cfg(any(test, feature = "test-support"))]
+			crate::sys::work::turned();
 			let slice = left.min(budget.max_ops - ops).max(1);
 			let before = ops;
 			exec::run_slice(&mut self.k, &mut self.procs[i], cx, slice, &mut ops);

@@ -265,6 +265,8 @@ impl BlockingWriter {
 			return Poll::Ready(Err(io::Error::other("the writer thread stopped")));
 		}
 		s.busy = true;
+		#[cfg(any(test, feature = "test-support"))]
+		crate::sys::work::wrote();
 		Poll::Ready(Ok((chunk.len(), mark)))
 	}
 

@@ -48,6 +48,10 @@ pub struct Parker {
 	pids:       Vec<i32>,
 	#[cfg(target_os = "linux")]
 	ready:      Vec<Waker>,
+	/// The last park ran out its timeout with no ring during it (Linux,
+	/// eventfd parks only: a thread park cannot tell its end).
+	#[cfg(any(test, feature = "test-support"))]
+	timed_out:  bool,
 }
 
 /// The waker's side of a [`Parker`].
@@ -144,6 +148,8 @@ impl Parker {
 			pids: Vec::new(),
 			#[cfg(target_os = "linux")]
 			ready: Vec::new(),
+			#[cfg(any(test, feature = "test-support"))]
+			timed_out: false,
 		}
 	}
 
@@ -159,6 +165,11 @@ impl Parker {
 	/// ([`NativeSpawner::poll_orphans`](crate::sys::NativeSpawner::poll_orphans)),
 	/// which wakes this parker when it can go on.
 	pub fn park(&mut self, timeout: Duration) {
+		#[cfg(any(test, feature = "test-support"))]
+		{
+			crate::sys::work::parked();
+			self.timed_out = false;
+		}
 		self.poll_orphans();
 		#[cfg(target_os = "linux")]
 		if let Some(fd) = self.bell.fd() {
@@ -166,6 +177,18 @@ impl Parker {
 			return;
 		}
 		self.bell.park_thread(timeout);
+	}
+
+	/// Whether the last park ran out its timeout with no ring during it.
+	#[cfg(any(test, feature = "test-support"))]
+	pub(crate) const fn timed_out(&self) -> bool {
+		self.timed_out
+	}
+
+	/// Whether the waker was woken after the last park ended.
+	#[cfg(any(test, feature = "test-support"))]
+	pub(crate) fn rung(&self) -> bool {
+		self.bell.state.load(Ordering::Acquire) == NOTIFIED
 	}
 
 	/// `poll` on the eventfd `fd` and the pidfds of the awaited externals;
@@ -192,10 +215,23 @@ impl Parker {
 		let n = poll(&mut self.fds, ms);
 		// A ring after `poll` returned writes the eventfd once more: the next
 		// park returns at once and drains it (spurious, never lost).
+		#[cfg(not(any(test, feature = "test-support")))]
 		bell.state.store(EMPTY, Ordering::Release);
+		// The swap tells whether a ring came during the poll, which a store
+		// would lose.
+		#[cfg(any(test, feature = "test-support"))]
+		let rung = bell.state.swap(EMPTY, Ordering::AcqRel) == NOTIFIED;
 		if n <= 0 {
 			// Timeout, a signal handler ran (EINTR), or an error: the caller
 			// rechecks either way.
+			#[cfg(any(test, feature = "test-support"))]
+			if n == 0 && !rung {
+				// Given no time, the park neither waited nor was woken.
+				if ms == 0 {
+					crate::sys::work::spin();
+				}
+				self.timed_out = true;
+			}
 			return;
 		}
 		if self.fds[0].revents != 0 {

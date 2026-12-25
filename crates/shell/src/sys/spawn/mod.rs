@@ -86,6 +86,9 @@ pub fn has_seccomp_tracking() -> bool {
 use self::unix as imp;
 #[cfg(all(test, unix))]
 pub(crate) use self::unix::Escalation;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub use self::unix::seccomp::timed_waits;
 #[cfg(windows)]
 use self::windows as imp;
 use crate::{
@@ -408,6 +411,8 @@ impl NativeSpawner {
 		measured: bool,
 		changes: Option<SpawnChanges>,
 	) -> Started {
+		#[cfg(any(test, feature = "test-support"))]
+		crate::sys::work::spawned();
 		#[cfg(unix)]
 		{
 			imp::start(&self.shared, spec, measured, changes)

@@ -1310,7 +1310,33 @@ fn park(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, key: WaitKey, at: u64) 
 	if vp.blocked.as_ref().is_none_or(|b| b.key != key) {
 		k.emit(cx, (vp.vpid, vp.mode), vp.runs.front(), EventData::Blocked { key: &key });
 	}
+	#[cfg(any(test, feature = "test-support"))]
+	count_retry(vp, &key);
 	vp.blocked = Some(super::proc::Blocked { key, at });
+}
+
+/// Count a spin of `vp` before it parks on `key`.
+///
+/// Parked on the same key again, with no unpark between, its turn was a
+/// retry that made no progress. The retry before it made none either, and
+/// the drive loop has not parked since: the vproc spins. A wake that came
+/// late for an earlier wait gives a healthy wait one such retry, so only the
+/// second in a row counts. The mark lives in
+/// [`VprocRare`](super::proc::VprocRare), so a vproc that never retries
+/// carries none.
+#[cfg(any(test, feature = "test-support"))]
+fn count_retry(vp: &mut Vproc, key: &WaitKey) {
+	if vp.blocked.as_ref().is_none_or(|b| b.key != *key) {
+		if let Some(rare) = vp.rare.as_deref_mut() {
+			rare.retried = None;
+		}
+		return;
+	}
+	let parks = crate::sys::work::parks();
+	if vp.rare().retried == Some(parks) {
+		crate::sys::work::spin();
+	}
+	vp.rare_mut().retried = Some(parks);
 }
 
 /// Clear the park of `vp` (emitting `Unblocked`). After every op: the
