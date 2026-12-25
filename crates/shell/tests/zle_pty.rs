@@ -493,7 +493,7 @@ mod ctrl_c_and_the_next_editor {
 			}
 			std::thread::sleep(Duration::from_millis(5));
 		}
-		asleep(pty, work)?;
+		asleep(pty, work, true)?;
 		modes(term)
 	}
 
@@ -535,10 +535,12 @@ mod ctrl_c_and_the_next_editor {
 	/// With `work`, obash's engine must then park once more with no turn of
 	/// a vproc since before the first look. An engine woken but not yet run
 	/// turns before it parks again, and gVisor shows it sleeping, with switch
-	/// counts that never move. A turn takes the looks again. A spin ends the
-	/// wait with the counts: a busy loop would never let the engine settle.
-	/// Each look feeds the screen.
-	fn asleep(pty: &mut Pty, work: Option<&work::Reader>) -> io::Result<()> {
+	/// counts that never move. A turn takes the looks again. With
+	/// `reject_spins`, a spin ends the wait with the counts: a busy loop would
+	/// never let the engine settle. Before `^C` the terminal's writer and
+	/// stdout's can each still owe a wake, whose two retries a healthy engine
+	/// counts as a spin. Each look feeds the screen.
+	fn asleep(pty: &mut Pty, work: Option<&work::Reader>, reject_spins: bool) -> io::Result<()> {
 		let pid = pty.pid();
 		let deadline = Instant::now() + TIMEOUT;
 		let start = work.map(work::Reader::read);
@@ -550,7 +552,8 @@ mod ctrl_c_and_the_next_editor {
 		let mut settling: Option<(u64, u64)> = None;
 		loop {
 			let now = work.map(work::Reader::read);
-			if let (Some(start), Some(now)) = (start, now)
+			if reject_spins
+				&& let (Some(start), Some(now)) = (start, now)
 				&& now.spins != start.spins
 			{
 				return Err(io::Error::other(format!(
@@ -709,7 +712,7 @@ mod ctrl_c_and_the_next_editor {
 		let term = terminal_of(pty.pid())?;
 		let reader = work.map(work::Reader::open).transpose()?;
 		fs::write(home.join("arm"), "")?;
-		asleep(pty, reader.as_ref())?;
+		asleep(pty, reader.as_ref(), false)?;
 		let before = observer.settled(TIMEOUT)?;
 		let work_before = reader.as_ref().map(work::Reader::read);
 		pty.write("\x03")?;

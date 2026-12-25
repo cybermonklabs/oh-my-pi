@@ -307,8 +307,7 @@ rust_test(
     deps = _INTEGRATION_DEPS,
 )
 
-# The suite's label and crate name are retained for the dedicated target.
-# Its ctrl_c test needs omp-shell's test-support feature: the library through
+# zle_pty.rs's ctrl_c test needs omp-shell's test-support feature: the library through
 # :shell_test_support, the test crate's own feature for its check that the
 # feature is on, and obash through :obash_test_support (the counts it reads
 # exist only there), which only that test runs, from its own variable. The
