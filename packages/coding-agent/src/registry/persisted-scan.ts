@@ -588,11 +588,13 @@ export async function scanPersistedSubagents(
 	const storage = options.storage ?? defaultSessionStorage();
 	await storage.refresh?.();
 	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
-	let vibeOwnedIds: Promise<Set<string>> | undefined;
+	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined =
+		options.vibeChildIds && Promise.resolve(options.vibeChildIds);
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
-	let rootSessionId: Promise<string | undefined> | undefined;
+	let rootSessionId: Promise<string | undefined> | undefined =
+		options.rootSessionId === undefined ? undefined : Promise.resolve(options.rootSessionId);
 	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
@@ -797,6 +799,7 @@ async function registerPersistedSubagentsFromDir(
 		if (!shouldContinue()) return;
 		const sessionFile = path.join(dir, name);
 		if (await takeLiveJournal(name, sessionFile)) continue;
+		if (!shouldContinue()) return;
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so the Hub can show its read-only
 		// transcript, but it never joins agent-facing rosters and is not revivable.
@@ -855,6 +858,7 @@ async function registerPersistedSubagentsFromDir(
 		noteSuppressedTranscript(fsId, sessionFile, "free");
 		const existingBare = registry.get(fsId);
 		if (existingBare?.sessionFile !== sessionFile && (await vibeOwned()).has(fsId)) continue;
+		if (!shouldContinue()) return;
 		let tombstoned = false;
 		try {
 			await fs.promises.access(getAgentTombstonePath(sessionFile));
@@ -872,6 +876,7 @@ async function registerPersistedSubagentsFromDir(
 		// Both probes yield: re-check before latching an existing ref or
 		// deriving a parked ref from an answer that may have become stale.
 		if (await takeLiveJournal(name, sessionFile)) continue;
+		if (!shouldContinue()) return;
 		const replaceable =
 			existing !== undefined &&
 			existing.kind === "sub" &&
@@ -912,6 +917,7 @@ async function registerPersistedSubagentsFromDir(
 			if (!shouldContinue()) return;
 			// A resume can claim the journal before its session is registered.
 			if (await takeLiveJournal(name, sessionFile)) continue;
+			if (!shouldContinue()) return;
 			// A spawn may claim the id while metadata is read: never replace it.
 			let current = registry.get(id);
 			// A scan or spawn can claim any candidate while metadata is read.
