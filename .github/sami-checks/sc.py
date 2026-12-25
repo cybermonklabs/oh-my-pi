@@ -1972,15 +1972,23 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", *, exit_c
     return outcome
 
 
+def retry_part(t):
+    """The process a retry record's run reran: its report's name less the retry's own suffix (`<unit>.retryN.xml`, as
+    ts.sh names a bun retry; `.retryN.log` for libtest). It is the unit's own for each script that reruns the whole
+    unit, and each part's own in a coding-agent shard, which ts.sh runs as parts of at most 10 files, each a unit of
+    its own with retries numbered from 1, joined by sc.py bun-parts. "" for a record with no report."""
+    return re.sub(r"\.retry[0-9]+(\.xml|\.log)?$", "", t.get("report") or "")
+
+
 def retry_runs(r):
-    """The physical runs of a unit's retries that record_retry read (its records with a `run`), in order: [(run, a record
-    of it)]; each record of one run holds the same `failed`, `skipped`, `skip_cases`, `cases`, `ids`, `unread` and
-    `not_whole`."""
+    """The physical runs of a unit's retries that record_retry read (its records with a `run`), in order: [((process,
+    run), a record of it)], a run told by its process (retry_part) and its number there; each record of one run holds
+    the same `failed`, `skipped`, `skip_cases`, `cases`, `ids`, `unread` and `not_whole`."""
     runs = {}
     for ts in r.get("retries", {}).values():
         for t in ts:
             if "run" in t:
-                runs.setdefault(t["run"], t)
+                runs.setdefault((retry_part(t), t["run"]), t)
     return sorted(runs.items())
 
 
@@ -2026,7 +2034,7 @@ def test_runs(r, f):
     unit = case_counts(dict(r, failures=first))
     own = r.get("retries", {}).get(f, [])
     seq = [(t["outcome"], t) for t in own if "run" not in t]
-    mine = {t["run"]: t for t in own if "run" in t}
+    mine = {(retry_part(t), t["run"]): t for t in own if "run" in t}
 
     named = f in (r.get("ids") or {}) or any(f in (t.get("ids") or {}) for _, t in retry_runs(r))
 
@@ -2048,31 +2056,48 @@ def test_runs(r, f):
                 word = "unclear"
         return word
 
-    needs = [identities(r, unit.get(f, 0))] if f in first else []  # what each failing attempt not yet cleared needs
-    for j, t in retry_runs(r):
-        n = t.get("cases", {}).get(f, unit.get(f, 0))
-        if j in mine:
-            o = mine[j]["outcome"]
-        elif t.get("unread"):
-            continue
-        elif f in t.get("failed", []):
-            o = "fail"
-        elif f in t.get("skipped", []) or f in t.get("skip_cases", []):
-            o = "skip"
-        elif n == 0:
-            continue
-        else:
-            o = "pass" if t["scope"] == "whole-unit" and t["ran"] >= t["of"] and not t.get("not_whole") else "partial"
-        ran = identities(t, n)
-        if o == "fail":
-            if ran and f in t.get("failed", []):  # a run read, that recorded F failing (an unread one records none)
-                needs.append(ran)
-        elif o == "pass":
-            words = {cover(req, ran) for req in needs}
-            o = "partial" if "partial" in words else "unclear" if "unclear" in words else "pass"
-            if o == "pass":
-                needs = []
-        seq.append((o, t))
+    # A run reran one process (retry_part): a shard's part, or the whole unit. Each process's runs judge only the cases
+    # of F it holds: an identity some run of a process recorded is that process's, and one that no run recorded is every
+    # process's to cover. A process's verdict is its last run's, as in a unit of one process; F passes only where every
+    # process that judged it ends on a pass, so the processes that do not end on one are read last.
+    runs = retry_runs(r)
+    process_of = {}
+    for (p, _), t in runs:
+        for i in (t.get("ids") or {}).get(f, []):
+            process_of.setdefault(i, p)
+    first_need = identities(r, unit.get(f, 0)) if f in first else Counter()
+    ends = []
+    for p in dict.fromkeys(p for (p, _), _ in runs):
+        mine_need = Counter({i: k for i, k in first_need.items() if process_of.get(i, p) == p})
+        needs = [mine_need] if mine_need else []  # what each failing attempt not yet cleared needs
+        part = []
+        for j, t in ((j, t) for j, t in runs if j[0] == p):
+            n = t.get("cases", {}).get(f, unit.get(f, 0))
+            if j in mine:
+                o = mine[j]["outcome"]
+            elif t.get("unread"):
+                continue
+            elif f in t.get("failed", []):
+                o = "fail"
+            elif f in t.get("skipped", []) or f in t.get("skip_cases", []):
+                o = "skip"
+            elif n == 0:
+                continue
+            else:
+                o = "pass" if t["scope"] == "whole-unit" and t["ran"] >= t["of"] and not t.get("not_whole") else "partial"
+            ran = identities(t, n)
+            if o == "fail":
+                if ran and f in t.get("failed", []):  # a run read, that recorded F failing (an unread one records none)
+                    needs.append(ran)
+            elif o == "pass":
+                words = {cover(req, ran) for req in needs}
+                o = "partial" if "partial" in words else "unclear" if "unclear" in words else "pass"
+                if o == "pass":
+                    needs = []
+            part.append((o, t))
+        ends.append(part)
+    for part in sorted(ends, key=lambda s: not s or s[-1][0] != "pass"):
+        seq += part
     return seq
 
 
@@ -4977,9 +5002,12 @@ def selftest():
         got_.append((label, last.get("failed"), last.get("skipped")))
     check("record_retry of a case nextest retried itself whose last attempt printed a skip marker: a failure", got_,
           [(lbl, ["omp-builtins::z"], []) for lbl, _, _ in got_])
-    # Reading a retry stays linear in its output: one test printing many distinct skip lines costs in proportion to them
-    # (151b1777 searched a list for each line: 8 times the lines took about 64 times the CPU). The CPU time of the reading
-    # at two sizes is compared, the best of three each, so the box's load does not decide it.
+    # Reading a retry stays linear in its output: one test printing many distinct skip lines costs in proportion to them.
+    # Repeating each sample for at least 0.2 s of process CPU keeps 10 ms clock ticks from dominating
+    # the per-call estimate. Best-of-three samples reduce transient CPU-cost variation.
+    # At 8 times the lines, the 24-times CPU bound leaves room for overhead while rejecting dominant
+    # quadratic work. The list-search control uses 1,000 and 8,000 lines to reduce the share of fixed
+    # and linear overhead that could mask its quadratic work.
     from time import process_time as cpu_clock
 
     def reading_cpu(n_):
@@ -4988,14 +5016,33 @@ def selftest():
         r_ = json.load(open(rj))
         best = None
         for _ in range(3):
-            t0_ = cpu_clock()
-            retry_reading(r_, "k", p_, "101")
-            spent = cpu_clock() - t0_
-            best = spent if best is None else min(best, spent)
+            calls_, t0_ = 0, cpu_clock()
+            while True:
+                retry_reading(r_, "k", p_, "101")
+                calls_ += 1
+                spent = cpu_clock() - t0_
+                if spent >= 0.2:
+                    break
+            best = spent / calls_ if best is None else min(best, spent / calls_)
         return best
-    small_, large_ = reading_cpu(2500), reading_cpu(20000)
-    check("record_retry reads a retry's skip lines in linear time (8 times the lines, under 24 times the CPU)",
-          large_ < 24 * max(small_, 1e-3), True)
+
+    def reads_linearly(small_n, large_n):
+        return reading_cpu(large_n) < 24 * reading_cpu(small_n)
+
+    def list_skip_reading(name, out, rules):
+        lines = []
+        for line_ in out.splitlines():
+            if SKIP_MARKER.search(line_) and line_.strip() not in lines:
+                lines.append(line_.strip())
+        return (lines, None) if lines else None
+    kept_skip_reading = g["skip_reading"]
+    g["skip_reading"] = list_skip_reading
+    try:
+        planted_linear = reads_linearly(1000, 8000)
+    finally:
+        g["skip_reading"] = kept_skip_reading
+    check("record_retry reads a retry's skip lines in linear time (8 times the lines, under 24 times the CPU), and a "
+          "reader that searches a list for each line does not", (reads_linearly(2500, 20000), planted_linear), (True, False))
     # Each retry stands as its unit's first attempt would. One that did not read whole (an exit that is not the runner's:
     # 134 past its footer, 124 from the hang bound; no suite footer) blocks KNOWN as one that left nothing to read does,
     # whatever a later retry reads, and the summary says why (d8ec8107 recorded it `fail` with only a note, so a later
@@ -5588,6 +5635,40 @@ def selftest():
         check(f"ts.sh's retries: {label}",
               (runs_, want_said in ts_out, verdict_, rc_, ts_out[-300:] if runs_ != want_runs else ""),
               (want_runs, True, "**KNOWN**", 0, ""))
+    # A coding-agent shard's parts, joined (sc.py bun-parts): each part a process of its own whose retry runs are
+    # numbered from 1 and whose `cases` count against its own tests. Its runs are read apart (retry_runs) and judge only
+    # its own cases (test_runs): a retry-only failure of one part reads NEW; each flaky failure passed by its own part's
+    # retry reads KNOWN; one test name failing in two parts reads KNOWN only when each part's retry passes it.
+    def part_rec(stem, failed, ids, outcome="pass"):
+        return {"outcome": outcome, "ran": 2, "of": 2, "shape": "the unit again", "scope": "whole-unit", "run": 1,
+                "report": f"ts-small-u_part_{stem}.retry1.xml", "failed": failed, "skipped": [], "cases": {}, "ids": ids}
+
+    pa, pb, pc = "p1.test.ts:10", "p2.test.ts:20", "p2.test.ts:30"
+    ab_tests = [("d::a", 0.1), ("d::x", 0.1), ("d::b", 0.1), ("d::c", 0.1)]
+    s_tests = [("d::s", 0.1), ("d::x", 0.1), ("d::s", 0.1), ("d::y", 0.1)]
+    for label, tests_, failures_, ids_, retries_, flaky_, want_ in (
+            ("a retry-only failure of the later part reads NEW", ab_tests, ["d::a", "d::b"], {"d::a": [pa], "d::b": [pb]},
+             {"d::a": [part_rec("1_2", [], {"d::a": [pa]})],
+              "d::b": [part_rec("2_2", ["d::c"], {"d::b": [pb], "d::c": [pc]})]}, "ab", ("**FAIL**", 1, True)),
+            ("each flaky failure passed by its own part's retry reads KNOWN", ab_tests, ["d::a", "d::b"],
+             {"d::a": [pa], "d::b": [pb]},
+             {"d::a": [part_rec("1_2", [], {"d::a": [pa]})], "d::b": [part_rec("2_2", [], {"d::b": [pb]})]}, "ab",
+             ("**KNOWN**", 0, False)),
+            ("one name failing in two parts, each passed by its own part's retry, reads KNOWN", s_tests, ["d::s", "d::s"],
+             {"d::s": [pa, pb]},
+             {"d::s": [part_rec("1_2", [], {"d::s": [pa]}), part_rec("2_2", [], {"d::s": [pb]})]}, "s",
+             ("**KNOWN**", 0, False)),
+            ("one name failing in two parts, passed by one part's retry only, reads NEW", s_tests, ["d::s", "d::s"],
+             {"d::s": [pa, pb]},
+             {"d::s": [part_rec("1_2", [], {"d::s": [pa]}), part_rec("2_2", ["d::s"], {"d::s": [pb]}, "fail")]}, "s",
+             ("**FAIL**", 1, False))):
+        joined = result("ts-small", ts_key[1], "runner", "FAIL", "1", 1, passed=len(tests_) - len(failures_),
+                        failed=len(failures_), failures=failures_, tests=tests_, retries=retries_) | {"ids": ids_}
+        json.dump(joined, open(paths[ts_key], "w"))
+        open(known_file, "w").write("".join(f"ts-small\trunner\t{ts_key[1]}\td::{n}\tflaky: a race\n" for n in flaky_))
+        rc_, out = summary()
+        verdict_ = next((w for w in ("**KNOWN**", "**FAIL**", "**UNKNOWN**", "**PASS**") if f"| {ts_title} | {w} |" in out), None)
+        check(f"shard parts' retries: {label}", (verdict_, rc_, "`d::c`: **NEW**" in out), want_)
     open(paths[ts_key], "w").write(ts_kept)
     # The other user's pass covers a self-skip only where every attempt of that user passed it (passed_as reads each
     # unit with its retries): a test root passed first and failed in root's retry covers nothing (de020ab5 read root's
