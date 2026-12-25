@@ -7,7 +7,9 @@
  * first window's edge, and must adopt exactly the entries a parse of the whole
  * file finds. A read-back that another writer's full write cut off mid-read
  * (`SessionReadConflictError`, which SQL storage's chunked read raises) reads
- * the file again instead of taking it for another session's.
+ * the file again instead of taking it for another session's. After three such
+ * reads the session keeps its file and reports the refused write: a sibling
+ * built without a whole read would lack what the other writer wrote.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -19,6 +21,7 @@ import {
 	MemorySessionStorage,
 	SessionReadConflictError,
 	type SessionStorage,
+	SessionWriteConflictError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -275,21 +278,45 @@ describe("conflict recovery whose read-back another writer's full write cut off"
 		await ours.close();
 	});
 
-	it("moves to a sibling as contested after three cut-off reads, leaving the file as the other writer wrote it", async () => {
+	it("keeps its id and file after three cut-off reads, reporting the refused write, and the next write takes in the other writer's turn", async () => {
 		using dir = TempDir.createSync("@omp-conflict-reread-");
 		const { file, ours, storage, written } = await contestedSession(dir);
+		const id = ours.getSessionId();
 		const notices: SessionPersistenceNotice[] = [];
 		ours.onPersistenceNotice(notice => notices.push(notice));
-		const { reads } = cutOffReads(storage, Number.POSITIVE_INFINITY);
+		const { reads } = cutOffReads(storage, 3);
 
-		await ours.rewriteEntries();
+		const rewrite = await ours.rewriteEntries().then(
+			() => "resolved",
+			(error: unknown) => (error instanceof SessionWriteConflictError ? "refused" : String(error)),
+		);
+		const held = {
+			rewrite,
+			reads: reads(),
+			unchanged: (await new FileSessionStorage().readText(file)) === written,
+			sessionFile: ours.getSessionFile(),
+		};
+		ours.appendMessage(userTurn("our turn after the cut-off reads"));
 		await ours.flush();
 
 		expect({
+			held,
 			reasons: notices.map(notice => notice.reason),
-			reads: reads(),
-			unchanged: (await new FileSessionStorage().readText(file)) === written,
-		}).toEqual({ reasons: ["contested"], reads: 3, unchanged: true });
+			sessionId: ours.getSessionId(),
+			sessionFile: ours.getSessionFile(),
+			theirTurn: ours
+				.getEntries()
+				.some(
+					entry =>
+						entry.type === "message" && entry.message.role === "user" && entry.message.content === "their turn",
+				),
+		}).toEqual({
+			held: { rewrite: "refused", reads: 3, unchanged: true, sessionFile: file },
+			reasons: [],
+			sessionId: id,
+			sessionFile: file,
+			theirTurn: true,
+		});
 		await ours.close();
 	});
 });
