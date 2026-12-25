@@ -237,6 +237,125 @@ function holdBefore(client: SqlSessionStorageClient, pause: RegExp): GatedClient
 	};
 }
 
+/**
+ * The lock-wait window of the cases that set one on a still lease (see {@link withWindow}): a lease whose expiry
+ * were the window would lapse its claim while the row is locked, and a lapsed claim's writes wait for its heartbeat.
+ */
+const WINDOW_MS = 3000;
+
+/** `storage` with a lock-wait window of {@link WINDOW_MS} instead of its lease expiry. */
+function withWindow(storage: SqlSessionStorage): SqlSessionStorage {
+	Object.defineProperty(storage, "lockWaitWindowMs", { value: WINDOW_MS });
+	return storage;
+}
+
+/** How many times `part` occurs in `text`. */
+function occurrences(text: string, part: string): number {
+	return text.split(part).length - 1;
+}
+
+/** The fence statements of claimed writes that a {@link watchFences} client sees. */
+interface FenceWatch {
+	client: SqlSessionStorageClient;
+	/** When each fence statement was sent, in order. */
+	starts: number[];
+	/** Hold every fence statement from now on before it is sent, until {@link release}. */
+	hold(): void;
+	/** Resolves once a held fence statement waits. */
+	held(): Promise<void>;
+	release(): void;
+	/** Fail the next `times` fence statements with `error` instead of sending them. */
+	failNext(error: Error, times: number): void;
+}
+
+/** `client`, watching the fence statement of each claimed write: its `FOR SHARE` read of the session's lease row. */
+function watchFences(client: SqlSessionStorageClient): FenceWatch {
+	const starts: number[] = [];
+	let gate: PromiseWithResolvers<void> | undefined;
+	let reached = Promise.withResolvers<void>();
+	let failure: { error: Error; left: number } | undefined;
+	const watched = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (/ FOR SHARE\b/.test(query)) {
+				starts.push(performance.now());
+				if (failure) {
+					const { error } = failure;
+					if (--failure.left === 0) failure = undefined;
+					throw error;
+				}
+				const waiting = gate;
+				if (waiting) {
+					reached.resolve();
+					await waiting.promise;
+				}
+			}
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		client: {
+			options: client.options,
+			unsafe: watched(client).unsafe,
+			transaction: callback => client.transaction(transaction => callback(watched(transaction))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, watched),
+		},
+		starts,
+		hold() {
+			gate = Promise.withResolvers<void>();
+			reached = Promise.withResolvers<void>();
+		},
+		held: () => reached.promise,
+		release() {
+			gate?.resolve();
+			gate = undefined;
+		},
+		failNext(error, times) {
+			failure = { error, left: times };
+		},
+	};
+}
+
+/**
+ * The session at {@link sessionFile}, resumed and flushed on a still-lease store with a {@link WINDOW_MS} window
+ * whose fence statements `fences` watches, its persistence errors collected.
+ */
+async function windowRig(db: LeaseDb) {
+	let fences: FenceWatch | undefined;
+	const storage = withWindow(
+		await db.open({
+			lease: STILL,
+			wrap: client => {
+				fences = watchFences(client);
+				return fences.client;
+			},
+		}),
+	);
+	if (!fences) throw new Error("expected a watched client");
+	const file = sessionFile(db);
+	await storage.writeText(file, transcript(ID, "before"));
+	const { manager, notices } = await resume(storage, file);
+	await manager.flush();
+	const errors: Error[] = [];
+	manager.onPersistenceError(error => errors.push(error));
+	return { file, manager, notices, errors, fences };
+}
+
+/**
+ * A new session on a still-lease store with a {@link WINDOW_MS} window, claimed before its first write so that its
+ * lease row exists to lock, its notices and persistence errors collected.
+ */
+async function newSessionRig(db: LeaseDb) {
+	const storage = withWindow(await db.open({ lease: STILL }));
+	const manager = SessionManager.create(db.dir.path(), path.join(db.dir.path(), "sessions"), storage);
+	const notices: SessionPersistenceNotice[] = [];
+	manager.onPersistenceNotice(notice => notices.push(notice));
+	await manager.claimOpenedSession();
+	const errors: Error[] = [];
+	manager.onPersistenceError(error => errors.push(error));
+	return { manager, file: manager.getSessionFile() ?? "", id: manager.getSessionId(), notices, errors };
+}
+
 /** A path's name for a heap count: its two halves, joined only where a path is made, so no frame of a test holds the whole. */
 type PathMarker = readonly [head: string, tag: string];
 
@@ -1536,10 +1655,422 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				outcome: expect.any(Error),
 				errno: true,
 			});
-			// The window is the lease expiry, 3 s from the warning that opens it.
+			// The window is the lease expiry, 3 s from the warning that opens it; a send on its way then settles first,
+			// for at most one fence wait (2 s).
 			expect(settledAt - openedAt).toBeGreaterThanOrEqual(2900);
-			expect(settledAt - openedAt).toBeLessThan(4000);
+			expect(settledAt - openedAt).toBeLessThan(3000 + 2000 + 500);
 		}, 45_000);
+
+		for (const via of ["a waiting flush()", "an atomic append"] as const) {
+			it.skipIf(adapter !== "postgres")(
+				`settles the send on its way when the window passes, so ${via} resolves once the lock goes within that send's fence wait, the entry stored once`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const { file, manager, notices, errors, fences } = await windowRig(db);
+					const warn = spyOn(logger, "warn");
+					const lock = await db.lockLeaseRow(ID);
+					let unlocked: Promise<void> | undefined;
+					const unlock = () => (unlocked ??= lock());
+					let outcome: unknown;
+					try {
+						manager.appendMessage(userTurn("sent once behind the lock"));
+						await until(() => warn.mock.calls.some(([message]) => message === LOCK_WAIT_OPENED), 10_000, {
+							pollMs: 5,
+						});
+						const openedAt = performance.now();
+						fences.hold();
+						const settling = (
+							via === "a waiting flush()"
+								? manager.flush()
+								: manager.appendEntriesAtomically(() =>
+										manager.appendMessage(userTurn("appended in the atomic batch")),
+									)
+						).then(
+							() => "settled",
+							(err: unknown) => err,
+						);
+						await fences.held();
+						// The window passes with that send still on its way; the lock goes within its fence wait.
+						await Bun.sleep(Math.max(0, openedAt + WINDOW_MS + 300 - performance.now()));
+						await unlock();
+						fences.release();
+						outcome = await Promise.race([settling, Bun.sleep(15_000).then(() => "still waiting")]);
+					} finally {
+						fences.release();
+						await unlock();
+						warn.mockRestore();
+					}
+					const content = (await db.row(file))?.content ?? "";
+					expect({
+						outcome,
+						sent: occurrences(content, "sent once behind the lock"),
+						errors,
+						id: manager.getSessionId(),
+						notices,
+					}).toEqual({ outcome: "settled", sent: 1, errors: [], id: ID, notices: [] });
+					await manager.close();
+				},
+				45_000,
+			);
+		}
+
+		it.skipIf(adapter !== "postgres")(
+			"ends the window one fence wait past its expiry when the send on its way has not settled, so an atomic append rejects with the lock error then, and the send lands once the lock goes",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const { file, manager, fences } = await windowRig(db);
+				const warn = spyOn(logger, "warn");
+				const lock = await db.lockLeaseRow(ID);
+				let unlocked: Promise<void> | undefined;
+				const unlock = () => (unlocked ??= lock());
+				let outcome: unknown;
+				let openedAt = Number.NaN;
+				let settledAt = Number.NaN;
+				try {
+					manager.appendMessage(userTurn("sent once behind the lock"));
+					await until(() => warn.mock.calls.some(([message]) => message === LOCK_WAIT_OPENED), 10_000, {
+						pollMs: 5,
+					});
+					openedAt = performance.now();
+					fences.hold();
+					outcome = await Promise.race([
+						manager
+							.appendEntriesAtomically(() => manager.appendMessage(userTurn("appended in the atomic batch")))
+							.then(
+								() => "appended",
+								(err: unknown) => err,
+							),
+						Bun.sleep(15_000).then(() => "still waiting"),
+					]);
+					settledAt = performance.now();
+				} finally {
+					await unlock();
+					fences.release();
+					warn.mockRestore();
+				}
+				await manager.flush();
+				const content = (await db.row(file))?.content ?? "";
+				expect({
+					outcome,
+					errno: LOCK_WAIT_ERRNOS.includes(errnoOf(outcome)),
+					sent: occurrences(content, "sent once behind the lock"),
+					batch: occurrences(content, "appended in the atomic batch"),
+				}).toEqual({ outcome: expect.any(Error), errno: true, sent: 1, batch: 0 });
+				// The window's 3 s, then one fence wait (2 s) for the send on its way.
+				expect(settledAt - openedAt).toBeGreaterThanOrEqual(WINDOW_MS + 2000 - 100);
+				expect(settledAt - openedAt).toBeLessThan(WINDOW_MS + 2000 + 600);
+				await manager.close();
+			},
+			45_000,
+		);
+
+		it.skipIf(adapter !== "postgres")(
+			"stores the pending entries and an atomic batch started in a window that a refused first publish opened, with no frontier to append past, once the lock goes inside the window",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const { manager, file, id, notices, errors } = await newSessionRig(db);
+				expect((await db.leases(id)).length).toBe(1);
+				const warn = spyOn(logger, "warn");
+				const lock = await db.lockLeaseRow(id);
+				let unlocked: Promise<void> | undefined;
+				const unlock = () => (unlocked ??= lock());
+				let outcome: unknown;
+				try {
+					manager.appendMessage(userTurn("pending behind the lock"));
+					manager.appendMessage(createAssistantMessage("pending answer"));
+					await until(() => warn.mock.calls.some(([message]) => message === LOCK_WAIT_OPENED), 10_000, {
+						pollMs: 5,
+					});
+					const appending = manager
+						.appendEntriesAtomically(() => manager.appendMessage(userTurn("appended in the atomic batch")))
+						.then(
+							() => "appended",
+							(err: unknown) => err,
+						);
+					await Bun.sleep(1000);
+					await unlock();
+					outcome = await Promise.race([appending, Bun.sleep(20_000).then(() => "still waiting")]);
+				} finally {
+					await unlock();
+					warn.mockRestore();
+				}
+				const content = (await db.row(file))?.content ?? "";
+				expect({
+					outcome,
+					stored: [
+						occurrences(content, "pending behind the lock"),
+						occurrences(content, "appended in the atomic batch"),
+					],
+					errors,
+					id: manager.getSessionId(),
+					notices,
+				}).toEqual({ outcome: "appended", stored: [1, 1], errors: [], id, notices: [] });
+				await manager.close();
+			},
+			45_000,
+		);
+
+		it.skipIf(adapter !== "postgres")(
+			"keeps one send schedule while an atomic append drives the window and an outside flush() waits on it, and settles both one fence wait past the expiry: the append rejects with the lock error, the flush resolves once the send lands",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const { file, manager, fences } = await windowRig(db);
+				const warn = spyOn(logger, "warn");
+				const lock = await db.lockLeaseRow(ID);
+				let unlocked: Promise<void> | undefined;
+				const unlock = () => (unlocked ??= lock());
+				let appended: unknown;
+				let flushed: unknown;
+				let openedAt = Number.NaN;
+				let appendSettledAt = Number.NaN;
+				let sends: number[] = [];
+				try {
+					manager.appendMessage(userTurn("sent once behind the lock"));
+					await until(() => warn.mock.calls.some(([message]) => message === LOCK_WAIT_OPENED), 10_000, {
+						pollMs: 5,
+					});
+					openedAt = performance.now();
+					const before = fences.starts.length;
+					const appending = manager
+						.appendEntriesAtomically(() => manager.appendMessage(userTurn("appended in the atomic batch")))
+						.then(
+							() => "appended",
+							(err: unknown) => err,
+						)
+						.finally(() => {
+							appendSettledAt = performance.now();
+						});
+					await Bun.sleep(100);
+					const flushing = manager.flush().then(
+						() => "flushed",
+						(err: unknown) => err,
+					);
+					// The window's second send is held, so it is on its way when the window passes.
+					await until(() => fences.starts.length > before, 10_000, { pollMs: 5 });
+					fences.hold();
+					await fences.held();
+					appended = await Promise.race([appending, Bun.sleep(15_000).then(() => "still waiting")]);
+					sends = fences.starts.slice(before).map(start => Math.round(start - openedAt));
+					await unlock();
+					fences.release();
+					flushed = await Promise.race([flushing, Bun.sleep(15_000).then(() => "still waiting")]);
+				} finally {
+					await unlock();
+					fences.release();
+					warn.mockRestore();
+				}
+				const content = (await db.row(file))?.content ?? "";
+				expect({
+					appended: LOCK_WAIT_ERRNOS.includes(errnoOf(appended)),
+					flushed,
+					sends: sends.length,
+					sent: occurrences(content, "sent once behind the lock"),
+				}).toEqual({ appended: true, flushed: "flushed", sends: 2, sent: 1 });
+				// One schedule: the second send waits for the first one's fence (2 s) and the 250 ms pace.
+				expect(sends[1] - sends[0]).toBeGreaterThanOrEqual(2000);
+				expect(appendSettledAt - openedAt).toBeLessThan(WINDOW_MS + 2000 + 600);
+				await manager.close();
+			},
+			45_000,
+		);
+
+		it.skipIf(adapter !== "postgres")(
+			"lands an atomic batch whose own publish meets a 3 s lock of its lease row once, after the lock goes, with the session id kept",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const { file, manager, notices, errors } = await windowRig(db);
+				const warn = spyOn(logger, "warn");
+				const lock = await db.lockLeaseRow(ID);
+				const unlocking = Bun.sleep(3000).then(lock);
+				let outcome: unknown;
+				let joined = false;
+				try {
+					outcome = await Promise.race([
+						manager
+							.appendEntriesAtomically(() => manager.appendMessage(userTurn("appended in the atomic batch")))
+							.then(
+								() => "appended",
+								(err: unknown) => err,
+							),
+						Bun.sleep(20_000).then(() => "still waiting"),
+					]);
+					joined = warn.mock.calls.some(([message]) => message === LOCK_WAIT_OPENED);
+				} finally {
+					await unlocking;
+					warn.mockRestore();
+				}
+				const content = (await db.row(file))?.content ?? "";
+				expect({
+					outcome,
+					joined,
+					batch: occurrences(content, "appended in the atomic batch"),
+					errors,
+					id: manager.getSessionId(),
+					notices,
+				}).toEqual({ outcome: "appended", joined: true, batch: 1, errors: [], id: ID, notices: [] });
+				await manager.close();
+			},
+			45_000,
+		);
+
+		it.skipIf(adapter !== "postgres")(
+			"rejects an atomic batch whose own publish meets a lock that outlasts the window with the lock error, writing nothing and keeping the session id",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const { file, manager } = await windowRig(db);
+				const before = (await db.row(file))?.content;
+				const lock = await db.lockLeaseRow(ID);
+				let outcome: unknown;
+				let content: string | undefined;
+				try {
+					outcome = await Promise.race([
+						manager
+							.appendEntriesAtomically(() => manager.appendMessage(userTurn("appended in the atomic batch")))
+							.then(
+								() => "appended",
+								(err: unknown) => err,
+							),
+						Bun.sleep(20_000).then(() => "still waiting"),
+					]);
+					content = (await db.row(file))?.content;
+				} finally {
+					await lock();
+				}
+				expect({
+					outcome,
+					errno: LOCK_WAIT_ERRNOS.includes(errnoOf(outcome)),
+					unchanged: content === before,
+					kept: manager.getEntries().some(entry => JSON.stringify(entry).includes("appended in the atomic batch")),
+					id: manager.getSessionId(),
+				}).toEqual({ outcome: expect.any(Error), errno: true, unchanged: true, kept: false, id: ID });
+				await manager.close().catch(() => undefined);
+			},
+			45_000,
+		);
+
+		for (const via of ["ensureOnDisk()", "an atomic append"] as const) {
+			it.skipIf(adapter !== "postgres")(
+				`lands the first write ${via} makes of a new session behind a 3 s lock of its lease row once, after the lock goes, with the session id kept`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const { manager, file, id, notices, errors } = await newSessionRig(db);
+					expect((await db.leases(id)).length).toBe(1);
+					manager.appendMessage(userTurn("written by the first write"));
+					const lock = await db.lockLeaseRow(id);
+					const unlocking = Bun.sleep(3000).then(lock);
+					let outcome: unknown;
+					try {
+						outcome = await Promise.race([
+							(via === "ensureOnDisk()"
+								? manager.ensureOnDisk()
+								: manager.appendEntriesAtomically(() =>
+										manager.appendMessage(userTurn("appended in the atomic batch")),
+									)
+							).then(
+								() => "written",
+								(err: unknown) => err,
+							),
+							Bun.sleep(20_000).then(() => "still waiting"),
+						]);
+					} finally {
+						await unlocking;
+					}
+					const content = (await db.row(file))?.content ?? "";
+					expect({
+						outcome,
+						written: occurrences(content, "written by the first write"),
+						errors,
+						id: manager.getSessionId(),
+						notices,
+					}).toEqual({ outcome: "written", written: 1, errors: [], id, notices: [] });
+					await manager.close();
+				},
+				45_000,
+			);
+
+			it.skipIf(adapter !== "postgres")(
+				`rejects the first write ${via} makes of a new session with the lock error behind a lock that outlasts the window, writing nothing and keeping the session id`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const { manager, file, id } = await newSessionRig(db);
+					expect((await db.leases(id)).length).toBe(1);
+					manager.appendMessage(userTurn("written by the first write"));
+					const lock = await db.lockLeaseRow(id);
+					let outcome: unknown;
+					let row: unknown;
+					try {
+						outcome = await Promise.race([
+							(via === "ensureOnDisk()"
+								? manager.ensureOnDisk()
+								: manager.appendEntriesAtomically(() =>
+										manager.appendMessage(userTurn("appended in the atomic batch")),
+									)
+							).then(
+								() => "written",
+								(err: unknown) => err,
+							),
+							Bun.sleep(20_000).then(() => "still waiting"),
+						]);
+						row = await db.row(file);
+					} finally {
+						await lock();
+					}
+					expect({
+						outcome,
+						errno: LOCK_WAIT_ERRNOS.includes(errnoOf(outcome)),
+						row,
+						id: manager.getSessionId(),
+					}).toEqual({ outcome: expect.any(Error), errno: true, row: undefined, id });
+					await manager.close().catch(() => undefined);
+				},
+				45_000,
+			);
+		}
+
+		it.skipIf(adapter !== "postgres")(
+			"ends a window as failed when a send meets an error other than a lock wait, and latches that error as before",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const { manager, errors, fences } = await windowRig(db);
+				const warn = spyOn(logger, "warn");
+				const lock = await db.lockLeaseRow(ID);
+				let flushed: unknown;
+				let ended: unknown;
+				try {
+					manager.appendMessage(userTurn("sent behind the lock"));
+					await until(() => warn.mock.calls.some(([message]) => message === LOCK_WAIT_OPENED), 10_000, {
+						pollMs: 5,
+					});
+					// The store runs an append again on a new connection, at most three more times, when its first round
+					// trip fails before an answer; the fourth failure is the send's.
+					fences.failNext(new Error("refused by the test"), 4);
+					flushed = await Promise.race([
+						manager.flush().then(
+							() => "flushed",
+							(err: unknown) => err,
+						),
+						Bun.sleep(15_000).then(() => "still waiting"),
+					]);
+					ended = warn.mock.calls
+						.filter(([message]) => message === LOCK_WAIT_ENDED)
+						.map(([, context]) => (context as { outcome?: unknown } | undefined)?.outcome);
+				} finally {
+					await lock();
+					warn.mockRestore();
+				}
+				expect({
+					flushed: flushed instanceof Error,
+					errors: errors.map(error => error.message),
+					ended,
+				}).toEqual({
+					flushed: true,
+					errors: ["refused by the test"],
+					ended: ["failed"],
+				});
+				await manager.close().catch(() => undefined);
+			},
+			45_000,
+		);
 
 		it("moves off at once when the stall let another holder take the session, writing its paused entry there", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
