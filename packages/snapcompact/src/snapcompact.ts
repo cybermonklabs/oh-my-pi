@@ -639,7 +639,8 @@ export interface Archive {
 	textTail?: string;
 	/** The same history re-rendered for a reader that excludes assistant
 	 *  reasoning ({@link SerializeOptions.includeThinking} `false`), when this
-	 *  archive carries it. Read through {@link viewWithoutThinking}. */
+	 *  archive carries it. Read through {@link viewWithoutThinking}, for the
+	 *  compaction it was made for ({@link storedVariantFor}). */
 	withoutThinking?: ArchiveView;
 }
 
@@ -647,6 +648,10 @@ export interface Archive {
 export interface ArchiveView {
 	summary: string;
 	archive: Archive;
+	/** Of a stored {@link Archive.withoutThinking}: the id of the compaction
+	 *  entry it was made for, whose summary's own words its `summary` holds.
+	 *  Absent on one stored before this was recorded. */
+	forEntry?: string;
 }
 
 export interface Geometry {
@@ -1810,10 +1815,25 @@ export function getPreservedArchive(preserveData: Record<string, unknown> | unde
 	const slot = preserveData?.[PRESERVE_KEY];
 	const archive = validateArchive(slot);
 	if (!archive || !isRecord(slot) || !isRecord(slot.withoutThinking)) return archive;
-	const { summary, archive: variant } = slot.withoutThinking;
+	const { summary, archive: variant, forEntry } = slot.withoutThinking;
 	if (typeof summary !== "string" || !summary) return archive;
 	const variantArchive = validateArchive(variant);
-	return variantArchive ? { ...archive, withoutThinking: { summary, archive: variantArchive } } : archive;
+	if (!variantArchive) return archive;
+	const view: ArchiveView = { summary, archive: variantArchive };
+	if (typeof forEntry === "string") view.forEntry = forEntry;
+	return { ...archive, withoutThinking: view };
+}
+
+/**
+ * `archive`'s stored no-reasoning variant ({@link Archive.withoutThinking}) for the compaction entry `entryId` holding
+ * it: a variant holds the own words of the summary of the entry it was made for, so another entry that holds the same
+ * archive object reads none and gets its own. A variant that names no entry (stored before that was recorded), and
+ * any variant for a reader that names no entry, is read as stored.
+ */
+export function storedVariantFor(archive: Archive, entryId: string | undefined): ArchiveView | undefined {
+	const variant = archive.withoutThinking;
+	if (!variant) return undefined;
+	return entryId === undefined || variant.forEntry === undefined || variant.forEntry === entryId ? variant : undefined;
 }
 
 /** Drop the persisted frame archive ({@link PRESERVE_KEY}) from `preserveData`,
@@ -2525,9 +2545,10 @@ function sourceForReaderWithoutThinking(archive: Archive): string {
 }
 
 /**
- * What a reader that excludes assistant reasoning reads for a compaction
- * whose summary is `summary` and archive `archive`: the archive's
- * {@link Archive.withoutThinking} variant when it carries one, the original
+ * What a reader that excludes assistant reasoning reads for the compaction
+ * entry `entryId` whose summary is `summary` and archive `archive`: the
+ * archive's {@link Archive.withoutThinking} variant when it carries one made
+ * for that entry ({@link storedVariantFor}), the original
  * when it carries no reasoning ({@link archiveIncludesThinking}), else a
  * fail-closed text-only form.
  * That form keeps no frames (pixels cannot be scrubbed), takes its text edges
@@ -2537,8 +2558,14 @@ function sourceForReaderWithoutThinking(archive: Archive): string {
  * file list. A summary the template did not write keeps its own words
  * ({@link viewSummary}).
  */
-export function viewWithoutThinking(summary: string, archive: Archive, details?: CompactionDetails): ArchiveView {
-	if (archive.withoutThinking) return archive.withoutThinking;
+export function viewWithoutThinking(
+	summary: string,
+	archive: Archive,
+	details?: CompactionDetails,
+	entryId?: string,
+): ArchiveView {
+	const stored = storedVariantFor(archive, entryId);
+	if (stored) return stored;
 	if (!archiveIncludesThinking(summary, archive)) return { summary, archive };
 	const source = sourceForReaderWithoutThinking(archive);
 	const text = textWithoutThinking(source);
