@@ -7,15 +7,18 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { Agent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Context, completeSimple, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { MockHandler, MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { logger } from "@oh-my-pi/pi-utils";
+import * as asyncUtils from "@oh-my-pi/pi-utils";
 import * as classifier from "../src/auto-prewalk/classifier";
 import { Settings } from "../src/config/settings";
 import * as pythonExecutor from "../src/eval/py/executor";
 import * as bashExecutor from "../src/exec/bash-executor";
 import type { CustomTool } from "../src/extensibility/custom-tools/types";
+import { RpcInputDispatcher, type RpcInputFrameDeps } from "../src/modes/rpc/rpc-mode";
+import type { RpcResponse } from "../src/modes/rpc/rpc-types";
 import type { ExtensionAPI } from "../src/extensibility/extensions/types";
 import { resolveLocalRoot } from "../src/internal-urls/local-protocol";
 import { AgentRegistry } from "../src/registry/agent-registry";
@@ -167,7 +170,6 @@ function queueNextTurn(session: AgentSession, content: string): Promise<boolean>
 	);
 }
 
-/** A bash run that printed `output` and exited 0. */
 function bashResult(output: string): bashExecutor.BashResult {
 	return {
 		output,
@@ -181,7 +183,6 @@ function bashResult(output: string): bashExecutor.BashResult {
 	};
 }
 
-/** A python cell that printed `output` and finished. */
 function pythonResult(output: string): pythonExecutor.PythonResult {
 	return { ...bashResult(output), displayOutputs: [], stdinRequested: false };
 }
@@ -1087,6 +1088,15 @@ describe("AgentSession run starts inside a session reset", () => {
 		const setupHold = hold();
 		const hooks = setupHooks(setupHold);
 		const switchHold = hold();
+		const disconnected = Promise.withResolvers<void>();
+		const subscribe = Agent.prototype.subscribe;
+		vi.spyOn(Agent.prototype, "subscribe").mockImplementation(function (this: Agent, listener) {
+			const unsubscribe = subscribe.call(this, listener);
+			return () => {
+				unsubscribe();
+				disconnected.resolve();
+			};
+		});
 		const { session, mock, answered } = await createSession({
 			on: pi => {
 				hooks.on(pi);
@@ -1107,14 +1117,8 @@ describe("AgentSession run starts inside a session reset", () => {
 		await switchHold.reached;
 		// A move that starts once /new is past its entry holds /new's abort before that abort moves the generation.
 		session.holdProjectMoveInput();
-		const aborting = Promise.withResolvers<void>();
-		const abort = session.abort.bind(session);
-		vi.spyOn(session, "abort").mockImplementationOnce(options => {
-			aborting.resolve();
-			return abort(options);
-		});
 		switchHold.open();
-		await aborting.promise;
+		await disconnected.promise;
 		setupHold.open();
 		// A prompt that dispatches answers before the move ends, so the test races the prompt with the model call.
 		await Promise.race([client, answered]);
@@ -1360,6 +1364,15 @@ describe("AgentSession run starts inside a session reset", () => {
 
 	it("drops an IRC message whose wake /new's window refused at its claim during a project move, when /new fails after its reset", async () => {
 		const switchHold = hold();
+		const disconnected = Promise.withResolvers<void>();
+		const subscribe = Agent.prototype.subscribe;
+		vi.spyOn(Agent.prototype, "subscribe").mockImplementation(function (this: Agent, listener) {
+			const unsubscribe = subscribe.call(this, listener);
+			return () => {
+				unsubscribe();
+				disconnected.resolve();
+			};
+		});
 		const { session, mock } = await createSession({ on: pi => pi.on("session_before_switch", switchHold.pass) });
 		const workPoolYield = hold();
 		vi.spyOn(session, "whenWorkPoolYieldSettled").mockImplementationOnce(workPoolYield.pass);
@@ -1371,14 +1384,8 @@ describe("AgentSession run starts inside a session reset", () => {
 		await switchHold.reached;
 		// A move that starts once /new is past its entry holds /new's abort before that abort moves the generation.
 		session.holdProjectMoveInput();
-		const aborting = Promise.withResolvers<void>();
-		const abort = session.abort.bind(session);
-		vi.spyOn(session, "abort").mockImplementationOnce(options => {
-			aborting.resolve();
-			return abort(options);
-		});
 		switchHold.open();
-		await aborting.promise;
+		await disconnected.promise;
 		workPoolYield.open();
 		session.releaseProjectMoveInput();
 		await expect(starting).rejects.toThrow("session file write failed");
@@ -2222,15 +2229,17 @@ describe("AgentSession run starts inside a session reset", () => {
 		const { session, sessionManager } = await createSession({ persisted: true });
 		await session.prompt("earlier task");
 		const output = "BASH_AFTER_CLEAR_RESET";
-		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult(output));
+		const executor = vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult(output));
 		const { clearing, held } = clearHeldAfterReset(session);
 		await held.reached;
 		const command = session.executeBash("echo after the reset");
+		const startedWhileHeld = executor.mock.calls.length;
 		held.open();
 		await clearing;
 		await command;
 		await session.waitForIdle();
 		await sessionManager.flush();
+		expect(startedWhileHeld).toBe(0);
 		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
 		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), output)).toBe(1);
 	});
@@ -2239,15 +2248,17 @@ describe("AgentSession run starts inside a session reset", () => {
 		const { session, sessionManager } = await createSession({ persisted: true });
 		await session.prompt("earlier task");
 		const output = "PYTHON_AFTER_CLEAR_RESET";
-		vi.spyOn(pythonExecutor, "executePython").mockResolvedValue(pythonResult(output));
+		const executor = vi.spyOn(pythonExecutor, "executePython").mockResolvedValue(pythonResult(output));
 		const { clearing, held } = clearHeldAfterReset(session);
 		await held.reached;
 		const cell = session.executePython("print('after the reset')");
+		const startedWhileHeld = executor.mock.calls.length;
 		held.open();
 		await clearing;
 		await cell;
 		await session.waitForIdle();
 		await sessionManager.flush();
+		expect(startedWhileHeld).toBe(0);
 		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
 		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), output)).toBe(1);
 	});
@@ -2408,7 +2419,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		const running = session.prompt("earlier task");
 		try {
 			await modelCall.reached;
-			// The run streams, so the runner queues the result for the next turn boundary.
 			await session.executeBash("echo during the run");
 		} finally {
 			modelCall.open();
@@ -2466,6 +2476,7 @@ describe("AgentSession run starts inside a session reset", () => {
 	it("starts a bash command sent after /new's reset point once /new is done, in the new session, while one it found running stays with the old", async () => {
 		const { session, sessionManager } = await createSession({ persisted: true });
 		await session.prompt("earlier task");
+		const oldFile = sessionManager.getSessionFile();
 		const found = "BASH_FOUND_RUNNING_BY_NEW";
 		const output = "BASH_SENT_AFTER_NEW_RESET";
 		const running = hold();
@@ -2493,6 +2504,8 @@ describe("AgentSession run starts inside a session reset", () => {
 		const rebuilt = await rebuiltFromFile(sessionManager.getSessionFile());
 		expect(messagesWith(session.agent.state.messages, output)).toBe(1);
 		expect([messagesWith(rebuilt, output), messagesWith(rebuilt, found)]).toEqual([1, 0]);
+		const old = await rebuiltFromFile(oldFile);
+		expect([messagesWith(old, found), messagesWith(old, output)]).toEqual([1, 0]);
 	});
 
 	it("starts a python cell sent while /new waits before its reset point once /new is done, in the new session", async () => {
@@ -2573,5 +2586,247 @@ describe("AgentSession run starts inside a session reset", () => {
 		await sessionManager.flush();
 		expect(messagesWith(session.agent.state.messages, marker)).toBe(1);
 		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), marker)).toBe(1);
+	});
+
+	it("cancels waiting bash and Python requests before admission without starting hooks, executors, or recording", async () => {
+		const hooks: string[] = [];
+		const { session, sessionManager } = await createSession({
+			persisted: true,
+			on: pi => {
+				pi.on("user_bash", () => {
+					hooks.push("user_bash");
+					return undefined;
+				});
+				pi.on("user_python", () => {
+					hooks.push("user_python");
+					return undefined;
+				});
+			},
+		});
+		const bash = vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult("unexpected"));
+		const python = vi.spyOn(pythonExecutor, "executePython").mockResolvedValue(pythonResult("unexpected"));
+		const { clearing, held } = clearHeldAfterReset(session);
+		await held.reached;
+		const command = session.executeBash("echo cancelled");
+		const cell = session.executePython("print('cancelled')");
+		const lifecycle = [session.isBashRunning, session.isBashWaiting, session.isEvalRunning, session.isEvalWaiting];
+		session.abortBash();
+		session.abortEval();
+		const cancelCheckpoint = Promise.withResolvers<void>();
+		setImmediate(cancelCheckpoint.resolve);
+		await cancelCheckpoint.promise;
+		const settledWhileHeld = [Bun.peek.status(command), Bun.peek.status(cell)];
+		held.open();
+		const outcomes = await Promise.all([command, cell]);
+		await clearing;
+		await sessionManager.flush();
+		expect(lifecycle).toEqual([false, true, false, true]);
+		expect(settledWhileHeld).toEqual(["fulfilled", "fulfilled"]);
+		expect(outcomes[0]).toMatchObject({
+			exitCode: undefined,
+			cancelled: true,
+			output: "[cancelled]\n",
+			truncated: false,
+			totalLines: 0,
+			totalBytes: 0,
+			outputLines: 0,
+			outputBytes: 0,
+		});
+		expect(outcomes[1]).toMatchObject({
+			exitCode: undefined,
+			cancelled: true,
+			output: "",
+			truncated: false,
+			totalLines: 0,
+			totalBytes: 0,
+			outputLines: 0,
+			outputBytes: 0,
+			displayOutputs: [],
+			stdinRequested: false,
+		});
+		expect(hooks).toEqual([]);
+		expect(bash).not.toHaveBeenCalled();
+		expect(python).not.toHaveBeenCalled();
+		expect(session.agent.state.messages).toEqual([]);
+		expect(await rebuiltFromFile(sessionManager.getSessionFile())).toEqual([]);
+	});
+
+	it("cancels waiting commands at disposal instead of starting them after the reset closes", async () => {
+		const { session } = await createSession();
+		const bash = vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult("unexpected"));
+		const python = vi.spyOn(pythonExecutor, "executePython").mockResolvedValue(pythonResult("unexpected"));
+		const { clearing, held } = clearHeldAfterReset(session);
+		await held.reached;
+		const command = session.executeBash("echo disposed");
+		const cell = session.executePython("print('disposed')");
+		session.beginDispose();
+		const cancelCheckpoint = Promise.withResolvers<void>();
+		setImmediate(cancelCheckpoint.resolve);
+		await cancelCheckpoint.promise;
+		const settledWhileHeld = [Bun.peek.status(command), Bun.peek.status(cell)];
+		held.open();
+		const outcomes = await Promise.all([command, cell]);
+		await clearing;
+		expect(outcomes.map(outcome => outcome.cancelled)).toEqual([true, true]);
+		expect(settledWhileHeld).toEqual(["fulfilled", "fulfilled"]);
+		expect((await session.executeBash("echo after dispose")).cancelled).toBe(true);
+		expect(bash).not.toHaveBeenCalled();
+		expect(python).not.toHaveBeenCalled();
+	});
+
+	it("admits commands without a cycle when session_switch and session_clear hooks await them", async () => {
+		const switchCell = Promise.withResolvers<pythonExecutor.PythonResult>();
+		const clearBash = Promise.withResolvers<bashExecutor.BashResult>();
+		const { session, sessionManager } = await createSession({
+			persisted: true,
+			on: pi => {
+				pi.on("session_switch", async () => {
+					await switchCell.promise;
+				});
+				pi.on("session_clear", async () => {
+					clearBash.resolve(session.executeBash("echo from clear hook"));
+					await clearBash.promise;
+				});
+			},
+		});
+		const executor = vi.spyOn(pythonExecutor, "executePython").mockResolvedValue(pythonResult("SUCCESSOR_CELL"));
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult("CLEAR_HOOK_BASH"));
+		const switching = sessionManagerSwitchHeld();
+		const starting = session.newSession();
+		await switching.reached;
+		const cell = session.executePython("print('successor')");
+		switchCell.resolve(cell);
+		const startsAtReset = executor.mock.calls.length;
+		switching.open();
+		expect(await starting).toBe(true);
+		await cell;
+		expect(startsAtReset).toBe(0);
+		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), "SUCCESSOR_CELL")).toBe(1);
+		expect(await session.resetSessionContext()).toBeDefined();
+		await clearBash.promise;
+		await sessionManager.flush();
+		expect(messagesWith(await rebuiltFromFile(sessionManager.getSessionFile()), "CLEAR_HOOK_BASH")).toBe(1);
+	});
+
+	it("preserves requests accepted for /new before its internal abort begins", async () => {
+		const { session } = await createSession();
+		const bash = vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult("SUCCESSOR_BASH"));
+		const python = vi.spyOn(pythonExecutor, "executePython").mockResolvedValue(pythonResult("SUCCESSOR_PYTHON"));
+		const waiting = Promise.withResolvers<[bashExecutor.BashResult, pythonExecutor.PythonResult]>();
+		let startsBeforeAbort: number[] = [];
+		// The title signal fires after the reset window opens but before outgoing runner cancellation.
+		session.titleGenerationSignal.addEventListener(
+			"abort",
+			() => {
+				const command = session.executeBash("echo successor");
+				const cell = session.executePython("print('successor')");
+				startsBeforeAbort = [bash.mock.calls.length, python.mock.calls.length];
+				waiting.resolve(Promise.all([command, cell]));
+			},
+			{ once: true },
+		);
+		expect(await session.newSession()).toBe(true);
+		const outcomes = await waiting.promise;
+		expect(startsBeforeAbort).toEqual([0, 0]);
+		expect(outcomes.map(outcome => outcome.cancelled)).toEqual([false, false]);
+		expect(messagesWith(session.agent.state.messages, "SUCCESSOR_BASH")).toBe(1);
+		expect(messagesWith(session.agent.state.messages, "SUCCESSOR_PYTHON")).toBe(1);
+	});
+
+	it("RPC abort_bash overtakes a held clear_context and cancels its waiting bash request", async () => {
+		const { session } = await createSession();
+		const executor = vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult("UNEXPECTED_RPC_START"));
+		const reset = hold();
+		vi.spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(reset.pass);
+		const responses: RpcResponse[] = [];
+		const tasks: Promise<void>[] = [];
+		const deps: RpcInputFrameDeps = {
+			handleCommand: async command => {
+				let data: unknown;
+				if (command.type === "clear_context") data = await session.resetSessionContext();
+				else if (command.type === "bash") data = await session.executeBash(command.command);
+				else if (command.type === "abort_bash") session.abortBash();
+				else throw new Error(`Unexpected RPC command ${command.type}`);
+				return { type: "response", id: command.id, command: command.type, success: true, data } as RpcResponse;
+			},
+			output: frame => {
+				responses.push(frame as RpcResponse);
+			},
+			errorResponse: (id, command, error) =>
+				({ type: "response", id, command, success: false, error }) as RpcResponse,
+			pendingExtensionRequests: new Map(),
+			onHostToolResult: () => {},
+			onHostToolUpdate: () => {},
+			onHostUriResult: () => {},
+			trackBackgroundTask: task => {
+				tasks.push(task);
+			},
+		};
+		const dispatcher = new RpcInputDispatcher({ deps });
+		dispatcher.dispatch({ type: "clear_context", id: "clear" });
+		await reset.reached;
+		dispatcher.dispatch({ type: "bash", id: "bash", command: "echo cancelled" });
+		const abort = vi.spyOn(session, "abortBash");
+		dispatcher.dispatch({ type: "abort_bash", id: "cancel" });
+		const cancellationsBeforeClose = abort.mock.calls.length;
+		reset.open();
+		await dispatcher.drain();
+		await Promise.all(tasks);
+		expect(cancellationsBeforeClose).toBe(1);
+		expect(responses.find(response => response.id === "bash")).toMatchObject({
+			success: true,
+			data: { cancelled: true, output: "[cancelled]\n" },
+		});
+		expect(executor).not.toHaveBeenCalled();
+	});
+
+	it("tracks held extension delivery through the idle and normal disposal drains", async () => {
+		const delivery = hold();
+		const { session } = await createSession({
+			on: pi => {
+				pi.on("message_start", async event => {
+					if (JSON.stringify(event.message).includes("HELD_EXTENSION_DELIVERY")) await delivery.pass();
+				});
+			},
+		});
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		const { clearing, held } = clearHeldAfterReset(session);
+		await held.reached;
+		await session.sendCustomMessage(
+			{ customType: "reset-note", content: "HELD_EXTENSION_DELIVERY", display: true },
+			{ deliverAs: "aside" },
+		);
+		held.open();
+		await clearing;
+		await delivery.reached;
+		let idleFinished = false;
+		const idle = session.waitForIdle().then(() => {
+			idleFinished = true;
+		});
+		const reachedDrain = Promise.withResolvers<void>();
+		const withTimeout = asyncUtils.withTimeout;
+		let drain: Promise<unknown> | undefined;
+		vi.spyOn(asyncUtils, "withTimeout").mockImplementation((promise, ms, timeout, signal) => {
+			if (timeout === "Timed out waiting for the active agent run to settle during dispose") {
+				drain = promise;
+				reachedDrain.resolve();
+			}
+			return withTimeout(promise, ms, timeout, signal);
+		});
+		const seal = vi.spyOn(session.sessionManager, "seal");
+		const disposing = session.dispose();
+		await reachedDrain.promise;
+		const nextTurn = Promise.withResolvers<void>();
+		setImmediate(nextTurn.resolve);
+		await nextTurn.promise;
+		const drainBeforeRelease = drain && Bun.peek.status(drain);
+		const sealedBeforeRelease = seal.mock.calls.length;
+		const idleBeforeRelease = idleFinished;
+		delivery.open();
+		await Promise.all([idle, disposing]);
+		expect(drainBeforeRelease).toBe("pending");
+		expect(sealedBeforeRelease).toBe(0);
+		expect(seal.mock.calls.length).toBeGreaterThan(0);
+		expect(idleBeforeRelease).toBe(false);
 	});
 });

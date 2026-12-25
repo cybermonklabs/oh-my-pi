@@ -1106,7 +1106,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				),
 			paint: () => {
 				if (this.focusedAgentId !== undefined) return;
-				this.#presenter.presentMessage({
+				this.presentMessage({
 					role: "custom",
 					customType: row.customType,
 					content: row.content,
@@ -4340,11 +4340,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(): void {
+		this.#rebuildChatFromMessages();
+	}
+
+	#rebuildChatFromMessages(resetLive?: Set<TranscriptBlock>): void {
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
 		const transcript = this.shell.transcript;
-		const live = new Set<TranscriptBlock>();
+		const live = resetLive ?? new Set<TranscriptBlock>();
 		const livePendingTools = new Map<string, PendingTool>();
 		if (this.viewSession?.isStreaming) {
 			if (this.streaming) live.add(this.streaming.block);
@@ -4358,7 +4362,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			tool.seal();
 		}
 		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			collapseCompactedHistory: resetLive !== undefined || cfgDisplayCollapseCompacted.get(settings),
 			includeLiveTranscript: true,
 		});
 		const preservedLiveToolCallIds = new Set<string>();
@@ -7426,14 +7430,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#sessionInfoOverlayHandle?.close();
 	}
 
-	resetTranscript(): void {
-		this.#uiHelpers.discardParkedView();
-		this.transcriptBlocks = new WeakMap();
-		this.#frame.welcomeBlock = undefined;
-		this.#headerBlocks = [];
-		this.shell.transcript.clear();
-		this.#frame.showWelcome();
-		this.#syncHeaderExtras();
+	replaceResetDisplay(options?: { sessionReplaced?: boolean }): void {
+		this.#presenter.withResetExecRuns(live => {
+			this.clearTransientSessionUi(options);
+			this.#rebuildChatFromMessages(live);
+		});
 		this.#commandController.clearCommandReport();
 	}
 

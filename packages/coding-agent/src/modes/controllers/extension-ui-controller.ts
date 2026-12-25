@@ -450,10 +450,7 @@ export class ExtensionUiController {
 				await options?.setup?.(sessionManager);
 				this.ctx.statusLine.refresh();
 				this.ctx.statusLine.resetActiveTime();
-				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
-				this.ctx.resetTranscript();
-				// Records `/new`'s reset window held were painted as it closed, before this clear: draw them again.
-				if (this.ctx.transcriptMessages().length > 0) this.ctx.rebuildChatFromMessages();
+				this.ctx.replaceResetDisplay({ sessionReplaced: true });
 				await this.ctx.reloadTodos();
 				return { cancelled: false };
 			},

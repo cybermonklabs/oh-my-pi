@@ -63,18 +63,34 @@ describe("fleet rows across /clear", () => {
 		expect(row).toBeGreaterThan(boundary);
 	});
 
-	it("are drawn once saved, and drawn again after /reset clears the transcript", async () => {
+	it("are drawn once saved, and drawn again after /clear replaces the transcript", async () => {
 		const live = {
 			activeToolExecutionUpdates: () => [],
 			prompt: vi.fn(async () => {}),
 		} as unknown as AgentSessionHandle;
 		vi.spyOn(AgentLifecycleManager.global(), "ensureLive").mockResolvedValue(live);
-		// `/reset` parks in its memory reset: after its reset point and before its boundary write.
 		const reached = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		vi.spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(async () => {
 			reached.resolve();
 			await release.promise;
+		});
+		const savedAtPaint: boolean[] = [];
+		const present = fixture.mode.presentMessage.bind(fixture.mode);
+		vi.spyOn(fixture.mode, "presentMessage").mockImplementation((message, options) => {
+			if (message.role === "custom" && message.customType === FLEET_SENT_MESSAGE_TYPE) {
+				savedAtPaint.push(
+					fixture.session.sessionManager
+						.getEntries()
+						.some(
+							entry =>
+								entry.type === "custom_message" &&
+								entry.customType === FLEET_SENT_MESSAGE_TYPE &&
+								JSON.stringify(entry).includes("tighten the radius"),
+						),
+				);
+			}
+			return present(message, options);
 		});
 		const resetting = fixture.mode.handleResetContextCommand();
 		await reached.promise;
@@ -89,5 +105,6 @@ describe("fleet rows across /clear", () => {
 		await fixture.session.waitForIdle();
 		expect(drawnWhileHeld).not.toContain("tighten the radius");
 		expect(transcriptText(fixture.mode.shell)).toContain("tighten the radius");
+		expect(savedAtPaint).toEqual([true, true]);
 	});
 });

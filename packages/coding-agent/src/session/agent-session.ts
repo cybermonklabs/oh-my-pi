@@ -2962,6 +2962,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			extensionRunner: () => this.#extensionRunner,
 			isStreaming: () => this.isStreaming,
+			admitCommand: signal => this.#admitUserCommand(signal),
+			commandPresentationScope: () => this.#commandPresentationScope(),
 			recordIdle: record => this.recordIdle(record),
 		};
 		this.#bash = new BashRunner(bashHost);
@@ -2973,6 +2975,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			evalToolSession: config.evalToolSession,
 			extensionRunner: () => this.#extensionRunner,
 			isStreaming: () => this.isStreaming,
+			admitCommand: signal => this.#admitUserCommand(signal),
+			commandPresentationScope: () => this.#commandPresentationScope(),
 			appendSessionMessage: message =>
 				this.recordIdle({
 					make: () => this.agent.appendMessage(message),
@@ -5652,6 +5656,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#emit(event);
 		const extensionEmit = this.#emitExtensionEvent(event);
 		if (options.detachExtensions) {
+			this.#inFlightEventHandlers.add(extensionEmit);
+			void extensionEmit.finally(() => this.#inFlightEventHandlers.delete(extensionEmit)).catch(() => {});
 			void extensionEmit.catch(error => {
 				logger.warn("Detached session event extension emit failed", {
 					type: event.type,
@@ -8530,6 +8536,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				this.#settleResetStash();
 			} finally {
+				// A lifecycle hook can await a command, so admission cannot wait for the hook itself.
 				closed?.resolve();
 			}
 		});
@@ -9043,6 +9050,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.hasBackgroundCompletions = undefined;
 		this.agent.hasQueuedAsides = undefined;
 		this.#advisors.stopRuntime();
+		this.#bash.beginDispose();
 		this.#eval.beginDispose();
 	}
 
@@ -9492,7 +9500,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * Returns `undefined` without mutating anything while a response is
 	 * streaming or a foreground bash/python execution is in flight. A command
-	 * sent while it runs starts once it is done, in the cleared conversation.
+	 * sent while its reset window is open starts after the boundary commits, before lifecycle hooks finish.
 	 */
 	async resetSessionContext(): Promise<ResetSessionContextResult | undefined> {
 		const queued = this.#enterSessionTransition(() => this.resetSessionContext());
@@ -9581,11 +9589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.resetSessionState();
 		await this.#memory.resetContextForNewTranscript();
 
-		// Record a durable boundary on the persisted branch. The collapsed live
-		// transcript and the model-context rebuild start emission after the latest
-		// boundary, so a rebuild across a `/clear` (theme change, focus attach,
-		// on-disk record and the plain `transcript:true` export path keep the full
-		// pre-reset history.
+		// The boundary limits reset-time replay without discarding full-history exports.
 		this.sessionManager.appendResetBoundary();
 		resetWindow.close();
 
@@ -15653,6 +15657,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
 	}): Promise<void> {
+		await this.#abortOperation(options);
+	}
+
+	async #abortOperation(options?: Parameters<AgentSession["abort"]>[0], activeOnly = false): Promise<void> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const userInterrupt = isInterruptReason(options?.reason);
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
@@ -15704,8 +15712,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} else {
 				manualCompactionCleanup = this.#maintenance.abortCompaction(options?.reason);
 			}
-			this.abortBash();
-			this.abortEval();
+			this.#bash.abort({ activeOnly });
+			this.#eval.abort({ activeOnly });
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
 			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
@@ -15875,7 +15883,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Clears all messages and starts a new session.
 	 * Listeners are preserved and will continue receiving events.
 	 * @param options - Optional initial messages and parent session path
-	 * @returns true if completed, false if cancelled by hook
+	 * @returns true if completed, false if cancelled by a hook or stopped by disposal
 	 * @throws SessionIdError when `options.sessionId` is not a lowercase UUID or another session carries it; the
 	 *   current session stays.
 	 */
@@ -15905,7 +15913,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		using resetWindow = this.#openResetWindow();
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
-		await this.abort();
+		await this.#abortOperation(undefined, true);
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
@@ -17469,9 +17477,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Bash Execution
 	// =========================================================================
 
+	#admitUserCommand(signal: AbortSignal): Promise<boolean> | undefined {
+		const blocked = this.#projectMoveInput ?? this.#resetWindowClosed;
+		if (!blocked && !this.#isDisposed && !signal.aborted) return;
+		return this.#waitForUserCommand(signal);
+	}
+
+	async #waitForUserCommand(signal: AbortSignal): Promise<boolean> {
+		const cancelled = Promise.withResolvers<void>();
+		const onAbort = () => cancelled.resolve();
+		signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			while (!signal.aborted && !this.#isDisposed) {
+				const blocked = this.#projectMoveInput ?? this.#resetWindowClosed;
+				if (!blocked) return true;
+				await Promise.race([blocked.promise, cancelled.promise]);
+			}
+			return false;
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
+
+	#commandPresentationScope(): () => boolean {
+		const stamp = this.#resetPointStamp;
+		return () => stamp === this.#resetPointStamp;
+	}
+
 	/**
 	 * Execute a bash command and retain the session/branch that owned its start. A command sent during a project move
-	 * or while `/clear` or `/new` resets the session starts once that is done ({@link #resetWindowClosed}).
+	 * or an open reset window starts when admission reopens, before lifecycle hooks finish.
 	 * @param command The bash command to execute
 	 * @param onChunk Optional streaming callback for output
 	 * @param options.excludeFromContext If true, command output won't be sent to LLM (!! prefix)
@@ -17479,8 +17514,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options.onRecorded Receives the `bashExecution` message the run is recorded as, once it is persisted or queued; a throw is logged
 	 */
 	executeBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {
-		const blocked = this.#projectMoveInput ?? this.#resetWindowClosed;
-		if (blocked) return blocked.promise.then(() => this.executeBash(command, onChunk, options));
 		return this.#bash.executeBash(command, onChunk, options);
 	}
 
@@ -17499,6 +17532,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#bash.isRunning;
 	}
 
+	/** Admission waits stay outside isBashRunning so reset and project-move drains cannot wait on themselves. */
+	get isBashWaiting(): boolean {
+		return this.#bash.isWaiting;
+	}
+
 	/** Whether there are pending bash messages waiting to be flushed */
 	get hasPendingBashMessages(): boolean {
 		return this.#bash.hasPendingMessages;
@@ -17510,8 +17548,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Execute Python code in the shared kernel.
-	 * Uses the same kernel session as eval's Python backend, allowing collaborative editing. Code sent during a project
-	 * move or while `/clear` or `/new` resets the session starts once that is done ({@link #resetWindowClosed}).
+	 * Uses the same kernel session as eval's Python backend, allowing collaborative editing. A command sent during a
+	 * project move or reset window starts when admission reopens, before lifecycle hooks finish.
 	 * @param code The Python code to execute
 	 * @param onChunk Optional streaming callback for output
 	 * @param options.excludeFromContext If true, execution won't be sent to LLM ($$ prefix)
@@ -17522,8 +17560,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onChunk?: (chunk: string) => void,
 		options?: PythonExecuteOptions,
 	): Promise<PythonResult> {
-		const blocked = this.#projectMoveInput ?? this.#resetWindowClosed;
-		if (blocked) return blocked.promise.then(() => this.executePython(code, onChunk, options));
 		return this.#eval.executePython(code, onChunk, options);
 	}
 
@@ -17556,6 +17592,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether a Python execution is currently running */
 	get isEvalRunning(): boolean {
 		return this.#eval.isRunning;
+	}
+
+	/** Admission waits stay outside isEvalRunning so reset and project-move drains cannot wait on themselves. */
+	get isEvalWaiting(): boolean {
+		return this.#eval.isWaiting;
 	}
 
 	/** Whether there are pending Python messages waiting to be flushed */
