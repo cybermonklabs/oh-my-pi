@@ -249,7 +249,8 @@ describe("the branch caches of a compacted session resumed from its file", () =>
 		expect(archiveScans).not.toHaveBeenCalled();
 
 		// A patch gives the summary's own compaction an archive in place. The branch view keeps its identity; the body
-		// revision changes, so the next request looks again and finds it.
+		// revision changes, so the next request reads the compaction its link names again, without a branch search, and
+		// finds the archive.
 		const text = `¶think: ${REASONING}\n¶ai: ${ARCHIVE_TEXT}`;
 		const archive: snapcompact.Archive = {
 			frames: [],
@@ -268,7 +269,7 @@ describe("the branch caches of a compacted session resumed from its file", () =>
 		expect(manager.getBranchView()).toBe(branch);
 		const third = await request();
 		// The archive was found and read: Claude gets its text without reasoning in place of the plain summary.
-		expect(lookups).toHaveBeenCalledTimes(2);
+		expect(lookups).toHaveBeenCalledTimes(1);
 		expect(archiveScans).toHaveBeenCalled();
 		expect(third).toContain(ARCHIVE_TEXT);
 		expect(third).toContain(EXTENSION_FACT);
@@ -352,7 +353,7 @@ describe("the branch caches of a compacted session resumed from its file", () =>
 		expect(after).not.toContain(REASONING);
 	});
 
-	it("looks a summary's archive up again after a patch replaces it, not after a patch to another field", async () => {
+	it("reads a summary's archive again after a patch replaces it, with no branch search, and not after another field changes", async () => {
 		const { manager, compaction } = await resumedCompacted(EXTENSION_SUMMARY);
 		const { session } = startSession(manager, gpt);
 		const messages = session.messages;
@@ -370,7 +371,8 @@ describe("the branch caches of a compacted session resumed from its file", () =>
 		expect(lookups).toHaveBeenCalledTimes(1);
 
 		await manager.patchEntries([{ entryId: compaction, entry: { preserveData: textArchive(REPLACEMENT_TEXT) } }]);
+		// The link names the compaction: its replaced archive is read without a branch search.
 		expect(await request()).toContain(REPLACEMENT_TEXT);
-		expect(lookups).toHaveBeenCalledTimes(2);
+		expect(lookups).toHaveBeenCalledTimes(1);
 	});
 });

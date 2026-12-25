@@ -798,6 +798,23 @@ describe("ExtensionRunner", () => {
 			expect(isPerCallContextMessage(copied)).toBe(false);
 		});
 
+		// A rebuilt compaction summary knows the compaction it was made from beside it, not on it, so a handler's
+		// structured copy of it, which keeps none of the message's own tags, still compares equal.
+		it("keeps a handler's structured copy of a rebuilt compaction summary in the cached prefix", async () => {
+			const { runner } = await setup({
+				"context-structured-copy.ts": ext(`pi.on("context", event => ({
+					messages: event.messages.map(message => structuredClone(message)),
+				}));`),
+			});
+			const keptId = sessionManager.appendMessage({ role: "user", content: "kept turn", timestamp: 1 });
+			sessionManager.appendCompaction("Earlier work.", undefined, keptId, 100);
+			const history = sessionManager.buildSessionContext().messages;
+			expect(history.map(message => message.role)).toEqual(["compactionSummary", "user"]);
+
+			const projected = await runner.emitContext(history);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+		});
+
 		it("preserves a Map in tool result details for a context handler", async () => {
 			const { runner } = await setup({
 				"context-details-map.ts": ext(`pi.on("context", event => ({

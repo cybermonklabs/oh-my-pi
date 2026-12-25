@@ -9,7 +9,8 @@ import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { compactionArchiveKey } from "@oh-my-pi/pi-coding-agent/session/archive-key";
+import { compactionArchiveKey } from "@oh-my-pi/pi-coding-agent/session/compaction-summary-entry";
+import { cfgCompactionV2RetainedMessageBudget } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -589,9 +590,10 @@ describe("snapcompact archive read by another model", () => {
 	function localCounts(sessionManager: SessionManager) {
 		const messages = sessionManager.buildSessionContext().messages;
 		const agent = new Agent({ initialState: { model: gpt, systemPrompt: [], tools: [], messages } });
+		const settings = Settings.isolated({ "compaction.enabled": false });
 		const host = {
 			agent,
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings,
 			model: () => gpt,
 			messages: () => agent.state.messages,
 			nonMessageTokenSource: () => ({}),
@@ -610,6 +612,7 @@ describe("snapcompact archive read by another model", () => {
 		const summaryOf = (list: readonly AgentMessage[]) => list.find(message => message.role === "compactionSummary");
 		return {
 			messages,
+			settings,
 			maintenance,
 			/** The summary a request to `model` swaps in. */
 			sent: async (model: Model) => summaryOf(await maintenance.messagesForModel(messages, model)),
@@ -691,6 +694,25 @@ describe("snapcompact archive read by another model", () => {
 		expect(patched).toHaveBeenCalled();
 		// The local count reads no re-render of the variant before: the summary as built, the stored variant unswapped.
 		expect(counts.counted(reshapedClaude)).toBe(original);
+	});
+
+	it("no longer counts locally the retained prompts of a re-shaped summary a configured budget change leaves no room for", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const RETAINED = "keep the deploy paused until the audit ends";
+		sessionManager.appendMessage({ role: "user", content: `Earlier prompt: ${RETAINED}.`, timestamp: Date.now() });
+		await seedArchive(sessionManager, EXTENSION_SUMMARY);
+		const counts = localCounts(sessionManager);
+		// Claude stores its variant; the Claude that reads another shape re-renders it, which its local count reads.
+		await counts.sent(claude);
+		const shaped = await counts.sent(reshapedClaude);
+		expect(JSON.stringify(shaped)).toContain(RETAINED);
+		expect(counts.counted(reshapedClaude)).toBe(shaped);
+
+		// The setting changes, no entry does: the local count reads the re-shaped summary without the prompt.
+		cfgCompactionV2RetainedMessageBudget.set(counts.settings, 0);
+		const counted = JSON.stringify(counts.counted(reshapedClaude));
+		expect(counted).toContain(EXTENSION_FACT);
+		expect(counted).not.toContain(RETAINED);
 	});
 
 	it("no longer counts locally a re-render of the variant another patch replaced", async () => {
@@ -879,61 +901,54 @@ describe("snapcompact archive read by another model", () => {
 		expect(compactionArchiveKey(compaction)).toBe(readable);
 	});
 
-	// The next commit's cases, which fail until a summary is linked to its own compaction entry (compaction-summary
-	// link): a summary keeps the blocks of the archive it was built with, which readers that take it as built still
-	// get after a patch replaces that archive; and a summary is matched to its compaction by text and time, which two
+	// A summary is built with the blocks of its archive; readers that take it as built must not keep an archive a
+	// patch replaced since. And a summary is matched to its own compaction, not to one with its text and time, which two
 	// compactions written in the same millisecond share.
-	it.failing(
-		"gives GPT and DeepSeek the archive a patch puts in place of the one their summary was built with",
-		async () => {
-			const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
-			const compaction = latestCompaction(sessionManager);
-			// An archive that reads as text whole: DeepSeek takes it as the summary carries it.
-			const REPLACED = "replacement archive: deployment window moved";
-			const text = `¶user: when is the deployment window?\n¶ai: ${REPLACED}`;
-			const replacement: snapcompact.Archive = {
-				frames: [],
-				totalChars: text.length,
-				truncatedChars: 0,
-				text,
-				textHead: text,
-			};
-			await sessionManager.patchEntries([
-				{ entryId: compaction.id, entry: { preserveData: { [snapcompact.PRESERVE_KEY]: replacement } } },
-			]);
-			for (const model of [gpt, deepseek]) {
-				const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, model));
-				expectText(sent.text, [EXTENSION_FACT, REPLACED], ["reply 0:"]);
-				expect(sent.images).toEqual([]);
-			}
-		},
-	);
+	it("gives GPT and DeepSeek the archive a patch puts in place of the one their summary was built with", async () => {
+		const { session, sessionManager } = await setup(gpt, EXTENSION_SUMMARY);
+		const compaction = latestCompaction(sessionManager);
+		// An archive that reads as text whole: DeepSeek takes it as the summary carries it.
+		const REPLACED = "replacement archive: deployment window moved";
+		const text = `¶user: when is the deployment window?\n¶ai: ${REPLACED}`;
+		const replacement: snapcompact.Archive = {
+			frames: [],
+			totalChars: text.length,
+			truncatedChars: 0,
+			text,
+			textHead: text,
+		};
+		await sessionManager.patchEntries([
+			{ entryId: compaction.id, entry: { preserveData: { [snapcompact.PRESERVE_KEY]: replacement } } },
+		]);
+		for (const model of [gpt, deepseek]) {
+			const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, model));
+			expectText(sent.text, [EXTENSION_FACT, REPLACED], ["reply 0:"]);
+			expect(sent.images).toEqual([]);
+		}
+	});
 
-	it.failing(
-		"gives a summary its own compaction's archive only, not an older one's with the same text and time",
-		async () => {
-			setSystemTime(new Date("2026-12-25T00:00:00.000Z"));
-			try {
-				const sessionManager = SessionManager.inMemory();
-				await seedArchive(sessionManager, EXTENSION_SUMMARY);
-				const keptId = sessionManager.appendMessage({
-					role: "user",
-					content: "Later turn.",
-					timestamp: Date.now(),
-				});
-				sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
-				const [older, newer] = sessionManager.getBranch().filter(entry => entry.type === "compaction");
-				expect(newer!.timestamp).toBe(older!.timestamp);
-				const { session } = startSession(sessionManager, gpt);
+	it("gives a summary its own compaction's archive only, not an older one's with the same text and time", async () => {
+		setSystemTime(new Date("2026-12-25T00:00:00.000Z"));
+		try {
+			const sessionManager = SessionManager.inMemory();
+			await seedArchive(sessionManager, EXTENSION_SUMMARY);
+			const keptId = sessionManager.appendMessage({
+				role: "user",
+				content: "Later turn.",
+				timestamp: Date.now(),
+			});
+			sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
+			const [older, newer] = sessionManager.getBranch().filter(entry => entry.type === "compaction");
+			expect(newer!.timestamp).toBe(older!.timestamp);
+			const { session } = startSession(sessionManager, gpt);
 
-				const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-				expect(sent.text).toContain(EXTENSION_FACT);
-				expect(sent.images).toEqual([]);
-			} finally {
-				setSystemTime();
-			}
-		},
-	);
+			const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+			expect(sent.text).toContain(EXTENSION_FACT);
+			expect(sent.images).toEqual([]);
+		} finally {
+			setSystemTime();
+		}
+	});
 
 	it("keeps reasoning from an alias that newly points at Claude after a side request warmed it under GPT", async () => {
 		const reader = await setup(gpt);

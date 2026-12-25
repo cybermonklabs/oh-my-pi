@@ -48,6 +48,12 @@ import {
 	withoutLeftOutTurns,
 } from "./messages";
 import { type ColdLiveVoiceScope, coldLiveVoiceScopeMark, coldRolloverRequestMark } from "./cold-message";
+import {
+	compactionArchiveKey,
+	copyCompactionSummaryEntry,
+	type Journal,
+	setCompactionSummaryEntry,
+} from "./compaction-summary-entry";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
@@ -295,6 +301,12 @@ export function getLatestCompactionEntry(entries: readonly SessionEntry[]): Comp
 
 export interface BuildSessionContextOptions {
 	/**
+	 * The journal the entries belong to (`SessionManager.getJournal`). Each compaction summary the build makes is linked
+	 * to its compaction in that journal, for the reader of the compaction's snapcompact archive; unset, a summary is
+	 * linked to none.
+	 */
+	journal?: Journal;
+	/**
 	 * Build the display transcript instead of the LLM context. By default this
 	 * preserves every path entry with compactions inline; set
 	 * `collapseCompactedHistory` for the live TUI surface to render only the
@@ -366,7 +378,7 @@ export interface StrippedToolCallsMarker {
  * If leafId is provided, walks from that entry to root.
  * Handles compaction and branch summaries along the path.
  */
-function snapcompactHistoryBlocksForContext(
+export function snapcompactHistoryBlocksForContext(
 	archive: snapcompact.Archive | undefined,
 	options: BuildSessionContextOptions | undefined,
 ) {
@@ -422,6 +434,55 @@ function retainedUserTextBlock(
 	}
 	if (kept.length === 0) return undefined;
 	return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+}
+
+/**
+ * The retained-prompt block a context build puts beside `compaction`'s snapcompact archive on `path`, as
+ * {@link buildSessionContext} computes it: the user prompts after the latest reset boundary and before the
+ * compaction's kept region, under its saved and the configured budget; none when the compaction holds no archive, the
+ * build attaches none, or `path` does not hold the compaction.
+ */
+export function compactionRetainedPrompts(
+	path: readonly SessionEntry[],
+	compaction: CompactionEntry,
+	options?: BuildSessionContextOptions,
+): TextContent[] | undefined {
+	if (!snapcompactHistoryBlocksForContext(snapcompact.getPreservedArchive(compaction.preserveData), options)) {
+		return undefined;
+	}
+	const compactionIdx = path.findIndex(entry => entry.type === "compaction" && entry.id === compaction.id);
+	if (compactionIdx < 0) return undefined;
+	const resetBoundaryIdx = path.reduce((latest, entry, i) => (entry.type === "reset_boundary" ? i : latest), -1);
+	const firstKeptIdx = path.findIndex(
+		(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
+	);
+	const block = retainedPromptsBlock(
+		path,
+		compaction,
+		resetBoundaryIdx,
+		firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
+		options,
+	);
+	return block && [block];
+}
+
+/** The retained-prompt block beside `compaction`'s archive: the user prompts of `path` after `resetBoundaryIdx` and
+ *  before `end`, under the compaction's saved and the configured budget. */
+function retainedPromptsBlock(
+	path: readonly SessionEntry[],
+	compaction: CompactionEntry,
+	resetBoundaryIdx: number,
+	end: number,
+	options: BuildSessionContextOptions | undefined,
+): TextContent | undefined {
+	const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
+	const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
+	return retainedUserTextBlock(
+		path,
+		resetBoundaryIdx + 1,
+		end,
+		savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget),
+	);
 }
 
 /**
@@ -765,6 +826,7 @@ export function buildSessionContext(
 		const previous = messages.at(-1);
 		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
 			const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+			copyCompactionSummaryEntry(carrier, previous);
 			if (leftOutTurns.length > 0) {
 				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
 			}
@@ -949,15 +1011,14 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
-		const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
-		const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
 		const retainedPrompts =
 			snapcompactArchive && snapcompactBlocks
-				? retainedUserTextBlock(
+				? retainedPromptsBlock(
 						path,
-						resetBoundaryIdx + 1,
+						compaction,
+						resetBoundaryIdx,
 						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
-						savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget),
+						options,
 					)
 				: undefined;
 		const compactionSummaryMsg = createCompactionSummaryMessage(
@@ -975,6 +1036,17 @@ export function buildSessionContext(
 				historyRewriteAt,
 			},
 		);
+		// The archive's reader finds this compaction, in this journal, through the message or a copy that keeps its
+		// blocks, and tells from the archive its blocks were built from whether a patch has changed that archive since:
+		// its key read as the reader reads it, frames resolved in the same store.
+		if (options?.journal !== undefined) {
+			const resolve = options.resolveFrameData;
+			setCompactionSummaryEntry(compactionSummaryMsg, {
+				journal: options.journal,
+				entryId: compaction.id,
+				archive: compactionArchiveKey(compaction, resolve && (data => resolve(data) !== undefined)) ?? null,
+			});
+		}
 		// A live-ended notice paired with a kept prompt belongs to the tail,
 		// not to the summarized prefix. Rebuild the converter state at the cut
 		// so that the kept answer (including signed thinking) replays unchanged.
@@ -1233,6 +1305,7 @@ export function buildSessionContext(
 			const previous = messages[i - 1];
 			if (previous) {
 				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+				copyCompactionSummaryEntry(carrier, previous);
 				// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
 				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
 				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);

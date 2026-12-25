@@ -1476,5 +1476,72 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.close();
 			await parentManager.close();
 		}, 60_000);
+
+		it("names the journal a subagent transcript goes on in after following its parent's sibling as a copy of the one it left", async () => {
+			// If this regresses, the transcript that follows its parent's copy keeps the journal it left: a compaction
+			// summary held from before the follow reads the copy's archive as its own, and the live summaries do not
+			// follow the copy (SessionMaintenance.followJournalCopy).
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const parentBase = await db.open({ lease: HEARTBEAT });
+			const parentId = Bun.randomUUIDv7();
+			const parent = fileOf(db, parentId);
+			await parentBase.writeText(parent, transcript(parentId, "the parent"));
+			const child = await writeSubagentTranscript(parentBase, parent, "Worker");
+			await parentBase.drain();
+			// The parent's move to a sibling copies its subagent transcripts there; that copy waits for the gate.
+			const copyGate = Promise.withResolvers<void>();
+			let copyAsked = false;
+			const holdCopyRead = async (readPath: string): Promise<void> => {
+				if (path.resolve(readPath) !== path.resolve(child)) return;
+				copyAsked = true;
+				await copyGate.promise;
+			};
+			const parentStore = new Proxy(parentBase, {
+				get(t, property) {
+					const value: unknown = Reflect.get(t, property, t);
+					if (typeof value !== "function") return value;
+					if (property === "readText") {
+						return async (readPath: string, ...rest: unknown[]) => {
+							await holdCopyRead(readPath);
+							return value.call(t, readPath, ...rest);
+						};
+					}
+					if (property === "readChunks") {
+						return async function* (readPath: string, ...rest: unknown[]): AsyncGenerator<Uint8Array> {
+							await holdCopyRead(readPath);
+							yield* value.call(t, readPath, ...rest) as AsyncIterable<Uint8Array>;
+						};
+					}
+					return value.bind(t);
+				},
+			}) as SqlSessionStorage;
+			const parentManager = await SessionManager.open(parent, path.dirname(parent), parentStore, {
+				suppressBreadcrumb: true,
+			});
+			const parentNotices: SessionPersistenceNotice[] = [];
+			parentManager.onPersistenceNotice(notice => parentNotices.push(notice));
+			await parentManager.claimOpenedSession();
+			// Another holder takes the parent's lease: the parent moves to a sibling, whose copy of the transcript waits.
+			await db.sql(`UPDATE ${db.leaseTable} SET holder = 'another-holder' WHERE session_id = @1`, [parentId]);
+			await until(() => parentNotices.length > 0 && copyAsked, 10_000);
+
+			const store = await db.open({ lease: STILL });
+			const manager = SessionManager.create(db.dir.path(), path.join(db.dir.path(), "elsewhere"), store);
+			// The transcript's claim is the parent's lease, which the other holder has: the adoption is refused, and its
+			// follow waits for the copy in the parent's sibling.
+			await manager.setSessionFile(child, { claim: { waitMs: 0 } });
+			const adopted = manager.getJournal();
+			copyGate.resolve();
+			// flush() waits for the follow.
+			await manager.flush();
+
+			expect(manager.getSessionFile()).not.toBe(child);
+			expect(manager.getJournal()).not.toBe(adopted);
+			// The refused transcript moves off its file, then follows into the parent's sibling: each goes on in a copy of the
+			// journal before it.
+			expect(manager.getJournal().copiedFrom?.copiedFrom).toBe(adopted);
+			await manager.close();
+			await parentManager.close();
+		}, 60_000);
 	});
 }

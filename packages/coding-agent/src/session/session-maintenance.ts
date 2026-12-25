@@ -106,7 +106,6 @@ import { isCompleteReadResult } from "../tools/read-supersede";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
-import { compactionArchiveKey, type FrameResolves, isStoredVariant, storedVariantKey } from "./archive-key";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import { findCompactMode } from "./compact-modes";
 import {
@@ -117,6 +116,18 @@ import {
 	resolveMethodSettings,
 	resolveSpeculationMethod,
 } from "./compaction-methods";
+import {
+	type CompactionSummaryLink,
+	compactionArchiveKey,
+	compactionSummaryEntry,
+	copyCompactionSummaryEntry,
+	type FrameResolves,
+	isStoredVariant,
+	type Journal,
+	journalCopiedFrom,
+	setCompactionSummaryEntry,
+	storedVariantKey,
+} from "./compaction-summary-entry";
 import type { EntryPatch } from "./entry-patches";
 import {
 	assistantTurnDelivered,
@@ -142,12 +153,14 @@ import {
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
 	buildSessionContext,
+	compactionRetainedPrompts,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
 	isTranscriptEntry,
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
+	snapcompactHistoryBlocksForContext,
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
@@ -844,11 +857,23 @@ function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 	return message.method === undefined || message.method === "snapcompact";
 }
 
+/** Whether two retained-prompt blocks hold the same prompts. */
+function sameRetainedPrompts(
+	a: CompactionSummaryMessage["retainedPrompts"],
+	b: CompactionSummaryMessage["retainedPrompts"],
+): boolean {
+	return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
 /** The no-reasoning variant stored beside `entry`'s archive (`withoutThinking`), as its slot holds it. */
 function storedVariant(entry: CompactionEntry): unknown {
 	const slot = entry.preserveData?.[snapcompact.PRESERVE_KEY];
 	return isRecord(slot) ? slot.withoutThinking : undefined;
 }
+
+/** How many more times a reader's copy of a summary is made while each one finds its archive changed under the render
+ *  (`#readerSummary`); past that the summary reads as one no archive backs. */
+const SUMMARY_REREADS = 4;
 
 /**
  * Tokens an imaged snapcompact archive in `shape` bills outside its frames: its
@@ -941,36 +966,71 @@ export class SessionMaintenance {
 		Map<string, { shown: snapcompact.Archive | undefined; view: Promise<snapcompact.ArchiveView | null> }>
 	>();
 	/** Settled re-shaped views by reader ({@link #shapedViewKey}), then by the archive each re-shapes
-	 *  ({@link compactionArchiveKey}), with the variant stored beside it then and the summary message local counts read
-	 *  for it ({@link #messagesAsRead}). */
+	 *  ({@link compactionArchiveKey}), with the variant stored beside it then, which local counts read
+	 *  ({@link #messagesAsRead}). */
 	readonly #settledShapedViews = new Map<
 		string,
-		WeakMap<
-			object,
-			{ view: snapcompact.ArchiveView; variant: object | undefined; message?: CompactionSummaryMessage }
-		>
+		WeakMap<object, { view: snapcompact.ArchiveView; variant: object | undefined }>
 	>();
 	/** The compaction entry behind each archive summary message, once found, with the archive it held
 	 *  ({@link compactionArchiveKey}) and the body revision it was last known to hold it at. */
 	readonly #summaryEntries = new WeakMap<
 		CompactionSummaryMessage,
-		{ entry: CompactionEntry; archive: object; revision: number }
+		{ link: CompactionSummaryLink; entry: CompactionEntry; archive: object; revision: number }
 	>();
 	/**
-	 * The entry list, and the entries' body revision, on which no archive backed each summary message, so lookups on
-	 * them are not repeated, and whether its compaction was on the list holding none (`removed`: a patch removed it).
-	 * The branch view keeps its identity across a patch, so the revision is what tells that a patch may have given a
-	 * compaction an archive in place.
+	 * The link, entry list and body revision on which no archive backed each summary message, so lookups on them are not
+	 * repeated. The branch view keeps its identity across a patch, so the revision is what tells that a patch may have
+	 * given a compaction an archive in place. The list is held weakly: the manager owns the branch it reads, and a
+	 * summary kept alive after the branch is left (the {@link #summaryScans} record of the array a reset empties in
+	 * place holds it) must not keep that branch alive.
 	 */
 	readonly #archivelessSummaries = new WeakMap<
 		CompactionSummaryMessage,
-		{ entries: readonly SessionEntry[]; revision: number; removed: boolean }
+		{ link: CompactionSummaryLink; entries: WeakRef<readonly SessionEntry[]>; revision: number }
+	>();
+	/** The compaction each linked summary names, found on an entry list ({@link #linkedCompaction}), whatever archive it
+	 *  holds; the list is held weakly. */
+	readonly #linkedCompactions = new WeakMap<
+		CompactionSummaryMessage,
+		{ link: CompactionSummaryLink; entries: WeakRef<readonly SessionEntry[]>; entry: CompactionEntry }
+	>();
+	/** Each linked summary as it reads now ({@link #currentOriginal}): itself, or a copy with the blocks of the archive a
+	 *  patch put in place of the one it was built with, or none; with the branch view (held weakly), body revision,
+	 *  prompt revision and configured retained-prompt budget that answer holds at, and that archive. */
+	readonly #currentOriginals = new WeakMap<
+		CompactionSummaryMessage,
+		{
+			link: CompactionSummaryLink;
+			branch: WeakRef<readonly SessionEntry[]>;
+			revision: number;
+			promptRevision: number;
+			budget: number | undefined;
+			archive: object | null;
+			message: CompactionSummaryMessage;
+		}
 	>();
 	/** Whether each legendless archive summary message may replay reasoning ({@link #mayReplayThinking}), and the
 	 *  archive that was decided for. */
 	readonly #replaysThinking = new WeakMap<CompactionSummaryMessage, { archive: object; replays: boolean }>();
 	/** Reader copies whose frames are not the original's: a text view, or frames re-shaped for one reader. */
 	readonly #redrawnCopies = new WeakSet<AgentMessage>();
+	/** Summaries rebuilt with the archive a patch put in place of the one they were built with ({@link #rebuiltSummary}):
+	 *  each reads as its original does now, after another patch too. */
+	readonly #rebuiltCopies = new WeakSet<AgentMessage>();
+	/** The prompts a build retains beside each compaction's archive ({@link #retainedPromptsOf}), with the branch view
+	 *  (held weakly), prompt revision, archive, saved budget and configured budget they hold at. */
+	readonly #retainedPrompts = new WeakMap<
+		CompactionEntry,
+		{
+			branch: WeakRef<readonly SessionEntry[]>;
+			promptRevision: number;
+			archive: object | undefined;
+			savedBudget: unknown;
+			budget: number | undefined;
+			prompts: CompactionSummaryMessage["retainedPrompts"];
+		}
+	>();
 	/** Reader copies of archive summary messages keyed by the original message, then by {@link ArchiveReader.key},
 	 *  so repeated swaps keep one identity. */
 	readonly #readerSummaries = new WeakMap<
@@ -979,13 +1039,22 @@ export class SessionMaintenance {
 	>();
 	/** The original summary message behind each reader copy, restored for readers that read the original. */
 	readonly #originalSummaries = new WeakMap<AgentMessage, CompactionSummaryMessage>();
-	/** How far each live message list was scanned for summaries to swap, for which kind of reader, at which body
-	 *  revision, and the summaries that prefix held: a patch since can add, remove or replace their archives, so a scan
-	 *  at another revision visits them again. */
+	/** The journal the live summaries were last moved to ({@link followJournalCopy}). */
+	#followedJournal: Journal | undefined;
+	/** The agent's message array once they were: one installed since (`replaceMessages` installs a new array; an
+	 *  append grows the same one) can hold summaries a context built before the follow linked to the old journal.
+	 *  Held weakly, so history a compaction replaced is not kept alive by this mark. */
+	#followedMessages: WeakRef<readonly AgentMessage[]> | undefined;
+	/** The copy each summary gave way to when the conversation followed a copy of its journal ({@link #copiedSummary}). */
+	readonly #copiedSummaries = new WeakMap<AgentMessage, CompactionSummaryMessage>();
+	/** How far each live message list was scanned for summaries to swap, for which kind of reader, in which journal, at
+	 *  which body revision, and the summaries that prefix held: a patch since can add, remove or replace their archives,
+	 *  so a scan at another revision visits them again. */
 	readonly #summaryScans = new WeakMap<
 		readonly AgentMessage[],
 		{
 			key: string;
+			journal: Journal;
 			length: number;
 			first: AgentMessage | undefined;
 			bodyRevision: number;
@@ -1040,12 +1109,14 @@ export class SessionMaintenance {
 		return this.#host.agent.tokenizer;
 	}
 
-	/** Frame budget, blob resolution and reading model that rebuild a branch's context as the live session sends it. */
+	/** Frame budget, blob resolution, reading model and journal that rebuild a branch's context as the live session
+	 *  sends it. */
 	get #contextBuildOptions(): BuildSessionContextOptions {
 		return {
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model),
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
 			model: this.#model,
+			journal: this.#host.sessionManager.getJournal(),
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 		};
 	}
@@ -1158,7 +1229,8 @@ export class SessionMaintenance {
 	 * also drop empty error turns the live agent still holds.
 	 */
 	#commitPrune(result: PruneResult, advisorRebaseReason: string): void {
-		this.#host.sessionManager.notifyBodyMutated();
+		// A prune blanks tool output only: the text users wrote and every archive stay as they are.
+		this.#host.sessionManager.notifyBodyMutated("toolOutput");
 		this.#host.sessionManager.appendCustomEntry(TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData(result.pruned));
 		// Live copies (for example after deobfuscation) share persistence keys, not necessarily object identities.
 		const replacements = new Map<string, ToolResultMessage>();
@@ -3433,7 +3505,7 @@ export class SessionMaintenance {
 		const reader = archiveReader(model);
 		if (!reader.withoutFrames) return undefined;
 		const live = this.#host.messages();
-		const scan = this.#priorScan(live, this.#summaryScanKey(model, reader));
+		const scan = this.#priorScan(live, this.#summaryScanKey(model, reader), this.#host.sessionManager.getJournal());
 		const unscanned = this.#unscannedMessages(live, scan, this.#host.sessionManager.bodyRevision);
 		const read = this.#messagesAsRead(unscanned, this.#host.sessionManager.getBranchView(), model);
 		if (read === unscanned) return undefined;
@@ -4283,6 +4355,7 @@ export class SessionMaintenance {
 				if (message && message.role !== "assistant" && !isReplyLeftOut(message)) {
 					const marked: AgentMessage & ReplyLeftOutCarrier = { ...message };
 					markReplyLeftOut(marked);
+					copyCompactionSummaryEntry(marked, message);
 					this.#host.agent.replaceMessages(messages.with(index, marked));
 				}
 			}
@@ -5983,6 +6056,13 @@ export class SessionMaintenance {
 	async renderArchiveForModel(activeMessages?: AgentMessage[], isCurrent?: () => boolean): Promise<void> {
 		const model = this.#model;
 		if (!model) return;
+		this.followJournalCopy();
+		const journal = this.#host.sessionManager.getJournal();
+		// A run's own copy of the messages, taken before the journal was copied, follows the copy too; the scan below
+		// then reads it whole again, so the swapped summaries it held are swapped again from the copy's entries.
+		if (activeMessages && journal.copiedFrom && this.#summaryScans.get(activeMessages)?.journal !== journal) {
+			this.#followJournalCopyIn(activeMessages, journal);
+		}
 		const reader = archiveReader(model);
 		const scanKey = this.#summaryScanKey(model, reader);
 		const lists = activeMessages
@@ -5991,7 +6071,7 @@ export class SessionMaintenance {
 		const scanned = lists.map(list => list.length);
 		// Read before the awaits: a patch while they run makes the next scan visit these summaries again.
 		const bodyRevision = this.#host.sessionManager.bodyRevision;
-		const scans = lists.map(list => this.#priorScan(list, scanKey));
+		const scans = lists.map(list => this.#priorScan(list, scanKey, journal));
 		const visits = lists.map((list, index) => this.#unscannedMessages(list, scans[index], bodyRevision));
 		const replacements = await this.#summaryReplacements(model, ...visits);
 		if (isCurrent?.() === false) return;
@@ -6020,6 +6100,7 @@ export class SessionMaintenance {
 			);
 			this.#summaryScans.set(list, {
 				key: scanKey,
+				journal,
 				length: scanned[index]!,
 				first: list[0],
 				bodyRevision,
@@ -6028,11 +6109,13 @@ export class SessionMaintenance {
 		});
 	}
 
-	/** The record of the prefix of `list` already scanned for summaries to swap for the same reader and budget, unless
-	 *  the list was cleared or refilled since. */
-	#priorScan(list: readonly AgentMessage[], scanKey: string) {
+	/** The record of the prefix of `list` already scanned for summaries to swap for the same reader, budget and journal,
+	 *  unless the list was cleared or refilled since. */
+	#priorScan(list: readonly AgentMessage[], scanKey: string, journal: Journal) {
 		const scan = this.#summaryScans.get(list);
-		return scan?.key === scanKey && scan.first === list[0] && scan.length <= list.length ? scan : undefined;
+		return scan?.key === scanKey && scan.journal === journal && scan.first === list[0] && scan.length <= list.length
+			? scan
+			: undefined;
 	}
 
 	/** The messages of `list` a scan for summaries visits: all of them without a `scan` of its prefix, else those
@@ -6050,7 +6133,8 @@ export class SessionMaintenance {
 	/** Key of a summary scan for `reader`: the views it swaps in are fitted to `model`'s window ({@link #viewWithoutFrames})
 	 *  and frame shape ({@link #viewInShape}). */
 	#summaryScanKey(model: Model, reader: ArchiveReader): string {
-		return `${reader.key}|${this.#shapedViewKey(model)}`;
+		// The configured retained-prompt budget decides the prompts each summary carries.
+		return `${reader.key}|${this.#shapedViewKey(model)}|${this.#contextBuildOptions.retainedMessageTokenBudget}`;
 	}
 
 	/**
@@ -6076,7 +6160,7 @@ export class SessionMaintenance {
 				const wanted =
 					mayHoldArchive(original) || (reader.excludeThinking && this.#mayReplayThinking(original))
 						? await this.#readerSummary(original, model, reader)
-						: original;
+						: this.#currentOriginal(original);
 				if (wanted !== message) replacements.set(message, wanted);
 			}
 		}
@@ -6086,12 +6170,12 @@ export class SessionMaintenance {
 	/**
 	 * Whether `message` may replay reasoning: its summary declares `¶think:` scopes, or the archive behind it
 	 * keeps them ({@link snapcompact.archiveIncludesThinking}). Decided once per message and archive; a summary no
-	 * archive backs is looked up again only once the branch changes, or a patch changes an entry's body.
+	 * archive backs is looked up again only once the branch or the entries' bodies change ({@link #backingArchiveEntry}).
 	 */
 	#mayReplayThinking(message: CompactionSummaryMessage): boolean {
 		if (snapcompact.summaryIncludesThinking(message.summary)) return true;
 		if (!mayHoldArchive(message)) return false;
-		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
+		const entry = this.#backingArchiveEntry(message);
 		const archiveKey = entry && this.#archiveKey(entry);
 		const known = this.#replaysThinking.get(message);
 		if (archiveKey && known?.archive === archiveKey) return known.replays;
@@ -6128,7 +6212,7 @@ export class SessionMaintenance {
 			if (reader.withoutFrames && mayHoldArchive(original)) {
 				const entry = this.#archiveEntry(original, entries);
 				const view = entry && this.#viewWithoutFrames(entry, reader, model);
-				wanted = view ? this.#readerMessage(original, view, reader) : original;
+				wanted = view ? this.#readerMessage(original, view, reader) : this.#currentOriginal(original);
 			} else if (!reader.withoutFrames) {
 				// A copy redrawn for another reader goes back to the original unless this reader has its own.
 				const entry = settled && mayHoldArchive(original) ? this.#archiveEntry(original, entries) : undefined;
@@ -6136,8 +6220,11 @@ export class SessionMaintenance {
 				const settledView = archiveKey ? settled?.get(archiveKey) : undefined;
 				// Settled beside the variant stored then: another stored since reads differently.
 				const slot = entry && settledView?.variant === this.#variantKey(entry) ? settledView : undefined;
-				if (slot) wanted = slot.message ??= this.#readerMessage(original, slot.view, reader, true);
-				else if (this.#redrawnCopies.has(message)) wanted = original;
+				// The reader's copy of it carries the prompts a build retains now ({@link #readerMessage}).
+				if (slot) wanted = this.#readerMessage(original, slot.view, reader, true);
+				else if (this.#redrawnCopies.has(message) || this.#rebuiltCopies.has(message) || message === original) {
+					wanted = this.#currentOriginal(original);
+				}
 			}
 			if (wanted === message) return;
 			read ??= messages.slice();
@@ -6146,19 +6233,99 @@ export class SessionMaintenance {
 		return read ?? messages;
 	}
 
-	/** The compaction entry among `entries` whose snapcompact archive `message` was built from; an entry list
-	 *  without one is scanned once per body revision. A hit holds while the body revision does, and after a patch while
-	 *  the entry still holds the archive it was found with ({@link compactionArchiveKey}): a patch that removes or
-	 *  replaces it makes the entry be looked up again. */
-	#archiveEntry(message: CompactionSummaryMessage, entries: readonly SessionEntry[]): CompactionEntry | undefined {
+	/**
+	 * The compaction `message` was made from, when it is in the journal this session holds
+	 * ({@link SessionManager.getJournal}). A link to another journal counts as none: a summary held from before a fork
+	 * names the parent, while the fork holds the entries under the same ids and can rewrite them.
+	 */
+	#journalLink(message: CompactionSummaryMessage): CompactionSummaryLink | undefined {
+		const link = compactionSummaryEntry(message);
+		return link?.journal === this.#host.sessionManager.getJournal() ? link : undefined;
+	}
+
+	/** The compaction entry whose snapcompact archive `message` was built from, on the session's branch. */
+	#backingArchiveEntry(message: CompactionSummaryMessage): CompactionEntry | undefined {
+		return this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
+	}
+
+	/**
+	 * The conversation goes on in a copy of its journal (a fork, a branch, a move off a file another process writes, a
+	 * subagent transcript following its parent's copy), which holds the entries under the same ids: each live summary
+	 * made in a journal this one was copied from gives way to a new copy of its original, with its own blocks, linked
+	 * to this journal ({@link #copiedSummary}). An object held from before, the summary or a copy of it, keeps naming
+	 * the journal it came from, which reads as no link here. Runs when the conversation follows the copy, on every
+	 * persistence notice (a child-follow names no moved-off session), and before each model call
+	 * ({@link renderArchiveForModel}); it does its work again only when the journal or the agent's message array is
+	 * not the one it last followed in, so messages installed since (a switch whose context was built before the follow)
+	 * are moved too.
+	 */
+	followJournalCopy(): void {
+		const journal = this.#host.sessionManager.getJournal();
+		const agent = this.#host.agent;
+		if (journal === this.#followedJournal && agent.state.messages === this.#followedMessages?.deref()) return;
+		this.#followedJournal = journal;
+		if (journal.copiedFrom) {
+			const messages = agent.state.messages;
+			const moved = messages.map(message => this.#copiedSummary(message, journal) ?? message);
+			if (moved.some((message, index) => message !== messages[index])) agent.replaceMessages(moved);
+		}
+		this.#followedMessages = new WeakRef(agent.state.messages);
+	}
+
+	/** `list`, a run's own copy of the messages, with its summaries moved as the live ones are, in place. */
+	#followJournalCopyIn(list: AgentMessage[], journal: Journal): void {
+		let changed = false;
+		list.forEach((message, index) => {
+			const moved = this.#copiedSummary(message, journal);
+			if (!moved) return;
+			list[index] = moved;
+			changed = true;
+		});
+		if (changed) invalidateConvertToLlmArrayCache(list);
+	}
+
+	/**
+	 * The copy of `message`, a summary made in a journal `journal` was copied from, that names `journal`: its original's
+	 * content, its own marks, its own blocks array. One per summary, so the session's messages and a run's copy of them
+	 * get the same object; `undefined` for any other message.
+	 */
+	#copiedSummary(message: AgentMessage, journal: Journal): CompactionSummaryMessage | undefined {
+		if (message.role !== "compactionSummary") return undefined;
+		const known = this.#copiedSummaries.get(message);
+		if (known && compactionSummaryEntry(known)?.journal === journal) return known;
+		const original = this.#originalSummaries.get(message) ?? message;
+		const link = compactionSummaryEntry(original);
+		if (!link || !journalCopiedFrom(journal, link.journal)) return undefined;
+		const copy: CompactionSummaryMessage = { ...message, summary: original.summary };
+		if (original.blocks) copy.blocks = original.blocks.slice();
+		else delete copy.blocks;
+		if (original.images) copy.images = original.images.slice();
+		else delete copy.images;
+		setCompactionSummaryEntry(copy, { ...link, journal });
+		this.#copiedSummaries.set(message, copy);
+		return copy;
+	}
+
+	/**
+	 * The compaction entry among `entries` that `message` was made from ({@link compactionSummaryEntry}), when it holds a
+	 * snapcompact archive. Text and time would not do: two compactions can share both, and a summary whose stored text
+	 * changed (secrets put back) would match none. An entry list without one is searched once per body revision. A hit
+	 * holds while the body revision does, and after a patch while the manager still indexes the entry (a reload installs
+	 * others) and it holds the archive it was found with ({@link compactionArchiveKey}): a patch that removes or replaces
+	 * it makes the entry be looked up again.
+	 */
+	#archiveEntry(
+		message: CompactionSummaryMessage,
+		entries: readonly SessionEntry[],
+		link: CompactionSummaryLink | undefined = this.#journalLink(message),
+	): CompactionEntry | undefined {
+		if (!link) return undefined;
 		const manager = this.#host.sessionManager;
 		const revision = manager.bodyRevision;
 		const cached = this.#summaryEntries.get(message);
-		if (cached) {
-			// The entry the manager still indexes under its id (a reload installs others), holding the archive it was
-			// found with (a patch can remove or replace it).
+		if (cached?.link === link) {
 			if (
-				manager.getEntry(cached.entry.id) === cached.entry &&
+				manager.getEntry(link.entryId) === cached.entry &&
 				(cached.revision === revision || this.#archiveKey(cached.entry) === cached.archive)
 			) {
 				cached.revision = revision;
@@ -6167,25 +6334,15 @@ export class SessionMaintenance {
 			this.#summaryEntries.delete(message);
 		}
 		const miss = this.#archivelessSummaries.get(message);
-		if (miss?.entries === entries && miss.revision === revision) return undefined;
-		// The newest compaction with the summary's text and time that holds an archive; whether one is held without.
-		let removed = false;
-		const entry = entries.findLast((candidate): candidate is CompactionEntry => {
-			if (
-				candidate.type !== "compaction" ||
-				candidate.summary !== message.summary ||
-				new Date(candidate.timestamp).getTime() !== message.timestamp
-			) {
-				return false;
-			}
-			if (snapcompact.getPreservedArchive(candidate.preserveData) !== undefined) return true;
-			removed = true;
-			return false;
-		});
+		if (miss?.link === link && miss.entries.deref() === entries && miss.revision === revision) return undefined;
+		const entry = this.#linkedCompaction(message, link, entries);
 		const archive = entry && this.#archiveKey(entry);
-		if (entry && archive) this.#summaryEntries.set(message, { entry, archive, revision });
-		else this.#archivelessSummaries.set(message, { entries, revision, removed });
-		return archive ? entry : undefined;
+		if (entry && archive && snapcompact.getPreservedArchive(entry.preserveData) !== undefined) {
+			this.#summaryEntries.set(message, { link, entry, archive, revision });
+			return entry;
+		}
+		this.#archivelessSummaries.set(message, { link, entries: new WeakRef(entries), revision });
+		return undefined;
 	}
 
 	/** The key of the archive `entry` holds ({@link compactionArchiveKey}), its frames read in this session's store. */
@@ -6198,58 +6355,222 @@ export class SessionMaintenance {
 		return storedVariantKey(entry, this.#frameResolves);
 	}
 
-	/** Whether the last lookup of `message`'s archive ({@link #archiveEntry}) found its compaction holding none: a
-	 *  patch removed it. A compaction the list does not hold (one being committed) is not. */
-	#archiveRemoved(message: CompactionSummaryMessage): boolean {
-		return this.#archivelessSummaries.get(message)?.removed === true;
+	/**
+	 * The compaction `link` names among `entries`, whatever archive it holds, found once per entry list while the manager
+	 * still indexes it; a compaction not on the list (one being committed) is looked for again on the next call.
+	 */
+	#linkedCompaction(
+		message: CompactionSummaryMessage,
+		link: CompactionSummaryLink,
+		entries: readonly SessionEntry[],
+	): CompactionEntry | undefined {
+		const known = this.#linkedCompactions.get(message);
+		if (
+			known?.link === link &&
+			known.entries.deref() === entries &&
+			this.#host.sessionManager.getEntry(link.entryId) === known.entry
+		) {
+			return known.entry;
+		}
+		const found = entries.findLast(entry => entry.id === link.entryId);
+		if (found?.type !== "compaction") return undefined;
+		this.#linkedCompactions.set(message, { link, entries: new WeakRef(entries), entry: found });
+		return found;
 	}
 
-	/** `message` rebuilt from the archive view `reader` reads, or `message` itself when that is the original. */
+	/**
+	 * `message`, a summary as a context build made it, as it reads now. It carries the blocks of the archive its
+	 * compaction held when it was built ({@link CompactionSummaryLink.archive}); once a patch has added, removed or
+	 * replaced that archive, a copy with the blocks of the archive the compaction holds now, or with none, reads in its
+	 * place, one per summary and archive. Decided once per branch view and body revision. A summary with no link, or no
+	 * archive it was built from, or whose compaction is not on the branch (one a compaction is committing), reads as it is.
+	 */
+	#currentOriginal(message: CompactionSummaryMessage): CompactionSummaryMessage {
+		const link = this.#journalLink(message);
+		if (link?.archive === undefined) return message;
+		const manager = this.#host.sessionManager;
+		const branch = manager.getBranchView();
+		const revision = manager.bodyRevision;
+		const promptRevision = manager.promptRevision;
+		const budget = this.#contextBuildOptions.retainedMessageTokenBudget;
+		// The compaction the branch holds under the link's id, whatever its archive ({@link #linkedCompaction}), and the
+		// archive it holds: a blob stored since makes a frame reference readable, which no revision counts.
+		const entry = this.#linkedCompaction(message, link, branch);
+		const archive = entry ? (this.#archiveKey(entry) ?? null) : link.archive;
+		const known = this.#currentOriginals.get(message);
+		if (
+			known?.link === link &&
+			known.branch.deref() === branch &&
+			known.revision === revision &&
+			known.promptRevision === promptRevision &&
+			known.budget === budget &&
+			known.archive === archive
+		) {
+			return known.message;
+		}
+		// The prompts a build retains beside it change without the archive (a patch to the saved budget), and with it.
+		const prompts = entry ? this.#retainedPromptsOf(entry, branch) : message.retainedPrompts;
+		let current = message;
+		if (entry && (archive !== link.archive || !sameRetainedPrompts(prompts, message.retainedPrompts))) {
+			current =
+				known?.link === link &&
+				known.archive === archive &&
+				sameRetainedPrompts(known.message.retainedPrompts, prompts)
+					? known.message
+					: this.#rebuiltSummary(message, link, entry, archive);
+		}
+		this.#currentOriginals.set(message, {
+			link,
+			branch: new WeakRef(branch),
+			revision,
+			promptRevision,
+			budget,
+			archive,
+			message: current,
+		});
+		return current;
+	}
+
+	/**
+	 * `message` as a context build makes it from `entry` now: the blocks and images of the archive the compaction holds
+	 * (`archive`), or none, and the prompts the build retains beside it ({@link compactionRetainedPrompts}), by the
+	 * build's own rules, for an older summary a run still holds too. The copy {@link #currentOriginal} reads in
+	 * `message`'s place, which readers swap as they swap `message`.
+	 */
+	#rebuiltSummary(
+		message: CompactionSummaryMessage,
+		link: CompactionSummaryLink,
+		entry: CompactionEntry,
+		archive: object | null,
+	): CompactionSummaryMessage {
+		const preserved = archive ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
+		const blocks = snapcompactHistoryBlocksForContext(preserved, this.#contextBuildOptions) ?? [];
+		const images = blocks.filter(block => block.type === "image");
+		const rebuilt: CompactionSummaryMessage = {
+			...message,
+			blocks: blocks.length > 0 ? blocks : undefined,
+			images: images.length > 0 ? images : undefined,
+			retainedPrompts: this.#retainedPromptsOf(entry, this.#host.sessionManager.getBranchView()),
+		};
+		setCompactionSummaryEntry(rebuilt, { ...link, archive });
+		this.#originalSummaries.set(rebuilt, message);
+		this.#rebuiltCopies.add(rebuilt);
+		return rebuilt;
+	}
+
+	/**
+	 * The prompts a context build retains beside the archive of the compaction `message` is linked to, as it is now
+	 * ({@link compactionRetainedPrompts}): none once a patch removed the archive, those of an archive a patch added. A
+	 * summary with no link in this journal, or whose compaction is not on the branch, keeps its own.
+	 */
+	#retainedPromptsNow(message: CompactionSummaryMessage): CompactionSummaryMessage["retainedPrompts"] {
+		const link = this.#journalLink(message);
+		if (!link) return message.retainedPrompts;
+		const branch = this.#host.sessionManager.getBranchView();
+		const entry = this.#linkedCompaction(message, link, branch);
+		return entry ? this.#retainedPromptsOf(entry, branch) : message.retainedPrompts;
+	}
+
+	/**
+	 * The prompts a build retains beside `entry`'s archive on `branch` ({@link compactionRetainedPrompts}), read again
+	 * once its inputs change: the branch view (a turn appended, another branch), the text users wrote
+	 * ({@link SessionManager.promptRevision}: a patch to a prompt), the archive the compaction holds
+	 * ({@link compactionArchiveKey}), its saved budget, or the configured budget. Not on another patch, a prune of tool
+	 * output: the prompts are the text users wrote before the compaction's kept region.
+	 */
+	#retainedPromptsOf(
+		entry: CompactionEntry,
+		branch: readonly SessionEntry[],
+	): CompactionSummaryMessage["retainedPrompts"] {
+		const options = this.#contextBuildOptions;
+		const budget = options.retainedMessageTokenBudget;
+		const archive = this.#archiveKey(entry);
+		const savedBudget = entry.preserveData?.[RETAINED_PROMPT_BUDGET_KEY];
+		const promptRevision = this.#host.sessionManager.promptRevision;
+		const known = this.#retainedPrompts.get(entry);
+		if (
+			known?.branch.deref() === branch &&
+			known.promptRevision === promptRevision &&
+			known.archive === archive &&
+			known.savedBudget === savedBudget &&
+			known.budget === budget
+		) {
+			return known.prompts;
+		}
+		const prompts = compactionRetainedPrompts(branch, entry, options);
+		this.#retainedPrompts.set(entry, {
+			branch: new WeakRef(branch),
+			promptRevision,
+			archive,
+			savedBudget,
+			budget,
+			prompts,
+		});
+		return prompts;
+	}
+
+	/**
+	 * `message` rebuilt from the archive view `reader` reads, or `message` as it reads now when that is the original. When
+	 * the archive changes while its view renders, the summary is read again, {@link SUMMARY_REREADS} more times at most;
+	 * then it reads as one no archive backs, so a view of an archive the entry may no longer hold is not sent.
+	 */
 	async #readerSummary(
 		message: CompactionSummaryMessage,
 		model: Model,
 		reader: ArchiveReader,
+		rereads = 0,
 	): Promise<CompactionSummaryMessage> {
-		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
+		const entry = this.#backingArchiveEntry(message);
 		const archiveKey = entry && this.#archiveKey(entry);
-		let view: snapcompact.ArchiveView | undefined;
 		if (entry && archiveKey) {
 			if (reader.withoutFrames) {
-				view = this.#viewWithoutFrames(entry, reader, model);
-			} else {
-				// While a view of it renders, a patch removes or replaces the archive or stores another variant beside it
-				// (the session's own stored copy of the view aside), or a reload installs another entry: read the summary
-				// again.
-				const variant = this.#variantKey(entry);
-				const changed = (shown: snapcompact.ArchiveView | undefined) =>
-					this.#archiveKey(entry) !== archiveKey ||
-					this.#host.sessionManager.getEntry(entry.id) !== entry ||
-					(this.#variantKey(entry) !== variant && !(shown && isStoredVariant(shown, storedVariant(entry))));
-				if (reader.excludeThinking && this.#mayReplayThinking(message)) {
-					view = await this.#viewWithoutThinking(entry, model);
-					if (changed(view)) return this.#readerSummary(message, model, reader);
-				}
+				const view = this.#viewWithoutFrames(entry, reader, model);
+				return view ? this.#readerMessage(message, view, reader) : this.#currentOriginal(message);
+			}
+			// While a view of it renders, a patch may remove or replace the archive or store another variant beside it
+			// (the session's own stored copy of the view aside), or a reload install another entry: if so, read the
+			// summary again.
+			const variant = this.#variantKey(entry);
+			const unchanged = (shown: snapcompact.ArchiveView | undefined) =>
+				this.#archiveKey(entry) === archiveKey &&
+				this.#host.sessionManager.getEntry(entry.id) === entry &&
+				(this.#variantKey(entry) === variant ||
+					(shown !== undefined && isStoredVariant(shown, storedVariant(entry))));
+			let view: snapcompact.ArchiveView | undefined;
+			let stale = false;
+			if (reader.excludeThinking && this.#mayReplayThinking(message)) {
+				view = await this.#viewWithoutThinking(entry, model);
+				stale = !unchanged(view);
+			}
+			if (!stale) {
 				const shaped = await this.#viewInShape(entry, model, view?.archive);
-				if (changed(view)) return this.#readerSummary(message, model, reader);
-				if (shaped) return this.#readerMessage(message, shaped, reader, true);
+				if (unchanged(view)) {
+					if (shaped) return this.#readerMessage(message, shaped, reader, true);
+					return view ? this.#readerMessage(message, view, reader) : this.#currentOriginal(message);
+				}
 			}
-		} else {
-			const blocks = message.blocks !== undefined || message.images !== undefined;
-			if (
-				reader.excludeThinking
-					? blocks || snapcompact.summaryIncludesThinking(message.summary)
-					: blocks && this.#archiveRemoved(message)
-			) {
-				// No archive behind it (archive text a summarizer folded into a plain summary, or an archive a patch
-				// removed, whose blocks the summary was built with): keep no blocks, which may hold reasoning and a removed
-				// archive's frames; a reader that refuses reasoning reads the summary text scrubbed.
-				view = {
-					summary: reader.excludeThinking ? snapcompact.textWithoutThinking(message.summary) : message.summary,
-					archive: { frames: [], totalChars: 0, truncatedChars: 0 },
-				};
-			}
+			if (rereads < SUMMARY_REREADS) return this.#readerSummary(message, model, reader, rereads + 1);
 		}
-		return view ? this.#readerMessage(message, view, reader) : message;
+		if (
+			reader.excludeThinking &&
+			(archiveKey !== undefined ||
+				snapcompact.summaryIncludesThinking(message.summary) ||
+				message.blocks !== undefined ||
+				message.images !== undefined)
+		) {
+			// No archive found behind it (archive text a summarizer folded into a plain summary, a copy that lost which
+			// compaction made it, or an archive a patch removed), or one that kept changing while its view rendered:
+			// scrub the summary text itself and keep no blocks, which may hold reasoning.
+			return this.#readerMessage(
+				message,
+				{
+					summary: snapcompact.textWithoutThinking(message.summary),
+					archive: { frames: [], totalChars: 0, truncatedChars: 0 },
+				},
+				reader,
+			);
+		}
+		return this.#currentOriginal(message);
 	}
 
 	/** `message` rebuilt from `view`, one copy per original, reader and view. */
@@ -6264,9 +6585,14 @@ export class SessionMaintenance {
 			cache = new Map();
 			this.#readerSummaries.set(message, cache);
 		}
+		// The view replaces the archive; the retained prompts are those a build gives the compaction's archive as it is
+		// now: none beside a scrubbed view of an archive a patch removed, those of an archive a patch added, those its
+		// saved budget leaves room for.
+		const retainedPrompts = this.#retainedPromptsNow(message);
 		const cached = cache.get(reader.key);
-		if (cached?.view === view) return cached.message;
-		// The view replaces only the archive; the retained prompts travel in `retainedPrompts`, untouched.
+		if (cached?.view === view && sameRetainedPrompts(cached.message.retainedPrompts, retainedPrompts)) {
+			return cached.message;
+		}
 		const blocks = this.#host.sessionManager.snapcompactHistoryBlocks(view.archive);
 		const images = blocks.filter(block => block.type === "image");
 		const readerMessage: CompactionSummaryMessage = {
@@ -6274,9 +6600,12 @@ export class SessionMaintenance {
 			summary: view.summary,
 			blocks: blocks.length > 0 ? blocks : undefined,
 			images: images.length > 0 ? images : undefined,
+			retainedPrompts,
 		};
 		cache.set(reader.key, { view, message: readerMessage });
 		this.#originalSummaries.set(readerMessage, message);
+		// A copy of it made later (a Retry that drops a turn it carries) still names the compaction.
+		copyCompactionSummaryEntry(readerMessage, message);
 		if (redrawn) this.#redrawnCopies.add(readerMessage);
 		return readerMessage;
 	}
@@ -6418,10 +6747,11 @@ export class SessionMaintenance {
 			});
 			return readableView();
 		}
-		// A reload of the session while the render ran installs another entry object, and a patch meanwhile may have
-		// removed or replaced the archive it renders, or stored a variant beside it (another writer's, or a repair written
-		// in place): the variant is stored beside that archive only, and only in place of the one stored when the render
-		// began, a malformed one or none.
+		// A session that took up another journal holding other entries, or a reload of this one, while the render ran
+		// installs another entry object under this id (a copy that holds these entries, a fork or a branch, takes the
+		// variant of the same archive), and a patch meanwhile may have removed or replaced the archive it renders, or
+		// stored a variant beside it (another writer's, or a repair written in place): the variant is stored beside that
+		// archive only, and only in place of the one stored when the render began, a malformed one or none.
 		if (
 			this.#host.sessionManager.getEntry(entry.id) !== entry ||
 			this.#archiveKey(entry) !== archiveKey ||

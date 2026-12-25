@@ -33,7 +33,6 @@ import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
-import { noteArchiveWrite } from "./archive-key";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
@@ -72,6 +71,7 @@ import {
 } from "./cold-entry-policy";
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
+import { type Journal, noteArchiveWrite } from "./compaction-summary-entry";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -1105,6 +1105,8 @@ interface OwnedSessionClaim {
 }
 
 interface SessionManagerStateSnapshot {
+	/** The journal a compaction summary's link names ({@link SessionManager.getJournal}). */
+	journal: Journal;
 	cwd: string;
 	sessionDir: string;
 	sessionStorageDirs: readonly string[];
@@ -1741,6 +1743,16 @@ type SessionRecovery =
 	| { kind: "restored"; restored: RestoredSession }
 	| { kind: "live"; failure: Error };
 
+/** Whether `patch` sets text a user wrote on `target`: a user or custom message's content, a custom message entry's. */
+function patchSetsUserText(target: SessionEntry, patch: EntryPatch): boolean {
+	if (patch.entry?.content !== undefined && target.type === "custom_message") return true;
+	return (
+		patch.message?.content !== undefined &&
+		target.type === "message" &&
+		(target.message.role === "user" || target.message.role === "custom")
+	);
+}
+
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -1804,6 +1816,10 @@ export class SessionManager {
 	#branchNavigationRevision = 0;
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
+	/** Bumped by in-place changes that can alter text a user wrote ({@link promptRevision}). */
+	#promptRevision = 0;
+	/** The journal this manager holds, for a compaction summary's link to its compaction ({@link getJournal}). */
+	#journal: Journal = {};
 	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
 	#loadRevision = 0;
 	#sessionFile: string | undefined;
@@ -2351,6 +2367,22 @@ export class SessionManager {
 	 * - a second omp process is untouched: `handover` only waives this
 	 *   process's own one-writer refusal, never the cross-process lease.
 	 */
+	/** The session id and journal of the clone this manager handed `sessionFile` to, while that clone still holds it. */
+	#journalHandedFor(sessionFile: string): { sessionId: string; journal: Journal } | undefined {
+		for (const handed of this.#journalsHandedToClones.values()) {
+			const clone = handed.clone.deref();
+			if (
+				clone !== undefined &&
+				clone.#sessionFile !== undefined &&
+				isSameJournalFile(handed.sessionFile, sessionFile) &&
+				isSameJournalFile(clone.#sessionFile, sessionFile)
+			) {
+				return { sessionId: clone.#sessionId, journal: clone.#journal };
+			}
+		}
+		return undefined;
+	}
+
 	#reclaimsJournalHandedToClone(sessionId: string, sessionFile: string): boolean {
 		const handed = this.#journalsHandedToClones.get(sessionId);
 		if (!handed) return false;
@@ -2770,6 +2802,8 @@ export class SessionManager {
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 		this.#sessionFile = next;
+		// The parent's copy holds a copy of this transcript, which this manager goes on in.
+		this.#journal = { copiedFrom: this.#journal };
 		this.#heldAdoptionFile = undefined;
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: next };
 		// The parent's copy holds this transcript's durable bytes; the publish replaces them. The frontier
@@ -3051,6 +3085,8 @@ export class SessionManager {
 				resolveBlobRefsInEntriesSync([target], this.#blobs);
 		}
 		if (pruned || patched) this.#bodyRevision++;
+		// A replayed patch record can set any field, a user's text included.
+		if (patched) this.#promptRevision++;
 		this.#durable =
 			found.extendsFrontier && durable && kept.length === found.foreign.length
 				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
@@ -3371,6 +3407,8 @@ export class SessionManager {
 		if (recordLeft) this.#recordLeftSession(previousSessionId, from);
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		// The sibling is a fork of the journal left behind.
+		this.#journal = { copiedFrom: this.#journal };
 		this.#archiveLineage = undefined;
 		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
@@ -4671,6 +4709,7 @@ export class SessionManager {
 
 		this.#entries = [];
 		this.#storedEntries = undefined;
+		this.#journal = {};
 		this.#index.clear();
 		this.#resetColdCut(undefined, false);
 		this.#fileIsCurrent = false;
@@ -4990,6 +5029,7 @@ export class SessionManager {
 			titleUpdatedAt: this.#titleUpdatedAt,
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
+			journal: this.#journal,
 			archiveRestoreNotice: this.#archiveRestoreNotice(),
 			archiveLineage: this.#archiveLineage ? { ...this.#archiveLineage } : undefined,
 			expectedDiskSize: this.#expectedDiskSize,
@@ -5089,6 +5129,7 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
+		this.#journal = snapshot.journal;
 		// A refusal of the file the snapshot names still holds; one of another file says nothing of it.
 		if (this.#parentLeaseRefusedFile !== this.#sessionFile) this.#parentLeaseRefusedFile = undefined;
 		this.#latchArchiveRestoreNotice(snapshot.archiveRestoreNotice);
@@ -5598,6 +5639,8 @@ export class SessionManager {
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
 		await this.#drainBeforeSwitch();
 		const switching = options?.switched !== undefined;
+		// The journal this manager held, for a load that reads the same one again.
+		const previous = { id: this.#sessionId, file: this.#sessionFile, journal: this.#journal };
 		if (options?.switched) {
 			this.#activeSwitch = options.switched;
 			if (this.#sessionFile && this.#heldAdoptionFile !== this.#sessionFile) {
@@ -5605,6 +5648,9 @@ export class SessionManager {
 			}
 		}
 		const requestedFile = path.resolve(sessionFile);
+		// The journal of the clone this manager handed the requested file to, read before the load: a clone that switches
+		// away while the file loads leaves the file the identity it had when it was handed over.
+		const handed = this.#journalHandedFor(requestedFile);
 		let resolvedSessionFile = requestedFile;
 		let restored: RestoredSession | undefined;
 		let archiveLineage: ArchiveRestoreLineage | undefined;
@@ -5756,6 +5802,19 @@ export class SessionManager {
 			this.#fallbackRuntimeOnly = false;
 		}
 
+		// A reload of this journal keeps the identity it had before the load; one reclaimed from the clone it was handed
+		// to takes the identity the clone held then; any other journal is new, even a copy under the same header id.
+		if (
+			previous.file !== undefined &&
+			previous.id === header.id &&
+			isSameJournalFile(previous.file, resolvedSessionFile)
+		) {
+			this.#journal = previous.journal;
+		} else if (handed?.sessionId === header.id) {
+			this.#journal = handed.journal;
+		} else {
+			this.#journal = {};
+		}
 		this.#adoptLoadedTranscript(header, loaded);
 		this.#storedEntries = {
 			file: resolvedSessionFile,
@@ -6527,6 +6586,8 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 
+		// The fork is another journal that holds the same entries under the same ids.
+		this.#journal = { copiedFrom: this.#journal };
 		await this.#rewriteAtomically();
 		this.#notifySessionFileChanged(oldSessionFile);
 		return { oldSessionFile, newSessionFile: this.#sessionFile };
@@ -7949,6 +8010,17 @@ export class SessionManager {
 	}
 
 	/**
+	 * The journal this manager holds, which a compaction summary's link to its compaction names: kept through a move,
+	 * a rename and a reload of this journal, and shared with a clone it is handed to, and new for another one, even a
+	 * copy under the same header id. A copy this manager goes on in (a fork, a branch, a move off a file another
+	 * process writes, a subagent's transcript following its parent's copy) names the journal it was copied from
+	 * ({@link Journal.copiedFrom}).
+	 */
+	getJournal(): Journal {
+		return this.#journal;
+	}
+
+	/**
 	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
 	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
 	 */
@@ -8149,6 +8221,17 @@ export class SessionManager {
 	 */
 	get bodyRevision(): number {
 		return this.#bodyRevision;
+	}
+
+	/**
+	 * Bumped by each in-place change that can alter text a user wrote: a patch to a user or custom message's content or
+	 * to a custom message entry's content, a replayed patch record, an unnamed mutation ({@link notifyBodyMutated}), and
+	 * by the `/clear` boundary, which drops every prompt before it ({@link appendResetBoundary}).
+	 * Not by a prune of tool output, a patch to an assistant reply or a compaction's fields, which leave that text as
+	 * it is: what is derived from it (the prompts a build retains beside an archive) holds across them.
+	 */
+	get promptRevision(): number {
+		return this.#promptRevision;
 	}
 
 	/**
@@ -8740,11 +8823,15 @@ export class SessionManager {
 	 * Append the durable conversation boundary recorded by `/clear`. The
 	 * collapsed live transcript and the model-context rebuild start after the
 	 * latest one, while the full history stays on disk (the plain
-	 * `transcript:true` export walks it unchanged).
+	 * `transcript:true` export walks it unchanged). It drops every prompt
+	 * before it from the text a build retains beside an archive, and an
+	 * append extends the branch in place at the same body revision, so it
+	 * counts as a change to that text ({@link promptRevision}).
 	 */
 	appendResetBoundary(): string {
 		const entry: ResetBoundaryEntry = { type: "reset_boundary", ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
+		this.#promptRevision++;
 		return entry.id;
 	}
 
@@ -8754,9 +8841,18 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Announce in-place entry updates whose persistence is handled separately, such as append-only prune records. */
-	notifyBodyMutated(): void {
+	/**
+	 * Announce in-place entry updates whose persistence is handled separately, such as append-only prune records.
+	 * `change` names what changed: `"toolOutput"` for tool results a prune blanks, which leave the text users wrote and
+	 * every snapcompact archive as they are; any other change may alter both ({@link promptRevision},
+	 * {@link noteArchiveWrite}).
+	 */
+	notifyBodyMutated(change: "any" | "toolOutput" = "any"): void {
 		this.#bodyRevision++;
+		if (change === "toolOutput") return;
+		// The change is not named: it may be to text a user wrote, or to an archive inside objects entries hold.
+		this.#promptRevision++;
+		noteArchiveWrite();
 	}
 
 	/**
@@ -8769,8 +8865,6 @@ export class SessionManager {
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.notifyBodyMutated();
-		// An in-place update can change a snapcompact archive inside the objects an entry holds.
-		noteArchiveWrite();
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#rewriteRequired = true;
 		await this.#rewriteAtomically();
@@ -8808,6 +8902,7 @@ export class SessionManager {
 			return { target, patch };
 		});
 		for (const { target, patch } of changes) setPatchedFields(target, patch);
+		if (changes.some(({ target, patch }) => patchSetsUserText(target, patch))) this.#promptRevision++;
 		// A patch that passes an entry's own `preserveData` back keeps that object, changed in place.
 		if (changes.some(({ patch }) => patch.entry?.preserveData !== undefined)) noteArchiveWrite();
 		const rewrite = patches.some(patch => this.#oversizedLines.has(patch.entryId));
@@ -9079,6 +9174,7 @@ export class SessionManager {
 		if (boundary) this.#applyColdBoundary(boundary, "hydrate");
 		const context = buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 			resolveFrameData: data => this.resolveFrameData(data),
+			journal: this.getJournal(),
 			...options,
 		});
 		if (boundary) {
@@ -9482,6 +9578,8 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
 		this.#reindexEntries();
+		// The branch is another journal that holds entries of this one under the same ids.
+		this.#journal = { copiedFrom: this.#journal };
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
