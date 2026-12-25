@@ -1,5 +1,4 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import type { OAuthProvider } from "@oh-my-pi/pi-ai/oauth/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -764,10 +763,11 @@ export class SelectorController {
 	/**
 	 * Apply a session-only model to the viewed session: update agent state but
 	 * never persist to settings. `compactFirst` runs compaction with the current
-	 * model before switching (the target cannot fit the transcript); the switch
-	 * runs in the before-flush hook so any prompt queued during compaction
-	 * executes on the target model, and the idempotent post-return call covers
-	 * the early "nothing to compact" return that skips the hook. A cancelled or
+	 * model before switching (the target cannot fit the transcript). The
+	 * compaction takes its maintenance record first, so a pass that holds the
+	 * session refuses the switch before anything changes; the switch runs in the
+	 * pass's pre-release hook, also when there was nothing to compact, so input
+	 * queued during the pass runs on the target model. A cancelled, refused or
 	 * failed compaction keeps the current model. A focused subagent switches
 	 * directly: `/compact` drives the main session, and the agent's own context
 	 * maintenance recovers an oversized transcript on its next turn.
@@ -796,19 +796,16 @@ export class SelectorController {
 			await apply();
 			return;
 		}
-		let switched = false;
-		const switchAfterCompaction = async (outcome: CompactionOutcome) => {
-			if (switched || outcome !== "ok") return;
-			switched = true;
-			await apply();
-		};
 		// The target reads what this pass writes: no provider-native method it cannot replay. A person's model
 		// switch: input from outside the session.
-		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchAfterCompaction, {
-			readerModel: model,
-			origin: "outside",
-		});
-		await switchAfterCompaction(outcome);
+		await this.ctx.handleCompactCommand(
+			undefined,
+			undefined,
+			async outcome => {
+				if (outcome === "ok") await apply();
+			},
+			{ readerModel: model, origin: "outside" },
+		);
 	}
 
 	/**

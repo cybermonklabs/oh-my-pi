@@ -567,6 +567,8 @@ export interface CompactOptions {
 	 * compactions the session starts.
 	 */
 	origin?: InputOrigin;
+	/** Ends the compaction when it aborts, with its reason as the cancellation's cause, as `abortCompaction()` does. */
+	signal?: AbortSignal;
 }
 
 /**

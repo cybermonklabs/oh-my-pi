@@ -34,10 +34,10 @@ Does not cover:
 
 1. `/handoff` is declared in the builtin slash-command registry with optional inline hint `[focus instructions]`.
 2. The registry's TUI handler clears the editor and calls `handleHandoffCommand(customInstructions?)`.
-3. `CommandController.handleHandoffCommand` refuses while the current response is streaming or context compaction is active, then counts `type === "message"` entries in the session journal.
-4. If the count is `< 2`, it warns `Nothing to hand off (no messages yet)` and returns.
+3. `CommandController.handleHandoffCommand` refuses while the current response is streaming, then takes the session's maintenance record (`beginManualPass`) before anything else; a refusal (another pass holds the session) changes nothing.
+4. `SessionMaintenance.handoff()` counts the message entries behind the record's barrier, after it settled the stored prompt and read the older entries. Fewer than two ends the record as a no-op (`Nothing to hand off (no messages yet)`), which the terminal shows as a warning.
 
-The same minimum-content guard exists inside `SessionMaintenance.handoff()` and throws if violated. RPC separately refuses a handoff while streaming. Direct SDK callers must avoid invoking the session method during an active response.
+Every other entry point takes the record the same way, synchronously when it is dispatched: RPC's direct `handoff` frame in its serial place, and `/handoff` over RPC, ACP and print before it runs (over RPC, before it goes to the background). RPC and the text-mode `/handoff` also refuse while a response streams, before they take the record. `session.handoff()` called without a record (SDK) takes one itself and has no streaming gate: direct SDK callers must avoid invoking it during an active response.
 
 ## End-to-end lifecycle
 
@@ -45,7 +45,7 @@ The same minimum-content guard exists inside `SessionMaintenance.handoff()` and 
 
 `AgentSession.handoff()` delegates to `SessionMaintenance.handoff(customInstructions?, options?)`:
 
-- Throws `Compaction already in progress` while manual or automatic maintenance is active, and cancels any background speculative compaction.
+- Runs under the record its caller took (`options.pass`), or takes one itself. Taking it is refused before any side effect: `MaintenanceRefusedError("Session disposed")` after disposal began, the cancellation when the caller's `signal` already aborted, and `MaintenanceBusyError` while another record is held (`A handoff is already in progress`, `Compaction already in progress`) or an automatic compaction installed its controller. Taking it stops an idle compaction that is still only reading the older entries and cancels any background speculative compaction.
 - Reads the current branch, validates at least two message entries, and runs `prepareCompaction(...)` with the handoff method settings to compute `firstKeptEntryId` and `tokensBefore`; an empty preparation (e.g. right after a compaction) throws `Nothing to hand off (already compacted)`.
 
 ### 2) Generate the document
@@ -112,7 +112,7 @@ If text was generated and not aborted, `SessionMaintenance.handoff()` commits th
 
 The session id, session file, transcript scrollback, and provider prompt-cache key are all unchanged. Recent history from `firstKeptEntryId` onward is kept verbatim, exactly like every other compaction method; only the summarized prefix is replaced by the document.
 
-From the start of generation until the commit or a failure, a prompt waits (`waitForMaintenanceCleanup`), and so do the idle turn starters that read `waitForContextReplacement`: an extension message that asks for a turn (`triggerTurn`) or an aside, an IRC wake, and a background job's delivery. The turn each one starts sends the compacted conversation. A run that already streams when the handoff commits keeps sending the history it started with until it ends; the TUI and RPC refuse a handoff while a response streams.
+From the moment the record is taken until the commit or a failure, a prompt waits (`waitForMaintenanceCleanup`), and so do the idle turn starters that read `waitForContextReplacement`: an extension message that asks for a turn (`triggerTurn`) or an aside, an IRC wake, and a background job's delivery. The turn each one starts sends the compacted conversation. `isCompacting` is true while the record is held, so the TUI queues input typed in it. The span starts before the handoff settles a resumed session's stored prompt and reads the entries before its newest compaction; a cancel (see [Cancellation semantics](#cancellation-semantics)) during those steps ends the handoff at once, before it generates, and the step it waited on finishes unwatched; a cancel that lands after the document came back ends it before the entry is appended. A run that already streams when the handoff commits keeps sending the history it started with until it ends.
 
 On LLM conversion, `method: "handoff"` selects `packages/agent/src/compaction/prompts/handoff-summary-context.md` instead of the generic compaction wrapper. This identifies the document as a prior agent instance's working context rather than fresh user instructions.
 
@@ -128,9 +128,11 @@ If auto generation returns no document, maintenance advances to the next configu
 
 `CommandController.handleHandoffCommand` behavior:
 
-- Refuses with a warning when `session.isStreaming` or `session.isCompacting` — finish or abort the response, or finish/cancel context maintenance, before handing off.
+- Refuses with a warning when `session.isStreaming` — finish or abort the response before handing off.
+- Takes the session's maintenance record before anything else. A `MaintenanceBusyError` (another pass holds the session) shows `showWarning("<message>; try /handoff again when it ends.")` and changes nothing else: no loader, and queued input stays queued for the holder's release.
+- Does not count messages: the session counts them behind its barrier.
 - Shows a status loader: `Generating handoff… (esc to cancel)`.
-- Calls `await session.handoff(customInstructions)`.
+- Calls `await session.handoff(customInstructions, { pass })` with the record.
 - If result is `undefined`: `showError("Handoff cancelled")`.
 - On success:
    - clears transient session UI and re-renders the session, which now shows the handoff compaction divider
@@ -140,21 +142,27 @@ If auto generation returns no document, maintenance advances to the next configu
    - shows `savedPath` when the result includes one (manual `/handoff` normally has none)
 - On exception:
    - if message is `"Handoff cancelled"`: `showError("Handoff cancelled")`
+   - a `MaintenanceBusyError` (another pass holds the session): `showWarning("<message>; try /handoff again when it ends.")`
    - otherwise: logs the error and calls `showError("Handoff failed: <message>")`
 - Stops the handoff loader in `finally`, clears the status container unless a live retry/compaction loader owns it, and reconciles the working animation. A successful command requests a full transcript render with cleared terminal scrollback.
+- Releases the record after the replay, on every exit: input typed while the pass ran goes to the agent first, once and in order, then input other surfaces queued meanwhile.
 
 Manual `/handoff` does not stream the generated document into chat. A cancellable loader remains visible while the oneshot request runs, and the chat is rebuilt after the commit completes.
 
 ## Cancellation semantics
 
-### Session-level cancellation primitive
+### Every cancel goes through the record
 
-`AgentSession` exposes:
+A manual handoff ends at once, and appends nothing, when its record is cancelled by any of:
 
-- `abortHandoff()` → aborts the generation controller
-- `isGeneratingHandoff` → true while generation is in flight
+- `abortHandoff()` or `abortCompaction()` (interactive Esc; `/new` and reset)
+- `AgentSession.abort(...)` (an RPC `abort` frame, an extension's `ctx.abort()`, the harness), with its reason, or `Handoff aborted by session` when none is given
+- the caller's `signal` (SDK, the RPC and ACP `/handoff` request's cancel)
+- the session's disposal (`beginDispose()`)
+- RPC: an `abort` or `abort_and_prompt` read after a direct `handoff` frame, and stdin closing, which cancels a direct or slash handoff that runs or waits before it commits
+- ACP `session/cancel`: it stops the prompt turn's handoff, and also a handoff or compaction an extension or the SDK started while no prompt turn runs and nothing streams
 
-Direct `abortHandoff()` passes an unreasoned abort signal to `completeSimple(...)`; generation normalizes it to `Error("Handoff cancelled")`, and command controller maps it to cancellation UI. `AgentSession.abort(...)` instead aborts the handoff first with its harness reason (or `Handoff aborted by session`), so subsequent compaction cancellation cannot mask that failure as a user cancellation.
+`AgentSession` also exposes `isGeneratingHandoff`, true while generation is in flight. Direct `abortHandoff()` passes an unreasoned abort to `completeSimple(...)`; generation normalizes it to `Error("Handoff cancelled")`, and the command controller maps it to cancellation UI. `AgentSession.abort(...)` instead cancels with its harness reason (or `Handoff aborted by session`), so a later compaction cancellation cannot mask that failure as a user cancellation.
 
 ### Interactive `/handoff` path
 
@@ -176,21 +184,18 @@ Empty generation on the manual path throws; auto-handoff returns `undefined` onl
 
 ## Short-session and minimum-content guardrails
 
-Two guards prevent low-signal handoffs:
-
-- UI layer (`handleHandoffCommand`): warns and returns early for `< 2` message entries
-- Session layer (`SessionMaintenance.handoff()`): throws the same condition as an error
+The session layer guards against low-signal handoffs: `SessionMaintenance.handoff()` counts the message entries after it settled the stored prompt and read the older entries, and fewer than two ends the record as a no-op (`Nothing to hand off (no messages yet)`). The terminal shows it as a warning; the text-mode `/handoff` (RPC, ACP, print) reports it as `Handoff failed: ...`.
 
 ## State transition summary
 
 High-level state flow:
 
-1. Interactive slash command dispatched by the builtin registry.
-2. Streaming and message-count preflight guards.
+1. A slash command, an RPC frame or an SDK call takes the session's maintenance record (the TUI and RPC refuse first while a response streams).
+2. The stored prompt settles and the older entries are read, behind the record's barrier; the message count runs here.
 3. `prepareCompaction(...)` computes the cut (`firstKeptEntryId`, `tokensBefore`).
 4. Generation controller created (`isGeneratingHandoff = true`); `generateHandoffFromContext(...)` sends a cache-aligned side request with bounded transient retries and a one-time `"auto"` tool-choice compatibility retry when required.
 5. Assistant text blocks are joined; tool-call blocks are discarded; secret placeholders are restored locally.
-6. If missing text → manual throws / auto returns `undefined`; if aborted → cancellation error.
+6. If missing text → manual throws / auto returns `undefined`; if aborted → cancellation error. A manual handoff checks again after the document came back (Esc, `session.abort()`, the caller's signal, disposal) and appends nothing when one landed.
 7. If present: append the `CompactionEntry`, rebuild the agent context, reset plan/advisor/todo runtime state, close rewritten provider sessions, emit `session_compact`.
 8. Controller rebuilds chat UI and announces success.
 9. The generation controller clears in `finally`.

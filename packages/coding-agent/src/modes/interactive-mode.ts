@@ -156,7 +156,12 @@ import {
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
-import type { InputOrigin } from "../session/agent-session-types";
+import type {
+	InputOrigin,
+	ManualPass,
+	ManualPassInitiator,
+	ManualPassReleaseContext,
+} from "../session/agent-session-types";
 import type { AgentViewSession, AgentViewSessionManager } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -404,6 +409,7 @@ import type {
 	ShowStatusOptions,
 	SelectOnlyModelSelectorOptions,
 	SubmittedUserInput,
+	QueuedMaintenance,
 	YieldCompaction,
 } from "./types";
 import type { TodoItem, TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
@@ -2012,7 +2018,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.composer.setHoveredClickId(id);
 	}
 
-	clearTransientSessionUi(options?: { viewOnly?: boolean }): void {
+	clearTransientSessionUi(options?: { viewOnly?: boolean; preserveQueue?: boolean }): void {
 		this.#hideSessionInfo();
 		if (this.loadingAnimation) {
 			this.loadingAnimation.stop();
@@ -2036,9 +2042,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pendingCommandOutput = [];
 		this.#pendingCommandOutputSessionId = undefined;
 		this.#pendingCommandOutputCommands = 0;
-		// A view switch leaves the main session, and the input queued for it, in place. A session reset
-		// hands a queued `/compact` and the input in the compaction queue back to the editor.
-		if (!options?.viewOnly) this.#inputController.restoreCompactionQueueToEditor();
+		// A view switch leaves the main session, and the input queued for it, in place. A handoff's own replay keeps
+		// the input queued during the handoff for the record's release. A session reset hands a queued `/compact` and
+		// the input in the compaction queue back to the editor.
+		if (options?.preserveQueue) this.updatePendingMessagesDisplay();
+		else if (!options?.viewOnly) this.#inputController.restoreCompactionQueueToEditor();
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.lastAssistantUsage = undefined;
@@ -2399,6 +2407,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController = new InputController(this);
 		this.collabController = new CollabController(this);
 		this.session.setPromptDropped?.(prompt => this.restoreDroppedPrompt(prompt));
+		this.session.onManualPassSettled?.(pass => this.#uiHelpers.onManualPassSettled(pass));
+		this.session.onManualPassReturnedInput?.((_pass, messages) =>
+			this.#uiHelpers.onManualPassReturnedInput(messages),
+		);
 		this.#observerRegistry = new SessionObserverRegistry();
 	}
 
@@ -4242,6 +4254,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
+		// A release walk's turn-starting prompt goes back with the batch items behind it, in order.
+		if (this.#uiHelpers.claimsDroppedReleasePrompt(prompt)) {
+			this.ui.requestRender();
+			return;
+		}
 		// The drop arrives asynchronously (after the abort settles); never clobber
 		// a draft the user has already started typing in the meantime.
 		if (!this.editor.getText().trim()) {
@@ -7050,6 +7067,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			registered: this.session.getAllToolNames(),
 		};
 
+		// The compaction's record comes before any plan-state change: a pass that holds the session refuses the
+		// approval while plan mode is still on, and from here Esc cancels the record without touching the live turn.
+		let compactPass: ManualPass | undefined;
+		if (options.preserveContext && options.compactBeforeExecute) {
+			const acquired = this.#commandController.acquireTerminalPass("compact", {
+				busyNotice: busy => `${busy}; approve the plan again when it ends.`,
+			});
+			if (typeof acquired === "string") return false;
+			compactPass = acquired;
+		}
+
 		// Mark the pending abort caused by the plan-mode → compaction transition as
 		// silent BEFORE #exitPlanMode raises it. The `finally` below clears the
 		// flag on every terminal compaction outcome (ok / cancelled / failed /
@@ -7102,10 +7130,12 @@ export class InteractiveMode implements InteractiveModeContext {
 					undefined,
 					outcome => this.#applyDeferredPlanModelTransition(outcome, options.executionModel),
 					// The pick's origin: a person's plan approval is input from outside the session.
-					{ internalGuidance: compactionPrompt, readerModel, origin: options.origin },
+					{ internalGuidance: compactionPrompt, readerModel, origin: options.origin, pass: compactPass },
 				);
 			}
 		} finally {
+			// A record this approval took but never handed to its compaction (leaving plan mode threw) settles here.
+			compactPass?.abandonIfUnclaimed();
 			// Unconditional clear. Idempotent: a no-op when the flag was never set
 			// (i.e., the !compactBeforeExecute branch), and a no-op when the flag
 			// was already consumed by AgentSession.#handleAgentEvent's aborted
@@ -7208,8 +7238,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// opened — stay safe no-ops.
 		this.#hidePlanReview(options.reviewOwner);
 		this.ui.requestRender();
-		// A user turn queued during compaction was already fired by
-		// `flushCompactionQueue` before we returned from `handleCompactCommand`; the
+		// A user turn queued during compaction was already started by the
+		// compaction record's release before we returned from `handleCompactCommand`; the
 		// old abort-then-prompt path would have discarded that operator turn AND
 		// still surfaced `AgentBusyError` when the queued turn kicked off in the
 		// synchronous gap. Preserve the in-flight work and queue the hidden
@@ -9353,6 +9383,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#uiHelpers.flushCompactionQueue(options);
 	}
 
+	releaseCompactionQueue(
+		pass: ManualPass,
+		context: ManualPassReleaseContext,
+		options?: { returnToEditor?: boolean },
+	): Promise<QueuedMaintenance | undefined> {
+		return this.#uiHelpers.releaseCompactionQueue(pass, context, options);
+	}
+
 	runYieldCompaction(): void {
 		if (!this.yieldCompaction) return;
 		// Not awaited by callers: the compaction outlives the event dispatch or submission that starts it.
@@ -9811,13 +9849,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin"> & { pass?: ManualPass },
 	): Promise<CompactionOutcome> {
 		return this.#commandController.handleCompactCommand(customInstructions, mode, beforeFlush, options);
 	}
 
-	handleHandoffCommand(customInstructions?: string): Promise<void> {
-		return this.#commandController.handleHandoffCommand(customInstructions);
+	handleHandoffCommand(customInstructions?: string, options?: { pass?: ManualPass }): Promise<void> {
+		return this.#commandController.handleHandoffCommand(customInstructions, options);
 	}
 
 	handleShakeCommand(mode: ShakeMode): Promise<void> {
@@ -9827,8 +9865,17 @@ export class InteractiveMode implements InteractiveModeContext {
 	executeCompaction(
 		customInstructionsOrOptions?: string | CompactOptions,
 		isAuto?: boolean,
+		initiator?: ManualPassInitiator,
 	): Promise<CompactionOutcome> {
-		return this.#commandController.executeCompaction(customInstructionsOrOptions, isAuto);
+		return this.#commandController.executeCompaction(
+			customInstructionsOrOptions,
+			isAuto,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ initiator },
+		);
 	}
 
 	openInBrowser(urlOrPath: string): void {
@@ -9986,6 +10033,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	restoreCompactionQueueToEditor(status?: string): void {
 		this.#inputController.restoreCompactionQueueToEditor(status);
+	}
+
+	returnQueuedInputToEditor(entries: readonly { text: string; images?: ImageContent[] }[], status: string): void {
+		this.#inputController.returnQueuedInputToEditor(entries, status);
 	}
 
 	waitForSubmissionDispatches(): Promise<void> {

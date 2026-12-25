@@ -53,7 +53,12 @@ import {
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
-import type { IdleSteerOptions, RestoredQueuedMessage } from "../../session/agent-session-types";
+import type {
+	IdleSteerOptions,
+	ManualPass,
+	ManualPassKind,
+	RestoredQueuedMessage,
+} from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findMostRecentSessionWithContinuation } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
@@ -608,8 +613,7 @@ export class RpcUserInputGate {
 
 	/** Call from {@link RpcInputDispatcher.dispatch} before the handler is queued. */
 	accept(command: RpcCommand): void {
-		const isAbort =
-			command.type === "abort" || command.type === "abort_and_prompt" || command.type === "abort_and_restore_queue";
+		const isAbort = isRpcAbort(command);
 		if (!isAbort && !NUMBERED_TYPES.has(command.type)) return;
 		const sequence = ++this.#sequence;
 		this.#acceptedAt.set(command, sequence);
@@ -636,6 +640,62 @@ export class RpcUserInputGate {
 			() => {},
 		);
 		return run;
+	}
+}
+
+/** Whether `command` is one of the three abort frames. */
+function isRpcAbort(command: RpcCommand): boolean {
+	return command.type === "abort" || command.type === "abort_and_prompt" || command.type === "abort_and_restore_queue";
+}
+
+/**
+ * Lets an `abort` or `abort_and_prompt` frame reach a direct `compact` or `handoff` that the serial queue holds it
+ * behind.
+ *
+ * The pass keeps its place, so every frame behind it still waits for its answer. An `abort` or `abort_and_prompt` read
+ * after the pass's frame stops the pass at once: as it is read when the pass runs, or before the pass touches the session
+ * when it was read while the pass still waited. The abort frame itself then runs in its own place. An abort read while
+ * startup still runs stops nothing: startup's held `compact` and `handoff` run whether or not an abort followed them.
+ * `abort_and_restore_queue` stops nothing early either: it takes the queued input back before it aborts, which it can
+ * only do in its own place without running ahead of earlier frames that edit that queue.
+ *
+ * A running pass stops through its maintenance record: the signal {@link begin} returns is one the pass takes its
+ * record with, so aborting it cancels the record.
+ */
+export class RpcDirectPasses {
+	#sequence = 0;
+	readonly #readAt = new WeakMap<object, number>();
+	/** The number the latest `abort` or `abort_and_prompt` read after startup was read at. */
+	#lastAbortAt = 0;
+	/** The direct pass running now: the number its frame was read at, and the controller that stops it. */
+	#running: { sequence: number; controller: AbortController } | undefined;
+
+	/** Call as each frame is read, before it is queued. */
+	accept(command: RpcCommand, startupComplete: boolean): void {
+		// `isRecord` because a frame is untrusted input: a primitive one cannot key a weak collection.
+		if (!isRecord(command)) return;
+		const sequence = ++this.#sequence;
+		this.#readAt.set(command, sequence);
+		if (!startupComplete || (command.type !== "abort" && command.type !== "abort_and_prompt")) return;
+		this.#lastAbortAt = sequence;
+		this.#running?.controller.abort(USER_INTERRUPT_LABEL);
+	}
+
+	/**
+	 * A direct pass is about to start: the signal it takes its maintenance record with. It is already aborted when an
+	 * abort was read after the pass's frame, and the pass must then not start.
+	 */
+	begin(command: RpcCommand): AbortSignal {
+		const controller = new AbortController();
+		const sequence = this.#readAt.get(command) ?? this.#sequence;
+		this.#running = { sequence, controller };
+		if (this.#lastAbortAt > sequence) controller.abort(USER_INTERRUPT_LABEL);
+		return controller.signal;
+	}
+
+	/** The pass whose signal this is answered. */
+	end(signal: AbortSignal): void {
+		if (this.#running?.controller.signal === signal) this.#running = undefined;
 	}
 }
 
@@ -2158,6 +2218,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						// An RPC client's command: input from outside the session.
 						origin: "outside",
 						signal: builtinAbort.signal,
+						// A `/compact` or `/handoff` also ends when the client goes: closing stdin cancels it before it
+						// commits, and refuses one that reaches its turn afterwards before it touches the session.
+						maintenanceInitiator: "rpc-slash",
+						maintenanceSignal: AbortSignal.any([builtinAbort.signal, rpcInputClosed.signal]),
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -2213,6 +2277,49 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const abortBuiltinCommands = (reason: string): void => {
 		for (const controller of builtinCommandAborts) controller.abort(reason);
 		builtinCommandAborts.clear();
+	};
+
+	// Aborted as soon as stdin ends, while startup still runs too: the client is gone. Every `compact` and `handoff`
+	// the client sent, direct or slash, takes its maintenance record with this signal, so closing stdin cancels a pass
+	// that runs or waits before it commits, and one that comes to its turn afterwards is refused before it touches the
+	// session. Ordinary frames are not affected: they still run, in order, before the process exits.
+	const rpcInputClosed = new AbortController();
+	const directPasses = new RpcDirectPasses();
+
+	/**
+	 * A direct `compact` or `handoff` in its serial place, with `run` as its session call. Refusals that need no record
+	 * come first and touch nothing: stdin closed, or an abort read after the frame stopped it while it waited (both
+	 * `cancelled`), then the frame's own `refuse` (`refused` with its reason). Then the frame takes the session's
+	 * maintenance record, which an abort read after the frame or stdin closing cancels. `cancelled` when the record
+	 * was cancelled and settled so; any other failure, one that lands as it is cancelled included, is thrown.
+	 */
+	const runDirectPass = async <T>(
+		command: RpcCommand,
+		kind: ManualPassKind,
+		run: (pass: ManualPass) => Promise<T>,
+		refuse?: () => string | undefined,
+	): Promise<{ status: "cancelled" } | { status: "refused"; reason: string } | { status: "ran"; result: T }> => {
+		const stop = directPasses.begin(command);
+		let pass: ManualPass | undefined;
+		try {
+			if (stop.aborted || rpcInputClosed.signal.aborted) return { status: "cancelled" };
+			const reason = refuse?.();
+			if (reason !== undefined) return { status: "refused", reason };
+			pass = session.beginManualPass(kind, "rpc", {
+				signal: AbortSignal.any([stop, rpcInputClosed.signal]),
+				releaseOwner: "record",
+			});
+			return { status: "ran", result: await run(pass) };
+		} catch (err) {
+			if (pass?.signal.aborted) {
+				pass.abandonIfUnclaimed();
+				if ((await pass.settled) === "cancelled") return { status: "cancelled" };
+			}
+			throw err;
+		} finally {
+			pass?.abandonIfUnclaimed();
+			directPasses.end(stop);
+		}
 	};
 
 	// Handle a single command
@@ -2806,8 +2913,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "compact": {
-				const result = await session.compact(command.customInstructions, { origin: "outside" });
-				return success(id, "compact", result);
+				// An abort read after this frame stops the pass at once (RpcDirectPasses); a frame behind it still waits.
+				const outcome = await runDirectPass(command, "compact", pass =>
+					session.compact(command.customInstructions, { origin: "outside", pass }),
+				);
+				if (outcome.status === "ran") return success(id, "compact", outcome.result);
+				return error(id, "compact", outcome.status === "cancelled" ? "Compaction cancelled" : outcome.reason);
 			}
 
 			case "set_auto_compaction": {
@@ -2916,14 +3027,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "handoff": {
-				// Resetting the agent mid-stream lets the live turn keep emitting into a
-				// session that handoff has already torn down. Refuse while a prompt is in
-				// flight (mirrors the TUI /handoff guard).
-				if (session.isStreaming) {
-					return error(id, "handoff", "Cannot hand off while a response is in progress");
-				}
-				const result = await session.handoff(command.customInstructions, { origin: "outside" });
-				return success(id, "handoff", result ? { savedPath: result.savedPath } : null);
+				// An abort read after this frame stops the pass at once (RpcDirectPasses); a frame behind it still waits.
+				// Resetting the agent mid-stream lets the live turn keep emitting into a session that handoff has
+				// already torn down: refused while a prompt is in flight (mirrors the TUI /handoff guard), before the
+				// handoff takes the session, but after the checks that answer a frame the client withdrew or left.
+				const outcome = await runDirectPass(
+					command,
+					"handoff",
+					pass => session.handoff(command.customInstructions, { origin: "outside", pass }),
+					() => (session.isStreaming ? "Cannot hand off while a response is in progress" : undefined),
+				);
+				if (outcome.status === "cancelled") return error(id, "handoff", "Handoff cancelled");
+				if (outcome.status === "refused") return error(id, "handoff", outcome.reason);
+				return success(id, "handoff", outcome.result ? { savedPath: outcome.result.savedPath } : null);
 			}
 
 			// =================================================================
@@ -3201,6 +3317,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
 		acceptInput: command => {
 			inputGate.accept(command);
+			directPasses.accept(command, startupComplete);
 			// `isRecord` because a frame is untrusted input: a primitive one cannot key a weak
 			// collection, and `handleCommandImpl` answers it as an unknown command anyway.
 			if (startupComplete || !isRecord(command)) return;
@@ -3214,16 +3331,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// and the loop keeps running instead of throwing out of the reader and killing the whole process
 	// (issue #5194).
 	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
-	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
+	// Input ending, while startup still runs too, means the client is gone: its compactions and handoffs are cancelled
+	// at once (`rpcInputClosed`), and while startup runs no client is left to answer a dialog it awaits: reject them.
 	const inputRead = readRpcInputFrames(
 		input,
 		parsed => inputDispatcher.dispatch(parsed),
 		message => output(error(undefined, "parse", message)),
 	);
-	const rejectStartupDialogs = (): void => {
+	const onInputEnded = (): void => {
+		rpcInputClosed.abort("RPC client disconnected");
 		if (!startupComplete) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
 	};
-	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
+	inputRead.then(onInputEnded, onInputEnded);
 
 	// Set up extensions with RPC-based UI context
 	await initializeExtensions(session, {
@@ -3296,6 +3415,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
 	// first so active/queued commands can settle, then drain accepted work.
+	// Its compactions and handoffs, direct or slash, were cancelled when stdin
+	// ended (`rpcInputClosed`): the drain waits for no pass, and none commits.
 	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
@@ -3308,7 +3429,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await liveBridge.stop();
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park
-	// the drain: tear it down now that the client is gone.
+	// the drain: tear it down now that the client is gone. A backgrounded
+	// /compact or /handoff already ended with stdin.
 	abortBuiltinCommands("RPC client disconnected");
 	await shutdownCoordinator.drain();
 	subagentRegistry?.dispose();

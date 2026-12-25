@@ -4,8 +4,46 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { getThemeByName, setThemeInstance, type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import {
+	MaintenanceBusyError,
+	type ManualPass,
+	ManualPassNoOpError,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { Container, Spacer } from "@oh-my-pi/pi-tui";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { type BeginFakeManualPass, type FakeManualPass, fakeManualPasses } from "./helpers/fake-manual-pass";
+
+/**
+ * {@link fakeManualPasses}, plus the claim a fake session's `compact` makes on the record it is handed: a claimed
+ * record ignores `abandonIfUnclaimed`, and its `release` runs the terminal's release walk once and then settles.
+ */
+function claimingManualPasses() {
+	const fake = fakeManualPasses();
+	const claimed = new Set<ManualPass>();
+	const beginManualPass: BeginFakeManualPass = (kind, initiator, options) => {
+		const pass = fake.beginManualPass(kind, initiator, options);
+		const settle = pass.abandonIfUnclaimed.bind(pass);
+		pass.abandonIfUnclaimed = outcome => {
+			if (!claimed.has(pass)) settle(outcome);
+		};
+		pass.release = async walk => {
+			if (!claimed.delete(pass)) return;
+			try {
+				await walk({
+					signal: new AbortController().signal,
+					stage: () => {},
+					transferTo: () => {
+						throw new Error("This fake hands no successor");
+					},
+				});
+			} finally {
+				settle("no-op");
+			}
+		};
+		return pass;
+	};
+	return { fake, beginManualPass, claim: (pass: ManualPass | undefined) => pass && claimed.add(pass) };
+}
 
 /**
  * Contract under test: `CommandController.executeCompaction` must not leak
@@ -23,6 +61,7 @@ import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
  * drive.
  */
 function buildCtx(compact: InteractiveModeContext["session"]["compact"]) {
+	const passes = fakeManualPasses();
 	const chatContainer = new Container();
 	const statusContainer = new Container();
 	// Pre-existing transcript content. The regression we defend leaked an extra
@@ -44,14 +83,13 @@ function buildCtx(compact: InteractiveModeContext["session"]["compact"]) {
 		chatContainer,
 		statusContainer,
 		ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
-		session: { compact },
-		// handleCompactCommand compacts only a session with at least two messages.
-		sessionManager: { isHistoryLoaded: () => true, getEntries: () => [{ type: "message" }, { type: "message" }] },
+		// The compaction takes its record first; this session's `compact` never claims it, so the terminal settles it.
+		session: { compact, beginManualPass: passes.beginManualPass },
 		rebuildChatFromMessages,
 		statusLine: { invalidate: vi.fn() },
 		updateEditorTopBorder: vi.fn(),
 		showError,
-		flushCompactionQueue: vi.fn(async () => undefined),
+		releaseCompactionQueue: vi.fn(async () => undefined),
 		keybindings: KeybindingsManager.inMemory(),
 		// executeCompaction consults display.collapseCompacted on the ok path to
 		// decide whether the rebuild replaces the terminal transcript.
@@ -60,12 +98,21 @@ function buildCtx(compact: InteractiveModeContext["session"]["compact"]) {
 
 	return {
 		ctx,
+		passes,
 		chatContainer,
 		statusContainer,
 		rebuildChatFromMessages,
 		showError,
 		statusAtRebuild: () => statusChildrenAtRebuild,
 	};
+}
+
+/** The terminal record a compaction took, one only, settled by the time the call returned. */
+function expectOneSettledTerminalRecord(passes: { passes: FakeManualPass[]; current: FakeManualPass | undefined }) {
+	expect(passes.passes.map(pass => [pass.kind, pass.initiator, pass.releaseOwner])).toEqual([
+		["compact", "terminal", "terminal"],
+	]);
+	expect(passes.current).toBeUndefined();
 }
 
 describe("executeCompaction UI lifecycle", () => {
@@ -93,7 +140,7 @@ describe("executeCompaction UI lifecycle", () => {
 		const compact = vi.fn(async () => {
 			throw new CompactionCancelledError();
 		});
-		const { ctx, chatContainer, statusContainer, rebuildChatFromMessages, showError } = buildCtx(compact);
+		const { ctx, passes, chatContainer, statusContainer, rebuildChatFromMessages, showError } = buildCtx(compact);
 		const childrenBefore = chatContainer.children.length;
 
 		const controller = new CommandController(ctx);
@@ -107,6 +154,7 @@ describe("executeCompaction UI lifecycle", () => {
 		// Proof the cancel branch ran instead of the success branch.
 		expect(showError).toHaveBeenCalledWith("Compaction cancelled");
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
+		expectOneSettledTerminalRecord(passes);
 	});
 
 	it("drains the loader after a successful compaction resolves", async () => {
@@ -115,7 +163,7 @@ describe("executeCompaction UI lifecycle", () => {
 			firstKeptEntryId: "",
 			tokensBefore: 0,
 		}));
-		const { ctx, statusContainer, rebuildChatFromMessages, statusAtRebuild } = buildCtx(compact);
+		const { ctx, passes, statusContainer, rebuildChatFromMessages, statusAtRebuild } = buildCtx(compact);
 
 		const controller = new CommandController(ctx);
 		const outcome = await controller.executeCompaction();
@@ -130,6 +178,9 @@ describe("executeCompaction UI lifecycle", () => {
 		// finally that runs afterward: the status container was already empty at
 		// the instant rebuildChatFromMessages ran (1 leaked loader without the fix).
 		expect(statusAtRebuild()).toBe(0);
+		expectOneSettledTerminalRecord(passes);
+		// The session call got the record the terminal took.
+		expect((compact.mock.calls[0] as unknown[] | undefined)?.[1]).toMatchObject({ pass: passes.passes[0] });
 	});
 
 	// A compaction takes its origin from its caller and never forces one.
@@ -170,13 +221,31 @@ describe("executeCompaction UI lifecycle", () => {
 });
 
 describe("compaction queued for the next yield", () => {
+	let priorTheme: Theme | undefined;
+
+	beforeAll(async () => {
+		// A compaction that runs builds the compacting Loader, which colorizes through the active theme.
+		priorTheme = theme;
+		const dark = await getThemeByName("dark");
+		if (!dark) throw new Error("Expected dark theme");
+		setThemeInstance(dark);
+	});
+
+	afterAll(() => {
+		if (priorTheme) setThemeInstance(priorTheme);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	/** `agentRun`: the agent loop streams; `promptSetup`: a prompt is in pre-dispatch setup (no agent run
-	 *  yet); `retrying`: an auto-retry waits out its backoff; `transitioning`: a session switch is applying;
-	 *  `compactingChecks`: how many `isCompacting` reads report a pass started elsewhere. */
+	 *  yet); `retrying`: an auto-retry waits out its backoff; `transitioning`: a session switch is applying. */
 	function buildYieldCtx(
 		onWaitForIdle: (state: { agentRun: boolean; promptSetup: boolean; retrying: boolean }) => void = () => {},
 	) {
-		const state = { agentRun: false, promptSetup: false, retrying: false, transitioning: false, compactingChecks: 0 };
+		const state = { agentRun: false, promptSetup: false, retrying: false, transitioning: false };
+		const passes = claimingManualPasses();
 		const session = {
 			agent: {
 				state: {
@@ -191,11 +260,6 @@ describe("compaction queued for the next yield", () => {
 			get isRetrying() {
 				return state.retrying;
 			},
-			get isCompacting() {
-				if (state.compactingChecks === 0) return false;
-				state.compactingChecks--;
-				return true;
-			},
 			hasAdmittedSubmission: false,
 			queuedMessageCount: 0,
 			hasPendingAsyncWork: () => false,
@@ -209,11 +273,20 @@ describe("compaction queued for the next yield", () => {
 			waitForSessionTransition: vi.fn(async () => {
 				state.transitioning = false;
 			}),
+			beginManualPass: passes.beginManualPass,
+			get currentManualPass() {
+				return passes.fake.current;
+			},
+			// The session's pass claims the record it is handed; nothing to compact here is its no-op.
+			compact: vi.fn(async (_instructions?: string, options?: { pass?: ManualPass }) => {
+				passes.claim(options?.pass);
+				throw new ManualPassNoOpError("Nothing to compact (session too small)");
+			}),
 		};
-		const compactingAtFlush: boolean[] = [];
-		const flushCompactionQueue = vi.fn(async () => {
-			compactingAtFlush.push(state.compactingChecks > 0);
-		});
+		const flushCompactionQueue = vi.fn(async () => {});
+		const releaseCompactionQueue = vi.fn(
+			async (_pass: ManualPass, _context: unknown, _options?: { returnToEditor?: boolean }) => undefined,
+		);
 		const sessionManager = {
 			branch: [{ id: "e1" }, { id: "e2" }],
 			getSessionId: () => "s1",
@@ -225,27 +298,59 @@ describe("compaction queued for the next yield", () => {
 			session,
 			sessionManager,
 			yieldCompaction: { text: "/compact soft", sessionId: "s1", leafId: "e1", mode: "soft" },
-			compactionQueuedMessages: [],
+			compactionQueuedMessages: [{ text: "held follow-up", mode: "followUp" }],
+			compactionQueueOrigin: undefined,
+			loadingAnimation: undefined,
+			statusContainer: new Container(),
+			keybindings: KeybindingsManager.inMemory(),
+			ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
+			statusLine: { invalidate: vi.fn() },
+			rebuildChatFromMessages: vi.fn(),
 			updatePendingMessagesDisplay: vi.fn(),
 			showStatus: vi.fn(),
 			showWarning: vi.fn(),
+			showError: vi.fn(),
 			restoreCompactionQueueToEditor: vi.fn(),
 			flushCompactionQueue,
+			releaseCompactionQueue,
 			waitForSubmissionDispatches: vi.fn(async () => {}),
 			hasPendingSubmission: () => false,
 		} as unknown as InteractiveModeContext;
 		const controller = new CommandController(ctx);
 		const handleCompactCommand = vi.spyOn(controller, "handleCompactCommand");
-		return { state, ctx, sessionManager, controller, handleCompactCommand, flushCompactionQueue, compactingAtFlush };
+		return {
+			state,
+			ctx,
+			session,
+			passes: passes.fake,
+			sessionManager,
+			controller,
+			handleCompactCommand,
+			flushCompactionQueue,
+			releaseCompactionQueue,
+		};
+	}
+
+	/** The arguments a yield `/compact soft` runs with: no pre-release hook, the record the watcher took (R3.3). */
+	function expectYieldCompactionCall(
+		handleCompactCommand: { mock: { calls: unknown[][] } },
+		passes: { passes: FakeManualPass[] },
+	): void {
+		expect(handleCompactCommand.mock.calls).toEqual([
+			[undefined, "soft", undefined, { origin: "outside", pass: passes.passes[0] }],
+		]);
+		expect(passes.passes.map(pass => [pass.kind, pass.initiator, pass.releaseOwner])).toEqual([
+			["compact", "terminal", "terminal"],
+		]);
 	}
 
 	it("runs the queued compaction once the session is idle", async () => {
-		const { ctx, controller, handleCompactCommand } = buildYieldCtx();
+		const { ctx, passes, controller, handleCompactCommand } = buildYieldCtx();
 		handleCompactCommand.mockResolvedValue("ok");
 
 		await controller.runYieldCompaction();
 
-		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, "soft", expect.any(Function), { origin: "outside" });
+		expectYieldCompactionCall(handleCompactCommand, passes);
 		expect(ctx.yieldCompaction).toBeUndefined();
 	});
 
@@ -269,7 +374,7 @@ describe("compaction queued for the next yield", () => {
 
 	it("runs once a prompt still in setup bails without starting a run", async () => {
 		let idleWaits = 0;
-		const { state, controller, handleCompactCommand } = buildYieldCtx(current => {
+		const { state, passes, controller, handleCompactCommand } = buildYieldCtx(current => {
 			// The prompt bails before the second idle check.
 			if (++idleWaits === 2) current.promptSetup = false;
 		});
@@ -278,33 +383,41 @@ describe("compaction queued for the next yield", () => {
 
 		await controller.runYieldCompaction();
 
-		expect(handleCompactCommand).toHaveBeenCalledWith(undefined, "soft", expect.any(Function), { origin: "outside" });
+		expectYieldCompactionCall(handleCompactCommand, passes);
 	});
 
-	it("releases held follow-ups when there is nothing to compact", async () => {
-		const { ctx, controller, flushCompactionQueue } = buildYieldCtx();
+	// R4.3: the terminal counts no messages before the call; the session's pass reports the no-op, and the
+	// record's release (not a flush) sends the held follow-ups.
+	it("releases held follow-ups through its record's release when there is nothing to compact", async () => {
+		const { ctx, session, passes, controller, flushCompactionQueue, releaseCompactionQueue } = buildYieldCtx();
 
 		await controller.runYieldCompaction();
 
-		expect(ctx.showWarning).toHaveBeenCalledWith("Nothing to compact (no messages yet)");
-		expect(flushCompactionQueue).toHaveBeenCalled();
-	});
-
-	it("leaves the flush to a compaction that ran", async () => {
-		const { controller, handleCompactCommand, flushCompactionQueue } = buildYieldCtx();
-		// `executeCompaction` runs the before-flush hook, then flushes (and on failure re-queues) the batch.
-		handleCompactCommand.mockImplementation(async (_instructions, _mode, beforeFlush) => {
-			await beforeFlush?.("ok");
-			return "ok";
+		expect(session.compact).toHaveBeenCalledTimes(1);
+		expect(ctx.showWarning).toHaveBeenCalledWith("Nothing to compact (session too small)");
+		expect(releaseCompactionQueue).toHaveBeenCalledTimes(1);
+		expect(releaseCompactionQueue).toHaveBeenCalledWith(passes.passes[0], expect.anything(), {
+			returnToEditor: false,
 		});
+		expect(flushCompactionQueue).not.toHaveBeenCalled();
+		expect(passes.current).toBeUndefined();
+		// The follow-ups stay for that release (here a stub): the yield itself touches none of them.
+		expect(ctx.compactionQueuedMessages.map(message => message.text)).toEqual(["held follow-up"]);
+	});
+
+	// R3.3: the follow-ups go out with the release of the compaction's own record; the yield never flushes.
+	it("leaves the follow-ups to the release of the compaction it ran", async () => {
+		const { controller, handleCompactCommand, flushCompactionQueue } = buildYieldCtx();
+		handleCompactCommand.mockResolvedValue("ok");
 
 		await controller.runYieldCompaction();
 
+		expect(handleCompactCommand).toHaveBeenCalledTimes(1);
 		expect(flushCompactionQueue).not.toHaveBeenCalled();
 	});
 
 	it("hands the request back after the tree moved to another branch", async () => {
-		const { ctx, sessionManager, controller, handleCompactCommand, flushCompactionQueue } = buildYieldCtx();
+		const { ctx, passes, sessionManager, controller, handleCompactCommand, flushCompactionQueue } = buildYieldCtx();
 		// Tree navigation reuses the session: the leaf the request was queued at is off the new branch.
 		sessionManager.branch = [{ id: "e3" }];
 
@@ -313,16 +426,23 @@ describe("compaction queued for the next yield", () => {
 		expect(ctx.restoreCompactionQueueToEditor).toHaveBeenCalledTimes(1);
 		expect(handleCompactCommand).not.toHaveBeenCalled();
 		expect(flushCompactionQueue).not.toHaveBeenCalled();
+		expect(passes.passes).toHaveLength(0);
 	});
 
-	it("releases held follow-ups after a compaction started elsewhere ends", async () => {
-		const { state, controller, handleCompactCommand, compactingAtFlush } = buildYieldCtx();
-		state.compactingChecks = 3;
+	// R3.3: a pass that already holds the session refuses the yield `/compact` (no wait loop, no flush); its
+	// follow-ups stay queued, with the position they were queued at, for that pass's release.
+	it("leaves held follow-ups to a pass that already holds the session", async () => {
+		const { ctx, passes, controller, handleCompactCommand, flushCompactionQueue } = buildYieldCtx();
+		passes.refuseWith = new MaintenanceBusyError("Compaction already in progress");
 
 		await controller.runYieldCompaction();
 
+		expect(ctx.showWarning).toHaveBeenCalledWith("Skipped queued compaction: Compaction already in progress");
 		expect(handleCompactCommand).not.toHaveBeenCalled();
-		expect(compactingAtFlush).toEqual([false]);
+		expect(flushCompactionQueue).not.toHaveBeenCalled();
+		expect(ctx.yieldCompaction).toBeUndefined();
+		expect(ctx.compactionQueueOrigin).toEqual({ sessionId: "s1", leafId: "e1" });
+		expect(ctx.compactionQueuedMessages.map(message => message.text)).toEqual(["held follow-up"]);
 	});
 
 	it("waits for a session switch to settle before compacting", async () => {

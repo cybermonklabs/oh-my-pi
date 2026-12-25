@@ -24,6 +24,7 @@ import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { type BeginFakeManualPass, fakeManualPasses } from "./helpers/fake-manual-pass";
 
 interface FakeAcpBuiltinSession {
 	fastMode: boolean;
@@ -73,6 +74,8 @@ interface FakeAcpBuiltinSession {
 	applyMemoryBackend(): Promise<void>;
 	getToolByName(name: string): unknown;
 	compact(args?: string): Promise<void>;
+	/** `/compact` and `/handoff` take the session's maintenance record before they run. */
+	beginManualPass: BeginFakeManualPass;
 	getContextUsage(): { tokens?: number; contextWindow: number } | undefined;
 	getAvailableModels(): Array<{ provider: string; id: string; contextWindow?: number }>;
 	scopedModels: Array<{ model: { provider: string; id: string } }>;
@@ -183,6 +186,7 @@ function createRuntime() {
 		settings,
 		getToolByName: (_name: string) => undefined,
 		async compact(_args?: string) {},
+		beginManualPass: fakeManualPasses().beginManualPass,
 		getContextUsage: () => undefined,
 		getAvailableModels: () => [] as Array<{ provider: string; id: string; contextWindow?: number }>,
 		scopedModels: [],

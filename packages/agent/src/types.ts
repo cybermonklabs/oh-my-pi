@@ -133,6 +133,33 @@ export interface QueuedMessageGate {
 	release(messages: readonly AgentMessage[]): void;
 }
 
+/** The queue {@link QueuedDeliveryHold.stage} places a message in. */
+export type QueuedDeliveryQueue = QueuedMessageQueue;
+
+/**
+ * A hold on the delivery of queued input (`Agent.holdQueuedDelivery`). While any hold is up, a take returns only
+ * staged messages, oldest first across every hold and both queues, and never unstaged input.
+ */
+export interface QueuedDeliveryHold {
+	/**
+	 * Place `message` at the front of `queue`, ahead of unstaged input, after earlier staged messages; it becomes an
+	 * exemption taken in staging order: a take of `queue` returns it once it is the oldest staged message still queued.
+	 */
+	stage(queue: QueuedDeliveryQueue, message: AgentMessage): void;
+	/** Staging is complete: from now the hold ends by itself as soon as none of its staged messages is still queued. */
+	completeStaging(): void;
+	/** Staged messages of this hold still queued. */
+	readonly stagedPending: number;
+	/**
+	 * End the hold now (idempotent). Its staged messages still queued stay at the front of their queues as ordinary
+	 * input. Wakes steering waiters and emits the queue change when the last hold ends.
+	 */
+	release(): void;
+	readonly ended: boolean;
+	/** Resolves once the hold ended (by release or by completeStaging + empty). */
+	readonly whenEnded: Promise<void>;
+}
+
 /** Called once an aside has been inserted into the agent's live context. */
 export const ASIDE_MESSAGE_COMMIT = Symbol("aside-message-commit");
 /** Symbol-keyed handoff for one finalized, tool-owned stream speculation session. */

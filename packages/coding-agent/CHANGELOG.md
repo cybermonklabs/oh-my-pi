@@ -130,6 +130,10 @@
 
 ### Fixed
 
+- A message sent right after `/handoff` or `/compact` waits for the pass again instead of running first on the old history, also while a resumed session's stored prompt or older entries are still being read; Esc, an RPC `abort`, a closed RPC client or the session closing now stop the pass instead of letting it commit, and `/handoff` stops an idle compaction that is only reading the history instead of failing.
+- Closing RPC stdin cancels direct and slash compact and handoff requests before they commit.
+- An ACP cancel now also stops a compaction or handoff that an extension or the SDK started while no prompt turn runs.
+- When Esc stops the turn that a finished `/compact` or `/handoff` started for the messages typed during it, and one of those messages is still waiting to be sent, a steer from the SDK, an RPC client or another agent no longer starts a turn: it waits until you send something, and goes after the waiting message.
 - Remote MCP servers can recover without a restart when their first connection fails after a header command returns no value. A command failure from another request does not trigger a retry, and disconnecting or replacing the server with an on-demand config cancels its retry.
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
 - A completed assistant reply stays in the journal when the user interrupts while its request capture settles. HTTP capture skips requests whose local send throws before accepting them.
