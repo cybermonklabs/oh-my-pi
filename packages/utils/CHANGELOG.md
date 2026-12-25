@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `currentLogPath()`, the log file this process is writing now, which after a size or local-day rotation is a later part than `getLogPath()`'s `omp.<day>.<pid>.log`.
+
+### Fixed
+
+- Fixed a rotated process log reading as a process that went silent: the part that fills now ends by naming the part that continues it, the new part begins by naming the part it continues from, and a retention sweep that removes other parts of the same run names them in every part it keeps.
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

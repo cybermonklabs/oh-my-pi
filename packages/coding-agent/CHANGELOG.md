@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `/debug` log view and a report bundle's log tail now follow a process past a log rotation: after the log rolls at its size bound they show the part being written, not the frozen first part that reads as a process that stopped logging.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added
