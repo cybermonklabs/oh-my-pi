@@ -163,6 +163,12 @@ export interface LeaseDb extends AsyncDisposable {
 	 * client would.
 	 */
 	lockLeaseRow(sessionId: string): Promise<() => Promise<void>>;
+	/**
+	 * Which of `ports` the server lists as the client port of a connection it still serves (MySQL's process list,
+	 * PostgreSQL's `pg_stat_activity`). The server lists a connection until it has run everything its client sent,
+	 * also after that client died.
+	 */
+	connectedPorts(ports: readonly number[]): Promise<number[]>;
 	/** Drop the fixture's tables and close its clients; narrows AsyncDisposable's PromiseLike to Promise. */
 	[Symbol.asyncDispose](): Promise<void>;
 }
@@ -244,6 +250,16 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		},
 		async ageLease(sessionId, ms) {
 			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1 WHERE session_id = @2`, [ms, sessionId]);
+		},
+		async connectedPorts(ports) {
+			if (adapter === "sqlite") throw new Error("a SQLite database has no server connections");
+			if (ports.length === 0) return [];
+			const query =
+				adapter === "postgres"
+					? "SELECT client_port AS port FROM pg_catalog.pg_stat_activity WHERE client_port IS NOT NULL"
+					: "SELECT SUBSTRING_INDEX(HOST, ':', -1) AS port FROM information_schema.PROCESSLIST";
+			const listed = new Set((await sql(query)).map(row => Number(row.port)));
+			return ports.filter(port => listed.has(port));
 		},
 		async lockLeaseRow(sessionId) {
 			const locker = leaseClient(dsn);
@@ -544,6 +560,8 @@ interface ProxyPair {
 	timer: Timer | undefined;
 	/** The parser of what this connection's client sends, while the proxy records (see {@link TcpProxy.recordPostgres}). */
 	wire: PostgresFrontendParser | undefined;
+	/** Whether the client's side closed; a connection to the database that opens after that closes at once. */
+	clientClosed: boolean;
 }
 
 /** One statement a PostgreSQL client ran through a recording {@link TcpProxy}, as the wire carried it. */
@@ -654,6 +672,7 @@ export class TcpProxy {
 	#delayMs = 0;
 	#record: WireRecord | undefined;
 	#connections = 0;
+	readonly #upstreamPorts: number[] = [];
 
 	private constructor(upstream: Upstream) {
 		this.#server = Bun.listen<ProxyPair>({
@@ -667,6 +686,7 @@ export class TcpProxy {
 						delayed: [],
 						timer: undefined,
 						wire: this.#record ? new PostgresFrontendParser(++this.#connections, this.#record) : undefined,
+						clientClosed: false,
 					};
 					client.data = pair;
 					this.#pairs.add(pair);
@@ -692,7 +712,9 @@ export class TcpProxy {
 					void connecting.then(
 						socket => {
 							pair.toUpstream.socket = socket;
+							this.#upstreamPorts.push(socket.localPort);
 							if (!this.#frozen) this.#flush(pair.toUpstream);
+							if (pair.clientClosed) socket.end();
 						},
 						() => client.end(),
 					);
@@ -705,6 +727,7 @@ export class TcpProxy {
 				},
 				drain: client => this.#flush(client.data.toClient, client),
 				close: client => {
+					client.data.clientClosed = true;
 					client.data.toUpstream.socket?.end();
 					this.#pairs.delete(client.data);
 				},
@@ -727,6 +750,14 @@ export class TcpProxy {
 			return TcpProxy.start({ unix: path.join(socketDir, `.s.PGSQL.${parsed.port || "5432"}`) });
 		}
 		return TcpProxy.start({ hostname: parsed.hostname, port: Number(parsed.port) });
+	}
+
+	/**
+	 * The local port of each connection this proxy opened to the database, in the order it opened them: the client
+	 * port the database lists for that connection.
+	 */
+	upstreamPorts(): number[] {
+		return [...this.#upstreamPorts];
 	}
 
 	/** `url` with its host and port replaced by this proxy's. */
@@ -826,7 +857,8 @@ export class TcpProxy {
  * 30 s and every non-zero exit 22 s: on 2026-11-22 at load 800 to 1,400, 52 of 52 resume rows passed with the longest
  * at 205.5 s (18:50 to 19:47Z), and 25 of 25 named rows passed with the longest at 562.3 s (20:27 to 21:20Z, the MySQL
  * row "moves a second live process to a fork…"). Twice 562.3 s, rounded up, is 1,125,000 ms. The current forcing kit
- * holds starts only; it does not repeat that historical exit hold.
+ * holds starts only; it does not repeat that historical exit hold. The guard only has to exceed correct runs, so that
+ * difference changes nothing.
  */
 export const ROW_GUARD_MS = 1_125_000;
 

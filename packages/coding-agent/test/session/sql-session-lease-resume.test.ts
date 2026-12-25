@@ -31,9 +31,10 @@ import {
 
 // These tests use real processes and leases on the database clock, which no fake timer reaches. Takeover and exit
 // facts are awaited within ROW_GUARD_MS rather than short startup or exit deadlines. Elapsed-time assertions check
-// minimum waits; brief exit probes check that a process is still running. A live holder's opener uses a short
-// openClaimWaitMs so its wait runs out without spending a whole lease expiry; the row ages a killed holder's lease
-// past expiry once the resume says it waits on it.
+// minimum waits; brief exit probes check that a process is still running. A live holder, and each process that meets
+// it, use STILL_LEASE, so the holder holds its session for the whole row on its expiry alone; its opener uses a short
+// openClaimWaitMs so its wait runs out without spending a whole lease expiry. The row ages a killed holder's lease past
+// expiry once the resume says it waits on it.
 
 // A new id each run: file storage's claim is an OS lock keyed by the session id alone, machine-wide, so two runs of
 // this file at once under one fixed id would meet each other's holder.
@@ -45,13 +46,13 @@ const ID = Bun.randomUUIDv7();
 const LONG_WAIT_MS = ROW_GUARD_MS;
 /** Every row's timeout, and only its guard against a hang ({@link ROW_GUARD_MS}). */
 setDefaultTimeout(ROW_GUARD_MS);
-/** The wait of an open whose holder lives on: it runs out while the holder's 30 s lease holds. */
+/** The wait of an open whose holder lives on: it runs out while the holder's lease holds. */
 const HELD_WAIT_MS = 2000;
 /** Lease timings under which a process's heartbeat comes soon: a takeover or a lost row is found in a second. */
 const SHORT_LEASE = { expiryMs: 3000, heartbeatMs: 500 };
 /**
- * Lease timings for rows that age the database lease explicitly.
- * Database expiry and the local self-fence (expiryMs - heartbeatMs) both outlast {@link ROW_GUARD_MS}.
+ * Lease timings whose database expiry and local self-fence (expiryMs - heartbeatMs) both outlast {@link ROW_GUARD_MS}:
+ * a lease the row does not age stays fresh for the whole row, heartbeat or none.
  */
 const STILL_LEASE = { expiryMs: ROW_GUARD_MS * 3, heartbeatMs: ROW_GUARD_MS };
 /** File storage's wait for a holder that is still ending: {@link SESSION_OPEN_CLAIM_WAIT_MS}, which no option moves. */
@@ -91,9 +92,17 @@ function continueRecent(session: Session): Record<string, unknown> {
 
 const EXCLUSIVE = { OMP_SESSION_EXCLUSIVE: "1" };
 
+/**
+ * `config` for a live holder, and for a process that meets it, under {@link STILL_LEASE}. Both sides use it, since a
+ * claimant judges a lease by its own expiry.
+ */
+function liveHolder(config: LeaseProcessConfig): LeaseProcessConfig {
+	return { ...config, lease: STILL_LEASE };
+}
+
 /** `session`'s store configuration for a process whose open must see its wait run out while the holder lives. */
 function heldWait(session: Session): LeaseProcessConfig {
-	return { ...session.config, openClaimWaitMs: HELD_WAIT_MS };
+	return { ...liveHolder(session.config), openClaimWaitMs: HELD_WAIT_MS };
 }
 
 /** The exit code of `process` when it exits within `ms`, else `undefined`: for a check that it is still running. */
@@ -159,13 +168,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		it("moves a second live process to a fork before session_start, which names X and no continuation, and leaves X alone", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const session = await storedSession(db);
-			await using holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
+			await using holder = await LeaseProcess.start(liveHolder(session.config), db.dir.join("holder"));
 			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
 			const held = await db.row(session.file);
 
 			// On SQLite a wait as long as the row: one would show as the row's timeout. Elsewhere one that runs out.
 			const second = await LeaseProcess.start(
-				adapter === "sqlite" ? { ...session.config, openClaimWaitMs: LONG_WAIT_MS } : heldWait(session),
+				adapter === "sqlite" ? { ...liveHolder(session.config), openClaimWaitMs: LONG_WAIT_MS } : heldWait(session),
 				db.dir.join("second"),
 			);
 			const resumed = await second.run(resumeById(session, { turns: 2 }));
@@ -243,7 +252,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		it("with --continue, moves a second live process to a minted id before session_start, too", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const session = await storedSession(db);
-			await using holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
+			await using holder = await LeaseProcess.start(liveHolder(session.config), db.dir.join("holder"));
 			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
 			const held = await db.row(session.file);
 
@@ -306,9 +315,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 		it("with the automatic resume, claims the newest session at open without waiting, moving a held one off before session_start", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
+			const config = liveHolder({ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable });
 			// A wait as long as the row: one would show as the row's timeout.
 			await using second = await LeaseProcess.start(
-				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, openClaimWaitMs: LONG_WAIT_MS },
+				{ ...config, openClaimWaitMs: LONG_WAIT_MS },
 				db.dir.join("second"),
 			);
 			const cwd = db.dir.path();
@@ -318,10 +328,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const writer = await db.open({ claims: false });
 			await writer.writeText(file, transcript(ID, "before", cwd));
 			await writer.drain();
-			await using holder = await LeaseProcess.start(
-				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable },
-				db.dir.join("holder"),
-			);
+			await using holder = await LeaseProcess.start(config, db.dir.join("holder"));
 			expect((await holder.run({ op: "hold", file, sessionDir: dir })).sessionId).toBe(ID);
 			const held = await db.row(file);
 
@@ -348,7 +355,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			it(`with ${via === "rpc" ? "RPC open_session" : "switchSession"}, takes the lease before the id, so nothing sees X while it waits`, async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const session = await storedSession(db);
-				await using holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
+				await using holder = await LeaseProcess.start(liveHolder(session.config), db.dir.join("holder"));
 				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
 				const held = await db.row(session.file);
 
@@ -382,7 +389,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 		it("claims a fresh session at its first write, so a --resume of it from another process waits and moves off", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
-			const config = { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable };
+			const config = liveHolder({ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable });
 			const dir = db.dir.join("sessions");
 			await using first = await LeaseProcess.start(config, db.dir.join("first"));
 			const created = await first.run({ op: "create", cwd: db.dir.path(), sessionDir: dir });
@@ -413,7 +420,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("exits non-zero naming the holder when the session is still held after the wait, and writes no sibling", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const session = await storedSession(db);
-			await using holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
+			await using holder = await LeaseProcess.start(liveHolder(session.config), db.dir.join("holder"));
 			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
 			const before = await db.paths();
 
