@@ -156,24 +156,28 @@ it("flushes every settled inline block before handing the terminal to an externa
 });
 
 it("retires the same rows after closing an overlay following a handoff or a full exit", async () => {
-	await using handoff = await overlayTranscript(true);
-	await using full = await overlayTranscript(true);
-	await handoff.host.suspend(async () => {
-		expect(handoff.surface.main().some(node => handoff.host.retired(node))).toBe(false);
-		expect(handoff.buffer().some(row => row.startsWith("row-"))).toBe(false);
-	});
-	await full.host.stop();
-	expect(full.surface.main().every(node => full.host.retired(node))).toBe(true);
-	expect(full.buffer().filter(row => row.startsWith("row-"))).toHaveLength(30);
-	await full.restart();
-
-	for (const s of [handoff, full]) {
+	// A process has one terminal: a host started later takes its output from an earlier one, so each route runs alone.
+	const afterClose = async (route: "handoff" | "full"): Promise<string[]> => {
+		await using s = await overlayTranscript(true);
+		if (route === "handoff") {
+			await s.host.suspend(async () => {
+				expect(s.surface.main().some(node => s.host.retired(node))).toBe(false);
+				expect(s.buffer().some(row => row.startsWith("row-"))).toBe(false);
+			});
+		} else {
+			await s.host.stop();
+			expect(s.surface.main().every(node => s.host.retired(node))).toBe(true);
+			expect(s.buffer().filter(row => row.startsWith("row-"))).toHaveLength(30);
+			await s.restart();
+		}
 		await runUntilIdle(s.host);
 		s.overlay.set(false);
 		await runUntilIdle(s.host);
-	}
-	expect(handoff.buffer()).toEqual(full.buffer());
-	expect(handoff.buffer()).toEqual([...Array.from({ length: 30 }, (_, i) => `row-${i}`), "editor"]);
+		return s.buffer();
+	};
+	const handoff = await afterClose("handoff");
+	expect(await afterClose("full")).toEqual(handoff);
+	expect(handoff).toEqual([...Array.from({ length: 30 }, (_, i) => `row-${i}`), "editor"]);
 });
 
 it("suspends under a fullscreen overlay without flushing, then replays a queued clear once it closes", async () => {
