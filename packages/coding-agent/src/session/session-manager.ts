@@ -18,6 +18,7 @@ import {
 	getBlobsDir,
 	getProjectDir,
 	getSessionsDir,
+	highestSpillIdNamedInChunks,
 	isEexist,
 	isEnoent,
 	isEnotdir,
@@ -25,6 +26,7 @@ import {
 	isRecord,
 	logger,
 	pathIsWithin,
+	spillIdsNamedInChunks,
 	stringifyJson,
 	toError,
 	withLoopPhase,
@@ -48,7 +50,7 @@ import {
 } from "../secrets/session-store-mask";
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
-import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
+import { ArtifactManager, type ArtifactManagerApi, type TranscriptSpillIds } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
 	coldEntryForPersistence,
@@ -428,6 +430,18 @@ export async function copySessionArtifacts(
 			error: toError(error).message,
 		});
 	}
+}
+
+/** `lines`, held in memory and not on disk, read as a transcript's UTF-8 chunks. */
+async function* lineChunks(lines: readonly string[]): AsyncGenerator<Uint8Array> {
+	const encoder = new TextEncoder();
+	for (const line of lines) yield encoder.encode(line);
+}
+
+/** The journal a spill manager reads its ids from, and whether a move has since taken the session away from it. */
+interface SpillPlacement {
+	readonly sessionFile: string;
+	movedAway: boolean;
 }
 
 /**
@@ -1117,6 +1131,8 @@ interface SessionManagerStateSnapshot {
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
+	/** Whether the session is written even before its first assistant turn (a fork, an `ensureOnDisk`). */
+	forceFileCreation: boolean;
 	needsRewrite: boolean;
 	/** Entries and bytes the session file durably held, when that was known exactly. */
 	durable: { count: number; size: number } | undefined;
@@ -2094,6 +2110,14 @@ export class SessionManager {
 	 * {@link #moveOffSessionFile}, {@link createBranchedSession}). Never rejects.
 	 */
 	#pendingArtifactCopy: { sessionFile: string; done: Promise<void> } | undefined;
+	/** The move in flight ({@link moveTo}): a spill waits for it to place the transcript and the spill root together. */
+	#relocation: PromiseWithResolvers<void> | undefined;
+	/**
+	 * The placements of the spill managers made so far that no move has left ({@link #artifactManagerForSession}). A
+	 * move marks those of the journal it leaves: a scan of one reads nothing that is still there. A manager made later
+	 * at that path, for whatever session is there then, has a placement of its own.
+	 */
+	readonly #spillPlacements = new Set<SpillPlacement>();
 
 	private constructor(
 		cwd: string,
@@ -4932,13 +4956,90 @@ export class SessionManager {
 		if (this.#artifactManager && this.#artifactManagerLocalRoot === localRoot) return this.#artifactManager;
 
 		const pendingCopy = this.#pendingArtifactCopy;
+		const placement = sessionFile ? { sessionFile, movedAway: false } : undefined;
+		if (placement) this.#spillPlacements.add(placement);
 		this.#artifactManager = new ArtifactManager(
 			localRoot,
 			sessionDir,
 			sessionFile && pendingCopy?.sessionFile === sessionFile ? pendingCopy.done : undefined,
+			placement ? this.#transcriptSpillIds(placement) : undefined,
 		);
 		this.#artifactManagerLocalRoot = localRoot;
 		return this.#artifactManager;
+	}
+
+	/**
+	 * The spill ids the journal of `placement` names, read once it holds every entry this manager holds
+	 * ({@link #publishBeforeSpillScan}). Entries a move-off, a fork, a branch or a copy carried over from another
+	 * journal are this manager's entries: published, they name their ids here, whatever happens to that other journal
+	 * since. The entries storage has not confirmed yet, all of them while the session stays off disk, are read in
+	 * memory too. A journal that does not exist yet names none; one that cannot be read, or that a move took the
+	 * session away from before or while it was read, rejects, and the next spill reads it again.
+	 */
+	#transcriptSpillIds(placement: SpillPlacement): TranscriptSpillIds {
+		const { sessionFile } = placement;
+		const read = async <T>(
+			scan: (chunks: AsyncIterable<Uint8Array>) => Promise<T>,
+			merge: (journal: T, held: T) => T,
+		): Promise<T | undefined> => {
+			await this.#publishBeforeSpillScan(placement);
+			// Taken before the read yields: a publication during the read can put these rows in a journal the read
+			// has already found missing.
+			const held = this.#sessionFile === sessionFile ? this.#unconfirmedEntryLines() : [];
+			let named: T | undefined;
+			try {
+				named = await retryRacedRead(() => scan(transcriptByteChunks(sessionFile, this.#storage)));
+			} catch (error) {
+				if (!isEnoent(error) && !isEnotdir(error)) {
+					logger.warn("Could not read the spill ids a transcript names", {
+						sessionFile,
+						error: toError(error).message,
+					});
+					throw error;
+				}
+			}
+			const heldNamed = held.length > 0 ? await scan(lineChunks(held)) : undefined;
+			if (this.#relocation || placement.movedAway) {
+				throw new Error(`The session moved from ${sessionFile} while the spill ids it names were read`);
+			}
+			return named === undefined ? heldNamed : heldNamed === undefined ? named : merge(named, heldNamed);
+		};
+		return {
+			highest: async () => (await read(highestSpillIdNamedInChunks, Math.max)) ?? -1,
+			all: async () => (await read(spillIdsNamedInChunks, (a, b) => new Set([...a, ...b]))) ?? new Set<number>(),
+		};
+	}
+
+	/** The JSON lines of the entries storage has not confirmed (every entry while none is on disk), serialized now. */
+	#unconfirmedEntryLines(): string[] {
+		const durable = this.#durable;
+		const confirmed = durable?.generation === this.#entriesGeneration ? durable.confirmed : 0;
+		return this.#entries.slice(confirmed).map(entry => `${JSON.stringify(entry)}\n`);
+	}
+
+	/**
+	 * Publish every entry this manager holds to the journal of `placement` before a spill id scan reads it, while it is
+	 * the session's journal: a spill must not take an id an entry it holds names, and the journal names that id only
+	 * once the entry is there. A session that would not be written yet (no assistant turn, no forced creation) stays
+	 * off disk; the scan reads its entries in memory. A spill that began before a branch or a switch reads the journal
+	 * it began on as it is. Rejects when the publication is refused (`flush` rejects while storage is not proven to
+	 * hold every entry), or when a move took the session away from that journal.
+	 */
+	async #publishBeforeSpillScan(placement: SpillPlacement): Promise<void> {
+		await this.#moveSettled();
+		if (this.#sessionFile === placement.sessionFile) {
+			if (this.#hasUnsavedEntries()) await this.ensureOnDisk();
+			await this.flush();
+			await this.#moveSettled();
+		}
+		if (placement.movedAway) {
+			throw new Error(`The session moved from ${placement.sessionFile} before the spill ids it names were read`);
+		}
+	}
+
+	/** Settles once no move of the session is in flight ({@link moveTo}). */
+	async #moveSettled(): Promise<void> {
+		while (this.#relocation) await this.#relocation.promise;
 	}
 
 	#notifyLocationListeners(): void {
@@ -4994,6 +5095,7 @@ export class SessionManager {
 			expectedDiskSize: this.#expectedDiskSize,
 			oversizedLines: new Set(this.#oversizedLines),
 			onDisk: this.#fileIsCurrent,
+			forceFileCreation: this.#forceFileCreation,
 			needsRewrite: this.#rewriteRequired,
 			durable:
 				this.#durable?.generation === this.#entriesGeneration && this.#durable.issued === this.#durable.confirmed
@@ -5096,7 +5198,7 @@ export class SessionManager {
 		this.#oversizedLines = new Set(snapshot.oversizedLines);
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
-		this.#forceFileCreation = snapshot.onDisk;
+		this.#forceFileCreation = snapshot.onDisk || snapshot.forceFileCreation;
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
 		// A completed moveTo drops the stash, so a rollback restores it here.
@@ -6677,6 +6779,9 @@ export class SessionManager {
 			const dest = path.join(nextSessionDir, path.basename(source));
 			this.#sessionFileRelocating = { source, dest };
 		}
+		// A spill reads the transcript and claims a file at the spill root: it waits until the move has placed both.
+		const relocation = Promise.withResolvers<void>();
+		this.#relocation = relocation;
 
 		try {
 			if (this.#persist && this.#sessionFile) {
@@ -6793,6 +6898,13 @@ export class SessionManager {
 					];
 				}
 
+				if (sessionPathChanged) {
+					for (const placement of this.#spillPlacements) {
+						if (path.resolve(placement.sessionFile) !== path.resolve(oldSessionFile)) continue;
+						placement.movedAway = true;
+						this.#spillPlacements.delete(placement);
+					}
+				}
 				this.#sessionFile = newSessionFile;
 				this.#durable = undefined;
 				// The freshness expectation must describe the NEW path. A successful
@@ -6855,6 +6967,8 @@ export class SessionManager {
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 		} finally {
 			this.#sessionFileRelocating = null;
+			this.#relocation = undefined;
+			relocation.resolve();
 			// The destination is ours or untouched now.
 			destination?.release();
 			// Whether the move landed or rolled back, the path this manager
@@ -8074,13 +8188,29 @@ export class SessionManager {
 	/** Claim a spill id and file (`local://<id>.log`) without writing it. */
 	async allocateArtifactPath(): Promise<{ id?: string; path?: string }> {
 		if (this.#released) return {};
-		return this.#artifactManagerForSession().allocatePath();
+		const manager = this.#pinnedArtifactManager();
+		return (manager instanceof Promise ? await manager : manager).allocatePath();
 	}
 
 	/** Save `content` as a spill read back at `spillUrl(id)`; undefined once released. */
 	async saveArtifact(content: string): Promise<string | undefined> {
 		if (this.#released) return undefined;
-		return this.#artifactManagerForSession().save(content);
+		const manager = this.#pinnedArtifactManager();
+		return (manager instanceof Promise ? await manager : manager).save(content);
+	}
+
+	/**
+	 * The spill manager of the session a spill is called in, taken at once, before any await: a branch, a switch or a
+	 * fork that follows the call does not take the spill. While a move of that session is in flight the spill waits,
+	 * and takes the manager at the placement the move ends in when the session is still the one it was called in.
+	 */
+	#pinnedArtifactManager(): ArtifactManagerApi | Promise<ArtifactManagerApi> {
+		const pinned = this.#artifactManagerForSession();
+		if (!this.#relocation) return pinned;
+		const sessionId = this.#sessionId;
+		return this.#moveSettled().then(() =>
+			this.#sessionId === sessionId ? this.#artifactManagerForSession() : pinned,
+		);
 	}
 
 	async getArtifactPath(id: string): Promise<string | null> {

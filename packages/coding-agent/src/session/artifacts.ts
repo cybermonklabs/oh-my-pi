@@ -6,7 +6,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, logger, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
+import { isEexist, logger, SPILL_ID_LIMIT, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
 
 /**
@@ -72,6 +72,17 @@ export interface ArtifactManagerApi {
 }
 
 /**
+ * The spill ids a session's transcripts name, which {@link ArtifactManager} gives no new spill. Each rejects when a
+ * transcript cannot be read; one that does not exist yet names none.
+ */
+export interface TranscriptSpillIds {
+	/** The highest of them, or -1. */
+	highest(): Promise<number>;
+	/** Every one of them. */
+	all(): Promise<ReadonlySet<number>>;
+}
+
+/**
  * Manages spill storage for a session.
  *
  * Spills get sequential ids at the session's `local://` root. That root is
@@ -90,6 +101,12 @@ export class ArtifactManager implements ArtifactManagerApi {
 	#dirCreated = false;
 	#initPromise: Promise<void> | null = null;
 	readonly #ready: Promise<void> | undefined;
+	readonly #namedIds: TranscriptSpillIds | undefined;
+	/**
+	 * Once the counter reaches {@link SPILL_ID_LIMIT}: the ids the transcripts name, where the search for a free id
+	 * began, the next id to try, and whether the search has gone round to 0.
+	 */
+	#reuse: Promise<ReuseSearch> | null = null;
 
 	/**
 	 * @param dir The `local://` root that holds spill files. Created lazily on first save.
@@ -97,11 +114,15 @@ export class ArtifactManager implements ArtifactManagerApi {
 	 * @param ready Settles once `dir` is seeded (a session move copying the previous
 	 *   session's files in the background). Id scans and lookups wait for it,
 	 *   so new ids never collide with copied ones. Must not reject.
+	 * @param namedIds The spill ids the session's transcripts name. New ids start past the highest of them too, so a
+	 *   session whose directory was moved without all its files never gets an id its transcript already links to
+	 *   other output.
 	 */
-	constructor(dir: string, sessionDir: string | null, ready?: Promise<void>) {
+	constructor(dir: string, sessionDir: string | null, ready?: Promise<void>, namedIds?: TranscriptSpillIds) {
 		this.#dir = dir;
 		this.#sessionDir = sessionDir;
 		this.#ready = ready;
+		this.#namedIds = namedIds;
 	}
 
 	get dir(): string {
@@ -121,18 +142,44 @@ export class ArtifactManager implements ArtifactManagerApi {
 		// Memoize the first-use scan so it runs exactly once. Concurrent callers
 		// share the in-flight promise instead of each re-seeding #nextId across
 		// the readdir yield in #scanExistingIds (which would hand duplicate ids).
-		this.#initPromise ??= this.#scanExistingIds();
-		await this.#initPromise;
+		// A scan that could not read a transcript or the root seeds nothing: the
+		// spill that asked fails, and the next one scans again.
+		const init = (this.#initPromise ??= this.#scanExistingIds());
+		try {
+			await init;
+		} catch (error) {
+			if (this.#initPromise === init) this.#initPromise = null;
+			throw error;
+		}
 	}
 
-	/** Start ids past every `<N>.log` already at the root, so a resumed session never reuses one. */
+	/**
+	 * Start ids past every `<N>.log` already at the root, and past every id the transcript names, so a resumed
+	 * session never reuses one.
+	 */
 	async #scanExistingIds(): Promise<void> {
-		let maxId = -1;
-		for (const file of await this.#listFiles()) {
-			const id = spillIdOfFileName(file);
-			if (id !== undefined && id > maxId) maxId = id;
+		const named = (await this.#namedIds?.highest()) ?? -1;
+		this.#nextId = Math.max(named, await this.#highestFileId()) + 1;
+	}
+
+	/**
+	 * The highest spill id below {@link SPILL_ID_LIMIT} a file at the root has, or -1. A root that cannot be listed
+	 * reads as empty: the exclusive create in {@link allocatePath} still passes over every file it holds.
+	 */
+	async #highestFileId(): Promise<number> {
+		await this.#ready;
+		let files: string[];
+		try {
+			files = await fs.readdir(this.#dir);
+		} catch {
+			return -1;
 		}
-		this.#nextId = maxId + 1;
+		let highest = -1;
+		for (const file of files) {
+			const id = spillIdOfFileName(file);
+			if (id !== undefined && id < SPILL_ID_LIMIT && id > highest) highest = id;
+		}
+		return highest;
 	}
 
 	/**
@@ -143,7 +190,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 	async allocatePath(): Promise<{ id: string; path: string }> {
 		await this.#ensureDir();
 		for (;;) {
-			const id = String(this.#nextId++);
+			const id = String(await this.#takeId());
 			const filePath = path.join(this.#dir, spillFileName(id));
 			try {
 				const handle = await fs.open(filePath, "wx");
@@ -153,6 +200,41 @@ export class ArtifactManager implements ArtifactManagerApi {
 				if (!isEexist(err)) throw err;
 			}
 		}
+	}
+
+	/**
+	 * The next id to claim: the counter's while it is below {@link SPILL_ID_LIMIT}, the first id a scan does not read
+	 * back. From there, each id below the limit the transcripts do not name: from the lowest above the root's highest
+	 * file id up to the limit, then from 0 up to where that began; the root's files are passed over as they are
+	 * claimed. Rejects when none is left, or when a transcript cannot be read (and the next spill reads it again).
+	 */
+	async #takeId(): Promise<number> {
+		if (this.#nextId < SPILL_ID_LIMIT) return this.#nextId++;
+		const reuse = (this.#reuse ??= this.#startReuse());
+		let search: ReuseSearch;
+		try {
+			search = await reuse;
+		} catch (error) {
+			if (this.#reuse === reuse) this.#reuse = null;
+			throw error;
+		}
+		for (;;) {
+			if (search.next >= SPILL_ID_LIMIT && !search.wrapped) {
+				search.next = 0;
+				search.wrapped = true;
+			}
+			if (search.next >= (search.wrapped ? search.start : SPILL_ID_LIMIT)) {
+				throw new Error(`No spill id below ${SPILL_ID_LIMIT} is left at ${this.#dir}`);
+			}
+			const id = search.next++;
+			if (!search.named.has(id)) return id;
+		}
+	}
+
+	async #startReuse(): Promise<ReuseSearch> {
+		const named = (await this.#namedIds?.all()) ?? new Set<number>();
+		const start = (await this.#highestFileId()) + 1;
+		return { named, start, next: start, wrapped: false };
 	}
 
 	/** Save content as a new spill and return its id. */
@@ -166,15 +248,6 @@ export class ArtifactManager implements ArtifactManagerApi {
 		return (await this.getPath(id)) !== null;
 	}
 
-	async #listFiles(): Promise<string[]> {
-		await this.#ready;
-		try {
-			return await fs.readdir(this.#dir);
-		} catch {
-			return [];
-		}
-	}
-
 	/** Full path of spill `id`, or null when its file does not exist. */
 	async getPath(id: string): Promise<string | null> {
 		await this.#ready;
@@ -185,4 +258,12 @@ export class ArtifactManager implements ArtifactManagerApi {
 			return null;
 		}
 	}
+}
+
+/** The search for a free spill id below {@link SPILL_ID_LIMIT} once the counter gets there. */
+interface ReuseSearch {
+	readonly named: ReadonlySet<number>;
+	readonly start: number;
+	next: number;
+	wrapped: boolean;
 }

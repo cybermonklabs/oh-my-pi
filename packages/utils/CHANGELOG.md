@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `highestSpillIdNamedInChunks` and `spillIdsNamedInChunks`, the highest spill id and every spill id a session transcript's bytes name (`local://<id>.log` in each spelling `spillUrlIds` reads and each path the `local://` resolver normalizes to it, an older `artifact://<id>`, or an `"artifactId":"<id>"` field), and `SPILL_ID_LIMIT`, the first id they do not read.
 - Added `getPrivateTempDir(prefix, uid)` for an account-specific directory under the OS temp directory.
 - Added `@oh-my-pi/pi-utils/entry-patches` for transcript patch validation, whole-file application and cross-window replay, including duplicate target ids and records read before their targets.
 - Added `readFileRange` for positioned reads through one held file descriptor and a bounded `limit` option for `stringifyJsonIteratively`.
