@@ -93,6 +93,7 @@ export interface WireRegisterOptions {
 	readonly id?: string;
 	readonly slug?: string;
 	readonly ownerId?: string;
+	readonly messageFailureOwners?: readonly string[];
 	readonly agentId?: string;
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;

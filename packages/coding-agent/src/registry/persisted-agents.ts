@@ -1,5 +1,7 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import { isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { readSessionHeaderIdSync } from "../session/session-header-id";
 import {
 	defaultSessionStorage,
@@ -50,6 +52,86 @@ export function findAttachedJournalRef(
 		}
 	}
 	return undefined;
+}
+
+/** Registry spelling of a live peer's journal entry. */
+export function persistedPeerJournalId(name: string): string | undefined {
+	if (
+		path.basename(name) !== name ||
+		!name.endsWith(".jsonl") ||
+		name.includes(".bak") ||
+		isAdvisorTranscriptName(name)
+	) {
+		return undefined;
+	}
+	return name.slice(0, -".jsonl".length);
+}
+
+export function samePersistedPeer(
+	firstId: string,
+	secondId: string,
+	firstJournal: string | null,
+	secondJournal: string | null,
+): boolean {
+	return (
+		firstId === secondId ||
+		(firstJournal !== null && secondJournal !== null && isSameJournalFile(firstJournal, secondJournal))
+	);
+}
+
+export async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
+	try {
+		return await fs.promises.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return [];
+		throw error;
+	}
+}
+
+async function namedJournalEntries(root: string, name: string): Promise<string[]> {
+	const candidates: string[] = [];
+	const directories = [root];
+	while (directories.length > 0) {
+		const dir = directories.pop()!;
+		const entries = await localDirEntries(dir);
+		const stems = new Set<string>();
+		for (const entry of entries) {
+			if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+			const stem = persistedPeerJournalId(entry.name);
+			if (stem === undefined) continue;
+			stems.add(stem);
+			if (stem === name) candidates.push(path.join(dir, entry.name));
+		}
+		// The roster only enters real directories with a corresponding journal in their parent.
+		for (const entry of entries) {
+			if (entry.isDirectory() && stems.has(entry.name)) directories.push(path.join(dir, entry.name));
+		}
+	}
+	return candidates;
+}
+
+export type PersistedJournalAliasMatch = (journal: string) => boolean | Promise<boolean>;
+
+/**
+ * Check whether a pending roster lookup can reach an attached journal by this name.
+ * Probes only filesystem entries and physical file identity, leaving the roster to bind the alias.
+ */
+export function persistedJournalAliasMatcher(rootFile: string, name: string): PersistedJournalAliasMatch | undefined {
+	const filename = `${name}.jsonl`;
+	if (persistedPeerJournalId(filename) !== name) return undefined;
+	const root = sessionTreeRoot(rootFile);
+	const rootEntry = path.join(root.artifactsPrefix, filename);
+	let candidates: Promise<string[]> | undefined;
+	return journal => {
+		const file = path.resolve(journal);
+		if (path.basename(file) === filename && file.startsWith(root.artifactsPrefix)) return true;
+		// A file-less or virtual transcript cannot have a physical hard link.
+		if (!fs.existsSync(file)) return false;
+		if (isSameJournalFile(rootEntry, file)) return true;
+		candidates ??= namedJournalEntries(root.artifactsPrefix, name);
+		return candidates.then(entries => entries.some(entry => isSameJournalFile(entry, file)));
+	};
 }
 
 /**
@@ -207,9 +289,9 @@ function latchStillValid(registry: AgentRegistryApi, latch: PersistedRosterLatch
 	return true;
 }
 
-function resolveRootSessionFile(
+export function resolveRootSessionFile(
 	registry: AgentRegistryApi,
-	storage: SessionStorage,
+	storage: SessionStorage = defaultSessionStorage(),
 	hint?: string | null,
 ): string | undefined {
 	const mainFile = registry.get(MAIN_AGENT_ID)?.sessionFile;

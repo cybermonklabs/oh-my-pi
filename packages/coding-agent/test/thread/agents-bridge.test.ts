@@ -6,6 +6,7 @@ import { Agent, type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "../../src/async/job-manager";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -38,6 +39,7 @@ import {
 import { rpcSync } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
+import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { WriteTool } from "../../src/tools/write";
@@ -75,7 +77,7 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 	};
 	const worker = new SubagentWorker({
 		entry: new URL("../fixtures/agents-bridge-worker.ts", import.meta.url),
-		services: [identityThreadService, agentsThreadService, probeService],
+		services: [identityThreadService, agentsThreadService, asyncJobsThreadService, probeService],
 		initTimeoutMs: 20_000,
 	});
 	cleanups.push(() => worker.terminate("test end"));
@@ -630,6 +632,129 @@ describe("agent bridging across subagent workers", () => {
 			remote.messages.some(message => message.role === "custom" && message.customType === "irc:incoming"),
 		);
 	}, 60_000);
+
+	it("queues a worker's native write on main and delivers it once to another worker", async () => {
+		const [{ probe: sender }, { probe: recipient }] = await Promise.all([startWorker(), startWorker()]);
+		await sender.open("Sender", {});
+		await recipient.open("W1", {});
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const notices: Array<{ jobId: string; text: string }> = [];
+		manager.registerDeliverySink("Sender", (jobId, text) => {
+			notices.push({ jobId, text });
+		});
+		const sent = await sender.writePeer(manager, "Sender", "W1", "queued across threads");
+		const failed = await sender.writePeer(manager, "Sender", "Missing", "private payload");
+		if (!sent || !failed) throw new Error("Both writes must return job IDs");
+		await manager.waitForAll();
+		await manager.drainDeliveries();
+		expect(manager.getJob(sent)?.status).toBe("completed");
+		expect(manager.getJob(failed)?.status).toBe("failed");
+		await recipient.settled("W1");
+		expect((await recipient.localCustomTypes("W1")).filter(type => type === "irc:incoming")).toHaveLength(1);
+		expect(notices.map(notice => notice.jobId)).toEqual([failed]);
+		expect(notices[0]?.text).not.toContain("private payload");
+	}, 30_000);
+
+	it("a worker's reply queued before the second question leaves the second question unanswered", async () => {
+		const { probe: responder } = await startWorker();
+		await responder.open("Responder", {});
+		const registry = AgentRegistry.global();
+		const received: string[] = [];
+		registry.register({
+			id: "Asker",
+			displayName: "Asker",
+			kind: "main",
+			session: {
+				deliverIrcMessage: async (message: { body: string }) => {
+					received.push(message.body);
+					return "injected";
+				},
+			} as unknown as AgentSession,
+		});
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const bus = IrcBus.global();
+		const sendNow = bus.send.bind(bus);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const ask = (body: string) => bus.send({ from: "Asker", to: "Responder", body });
+		expect((await ask("first question")).outcome).not.toBe("failed");
+		const spy = vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+			if (args[0].from === "Responder" && args[0].to === "Asker") {
+				entered.resolve();
+				await release.promise;
+			}
+			return sendNow(...args);
+		});
+		try {
+			const reply = await responder.writePeer(manager, "Responder", "Asker", "first answer");
+			expect(reply).toBeDefined();
+			await entered.promise;
+			expect(bus.unansweredSends("Asker", 0)).toMatchObject([{ to: "Responder", pendingReply: true }]);
+			expect((await ask("second question")).outcome).not.toBe("failed");
+			expect(bus.unansweredSends("Asker", 0)[0]?.pendingReply).toBeUndefined();
+			release.resolve();
+			await manager.waitForAll();
+			expect(manager.getJob(reply!)?.status).toBe("completed");
+			expect(received).toEqual(["first answer"]);
+			expect(bus.unansweredSends("Asker", 0)).toMatchObject([{ to: "Responder", ask: "second question" }]);
+		} finally {
+			release.resolve();
+			await manager.waitForAll();
+			spy.mockRestore();
+		}
+	}, 30_000);
+
+	it("reports an accepted send to its live parent when the originating worker link closes", async () => {
+		const { worker, probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Main", displayName: "Main", kind: "main", session: null });
+		const delivered: string[] = [];
+		registry.register({
+			id: "Recipient",
+			displayName: "Recipient",
+			kind: "sub",
+			session: {
+				deliverIrcMessage: async (message: { body: string }) => {
+					delivered.push(message.body);
+					return "injected";
+				},
+			} as unknown as AgentSession,
+		});
+		await probe.open("Sender", { parentId: "Main" });
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const notices: string[] = [];
+		manager.registerDeliverySink("Main", id => {
+			notices.push(id);
+		});
+		await probe.registerPeerNoticeSink(manager, "Sender");
+		const bus = IrcBus.global();
+		const sendNow = bus.send.bind(bus);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const spy = vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+			entered.resolve();
+			await release.promise;
+			return sendNow(...args);
+		});
+		try {
+			const id = await probe.writePeer(manager, "Sender", "Recipient", "held before admission");
+			if (!id) throw new Error("The write must return a job ID before the worker closes");
+			await entered.promise;
+			worker.terminate("origin disconnected during a queued send");
+			await worker.ended;
+			await manager.waitForAll();
+			await manager.drainDeliveries();
+			expect(manager.getJob(id)?.status).toBe("failed");
+			expect(notices).toEqual([id]);
+			expect(delivered).toEqual([]);
+		} finally {
+			release.resolve();
+			spy.mockRestore();
+		}
+	}, 30_000);
 
 	it("tells IRC delivered on a worker a message from a descendant past an ended parent", async () => {
 		// If this regresses, a worker reads refs without their recorded ancestry: a keep-alive subagent under a

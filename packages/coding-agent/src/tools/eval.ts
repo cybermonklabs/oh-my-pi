@@ -7,7 +7,13 @@ import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
-import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import {
+	createJobCompletion,
+	deriveEvalJobSlug,
+	raceJobSettlement,
+	resolveAutoBackgroundWaitMs,
+	ToolCallBackgrounder,
+} from "../async";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
@@ -414,6 +420,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		if (this.#proxyExecutor) return this.#proxyExecutor(params, signal);
 		const session = this.session;
 		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
+		const sessionId = session.getSessionId?.() ?? undefined;
 
 		noteEvalPreludesNamed(params.code, params.language, session);
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
@@ -485,7 +492,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let latestText = notice ?? "";
 		let latestDetails: EvalToolDetails | undefined;
 		let backgrounded = startBackgrounded;
-		const completion = Promise.withResolvers<ManagedEvalJobCompletion>();
+		const completion = createJobCompletion<ManagedEvalJobCompletion>();
 
 		const jobId = autoBgManager.register(
 			"eval",
@@ -541,11 +548,23 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			buildBackgroundStartResult(jobId, cell, latestText, latestDetails, deadlineSec, reason);
 		if (startBackgrounded) return backgroundStartResult();
 		// Foreground-backed jobs stay hidden and undelivered until backgroundJob() promotes them.
+		const backgrounder = backend.id === "python" ? ToolCallBackgrounder.get(session) : undefined;
 		const waitResult = await raceJobSettlement(
 			completion.promise,
 			autoBackgroundWaitMs,
 			signal,
 			ctx?.toolCall?.steeringSignal,
+			backgrounder && {
+				backgrounder,
+				sessionId,
+				toolCallId,
+				manager: autoBgManager,
+				jobId,
+				canPromote: () => !completion.settled,
+				onBackground: () => {
+					backgrounded = true;
+				},
+			},
 		);
 		switch (waitResult.kind) {
 			case "completed":
@@ -559,8 +578,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				autoBgManager.releaseForegroundJob(jobId);
 				throw new ToolAbortError(latestText || "Eval cell aborted");
 		}
-		backgrounded = true;
-		autoBgManager.backgroundJob(jobId);
+		if (waitResult.kind !== "promoted") {
+			backgrounded = true;
+			autoBgManager.backgroundJob(jobId);
+		}
 		// "steer": a queued message arrived mid-wait; background the cell so it injects promptly.
 		return backgroundStartResult(waitResult.kind === "steer" ? "incoming message" : undefined);
 	}

@@ -321,6 +321,7 @@ export class RemoteAsyncJobManager
 			id: options?.id,
 			slug: options?.slug,
 			ownerId: options?.ownerId,
+			messageFailureOwners: options?.messageFailureOwners,
 			agentId: options?.agentId,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
