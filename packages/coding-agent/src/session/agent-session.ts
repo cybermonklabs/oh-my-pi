@@ -23566,6 +23566,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// holder's (SQL storage only): while it waits, the manager still reports
 			// the session it had, and one another live omp process still holds
 			// moves to a minted id in the same step, before any hook hears of it.
+			// Its resume record is admitted before the manager adopts it (`admit`: this session's extension
+			// declarations are bound), so nothing that sees the target meets a record this build refuses.
 			await this.sessionManager.setSessionFile(sessionPath, {
 				claim: {
 					waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
@@ -23576,6 +23578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							pid: holder.pid,
 						}),
 				},
+				admit: true,
 			});
 			// A target read from its newest compaction on answers its readers from the states its resume record
 			// stored: admit them as an open does, which reads the history before the cut when they no longer serve.
