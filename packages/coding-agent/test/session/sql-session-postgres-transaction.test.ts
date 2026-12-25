@@ -125,7 +125,7 @@ const PROBE = /^SELECT name FROM pg_catalog\.pg_settings WHERE name\b/;
 const LOOK = /^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /;
 const TITLE_UPDATE = /^UPDATE "public"\.omp_session_files SET title = /;
 /** The index load: each session's path, size and time, and no title. */
-const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_files$/;
+const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len(?:, [^,]+ AS \w+)* FROM "public"\.omp_session_files$/;
 /** A whole read: the session row's content, with its title columns, then its parts. */
 const FULL_READ = /^SELECT 0 AS kind, 0 AS start_offset, content\b/;
 const SLICES = /^SELECT 0 AS kind, 0 AS start_offset, CASE /;
@@ -452,7 +452,7 @@ function answer(
 	}
 	// A scoped load: the rows of the paths it names, or of the paths under the directory it names (its value that
 	// ends with the separator).
-	if (sql.startsWith(`SELECT path, mtime_ms, byte_len FROM ${SESSIONS} WHERE `)) {
+	if (/^SELECT path, mtime_ms, byte_len(?:, .+ AS \w+)* FROM /.test(sql) && sql.includes(`FROM ${SESSIONS} WHERE `)) {
 		const dir = strings.find(value => value.endsWith("/"));
 		const named = sql.includes(" WHERE path IN (");
 		return reply(
@@ -1382,7 +1382,7 @@ describe("the transaction runner's state table", () => {
 		lost.release?.();
 	});
 
-	it("17. heartbeat, a heartbeat where setting and reset_val of default_transaction_read_only are both on is refused: ROLLBACK, release(), no close(), no UPDATE", async () => {
+	it("17. heartbeat, a heartbeat where setting and reset_val of default_transaction_read_only are both on is refused: ROLLBACK, release(), no close(), no UPDATE; its log gives the store's reason, never a message", async () => {
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const { fake, release } = await beating();
 		fake.server.readOnly = { setting: "on", reset_val: "on" };
@@ -1394,7 +1394,19 @@ describe("the transaction runner's state table", () => {
 		const beat = fake.connections[from];
 		expect(sqls(beat)).toEqual([HEARTBEAT_OPENING, READ_ONLY_SETTINGS, "ROLLBACK"]);
 		expect(ends(beat)).toEqual({ releases: 1, closes: 0 });
-		expect(mentions(debug.mock.calls, READ_ONLY_REFUSAL)).toBe(true);
+		// The heartbeat's log names the refusal by the store's own reason, with the error's name and where in the
+		// transaction it came, and holds no message: a driver's text can quote a connection string.
+		const beats = debug.mock.calls.filter(([message]) => message === "SqlSessionStorage lease heartbeat failed");
+		expect(beats.length).toBeGreaterThan(0);
+		expect(beats[0]?.[1]).toEqual({
+			name: "Error",
+			reason: "read-only-refusal",
+			sqlstate: null,
+			code: null,
+			operation: "heartbeat",
+			phase: "read-only-check",
+		});
+		expect(mentions(debug.mock.calls, READ_ONLY_REFUSAL)).toBe(false);
 		fake.server.readOnly = { setting: "off", reset_val: "off" };
 		release?.();
 	});
@@ -1926,7 +1938,12 @@ type MethodKeys<T> = {
  * `loadIndexAndFindPathsById` and `readFullCapped` are optional Redis-only backend capabilities, not SQL operations.
  */
 type Operation =
-	| Exclude<MethodKeys<SessionStorageBackend>, "claimsPath" | "loadIndexAndFindPathsById" | "readFullCapped">
+	| Exclude<
+			MethodKeys<SessionStorageBackend>,
+			// `forgetPath` and `ownRowVersion` send no statement: they drop or answer what the store keeps in memory
+			// for a path, as `claimsPath` answers from memory.
+			"claimsPath" | "forgetPath" | "ownRowVersion" | "loadIndexAndFindPathsById" | "readFullCapped"
+	  >
 	| MethodKeys<SessionBlobTier>
 	| "claim"
 	| "acquire"

@@ -304,7 +304,7 @@ async function dropTables(tables: CaseTables): Promise<void> {
 	await admin
 		?.unsafe(
 			`DROP TABLE IF EXISTS public.${table}_refs, public.${table}_blobs, public.${table}_parts, public.${table}, ` +
-				`public.${table}_ids, public.${leaseTable}`,
+				`public.${table}_ids, public.${table}_write_ids, public.${leaseTable}`,
 		)
 		.catch(() => undefined);
 }
@@ -1774,6 +1774,96 @@ describe("SQL session store under a session setting another client left on Postg
 			const verdict = checkServerLog(log, pids, openings, FIXTURE_MARKER);
 			expect(verdict.flagged).toEqual([]);
 			expect(verdict.counts).toEqual([{ pid: 46, lines: 3, messages: 2 }]);
+		});
+
+		/**
+		 * The rule counts SUBMISSIONS, not distinct texts. The server logs a statement it ran as `statement:` or
+		 * `execute`, and logs it a second time as the `STATEMENT` record of its own `ERROR` when it then fails; a
+		 * statement it refused before running (a bad bind, a permission check) it logs ONLY as that `STATEMENT`
+		 * record, with `DETAIL`, `CONTEXT` or `HINT` possibly between. One double log is consumed for the
+		 * submission that produced it, and no more: a later identical text is another submission and counts again.
+		 */
+		const errorRecords = (sql: string, options: { logged: boolean; context?: boolean }): string[] => [
+			...(options.logged ? [`2026-11-20 03:36:19.267 UTC pid=46 app=psql code=00000 LOG:  execute P1: ${sql}`] : []),
+			`2026-11-20 03:36:19.267 UTC pid=46 app=psql code=22P02 ERROR:  invalid input syntax for type integer`,
+			...(options.context
+				? ["2026-11-20 03:36:19.267 UTC pid=46 app=psql code=22P02 CONTEXT:  unnamed portal parameter $1"]
+				: []),
+			`2026-11-20 03:36:19.267 UTC pid=46 app=psql code=22P02 STATEMENT:  ${sql}`,
+		];
+
+		test("counts a statement the server refused before it ran it, logged only as its error's STATEMENT", async () => {
+			const { log, openings } = await load();
+			const refused = "SELECT byte_len FROM omp_session_files WHERE path = $1 FOR UPDATE";
+			const withRefusal = afterOpening(log, errorRecords(refused, { logged: false }));
+			// Four submissions now: the backend's own three and the one the server refused before logging it.
+			expect(checkServerLog(withRefusal, storePids("statement_timeout"), openings, FIXTURE_MARKER).counts).toEqual([
+				{ pid: 46, lines: 4, messages: 3 },
+			]);
+			const pids = new Map([
+				[46, { messages: 4, entry: "statement_timeout" }],
+				[52, { messages: 2 }],
+				[64, { messages: 2 }],
+				[70, { messages: 0 }],
+			]);
+			expect(checkServerLog(withRefusal, pids, openings, FIXTURE_MARKER).counts).toEqual([]);
+		});
+
+		test("counts a statement the server logged and then failed once, through its error's CONTEXT", async () => {
+			const { log, openings } = await load();
+			const failed = "SELECT $1::int";
+			for (const context of [false, true]) {
+				const withFailure = afterOpening(log, errorRecords(failed, { logged: true, context }));
+				// One submission, logged twice: the backend's count rises by one, not two.
+				const pids = new Map([
+					[46, { messages: 4, entry: "statement_timeout" }],
+					[52, { messages: 2 }],
+					[64, { messages: 2 }],
+					[70, { messages: 0 }],
+				]);
+				expect(checkServerLog(withFailure, pids, openings, FIXTURE_MARKER).counts).toEqual([]);
+			}
+		});
+
+		test("reports every double log it consumed, so the one shape it cannot count is visible", async () => {
+			const { log, openings } = await load();
+			const failed = "SELECT $1::int";
+			// A statement the server logged and ran, then the SAME text refused before execution: two submissions
+			// whose records are byte for byte one logged-then-failed submission. The count cannot see the second
+			// (the log does not part them), so the rule reports the double log it consumed instead of hiding it.
+			const withRepeat = afterOpening(log, [
+				`2026-11-20 03:36:19.267 UTC pid=46 app=psql code=00000 LOG:  execute P1: ${failed}`,
+				'2026-11-20 03:36:19.267 UTC pid=46 app=psql code=42P01 ERROR:  relation "omp" does not exist',
+				`2026-11-20 03:36:19.267 UTC pid=46 app=psql code=42P01 STATEMENT:  ${failed}`,
+			]);
+			const verdict = checkServerLog(withRepeat, storePids("statement_timeout"), openings, FIXTURE_MARKER);
+			// The injected pair is reported; the fixture's own logged-then-failed opening on pid 64 is reported too,
+			// which is the point: every consumed double log is named, so none is hidden.
+			expect(verdict.doubleLogged).toContainEqual({ pid: 46, sql: failed });
+			// Without the pair, pid 46 contributes none.
+			const plain = checkServerLog(log, storePids("statement_timeout"), openings, FIXTURE_MARKER);
+			expect(plain.doubleLogged.filter(entry => entry.pid === 46)).toEqual([]);
+		});
+
+		test("counts two identical submissions twice, never folding the second into the first's double log", async () => {
+			const { log, openings } = await load();
+			const repeated = "SELECT $1::int";
+			// The same text submitted twice: logged and failed, then refused before it ran. Two submissions.
+			const withRepeat = afterOpening(log, [
+				...errorRecords(repeated, { logged: true, context: true }),
+				...errorRecords(repeated, { logged: false, context: true }),
+			]);
+			const pids = new Map([
+				[46, { messages: 5, entry: "statement_timeout" }],
+				[52, { messages: 2 }],
+				[64, { messages: 2 }],
+				[70, { messages: 0 }],
+			]);
+			expect(checkServerLog(withRepeat, pids, openings, FIXTURE_MARKER).counts).toEqual([]);
+			// With one expected the rule must report the mismatch, not accept the extra submission.
+			expect(checkServerLog(withRepeat, storePids("statement_timeout"), openings, FIXTURE_MARKER).counts).toEqual([
+				{ pid: 46, lines: 5, messages: 3 },
+			]);
 		});
 
 		test("accepts a parse tree line only on a backend of a debug print case", async () => {

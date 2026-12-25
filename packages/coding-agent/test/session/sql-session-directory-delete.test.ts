@@ -129,7 +129,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				if (adapter === "postgres") {
 					for (const read of rangeReads) {
 						expect(read.sql).toContain('path COLLATE "C" >= ');
-						if (read.sql.startsWith("SELECT path, mtime_ms, byte_len ")) expect(read.values[0]).toBe(`${STEM}/`);
+						if (read.sql.startsWith("SELECT path, mtime_ms, byte_len")) expect(read.values[0]).toBe(`${STEM}/`);
 					}
 					const queries = sent.filter(({ sql }) =>
 						/^(SELECT path |SELECT path, |SELECT sha256, path |DELETE FROM |WITH gone )/.test(sql),

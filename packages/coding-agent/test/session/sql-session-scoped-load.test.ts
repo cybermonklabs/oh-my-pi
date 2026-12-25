@@ -68,7 +68,7 @@ function recordingLoads(client: SqlSessionStorageClient, loads: IndexLoad[]): Sq
 	const exec = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
 			const result = await executor.unsafe(query, values);
-			if (query.startsWith("SELECT path, mtime_ms, byte_len FROM ")) {
+			if (query.startsWith("SELECT path, mtime_ms, byte_len")) {
 				const rows = result as unknown as Array<{ path: unknown }>;
 				loads.push({ sql: query, values: [...(values ?? [])], paths: rows.map(row => String(row.path)).sort() });
 			}

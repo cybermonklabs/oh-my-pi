@@ -3,8 +3,10 @@
  * string, or, for a backend that takes a streamed write, from lines read once
  * into a private spool file or, where the platform has no account id, into
  * compressed blocks in memory, or streamed from the lines when the spool
- * cannot be used. An atomic rewrite handed an array of lines reads them from
- * a copy of that array taken when it is called.
+ * cannot be used (kept compressed in memory instead for a backend that stamps
+ * writes, whose body must stay the bytes it first sent). An atomic rewrite
+ * handed an array of lines reads them from a copy of that array taken when it
+ * is called.
  */
 import * as fs from "node:fs";
 import { countNewlines, logger, toError } from "@oh-my-pi/pi-utils";
@@ -12,7 +14,7 @@ import { getPrivateTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { digestChunksSync, digestStream } from "../utils/file-hash";
 import { openPrivateTempFile, openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
-import type { SessionStorageBackend } from "./indexed-session-storage";
+import type { SessionStorageBackend, SessionWriteStamp } from "./indexed-session-storage";
 import {
 	LINE_STREAM_CHUNK,
 	SessionLeaseLostError,
@@ -33,6 +35,18 @@ const SPOOL_DIR_PREFIX = "omp-spool";
 /** What a refusal of the spool's directory names it. */
 const SPOOL_DIR_LABEL = "Session spool directory";
 
+/**
+ * A full write whose body could not be frozen for a backend that stamps writes (its spool failed, and its lines
+ * could not be kept in memory or read again whole): nothing was published, and the caller keeps what the write
+ * carried pending.
+ */
+export class SessionBodyNotFrozenError extends Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "SessionBodyNotFrozenError";
+	}
+}
+
 /** One full write: its size and title slot, its backend publish, and the read-back after a failed publish. */
 export interface FullBody {
 	byteLength: number;
@@ -40,8 +54,15 @@ export interface FullBody {
 	/**
 	 * Store the body, unless `mayPublish` (the commit guard) answers false
 	 * before the write starts or, for a streamed write, at the stream's end.
+	 * `stamp` goes to a backend that stamps writes, with the same bytes each
+	 * time the body is published.
 	 */
-	publish(mtimeMs: number, expectedSize: number | null | undefined, mayPublish?: () => boolean): Promise<void>;
+	publish(
+		mtimeMs: number,
+		expectedSize: number | null | undefined,
+		mayPublish?: () => boolean,
+		stamp?: SessionWriteStamp,
+	): Promise<void>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
 	/** Free what the body holds, once its publish (and any read-back) has settled. */
@@ -469,9 +490,9 @@ export class FullBodies {
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
 			title,
-			publish: async (mtimeMs, expectedSize, mayPublish) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, stamp) => {
 				if (mayPublish?.() === false) return;
-				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize);
+				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize, stamp);
 			},
 			// The stored text as it is: the title metadata the read returns beside it is not the body's.
 			isStored: async () => (await this.#backend.readFull(path))?.text === content,
@@ -527,6 +548,11 @@ export class FullBodies {
 		} catch (err) {
 			const spoolError = this.#spoolFailed(source, uid, err);
 			const read = new LinesRead();
+			if (this.#backend.writeIds?.active) {
+				// One synchronous read: nothing runs between its lines, so the body is the lines of one moment.
+				const kept = this.#frozenLines(path, read.note(source.lines));
+				return this.#keptBody(path, this.#wholeSecondRead(path, source, read, kept, spoolError), writeFullStream);
+			}
 			const measured = await measureLinesAsync(read.note(source.lines));
 			return this.#streamedBody(path, source, read, measured, spoolError, writeFullStream);
 		}
@@ -544,9 +570,48 @@ export class FullBodies {
 		} catch (err) {
 			const spoolError = this.#spoolFailed(source, uid, err);
 			const read = new LinesRead();
+			if (this.#backend.writeIds?.active) {
+				const kept = this.#frozenLines(path, read.note(source.lines));
+				return this.#keptBody(path, this.#wholeSecondRead(path, source, read, kept, spoolError), writeFullStream);
+			}
 			const measured = measureLines(read.note(source.lines));
 			return this.#streamedBody(path, source, read, measured, spoolError, writeFullStream);
 		}
+	}
+
+	/**
+	 * `lines` read once, synchronously, into compressed blocks in memory, for a backend that stamps writes whose
+	 * spool failed: a failure is a {@link SessionBodyNotFrozenError}, and nothing is published.
+	 */
+	#frozenLines(path: string, lines: Iterable<string>): KeptBody {
+		try {
+			return snapshotLinesSync(lines);
+		} catch (err) {
+			throw new SessionBodyNotFrozenError(`The body of a session rewrite of ${path} could not be kept in memory`, {
+				cause: err,
+			});
+		}
+	}
+
+	/**
+	 * `kept`, the body a backend that stamps writes keeps in memory when the spool of `source`'s lines failed: one
+	 * whole second read of the lines (`read`), compressed, so the body stays the bytes it first sent however the
+	 * lines change after. A second read that passed fewer lines, or fewer UTF-16 units, than the failed spool read
+	 * (the source gave its lines once) frees it and throws before anything is published, as the streamed body does.
+	 */
+	#wholeSecondRead(path: string, source: SpoolSource, read: LinesRead, kept: KeptBody, spoolError: string): KeptBody {
+		const { pulled } = source;
+		if (read.lines >= pulled.lines && read.length >= pulled.length) return kept;
+		kept.close();
+		const error = new SessionBodyNotFrozenError(
+			`The lines of a session rewrite could not be read again after its spool failed: the spool read ${pulled.lines} lines, the second read ${read.lines}`,
+		);
+		logger.error("Session rewrite not stored: its spool cannot be used, and its lines cannot be read again", {
+			path,
+			error: error.message,
+			spoolError,
+		});
+		throw error;
 	}
 
 	/** The body `kept` holds, streamed from it, and compared with it after a failed publish. */
@@ -554,10 +619,19 @@ export class FullBodies {
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
-			publish: (mtimeMs, expectedSize, mayPublish) =>
+			publish: (mtimeMs, expectedSize, mayPublish, stamp) =>
 				publishStream(
 					chunks =>
-						writeFullStream.call(this.#backend, path, chunks, kept.byteLength, mtimeMs, kept.title, expectedSize),
+						writeFullStream.call(
+							this.#backend,
+							path,
+							chunks,
+							kept.byteLength,
+							mtimeMs,
+							kept.title,
+							expectedSize,
+							stamp,
+						),
 					kept.chunks(),
 					mayPublish,
 				),
@@ -582,10 +656,12 @@ export class FullBodies {
 		const spoolError = toError(err).message;
 		if (!this.#spoolFailureLogged) {
 			this.#spoolFailureLogged = true;
-			logger.warn("Session rewrites stream straight to the store: their spool file cannot be used", {
-				dir: getPrivateTempDir(SPOOL_DIR_PREFIX, uid),
-				error: spoolError,
-			});
+			logger.warn(
+				this.#backend.writeIds?.active
+					? "Session rewrites are kept compressed in memory: their spool file cannot be used"
+					: "Session rewrites stream straight to the store: their spool file cannot be used",
+				{ dir: getPrivateTempDir(SPOOL_DIR_PREFIX, uid), error: spoolError },
+			);
 		}
 		return spoolError;
 	}

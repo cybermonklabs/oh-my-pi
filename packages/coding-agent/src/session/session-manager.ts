@@ -150,7 +150,8 @@ import {
 	type UsageStatistics,
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
-import type { SessionStorageChunk } from "./indexed-session-storage";
+import { type SessionStorageChunk, SessionWriteAwaitsAnswerError } from "./indexed-session-storage";
+import { SessionBodyNotFrozenError } from "./session-body";
 import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
@@ -245,6 +246,7 @@ import {
 	defaultSessionStorage,
 	DRAFT_ONLY_SESSION_MARKER,
 	FileSessionStorage,
+	isIdleTransactionTimeout,
 	isPostgresLeaseFenceTimeout,
 	isSameJournalFile,
 	isSessionStoreOutage,
@@ -261,6 +263,9 @@ import {
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
+	logsStoreErrorFields,
+	mintWriteId,
+	storeErrorFields,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -325,12 +330,30 @@ const GAP_DRAIN_PASSES = 4;
 
 /**
  * What a store holds at a session's path: nothing, a body (by stored byte length and {@link snapshotFingerprint},
- * which covers its stored bytes and the title the store keeps beside them), or unknown.
+ * which covers its stored bytes and the title the store keeps beside them), or unknown. `fenced`: nothing was read,
+ * since the store stamps writes (see {@link SessionStorage.stampsWrites}) and answers a held send by its write's
+ * revision instead.
  */
 type StoredTranscriptState =
 	| { kind: "absent" }
 	| { kind: "unread" }
+	| { kind: "fenced" }
 	| { kind: "present"; size: number; fingerprint: string };
+
+/**
+ * A write of a session manager the store keeps for its answer (see {@link SessionStorage.writeResolution}): its
+ * commit's outcome was unknown, and the store resends it, the same bytes with the same id, before any other write
+ * of the file. `answer` is set once the store answered.
+ */
+interface UnresolvedSessionWrite {
+	readonly file: string;
+	readonly resolution: Promise<void>;
+	/** The latest failure of the write or its resend, which a close that leaves it waiting reports. */
+	error: unknown;
+	/** The resend in flight ({@link SessionManager.#resendUnresolved}). */
+	resending?: Promise<void>;
+	answer?: "applied" | { refusal: unknown };
+}
 
 /** A fresh session id. */
 export function mintSessionId(): string {
@@ -2403,6 +2426,30 @@ export class SessionManager {
 	#heldBasis: StoredTranscriptState | undefined;
 	/** The send the store queue started for this session, while it runs (see {@link #sendOnce}). */
 	#storeSend: Promise<void> | undefined;
+	/** A write of this manager the store keeps for its answer, while it waits (see {@link UnresolvedSessionWrite}). */
+	#unresolved: UnresolvedSessionWrite | undefined;
+	/**
+	 * The write ids this manager accepts as the revision its next write of a file replaces
+	 * (see {@link SessionStorageWriteOptions.accepts}): those of its own writes, the one each file held when this
+	 * manager first wrote it, and those of entries it adopted from another writer.
+	 */
+	readonly #acceptedWriteIds = new Set<string>();
+	/** The files whose stored write id this manager took as accepted (see {@link #acceptsWriteId}). */
+	readonly #writeIdFiles = new Set<string>();
+	/** The files whose stored revision, accepted, has no write id (a row no stamping write made). */
+	readonly #acceptsNoWriteId = new Set<string>();
+	/**
+	 * The row version each of those revisions was read at ({@link SessionStorage.rowVersionSync}), where the store
+	 * gives one: what this manager accepted is that revision, not any later one the store reports the same way.
+	 */
+	readonly #acceptedRowVersions = new Map<string, string | null>();
+	/**
+	 * The files this manager has sent a stamped write of, each with the id of the first such write: from that write
+	 * on, the file's revision line is this manager's, so a later write of it is held to the revisions this manager
+	 * accepts rather than taking whatever the store holds then (see {@link #acceptsWriteId}). The first write still
+	 * takes the revision it found: it is the one this manager started from.
+	 */
+	readonly #ownWriteIdFiles = new Map<string, string>();
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
@@ -2731,18 +2778,22 @@ export class SessionManager {
 		// and its own next append retries, as before. A held transcript leaves
 		// it in #sendHeld.
 		if (isSessionStoreOutage(error)) this.#joinStoreQueue();
-		else if (!this.#heldBasis) this.#leaveStoreQueue();
+		// A write the store keeps for its answer stays queued too: a write that lands wakes its resend.
+		else if (!this.#heldBasis && !this.#unresolved) this.#leaveStoreQueue();
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
 		forgetExternalizedImages(this.#blobs);
 
 		if (!this.#diskFailureLogged) {
 			this.#diskFailureLogged = true;
-			logger.error("Session persistence error.", {
-				sessionFile: this.#sessionFile,
-				error: error.message,
-				stack: error.stack,
-			});
+			// A store's own error, or one of PostgreSQL's client, is told by its fields: a driver's or a pooler's
+			// text can quote a connection string.
+			logger.error(
+				"Session persistence error.",
+				logsStoreErrorFields(error)
+					? { sessionFile: this.#sessionFile, error: storeErrorFields(error) }
+					: { sessionFile: this.#sessionFile, error: error.message, stack: error.stack },
+			);
 			this.#notifyPersistenceErrorObservers(error);
 		}
 
@@ -3577,6 +3628,8 @@ export class SessionManager {
 	 * inline and the patch record empty.
 	 */
 	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
+		// The revision just read is the one this manager's next write replaces (see #acceptsWriteId).
+		if (this.#sessionFile) this.#acceptStoredWriteId(this.#sessionFile);
 		const leaf = this.#index.leafId();
 		const durable = this.#durable;
 		const kept: SessionEntry[] = [];
@@ -3729,6 +3782,13 @@ export class SessionManager {
 		// writer's: the conflict is reported, and an asynchronous recovery reads them first.
 		if (!contested || this.#history) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+		// As the asynchronous recovery: another writer's bytes of the same length are never written over.
+		if (
+			error instanceof SessionWriteConflictError &&
+			error.revisionChanged &&
+			error.expectedSize === error.actualSize
+		)
+			return this.#moveOffSessionFile("replaced");
 		for (let reads = 1; ; reads++) {
 			const chunks = transcriptByteChunksSync(contested, this.#storage);
 			if (!chunks) return undefined;
@@ -3797,6 +3857,20 @@ export class SessionManager {
 				if (this.#sessionFile !== contested) return this.#sessionFile;
 			}
 			return this.#moveOffSessionFile("contested");
+		}
+		// Another writer changed the file from the revision this write expected and left its byte length as it was
+		// (see SessionWriteConflictError.revisionChanged): no scan tells its bytes from this manager's, so this
+		// session moves to a sibling and never writes over them.
+		if (
+			error instanceof SessionWriteConflictError &&
+			error.revisionChanged &&
+			error.expectedSize === error.actualSize
+		) {
+			if (this.#history) {
+				await this.loadHistory();
+				if (this.#sessionFile !== contested) return this.#sessionFile;
+			}
+			return this.#moveOffSessionFile("replaced");
 		}
 		if (this.#storage.defersSyncPublish) {
 			await this.#storage.confirmWrites?.(contested).catch(() => undefined);
@@ -4242,6 +4316,9 @@ export class SessionManager {
 			if (!sibling) throw new SessionLeaseLostError(sessionFile, this.#leaseId());
 			target = sibling;
 		}
+		// A write the store keeps for its answer goes first; while it waits, nothing else is sent.
+		const kept = this.#unresolved;
+		if (kept && (await this.#resendUnresolved()) === "waiting") throw toError(kept.error);
 		const writeToken = this.#beginWholeWrite();
 		let published = false;
 		try {
@@ -4254,12 +4331,36 @@ export class SessionManager {
 					refused = !commitGuard();
 					return !refused;
 				});
-			const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard };
+			const writeId = this.#mintWriteId(target);
+			const options = {
+				expectedSize: this.#expectedDiskSize,
+				commitGuard: guard,
+				writeId,
+				accepts: this.#accepts(target, writeId),
+			};
 			try {
 				await (this.#storage.writeLinesAtomic
 					? this.#storage.writeLinesAtomic(target, body.lines, options)
 					: this.#storage.writeTextAtomic(target, Array.from(body.lines).join(""), options));
-			} catch (error) {
+			} catch (thrown) {
+				// A store that stamps writes keeps a write whose commit's outcome is unknown and resends it, the same
+				// bytes with the same id: its answer says whether it landed. Nothing is read back.
+				const answer = await this.#answerOf(target, writeId, thrown, {
+					applied: () => {
+						if (target !== this.#sessionFile) return;
+						this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+						this.#afterAnswer();
+					},
+					refused: refusal => {
+						if (!this.#recoverQueuedConflict(refusal, target)) this.#noteDiskFailure(refusal);
+					},
+				});
+				if (answer === "waiting") throw thrown;
+				const error = answer === undefined || answer === "applied" ? thrown : answer.refusal;
+				if (answer === "applied")
+					return this.#publishedAuthoritative(body, target, writeToken, refused, () => {
+						published = true;
+					});
 				// Another holder took the session over: publish in the sibling the loss
 				// moved this session to, or move it there now (see #onSessionClaimLost).
 				// A session that stops instead publishes nothing more.
@@ -4288,6 +4389,11 @@ export class SessionManager {
 				} catch (drainFailure) {
 					recoveryErrors.push(toError(drainFailure));
 				}
+				// A store that stamps writes answered for the write: it did not land.
+				if (this.#stampsWrites()) {
+					recoveryErrors.push(new Error("Authoritative session repair did not land."));
+					throw this.#latchIndeterminate(operationError, recoveryErrors);
+				}
 				try {
 					if (!(await this.#bodyMatchesStorage(target, body))) {
 						recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
@@ -4299,16 +4405,29 @@ export class SessionManager {
 					throw this.#latchIndeterminate(operationError, recoveryErrors);
 				}
 			}
-			if (refused) return;
-			this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, target === this.#sessionFile, writeToken);
-			if (target === this.#sessionFile) {
-				if (this.#released) this.#materializeOwnFreshBreadcrumb();
-				else this.#materializeBreadcrumb();
-			}
-			published = true;
+			this.#publishedAuthoritative(body, target, writeToken, refused, () => {
+				published = true;
+			});
 		} finally {
 			this.#settleWholeWrite(writeToken, published);
 		}
+	}
+
+	/** Record the authoritative body `body` as landed at `target`, unless its commit guard refused it. */
+	#publishedAuthoritative(
+		body: SessionFileBody,
+		target: string,
+		writeToken: WholeWriteToken,
+		refused: boolean,
+		onPublished: () => void,
+	): void {
+		if (refused) return;
+		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, target === this.#sessionFile, writeToken);
+		if (target === this.#sessionFile) {
+			if (this.#released) this.#materializeOwnFreshBreadcrumb();
+			else this.#materializeBreadcrumb();
+		}
+		onPublished();
 	}
 
 	#appendWriter(): SessionStorageWriter {
@@ -5024,6 +5143,7 @@ export class SessionManager {
 		generation: number,
 		onConfirm: () => boolean | undefined,
 		onSettle?: (succeeded: boolean) => void,
+		writeId?: string,
 	): void {
 		const confirmed = this.#storage.confirmWrites?.(sessionFile);
 		this.#unconfirmedPublishPath = confirmed ? sessionFile : undefined;
@@ -5031,47 +5151,57 @@ export class SessionManager {
 			onSettle?.(false);
 			return;
 		}
-		void confirmed
-			.then(() => {
-				if (generation !== this.#deferredPublishGen) {
-					onSettle?.(false);
-					return;
-				}
-				this.#unconfirmedPublishPath = undefined;
-				this.#queuedConflictRecoveries = 0;
-				let refreshed = false;
-				try {
-					refreshed = onConfirm() === true;
-				} finally {
-					onSettle?.(refreshed);
-				}
-			})
-			.catch(err => {
+		const confirm = (): void => {
+			if (generation !== this.#deferredPublishGen) {
 				onSettle?.(false);
-				// The loss already moved this session and republished it, or stopped it (see #onSessionClaimLost),
-				// unless the session was sealed (see #noteDiskFailure).
-				if (err instanceof SessionLeaseLostError) {
-					if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
-					this.#noteDiskFailure(err);
-					return;
-				}
-				// A publish for a session this manager has since left describes
-				// none of the current session's state; it is only reported.
-				if (sessionFile === this.#sessionFile) {
-					if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
-					// Another writer changed the file: recover as a write-time conflict does.
-					if (generation === this.#deferredPublishGen && this.#recoverQueuedConflict(err, sessionFile)) return;
-					this.#fileIsCurrent = false;
-					try {
-						this.#expectedDiskSize = this.#storage.existsSync(sessionFile)
-							? this.#storage.statSync(sessionFile).size
-							: null;
-					} catch {
-						// Backend unreadable: leave the record for the next write to re-establish.
-					}
-				}
+				return;
+			}
+			this.#unconfirmedPublishPath = undefined;
+			this.#queuedConflictRecoveries = 0;
+			let refreshed = false;
+			try {
+				refreshed = onConfirm() === true;
+			} finally {
+				onSettle?.(refreshed);
+			}
+		};
+		const fail = (err: unknown): void => {
+			onSettle?.(false);
+			// The loss already moved this session and republished it, or stopped it (see #onSessionClaimLost),
+			// unless the session was sealed (see #noteDiskFailure).
+			if (err instanceof SessionLeaseLostError) {
+				if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
 				this.#noteDiskFailure(err);
-			});
+				return;
+			}
+			// A publish for a session this manager has since left describes
+			// none of the current session's state; it is only reported.
+			if (sessionFile === this.#sessionFile) {
+				if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
+				// Another writer changed the file: recover as a write-time conflict does.
+				if (generation === this.#deferredPublishGen && this.#recoverQueuedConflict(err, sessionFile)) return;
+				this.#fileIsCurrent = false;
+				try {
+					this.#expectedDiskSize = this.#storage.existsSync(sessionFile)
+						? this.#storage.statSync(sessionFile).size
+						: null;
+				} catch {
+					// Backend unreadable: leave the record for the next write to re-establish.
+				}
+			}
+			this.#noteDiskFailure(err);
+		};
+		void confirmed.then(confirm).catch((err: unknown) => {
+			// The store keeps the publish to send again (its commit's outcome is unknown): the store's answer to
+			// its resend settles it, and nothing else is sent meanwhile.
+			const resolution = writeId === undefined ? undefined : this.#storage.writeResolution?.(writeId);
+			if (resolution) {
+				this.#keepUnresolved(sessionFile, resolution, err, confirm, fail);
+				this.#noteDiskFailure(err);
+				return;
+			}
+			fail(err);
+		});
 	}
 
 	#titleSlotLine(mask = this.storeMask()): string {
@@ -5223,6 +5353,11 @@ export class SessionManager {
 		if (this.#released) return;
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
 		if (this.#deferRewriteForPendingDrop()) return;
+		// A write the store keeps for its answer goes first: the rewrite is owed until it is answered.
+		if (this.#awaitsAnswer()) {
+			this.#rewriteRequired = true;
+			return;
+		}
 		const livePath = this.#liveRelocationWritePath();
 		if (livePath === undefined) return;
 		let targetPath = livePath ?? this.#sessionFile;
@@ -5260,9 +5395,15 @@ export class SessionManager {
 				this.#diskEpoch++;
 				this.#diskTail = Promise.resolve();
 				this.#closeWriterEventually();
+				let writeId: string | undefined;
 				for (let recoveries = 0; ; recoveries++) {
 					try {
-						const options = { expectedSize: this.#expectedDiskSize };
+						writeId = this.#mintWriteId(targetPath);
+						const options = {
+							expectedSize: this.#expectedDiskSize,
+							writeId,
+							accepts: this.#accepts(targetPath, writeId),
+						};
 						if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 						else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);
 						break;
@@ -5321,6 +5462,7 @@ export class SessionManager {
 							return true;
 						},
 						succeeded => this.#settleWholeWrite(deferredToken, succeeded),
+						writeId,
 					);
 					deferred = true;
 					return;
@@ -5506,47 +5648,73 @@ export class SessionManager {
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return "skipped";
 				if (this.#diskEpoch !== epoch) return "skipped";
+				// A write the store keeps for its answer goes first; while it waits, nothing else is sent.
+				const kept = this.#unresolved;
+				if (kept && (await this.#resendUnresolved()) === "waiting") throw toError(kept.error);
+				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile) return "skipped";
 				const writeToken = this.#beginWholeWrite();
 				let published = false;
 				try {
 					const body = this.#serializeBody(writeToken);
+					const writeId = this.#mintWriteId(sessionFile);
 					const options = {
 						expectedSize: this.#expectedDiskSize,
 						commitGuard: () => !this.#released && this.#diskEpoch === epoch,
+						writeId,
+						accepts: this.#accepts(sessionFile, writeId),
 					};
 					try {
 						await (this.#storage.writeLinesAtomic
 							? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
 							: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
-					} catch (error) {
-						// Another holder took the session over: the next pass publishes
-						// the whole transcript in the sibling it moves to; a session
-						// that stops instead publishes nothing more.
-						if (error instanceof SessionLeaseLostError && this.#followParentMove()) throw error;
-						if (error instanceof SessionLeaseLostError && isSessionExclusive()) {
-							this.#moveOffSessionFile("open-elsewhere", { why: "another omp process took its lease over" });
-							throw error;
+					} catch (thrown) {
+						// A store that stamps writes keeps a write whose commit's outcome is unknown and resends it, the
+						// same bytes with the same id: its answer says whether the body landed. Nothing is read back.
+						const answer = await this.#answerOf(sessionFile, writeId, thrown, {
+							applied: () => {
+								if (sessionFile !== this.#sessionFile) return;
+								this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+								this.#afterAnswer();
+							},
+							refused: refusal => {
+								if (!this.#recoverQueuedConflict(refusal, sessionFile)) this.#noteDiskFailure(refusal);
+							},
+						});
+						if (answer === "waiting") throw thrown;
+						const error = answer === undefined || answer === "applied" ? thrown : answer.refusal;
+						if (answer !== "applied") {
+							// Another holder took the session over: the next pass publishes
+							// the whole transcript in the sibling it moves to; a session
+							// that stops instead publishes nothing more.
+							if (error instanceof SessionLeaseLostError && this.#followParentMove()) throw error;
+							if (error instanceof SessionLeaseLostError && isSessionExclusive()) {
+								this.#moveOffSessionFile("open-elsewhere", { why: "another omp process took its lease over" });
+								throw error;
+							}
+							const claimLost = error instanceof SessionLeaseLostError;
+							if (
+								(claimLost && recoveries < MAX_WRITE_CONFLICT_RECOVERIES) ||
+								(await this.#recoverFromWriteConflict(error, recoveries, queuedRecovery))
+							) {
+								recoveries++;
+								// Publish the whole transcript against what the recovery found on the next pass.
+								this.#atomicRewriteDirty = true;
+								continue;
+							}
+							// A store that recovers queued conflicts reads the stored size again in its recovery,
+							// which publishes this transcript: a size the store refused published nothing to read back.
+							if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
+							// A store that stamps writes answered for the write: it did not land.
+							let landed = false;
+							if (!this.#stampsWrites()) {
+								try {
+									landed = await this.#bodyMatchesStorage(sessionFile, body);
+								} catch {
+									// Preserve the publish error when durable state cannot be read back.
+								}
+							}
+							if (!landed) throw error;
 						}
-						const claimLost = error instanceof SessionLeaseLostError;
-						if (
-							(claimLost && recoveries < MAX_WRITE_CONFLICT_RECOVERIES) ||
-							(await this.#recoverFromWriteConflict(error, recoveries, queuedRecovery))
-						) {
-							recoveries++;
-							// Publish the whole transcript against what the recovery found on the next pass.
-							this.#atomicRewriteDirty = true;
-							continue;
-						}
-						// A store that recovers queued conflicts reads the stored size again in its recovery,
-						// which publishes this transcript: a size the store refused published nothing to read back.
-						if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
-						let landed = false;
-						try {
-							landed = await this.#bodyMatchesStorage(sessionFile, body);
-						} catch {
-							// Preserve the publish error when durable state cannot be read back.
-						}
-						if (!landed) throw error;
 						// A body proven durable despite its failed acknowledgement has published, except while an
 						// atomic entry batch is open: the body carries the batch's uncommitted entries, so the
 						// batch must still see the failure and roll them back. Recording the landed size lets the
@@ -5561,7 +5729,11 @@ export class SessionManager {
 					}
 					if (this.#diskEpoch !== epoch) {
 						try {
-							if (await this.#bodyMatchesStorage(sessionFile, body)) {
+							// A store that stamps writes: the body is the store's while no later write of the file replaced it.
+							const current = this.#stampsWrites()
+								? writeId !== undefined && this.#storage.writeIdSync?.(sessionFile) === writeId
+								: await this.#bodyMatchesStorage(sessionFile, body);
+							if (current) {
 								this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
 								if (
 									this.#released &&
@@ -5645,6 +5817,8 @@ export class SessionManager {
 	 */
 	#appendToCurrentSessionFile(): void {
 		if (this.#pendingDropOfSessionFile()) return;
+		// A write the store keeps for its answer goes first: the entries wait in memory until it is answered.
+		if (this.#awaitsAnswer()) return;
 		// Atomic replacement / move window: do not open a fresh append writer that
 		// a Windows EPERM replace could detach from the current JSONL path.
 		// - moveTo: write a full body to the live relocation path (source pre-
@@ -5708,6 +5882,9 @@ export class SessionManager {
 		const durable = this.#durable;
 		if (!sessionFile || durable?.generation !== this.#entriesGeneration || this.#sessionOwnedElsewhere())
 			return undefined;
+		// A store that stamps writes: the bytes past the frontier are this manager's only at a revision it accepts.
+		const writeId = this.#storage.writeIdSync?.(sessionFile);
+		if (writeId !== undefined && !this.#acceptsWriteId(sessionFile, writeId)) return undefined;
 		let storedSize: number;
 		try {
 			storedSize = this.#storage.statSync(sessionFile).size;
@@ -5814,49 +5991,71 @@ export class SessionManager {
 		// issued position lets the next append extend past these entries, and
 		// the durable size advances only on confirmation, so a lost publish
 		// never leaves the CAS token describing bytes the store never accepted.
-		if (writer.appendSync) writer.appendSync(chunk);
+		// The chunk's write id, on a store that stamps writes: a resend after a lost reply carries the same.
+		const writeId = this.#mintWriteId(this.#sessionFile);
+		if (writer.appendSync) writer.appendSync(chunk, writeId);
 		const appendedTo = this.#sessionFile ?? "";
-		const confirmation = writer.appendSync ? writer.flush() : writer.append(chunk);
+		const confirmation = writer.appendSync ? writer.flush() : writer.append(chunk, writeId);
 		const startSize = durable.issuedSize;
 		durable.issued = end;
 		durable.issuedSize += bytes;
-		const settled = confirmation.then(
-			() => {
-				if (this.#durable !== durable) return;
-				// Confirmations can settle out of order; one that lands past
-				// the confirmed position waits until the gap before it fills.
-				durable.confirmedAhead.set(start, { end, bytes });
-				for (let next = durable.confirmedAhead.get(durable.confirmed); next;) {
-					durable.confirmedAhead.delete(durable.confirmed);
-					durable.confirmed = next.end;
-					durable.confirmedSize += next.bytes;
-					next = durable.confirmedAhead.get(durable.confirmed);
-				}
-				// A later chunk's rejection may have rewound the issued position
-				// before this one confirmed; what the store confirmed is issued.
-				if (durable.issued < durable.confirmed) {
-					durable.issued = durable.confirmed;
-					durable.issuedSize = durable.confirmedSize;
-				}
-				this.#expectedDiskSize = durable.confirmedSize;
-				if (durable.confirmed === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
-				SessionManager.#storeAccepted(this.#storage, this);
-			},
-			err => {
-				// The store keeps every append queued before this one and
-				// fails every append queued after it, so this chunk and later
-				// ones are re-sent; an earlier chunk that confirmed ahead of a
-				// still-pending one stays confirmed.
-				if (this.#durable === durable && durable.issued > start) {
-					durable.issued = start;
-					durable.issuedSize = startSize;
-					for (const key of durable.confirmedAhead.keys()) if (key >= start) durable.confirmedAhead.delete(key);
-				}
-				// Another writer changed the file under the append: recover as a write-time conflict does.
-				if (this.#recoverQueuedConflict(err, appendedTo)) return;
+		const confirm = (): void => {
+			if (this.#durable !== durable) return;
+			// Confirmations can settle out of order; one that lands past
+			// the confirmed position waits until the gap before it fills.
+			durable.confirmedAhead.set(start, { end, bytes });
+			for (let next = durable.confirmedAhead.get(durable.confirmed); next;) {
+				durable.confirmedAhead.delete(durable.confirmed);
+				durable.confirmed = next.end;
+				durable.confirmedSize += next.bytes;
+				next = durable.confirmedAhead.get(durable.confirmed);
+			}
+			// A later chunk's rejection may have rewound the issued position
+			// before this one confirmed; what the store confirmed is issued.
+			if (durable.issued < durable.confirmed) {
+				durable.issued = durable.confirmed;
+				durable.issuedSize = durable.confirmedSize;
+			}
+			this.#expectedDiskSize = durable.confirmedSize;
+			if (durable.confirmed === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
+			SessionManager.#storeAccepted(this.#storage, this);
+		};
+		// The store keeps every append queued before this one and fails every append queued after it, so this
+		// chunk and later ones are re-sent; an earlier chunk that confirmed ahead of a still-pending one stays
+		// confirmed.
+		const rewind = (): void => {
+			if (this.#durable === durable && durable.issued > start) {
+				durable.issued = start;
+				durable.issuedSize = startSize;
+				for (const key of durable.confirmedAhead.keys()) if (key >= start) durable.confirmedAhead.delete(key);
+			}
+		};
+		const settled = confirmation.then(confirm, err => {
+			// The store keeps the chunk to send again (its commit's outcome is unknown): it stays issued, nothing
+			// else is sent, and the store's answer to its resend settles it.
+			const resolution = writeId === undefined ? undefined : this.#storage.writeResolution?.(writeId);
+			if (resolution) {
+				this.#keepUnresolved(
+					appendedTo,
+					resolution,
+					err,
+					() => {
+						confirm();
+						this.#afterAnswer();
+					},
+					refusal => {
+						rewind();
+						if (!this.#recoverQueuedConflict(refusal, appendedTo)) this.#noteDiskFailure(refusal);
+					},
+				);
 				this.#noteDiskFailure(err);
-			},
-		);
+				return;
+			}
+			rewind();
+			// Another writer changed the file under the append: recover as a write-time conflict does.
+			if (this.#recoverQueuedConflict(err, appendedTo)) return;
+			this.#noteDiskFailure(err);
+		});
 		this.#pendingAppendConfirmations.add(settled);
 		void settled.finally(() => this.#pendingAppendConfirmations.delete(settled));
 	}
@@ -5910,10 +6109,25 @@ export class SessionManager {
 					drop.titleHeld = true;
 					return false;
 				}
+				const writeId = this.#mintWriteId(sessionFile);
 				try {
-					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()));
+					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()), {
+						writeId,
+						accepts: this.#accepts(sessionFile, writeId),
+					});
 					return false;
-				} catch {
+				} catch (err) {
+					// The store keeps the update to send again (its commit's outcome is unknown): the rewrite below
+					// resends it first, and carries the title either way.
+					const resolution = writeId === undefined ? undefined : this.#storage.writeResolution?.(writeId);
+					if (resolution)
+						this.#keepUnresolved(
+							sessionFile,
+							resolution,
+							err,
+							() => undefined,
+							() => undefined,
+						);
 					this.#rewriteRequired = true;
 					return true;
 				}
@@ -8185,17 +8399,32 @@ export class SessionManager {
 	 */
 	async #moveSessionFile(from: string, to: string, mode: "move" | "rollback"): Promise<void> {
 		const relocating = this.#sessionFileRelocating;
+		// A write of the file the store keeps for its answer goes first; a move while it waits would be refused.
+		const kept = this.#unresolved;
+		if (kept?.file === from && (await this.#resendUnresolved()) === "waiting") throw toError(kept.error);
 		if (relocating) relocating.phase = "renaming";
 		let landed = false;
 		try {
+			const moveWriteId = this.#mintWriteId(from);
+			const options = { writeId: moveWriteId, accepts: this.#accepts(from, moveWriteId) };
 			try {
-				if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to);
-				else await this.#storage.rename(from, to);
+				if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to, options);
+				else await this.#storage.rename(from, to, options);
 			} catch (error) {
-				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
-					throw error;
-				if (mode === "move" && relocating) relocating.copying = true;
-				await moveFileAcrossDevices(from, to);
+				// A store that stamps writes keeps a move whose commit's outcome is unknown and resends it with the same
+				// id: applied, the move landed. One that stays waiting fails the move here; when it lands later, the
+				// next write of `from` finds no file there and writes it whole, so nothing is lost.
+				const answer = await this.#answerOf(from, options.writeId, error, {
+					applied: () => undefined,
+					refused: () => undefined,
+				});
+				if (answer !== "applied") {
+					if (answer !== undefined && answer !== "waiting") throw answer.refusal;
+					if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
+						throw error;
+					if (mode === "move" && relocating) relocating.copying = true;
+					await moveFileAcrossDevices(from, to);
+				}
 			}
 			landed = true;
 		} finally {
@@ -8950,9 +9179,11 @@ export class SessionManager {
 	 * ({@link SessionExclusiveStopError}) while it does not. While a
 	 * {@link dropSession} deletes the current file, this waits for the delete
 	 * to settle first. A close that rejects while the store refuses this
-	 * session's writes keeps the transcript (see {@link #hold}); a close that
-	 * lands sends the sessions the same store refused and waits for those
-	 * sends (see {@link #sendRefusedSessions}).
+	 * session's writes, or keeps one of them for its answer, keeps the
+	 * transcript (see {@link #hold}); a sealed session's close refused with
+	 * PostgreSQL's SQLSTATE 25P03 sends it once more at once, and resolves when
+	 * that send lands. A close that lands sends the sessions the same store
+	 * refused and waits for those sends (see {@link #sendRefusedSessions}).
 	 */
 	async close(): Promise<void> {
 		this.#closes++;
@@ -8973,14 +9204,23 @@ export class SessionManager {
 			// (SessionPersistenceIndeterminateError); the queue is where the
 			// refusal itself was admitted (see #noteDiskFailure).
 			if (
-				this.#waitsForStore() &&
+				(this.#waitsForStore() || this.#unresolved) &&
 				this.#sessionFile &&
 				!this.#entriesReleased &&
 				!this.#exclusiveStop &&
 				this.#shouldHaveSessionFile()
-			)
+			) {
 				await this.#hold();
-			throw error;
+				// SQLSTATE 25P03 is this process's own stall in an open transaction, not a store that refuses
+				// writes: a sealed session (a dispose's close, which an exit can follow at once) sends its held
+				// transcript once more now rather than only after another write lands on the store. The close
+				// lands only when that send landed with every entry the session holds.
+				if (this.#released && (isIdleTransactionTimeout(error) || isIdleTransactionTimeout(this.#diskFailure))) {
+					await this.#sendOnce();
+					failed = this.#heldBasis !== undefined || this.#diskFailure !== undefined;
+				}
+			}
+			if (failed) throw error;
 		} finally {
 			// The close's writes read older entries from the store; nothing reads them after close, also when the
 			// close fails early (a marker unlink that throws). A failed close whose transcript stays (held for a
@@ -9119,6 +9359,8 @@ export class SessionManager {
 	async #resendRefusedEntries(): Promise<void> {
 		try {
 			await this.#withAtomicPersistenceLock(async () => {
+				// A write the store keeps for its answer goes first; nothing else is sent while it waits.
+				if (this.#unresolved && (await this.#resendUnresolved()) === "waiting") return;
 				if (this.#released || this.#atomicEntryBatch || !this.#sessionFile) return;
 				const rewrite = this.#owesLeaseFenceRewrite();
 				if (!rewrite && !this.#hasUnsavedEntries()) return;
@@ -9132,6 +9374,194 @@ export class SessionManager {
 		} catch {
 			// Latched by the write path; a refusal keeps this session queued.
 		}
+	}
+
+	/** Whether the store stamps this manager's writes (see {@link SessionStorage.stampsWrites}). */
+	#stampsWrites(): boolean {
+		return this.#storage.stampsWrites?.() === true;
+	}
+
+	/**
+	 * A new id for one write of this manager to `file`, accepted as its own; `undefined` on a storage that keeps no
+	 * write for the store's answer. Minted whether or not the store stamps writes yet (its start-up may not have
+	 * settled it): a storage whose store stamps none ignores it. The file's revision line is this manager's from
+	 * here on ({@link #ownWriteIdFiles}): what another writer leaves there is read before it is written over, never
+	 * taken for the revision this manager started from.
+	 */
+	#mintWriteId(file?: string): string | undefined {
+		if (!this.#storage.writeResolution) return undefined;
+		const id = mintWriteId();
+		this.#acceptedWriteIds.add(id);
+		if (file !== undefined && !this.#ownWriteIdFiles.has(file)) this.#ownWriteIdFiles.set(file, id);
+		return id;
+	}
+
+	/**
+	 * Whether a write of this manager to `file`, carrying `writeId`, may replace the revision whose write id is `id`
+	 * (`null`: none, a row no stamping write made). The first time this manager writes a file it accepts the
+	 * revision the file holds then, the one it loaded; after that, only its own writes' ids and those of revisions
+	 * it read and adopted ({@link #acceptStoredWriteId}). Once a write of this manager has opened the file's
+	 * revision line ({@link #ownWriteIdFiles}), a later write has no such first time: a revision this manager has
+	 * not accepted belongs to another writer, and is refused as a write conflict rather than taken for the one this
+	 * manager started from. The write that opened the line still takes the revision it found.
+	 */
+	#acceptsWriteId(file: string, id: string | null, writeId?: string): boolean {
+		if (id !== null) {
+			// A revision some stamping write left, which the storage reads as the row's own: this manager's write,
+			// or one another manager of this process left and nothing has changed since (a row another writer moved
+			// reads as `null`, below). Taking it over is what a reopen, a rollback and a move's return do.
+			this.#writeIdFiles.add(file);
+			this.#acceptedWriteIds.add(id);
+			return true;
+		}
+		if (!this.#writeIdFiles.has(file)) {
+			const opened = this.#ownWriteIdFiles.get(file);
+			if (opened === undefined || opened === writeId) {
+				this.#writeIdFiles.add(file);
+				this.#acceptsNoWriteId.add(file);
+				this.#acceptedRowVersions.set(file, this.#storage.rowVersionSync?.(file) ?? null);
+				return true;
+			}
+		}
+		this.#writeIdFiles.add(file);
+		// A revision with no write id of this manager's is accepted for one write, the write that read it: the
+		// store reports the same `null` for a row no stamping write made and for one another writer changed since
+		// (a foreign entry), so a second write of the same file must read the row again rather than take the
+		// acceptance of the first. The write that consumes it leaves its own id on the row. Where the store names
+		// the row's version, the acceptance holds for that revision alone: another writer's row of the same
+		// length, time and (absent) id is a different version, and is refused.
+		const accepted = this.#acceptsNoWriteId.delete(file);
+		const version = this.#acceptedRowVersions.get(file);
+		this.#acceptedRowVersions.delete(file);
+		if (!accepted) return false;
+		const now = this.#storage.rowVersionSync?.(file);
+		return now === undefined || version === undefined || now === version;
+	}
+
+	/** {@link #acceptsWriteId} for the options of a write of `file` carrying `writeId`. */
+	#accepts(file: string, writeId?: string): (id: string | null) => boolean {
+		return id => this.#acceptsWriteId(file, id, writeId);
+	}
+
+	/**
+	 * Accept the revision the store's view of `file` holds now: one this manager read and adopted. A revision with
+	 * no write id is accepted for the next write of the file alone (see {@link #acceptsWriteId}).
+	 */
+	#acceptStoredWriteId(file: string): void {
+		const id = this.#storage.writeIdSync?.(file);
+		if (id === undefined) return;
+		this.#writeIdFiles.add(file);
+		if (id === null) {
+			this.#acceptsNoWriteId.add(file);
+			this.#acceptedRowVersions.set(file, this.#storage.rowVersionSync?.(file) ?? null);
+		} else {
+			this.#acceptedWriteIds.add(id);
+		}
+	}
+
+	/**
+	 * Keep `resolution`, the store's answer to a write of this manager to `file` whose commit's outcome was unknown,
+	 * as the write every other write of this manager waits behind ({@link #unresolved}); `applied` or `refused`
+	 * runs with the store's answer. The session waits with the other sessions the store refused, so a write that
+	 * lands on the store wakes its resend.
+	 */
+	#keepUnresolved(
+		file: string,
+		resolution: Promise<void>,
+		error: unknown,
+		applied: () => void,
+		refused: (refusal: unknown) => void,
+	): void {
+		const unresolved: UnresolvedSessionWrite = { file, resolution, error };
+		this.#unresolved = unresolved;
+		this.#joinStoreQueue();
+		void resolution.then(
+			() => {
+				unresolved.answer = "applied";
+				if (this.#unresolved === unresolved) this.#unresolved = undefined;
+				applied();
+			},
+			(refusal: unknown) => {
+				unresolved.answer = { refusal };
+				if (this.#unresolved === unresolved) this.#unresolved = undefined;
+				refused(refusal);
+			},
+		);
+	}
+
+	/**
+	 * Resend the write the store keeps for this manager ({@link #unresolved}), one resend at a time, and wait for it:
+	 * the store's answer, `"waiting"` when the resend failed too and the write still waits, `"none"` when no write
+	 * waits.
+	 */
+	async #resendUnresolved(): Promise<"none" | "waiting" | "applied" | { refusal: unknown }> {
+		const unresolved = this.#unresolved;
+		if (!unresolved) return "none";
+		unresolved.resending ??= (this.#storage.resolveWrites?.(unresolved.file) ?? Promise.resolve())
+			.then(
+				() => undefined,
+				(err: unknown) => {
+					if (!unresolved.answer) unresolved.error = err;
+				},
+			)
+			.finally(() => {
+				unresolved.resending = undefined;
+			});
+		await unresolved.resending;
+		// The store settles its answer before the resend returns; its handlers have run.
+		await Promise.resolve();
+		return unresolved.answer ?? "waiting";
+	}
+
+	/**
+	 * Whether a write of this manager waits for the store's answer ({@link #unresolved}): the caller writes nothing
+	 * now, and the write's resend starts.
+	 */
+	#awaitsAnswer(): boolean {
+		if (!this.#unresolved) return false;
+		this.#fileIsCurrent = false;
+		void this.#resendUnresolved();
+		return true;
+	}
+
+	/** After the store's answer applied a write of this manager: send what it still holds unsaved. */
+	#afterAnswer(): void {
+		if (this.#released) {
+			if (this.#hasUnsavedEntries()) this.#closeOwesPublish = true;
+			return;
+		}
+		if (this.#hasUnsavedEntries() || this.#rewriteRequired) this.#appendToCurrentSessionFile();
+	}
+
+	/**
+	 * The store's answer to a write of this manager to `file` that failed with `error` and carried `writeId`:
+	 * `undefined` when the store did not keep it (its failure is definite: nothing was written); else, after one
+	 * resend at once, `"applied"`, the store's refusal, or `"waiting"` when that resend failed too, which leaves the
+	 * write waiting ({@link #unresolved}), and `late` runs with the answer when it comes.
+	 */
+	async #answerOf(
+		file: string,
+		writeId: string | undefined,
+		error: unknown,
+		late: { applied: () => void; refused: (refusal: unknown) => void },
+	): Promise<"waiting" | "applied" | { refusal: unknown } | undefined> {
+		const resolution = writeId === undefined ? undefined : this.#storage.writeResolution?.(writeId);
+		if (!resolution) return undefined;
+		let waiting = true;
+		this.#keepUnresolved(
+			file,
+			resolution,
+			error,
+			() => {
+				if (!waiting) late.applied();
+			},
+			refusal => {
+				if (!waiting) late.refused(refusal);
+			},
+		);
+		const answer = await this.#resendUnresolved();
+		waiting = false;
+		return answer === "none" ? "waiting" : answer;
 	}
 
 	/**
@@ -9148,7 +9578,8 @@ export class SessionManager {
 	 * unless it was sealed with `keepEntries` (see {@link seal}).
 	 */
 	async #hold(): Promise<void> {
-		this.#heldBasis = (await this.#readStoredTranscript()).state;
+		// A store that stamps writes answers the held send by its write's revision: nothing is read.
+		this.#heldBasis = this.#stampsWrites() ? { kind: "fenced" } : (await this.#readStoredTranscript()).state;
 		this.#joinStoreQueue();
 	}
 
@@ -9225,6 +9656,7 @@ export class SessionManager {
 			this.#unhold();
 			return;
 		}
+		if (left.kind === "fenced") return this.#sendHeldStamped(sessionFile);
 		try {
 			// When the close could not read the store, the stored header says whose transcript it holds now.
 			const now = await this.#readStoredTranscript(left.kind === "unread");
@@ -9271,8 +9703,94 @@ export class SessionManager {
 			}
 		} catch (error) {
 			this.#noteDiskFailure(error);
-			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
+			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, "the store refused the transcript", error);
 		}
+	}
+
+	/**
+	 * {@link #sendHeld} on a store that stamps writes, which reads nothing back. A write the store keeps for its
+	 * answer is resent first. Then the whole transcript is published over the revision this manager last stored,
+	 * and the store's answer decides: landed (also by a resend after a lost reply), the hold ends; a conflict or a
+	 * lost lease, the transcript is dropped, since another writer's file is never replaced; an outage, a write that
+	 * still waits for its answer, or a body that could not be frozen, the hold stays for the next send. Never
+	 * rejects.
+	 */
+	async #sendHeldStamped(sessionFile: string): Promise<void> {
+		try {
+			const kept = this.#unresolved;
+			if (kept) {
+				const answer = await this.#resendUnresolved();
+				if (answer === "waiting") {
+					this.#noteDiskFailure(kept.error);
+					return;
+				}
+				if (typeof answer === "object") return this.#heldRefused(sessionFile, answer.refusal);
+			}
+			if (!this.#heldBasis) return;
+			const writeToken = this.#beginWholeWrite();
+			let published = false;
+			try {
+				const body = this.#serializeBody(writeToken);
+				const writeId = this.#mintWriteId(sessionFile);
+				const options = {
+					expectedSize: this.#expectedDiskSize,
+					writeId,
+					accepts: this.#accepts(sessionFile, writeId),
+				};
+				try {
+					await (this.#storage.writeLinesAtomic
+						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
+						: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
+					await this.#storage.drain(sessionFile);
+				} catch (thrown) {
+					const answer = await this.#answerOf(sessionFile, writeId, thrown, {
+						applied: () => {
+							if (this.#heldBasis) this.#heldSent(body, writeToken);
+						},
+						refused: refusal => {
+							if (this.#heldBasis) this.#heldRefused(sessionFile, refusal);
+						},
+					});
+					if (answer === "waiting") {
+						this.#noteDiskFailure(thrown);
+						return;
+					}
+					if (answer !== "applied")
+						return this.#heldRefused(sessionFile, answer === undefined ? thrown : answer.refusal);
+				}
+				this.#heldSent(body, writeToken);
+				published = true;
+			} finally {
+				this.#settleWholeWrite(writeToken, published);
+			}
+		} catch (error) {
+			this.#heldRefused(sessionFile, error);
+		}
+	}
+
+	/**
+	 * A held send ({@link #sendHeldStamped}) the store refused with `error`: a conflict or a lost lease drops the
+	 * transcript (another writer's file is never replaced); an outage, a write that waits for the store's answer, or
+	 * a body that could not be frozen keeps the hold; any other failure is latched and drops it, as a held send
+	 * always did.
+	 */
+	#heldRefused(sessionFile: string, error: unknown): void {
+		if (error instanceof SessionWriteConflictError) {
+			this.#dropHeld(sessionFile, "another writer changed the file", error);
+			return;
+		}
+		this.#noteDiskFailure(error);
+		if (error instanceof SessionLeaseLostError) {
+			this.#dropHeld(sessionFile, "another holder took the session over", error);
+			return;
+		}
+		if (
+			isSessionStoreOutage(error) ||
+			error instanceof SessionWriteAwaitsAnswerError ||
+			error instanceof SessionBodyNotFrozenError
+		)
+			return;
+		this.#dropHeld(sessionFile, "the store refused the transcript", error);
 	}
 
 	#heldSent(body: SessionFileBody, writeToken: WholeWriteToken): void {
@@ -9282,8 +9800,17 @@ export class SessionManager {
 		this.#unhold();
 	}
 
-	#dropHeld(sessionFile: string, reason: string): void {
-		logger.warn("Dropped a held session transcript", { sessionFile, reason });
+	/**
+	 * End the hold without a send, and say why. A store's error is told by {@link storeErrorFields} where the store
+	 * owns it or PostgreSQL's client raised it (never its message: a driver's text can quote a connection string),
+	 * else by its message.
+	 */
+	#dropHeld(sessionFile: string, reason: string, error?: unknown): void {
+		const told =
+			error === undefined
+				? {}
+				: { error: logsStoreErrorFields(error) ? storeErrorFields(error) : toError(error).message };
+		logger.warn("Dropped a held session transcript", { sessionFile, reason, ...told });
 		this.#unhold();
 	}
 
@@ -9339,6 +9866,12 @@ export class SessionManager {
 				() => undefined,
 			);
 		}
+		// A write the store keeps for its answer is resent once more before the terminal write: its answer settles
+		// what it carried. A close that leaves it waiting rejects below, and the transcript is held.
+		if (this.#unresolved && !this.#exclusiveStop) {
+			await this.#resendUnresolved();
+			await Promise.all(this.#pendingAppendConfirmations);
+		}
 		const owesTerminalWrite =
 			((this.#diskFailure || this.#closeOwesPublish) && this.#storage.defersSyncPublish) || this.#owesMoveOff();
 		if (
@@ -9374,6 +9907,8 @@ export class SessionManager {
 		// After a terminal release the entries are gone, so a latched failure
 		// cannot be shown harmless.
 		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
+		const waiting = this.#unresolved;
+		if (waiting) throw toError(this.#diskFailure ?? waiting.error);
 	}
 
 	/** Drop this manager's hold on its cold store, closing the store when no other manager holds it. */

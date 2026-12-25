@@ -27,7 +27,7 @@ function holdNextRangeRead(client: SqlSessionStorageClient): HeldRangeRead {
 	const reached = Promise.withResolvers<void>();
 	const gate = Promise.withResolvers<void>();
 	const held = async (query: string): Promise<void> => {
-		if (!armed || !/SELECT path, mtime_ms, byte_len FROM/.test(query) || !/COLLATE "C" >=/.test(query)) return;
+		if (!armed || !/SELECT path, mtime_ms, byte_len/.test(query) || !/COLLATE "C" >=/.test(query)) return;
 		armed = false;
 		reached.resolve();
 		await gate.promise;

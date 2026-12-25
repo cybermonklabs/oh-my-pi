@@ -25,6 +25,9 @@ import {
 	type SessionStorageReadTitle,
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
+	type SessionRevision,
+	type SessionWriteIdSupport,
+	type SessionWriteStamp,
 } from "./indexed-session-storage";
 import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
@@ -40,12 +43,16 @@ import {
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
+	SessionResendUnsupportedError,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
-	storeUnavailable,
+	type StoreErrorFields,
 	storedSessionHeader,
+	storeErrorFields,
+	storeOwnedError,
+	storeUnavailable,
 	storedSessionId,
 	tryAcquireSessionLease,
 } from "./session-storage";
@@ -160,10 +167,12 @@ export interface SqlSessionStorageOptions {
 	/**
 	 * Session table name. Default: `omp_session_files`; appended parts live in
 	 * `<table>_parts`, blobs a session cannot draw again in `<table>_blobs`,
-	 * and the session id each stored file's header names in `<table>_ids`.
-	 * Must match `[A-Za-z_][A-Za-z0-9_]{0,56}`: at most 57 characters, so
-	 * `<table>_parts`, `<table>_blobs` and the other derived names, whose
-	 * suffixes are at most 6 characters, fit the 63-character identifier limit.
+	 * the session id each stored file's header names in `<table>_ids`, and on
+	 * PostgreSQL the write ids in `<table>_write_ids`.
+	 * Must match `[A-Za-z_][A-Za-z0-9_]{0,52}`: at most 53 characters, so every
+	 * derived name fits the 63-character identifier limit under the longest
+	 * suffix the store uses, `_write_ids` ({@link LONGEST_TABLE_SUFFIX}, which
+	 * the bound is computed from rather than written out).
 	 * Both names are inlined into prepared statements, so we accept
 	 * identifier-safe inputs only (no quoted/dotted names).
 	 */
@@ -382,8 +391,16 @@ interface DialectQueries {
 	 * size, null when the size check refused the append), `locked` (the
 	 * hashes it locked, null for none) and, with `idRows`, `stale` and
 	 * `undecided` (null for bytes outside the header window).
+	 *
+	 * With `stamped` (see {@link WriteIdQueries}), `size` also locks the row and reads its time and the write id
+	 * the write id table holds for it, and the statement takes `@wid` and the base it expects (`@base_checked`,
+	 * `@base_absent`, `@base_size`, `@base_mtime`, `@base_id_known`, `@base_id`): a row whose write id is
+	 * `@wid` is the append already applied (`applied`, and nothing changes); else the row grows only while it is
+	 * at the base, and `stamped` sets its write id to `@wid` with the growth.
 	 */
-	pgAppend: ((rung: number, idRows: boolean) => Statement) | undefined;
+	pgAppend: ((rung: number, idRows: boolean, stamped: boolean) => Statement) | undefined;
+	/** PostgreSQL: the statements of the write id table (see {@link WriteIdQueries}); unset elsewhere. */
+	writeIds: WriteIdQueries | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
 	/** Insert or replace the session row of a full write. */
@@ -648,6 +665,33 @@ interface DialectQueries {
 	lease: LeaseQueries | undefined;
 	/** The id table's statements. */
 	ids: IdQueries;
+}
+
+/**
+ * PostgreSQL: the statements of the write id table, `<table>_write_ids (path, write_id)`: one row per session row a
+ * stamping write made, holding that write's id ({@link SessionWriteStamp}), changed in the same transaction as the
+ * session row. A table of its own, not a column of the session table: an older build refuses to start on a session
+ * table with a column it does not declare, and ignores a table it does not know, so older and newer processes can
+ * share one database. An older build's write leaves the row's write id as it was, so a write's base compares the
+ * session row's `byte_len` and `mtime_ms` too, which every build sets on every change of the row.
+ */
+interface WriteIdQueries {
+	/** The table, with its schema. */
+	readonly table: string;
+	/** Make the table, when it is missing. */
+	readonly create: string;
+	/**
+	 * `@path`'s session row's revision: its `byte_len`, `mtime_ms`, its row version (`xmin`, the transaction that
+	 * wrote the row) and the write id the table holds for it. Read after the row's lock, in a statement of its own:
+	 * under READ COMMITTED its snapshot then holds every write that held the lock before.
+	 */
+	readonly revision: Statement;
+	/** Set `@path`'s write id to `@wid`. */
+	readonly stamp: Statement;
+	/** Delete `@path`'s write id. */
+	readonly forget: Statement;
+	/** Delete the write ids of `count` paths (`@p0` …) whose session row is gone. */
+	readonly forgetGone: (count: number) => Statement;
 }
 
 /**
@@ -934,6 +978,10 @@ interface IndexRow {
 	path: string;
 	byte_len: number | bigint | string | null;
 	mtime_ms: number | bigint | string;
+	/** PostgreSQL: the row's `xmin` as text (see {@link WriteIdQueries.revision}); absent on other engines. */
+	row_version?: string | null;
+	/** PostgreSQL: the write id the side table holds for the row, `null` for a row no stamping write made. */
+	write_id?: string | null;
 }
 
 /**
@@ -954,6 +1002,22 @@ interface SizeRow {
 	byte_len: number | bigint | string | null;
 }
 
+/** {@link WriteIdQueries.revision} row: a session row's revision. */
+interface RevisionRow {
+	byte_len: number | bigint | string | null;
+	mtime_ms: number | bigint | string;
+	/** The row's `xmin` as text: the transaction that wrote this version of the row. */
+	row_version: string | null;
+	write_id: string | null;
+	/** The digest of the bytes the write that stamped the row sent, `null` for a write that sent none. */
+	write_digest: string | null;
+}
+
+/** `rowVersion` row. */
+interface RowVersionRow {
+	row_version: string | null;
+}
+
 /** What one PostgreSQL append statement writes (see `SqlSessionStorageBackend.#pgAppendRows`). */
 interface PgAppend {
 	readonly path: string;
@@ -968,6 +1032,8 @@ interface PgAppend {
 	readonly allowGone: boolean;
 	/** The start of the bytes, where a session header would be: read only for the id row rule. */
 	readonly head: () => string;
+	/** The append's stamp, while the store stamps writes (see {@link DialectQueries.pgAppend}). */
+	readonly stamp: SessionWriteStamp | undefined;
 }
 
 /** `pgAppend` row. */
@@ -975,6 +1041,10 @@ interface PgAppendRow {
 	size: number | bigint | string | null;
 	byte_len: number | bigint | string | null;
 	locked: string[] | null;
+	/** Stamped: true when the row's write id was the append's own, the append already applied (nothing changed). */
+	applied?: boolean;
+	/** Stamped: the row version (`xmin`) this append left, for the store to record (see {@link #rowVersions}). */
+	row_version?: string | null;
 	/**
 	 * With `idRows`, for bytes that land past 0 within the header window: true when the statement's snapshot did
 	 * not hold the session row it locked, so it applied no id row rule to them; null for bytes outside the window.
@@ -1200,7 +1270,16 @@ interface BlobSizeRow {
 }
 
 const DEFAULT_TABLE = "omp_session_files";
-const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,56}$/;
+/**
+ * The longest suffix the store appends to the session table's name (`<table>_write_ids`), which sets how long a
+ * table name may be: a longer suffix added later changes {@link IDENT_RE} with it, rather than silently taking a
+ * derived name past PostgreSQL's 63-character identifier limit, where the server truncates it and the store then
+ * creates one relation and looks up another.
+ */
+const LONGEST_TABLE_SUFFIX = "_write_ids";
+const MAX_IDENTIFIER = 63;
+const MAX_TABLE_NAME = MAX_IDENTIFIER - LONGEST_TABLE_SUFFIX.length;
+const IDENT_RE = new RegExp(`^[A-Za-z_][A-Za-z0-9_]{0,${MAX_TABLE_NAME - 1}}$`);
 const DEFAULT_LEASE_TABLE = "omp_session_leases";
 const LEASE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,55}$/;
 /**
@@ -1643,6 +1722,14 @@ type PgOperation =
 	| "blob.reference"
 	| "blob.sweep"
 	| "blob.mark";
+/** The lease operations of {@link PgOperation}, whose logs give {@link leaseLogFields} and never a message. */
+const PG_LEASE_OPERATIONS: Partial<Record<PgOperation, true>> = {
+	claim: true,
+	heartbeat: true,
+	release: true,
+	claimHolder: true,
+	leaseSweep: true,
+};
 /** The SQLSTATE of a PostgreSQL server error (Bun's `errno`), or `undefined` for any other error. */
 function pgSqlstate(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
@@ -1658,6 +1745,73 @@ function pgErrorCode(error: unknown): string | undefined {
 /** Whether `error` is {@link PG_READ_ONLY_CHECK}'s refusal. */
 function isPgReadOnlyRefusal(error: unknown): boolean {
 	return pgSqlstate(error) === "22P02" && error instanceof Error && error.message.includes(PG_READ_ONLY_MARK);
+}
+/**
+ * Where in a transaction of `#postgres` an error came: reserving the connection, its opening, the read-only check,
+ * the operation's work, its `COMMIT`, or the `ROLLBACK` after a failure. A write's outcome is unknown only after its
+ * `COMMIT` was sent (`commit`): every earlier failure rolled the transaction back or never opened it.
+ */
+type PgTransactionPhase = "reserve" | "opening" | "read-only-check" | "work" | "commit" | "rollback";
+
+/** Where `#postgres` met an error it threw: its operation and the phase. */
+interface PgFailureSite {
+	operation: PgOperation;
+	phase: PgTransactionPhase;
+}
+
+/** The {@link PgFailureSite} of each error `#postgres` threw, the first it met that error at. */
+const pgFailureSites = new WeakMap<object, PgFailureSite>();
+
+/** Note where `#postgres` met `error`, for {@link leaseLogFields} and `writeOutcomeUnknown`. */
+function notePgFailure(error: unknown, operation: PgOperation, phase: PgTransactionPhase): void {
+	if (typeof error === "object" && error !== null && !pgFailureSites.has(error)) {
+		pgFailureSites.set(error, { operation, phase });
+	}
+}
+
+/**
+ * What a lease log tells of `error` ({@link storeErrorFields}): its recognized name, the store's own reason, its
+ * SQLSTATE and code, and the `#postgres` operation and phase it failed in (null for an error `#postgres` did not
+ * throw). Never the message or the stack.
+ */
+function leaseLogFields(
+	error: unknown,
+): StoreErrorFields & { operation: PgOperation | null; phase: PgTransactionPhase | null } {
+	const site = typeof error === "object" && error !== null ? pgFailureSites.get(error) : undefined;
+	return { ...storeErrorFields(error), operation: site?.operation ?? null, phase: site?.phase ?? null };
+}
+
+/** The error of a PostgreSQL lease release stopped at its bound (see {@link PgLeaseRelease}). */
+const PG_LEASE_RELEASE_STOPPED = "PostgreSQL lease release exceeded its deadline";
+
+/** {@link PG_LEASE_RELEASE_STOPPED}, thrown by the store with its reason. */
+function leaseReleaseStopped(): Error {
+	return storeOwnedError(PG_LEASE_RELEASE_STOPPED, "release-deadline");
+}
+
+/**
+ * Stops a PostgreSQL lease release at its bound, or at the bound of a release of every claim (see
+ * `SqlSessionStorageBackend.releaseHeld`), even while it waits for a pool slot or a query reply: it deletes nothing
+ * more, sends no `COMMIT`, and the close of the connection it holds starts, which ends its transaction on the server.
+ * The close is not awaited, so a close that never settles cannot hold the caller (a session's close, an exclusive
+ * stop's `process.exit`) past the bound.
+ */
+class PgLeaseRelease {
+	cancelled = false;
+	reservation?: SqlSessionStorageReservedConnection;
+	#closing = false;
+
+	cancel(): void {
+		this.cancelled = true;
+		const reservation = this.reservation;
+		if (!reservation || this.#closing) return;
+		this.#closing = true;
+		try {
+			void reservation.close().catch(() => undefined);
+		} catch {
+			// A close that throws at once leaves the connection to the pool's own end.
+		}
+	}
 }
 /**
  * What a failure leaves of a PostgreSQL transaction of the store (see
@@ -1696,6 +1850,8 @@ async function pgFirstRoundTripEnd(
 ): Promise<PgTransactionState> {
 	const sqlstate = pgSqlstate(error);
 	if (sqlstate === undefined) return pgErrorCode(error) === "ERR_POSTGRES_CONNECTION_CLOSED" ? "ended" : "open";
+	// The server ended the transaction for idleness, and the session with it: nothing of the first round trip committed.
+	if (sqlstate === "25P03") return "ended";
 	const refused = isPgReadOnlyRefusal(error);
 	if (error instanceof Error && "severity" in error && (error.severity === "FATAL" || error.severity === "PANIC")) {
 		return refused ? "refused" : "ended";
@@ -2406,11 +2562,12 @@ function buildQueries(
 		`coalesce((SELECT ${newlineCount("r.content")} FROM ${table} AS r WHERE r.path = @path), 0) + ` +
 		`coalesce((SELECT sum(${newlineCount("p.content")}) FROM ${parts} AS p ` +
 		`WHERE p.path = @path AND p.start_offset < ${start}), 0)`;
-	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule (see
-	// DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
+	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule, stamped or not
+	// (see DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
 	const pgAppends = new Map<string, Statement>();
-	const pgAppend = (rung: number, idRows: boolean): Statement => {
-		const key = `${rung}:${idRows}`;
+	const writeIdTable = relation(`${name}_write_ids`);
+	const pgAppend = (rung: number, idRows: boolean, stamped: boolean): Statement => {
+		const key = `${rung}:${idRows}:${stamped}`;
 		const built = pgAppends.get(key);
 		if (built) return built;
 		const len = bigint("@len");
@@ -2455,13 +2612,47 @@ function buildQueries(
 			`WHERE ${ids}.session_id IS DISTINCT FROM excluded.session_id), ` +
 			`id_gone AS (DELETE FROM ${ids} WHERE path = @path ` +
 			"AND EXISTS (SELECT 1 FROM named AS n WHERE n.sid IS NULL)), ";
+		// Stamped: the row's time, read under the row's lock (a locking read sees the row's latest version, as the size
+		// read does); the row's write id; `done` when a resend's own id is the row's, the append already applied; and
+		// the base the append expects, checked before the row grows. Only a resend is answered `done`: it carries the
+		// bytes of the write whose id it names, where an unrelated append of that id would have its bytes dropped.
+		// The write id of the base is a string, empty for a row that has none, so every append binds values of the
+		// same types and its prepared statement is reused.
+		const stamping = stamped
+			? `rev AS MATERIALIZED (SELECT mtime_ms, xmin::text AS rev_version FROM ${table} WHERE path = @path FOR NO KEY UPDATE), ` +
+				`wid AS MATERIALIZED (SELECT write_id, write_digest FROM ${writeIdTable} WHERE path = @path), ` +
+				"done AS MATERIALIZED (SELECT 1 AS done FROM size, wid, rev WHERE CAST(@is_resend AS boolean) " +
+				"AND wid.write_id = CAST(@wid AS text) " +
+				// The bytes, not only the metadata: another writer that committed a different body of the same length,
+				// in the same millisecond, under this id must not be answered "already applied" for bytes it never took.
+				"AND wid.write_digest IS NOT DISTINCT FROM CAST(@digest AS text) " +
+				`AND size.byte_len = ${bigint("@base_size")} + ${len} AND rev.mtime_ms = ${bigint("@mtime")}), `
+			: "";
+		const baseHolds = stamped
+			? "AND NOT EXISTS (SELECT 1 FROM done) AND (NOT CAST(@base_checked AS boolean) OR CASE WHEN " +
+				"CAST(@base_absent AS boolean) THEN NOT EXISTS (SELECT 1 FROM size) ELSE EXISTS (SELECT 1 FROM size AS s, " +
+				`rev AS r WHERE s.byte_len = ${bigint("@base_size")} AND r.mtime_ms = ${bigint("@base_mtime")} ` +
+				"AND (NOT CAST(@base_id_known AS boolean) OR (SELECT w.write_id FROM wid AS w) IS NOT DISTINCT FROM " +
+				"NULLIF(CAST(@base_id AS text), ''))) END) "
+			: "";
 		const made = sql(
-			`WITH size AS MATERIALIZED (SELECT byte_len FROM ${table} WHERE path = @path AND ${expected} IS NOT NULL ` +
-				"FOR UPDATE), " +
+			// Stamped, the row is always read, under FOR NO KEY UPDATE: the lock the append's own update takes, which
+			// serializes it with every other write and leaves another transaction's key-share lock (a foreign key's)
+			// alone, as the unstamped append's update does.
+			`WITH size AS MATERIALIZED (SELECT byte_len FROM ${table} WHERE path = @path ` +
+				`${stamped ? "FOR NO KEY UPDATE" : `AND ${expected} IS NOT NULL FOR UPDATE`}), ` +
+				stamping +
 				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
 				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
-				`WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} ` +
-				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}), ` +
+				(stamped
+					? `WHERE (${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected}) ${baseHolds}`
+					: `WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} `) +
+				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}${stamped ? ", xmin::text AS row_version" : ""}), ` +
+				(stamped
+					? `stamped AS (INSERT INTO ${writeIdTable} (path, write_id, write_digest) SELECT CAST(@path AS text), ` +
+						"CAST(@wid AS text), CAST(@digest AS text) FROM grown ON CONFLICT (path) DO UPDATE SET " +
+						"write_id = excluded.write_id, write_digest = excluded.write_digest), "
+					: "") +
 				// A slot past the parts holds NULL.
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
 				`appended AS (INSERT INTO ${parts} (path, start_offset, content) ` +
@@ -2473,6 +2664,10 @@ function buildQueries(
 				"ON CONFLICT (path, sha256) DO NOTHING) " +
 				"SELECT (SELECT byte_len FROM size) AS size, (SELECT byte_len FROM grown) AS byte_len, " +
 				"(SELECT array_agg(sha256) FROM locked) AS locked" +
+				(stamped
+					? ", EXISTS (SELECT 1 FROM done) AS applied, " +
+						"coalesce((SELECT row_version FROM grown), (SELECT rev_version FROM rev)) AS row_version"
+					: "") +
 				(idRows
 					? ", (SELECT NOT e.fresh FROM earlier AS e) AS stale, (SELECT h.undecided FROM header AS h " +
 						`UNION ALL SELECT true FROM grown WHERE grown.byte_len = ${len} AND ${len} > 0 AND NOT ${sidRead}) ` +
@@ -2511,6 +2706,8 @@ function buildQueries(
 	// A part of a limited page whose stored bytes run past `@cut`: it comes back as its bytes before the cut.
 	const pastCut = `start_offset + ${contentByteLength} > ${bigint("@cut")}`;
 
+	// PostgreSQL: every index read carries the row version (`xmin`), the revision field no writer chooses.
+	const indexRowVersion = adapter === "postgres" ? ", xmin::text AS row_version" : "";
 	return {
 		createTable: mysql
 			? `CREATE TABLE IF NOT EXISTS ${table} (` +
@@ -2568,18 +2765,19 @@ function buildQueries(
 				sqlite: "SELECT name AS column_name FROM pragma_table_info(@table)",
 			}[adapter],
 		),
-		loadIndex: `SELECT path, mtime_ms, byte_len FROM ${table}`,
+		loadIndex: `SELECT path, mtime_ms, byte_len${indexRowVersion} FROM ${table}`,
 		loadUnder: sql(
-			`SELECT path, mtime_ms, byte_len FROM ${table} WHERE ` +
+			`SELECT path, mtime_ms, byte_len${indexRowVersion} FROM ${table} WHERE ` +
 				(adapter === "postgres"
 					? `path COLLATE "C" >= @dir AND path COLLATE "C" < @dir_end AND ${startsWith("path", "@dir")}`
 					: underDirectory("path")),
 		),
 		loadUnderScan: sql(
-			`SELECT path, mtime_ms, byte_len FROM ${table} WHERE ` +
+			`SELECT path, mtime_ms, byte_len${indexRowVersion} FROM ${table} WHERE ` +
 				(adapter === "postgres" ? startsWith("path", "@dir") : underDirectory("path")),
 		),
-		loadPaths: count => sql(`SELECT path, mtime_ms, byte_len FROM ${table} WHERE path IN (${inList("p", count)})`),
+		loadPaths: count =>
+			sql(`SELECT path, mtime_ms, byte_len${indexRowVersion} FROM ${table} WHERE path IN (${inList("p", count)})`),
 		createPathIndex:
 			adapter === "postgres" ? `CREATE INDEX IF NOT EXISTS ${name}_cpath ON ${table} (path COLLATE "C")` : undefined,
 		createPartsPathIndex:
@@ -2600,6 +2798,7 @@ function buildQueries(
 					],
 		growRow: sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
 		pgAppend: adapter === "postgres" ? pgAppend : undefined,
+		writeIds: adapter === "postgres" ? buildWriteIdQueries(table, writeIdTable, sql) : undefined,
 		lockSize: sql(`SELECT byte_len FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`),
 		upsertRow: sql(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
@@ -3003,6 +3202,38 @@ function buildQueries(
 					]
 				: [],
 		},
+	};
+}
+
+/**
+ * PostgreSQL's statements of the write id table `writeIds` beside the session table `table` (see
+ * {@link WriteIdQueries}), rendered by `sql`; `underDirectory` is buildQueries' directory range of a path column.
+ */
+function buildWriteIdQueries(table: string, writeIds: string, sql: (template: string) => Statement): WriteIdQueries {
+	// `row_version` is the row's own `xmin`, the transaction that wrote it: the one field of a revision that no
+	// writer can leave as it found it, since the database, not the client, gives it. Two writes of equal bytes
+	// length in the same millisecond, under the same write id, are one revision by every other field and two by
+	// this one.
+	const revisionOf =
+		`SELECT r.byte_len, r.mtime_ms, r.xmin::text AS row_version, w.write_id, w.write_digest FROM ${table} AS r ` +
+		`LEFT JOIN ${writeIds} AS w ON w.path = r.path WHERE r.path = @path`;
+	return {
+		table: writeIds,
+		create:
+			`CREATE TABLE IF NOT EXISTS ${writeIds} ` +
+			"(path TEXT PRIMARY KEY, write_id TEXT NOT NULL, write_digest TEXT)",
+		revision: sql(revisionOf),
+		stamp: sql(
+			`INSERT INTO ${writeIds} (path, write_id, write_digest) VALUES (@path, @wid, @digest) ` +
+				"ON CONFLICT (path) DO UPDATE SET write_id = excluded.write_id, write_digest = excluded.write_digest " +
+				`RETURNING (SELECT xmin::text FROM ${table} WHERE path = @path) AS row_version`,
+		),
+		forget: sql(`DELETE FROM ${writeIds} WHERE path = @path`),
+		forgetGone: count =>
+			sql(
+				`DELETE FROM ${writeIds} AS w WHERE w.path IN (${inList("p", count)}) ` +
+					`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = w.path)`,
+			),
 	};
 }
 
@@ -3990,6 +4221,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
+	/** The PostgreSQL lease releases in flight, which `releaseHeld`'s bound stops (see {@link PgLeaseRelease}). */
+	readonly #pgLeaseReleases = new Set<PgLeaseRelease>();
 	/**
 	 * Cancels this store's exit release (see {@link #armExitRelease}): set while it holds a lease row, unset once it
 	 * holds none.
@@ -4048,8 +4281,45 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #firstRoundTripErrors = new WeakSet<object>();
 	/** The errors {@link #postgres} threw after its last repairless attempt (see {@link repairsSpent}). */
 	readonly #spentRepairs = new WeakSet<object>();
+	/**
+	 * PostgreSQL: the write id table's statements once start-up found or made the table and it passed its check
+	 * ({@link #setUpWriteIds}); unset until then and wherever it did not, when the store stamps no write, as before.
+	 */
+	#writeIdsReady: WriteIdQueries | undefined;
+	/** Whether start-up settled whether the store stamps writes ({@link #setUpWriteIds} ran to its end). */
+	#writeIdsSettled = false;
+	/**
+	 * PostgreSQL: the row version (`xmin`) this store's own last committed stamped write left on a path, with that
+	 * write's id. A write whose base names that same id is held to this version too: another writer's row can carry
+	 * the base's byte length, millisecond and write id, and cannot carry its row version, so this is what tells one
+	 * revision from another when every field the client controls is equal. A path this store has not written has no
+	 * record, and its writes are checked as before; a resend always follows a write of this store, which is when a
+	 * colliding revision can be mistaken for the one the write was made from.
+	 */
+	readonly #rowVersions = new Map<string, { readonly writeId: string; readonly version: string }>();
+	// The version a stamped write leaves travels from the statement that returned it to the caller that records
+	// it as that write's own value (`#replaceRow` and `#pgAppendRows` return it), never through state of the
+	// store: two writes of different paths run together on one store, and a field shared between them would have
+	// one write record the version the other left.
+	/** {@link writeIds} while the store stamps writes, before start-up settled it, and once it settled it does not. */
+	readonly #writeIdsActive: SessionWriteIdSupport = {
+		active: true,
+		outcomeUnknown: error => this.#writeIdsReady !== undefined && this.writeOutcomeUnknown(error),
+	};
+	readonly #writeIdsPending: SessionWriteIdSupport = { active: false, pending: true, outcomeUnknown: () => false };
+	readonly #writeIdsInactive: SessionWriteIdSupport = { active: false, outcomeUnknown: () => false };
 	/** The blob table's writes and reads; every content write below waits for the blobs queued before it. */
 	readonly blobs: SqlBlobTier = new SqlBlobTier(this);
+
+	/**
+	 * {@link SessionStorageBackend.writeIds}: PostgreSQL only, active once start-up found or made the write id
+	 * table (see {@link WriteIdQueries}), pending until start-up settled it.
+	 */
+	get writeIds(): SessionWriteIdSupport | undefined {
+		if (this.#adapter !== "postgres") return undefined;
+		if (this.#writeIdsReady) return this.#writeIdsActive;
+		return this.#writeIdsSettled ? this.#writeIdsInactive : this.#writeIdsPending;
+	}
 
 	constructor(options: SqlSessionStorageOptions) {
 		this.#client = options.client;
@@ -4057,8 +4327,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const table = options.table ?? DEFAULT_TABLE;
 		if (!IDENT_RE.test(table)) {
 			throw new Error(
-				`SqlSessionStorage: table name must match ${IDENT_RE.source}, at most 57 characters so ` +
-					`${JSON.stringify(`${table}_parts`)} and ${JSON.stringify(`${table}_blobs`)} stay valid identifiers (got ${JSON.stringify(table)})`,
+				`SqlSessionStorage: table name must match ${IDENT_RE.source}, at most ${MAX_TABLE_NAME} characters so ` +
+					`${JSON.stringify(`${table}_parts`)} and ${JSON.stringify(`${table}${LONGEST_TABLE_SUFFIX}`)} stay valid identifiers (got ${JSON.stringify(table)}). ` +
+					`The bound was 57 before the write id table ${JSON.stringify(`${table}${LONGEST_TABLE_SUFFIX}`)}, whose name ` +
+					"the store looks up and so cannot let the server truncate: rename a table of 54 to 57 characters to " +
+					`${MAX_TABLE_NAME} characters or fewer, or pass a shorter \`table\``,
 			);
 		}
 		const leaseTable = options.leaseTable ?? DEFAULT_LEASE_TABLE;
@@ -4171,6 +4444,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#ids = await this.#hasTable(`${this.#table}_ids`);
 				await this.#checkTables();
 				await this.#checkLockSyntax();
+				await this.#setUpWriteIds();
 				return;
 			}
 			// Every table first, in one step (see #createTables). The lease table
@@ -4214,7 +4488,96 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (createIndex && holder && !holder.indexed && !holder.nameTakenBy) await this.#setup(createIndex);
 			await this.#checkTables();
 			await this.#checkLockSyntax();
+			await this.#setUpWriteIds();
 		});
+	}
+
+	/**
+	 * PostgreSQL: start stamping writes (see {@link WriteIdQueries}) once the write id table is there ({@link
+	 * #createTables} makes it with the store's other missing tables, in the one start-up transaction, and only for a
+	 * login that may) and it holds what the store declares: columns `path` and `write_id`, both `text`, with no
+	 * default, generation or identity and nothing else; nothing on it that runs code (as the session table's check
+	 * asks); its `path` key; and the privileges the store's writes use. A store that finds no table, or one it does
+	 * not declare, keeps today's behaviour, stamping nothing, and says why: a warning for a table that is there and
+	 * wrong, a debug line for one that is missing. It never refuses to start for it. Either way start-up has then
+	 * settled it ({@link writeIds} is no longer pending).
+	 */
+	async #setUpWriteIds(): Promise<void> {
+		try {
+			await this.#findWriteIds();
+		} finally {
+			this.#writeIdsSettled = true;
+		}
+	}
+
+	/** {@link #setUpWriteIds}'s finding: sets {@link #writeIdsReady} when the store stamps writes. */
+	async #findWriteIds(): Promise<void> {
+		const writeIds = this.#q.writeIds;
+		if (!writeIds) return;
+		const off = (reason: string, fields: Record<string, unknown> = {}): void => {
+			logger.warn("SqlSessionStorage stamps no write id: it keeps today's resend behaviour", {
+				table: writeIds.table,
+				reason,
+				...fields,
+			});
+		};
+		const relation = writeIds.table;
+		// The table's columns and what else is wrong with it; no columns: there is no table.
+		const inspect = (): Promise<{ present: boolean; problems: string[] }> =>
+			this.#read("open", async executor => {
+				const problems: string[] = [];
+				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
+				if (columns.length === 0) return { present: false, problems };
+				// `write_digest` holds the digest of the bytes each stamped write sent, so a replay is answered for
+				// its own content; a table from an earlier build of this change has no such column, and the store
+				// then stamps nothing rather than answering replays on metadata alone.
+				for (const column of ["path", "write_id", "write_digest"]) {
+					const row = columns.find(candidate => candidate.name === column);
+					if (!row) problems.push(`no column ${column}`);
+					else if (row.type_oid !== row.text_oid || Number(row.type_mod) !== -1) {
+						problems.push(`column ${column} of type ${row.type}, not text`);
+					}
+				}
+				for (const row of columns) {
+					if (row.name !== "path" && row.name !== "write_id" && row.name !== "write_digest") {
+						problems.push(`column ${row.name}`);
+					}
+					if (row.has_default) problems.push(`a default on column ${row.name}`);
+					if (row.generated !== "") problems.push(`column ${row.name} generated from an expression`);
+					if (row.identity !== "") problems.push(`identity column ${row.name}`);
+				}
+				for (const object of (await run(executor, PG_TABLE_OBJECTS, { table: relation })) as TableObjectRow[]) {
+					problems.push(`${object.kind} ${object.name}`);
+				}
+				const key = ((await run(executor, PG_PRIMARY_KEY, { table: relation })) as TableObjectRow[]).map(
+					row => row.name,
+				);
+				const keyProblem = primaryKeyProblem(key, ["path"]);
+				if (keyProblem) problems.push(keyProblem);
+				for (const privilege of ["SELECT", "INSERT", "UPDATE", "DELETE"]) {
+					const [grant] = (await run(executor, PG_HAS_PRIVILEGE, { table: relation, privilege })) as Array<{
+						can: unknown;
+					}>;
+					if (grant?.can !== true) problems.push(`no ${privilege} privilege for the store's login`);
+				}
+				return { present: true, problems };
+			});
+		let found: { present: boolean; problems: string[] };
+		try {
+			found = await inspect();
+		} catch (err) {
+			off("the store could not read the write id table", { ...storeErrorFields(err) });
+			return;
+		}
+		if (!found.present) {
+			logger.debug("SqlSessionStorage stamps no write id: there is no write id table", { table: relation });
+			return;
+		}
+		if (found.problems.length > 0) {
+			off("the write id table is not as the store declares it", { problems: found.problems });
+			return;
+		}
+		this.#writeIdsReady = writeIds;
 	}
 
 	/**
@@ -4263,7 +4626,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// The first write under the claim runs the statement again and reports its failure.
 				logger.debug("SqlSessionStorage could not claim a session", {
 					sessionId: started.sessionId,
-					error: toError(err).message,
+					...leaseLogFields(err),
 				});
 			});
 		}
@@ -4322,7 +4685,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				if (await this.#ensureClaimed(claim)) return claim;
 			} catch (err) {
-				logger.debug("SqlSessionStorage could not claim a session", { sessionId, error: toError(err).message });
+				logger.debug("SqlSessionStorage could not claim a session", { sessionId, ...leaseLogFields(err) });
 				return claim;
 			}
 			// Refused: drop this registration; a later claim starts a statement of its own.
@@ -4337,7 +4700,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not read a session lease", {
 					sessionId,
-					error: toError(err).message,
+					...leaseLogFields(err),
 				});
 				return null;
 			}
@@ -4396,6 +4759,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		const { sessionId } = claim;
 		const previous = this.#releases.get(sessionId) ?? Promise.resolve();
+		const pgRelease = this.#adapter === "postgres" ? new PgLeaseRelease() : undefined;
+		if (pgRelease) this.#pgLeaseReleases.add(pgRelease);
 		const released = previous
 			.then(async () => {
 				// The claim's paths stay fenced while their queued writes settle.
@@ -4416,14 +4781,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const held = await (claim.attempt ?? Promise.resolve(false)).catch(() => false);
 				const lease = this.#q.lease;
 				if (!held || claim.state === "lost" || !lease) return;
-				// The database gives the delete up after 2 s (see #deleteLease); this
-				// stops waiting shortly after, should the database not answer at all.
-				// Either way the unrefreshed row expires on its own.
+				if (pgRelease?.cancelled) return;
+				// The statement timeout covers a blocked DELETE. The caller's bound also covers waiting for a
+				// connection or for COMMIT to finish. At the bound the delete stops (see PgLeaseRelease) and the
+				// row expires on its own: a delete that ran on could commit after a new claim of this session by
+				// this store, whose holder token is the same, and delete that claim's row.
 				const outcome = await withinBound(
-					this.#deleteLease(lease, sessionId),
+					this.#deleteLease(lease, sessionId, pgRelease),
 					LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
 				);
 				if (outcome === "timeout") {
+					pgRelease?.cancel();
 					logger.warn("SqlSessionStorage stopped waiting to release a session lease; it expires on its own", {
 						sessionId,
 					});
@@ -4433,11 +4801,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// The row expires on its own once its heartbeat stops.
 				logger.warn("SqlSessionStorage could not release a session lease", {
 					sessionId,
-					error: toError(err).message,
+					...leaseLogFields(err),
 				});
 			});
 		this.#releases.set(sessionId, released);
 		void released.finally(() => {
+			if (pgRelease) this.#pgLeaseReleases.delete(pgRelease);
 			if (this.#releases.get(sessionId) === released) this.#releases.delete(sessionId);
 			if (this.#leases.size === 0 && this.#releases.size === 0) {
 				this.#cancelExitRelease?.();
@@ -4500,7 +4869,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * callback {@link #armExitRelease} registers), and before an exclusive stop's `process.exit` (the facade's
 	 * `releaseHeldClaims`). Each release waits for the store's queued writes under the claim, then deletes the lease
 	 * row within the release bound, and logs a release that fails or is not answered (the row then expires on its
-	 * own). Entries a session manager holds but never handed to the store are not written.
+	 * own). Entries a session manager holds but never handed to the store are not written. At this call's bound
+	 * every PostgreSQL release still running stops (see {@link PgLeaseRelease}), also one still waiting for queued
+	 * writes before its own bound started, and this returns without waiting for the closes to finish.
 	 */
 	async releaseHeld(): Promise<void> {
 		const settle = this.#exitSettle ?? (async () => {});
@@ -4513,7 +4884,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			claim.refs = 1;
 			this.release(claim, file, undefined, settle);
 		}
-		await this.releasesSettled();
+		if ((await withinBound(this.releasesSettled(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS)) === "timeout") {
+			for (const release of this.#pgLeaseReleases) release.cancel();
+		}
 	}
 
 	/**
@@ -4523,15 +4896,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * for this transaction alone; on MySQL and MariaDB a `NOWAIT` lock of the
 	 * row first, the whole transaction run again from its start while that
 	 * lock is refused within the bound (see {@link retryLockRefusals}), so the
-	 * delete itself never waits. A delete given up rolls back and rejects.
+	 * delete itself never waits. A delete given up rolls back and rejects. On PostgreSQL, `pgRelease` stops it at
+	 * its caller's bound (see {@link PgLeaseRelease}).
 	 */
-	async #deleteLease(lease: LeaseQueries, sessionId: string): Promise<void> {
+	async #deleteLease(lease: LeaseQueries, sessionId: string, pgRelease: PgLeaseRelease | undefined): Promise<void> {
 		const values = { sid: sessionId, holder: this.#holder };
 		if (this.#adapter === "postgres") {
-			await this.#postgres("release", "write", async transaction => {
-				await transaction.unsafe(`SET LOCAL statement_timeout = ${LEASE_RELEASE_BOUND_MS}`);
-				await run(transaction, lease.release, values);
-			});
+			await this.#postgres(
+				"release",
+				"write",
+				async transaction => {
+					await transaction.unsafe(`SET LOCAL statement_timeout = ${LEASE_RELEASE_BOUND_MS}`);
+					if (pgRelease?.cancelled) throw leaseReleaseStopped();
+					await run(transaction, lease.release, values);
+				},
+				undefined,
+				pgRelease,
+			);
 			return;
 		}
 		const releaseLock = this.#mysqlForms(lease).releaseLock;
@@ -4561,7 +4942,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const [row] = await this.#probeLease(sessionId);
 			return row ? { host: row.host, pid: rowNumber(row.pid) } : undefined;
 		} catch (err) {
-			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, error: toError(err).message });
+			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, ...leaseLogFields(err) });
 			return undefined;
 		}
 	}
@@ -4576,7 +4957,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				lease = tryAcquireSessionLease(key);
 			} catch (err) {
 				// As a file claim that cannot be probed: counts as held, guards nothing.
-				logger.debug("SqlSessionStorage could not take a session lock", { sessionId, error: toError(err).message });
+				logger.debug("SqlSessionStorage could not take a session lock", { sessionId, ...leaseLogFields(err) });
 				lease = { release: () => {} };
 			}
 			if (!lease) return null;
@@ -4794,15 +5175,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							if (deleted?.length)
 								logger.debug("SqlSessionStorage deleted expired leases", { count: deleted.length });
 						},
-						err =>
-							logger.debug("SqlSessionStorage could not sweep expired leases", { error: toError(err).message }),
+						err => logger.debug("SqlSessionStorage could not sweep expired leases", { ...leaseLogFields(err) }),
 					)
 					.finally(() => {
 						this.#leaseSweeping = false;
 					});
 			}
 		} catch (err) {
-			logger.debug("SqlSessionStorage lease heartbeat failed", { error: toError(err).message });
+			logger.debug("SqlSessionStorage lease heartbeat failed", { ...leaseLogFields(err) });
 		} finally {
 			this.#beating = false;
 		}
@@ -5209,8 +5589,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
 		const idStatements = await this.#pgIdStatements(look);
-		// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
-		if (look?.session && look.parts && look.lease && look.blobs && look.refs && !idStatements?.length) {
+		const writeIdStatement = await this.#pgWriteIdStatement();
+		// Every table there and nothing of the id or write id table to make, or nothing this login may make: no
+		// start-up lock.
+		if (
+			look?.session &&
+			look.parts &&
+			look.lease &&
+			look.blobs &&
+			look.refs &&
+			!idStatements?.length &&
+			!writeIdStatement
+		) {
 			return { indexMade: false, ids: idStatements !== undefined };
 		}
 		let indexMade = false;
@@ -5244,6 +5634,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 			if (missing.length > 0) await transaction.unsafe(missing.join("; "));
+			// The write id table, in its own savepoint: a login refused it keeps every other table, and stamps no
+			// write id (see #setUpWriteIds).
+			if (writeIdStatement) {
+				await transaction.unsafe("SAVEPOINT omp_session_write_ids");
+				try {
+					await transaction.unsafe(writeIdStatement);
+					await transaction.unsafe("RELEASE SAVEPOINT omp_session_write_ids");
+				} catch (err) {
+					if (!isPrivilegeRefusal(err)) throw err;
+					await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_write_ids");
+					logger.debug("SqlSessionStorage keeps no write id table", {
+						table: this.#q.writeIds?.table,
+						reason: toError(err).message,
+					});
+				}
+			}
 			if (!idStatements?.length) return;
 			// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
 			await transaction.unsafe("SAVEPOINT omp_session_ids");
@@ -5295,6 +5701,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			reason = "the table has no index led by session_id, which only its owner may make";
 		}
 		logger.debug("SqlSessionStorage keeps no id table", { table: name, reason });
+		return undefined;
+	}
+
+	/**
+	 * PostgreSQL, `createTable` on: the statement that makes the write id table when it is missing and this login
+	 * may make it ({@link PG_ID_TABLE_RIGHTS}'s `can_create`), else `undefined`: a login with no `CREATE` on the
+	 * store's schema is never sent it, and the store runs without write ids, as it did before them.
+	 */
+	async #pgWriteIdStatement(): Promise<string | undefined> {
+		const writeIds = this.#q.writeIds;
+		if (!writeIds) return undefined;
+		const name = `${this.#table}_write_ids`;
+		if (await this.#hasTable(name)) return undefined;
+		const [rights] = (await this.#readOne("open", PG_ID_TABLE_RIGHTS, {
+			schema: this.#schema ?? PG_SCHEMA,
+			table: this.#relation(name),
+		})) as IdTableRightsRow[];
+		if (rights?.can_create === true) return writeIds.create;
+		logger.debug("SqlSessionStorage keeps no write id table", {
+			table: name,
+			reason: "this login may not create a table in the schema",
+		});
 		return undefined;
 	}
 
@@ -5481,6 +5909,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *   the error thrown. When the `ROLLBACK` fails, the store closes the
 	 *   connection and throws the first error.
 	 * - A refused `reserve()` is thrown as it is.
+	 * Each error thrown is noted with the operation and the phase it came in ({@link notePgFailure}): a write
+	 * whose error came in its `COMMIT` has an unknown outcome (see {@link writeOutcomeUnknown}); every earlier
+	 * failure committed nothing.
+	 *
+	 * With `leaseRelease`, a lease release its bound stopped (see {@link PgLeaseRelease}) reserves nothing more,
+	 * sends no `COMMIT`, and hands the connection its stop closes back to no pool.
 	 * `work` must never wait for another transaction of this store: in a pool
 	 * of one server connection it would wait for its own.
 	 */
@@ -5489,6 +5923,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mode: "read" | "write" | "start-up",
 		work: (transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>,
 		after?: readonly string[],
+		leaseRelease?: PgLeaseRelease,
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		// Whether the attempt ran again once already because its connection ended in the first round trip.
@@ -5496,20 +5931,48 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// Whether the attempt ran again once already because the server ended it for idleness (SQLSTATE 25P03).
 		let idleOnce = false;
 		for (let attempt = 1; ;) {
-			const reserving = this.#client.reserve?.();
-			if (!reserving) throw new Error(PG_NO_RESERVE);
-			const reserved = await reserving;
+			let phase: PgTransactionPhase = "reserve";
+			let reserved: SqlSessionStorageReservedConnection;
+			if (leaseRelease?.cancelled) throw leaseReleaseStopped();
+			try {
+				const reserving = this.#client.reserve?.();
+				if (!reserving) throw storeOwnedError(PG_NO_RESERVE, "no-reserve");
+				reserved = await reserving;
+			} catch (err) {
+				notePgFailure(err, operation, phase);
+				throw err;
+			}
+			if (leaseRelease) {
+				if (leaseRelease.cancelled) {
+					await reserved.release();
+					throw leaseReleaseStopped();
+				}
+				leaseRelease.reservation = reserved;
+			}
+			// Hand the connection back to the pool; a lease release's stop no longer closes it from then on. A stop
+			// that came first already started its close, which owns the connection: it goes back to no pool.
+			const handBack = async (): Promise<void> => {
+				if (leaseRelease) {
+					leaseRelease.reservation = undefined;
+					if (leaseRelease.cancelled) return;
+				}
+				await reserved.release();
+			};
 			// What a failure leaves of this attempt's transaction.
 			let state: PgTransactionState = "unopened";
 			let result: T;
 			let committed: SqlSessionStorageResult;
 			try {
+				phase = "opening";
 				let readOnly: ReadOnlySettingsRow | undefined;
 				let answers: SqlSessionStorageResult[] = [];
 				if (after === undefined) {
 					await reserved.unsafe(opening);
 					state = "open";
-					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
+					if (mode !== "read") {
+						phase = "read-only-check";
+						[readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
+					}
 				} else {
 					let first: SqlSessionStorageResult;
 					try {
@@ -5517,7 +5980,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					} catch (err) {
 						state = await pgFirstRoundTripEnd(reserved, err);
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
-							throw new Error(READ_ONLY_REFUSAL);
+							throw storeOwnedError(READ_ONLY_REFUSAL, "read-only-refusal");
 						}
 						if (typeof err === "object" && err !== null) this.#firstRoundTripErrors.add(err);
 						throw err;
@@ -5527,11 +5990,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const results = first as unknown as SqlSessionStorageResult[];
 					answers = results.slice(results.length - after.length);
 				}
-				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
+				if (readOnly?.setting === "on" && readOnly.reset_val === "on") {
+					throw storeOwnedError(READ_ONLY_REFUSAL, "read-only-refusal");
+				}
+				phase = "work";
 				if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
 				result = await work(reserved, answers);
+				// A stopped lease release sends no COMMIT, even through a client whose close has not ended the
+				// connection yet: its DELETE must not land after the release returned.
+				if (leaseRelease?.cancelled) throw leaseReleaseStopped();
+				phase = "commit";
 				committed = await reserved.unsafe("COMMIT");
 			} catch (err) {
+				notePgFailure(err, operation, phase);
+				// A lease release its bound stopped closed this connection itself (see PgLeaseRelease): nothing is
+				// left to repair or hand back.
+				if (leaseRelease?.cancelled) throw err;
 				const sqlstate = pgSqlstate(err);
 				// Any state: the first round trip's catch sets it from its COMMIT, which flow analysis does not follow.
 				const left = state as PgTransactionState;
@@ -5560,12 +6034,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
 					await reserved.close();
-					logger.warn(PG_REPAIR_WARNING, {
-						operation,
-						sqlstate: sqlstate ?? pgErrorCode(err),
-						message: toError(err).message,
-						attempt,
-					});
+					// A lease operation's warning gives no driver message: a driver's or a pooler's text can quote a
+					// connection string (see leaseLogFields). Any other gives it, as before.
+					logger.warn(
+						PG_REPAIR_WARNING,
+						PG_LEASE_OPERATIONS[operation]
+							? { ...leaseLogFields(err), operation, sqlstate: sqlstate ?? pgErrorCode(err), attempt }
+							: { operation, sqlstate: sqlstate ?? pgErrorCode(err), message: toError(err).message, attempt },
+					);
 					if (attempt <= PG_REPAIR_RETRIES) {
 						attempt++;
 						continue;
@@ -5574,7 +6050,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					throw err;
 				}
 				if (left === "over") {
-					await reserved.release();
+					await handBack();
 					throw err;
 				}
 				if (left === "refused" || pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
@@ -5584,13 +6060,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				try {
 					await reserved.unsafe("ROLLBACK");
 				} catch {
+					if (leaseRelease?.cancelled) throw err;
 					await reserved.close();
 					throw err;
 				}
-				await reserved.release();
+				await handBack();
 				throw err;
 			}
-			await reserved.release();
+			await handBack();
 			if (committed.command === "ROLLBACK") {
 				throw new Error(
 					`SqlSessionStorage: PostgreSQL rolled back the ${operation} transaction; its COMMIT answered ROLLBACK`,
@@ -5598,6 +6075,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			return result;
 		}
+	}
+
+	/**
+	 * Whether `error`, as a write of this store threw it, leaves the write's outcome unknown: `#postgres` met it in
+	 * the write's `COMMIT` (no answer came back, or a lost connection, an idle timeout or a cancel answered it), so
+	 * the write may have committed. Every other failure of a write committed nothing: it rolled back, or never
+	 * opened. False on MySQL and SQLite, whose transactions the store does not run through `#postgres`.
+	 */
+	writeOutcomeUnknown(error: unknown): boolean {
+		if (typeof error !== "object" || error === null) return false;
+		return pgFailureSites.get(error)?.phase === "commit";
 	}
 
 	/**
@@ -6062,11 +6550,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		values: StatementValues = {},
 	): Promise<SessionStorageIndexEntry[]> {
 		const rows = (await this.#exclusive(() => this.#readOne(operation, query, values))) as IndexRow[];
-		return rows.map(row => ({
-			path: row.path,
-			size: this.#measured(row.path, row.byte_len),
-			mtimeMs: rowNumber(row.mtime_ms),
-		}));
+		return rows.map(row => {
+			const entry: SessionStorageIndexEntry = {
+				path: row.path,
+				size: this.#measured(row.path, row.byte_len),
+				mtimeMs: rowNumber(row.mtime_ms),
+			};
+			// PostgreSQL reads give the row version with every entry: a revision read is then one this storage can
+			// tell from another writer's row of the same length and millisecond.
+			const versioned =
+				row.row_version === undefined || row.row_version === null
+					? entry
+					: { ...entry, rowVersion: row.row_version };
+			// A read on a stamping store names the row's write id, `null` where no stamping write made it.
+			return row.write_id === undefined ? versioned : { ...versioned, writeId: row.write_id };
+		});
 	}
 
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
@@ -6693,7 +7191,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		stamp?: SessionWriteStamp,
 	): Promise<void> {
+		this.#refuseUnstampedResend("writeFull", path, stamp);
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -6702,17 +7202,37 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const sid = this.#ids ? storedSessionId(content) : undefined;
+		let recordVersion: () => void = () => {};
 		await this.#withBlobRefs(named, allowGone =>
 			this.#fencedTransaction("writeFull", fences, async transaction => {
 				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+				const { outcome, rowVersion } = await this.#replaceRow(
+					transaction,
+					"writeFull",
+					path,
+					mtimeMs,
+					title,
+					bytes.byteLength,
+					expectedSize,
+					stamp,
+					{ size: bytes.byteLength, mtimeMs },
+					[content],
+				);
+				if (outcome === "already applied") {
+					// The replay's answer carries the version the row is at, which its write left (see #replaceRow).
+					recordVersion = this.#recordRowVersion(path, stamp, rowVersion);
+					return;
+				}
 				// A created session also drops parts orphaned under its path.
 				await this.#replaceParts(transaction, path, bytes);
 				await this.#setIdRow(transaction, path, sid);
 				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
 				await this.#addRefs(transaction, path, named, allowGone, true);
+				recordVersion = this.#recordRowVersion(path, stamp, rowVersion);
 			}),
 		);
+		// The row version this write left, once its transaction committed (see #rowVersions).
+		recordVersion();
 	}
 
 	/**
@@ -6735,7 +7255,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		stamp?: SessionWriteStamp,
 	): Promise<void> {
+		this.#refuseUnstampedResend("writeFullStream", path, stamp);
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
 		const stagingAt = (epochMs: number): string => `${prefix}${String(epochMs).padStart(STAGING_EPOCH_DIGITS, "0")}`;
@@ -6778,13 +7300,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// them whose write's repairs are spent ends that land's pass.
 			await this.blobs.land(named.hashes);
 			const sid = this.#ids ? storedSessionId(head) : undefined;
+			let recordVersion: () => void = () => {};
 			await this.#withBlobRefs(named.hashes, allowGone =>
 				fenced(async transaction => {
 					this.#wrote(path);
 					// The session's size as this write finds it under the row lock: the
 					// size check's, or, for a write without one, read here.
 					const sessionSize = expectedSize === undefined ? await this.#lockSize(transaction, path) : expectedSize;
-					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
+					// A stamp's id is checked before the staging: a resend of a swap that landed is answered as it is.
+					const { outcome, rowVersion } = await this.#replaceRow(
+						transaction,
+						"writeFullStream",
+						path,
+						mtimeMs,
+						title,
+						byteLength,
+						expectedSize,
+						stamp,
+						{ size: byteLength, mtimeMs },
+					);
+					if (outcome === "already applied") {
+						recordVersion = this.#recordRowVersion(path, stamp, rowVersion);
+						await this.#deleteParts(transaction, staging);
+						return;
+					}
 					await this.#deleteStaging(transaction, prefix, stagingAt(now - STALE_STAGING_MS));
 					const stagedParts = (await run(transaction, this.#q.stagedBytes, { path: staging })) as StagedPartRow[];
 					const found = stagedParts.reduce((total, part) => total + rowNumber(part.len), 0);
@@ -6798,8 +7337,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// As in writeFull, the content is replaced whole, and so are its references: dropped only after
 					// the blob rows' locks.
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
+					recordVersion = this.#recordRowVersion(path, stamp, rowVersion);
 				}),
 			);
+			recordVersion();
 		} catch (err) {
 			try {
 				await fenced(transaction => this.#deleteParts(transaction, staging));
@@ -6814,15 +7355,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Lock `path`'s row for a full write and give it the new metadata: insert
 	 * it when `expectedSize` is null (a conflict when it exists), otherwise
 	 * check its `byte_len` against `expectedSize` when given, then upsert it.
+	 * With `stamp` on a store that stamps writes, the row is first checked
+	 * ({@link #stampedRevision}): a resend already applied changes nothing
+	 * (`"already applied"`), any other write is checked against its base, and
+	 * the row's write id is set to the stamp's in the same transaction.
 	 */
 	async #replaceRow(
 		transaction: SqlSessionStorageTransaction,
+		operation: PgOperation,
 		path: string,
 		mtimeMs: number,
 		title: SessionTitleUpdate | undefined,
 		byteLength: number,
 		expectedSize: number | null | undefined,
-	): Promise<void> {
+		stamp?: SessionWriteStamp,
+		applied?: { size: number; mtimeMs: number },
+		/** The bytes this write sends, for its digest; omitted by a write whose bytes are not in memory. */
+		sent?: readonly string[],
+	): Promise<{ outcome: "applied" | "already applied"; rowVersion: string | undefined }> {
 		const row = {
 			path,
 			mtime: mtimeMs,
@@ -6831,11 +7381,42 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title?.updatedAt ?? null,
 			len: byteLength,
 		};
+		const writeIds = this.#writeIdsReady;
+		if (stamp && writeIds) {
+			const found = await this.#stampedRevision(
+				transaction,
+				operation,
+				path,
+				stamp,
+				expectedSize,
+				applied,
+				this.#writeDigest(sent),
+			);
+			// A replay changes nothing, so the version to record is the one the row is at: the version left by the
+			// write this replay answers for. Recording none would leave the path unprotected after the answer.
+			if (found.state === "already applied") {
+				return { outcome: "already applied", rowVersion: found.rowVersion };
+			}
+			// The insert's own check (nothing may be there) stands for a write held to a base of "no row": a write
+			// that checks nothing on its first send takes the row as it finds it, as it did before.
+			const absentBase = stamp.base === null && (stamp.checked === true || stamp.resend === true);
+			if (found.state === "absent" && (expectedSize === null || absentBase)) {
+				const result = await run(transaction, this.#q.insertRowIfMissing, row);
+				if (result.length !== 1) {
+					throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
+				}
+			} else {
+				await run(transaction, this.#q.upsertRow, row);
+			}
+			const digest = this.#writeDigest(sent) ?? null;
+			const rowVersion = this.#versionLeft(await run(transaction, writeIds.stamp, { path, wid: stamp.id, digest }));
+			return { outcome: "applied", rowVersion };
+		}
 		if (expectedSize === null) {
 			const result = await run(transaction, this.#q.insertRowIfMissing, row);
 			const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
 			if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
-			return;
+			return { outcome: "applied", rowVersion: undefined };
 		}
 		// The size check reads `byte_len` under the row lock rather than
 		// trusting a conditional UPDATE's row count, which MySQL reports
@@ -6845,6 +7426,157 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
 		}
 		await run(transaction, this.#q.upsertRow, row);
+		return { outcome: "applied", rowVersion: undefined };
+	}
+
+	/**
+	 * A stamped write's check, on PostgreSQL while the store stamps writes. A first send that checks nothing (no
+	 * {@link SessionWriteStamp.checked}, no `expectedSize`) reads nothing: `"unchecked"`. Otherwise `path`'s session
+	 * row is locked and its `byte_len`, `mtime_ms` and write id read. A resend whose write id the row carries is
+	 * `"already applied"` (debug log, nothing changes). Else the row must be at the stamp's base: no row for a base
+	 * of `null`, else the base's `byte_len` and, on a store that claims sessions or for a resend, its `mtime_ms`
+	 * (which every build sets, an older one that stamps nothing included) and, when the base names one, its write
+	 * id; a first send of a store that claims nothing is held to the size alone, as before. A resend is held to the
+	 * revision its write was made from even when its first send checked nothing: another writer's bytes, committed
+	 * while the write waited for an answer, are a conflict rather than something to replace. With no base, the row
+	 * must be at `expectedSize`, as an unstamped write checks it. Otherwise a {@link SessionWriteConflictError}
+	 * (with equal sizes when only the revision moved). Answers whether the row is there.
+	 */
+	async #stampedRevision(
+		transaction: SqlSessionStorageTransaction,
+		operation: PgOperation,
+		path: string,
+		stamp: SessionWriteStamp,
+		expectedSize: number | null | undefined,
+		applied?: { size?: number; mtimeMs: number },
+		/** The digest of the bytes this write sends, which a replay must find on the row (see {@link #writeDigest}). */
+		digest?: string,
+	): Promise<{ state: "already applied" | "present" | "absent" | "unchecked"; rowVersion: string | undefined }> {
+		const writeIds = this.#writeIdsReady;
+		if (!writeIds) throw new Error("SqlSessionStorage: a stamped write on a store that stamps none");
+		const resend = stamp.resend === true;
+		// The base a write is held to: its own when its first send checks it, and always on a resend.
+		const base = stamp.checked === true || resend ? stamp.base : undefined;
+		if (!resend && base === undefined && expectedSize === undefined) {
+			return { state: "unchecked", rowVersion: undefined };
+		}
+		// The row's lock first, then its revision in a statement of its own: a statement's snapshot is taken before it
+		// waits for a lock, so one read with the lock could miss a write id that a write holding the lock committed.
+		await run(transaction, this.#q.lockSize, { path });
+		const [row] = (await run(transaction, writeIds.revision, { path })) as RevisionRow[];
+		// The version the row is AT, as this read found it. A replay changes nothing, so this is the version the
+		// write it answers for left, and the caller records it: without it the path would carry no version after
+		// an acknowledged replay, and its next checked write would have nothing to be held to.
+		const observed = row?.row_version ?? undefined;
+		// Already applied: the row carries this write's id AND the state this write leaves, its byte length and its
+		// time. The id alone says a client is sending some write of its own again, not which one: an id an earlier
+		// operation of the path left would otherwise answer for bytes the store never took.
+		if (resend && row && row.write_id === stamp.id && applied !== undefined) {
+			const left =
+				(applied.size === undefined || this.#measured(path, row.byte_len) === applied.size) &&
+				rowNumber(row.mtime_ms) === applied.mtimeMs &&
+				// The bytes the row carries are this write's own, not another writer's of the same length and time.
+				(row.write_digest ?? undefined) === digest;
+			if (left) {
+				logger.debug("SqlSessionStorage found a write already applied", { operation, path, writeId: stamp.id });
+				return { state: "already applied", rowVersion: observed };
+			}
+		}
+		const actual = row ? this.#measured(path, row.byte_len) : null;
+		const whole = this.#gate !== undefined || resend;
+		if (base !== undefined) {
+			const holds =
+				base === null
+					? !row
+					: row !== undefined &&
+						actual === base.size &&
+						this.#rowVersionHolds(path, base, row.row_version) &&
+						(!whole ||
+							(rowNumber(row.mtime_ms) === base.mtimeMs &&
+								(base.writeId === undefined || (row.write_id ?? null) === base.writeId)));
+			if (!holds) throw new SessionWriteConflictError(path, base === null ? null : base.size, actual, whole);
+		} else if (expectedSize !== undefined && (expectedSize === null ? row !== undefined : actual !== expectedSize)) {
+			throw new SessionWriteConflictError(path, expectedSize, actual);
+		}
+		return { state: row ? "present" : "absent", rowVersion: observed };
+	}
+
+	/**
+	 * Whether `path`'s row, whose version is `version`, is still the one this store's write of `base` left: true
+	 * when this store kept no record of that write (another process's row, or one written before this store ran),
+	 * when the record names another write id than the base, or when the versions are the same. False is the one
+	 * reading that no other field of the revision can give: a different body of the same byte length, written in
+	 * the same millisecond, under the write id the base names.
+	 */
+	#rowVersionHolds(path: string, base: SessionRevision, version: string | null): boolean {
+		if (version === null) return true;
+		// The revision was read at a version of its own (a backend read gave it): the row must still be there.
+		if (base.rowVersion !== undefined) return base.rowVersion === version;
+		const record = this.#rowVersions.get(path);
+		if (!record) return true;
+		if (base.writeId === undefined || record.writeId !== base.writeId) return true;
+		return record.version === version;
+	}
+
+	/**
+	 * What records `left`, the row version the write's own statement returned, as the version of `stamp`'s write
+	 * once the transaction commits (see {@link #rowVersions}). No statement of its own: every stamped write's
+	 * statement returns the version it left.
+	 */
+	#recordRowVersion(path: string, stamp: SessionWriteStamp | undefined, left: unknown): () => void {
+		if (!stamp || !this.#writeIdsReady) return () => {};
+		const version = typeof left === "string" ? left : undefined;
+		return () => {
+			if (version === undefined) this.#rowVersions.delete(path);
+			else this.#rowVersions.set(path, { writeId: stamp.id, version });
+		};
+	}
+
+	/**
+	 * A store that stamps no write id (every engine but PostgreSQL, and PostgreSQL where the write id table is
+	 * not there or not this login's to make) cannot answer a resend by its id: it has no record that the first
+	 * send landed, so applying the bytes again would write them a second time. Such a resend is refused here,
+	 * before anything is written. A FIRST send carries its id and is applied as before, so nothing but a resend
+	 * changes; `docs/session.md` and the CHANGELOG say so.
+	 */
+	/**
+	 * The digest of the bytes a stamped write sends, stored with its id so a replay is answered for the write's
+	 * OWN content: a write id, a byte length and a millisecond are all a client's to choose, and another writer
+	 * that commits a different body under the same three would otherwise be answered "already applied" for bytes
+	 * the store never took. `undefined` for a write that sends no bytes of its own (a title update, a move) and
+	 * for a streamed write, whose bytes never pass through memory here; those keep the metadata answer.
+	 */
+	#writeDigest(parts: readonly string[] | undefined): string | undefined {
+		if (!parts) return undefined;
+		const hasher = new Bun.CryptoHasher("sha256");
+		for (const part of parts) hasher.update(part);
+		return hasher.digest("hex");
+	}
+
+	#refuseUnstampedResend(operation: PgOperation, path: string, stamp: SessionWriteStamp | undefined): void {
+		if (stamp?.resend !== true || this.#writeIdsReady) return;
+		throw new SessionResendUnsupportedError(path, operation);
+	}
+
+	/** The row version a write's own statement returned (`RETURNING xmin`), `undefined` where it returned none. */
+	#versionLeft(result: unknown): string | undefined {
+		const rows = result as RowVersionRow[] | undefined;
+		const version = rows?.[0]?.row_version;
+		return typeof version === "string" ? version : undefined;
+	}
+
+	/** {@link SessionStorageBackend.forgetPath}: the row version this store kept for a path it no longer holds. */
+	forgetPath(path: string): void {
+		this.#rowVersions.delete(path);
+	}
+
+	/**
+	 * {@link SessionStorageBackend.ownRowVersion}: the row version this store's own last committed stamped write
+	 * of `path` left, with that write's id, for a read that finds the row at the length, millisecond and write id
+	 * that write left and has no version of its own to compare (see {@link #rowVersions}).
+	 */
+	ownRowVersion(path: string): { readonly writeId: string; readonly version: string } | undefined {
+		return this.#rowVersions.get(path);
 	}
 
 	async #lockSize(transaction: SqlSessionStorageTransaction, path: string): Promise<number | null> {
@@ -6885,8 +7617,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Rejects with `ENOENT`, writing nothing, when the table holds no row at
 	 * `path` as the update runs; on MySQL also when the update changes no row
 	 * and the row read after it does not hold every value the update set.
+	 * With `stamp` while the store stamps writes, a resend already applied changes nothing
+	 * ({@link #stampedRevision}), and the update is stamped in the same transaction.
 	 */
-	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		mtimeMs: number,
+		stamp?: SessionWriteStamp,
+	): Promise<void> {
+		this.#refuseUnstampedResend("updateSessionTitle", path, stamp);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const values = {
@@ -6896,7 +7636,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title.updatedAt,
 			mtime: mtimeMs,
 		};
+		let recordVersion: () => void = () => {};
 		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
+			const writeIds = this.#writeIdsReady;
+			if (stamp && writeIds) {
+				// A title update changes no bytes: the state it leaves is its own time on the row. A row that is gone
+				// is `ENOENT`, as it was before the update was held to its base: there is nothing to retitle.
+				const found = await this.#stampedRevision(transaction, "updateSessionTitle", path, stamp, undefined, {
+					mtimeMs,
+				}).catch((err: unknown) => {
+					if (err instanceof SessionWriteConflictError && err.actualSize === null) throw enoent(path);
+					throw err;
+				});
+				if (found.state === "already applied") {
+					recordVersion = this.#recordRowVersion(path, stamp, found.rowVersion);
+					return;
+				}
+				if (found.state === "absent") throw enoent(path);
+				const updated = await run(transaction, this.#q.updateTitle, values);
+				if (updated.length !== 1) throw enoent(path);
+				// A title update sends no bytes of its own, so it stores no digest and keeps the metadata answer.
+				const stamped = await run(transaction, writeIds.stamp, { path, wid: stamp.id, digest: null });
+				recordVersion = this.#recordRowVersion(path, stamp, this.#versionLeft(stamped));
+				return;
+			}
 			const result = await run(transaction, this.#q.updateTitle, values);
 			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
 			// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
@@ -6920,9 +7683,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// The throw rolls the transaction back.
 			throw enoent(path);
 		});
+		recordVersion();
 	}
 
-	async append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
+	async append(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		expectedSize?: number,
+		stamp?: SessionWriteStamp,
+	): Promise<void> {
+		this.#refuseUnstampedResend("append", path, stamp);
 		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -6930,12 +7701,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
+		let recordVersion: () => void = () => {};
 		await this.#withBlobRefs(named, allowGone =>
 			this.#appendTransaction("append", fences, async transaction => {
 				if (this.#adapter === "postgres") {
 					// A line appended alone is one part of its own length.
 					const parts = values.len > 0 ? [{ offset: 0, content: line }] : [];
-					await this.#pgAppendRows(transaction, {
+					const rowVersion = await this.#pgAppendRows(transaction, {
 						path,
 						parts,
 						len: values.len,
@@ -6944,7 +7716,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						named,
 						allowGone,
 						head: () => line,
+						stamp,
 					});
+					recordVersion = this.#recordRowVersion(path, stamp, rowVersion);
 					return;
 				}
 				this.#wrote(path);
@@ -6961,6 +7735,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await this.#addRefs(transaction, path, named, allowGone);
 			}),
 		);
+		recordVersion();
 	}
 
 	/**
@@ -6985,7 +7760,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * does, and {@link BlobsGoneError} for a blob of this store's that a
 	 * delete took, unless `allowGone`, as {@link #addRefs} does.
 	 */
-	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<void> {
+	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<string | undefined> {
 		const { path, parts, len, expectedSize, named } = append;
 		const build = this.#q.pgAppend;
 		if (!build) throw new Error("SqlSessionStorage: a PostgreSQL append statement on another engine");
@@ -7016,14 +7791,47 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values[`o${n}`] = part?.offset ?? null;
 			values[`c${n}`] = part?.content ?? null;
 		}
-		const [row] = (await run(transaction, build(rung, this.#ids), values)) as PgAppendRow[];
+		const stamp = this.#writeIdsReady ? append.stamp : undefined;
+		if (stamp) {
+			const { base } = stamp;
+			values.wid = stamp.id;
+			// The already-applied answer is a resend's alone (see SessionWriteStamp.resend): any other append of a
+			// row's own write id has its bytes taken, where it would otherwise be answered success for bytes the
+			// store never stored.
+			values.is_resend = stamp.resend === true;
+			// A store that claims sessions holds the row to the base, as it held it to its size; a store that claims
+			// nothing appends where the row ends, as before, but a resend must still find the revision it expected.
+			values.base_checked = base !== undefined && (this.#gate !== undefined || stamp.resend === true);
+			values.base_absent = base === null;
+			// Every base value is bound with the same type on every append, or the client prepares the statement again:
+			// the size and time as decimal text (a time is past 2^31, a missing base's 0 is not), which the statement
+			// casts to bigint, and the write id as text, empty for a row with none (write ids are never empty).
+			values.base_size = String(base?.size ?? 0);
+			values.base_mtime = String(base?.mtimeMs ?? 0);
+			values.base_id_known = base?.writeId !== undefined;
+			values.base_id = base?.writeId ?? "";
+			// The digest of the bytes this append sends: a replay is answered for its own content (see #writeDigest).
+			values.digest = this.#writeDigest(parts.map(part => part.content)) ?? null;
+			// A resend locks the row first, so the statement's snapshot holds a first send whose commit the server
+			// still ran when the resend started (see SessionWriteStamp.resend).
+			if (stamp.resend) await run(transaction, this.#q.lockSize, { path });
+		}
+		const [row] = (await run(transaction, build(rung, this.#ids, stamp !== undefined), values)) as PgAppendRow[];
 		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
-		if (row.byte_len === null) {
-			throw new SessionWriteConflictError(
+		const rowVersion = typeof row.row_version === "string" ? row.row_version : undefined;
+		if (stamp?.resend === true && row.applied) {
+			logger.debug("SqlSessionStorage found a write already applied", {
+				operation: "append",
 				path,
-				expectedSize ?? null,
-				row.size === null ? null : rowNumber(row.size),
-			);
+				writeId: stamp.id,
+			});
+			return rowVersion;
+		}
+		if (row.byte_len === null) {
+			const checked = values.base_checked === true;
+			const expected = checked ? (stamp?.base?.size ?? null) : (expectedSize ?? null);
+			const actual = row.size === null ? null : rowNumber(row.size);
+			throw new SessionWriteConflictError(path, expected, actual, checked);
 		}
 		// The parts the statement could not carry, after the row grew.
 		const landed = rowNumber(row.byte_len) - len;
@@ -7032,6 +7840,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (row.stale || row.undecided) await this.#idRowOfAppend(transaction, path, landed, append.head());
 		this.#refsGone(path, named, new Set(row.locked ?? []), append.allowGone);
+		return rowVersion;
 	}
 
 	/**
@@ -7553,7 +8362,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * failure (the COMMIT's own, which may have landed; the fence's or the
 	 * claim's, which have their own errors) is thrown as it is.
 	 */
-	async appendBatch(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void> {
+	async appendBatch(
+		path: string,
+		lines: readonly string[],
+		mtimeMs: number,
+		expectedSize?: number,
+		stamp?: SessionWriteStamp,
+	): Promise<void> {
+		this.#refuseUnstampedResend("appendBatch", path, stamp);
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
@@ -7574,13 +8390,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		// What a statement of the transaction's last attempt threw, which rolled it back before COMMIT.
 		let statementFailure: { error: unknown } | undefined;
+		let recordVersion: () => void = () => {};
 		try {
 			await this.#withBlobRefs(named, allowGone =>
 				this.#appendTransaction("appendBatch", fences, async transaction => {
 					statementFailure = undefined;
 					try {
 						if (pgParts) {
-							await this.#pgAppendRows(transaction, {
+							const rowVersion = await this.#pgAppendRows(transaction, {
 								path,
 								parts: pgParts,
 								len,
@@ -7589,7 +8406,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								named,
 								allowGone,
 								head: () => appendedHead(lines),
+								stamp,
 							});
+							recordVersion = this.#recordRowVersion(path, stamp, rowVersion);
 							return;
 						}
 						this.#wrote(path);
@@ -7623,6 +8442,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							await this.#idRowOfAppend(transaction, path, size - len, head);
 						}
 						await this.#addRefs(transaction, path, named, allowGone);
+						// No engine but PostgreSQL stamps writes, so this path leaves no row version to record.
+						recordVersion = this.#recordRowVersion(path, stamp, undefined);
 					} catch (err) {
 						statementFailure = { error: err };
 						throw err;
@@ -7633,6 +8454,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (statementFailure?.error === err) throw new SessionAppendBatchRolledBackError(path, err);
 			throw err;
 		}
+		recordVersion();
 	}
 
 	/**
@@ -7652,8 +8474,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if ((actualSize ?? 0) !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
 	}
 
-	async truncate(path: string, mtimeMs: number): Promise<void> {
-		await this.writeFull(path, "", mtimeMs);
+	async truncate(path: string, mtimeMs: number, stamp?: SessionWriteStamp): Promise<void> {
+		await this.writeFull(path, "", mtimeMs, undefined, undefined, stamp);
 	}
 
 	async remove(paths: string[], dir?: string): Promise<void> {
@@ -7668,6 +8490,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf(paths);
 		await this.#awaitClaims(fences);
 		const there = under ? undefined : await this.#sessionRowsThere("remove", paths);
+		/** The paths whose row versions this delete drops, once its transaction has committed. */
+		let forgotten: ReadonlySet<string> | undefined;
 		await this.#fencedTransaction("remove", fences, async transaction => {
 			// Every session row first, in path order, those under `dir` with them (see #lockSessionRowsForWrite);
 			// all their locks are then held before the first parts look (see #deleteParts).
@@ -7717,10 +8541,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			// The id rows of the deleted paths, after their session rows and parts (see #deleteGoneIdRows).
 			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present);
+			// The write ids of the deleted paths, where no session row of their path is left: the named paths and,
+			// under `dir`, the rows this delete locked, each by its key. The write id table's key is in the
+			// database's collation, so a directory's range is no index range there (see #deleteGoneIdRows, which
+			// takes the id rows by key for the same reason).
+			const writeIds = this.#writeIdsReady;
+			if (writeIds) {
+				const keys = new Set(ordered);
+				if (under) for (const { path } of locked) keys.add(path);
+				for (const batch of batches([...keys].sort(), BLOB_READ_BATCH)) {
+					await run(transaction, writeIds.forgetGone(batch.length), listValues("p", batch));
+				}
+				// The row versions of the rows that went go once this transaction COMMITS, never inside it: a
+				// failure after this point, the COMMIT itself included, leaves every row where it was, and a row
+				// still there keeps the protection of the write this store made it with.
+				forgotten = keys;
+			}
 			// Then the blobs only the deleted sessions named: their rows are locked before their references go. The
 			// references read are those of the paths whose rows this delete took, and no other path's.
 			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
 		});
+		for (const key of forgotten ?? []) this.#rowVersions.delete(key);
 	}
 
 	/**
@@ -7857,7 +8698,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	async move(src: string, dst: string, mtimeMs: number, noReplace = false): Promise<void> {
+	/**
+	 * With `stamp` while the store stamps writes: a `dst` whose write id is the stamp's is the move already applied
+	 * (nothing changes); else `src` must be at the stamp's base, and `dst` takes the stamp's write id.
+	 */
+	async move(src: string, dst: string, mtimeMs: number, noReplace = false, stamp?: SessionWriteStamp): Promise<void> {
+		this.#refuseUnstampedResend("move", src, stamp);
 		if (src === dst) {
 			const rows = await this.#exclusive(() => this.#readOne("move", this.#q.exists, { path: src }));
 			if (rows.length === 0) throw enoent(src);
@@ -7872,7 +8718,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// rejects with EEXIST instead.
 		for (let attempt = 1; ; attempt++) {
 			try {
-				await this.#moveOnce(src, dst, mtimeMs, noReplace, fences);
+				await this.#moveOnce(src, dst, mtimeMs, noReplace, fences, stamp);
 				break;
 			} catch (err) {
 				if (!isPrimaryKeyViolation(err)) throw err;
@@ -7889,15 +8735,45 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		noReplace: boolean,
 		fences: readonly LeaseFence[],
+		stamp: SessionWriteStamp | undefined,
 	): Promise<void> {
 		const there = await this.#sessionRowsThere("move", [src, dst]);
+		let recordVersion: () => void = () => {};
+		let movedVersion: string | undefined;
 		await this.#fencedTransaction("move", fences, async transaction => {
 			this.#wrote(src);
 			this.#wrote(dst);
 			// Both session rows first, in path order, before either changes; only rows there are change. A `dst`
 			// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
 			const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
+			const writeIds = this.#writeIdsReady;
+			if (writeIds && stamp?.resend) {
+				// Both rows are locked: `dst`'s revision, read in a statement of its own, holds every write before.
+				const [moved] = (await run(transaction, writeIds.revision, { path: dst })) as RevisionRow[];
+				if (moved?.write_id === stamp.id) {
+					logger.debug("SqlSessionStorage found a write already applied", {
+						operation: "move",
+						path: dst,
+						writeId: stamp.id,
+					});
+					return;
+				}
+			}
 			if (present && !present.has(src)) throw enoent(src);
+			if (writeIds && stamp?.base && (this.#gate !== undefined || stamp.resend)) {
+				// `src`'s row is locked: its revision, read in a statement of its own, holds every write before.
+				const [row] = (await run(transaction, writeIds.revision, { path: src })) as RevisionRow[];
+				if (!row) throw enoent(src);
+				const { base } = stamp;
+				const actual = this.#measured(src, row.byte_len);
+				if (
+					actual !== base.size ||
+					rowNumber(row.mtime_ms) !== base.mtimeMs ||
+					(base.writeId !== undefined && (row.write_id ?? null) !== base.writeId)
+				) {
+					throw new SessionWriteConflictError(src, base.size, actual, true);
+				}
+			}
 			if (!noReplace && (!present || present.has(dst))) await run(transaction, this.#q.deleteRow, { path: dst });
 			// One statement renames the row, so the primary key refuses a `dst`
 			// row that exists, or that another client inserts concurrently (the
@@ -7926,6 +8802,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (idRows.has(dst)) await run(transaction, this.#q.ids.delete, { path: dst });
 				if (idRows.has(src)) await run(transaction, this.#q.ids.move, { src, dst });
 			}
+			// The write ids: `src`'s goes; `dst` takes the move's (none for a move without a stamp).
+			if (writeIds) {
+				await run(transaction, writeIds.forget, { path: src });
+				if (stamp) {
+					const stamped = await run(transaction, writeIds.stamp, { path: dst, wid: stamp.id, digest: null });
+					movedVersion = this.#versionLeft(stamped);
+				} else {
+					await run(transaction, writeIds.forget, { path: dst });
+				}
+			}
 			// The references change last, the rows of every blob they name locked first: the replaced session's
 			// (exclusive, since its blobs may go with it) and `src`'s, which move to `dst` (shared). Each moves by
 			// its key: an UPDATE of `src`'s range would lock, on MySQL, next-key ranges over it and the gap after,
@@ -7939,7 +8825,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await run(transaction, this.#q.insertRef, { path: dst, sha256 });
 			}
 			await this.#deleteOrphans(transaction, replaced);
+			// The row versions follow the rows: the source's goes, and the destination takes the move's.
+			recordVersion = this.#recordRowVersion(dst, stamp, movedVersion);
 		});
+		this.#rowVersions.delete(src);
+		if (!stamp) this.#rowVersions.delete(dst);
+		recordVersion();
 	}
 
 	/**

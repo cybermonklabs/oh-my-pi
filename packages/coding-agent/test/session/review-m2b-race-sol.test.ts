@@ -56,7 +56,7 @@ for (const variant of variants)
 				const executor = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
 						const rows = await connection.unsafe(query, values);
-						return query.startsWith("SELECT path, mtime_ms, byte_len FROM ") ? await gate(rows) : rows;
+						return query.startsWith("SELECT path, mtime_ms, byte_len") ? await gate(rows) : rows;
 					},
 				});
 				return {

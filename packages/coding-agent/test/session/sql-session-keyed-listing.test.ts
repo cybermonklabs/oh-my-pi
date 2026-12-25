@@ -104,8 +104,11 @@ function reads(sent: readonly SentStatement[]): Reads {
 		sessionReadsByDir: new Map(),
 	};
 	for (const { sql, values } of sent) {
-		if (/^SELECT path, mtime_ms, byte_len FROM \S+$/.test(sql)) counted.wholeLoads++;
-		else if (/^SELECT path, mtime_ms, byte_len FROM \S+ WHERE /.test(sql) && !sql.includes(" WHERE path IN ("))
+		if (/^SELECT path, mtime_ms, byte_len(?:, [^,]+ AS \w+)* FROM \S+$/.test(sql)) counted.wholeLoads++;
+		else if (
+			/^SELECT path, mtime_ms, byte_len(?:, [^,]+ AS \w+)* FROM \S+ WHERE /.test(sql) &&
+			!sql.includes(" WHERE path IN (")
+		)
 			counted.dirLoads++;
 		else if (sql.startsWith("SELECT f.path AS path, ")) counted.idReads++;
 		else if (sql.startsWith("SELECT 0 AS kind, path, 0 AS start_offset, ")) counted.headReads++;

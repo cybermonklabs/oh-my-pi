@@ -101,9 +101,10 @@ export interface SessionStorageWriter {
 	 * `fsync` — power loss may still drop the last page. Indexed backends update
 	 * the local index immediately and queue the remote publish in call order.
 	 *
-	 * `line` MUST include the trailing newline.
+	 * `line` MUST include the trailing newline. `writeId` is the append's id
+	 * ({@link SessionStorageWriteOptions.writeId}); a store that stamps no write ignores it.
 	 */
-	append(line: string): Promise<void>;
+	append(line: string, writeId?: string): Promise<void>;
 	/**
 	 * Synchronous append when the backend can apply the line before return.
 	 * File and memory implement this so {@link SessionManager} can latch the
@@ -111,7 +112,7 @@ export interface SessionStorageWriter {
 	 * flushSync/close/next append — the turn loop does not throw from append).
 	 * Indexed backends update the local index immediately and queue remote I/O.
 	 */
-	appendSync?(line: string): void;
+	appendSync?(line: string, writeId?: string): void;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -126,6 +127,23 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/**
+	 * The write's id ({@link mintWriteId}), minted once for the bytes it carries: a store that stamps writes
+	 * (PostgreSQL) commits it with them, and answers a resend of the same write after a lost reply "already
+	 * applied". Such a store mints one when none is given; any other ignores it.
+	 */
+	writeId?: string;
+	/**
+	 * Whether the caller accepts `writeId`, the write id the store's view of the file holds now (`null`: none, a row
+	 * no stamping write made), as the revision it writes over. A store that stamps writes refuses the write as a
+	 * {@link SessionWriteConflictError} when the caller does not; any other ignores it.
+	 */
+	accepts?: (writeId: string | null) => boolean;
+}
+
+/** A new write id ({@link SessionStorageWriteOptions.writeId}): 128 random bits in lower-case hex. */
+export function mintWriteId(): string {
+	return crypto.randomUUID().replaceAll("-", "");
 }
 
 /**
@@ -136,8 +154,13 @@ export class SessionWriteConflictError extends Error {
 	readonly path: string;
 	readonly expectedSize: number | null;
 	readonly actualSize: number | null;
+	/**
+	 * Set by a store that stamps writes ({@link SessionStorageWriteOptions.writeId}) when the session is not at the
+	 * revision the write expected: another write changed it, also one that left its byte length as it was.
+	 */
+	readonly revisionChanged: boolean;
 
-	constructor(path: string, expectedSize: number | null, actualSize: number | null) {
+	constructor(path: string, expectedSize: number | null, actualSize: number | null, revisionChanged = false) {
 		const expected = expectedSize === null ? "missing" : `${expectedSize} bytes`;
 		const actual = actualSize === null ? "missing" : `${actualSize} bytes`;
 		super(`Session file changed before rewrite: ${path} (expected ${expected}, found ${actual}).`);
@@ -145,6 +168,29 @@ export class SessionWriteConflictError extends Error {
 		this.path = path;
 		this.expectedSize = expectedSize;
 		this.actualSize = actualSize;
+		this.revisionChanged = revisionChanged;
+	}
+}
+
+/**
+ * A write was sent again, by its id, to a store that stamps no write id: every engine but PostgreSQL, and
+ * PostgreSQL where the write id table is absent or not this login's to make. Such a store keeps no record that
+ * the first send landed, so it cannot answer the resend by its id, and writing the bytes again would store them
+ * a second time. The resend is refused instead, and nothing is written; the caller decides what to do with a
+ * write whose outcome stays unknown (see `docs/session.md`, "Write ids").
+ */
+export class SessionResendUnsupportedError extends Error {
+	readonly path: string;
+	readonly operation: string;
+
+	constructor(path: string, operation: string) {
+		super(
+			`Session write cannot be sent again on this store: ${path} (${operation}). ` +
+				"It keeps no write ids, so it cannot tell a resend from a new write.",
+		);
+		this.name = "SessionResendUnsupportedError";
+		this.path = path;
+		this.operation = operation;
 	}
 }
 
@@ -415,6 +461,113 @@ function pgSqlStateRefusal(error: Error): boolean {
 	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
 }
 
+/**
+ * Whether `error`, or an error it wraps as {@link refusalOf} reads them (an `AggregateError`'s errors, a `cause`),
+ * is PostgreSQL's SQLSTATE 25P03: the server ended a transaction this process left idle past
+ * `idle_in_transaction_session_timeout`. The stall was this process's own, not the store refusing writes, so the
+ * write can be sent again at once.
+ */
+export function isIdleTransactionTimeout(error: unknown): boolean {
+	return idleTimeoutIn(error, 0);
+}
+
+/** Whether `error` is SQLSTATE 25P03, `depth` wrappers in; deeper than four is not. */
+function idleTimeoutIn(error: unknown, depth: number): boolean {
+	if (!(error instanceof Error) || depth > 4) return false;
+	if (error instanceof AggregateError) {
+		const errors: unknown[] = error.errors;
+		return errors.some(inner => idleTimeoutIn(inner, depth + 1));
+	}
+	if ("errno" in error && error.errno === "25P03") return true;
+	return idleTimeoutIn(error.cause, depth + 1);
+}
+
+/**
+ * A reason a session store gives for an error of its own, set where it throws it ({@link storeOwnedError}): its logs
+ * report the reason in place of the message.
+ */
+export type StoreErrorReason = "read-only-refusal" | "release-deadline" | "no-reserve";
+
+/** An error of the store's own, with the `reason` its logs report in place of the message. */
+export function storeOwnedError(message: string, reason: StoreErrorReason): Error {
+	return Object.assign(new Error(message), { reason });
+}
+
+/** Error names a log reports as they are; any other name is reported as `Error`. */
+const RECOGNIZED_ERROR_NAMES: Record<string, true> = {
+	Error: true,
+	AbortError: true,
+	TimeoutError: true,
+	TypeError: true,
+	RangeError: true,
+	PostgresError: true,
+	MySQLError: true,
+	SQLiteError: true,
+	SessionLeaseLostError: true,
+	SessionWriteConflictError: true,
+	SessionAppendBatchRolledBackError: true,
+};
+
+/** The store reasons {@link storeOwnedError} sets. */
+const STORE_ERROR_REASONS: Record<StoreErrorReason, true> = {
+	"read-only-refusal": true,
+	"release-deadline": true,
+	"no-reserve": true,
+};
+
+/** What a log tells of a store's error ({@link storeErrorFields}): never its message or stack. */
+export interface StoreErrorFields {
+	name: string;
+	reason: StoreErrorReason | null;
+	sqlstate: string | null;
+	code: string | null;
+}
+
+/** The reason {@link storeOwnedError} set on `error`, if it did. */
+function storeReasonOf(error: Error): StoreErrorReason | null {
+	if (!("reason" in error) || typeof error.reason !== "string") return null;
+	const reason = error.reason;
+	return Object.hasOwn(STORE_ERROR_REASONS, reason) ? (reason as StoreErrorReason) : null;
+}
+
+/**
+ * What a log tells of `error`, a session store's failure: its name when recognized (else `Error`), the store's own
+ * `reason` when the store threw it ({@link storeOwnedError}), and its SQLSTATE (PostgreSQL's `errno`, MySQL's
+ * `sqlState`) and Bun's error code, from it or the first error of its `cause` chain that has any of them. Never the
+ * message or the stack: a driver's or a pooler's text can quote a connection string.
+ */
+export function storeErrorFields(error: unknown): StoreErrorFields {
+	const name = error instanceof Error && Object.hasOwn(RECOGNIZED_ERROR_NAMES, error.name) ? error.name : "Error";
+	let reason: StoreErrorReason | null = null;
+	let at: unknown = error;
+	for (let depth = 0; depth <= 4 && at instanceof Error; depth++) {
+		reason ??= storeReasonOf(at);
+		const errno = "errno" in at && typeof at.errno === "string" ? at.errno : undefined;
+		const sqlState = "sqlState" in at && typeof at.sqlState === "string" ? at.sqlState : undefined;
+		const code = "code" in at && typeof at.code === "string" ? at.code : undefined;
+		const sqlstate = errno ?? sqlState;
+		if (sqlstate !== undefined || code !== undefined)
+			return { name, reason, sqlstate: sqlstate ?? null, code: code ?? null };
+		at = at.cause;
+	}
+	return { name, reason, sqlstate: null, code: null };
+}
+
+/**
+ * Whether a log of `error` reports {@link storeErrorFields} in place of the message: an error of PostgreSQL's
+ * client (a code `ERR_POSTGRES_…`), or one a session store threw with its own reason, itself or in its `cause`
+ * chain. Any other error is logged as it always was.
+ */
+export function logsStoreErrorFields(error: unknown): boolean {
+	let at: unknown = error;
+	for (let depth = 0; depth <= 4 && at instanceof Error; depth++) {
+		if (storeReasonOf(at) !== null) return true;
+		if ("code" in at && typeof at.code === "string" && at.code.startsWith("ERR_POSTGRES_")) return true;
+		at = at.cause;
+	}
+	return false;
+}
+
 /** The process that holds a session's claim, as a waiting claimant is told. */
 export interface SessionClaimHolder {
 	host: string;
@@ -599,6 +752,35 @@ export interface SessionStorage {
 	 * it.
 	 */
 	confirmWrites?(path: string): Promise<void>;
+	/**
+	 * The answer to the write that carried `writeId` (see {@link SessionStorageWriteOptions.writeId}), when that write
+	 * failed with its outcome unknown (its commit was sent and no answer came back): the store keeps that write as it
+	 * was sent and resends it, with the same id, before any later write of its paths ({@link resolveWrites}). The
+	 * promise resolves once the store answers that the write is applied (already or by the resend), and rejects with
+	 * the store's refusal (a {@link SessionWriteConflictError}, or a {@link SessionLeaseLostError}) once it answers
+	 * that it is not. `undefined` for any other write: one that landed, one that failed with nothing written, one
+	 * that was never sent. A store that stamps no write never keeps one.
+	 */
+	writeResolution?(writeId: string): Promise<void> | undefined;
+	/**
+	 * The row version this storage's view of `path` holds, where its backend gives one (PostgreSQL's `xmin`):
+	 * `null` for a read that gave none, `undefined` for a path it holds no entry of. A caller that accepted a
+	 * revision with no write id of its own compares this before it writes again.
+	 */
+	rowVersionSync?(path: string): string | null | undefined;
+	/** Whether this storage stamps its writes now ({@link SessionStorageWriteOptions.writeId}): PostgreSQL SQL storage. */
+	stampsWrites?(): boolean;
+	/**
+	 * Resend the write kept for `path` (see {@link writeResolution}), in its place in `path`'s write order; resolves
+	 * at once when none is kept. Rejects with the store's refusal, or, when the resend also failed, with that failure:
+	 * the write stays kept, and every other write of its paths fails unsent until it is answered.
+	 */
+	resolveWrites?(path: string): Promise<void>;
+	/**
+	 * The write id this storage's view of `path` holds (`null`: a row no stamping write made), or `undefined` when the
+	 * store stamps no write or does not hold `path`.
+	 */
+	writeIdSync?(path: string): string | null | undefined;
 	ensureDirSync(dir: string): void;
 	existsSync(path: string): boolean;
 	/**
@@ -625,7 +807,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(path: string, update: SessionTitleUpdate, options?: SessionStorageWriteOptions): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The stored byte length from a fresh backend read, before any display title overlay.
@@ -911,14 +1093,14 @@ export interface SessionStorage {
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
-	rename(path: string, nextPath: string): Promise<void>;
+	rename(path: string, nextPath: string, options?: SessionStorageWriteOptions): Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
 	 * by another client of a shared store while the rename runs, it rejects
 	 * with `EEXIST` naming `nextPath` and changes neither path. Optional: only
 	 * key-indexed backends (`session.storage: sql`) implement it.
 	 */
-	renameNoReplace?(path: string, nextPath: string): Promise<void>;
+	renameNoReplace?(path: string, nextPath: string, options?: SessionStorageWriteOptions): Promise<void>;
 	unlink(path: string): Promise<void>;
 	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
 	/**
