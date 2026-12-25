@@ -26,7 +26,7 @@ use std::{
 pub fn path() -> PathBuf {
 	std::env::var_os("PI_TEST_REAL_ZSH")
 		.filter(|p| !p.is_empty())
-		.map_or_else(|| PathBuf::from("/bin/zsh"), PathBuf::from)
+		.map_or_else(|| PathBuf::from("/nonexistent/zsh"), PathBuf::from)
 }
 
 /// Whether the real zsh exists; when it does not, the calling test is
