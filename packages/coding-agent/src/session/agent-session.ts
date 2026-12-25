@@ -23073,12 +23073,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Register the subagent and advisor transcripts persisted under this session's file (with their usage
 	 * history) as parked registry refs, so a resumed tree's spend counts before anything opens the Agent
 	 * Hub. Scans once per stay on a root: switching away and back scans again (another root's scan may have
-	 * re-targeted shared ids), and a scan cut short by the switch is not kept as done. Never rejects.
+	 * re-targeted shared ids), and a scan cut short by the switch, or taken while a move or branch was still copying
+	 * the transcripts into the root, is not kept as done. Never rejects.
 	 */
 	hydratePersistedSubagents(): Promise<void> {
 		const root = this.sessionFile;
 		if (!root || !this.sessionManager.isSessionOnDisk()) return Promise.resolve();
 		if (this.#subagentHydration?.root === root) return this.#subagentHydration.promise;
+		// The copy comes from a file another writer may hold, so nothing is read there: a scan taken before the copy
+		// lands counts short and is taken again on the next call.
+		const copying = this.sessionManager.artifactCopyPending();
 		const promise: Promise<void> = registerPersistedSubagents(AgentRegistry.global(), root, {
 			shouldContinue: () => this.sessionFile === root,
 			storage: this.sessionManager.getStorage(),
@@ -23087,7 +23091,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("Persisted subagent cost hydration failed", { rootSessionFile: root, error: String(error) });
 			})
 			.then(() => {
-				if (this.sessionFile !== root && this.#subagentHydration?.promise === promise) {
+				if ((copying || this.sessionFile !== root) && this.#subagentHydration?.promise === promise) {
 					this.#subagentHydration = undefined;
 				}
 			});

@@ -6,6 +6,7 @@ import { CommandController, renderUsageReports } from "@oh-my-pi/pi-coding-agent
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { UnavailableUsageAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-dashboard";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { defaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import { type JSXNode, type KeyEvent, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
@@ -398,6 +399,7 @@ describe("interactive /usage account visibility", () => {
 				getUsageReportingModelSelectors: () => [],
 				getSessionStats: () => ({}),
 			},
+			sessionManager: { getStorage: () => defaultSessionStorage() },
 			shell,
 			showWarning: (message: string) => warnings.push(message),
 			showError: () => {},
