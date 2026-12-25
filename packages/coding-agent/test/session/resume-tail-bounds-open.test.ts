@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -10,8 +11,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
 	deterministic,
+	FOLDED_CARD_TYPE,
 	FullReadStorage,
 	generateEveryKindSession,
+	type OpenedSession,
 	openAgentSession,
 	registerFoldedCards,
 	REOPEN_IDS,
@@ -200,4 +203,74 @@ describe("real bounded open beside a host that holds the session", () => {
 			reset();
 		}
 	}, 180_000);
+});
+
+// If this regresses, a switch into a session read from its newest compaction's cut on fails, or reads history it does
+// not need. An Anthropic model cannot replay an OpenAI-native newest compaction: its context starts at the older one,
+// before the cut, so the switch must read the history before the cut; it threw SessionHistoryNotLoadedError and rolled
+// back instead. Resume records written under other declarations serve no reader, so the switch reads that history
+// too. A newest compaction the model replays needs none of it.
+describe("real bounded open on a session switch", () => {
+	for (const shape of ["unreplayable", "changed carry rule", "keeps"] as const) {
+		it(`gives the full read's context and reads history only where it needs it (${shape})`, async () => {
+			using dir = TempDir.createSync("@omp-resume-bound-switch-");
+			registerFoldedCards();
+			const undo = deterministic();
+			const fixture = await generateEveryKindSession(dir.path(), {
+				newest: shape === "unreplayable" ? "unreplayable" : "keeps",
+			});
+			undo();
+			if (shape === "changed carry rule") registerCarryRule(FOLDED_CARD_TYPE, "all");
+			try {
+				const bytes = await Bun.file(fixture.file).bytes();
+				const contexts: string[] = [];
+				for (const [index, storage] of [new FileSessionStorage(), new FullReadStorage()].entries()) {
+					const partial = !(storage instanceof FullReadStorage);
+					await Bun.write(fixture.file, partial ? bytes : withoutResumeRecords(bytes));
+					const reset = deterministic(REOPEN_IDS);
+					// The session the switch leaves is in the same directory, so the switch asks for no cwd change.
+					const start = SessionManager.create(dir.path(), dir.join(`start-${index}`), storage, {
+						suppressBreadcrumb: true,
+					});
+					start.appendMessage(user("the session the switch leaves"));
+					await start.ensureOnDisk();
+					const startFile = start.getSessionFile()!;
+					await start.close();
+					let opened: OpenedSession | undefined;
+					try {
+						opened = await openAgentSession(startFile, dir.path(), storage);
+						const before = { ...SessionManager.transcriptLoads };
+						const switched = await opened.session
+							.switchSession(fixture.file)
+							.catch((error: unknown) => String(error));
+						const readsHistory = partial && shape !== "keeps";
+						expect({
+							switched,
+							file: opened.manager.getSessionFile(),
+							partial: SessionManager.transcriptLoads.partial - before.partial,
+							full: SessionManager.transcriptLoads.full - before.full,
+							history: SessionManager.transcriptLoads.history - before.history,
+							historyLoaded: opened.manager.isHistoryLoaded(),
+						}).toEqual({
+							switched: true,
+							file: fixture.file,
+							partial: partial ? 1 : 0,
+							full: partial ? 0 : 1,
+							history: readsHistory ? 1 : 0,
+							historyLoaded: !partial || readsHistory,
+						});
+						contexts.push(JSON.stringify(opened.session.messages));
+					} finally {
+						await opened?.close();
+						reset();
+					}
+				}
+				expect(contexts[0]).toBe(contexts[1]);
+				// The Anthropic context of the OpenAI-native compaction starts at the older summary.
+				expect(contexts[0]).toContain(shape === "unreplayable" ? "summary one" : "summary two");
+			} finally {
+				registerFoldedCards();
+			}
+		}, 180_000);
+	}
 });

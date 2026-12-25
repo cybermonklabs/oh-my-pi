@@ -78,6 +78,7 @@ import {
 	coldBoundary,
 	coldCutPathIndex,
 	coldKindOf,
+	type ReadCompactions,
 	readCompactions,
 	streamedKeptStart,
 } from "./cold-entry-policy";
@@ -867,6 +868,20 @@ export class SessionEntryIndex {
 	// change or rebuild starts a fresh array (the old one is never mutated).
 	#generation = 0;
 	#branchCache: { leaf: string | null | undefined; generation: number; branch: SessionEntry[] } | undefined;
+	/**
+	 * The branch view from a cut on ({@link branchViewFrom}), and what it was taken at: the branch view, the cut's start
+	 * on it, the compactions the cut comes from and the entries' body revision. An insert that extends the branch memo
+	 * extends this view in the same step; it is dropped with the branch memo.
+	 */
+	#fromCut:
+		| {
+				branch: readonly SessionEntry[];
+				start: number;
+				compactions: ReadCompactions["distinct"];
+				revision: number;
+				view: SessionEntry[];
+		  }
+		| undefined;
 
 	/** Empty the index, its fence too. */
 	clear(): void {
@@ -879,6 +894,7 @@ export class SessionEntryIndex {
 		this.#fence = undefined;
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#fromCut = undefined;
 	}
 
 	/**
@@ -901,6 +917,7 @@ export class SessionEntryIndex {
 		this.#fence = fence;
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#fromCut = undefined;
 	}
 
 	/** The fence path walks meet, while the session is read from a compaction's cut on. */
@@ -935,10 +952,13 @@ export class SessionEntryIndex {
 			entry.parentId !== null
 		) {
 			cache.branch.push(entry);
+			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
+			if (this.#fromCut?.branch === cache.branch) this.#fromCut.view.push(entry);
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
 		} else {
 			this.#branchCache = undefined;
+			this.#fromCut = undefined;
 		}
 
 		const bucket = this.#children.get(entry.parentId);
@@ -982,6 +1002,7 @@ export class SessionEntryIndex {
 		this.#leaf = id;
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#fromCut = undefined;
 	}
 
 	/**
@@ -991,6 +1012,7 @@ export class SessionEntryIndex {
 	 */
 	detachBranchView(): void {
 		this.#branchCache = undefined;
+		this.#fromCut = undefined;
 	}
 
 	childrenOf(parentId: string): SessionEntry[] {
@@ -1029,6 +1051,30 @@ export class SessionEntryIndex {
 		const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
 		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
 		return branch;
+	}
+
+	/**
+	 * `branchView(false)` from `start`, the cut `compactions` give on it, to the leaf. The same array while the branch
+	 * view, `start`, `compactions` and `revision` (the entries' body revision) hold; an insert that extends the branch
+	 * view grows it at its end in the same step, so a holder sees what a holder of `branchView()` sees. A change of any
+	 * of them gives a new array, and an array handed out changes only by that growth. Read-only for callers, as
+	 * `branchView()`'s.
+	 */
+	branchViewFrom(start: number, compactions: ReadCompactions, revision: number): readonly SessionEntry[] {
+		const branch = this.branchView(false);
+		const memo = this.#fromCut;
+		if (
+			memo?.branch === branch &&
+			memo.start === start &&
+			memo.revision === revision &&
+			memo.compactions.length === compactions.distinct.length &&
+			memo.compactions.every((compaction, index) => compaction === compactions.distinct[index])
+		) {
+			return memo.view;
+		}
+		const view = branch.slice(start);
+		this.#fromCut = { branch, start, compactions: compactions.distinct, revision, view };
+		return view;
 	}
 
 	#walk(leaf: string | null): SessionEntry[] {
@@ -1232,6 +1278,11 @@ interface SessionManagerStateSnapshot {
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
 	entries: SessionEntry[];
+	/**
+	 * The active leaf, which a replay of `entries` does not always give: a leaf moved back with `branch()`, or one
+	 * that entries another writer appended now follow (see `#adoptForeignEntries`).
+	 */
+	leafId: string | null;
 	storedLines: ReadonlyMap<string, StoredSessionLine>;
 	provenance: JournalProvenance;
 	provenanceWholeRevision: number;
@@ -3523,6 +3574,10 @@ export class SessionManager {
 		for (const entry of found.foreign) {
 			// A recovery that raced this one may already have kept it.
 			if (this.#index.has(entry.id)) continue;
+			// Each insert moves the leaf onto the entry it keeps, and the leaf goes back below: a branch view handed
+			// out before must not grow with entries off its branch. Detached at the first record kept, so an adoption
+			// that keeps none leaves the view, which reads in flight compare, as it was.
+			if (kept.length === 0) this.#index.detachBranchView();
 			this.#index.insert(entry);
 			kept.push(entry);
 		}
@@ -6327,6 +6382,7 @@ export class SessionManager {
 			// a rollback observe the move it is undoing.
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
+			leafId: this.#index.leafId(),
 			storedLines: new Map(this.#storedLines),
 			provenance: cell,
 			provenanceWholeRevision,
@@ -6422,6 +6478,8 @@ export class SessionManager {
 		this.#history = snapshot.history;
 		this.#historyLoad = undefined;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
+		// The leaf the snapshot had, not the newest entry the replay above leaves it on.
+		if (snapshot.leafId === null || this.#index.has(snapshot.leafId)) this.#index.setLeaf(snapshot.leafId);
 		this.#storedLines = new Map(snapshot.storedLines);
 		// Replace (never merge) provenance cell and per-entry provenance classes from the snapshot.
 		this.#journalProvenance = snapshot.provenance;
@@ -6490,7 +6548,9 @@ export class SessionManager {
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
-	 * sibling candidate the forward move dropped. The session file goes back
+	 * sibling candidate the forward move dropped. The entries and the leaf
+	 * stay as they are, a record another writer appended that the move took
+	 * in among them. The session file goes back
 	 * to the snapshot's own key: on a store that keeps keys as given, a
 	 * relative key's session would otherwise land at the absolute key the
 	 * resolved directory and its name make, apart from the key the restored
@@ -6517,18 +6577,26 @@ export class SessionManager {
 				`could not relocate the session back to ${snapshot.sessionDir} (${error instanceof Error ? error.message : String(error)}); the session file remains at ${movedFile}`,
 			);
 		}
-		// The inverse moveTo already rewrote the restored source file and left
-		// #expectedDiskSize describing that on-disk body. restoreState resets it
-		// to the pre-move snapshot size, so capture the post-relocation size and
-		// reapply it — otherwise the final rewrite would compare a stale size and
-		// reject an otherwise successful rollback.
-		const relocatedDiskSize = this.#expectedDiskSize;
-		const relocatedOversizedLines = this.#oversizedLines;
-		this.restoreState(snapshot);
+		// What the move changed goes back: the cwd, the directory, the file, the header with its title, and the
+		// runtime-only fallback and stashed sibling candidate it dropped. The entries, the leaf and the journal state
+		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
+		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
+		// which a rewrite of the snapshot's entries against that size would erase.
+		this.restoreState({
+			...this.#captureState(),
+			cwd: snapshot.cwd,
+			sessionDir: snapshot.sessionDir,
+			sessionFile: snapshot.sessionFile,
+			header: snapshot.header,
+			sessionName: snapshot.sessionName,
+			titleSource: snapshot.titleSource,
+			titleUpdatedAt: snapshot.titleUpdatedAt,
+			hasTitleSlot: snapshot.hasTitleSlot,
+			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
+			taskSiblingCandidate: snapshot.taskSiblingCandidate,
+		});
 		// Persist the captured header so disk and memory agree after a fresh open.
 		if (this.#persist && this.#sessionFile) {
-			this.#expectedDiskSize = relocatedDiskSize;
-			this.#oversizedLines = relocatedOversizedLines;
 			this.#durable = undefined;
 			this.#forceFileCreation = true;
 			this.#rewriteRequired = true;
@@ -11211,11 +11279,17 @@ export class SessionManager {
 	 * than the one the context starts from), so a reader of the recent turns
 	 * reads no older body.
 	 * The whole branch when the context uses no compaction.
+	 * The array is the manager's memo, as `getBranchView()`'s is: never mutate it, and copy it to keep what it holds
+	 * across an await. It stays the same array while the branch view, the cut, the compactions the cut comes from and
+	 * the body revision hold, and an entry that extends the leaf is pushed onto it in the same step as onto the branch
+	 * view. Once any of them changes, a call returns a new array; the one handed out grows only with the branch view it
+	 * was taken from, until a call replaces it or that view is dropped.
 	 */
-	getBranchFromCut(): SessionEntry[] {
+	getBranchFromCut(): readonly SessionEntry[] {
 		if (this.#history) this.readReducer(modelContextReducer, { model: this.#coldCutModel });
 		const branch = this.#index.branchView(false);
-		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel)));
+		const compactions = readCompactions(branch, this.#coldCutModel);
+		return this.#index.branchViewFrom(coldCutPathIndex(branch, compactions), compactions, this.#bodyRevision);
 	}
 
 	/**
