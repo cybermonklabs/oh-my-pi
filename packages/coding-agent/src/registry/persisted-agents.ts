@@ -133,6 +133,11 @@ export interface PersistedScanOptions {
 	suppressed?: Map<string, string>;
 	/** Observe refs already registered from a different root whose transcript is also present in this root. */
 	onCopiedRef?: (ref: AgentRef) => void;
+	/**
+	 * The main session whose tree the refs this scan finds belong to (`history.rootSessionId`), in place of the
+	 * scanned file's own header id: a session moved to a sibling reads the file it left until its copy lands.
+	 */
+	rootSessionId?: string;
 }
 
 /**

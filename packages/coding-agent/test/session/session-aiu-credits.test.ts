@@ -1,5 +1,5 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, StopReason, Usage } from "@oh-my-pi/pi-ai";
@@ -60,7 +60,7 @@ async function writeSession(file: string, cwd: string, replies: AssistantMessage
 		{ type: "message", id: "e0", parentId: null, timestamp, message: user },
 		...replies.map((message, i) => ({ type: "message", id: `e${i + 1}`, parentId: `e${i}`, timestamp, message })),
 	];
-	await fs.mkdir(path.dirname(file), { recursive: true });
+	await fs.promises.mkdir(path.dirname(file), { recursive: true });
 	await Bun.write(file, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
 }
 
@@ -127,8 +127,10 @@ describe("session AI-credit accounting", () => {
 
 describe("resumed session AI credits", () => {
 	const sessions: AgentSession[] = [];
+	const owners: SessionManager[] = [];
 	afterEach(async () => {
 		await Promise.all(sessions.splice(0).map(session => session.dispose()));
+		await Promise.all(owners.splice(0).map(owner => owner.close()));
 	});
 
 	// A session switch restores the transcript's model, which needs a credential.
@@ -182,5 +184,58 @@ describe("resumed session AI credits", () => {
 		expect(await hydratedAiu(session)).toEqual({ nano: 12_000_000_000, unknownCalls: 0 });
 		expect(await session.switchSession(fileA)).toBe(true);
 		expect(await hydratedAiu(session)).toEqual({ nano: 3_000_000_000, unknownCalls: 1 });
+	});
+
+	/**
+	 * A resumed root billed 1.0 whose `Worker` cost 0.2, moved to a sibling at its first write because another manager
+	 * here holds its journal. The background copy of its artifacts to the sibling waits for `copied`.
+	 */
+	async function movedWhileCopying(name: string, copied: Promise<void>): Promise<AgentSession> {
+		const priced = (total: number): AssistantMessage => ({
+			...reply({}),
+			usage: { ...usage(10), cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total } },
+		});
+		const file = await writeRoot(name, [priced(1)], [priced(0.2)]);
+		const owner = await SessionManager.open(file);
+		owners.push(owner);
+		owner.appendMessage({ role: "user", content: "owner", timestamp: 2 });
+		await owner.flush();
+		const cp = fs.promises.cp.bind(fs.promises);
+		vi.spyOn(fs.promises, "cp").mockImplementation(async (source, destination, options) => {
+			if (path.basename(source.toString()) === name) await copied;
+			return cp(source, destination, options);
+		});
+		const session = await resume(file);
+		session.sessionManager.appendMessage({ role: "user", content: "resumed", timestamp: 3 });
+		expect(session.sessionFile).not.toBe(file);
+		return session;
+	}
+
+	it("counts a moved session's persisted subagents at once while its artifacts are still being copied", async () => {
+		const copied = Promise.withResolvers<void>();
+		try {
+			const session = await movedWhileCopying("copying", copied.promise);
+			await session.hydratePersistedSubagents();
+			expect(session.getSubagentTreeSpend().cost).toBeCloseTo(0.2, 10);
+		} finally {
+			copied.resolve();
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("counts a moved session's persisted subagents from its own artifacts once they are copied", async () => {
+		const copied = Promise.withResolvers<void>();
+		try {
+			const session = await movedWhileCopying("copied", copied.promise);
+			copied.resolve();
+			// A flush returns once the copy has landed.
+			await session.sessionManager.flush();
+			expect(session.sessionManager.pendingArtifactCopySource()).toBeUndefined();
+			await session.hydratePersistedSubagents();
+			expect(session.getSubagentTreeSpend().cost).toBeCloseTo(0.2, 10);
+		} finally {
+			copied.resolve();
+			vi.restoreAllMocks();
+		}
 	});
 });

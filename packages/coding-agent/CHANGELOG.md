@@ -113,6 +113,7 @@
 
 ### Fixed
 
+- A resumed session that continues under a new id, because another writer holds its file, now counts the spend of the background subagents it had before the restart instead of leaving them out of its cost.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.
