@@ -3875,6 +3875,11 @@ interface LeaseClaim {
 	 */
 	state: "pending" | "held" | "lost";
 	foreign: boolean;
+	/**
+	 * Whether this claim statement gave up because another transaction held a lock on the lease (its row, or the
+	 * session's advisory lock) through the statement's bound.
+	 */
+	lockedOut: boolean;
 	/** The claim statement in flight, or the one that answered. */
 	attempt: Promise<boolean> | undefined;
 	/** Heartbeat round current when the claim statement answered: only a later round can find the lease gone. */
@@ -4246,6 +4251,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				refs: 0,
 				state: "pending",
 				foreign: false,
+				lockedOut: false,
 				attempt: undefined,
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
@@ -4310,6 +4316,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const lockDeadline =
 			started + Math.min(SQLITE_CLAIM_RELEASE_WINDOW_MS, options.waitMs ?? Number.POSITIVE_INFINITY);
 		let waiting = false;
+		// Whether the attempt last refused was locked out: the caller hears it when that refusal is the final one.
+		let lockedOut = false;
+		const refuse = (): null => {
+			if (lockedOut) options.onLockedOut?.();
+			return null;
+		};
 		for (;;) {
 			const lockBound = options.waitMs === undefined ? LEASE_CLAIM_LOCK_BOUND_MS : deadline - performance.now();
 			const claim = this.claim(sessionId, file, options.onLost, lockBound);
@@ -4329,9 +4341,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// Refused: drop this registration; a later claim starts a statement of its own.
 			// A claim another caller of this store still shares stays lost until they release it.
 			const shared = claim.refs > 1;
+			lockedOut = claim.lockedOut;
 			this.release(claim, file, options.onLost, settle);
 			await this.#releases.get(claim.sessionId);
-			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return null;
+			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return refuse();
 			let holder: LeaseProbeRow | undefined;
 			try {
 				holder = (await this.#probeLease(claim.sessionId))[0];
@@ -4340,16 +4353,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					sessionId,
 					error: toError(err).message,
 				});
-				return null;
+				return refuse();
 			}
 			const remaining = deadline - performance.now();
 			// A claim refused behind a lock (a holder's write in flight) finds the
 			// lease stale or gone and tries again, but only while the wait lasts.
 			if (!holder || rowNumber(holder.stale) === 1) {
-				if (remaining <= 0) return null;
+				if (remaining <= 0) return refuse();
 				continue;
 			}
-			if (remaining <= 0) return null;
+			if (remaining <= 0) return refuse();
 			if (!waiting) {
 				waiting = true;
 				options.onWait?.({ host: holder.host, pid: rowNumber(holder.pid) });
@@ -4554,13 +4567,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return this.#leases.get(leaseId)?.state === "lost";
 	}
 
-	/** The process that holds `sessionId`'s lease now, as its row names it. */
+	/** The process that holds `sessionId`'s lease now, as its row names it, marked `expired` when its heartbeat expired. */
 	async claimHolder(sessionId: string): Promise<SessionClaimHolder | undefined> {
 		try {
 			const opening = this.#pendingOpen();
 			if (opening) await opening;
 			const [row] = await this.#probeLease(sessionId);
-			return row ? { host: row.host, pid: rowNumber(row.pid) } : undefined;
+			if (!row) return undefined;
+			const holder: SessionClaimHolder = { host: row.host, pid: rowNumber(row.pid) };
+			if (rowNumber(row.stale) === 1) holder.expired = true;
+			return holder;
 		} catch (err) {
 			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, error: toError(err).message });
 			return undefined;
@@ -4652,6 +4668,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const { claimLock } = lease;
 		try {
 			if (claimLock) {
+				let answered = false;
 				do {
 					const result = await this.#postgres("claim", "write", async transaction => {
 						const [row] = (await run(transaction, claimLock, values)) as Array<{ locked: boolean }>;
@@ -4663,6 +4680,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					});
 					if (result !== undefined) {
 						held = result;
+						answered = true;
 						break;
 					}
 					// The busy attempt has committed without changing the lease. Sleep without a reservation.
@@ -4670,6 +4688,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (left <= 0) break;
 					await Bun.sleep(Math.min(NOWAIT_RETRY_MS, left));
 				} while (performance.now() < deadline);
+				// The session's advisory lock stayed busy through the whole bound.
+				if (!answered) claim.lockedOut = true;
 			} else {
 				for (let attempt = 1; ; attempt++) {
 					try {
@@ -4703,6 +4723,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (!isLockTimeoutError(err)) throw err;
 			// Another transaction holds the lease row (or the session's lock) for longer than a claim waits: its process holds the session.
 			logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
+			claim.lockedOut = true;
 			return false;
 		}
 		if (held) claim.validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;

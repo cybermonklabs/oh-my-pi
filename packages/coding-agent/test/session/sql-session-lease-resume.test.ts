@@ -17,6 +17,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SESSION_TRANSFER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
+	DB_NOW,
 	LEASE_BACKENDS,
 	type LeaseDb,
 	LeaseProcess,
@@ -378,6 +379,90 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}).toEqual({ exitCode: 1, reason: true, pid: true });
 			expect(await db.paths()).toEqual(before);
 		}, 90_000);
+
+		for (const via of ["resume", "switch", "rpc"] as const) {
+			it(`with ${via === "rpc" ? "RPC open_session" : via === "switch" ? "switchSession" : "--resume"}, reports lock contention and an expired holder when a transaction still locks its lease`, async () => {
+				// A holder whose process died during a write: its heartbeat expired long ago, but the write it left open
+				// on the server still locks the lease row, so no claim can take the row until the server ends that write.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await db.open();
+				await db.sql(
+					`INSERT INTO ${db.leaseTable} (session_id, holder, host, pid, acquired_at, heartbeat_at) ` +
+						`VALUES (@1, @2, @3, @4, ${DB_NOW[adapter]} - 120000, ${DB_NOW[adapter]} - 120000)`,
+					[ID, "0".repeat(32), "a-dead-host", 4242],
+				);
+				const unlock = await db.lockLeaseRow(ID);
+				try {
+					await using stopped = await LeaseProcess.start(session.config, db.dir.join("stopped"), EXCLUSIVE);
+					const command =
+						via === "resume"
+							? resumeById(session)
+							: {
+									op: "switch",
+									via,
+									cwd: session.cwd,
+									scratchDir: db.dir.join("scratch"),
+									file: session.file,
+									dir: session.dir,
+								};
+					await stopped.run(command).catch(() => undefined);
+					const exitCode = await exitOf(stopped, 60_000);
+					const stderr = await stopped.stderr();
+
+					expect({
+						exitCode,
+						saysHeld: stderr.includes("another omp process holds its lease"),
+						stop: stderr.includes(
+							`Session ${ID} stops (open-elsewhere): database lock contention blocked its final claim attempt; ` +
+								"its lease row names host a-dead-host, pid 4242, whose heartbeat has expired.",
+						),
+					}).toEqual({ exitCode: 1, saysHeld: false, stop: true });
+				} finally {
+					await unlock();
+				}
+			}, 120_000);
+		}
+
+		it("reads the holder again at the stop, so a lease that expired during the wait is not called held", async () => {
+			// The wait hears a live holder; that holder then stops renewing while another transaction locks the row.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const session = await storedSession(db);
+			await db.open();
+			await db.sql(
+				`INSERT INTO ${db.leaseTable} (session_id, holder, host, pid, acquired_at, heartbeat_at) ` +
+					`VALUES (@1, @2, @3, @4, ${DB_NOW[adapter]}, ${DB_NOW[adapter]})`,
+				[ID, "1".repeat(32), "a-host-that-stops", 4343],
+			);
+			await using opened = await LeaseProcess.start(session.config, db.dir.join("opened"), EXCLUSIVE);
+			// The open answers once its claim's wait hears the live holder.
+			const waited = await opened.run({
+				op: "openWaiting",
+				file: session.file,
+				sessionDir: session.dir,
+				waitMs: RESUME_WAIT_MS,
+			});
+			expect(waited.waiting).toBe(true);
+			const unlock = await db.lockLeaseRow(ID);
+			try {
+				await opened.run({ op: "settleWaiting" }).catch(() => undefined);
+				const exitCode = await exitOf(opened, 60_000);
+				const stderr = await opened.stderr();
+				const [lease] = await db.leases(ID);
+
+				expect({
+					exitCode,
+					expiredBeforeStop: (lease?.ageMs ?? 0) > EXPIRY_MS,
+					saysHeld: stderr.includes("another omp process holds its lease"),
+					stop: stderr.includes(
+						`Session ${ID} stops (open-elsewhere): database lock contention blocked its final claim attempt; ` +
+							"its lease row names host a-host-that-stops, pid 4343, whose heartbeat has expired.",
+					),
+				}).toEqual({ exitCode: 1, expiredBeforeStop: true, saysHeld: false, stop: true });
+			} finally {
+				await unlock();
+			}
+		}, 120_000);
 
 		it("exits non-zero when a heartbeat finds its lease taken over, instead of moving to a sibling", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
