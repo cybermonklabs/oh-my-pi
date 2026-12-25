@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -19,14 +20,16 @@ import {
 	MAIN_AGENT_ID,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, sessionJournalLiveness } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 /**
@@ -327,6 +330,73 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(focus.focusedAgentId).toBeUndefined();
 		// Nothing reopened the journal to get there.
 		expect(await leaves(tree.laneFile)).toBe(before);
+	});
+
+	it.each(["root", "nested"])("orders a differently named hard-link journal alias (%s)", async placement => {
+		using tempDir = TempDir.createSync("@omp-live-session-hard-link-");
+		const tree = await buildTree(tempDir);
+		const live = await runLaneHere(tree.laneFile);
+		const unrelated = makeFakeSession();
+		const aliasDir = placement === "nested" ? path.join(tree.dir, "root", "Parked") : path.join(tree.dir, "root");
+		fs.mkdirSync(aliasDir, { recursive: true });
+		const aliasFile = path.join(aliasDir, "JournalLink.jsonl");
+		const unrelatedFile = path.join(tree.dir, "Unrelated.jsonl");
+		fs.copyFileSync(tree.laneFile, unrelatedFile);
+		fs.linkSync(tree.laneFile, aliasFile);
+		expect(sessionJournalLiveness(aliasFile)).toBe("here");
+		registry.register({ id: "Sender", displayName: "Sender", kind: "sub", session: null });
+		registry.register({
+			id: "Unrelated",
+			displayName: "Unrelated",
+			kind: "sub",
+			session: unrelated.session,
+			sessionFile: unrelatedFile,
+		});
+		const jobs = new AsyncJobManager({});
+		const write = new WriteTool({
+			cwd: tree.dir,
+			hasUI: false,
+			settings: Settings.isolated(),
+			taskDepth: 1,
+			agentRegistry: registry,
+			asyncJobManager: jobs,
+			getAgentId: () => "Sender",
+			getSessionFile: () => tree.rootFile,
+			getSessionSpawns: () => null,
+		});
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const discover = ensurePersistedRoster;
+		const scan = spyOn(persistedAgents, "ensurePersistedRoster").mockImplementation(async (...args) => {
+			entered.resolve();
+			await release.promise;
+			return discover(...args);
+		});
+		const submit = async (target: string, body: string) => {
+			const result = await write.execute(`message-${target}`, { path: `agent://${target}`, content: body });
+			const id = result.details?.message?.jobId;
+			if (!id) throw new Error(`Expected a job ID for ${target}`);
+			const job = jobs.getJob(id);
+			if (!job) throw new Error(`Missing accepted job ${id}`);
+			return job;
+		};
+		try {
+			await submit("JournalLink", "first");
+			await entered.promise;
+			expect(registry.get("JournalLink")).toBeUndefined();
+			await submit(MAIN_AGENT_ID, "second");
+			const other = await submit("Unrelated", "independent");
+			await withTimeout(other.promise, 1_000, "Unrelated delivery did not settle while the alias lookup was held");
+			expect(unrelated.delivered.map(message => message.body)).toEqual(["independent"]);
+			expect(live.delivered).toEqual([]);
+		} finally {
+			release.resolve();
+			await jobs.waitForAll();
+			await jobs.dispose();
+			scan.mockRestore();
+		}
+		expect(registry.get("JournalLink")?.id).toBe(MAIN_AGENT_ID);
+		expect(live.delivered.map(message => message.body)).toEqual(["first", "second"]);
 	});
 
 	it("binds the transcript name to the session that adopted it through a session switch", async () => {

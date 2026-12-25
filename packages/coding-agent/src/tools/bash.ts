@@ -38,11 +38,14 @@ import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import {
 	compileNotifyPattern,
+	createJobCompletion,
 	formatAsyncJobLabel,
+	type JobCompletion,
 	type NotifyPattern,
 	OutputNotifier,
 	raceJobSettlement,
 	resolveAutoBackgroundWaitMs,
+	ToolCallBackgrounder,
 } from "../async";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
@@ -659,7 +662,7 @@ type ManagedBashJobCompletion =
 
 interface ManagedBashJobHandle {
 	jobId: string;
-	completion: Promise<ManagedBashJobCompletion>;
+	completion: JobCompletion<ManagedBashJobCompletion>;
 	getLatestText: () => string;
 	getLatestTrace: () => ShellTrace | undefined;
 	/** Notices for this call's results, including the ones the run adds (URL writes). */
@@ -1740,7 +1743,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let outputModified: number | undefined;
 		let latestProgressDetails: BashProgressDetails | undefined;
 		let backgrounded = !options.foreground;
-		const completion = Promise.withResolvers<ManagedBashJobCompletion>();
+		const completion = createJobCompletion<ManagedBashJobCompletion>();
 		const notices = [...(options.notices ?? [])];
 		const replies: string[] = [];
 		const toolCommandRecorder = new ToolCommandRecorder();
@@ -1982,7 +1985,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		return {
 			jobId,
-			completion: completion.promise,
+			completion,
 			getLatestText: () => latestText,
 			getLatestTrace: () => liveTrace ?? latestProgressDetails?.trace,
 			notices,
@@ -2343,7 +2346,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			);
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			// A tool command about to ask the user promotes the run to the background at once.
-			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
+			const approvalPrompt = createJobCompletion<{ kind: "approval" }>();
 			const verdictHold = new VerdictHold();
 			const job = this.#startManagedBashJob({
 				command,
@@ -2375,9 +2378,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// The job was registered as foreground-backed: hidden from listings and
 			// delivery-suppressed until backgroundJob() promotes it, so a command
 			// finishing within the wait never surfaces as a background job.
-			const settlement = Promise.race([job.completion, approvalPrompt.promise]);
+			const settlement = Promise.race([job.completion.promise, approvalPrompt.promise]);
 			const steeringSignal = ctx?.toolCall?.steeringSignal;
-			let waitResult = await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal);
+			const backgrounder = ToolCallBackgrounder.get(this.session);
+			const promotion = backgrounder && {
+				backgrounder,
+				sessionId,
+				toolCallId,
+				manager: autoBgManager,
+				jobId: job.jobId,
+				canPromote: () => !job.completion.settled && !approvalPrompt.settled && !verdictHold.held,
+				onBackground: job.background,
+			};
+			let waitResult = await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal, promotion);
 			// The threshold counts the run's own time: while a tool command waits on the user's verdict the
 			// wait holds, and once the verdict is in a fresh window starts.
 			// A queued message waits for the verdict too: backgrounding the run mid-decision is what
@@ -2386,7 +2399,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				const held = await raceJobSettlement(Promise.race([settlement, verdictHold.released]), undefined, signal);
 				waitResult =
 					held.kind === "released"
-						? await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal)
+						? await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal, promotion)
 						: held;
 			}
 			if (waitResult.kind === "completed") {
@@ -2404,8 +2417,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "[aborted]");
 			}
-			job.background();
-			autoBgManager.backgroundJob(job.jobId);
+			if (waitResult.kind !== "promoted") {
+				job.background();
+				autoBgManager.backgroundJob(job.jobId);
+			}
 			// "steer": a queued user/peer message arrived mid-wait — background
 			// the command (it keeps running) so the message injects promptly.
 			// "approval": a tool command is asking the user; the prompt stays open while the job runs on.

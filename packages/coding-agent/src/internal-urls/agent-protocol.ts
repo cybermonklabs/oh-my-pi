@@ -27,8 +27,7 @@ import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import { IrcBus } from "../irc/bus";
-import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
+import { enqueueSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
@@ -445,21 +444,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start.
-		const recipient = registry.get(to);
-		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running")
-				? undefined
-				: session.asyncJobManager?.getJob(to);
-		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
-			return {
-				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
-				details: { message: { op: "send", from: senderId, to } },
-			};
-		}
-		const result = await executeSend(
+		const result = enqueueSend(
+			session.asyncJobManager,
 			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), storage: sessionTreeStorage(session) },
 			{ to, message: content, progress, remote },
 		);

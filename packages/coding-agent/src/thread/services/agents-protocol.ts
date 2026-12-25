@@ -3,7 +3,7 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
-import type { IrcWaitFilter, UnansweredSend } from "../../irc/bus";
+import type { IrcSend, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type {
 	AdoptOptions,
@@ -89,9 +89,20 @@ export type AgentLifecycleProtocol = {
 
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcDeliveryReceipt>;
+	send: RpcMethod<[msg: IrcSend, orderedSignal?: AbortSignal], IrcDeliveryReceipt>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
+	trackQueuedSend: RpcMethod<
+		[
+			from: string,
+			targets: string[],
+			settled: Promise<void>,
+			broadcast?: boolean,
+			lookupRoot?: () => string | undefined | Promise<string | undefined>,
+		],
+		number
+	>;
+	onQueuedSendSettled: RpcMethod<[to: string, listener: () => void], () => void>;
 	lastMessageAt: RpcMethod<[from: string, to: string], number | undefined>;
 	wait: RpcMethod<
 		[

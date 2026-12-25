@@ -20,6 +20,7 @@ import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { withTimeout } from "@oh-my-pi/pi-utils";
@@ -904,6 +905,55 @@ describe("wait", () => {
 			expect(await idleText(childWait())).toContain(OWES_NONE);
 			// A wake relay asks for no reply back.
 			expect(IrcBus.global().unansweredSends("Main", 0)).toHaveLength(wakeRelay ? 0 : 1);
+		});
+
+		test.each([false, true])("keeps an asked-for queued reply pending across idle (failed: %p)", async failed => {
+			const { registry, main, child } = registerParentAndChild();
+			const manager = quietManager();
+			manager.registerDeliverySink("Main", () => {});
+			const bus = IrcBus.global();
+			const sendNow = bus.send.bind(bus);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const abort = new AbortController();
+			await ask();
+			let waiting = failed
+				? undefined
+				: new WaitTool(session(manager, "Child")).execute("before-idle", {}, abort.signal);
+			vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+				entered.resolve();
+				await release.promise;
+				if (failed) throw new Error("delivery failed");
+				return sendNow(...args);
+			});
+			try {
+				const write = new WriteTool(session(manager, "Main", false, { getSessionFile: () => null }));
+				await write.execute("queued-answer", { path: "agent://Child", content: "heliotrope" });
+				await entered.promise;
+				main.endTurn();
+				registry.setStatus("Main", "idle");
+				waiting ??= new WaitTool(session(manager, "Child")).execute("after-idle", {}, abort.signal);
+				expect(await stillPending(waiting)).toBe(true);
+				release.resolve();
+				if (failed) {
+					const result = await withTimeout(waiting, 1_000, "wait did not settle after the queued send failed");
+					expect(result.details).toEqual({ op: "wait", jobs: [] });
+					expect(result.useless).toBeUndefined();
+					expect(child.delivered).toEqual([]);
+				} else {
+					const replies = await withTimeout(
+						received(waiting, child),
+						1_000,
+						"wait did not receive the queued reply",
+					);
+					expect(replies).toMatchObject([answered]);
+				}
+			} finally {
+				release.resolve();
+				abort.abort();
+				await waiting;
+				await manager.dispose();
+			}
 		});
 
 		test("blocks for a second question asked in the same millisecond its first was answered", async () => {

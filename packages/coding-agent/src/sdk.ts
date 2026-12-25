@@ -62,7 +62,7 @@ import {
 	formatAdvisorContextPrompt,
 	formatAdvisorMemoryPrompt,
 } from "./advisor/watchdog";
-import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
+import { AsyncJobManager, type AsyncJobManagerApi, ToolCallBackgrounder } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
@@ -3351,6 +3351,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Tools and nested subagents use this root's manager, never another root's singleton.
 			asyncJobManager: scopedAsyncJobManager,
 		};
+		const toolCallBackgrounder = scopedAsyncJobManager ? new ToolCallBackgrounder(toolSession) : undefined;
 		// The Spotlight experiment starts before the first prompt build: its shaping rule rides the system prompt
 		// and its shaping replaces the native read summarizer / bash minimizer for the session.
 		// Helper sessions (security scan, spec generation) stay out of it.
@@ -4497,6 +4498,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			{
 				getSnapshot: () => (hasSession ? session.getAsyncJobSnapshot() : null),
 				cancel: id => hasSession && session.cancelAsyncJob(id),
+				backgroundToolCall: (sessionId, toolCallId) =>
+					hasSession ? toolCallBackgrounder?.backgroundToolCall(sessionId, toolCallId) : undefined,
 			},
 			Object.freeze({
 				kind: isSubagentSession ? "sub" : "main",

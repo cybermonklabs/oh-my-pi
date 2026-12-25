@@ -137,7 +137,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
 import { resolveEvalBackends } from "../tools/eval-backends";
-import { isIrcEnabled } from "../irc/messaging";
+import { isIrcEnabled, pendingMessageDeliveries, queuedSendSince } from "../irc/messaging";
 import { normalizeSchema } from "../tools/jtd-to-json-schema";
 import { buildOutputValidator, summarizeValidationFailure } from "../tools/output-schema-validator";
 import { ToolAbortError } from "../tools/tool-errors";
@@ -3932,6 +3932,7 @@ async function relayWakeTurnOutput(args: {
 	jobOwnerId: string | undefined;
 	/** Parent that still needs a failure notice when no job could carry it. */
 	failureOwnerId: string | undefined;
+	deferReply: (reply: Promise<void>) => void;
 }): Promise<void> {
 	const bus = IrcBus.global();
 	const sources = wakeSources(args.records, args.id);
@@ -3943,25 +3944,40 @@ async function relayWakeTurnOutput(args: {
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
 		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
-		// A completed turn's answer would duplicate what the agent already sent
-		// this waker, so dedup stays. A failed/cancelled turn is a distinct
-		// lifecycle fact: `sentSince` cannot tell "already answered you" from
-		// "pinged you 'on it'", and suppressing the failure notice on a mere ping
-		// strands the waker exactly as before — one message later. So the failure
-		// lane always notifies, flavoured to acknowledge the earlier message.
 		if (alreadyMessaged && !failed) continue;
-		const body = buildWakeRelayBody({ ...args, alreadyMessaged });
+		const pending = pendingMessageDeliveries(AgentRegistry.global(), args.id, args.turnStartTime, source.from);
+		// A failed wake needs its notice even if its explicit message is still queued.
+		const body = buildWakeRelayBody({ ...args, alreadyMessaged, messagePending: failed && pending.length > 0 });
 		if (!body) continue;
-		const receipt = await bus.send({
-			from: args.id,
-			to: source.from,
-			body,
-			replyTo: source.messageId,
-			wakeRelay: true,
-		});
-		if (receipt.outcome === "failed") {
-			logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
+		const send = async (sequence?: number) => {
+			const receipt = await bus.send({
+				from: args.id,
+				to: source.from,
+				body,
+				replyTo: source.messageId,
+				wakeRelay: true,
+				sequence,
+			});
+			if (receipt.outcome === "failed") {
+				logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
+			}
+		};
+		if (failed || pending.length === 0) {
+			await send();
+			continue;
 		}
+		const settled = Promise.withResolvers<void>();
+		// Keep reply waits open between the explicit send settling and the fallback getting a receipt.
+		const sequence = bus.trackQueuedSend(args.id, [source.from], settled.promise);
+		const fallback = Promise.all(pending)
+			.then(async () => {
+				if (!bus.sentSince(args.id, source.from, args.turnStartTime)) await send(sequence);
+			})
+			.catch(error => {
+				logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
+			})
+			.finally(settled.resolve);
+		args.deferReply(fallback);
 	}
 }
 
@@ -3995,6 +4011,7 @@ export function buildWakeRelayBody(args: {
 	abortReason: string | undefined;
 	finalizeError: unknown;
 	alreadyMessaged: boolean;
+	messagePending?: boolean;
 }): string {
 	const transcript = `See history://${args.id} for details.`;
 	// Computed once, above the completed/failed split: a turn that yielded an
@@ -4013,9 +4030,11 @@ export function buildWakeRelayBody(args: {
 		if (summary) {
 			return `${headline} A result was recorded before the turn ended:\n\n${summary}\n\n${transcript}`;
 		}
-		const context = args.alreadyMessaged
-			? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
-			: "No answer was produced.";
+		const context = args.messagePending
+			? "A message from this turn is still queued."
+			: args.alreadyMessaged
+				? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
+				: "No answer was produced.";
 		return `${headline} ${context} ${transcript}`;
 	}
 
@@ -4026,6 +4045,9 @@ export function buildWakeRelayBody(args: {
 	if (args.finalizeError) {
 		const message = args.finalizeError instanceof Error ? args.finalizeError.message : String(args.finalizeError);
 		return `Wake turn failed to finalize: ${message}. No answer was produced. ${transcript}`;
+	}
+	if (args.messagePending) {
+		return `Wake turn completed; ${args.id} queued a message during this turn. ${transcript}`;
 	}
 	if (args.alreadyMessaged) {
 		return `Wake turn completed; ${args.id} sent a message during this turn. ${transcript}`;
@@ -4329,6 +4351,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		return async turnError => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
+			for (const delivery of pendingMessageDeliveries(AgentRegistry.global(), id, turnStartTime)) {
+				session.trackIrcReply(delivery);
+			}
 			// The wake turn is this run, and its drive has ended, whatever the
 			// outcome: while the turn's end is processed below, the idle ref is
 			// not a subagent between two turns of a run a host can still reach.
@@ -4479,6 +4504,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						turnText,
 						abortReason,
 						alreadyMessaged: ownerId !== undefined && IrcBus.global().sentSince(id, ownerId, turnStartTime),
+						messagePending:
+							ownerId !== undefined && queuedSendSince(AgentRegistry.global(), id, ownerId, turnStartTime),
 					});
 					if (wakeJob) {
 						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
@@ -4496,6 +4523,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// Unconditional: a failed, cancelled, empty, or even un-finalized
 				// wake turn must still tell whoever woke it, or a `send await:true`
 				// waiter mistakes a dead peer for a healthy-but-silent one.
+				const deferredReplies: Promise<void>[] = [];
 				try {
 					await relayWakeTurnOutput({
 						id,
@@ -4510,6 +4538,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						finalizeError,
 						jobOwnerId: notifiedOwnerId,
 						failureOwnerId: unanswered && !notifiedOwnerId ? ownerId : undefined,
+						deferReply: reply => {
+							deferredReplies.push(reply);
+						},
 					});
 				} catch (relayError) {
 					logger.warn("IRC wake-turn relay threw", {
@@ -4517,8 +4548,21 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						error: relayError instanceof Error ? relayError.message : String(relayError),
 					});
 				} finally {
-					releaseSentMarks();
-					relay.resolve();
+					const finishRelay = () => {
+						try {
+							releaseSentMarks();
+						} finally {
+							relay.resolve();
+						}
+					};
+					if (deferredReplies.length === 0) finishRelay();
+					else {
+						void Promise.allSettled(deferredReplies)
+							.then(finishRelay)
+							.catch(error =>
+								logger.warn("IRC wake-turn send marks release failed", { id, error: String(error) }),
+							);
+					}
 				}
 			}
 		};
@@ -6174,6 +6218,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			}
 			sessionAbortController.abort();
 			const activeSessionAbort = monitor.waitForActiveSessionAbort();
+			const jobManager = refused ? undefined : options.asyncJobManager;
 			try {
 				await untilAborted(
 					AbortSignal.timeout(Math.max(0, cleanupDeadlineAt - Date.now())),
@@ -6201,9 +6246,6 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				}
 				unsubscribe = null;
 			}
-			// The jobs owned by the id are its holder's when the launch was refused: a
-			// refused launch started none, so it reaps none.
-			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
 				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt, monitor.ownedJobsAbortReason());
 				if (!reap.settled) {

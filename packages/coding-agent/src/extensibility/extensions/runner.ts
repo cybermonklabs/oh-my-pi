@@ -2256,6 +2256,8 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
+		const backgroundToolCall = this.#asyncJobs?.backgroundToolCall;
+		const sessionId = backgroundToolCall ? this.sessionManager.getSessionId() : undefined;
 		const runner = this;
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
@@ -2265,6 +2267,8 @@ export class ExtensionRunner {
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
+			backgroundToolCall: toolCallId =>
+				sessionId === undefined ? undefined : backgroundToolCall?.(sessionId, toolCallId),
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,

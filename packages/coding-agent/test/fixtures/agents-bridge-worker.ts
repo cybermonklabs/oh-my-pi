@@ -9,6 +9,7 @@ import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { AsyncJobManagerApi } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
@@ -28,7 +29,9 @@ import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
+import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { WriteTool } from "../../src/tools/write";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
 export interface PeerReport {
@@ -63,6 +66,8 @@ export interface AgentsProbe {
 	localSpend(id: string): Promise<{ aiu: AiuTotals | undefined; extensionRoots: EffectiveExtensionRoots }>;
 	/** Run a prompt and report the actual model and effort passed to its provider. */
 	prompt(id: string, text: string): Promise<ProviderSelection | undefined>;
+	writePeer(manager: AsyncJobManagerApi, from: string, to: string, body: string): Promise<string | undefined>;
+	registerPeerNoticeSink(manager: AsyncJobManagerApi, ownerId: string): Promise<void>;
 	/** Emit a tool call on a specific session, even after another session takes its id. */
 	toolCall(key: string, toolName: string): Promise<void>;
 	/** Let gated model calls answer. */
@@ -252,6 +257,25 @@ const probe: AgentsProbe = {
 		selections.delete(id);
 		await local(id).prompt(text);
 		return selections.get(id);
+	},
+	writePeer: async (manager, from, to, body) => {
+		const session = local(from);
+		const write = new WriteTool({
+			cwd: session.sessionManager.getCwd(),
+			hasUI: false,
+			settings: session.settings,
+			taskDepth: 1,
+			agentRegistry: AgentRegistry.global(),
+			asyncJobManager: manager,
+			getAgentId: () => from,
+			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+			getSessionSpawns: () => null,
+		});
+		const result = await write.execute(`peer-${to}`, { path: `agent://${to}`, content: body });
+		return result.details?.message?.jobId;
+	},
+	registerPeerNoticeSink: async (manager, ownerId) => {
+		manager.registerDeliverySink(ownerId, () => {});
 	},
 	toolCall: async (key, toolName) => {
 		const session = byKey.get(key);
@@ -446,7 +470,12 @@ const probeService: ThreadService = {
 	},
 };
 
-const services: readonly ThreadService[] = [identityThreadService, agentsThreadService, probeService];
+const services: readonly ThreadService[] = [
+	identityThreadService,
+	agentsThreadService,
+	asyncJobsThreadService,
+	probeService,
+];
 
 function isInit(value: unknown): value is SubagentWorkerInit {
 	return (
