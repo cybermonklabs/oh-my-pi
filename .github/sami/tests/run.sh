@@ -473,6 +473,9 @@ run() {
 	printf '# list\n%s\n' "${CARGO_WS:-sdk/rust/demo/Cargo.toml  standalone}" >"$w/repo/.github/sami/rust-test-cargo-workspaces.txt"
 	# DOCQ: the doctest targets bazel query names (the macOS job asks it).
 	if [ -n "${DOCQ:-}" ]; then printf '%s\n' "$DOCQ" >"$w/docquery.txt"; fi
+	# DOC_PRE2024: the packages bazel query names as doctested libraries older
+	# than edition 2024 (none by default); DOC_PRE2024_RC: that query's exit.
+	if [ -n "${DOC_PRE2024:-}" ]; then printf '%s\n' "$DOC_PRE2024" >"$w/doc-pre2024.txt"; fi
 	local opt_build_body="${OPT_BUILD_BODY:-metrics 98765 >\"\$bep\"; exit 0}"
 	# The source of $DOC's crate, which the Linux job's doctest reader reads:
 	# one plain doctest, its fence at line 3 (doc_pass's name). DOC_SRC
@@ -510,6 +513,11 @@ if [ "\${args[0]}" = query ]; then
 	for a in "\${args[@]}"; do case "\$a" in --output=*) out="\${a#*=}" ;; esac; done
 	rc="\$(cat "\$W/query.rc" 2>/dev/null || echo 0)"
 	case "\${args[*]}" in
+		*'attr(edition, '*)
+			[ "\${args[*]}" = 'query --output=package $doc_pre2024_query' ] || { echo "stub: bazelisk \${args[*]}" >&2; exit 2; }
+			[ "${DOC_PRE2024_RC:-0}" = 0 ] || { echo "ERROR: Evaluation of query failed: stub" >&2; exit "${DOC_PRE2024_RC:-0}"; }
+			cat "\$W/doc-pre2024.txt" 2>/dev/null
+			exit 0 ;;
 		*rust_doc_test*) cat "\$W/docquery.txt" 2>/dev/null; exit "\$rc" ;;
 	esac
 	if [ "\$out" = label ]; then
@@ -846,6 +854,9 @@ DOC=//crates/diff:diff_doc_test
 MARKS='rust-test-tmpdir.sh: each doctest\047s own output is between the lines 0123456789abcdef-begins and 0123456789abcdef-ends\n'
 # $DOC's crate source by default: one plain doctest, its fence at line 3.
 doc_src_plain=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\npub fn f() {}'
+# The query of the doctested libraries older than edition 2024, as the Linux
+# job asks it (the bazelisk stub answers it from DOC_PRE2024).
+doc_pre2024_query='labels(crate, kind("rust_doc_test rule", //crates/...)) - attr(edition, "^20(2[4-9]|[3-9][0-9])$", //crates/...)'
 RT=//crates/builtins:rsync_root_test
 # A passing test with output the known-output list names: the skip scan's
 # liveness check sees output in every case that expects a pass.
@@ -1291,13 +1302,39 @@ for info in rust '{.no_run}' 'rust {no_run}'; do
 	DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//!\n//! ```'"$info"$'\n//! println!("runs");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run "D37-${info//[^a-z_]/-}-doctest-that-prints-fails" 1 'crates/diff/src/lib.rs:8: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - f (line 3)' ok 'src/lib.rs - f (line 7)' ok; } >\"\$bep\"; exit 0"
 done
 # D38-D40: a doc attribute's concat! of one-line literals and macro
-# metavariables is read, each metavariable as the word it is written as: one
-# that opens no doctest passes (D38), a literal in it that opens a doctest
-# that prints fails (D39), and a concat! with another macro in it is unread
-# (D40).
-DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("Availability of `", $name, "`.")]\npub fn f() {}' NOT_MSG='stub:|::error' run D38-concat-doc-attribute-of-literals-and-metavariables-passes 0 'Doctests read from the source of 1 crates: 1; Bazel ran 1; lines that print or skip: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# metavariables is read: one whose metavariable is in prose of a file with no
+# doctest passes (D38), a literal in it that opens a doctest that prints fails
+# (D39), and a concat! with another macro in it is unread (D40). D41-D48:
+# what a metavariable expands to may open, close or fill a doctest anywhere in
+# the doc text, so it is read as its word only in prose of a file where the
+# reader finds no doctest (D38). It is unread in a doctest rustdoc runs (D41),
+# in a no_run one (D42), where its expansion would close a no_run block and
+# open a runnable one at the line of the doctest already found there (D44),
+# in a block that is no doctest (D45), and in prose of a file with a doctest:
+# on the doctest's line (D46), between attributes whose HTML comments hide a
+# fence from rustdoc and not from the reader (D47), or on another item (D48).
+# A metavariable in prose of a file with no doctest whose expansion opens one
+# leaves a doctest Bazel ran at a line where the reader found none, which is
+# UNKNOWN (D43). In a crate whose doctested library bazel query names as
+# older than edition 2024, rustdoc reports such a doctest at the macro's call
+# site, so a metavariable there is unread wherever it is (D49), and only
+# there (D49b); that query failing stops the job (D50).
+DMV='a macro metavariable in a code block, or in a file where this reader finds a doctest'
+DOC_MV_ALONE=$'//! The crate.\n#[doc = concat!("Availability of `", $name, "`.")]\npub fn f() {}'
+DOC_SRC="$DOC_MV_ALONE" NOT_MSG='stub:|::error' run D38-concat-doc-attribute-of-literals-and-metavariables-passes 0 'Doctests read from the source of 1 crates: 0; Bazel ran 0; lines that print or skip: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run; } >\"\$bep\"; exit 0"
 DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("```\\n", $name, "\\nprintln!(\\"x\\");\\n```")]\npub fn f() {}' NOT_MSG='stub:' run D39-concat-literal-opening-a-doctest-that-prints-fails 1 'crates/diff/src/lib.rs:6: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("```\\n", stringify!(println!("x")), "\\n```")]\npub fn f() {}' NOT_MSG='stub:' run D40-concat-with-a-nested-macro-is-unread 1 'UNKNOWN: crates/diff/src/lib.rs:6: a doc attribute whose value is not a one-line string literal' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("```\\nif false { ", $code, " }\\n```")]\npub fn f() {}' NOT_MSG='stub:|found a doctest here|found no doctest' run D41-metavariable-in-a-doctest-rustdoc-runs-is-unread 1 "UNKNOWN: crates/diff/src/lib.rs:6: $DMV" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - f (line 3)' ok 'src/lib.rs - f (line 6)' ok; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("```no_run\\nif false { ", $code, " }\\n```")]\npub fn f() {}' NOT_MSG='stub:|found a doctest here|found no doctest' run D42-metavariable-in-a-no_run-doctest-is-unread 1 "UNKNOWN: crates/diff/src/lib.rs:6: $DMV" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - f (line 3)' ok 'src/lib.rs - f (line 6)' ok; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_MV_ALONE" NOT_MSG='stub:|a macro metavariable' run D43-metavariable-in-prose-whose-expansion-opens-a-doctest-is-unknown 1 "UNKNOWN: crates/diff src/lib.rs - f \\(line 2\\) ran in Bazel's doctest target, and the doctest reader found no doctest at crates/diff/src/lib.rs line 2" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - f (line 2)' ok; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("```no_run\\n", $code, "\\n```\\n\\n```rust\\nassert!(true);\\n```")]\npub fn f() {}' NOT_MSG='stub:|found a doctest here|found no doctest' run D44-metavariable-closing-a-no_run-doctest-is-unread 1 "UNKNOWN: crates/diff/src/lib.rs:6: $DMV" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - f (line 3)' ok 'src/lib.rs - f (line 6) - compile' ok 'src/lib.rs - f (line 6)' ok; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("```text\\n", $code, "\\n```")]\npub fn f() {}' NOT_MSG='stub:|found a doctest here|found no doctest' run D45-metavariable-in-a-text-block-is-unread 1 "UNKNOWN: crates/diff/src/lib.rs:6: $DMV" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("Availability of `", $name, "`.\\n\\n```\\nassert!(true);\\n```")]\npub fn f() {}' NOT_MSG='stub:|found a doctest here|found no doctest' run D46-metavariable-in-prose-of-a-file-with-a-doctest-is-unread 1 "UNKNOWN: crates/diff/src/lib.rs:6: $DMV" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - f (line 3)' ok 'src/lib.rs - f (line 6)' ok; } >\"\$bep\"; exit 0"
+DOC_SRC=$'macro_rules! documented {\n    ($code:literal) => {\n        #[doc = "<!--\\n```rust\\nassert!(true);\\n-->\\n```"]\n        #[doc = concat!("", $code)]\n        #[doc = "```\\n<!--\\nassert!(true);\\n```\\n-->\\n\\n```rust\\nassert!(true);\\n```"]\n        pub fn f() {}\n    };\n}\ndocumented!("if false { println!(\\"missed\\"); }");' NOT_MSG='stub:|found a doctest here|found no doctest' run D47-metavariable-between-html-comments-that-hide-a-fence-is-unread 1 "UNKNOWN: crates/diff/src/lib.rs:4: $DMV" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - f (line 3)' ok 'src/lib.rs - f (line 5)' ok; } >\"\$bep\"; exit 0"
+DOC_SRC=$'/// ```\n/// assert!(true);\n/// ```\npub fn g() {}\n#[doc = concat!("Availability of `", $name, "`.")]\npub fn f() {}' NOT_MSG='stub:|found a doctest here|found no doctest' run D48-metavariable-in-prose-of-a-file-whose-doctest-is-on-another-item-is-unread 1 "UNKNOWN: crates/diff/src/lib.rs:5: $DMV" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - g (line 1)' ok; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_MV_ALONE" DOC_PRE2024=crates/diff NOT_MSG='stub:|found a doctest here|found no doctest' run D49-metavariable-in-prose-of-a-crate-older-than-2024-is-unread 1 "UNKNOWN: crates/diff/src/lib.rs:2: a macro metavariable in a crate whose doctested library states no edition 2024 or later: rustdoc then reports a doctest of macro-made doc text at the macro's call site" '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run; } >\"\$bep\"; exit 0"
+DOC_SRC="$DOC_MV_ALONE" DOC_PRE2024=crates/other NOT_MSG='stub:|::error' run D49b-metavariable-in-prose-of-a-crate-the-query-does-not-name-is-read 0 'Doctests read from the source of 1 crates: 0; Bazel ran 0; lines that print or skip: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run; } >\"\$bep\"; exit 0"
+DOC_PRE2024_RC=2 NOT_MSG='stub:|Doctests read from' run D50-the-edition-query-failing-stops-the-job 1 'bazel query for the doctested libraries older than edition 2024 failed: labels\(crate, kind\("rust_doc_test rule", //crates/\.\.\.\)\) - attr\(edition, ' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 # B4: the listings the drift check compares with the early ones.
 run J108-listings-for-the-drift-check 0 'Listings for the drift check: 2 binaries' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 # R3-1: a line a test binary writes outside libtest's record (a child's or a

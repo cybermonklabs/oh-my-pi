@@ -1685,10 +1685,31 @@ echo "Lines outside libtest's record: $(cut -f1,2 "$raw_output" | LC_ALL=C sort 
 # time under cargo, about 576 s a job, to read their output: in the 57 gate
 # jobs from 2026-11-21 to 11-25 where that re-run's comparison with Bazel
 # ran, it saw no doctest, failure, skip or print that Bazel's run did not.)
+# The comparison is of file-and-line sets, so a second doctest Bazel ran at a
+# file and line where the reader found one passes as that one. The reader
+# cannot see doc text whose placement rustdoc takes from macro context, and
+# a doctest in such text passes when it lands on the line of a doctest the
+# reader found. Two shapes are known: a macro of a crate the reader never
+# reads (a proc macro, or one of a crate with no Bazel doctest target), and
+# a macro that joins doc fragments its caller passes in, which rustdoc then
+# places in the caller's file. The skip scan still reads what such a doctest
+# printed on the path its run took, so what goes unseen is a print or a skip
+# word on a line the run does not reach.
+# The reader reads a macro metavariable in prose as its word only in a crate
+# whose doctested library states edition 2024 or later, since before 2024
+# rustdoc reports a doctest of macro-made doc text at the macro's call site
+# (rust-test-doctest-forms.awk). Bazel states the editions: one query names
+# the packages of the doctested libraries (each rust_doc_test's crate, in
+# the package the reader reads as that library's source) that do not state
+# 2024 or later, and the reader gets pre2024=1 for each.
 if [ -z "$only" ]; then
+	doc_pre2024_query='labels(crate, kind("rust_doc_test rule", //crates/...)) - attr(edition, "^20(2[4-9]|[3-9][0-9])$", //crates/...)'
+	bazelisk query --output=package "$doc_pre2024_query" >"$tmp/doc-pre2024.txt" || stop "bazel query for the doctested libraries older than edition 2024 failed: $doc_pre2024_query"
 	: >"$tmp/doc-read.tsv"
 	while read -r dir; do
-		find "$dir" -name '*.rs' -type f -exec env LC_ALL=C awk -v words="$skip_words" -f "$doctest_forms" {} + >>"$tmp/doc-read.tsv" || stop "the doctest reader could not read the source of $dir"
+		pre2024=0
+		! grep -qxF -- "$dir" "$tmp/doc-pre2024.txt" || pre2024=1
+		find "$dir" -name '*.rs' -type f -exec env LC_ALL=C awk -v words="$skip_words" -v pre2024="$pre2024" -f "$doctest_forms" {} + >>"$tmp/doc-read.tsv" || stop "the doctest reader could not read the source of $dir"
 	done <"$tmp/doc-dirs.txt"
 	awk -F'\t' '$1 == "test" { print $2 ":" $3 }' "$tmp/doc-read.tsv" | LC_ALL=C sort -u >"$tmp/doc-read-tests.txt"
 	touch "$tmp/doc-names-bazel.tsv"

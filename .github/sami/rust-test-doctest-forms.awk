@@ -3,7 +3,9 @@
 # targets: beside their run's output, the source shows a print or a skip on
 # a line the run does not reach). Run with
 # LC_ALL=C, -v words='<the skip scan's marker words, an ERE alternation>',
-# and the crate's .rs files as arguments. It prints, tab-separated:
+# -v pre2024=1 when the crate's doctested library states no edition 2024 or
+# later (below), and the crate's .rs files as arguments. It prints,
+# tab-separated:
 #   test <file> <line>            each code block rustdoc lists as a doctest
 #                                 it runs or compiles, by the line of its
 #                                 opening fence (of its first line, for an
@@ -25,11 +27,30 @@
 # and without it, and either reading's finding counts. A doc attribute's
 # one-line string literal is doc text (\n, \t, \\, \" and \' decoded), and so
 # is a concat! on its line whose arguments are only such literals and macro
-# metavariables, each metavariable read as the word it is written as
-# ($name), so that only a literal can open a code block. Any other value
-# (include_str!, a concat! with anything else in it, a lone $variable, a
-# literal over lines or with another escape), or a second doc attribute on
-# its line, is `unread`.
+# metavariables ($name). Any other value (include_str!, a concat! with
+# anything else in it, a lone $variable, a literal over lines or with
+# another escape), or a second doc attribute on its line, is `unread`. What
+# a metavariable expands to is the macro caller's, which this reader does
+# not see, and it may open, close or fill a code block anywhere in the doc
+# text, one that this reader's Markdown reading places elsewhere included:
+# it does not track HTML blocks, so a `<!--` that hides a fence from rustdoc
+# leaves the two readings out of phase. Where rustdoc reports a doctest of
+# macro-made doc text depends on the edition of the crate that defines the
+# macro (visit_testable, https://github.com/rust-lang/rust/blob/f5cedb83a788ea9581097abc36a2a8503a7f541c/src/librustdoc/doctest/rust.rs):
+# before 2024, at the macro's call site, in whatever file invokes it, which
+# this reader does not follow; from 2024 on, where the item's first and last
+# doc fragments are written, which is the macro's own file unless those
+# fragments come from its caller. So a metavariable is read as the word it
+# is written as only in prose of a file where this reader finds no doctest
+# at all, in a crate whose doctested library states edition 2024 or later:
+# a doctest its expansion makes is then at a line where this reader found
+# none, which rust-test.sh, matching the doctests Bazel ran to this reader's
+# by file and line, fails, unless rustdoc places it at the line of one this
+# reader found (rust-test.sh states that limit). Anywhere else it is
+# `unread`: in a code block of any kind, on its opening fence, anywhere in a
+# file where this reader finds a doctest, and anywhere in a crate whose
+# library states an older edition or none (the toolchain's default then
+# decides).
 # In the doc text, a fenced block (``` or ~~~, after any indent, `>` or list
 # marker) is a doctest unless its info string names only plain lowercase
 # words none of which is a Rust one (text, sh, toml: not Rust to rustdoc),
@@ -90,6 +111,7 @@ function lead(s,    i, c, k) {
 # forms(file, line, s): one code line of a doctest rustdoc runs.
 function forms(file, line, s,    t, w) {
 	t = s
+	gsub(/\034/, "", t)
 	sub(/^[ \t]+/, "", t)
 	t = substr(t, 1, 120)
 	w = " " s " "
@@ -97,12 +119,13 @@ function forms(file, line, s,    t, w) {
 	if (w ~ ("[^A-Za-z0-9_](" words ")[^A-Za-z0-9_]")) out("skip", file, line, t)
 }
 
-# out(...): one finding, once.
+# out(...): one finding, once; a `test` also marks its file as one with a
+# doctest (filedone()).
 function out(what, file, line, t,    key) {
 	key = what SUBSEP file SUBSEP line
 	if (key in said) return
 	said[key] = 1
-	if (what == "test") printf "test\t%s\t%d\n", file, line
+	if (what == "test") { hasdoctest[file] = 1; printf "test\t%s\t%d\n", file, line }
 	else printf "%s\t%s\t%d\t%s\n", what, file, line, t
 }
 
@@ -116,7 +139,8 @@ function hold(s, k, star) {
 	doc[ndoc] = s; docstar[ndoc] = star; docline[ndoc] = FNR; docfile[ndoc] = FILENAME
 }
 
-# flush(): read the doc text held, as written and with block lines' stars off.
+# flush(): read the doc text held, as written and with block lines' stars
+# off. A metavariable either reading finds in prose waits for filedone().
 function flush(    i) {
 	if (ndoc == 0) { dockind = ""; return }
 	for (i = 1; i <= ndoc; i++) text[i] = doc[i]
@@ -127,6 +151,13 @@ function flush(    i) {
 	}
 	readtext(0)
 	ndoc = 0; dockind = ""
+}
+
+# filedone(): the reading of a file is done (its last text flushed): each
+# metavariable found in its prose is unread when the file has a doctest.
+function filedone(    j) {
+	for (j = 1; j <= nprose; j++) if (prosefile[j] in hasdoctest) mvunread(prosefile[j], proseline[j])
+	nprose = 0
 }
 
 # quotes(r): the number of `>` block quote markers before r's text.
@@ -181,6 +212,7 @@ function readtext(first,    i, r, t, k, base, infence, fch, flen, run, info, kd,
 		if (infence) {
 			if ((kd == "run" || kd == "build") ? closes(r, base, oq, fch, run) : (substr(t, 1, flen) == run && t ~ ("^" (fch == "`" ? "`" : "~") "+[ \t]*$"))) { infence = 0; prevopen = 1; continue }
 			if (kd == "run") forms(docfile[i], docline[i], r)
+			metavar(i)
 			continue
 		}
 		if (t ~ /^(```|~~~)/) {
@@ -193,6 +225,7 @@ function readtext(first,    i, r, t, k, base, infence, fch, flen, run, info, kd,
 				infence = 1; code = 0; open = i; oq = quotes(r)
 				kd = kind(info)
 				if (kd == "run" || kd == "build") out("test", docfile[i], docline[i])
+				metavar(i)
 				continue
 			}
 		}
@@ -202,7 +235,12 @@ function readtext(first,    i, r, t, k, base, infence, fch, flen, run, info, kd,
 			if (!code) out("test", docfile[i], docline[i])
 			code = 1
 			forms(docfile[i], docline[i], r)
+			metavar(i)
 			continue
+		}
+		if (index(r, "\034")) {
+			if (pre2024) mvunread(docfile[i], docline[i])
+			else { nprose++; prosefile[nprose] = docfile[i]; proseline[nprose] = docline[i] }
 		}
 		if (!blank) code = 0
 		# Indented code starts after a blank line or a heading, never inside
@@ -210,6 +248,19 @@ function readtext(first,    i, r, t, k, base, infence, fch, flen, run, info, kd,
 		prevopen = blank || t ~ /^#/
 	}
 	if (infence && (kd == "run" || kd == "build") && first) out("unread", docfile[open], docline[open], "a doctest still open where the doc text the reader joined ends, so it may have split an item's doc text")
+}
+
+# metavar(i): text[i], in a code block of any kind or on its opening fence,
+# holds a macro metavariable, which concatenated() marks with \034: it is
+# unread there in any file. One in prose waits for filedone(), except in a
+# crate older than 2024 (pre2024), where it is unread at once.
+function metavar(i) {
+	if (index(text[i], "\034")) mvunread(docfile[i], docline[i])
+}
+
+function mvunread(file, line) {
+	if (pre2024) out("unread", file, line, "a macro metavariable in a crate whose doctested library states no edition 2024 or later: rustdoc then reports a doctest of macro-made doc text at the macro's call site, which this reader does not follow")
+	else out("unread", file, line, "a macro metavariable in a code block, or in a file where this reader finds a doctest: this reader does not see what it expands to, which may open, close or fill a doctest")
 }
 
 # literal(s): the decoded text of the string literal at the start of s (its
@@ -238,9 +289,12 @@ function literal(s,    i, c, v, n) {
 
 # concatenated(s): the text of the concat!(...) at the start of s, or the
 # empty string with bad set unless its arguments are only string literals
-# literal() decodes and macro metavariables ($name), ending on this line. A
-# metavariable is the word it is written as: what it expands to is the macro
-# caller's, and only a literal here can open a code block.
+# literal() decodes and macro metavariables ($name), ending on this line.
+# A metavariable is its word, marked with \034 for readtext(): the word
+# stands as the reader's guess at text that only the macro's caller gives,
+# a guess filedone() keeps only in prose of a file with no doctest, in a
+# crate of edition 2024 or later. A \034 the source itself holds reads as a
+# metavariable too, which can only fail the job.
 function concatenated(s,    v, t) {
 	bad = 1
 	if (!match(s, /^concat![ \t]*\([ \t]*/)) return ""
@@ -253,7 +307,7 @@ function concatenated(s,    v, t) {
 			v = v t
 			s = substr(s, litend + 1)
 		} else if (match(s, /^\$[A-Za-z_][A-Za-z0-9_]*/)) {
-			v = v substr(s, 1, RLENGTH)
+			v = v "\034" substr(s, 1, RLENGTH)
 			s = substr(s, RLENGTH + 1)
 		} else { bad = 1; return "" }
 		match(s, /^[ \t]*,?[ \t]*/)
@@ -291,7 +345,7 @@ function attrend() {
 	inattr = 0; attrdoc = 0
 }
 
-FNR == 1 { attrend(); flush(); inblock = 0; plain = 0; pendattr = 0 }
+FNR == 1 { attrend(); flush(); filedone(); inblock = 0; plain = 0; pendattr = 0 }
 
 # Inside a /** or /*! comment (depth counts nested /* */).
 inblock {
@@ -429,4 +483,4 @@ $0 ~ /#[ \t]*!?[ \t]*\[/ && (" " $0 " ") ~ /[^A-Za-z0-9_]doc[^A-Za-z0-9_]/ {
 
 { flush() }
 
-END { attrend(); flush() }
+END { attrend(); flush(); filedone() }
