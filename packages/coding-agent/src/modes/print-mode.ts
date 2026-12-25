@@ -31,6 +31,7 @@ import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/pa
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {
+	disposalFailures,
 	formatPersistenceDurabilityFailure,
 	formatPersistenceFailure,
 	formatPersistenceNotice,
@@ -708,10 +709,13 @@ async function runPrintModeCore(
 	try {
 		await session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
 	} catch (error) {
-		if (error instanceof SessionExclusiveStopError) durabilityFailure = true;
+		// A disposal that also could not finish a transition's writes rejects with both failures in one error, so
+		// the question each check asks is asked of what that rejection holds (see `disposalFailures`).
+		const failures = disposalFailures(error);
+		if (failures.some(failure => failure instanceof SessionExclusiveStopError)) durabilityFailure = true;
 		else {
 			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || error !== latched) throw error;
+			if (!latched || !failures.includes(latched)) throw error;
 			durabilityFailure = true;
 			// The store is still failing at teardown, so this is the moment the
 			// transcript stops being retryable and becomes lost.

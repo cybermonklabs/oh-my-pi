@@ -19,6 +19,7 @@ import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerRpcPersistenceSurface } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { disposalFailures } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -45,6 +46,8 @@ import {
 	outcomeOf,
 	writeJournal,
 } from "../helpers/transition-journals";
+
+import { LeaseProcess } from "./sql-session-lease-fixture";
 
 /** The cooldown B's journal records: the shared registry holds it only once a switch into B committed. */
 const B_COOLDOWN = "anthropic/claude-sonnet-4-5@teardown-probe";
@@ -1564,5 +1567,1485 @@ describe("a transition tears nothing of the outgoing session down before its com
 			sibling: 1,
 			live: true,
 		});
+	});
+
+	/** What runs while the reply's capture is pending; whether the session ends on A; whether its list keeps the reply. */
+	const pendingCaptureCases = [
+		["no transition runs", "none", true, false],
+		["a reload of its own journal commits", "reload", true, false],
+		["a switch to B rolls back", "switch rolled back", true, false],
+		["a branch rolls back after the capture ends while it holds the copy", "branch rolled back", true, false],
+		["a switch to B commits", "switch", false, false],
+		["/new commits", "/new", false, false],
+		["/delete commits", "/delete", false, false],
+		["a branch at A's later turn commits", "branch", false, false],
+		["a fork at A's first turn commits", "fork", false, false],
+		["a whole-session fork commits", "whole fork", false, true],
+	] as const;
+
+	/** A reply whose journal write waits for its request capture, with one tool call; `release` ends the capture. */
+	function pendingReply(session: AgentSession, text: string, callId: string) {
+		const model = session.model;
+		if (!model) throw new Error("Expected the session's model");
+		const entered = Promise.withResolvers<void>();
+		const go = Promise.withResolvers<ProviderRequestCapture>();
+		class HeldCapture extends ProviderRequestCaptureTurn {
+			override finish(): Promise<ProviderRequestCapture> {
+				entered.resolve();
+				return go.promise;
+			}
+		}
+		const reply = { ...createAssistantMessage(text), api: model.api, provider: model.provider, model: model.id };
+		reply.content.push({ type: "toolCall", id: callId, name: "read", arguments: { path: "fixture" } });
+		reply.stopReason = "toolUse";
+		pendingRequestCaptures.set(reply, new HeldCapture(session.sessionManager, ""));
+		return {
+			reply,
+			entered: entered.promise,
+			release: () => go.resolve({ status: "UNCAPTURED", reason: "the test ended the capture" }),
+		};
+	}
+
+	/** The agent's result of the call `callId`, saying `text`, as an event. */
+	function resultOf(session: AgentSession, callId: string, text: string) {
+		session.agent.emitExternalEvent({
+			type: "message_end",
+			message: {
+				role: "toolResult",
+				toolCallId: callId,
+				toolName: "read",
+				content: [{ type: "text", text }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+		});
+	}
+
+	it.each(pendingCaptureCases)(
+		"a reply whose request capture is still pending when %s lands in the journal of its run once, with its tool result",
+		async (_case, transition, staysOnA, carried) => {
+			using tempDir = TempDir.createSync("@omp-teardown-pending-capture-");
+			const REPLY = "MARK_REPLY_WITH_PENDING_CAPTURE";
+			const RESULT = "MARK_RESULT_OF_THE_PENDING_REPLY";
+			const { a, b, session } = await runA(tempDir);
+			const callId = "call_of_the_pending_reply";
+			const pending = pendingReply(session, REPLY, callId);
+			session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+			resultOf(session, callId, RESULT);
+			await pending.entered;
+			const reported: string[] = [];
+			const unsubscribe = session.sessionManager.onPersistenceError(error => reported.push(error.message));
+			if (transition === "switch rolled back") {
+				spyOn(SessionAdvisors.prototype, "restoreCost").mockImplementationOnce(() => {
+					throw new Error("injected failure in the publish step");
+				});
+			}
+			if (transition === "branch rolled back") {
+				// The capture ends while the manager holds the copy, before the branch decides: the reply is parked
+				// for the decision, and the rollback keeps it in A through the session's own manager.
+				spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(async () => {
+					pending.release();
+					await session.settleInFlightMessagePersistence();
+					throw new Error("injected failure before the commit");
+				});
+			}
+			let outcome = "none";
+			try {
+				if (transition === "reload") outcome = await outcomeOf(session.switchSession(a));
+				if (transition === "switch" || transition === "switch rolled back") {
+					outcome = await outcomeOf(session.switchSession(b));
+				}
+				if (transition === "/new") outcome = await outcomeOf(session.newSession());
+				if (transition === "/delete") outcome = await outcomeOf(session.newSession({ drop: true }));
+				if (transition === "branch" || transition === "branch rolled back") {
+					outcome = await outcomeOf(session.branch(entryOf(session, A_LATER)));
+				}
+				if (transition === "fork") outcome = await outcomeOf(session.fork(entryOf(session, A_ROOT)));
+				if (transition === "whole fork") outcome = await outcomeOf(session.fork());
+			} finally {
+				pending.release();
+			}
+			try {
+				await session.settleInFlightMessagePersistence();
+				await session.sessionManager.flush();
+				const current = session.sessionManager.getSessionFile();
+				expect({
+					outcome: outcome.startsWith("failed:") ? "failed" : outcome === "none" ? "none" : "ran",
+					onA: current === a,
+					a: { reply: await writesIn(a, REPLY), result: await writesIn(a, RESULT) },
+					// Read back from disk: what reopening the session's journal finds.
+					current:
+						current === a
+							? "A"
+							: { reply: await writesIn(current, REPLY), result: await writesIn(current, RESULT) },
+					// On A, the session's own manager wrote them: a later write of its own keeps them.
+					inManager:
+						current === a &&
+						session.sessionManager.getEntries().filter(entry => JSON.stringify(entry).includes(REPLY)).length,
+					b: await writesIn(b, REPLY),
+					live: JSON.stringify(session.state.messages).includes(REPLY),
+					reported,
+				}).toEqual({
+					outcome: transition === "none" ? "none" : transition.endsWith("rolled back") ? "failed" : "ran",
+					onA: staysOnA,
+					// /delete dropped A: nothing to write to, and nothing reported.
+					a: transition === "/delete" ? { reply: 0, result: 0 } : { reply: 1, result: 1 },
+					// A whole-session fork goes on in the copy with the reply in its list: its journal takes it too.
+					current: staysOnA ? "A" : carried ? { reply: 1, result: 1 } : { reply: 0, result: 0 },
+					inManager: staysOnA ? 1 : false,
+					b: 0,
+					// The session a switch, /new or a branch moved to does not take the reply into its list.
+					live: staysOnA || carried,
+					reported: [],
+				});
+			} finally {
+				unsubscribe();
+			}
+		},
+	);
+
+	it.each([
+		["arrives once the session is on B", "late"],
+		["arrives while the next switch, to C, runs", "late during the next switch"],
+		["shares its call id with B's newer reply (F8)", "reused call id"],
+		["shares its call id after B's next run started", "next run"],
+		["reuses the id after A's result has already been written", "answered"],
+	] as const)(
+		"a result of a reply left in A goes to the journal of the reply it answers when it %s",
+		async (_case, scenario) => {
+			using tempDir = TempDir.createSync("@omp-teardown-left-reply-result-");
+			const REPLY = "MARK_LEFT_REPLY";
+			const RESULT = "MARK_RESULT_BY_CALL_ID";
+			const { a, b, session } = await runA(tempDir);
+			const callId = "ollama:0:read";
+			const pending = pendingReply(session, REPLY, callId);
+			session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+			await pending.entered;
+			try {
+				expect(await outcomeOf(session.switchSession(b))).toBe("ran: true");
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			expect(await writesIn(a, REPLY)).toBe(1);
+			const c = await writeJournal(tempDir.join("c"), tempDir.path(), ["third journal"]);
+			if (scenario === "late") resultOf(session, callId, RESULT);
+			if (scenario === "late during the next switch") {
+				session.setSessionSwitchReconciler(async () => resultOf(session, callId, RESULT));
+				expect(await outcomeOf(session.switchSession(c))).toBe("ran: true");
+			}
+			if (scenario === "reused call id") {
+				// A provider that names calls by position (Ollama) gives B's reply the same id.
+				const model = session.model;
+				if (!model) throw new Error("Expected the session's model");
+				const fresh = {
+					...createAssistantMessage("MARK_B_REPLY"),
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+				};
+				fresh.content.push({ type: "toolCall", id: callId, name: "read", arguments: { path: "other" } });
+				fresh.stopReason = "toolUse";
+				session.agent.emitExternalEvent({ type: "message_end", message: fresh });
+				resultOf(session, callId, RESULT);
+			}
+			if (scenario === "next run") {
+				session.agent.emitExternalEvent({ type: "agent_start" });
+				resultOf(session, callId, RESULT);
+			}
+			if (scenario === "answered") {
+				resultOf(session, callId, "MARK_ANSWER_ALREADY_WRITTEN_TO_A");
+				await session.settleInFlightMessagePersistence();
+				expect(await writesIn(a, "MARK_ANSWER_ALREADY_WRITTEN_TO_A")).toBe(1);
+				resultOf(session, callId, RESULT);
+			}
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			const ownResult = scenario === "late" || scenario === "late during the next switch";
+			expect({
+				a: await writesIn(a, RESULT),
+				b: await writesIn(b, RESULT),
+				c: await writesIn(c, RESULT),
+				live: JSON.stringify(session.state.messages).includes(RESULT),
+			}).toEqual({ a: ownResult ? 1 : 0, b: ownResult ? 0 : 1, c: 0, live: !ownResult });
+		},
+	);
+
+	it.each([
+		["a branch's session_branch hook", "branch"],
+		["a switch's session_switch hook", "switch"],
+	] as const)(
+		"%s that waits for the session's writes while the reply's capture ends finishes, and the reply lands in A",
+		async (_case, transition) => {
+			using tempDir = TempDir.createSync("@omp-teardown-hook-settles-writes-");
+			const REPLY = "MARK_REPLY_SETTLED_BY_A_HOOK";
+			const live: { session?: AgentSession; release?: () => void } = {};
+			let settled: string | undefined;
+			const settleInHook = async () => {
+				const session = live.session;
+				if (!session || !live.release) return;
+				live.session = undefined;
+				live.release();
+				const bound = Promise.withResolvers<string>();
+				const timer = setTimeout(() => bound.resolve("timed out"), 3_000);
+				try {
+					settled = await Promise.race([outcomeOf(session.settleInFlightMessagePersistence()), bound.promise]);
+				} finally {
+					clearTimeout(timer);
+				}
+			};
+			const hook: ExtensionFactory = pi => {
+				if (transition === "branch") pi.on("session_branch", settleInHook);
+				else pi.on("session_switch", settleInHook);
+			};
+			const { a, b, session } = await runA(tempDir, { extensions: [hook] });
+			const pending = pendingReply(session, REPLY, "call_settled_by_a_hook");
+			session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+			await pending.entered;
+			Object.assign(live, { session, release: pending.release });
+			try {
+				const outcome = await outcomeOf(
+					transition === "branch"
+						? session.branch(entryOf(session, A_LATER)).then(result => !result.cancelled)
+						: session.switchSession(b),
+				);
+				await session.settleInFlightMessagePersistence();
+				await session.sessionManager.flush();
+				const current = session.sessionManager.getSessionFile();
+				expect({ outcome, settled, a: await writesIn(a, REPLY), current: await writesIn(current, REPLY) }).toEqual({
+					outcome: "ran: true",
+					settled: "ran: undefined",
+					a: 1,
+					current: 0,
+				});
+			} finally {
+				pending.release();
+			}
+		},
+	);
+
+	it("an event the switch's pause kept behind a pending reply lands in A once a switch to B commits", async () => {
+		using tempDir = TempDir.createSync("@omp-teardown-drained-behind-reply-");
+		const KEPT = "MARK_KEPT_BEHIND_A_PENDING_REPLY";
+		const { a, b, session } = await runA(tempDir);
+		const pending = pendingReply(session, "MARK_PENDING_REPLY", "call_before_the_switch");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		// The switch's abort makes the agent emit one more event: the pause keeps it, and its drain queues it behind
+		// the reply, for A.
+		const abort = session.agent.abort.bind(session.agent);
+		spyOn(session.agent, "abort").mockImplementationOnce(reason => {
+			abort(reason);
+			emitted(session, KEPT);
+		});
+		try {
+			expect(await outcomeOf(session.switchSession(b))).toBe("ran: true");
+		} finally {
+			pending.release();
+		}
+		await session.settleInFlightMessagePersistence();
+		await session.sessionManager.flush();
+		expect({ a: await writesIn(a, KEPT), b: await writesIn(b, KEPT) }).toEqual({ a: 1, b: 0 });
+	});
+
+	it.each(["switch", "branch"] as const)(
+		"a completed message queued before a committed %s is written once to the journal of its run",
+		async transition => {
+			using tempDir = TempDir.createSync("@omp-teardown-queued-before-transition-");
+			const QUEUED = "MARK_QUEUED_BEFORE_TRANSITION";
+			const { a, b, session } = await runA(tempDir);
+			const pending = pendingReply(session, "MARK_PENDING_BEFORE_TRANSITION", "call_before_transition");
+			session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+			await pending.entered;
+			emitted(session, QUEUED);
+			try {
+				const outcome = await outcomeOf(
+					transition === "switch"
+						? session.switchSession(b)
+						: session.branch(entryOf(session, A_LATER)).then(result => !result.cancelled),
+				);
+				expect(outcome).toBe("ran: true");
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			const current = session.sessionManager.getSessionFile();
+			expect({ a: await writesIn(a, QUEUED), current: await writesIn(current, QUEUED) }).toEqual({
+				a: 1,
+				current: 0,
+			});
+		},
+	);
+
+	it("a capture's own reply is written to the sibling journal the store moved its run to", async () => {
+		using tempDir = TempDir.createSync("@omp-teardown-capture-move-off-");
+		const REPLY = "MARK_CAPTURE_ACROSS_STORE_MOVE";
+		const { a, session } = await runA(tempDir);
+		const pending = pendingReply(session, REPLY, "call_before_store_move");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		let sibling: string | undefined;
+		try {
+			await Bun.write(
+				a,
+				`${JSON.stringify({ type: "session", version: 3, id: crypto.randomUUID(), timestamp: new Date().toISOString(), cwd: tempDir.path() })}\n`,
+			);
+			session.sessionManager.appendMessage({
+				role: "user",
+				content: "claims the replaced journal",
+				timestamp: Date.now(),
+			});
+			await session.sessionManager.flush();
+			sibling = session.sessionManager.getSessionFile();
+			expect(sibling).toBeDefined();
+			expect(sibling).not.toBe(a);
+		} finally {
+			pending.release();
+		}
+		await session.settleInFlightMessagePersistence();
+		await session.sessionManager.flush();
+		expect({ a: await writesIn(a, REPLY), sibling: await writesIn(sibling, REPLY) }).toEqual({ a: 0, sibling: 1 });
+	});
+
+	it("reports one LeftTranscriptWriteError when the journal left by a pending reply refuses to open", async () => {
+		using tempDir = TempDir.createSync("@omp-teardown-capture-write-refused-");
+		const REPLY = "MARK_REFUSED_PENDING_REPLY";
+		const { a, b, session } = await runA(tempDir);
+		const pending = pendingReply(session, REPLY, "call_refused");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const reported: Error[] = [];
+		const unsubscribe = session.sessionManager.onPersistenceError(error => reported.push(error));
+		try {
+			try {
+				expect(await outcomeOf(session.switchSession(b))).toBe("ran: true");
+				const open = SessionManager.open.bind(SessionManager);
+				spyOn(SessionManager, "open").mockImplementation(async (file, ...options) => {
+					if (file === a) throw new Error("injected: the outgoing journal refuses to open");
+					return open(file, ...options);
+				});
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			expect(reported.map(error => error instanceof LeftTranscriptWriteError && error.message.includes(a))).toEqual([
+				true,
+			]);
+			expect({ a: await writesIn(a, REPLY), b: await writesIn(b, REPLY) }).toEqual({ a: 0, b: 0 });
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it.each([
+		["another journal", false],
+		["the original journal", true],
+	] as const)(
+		"a whole-session fork preserves the pending reply and its result after switching to %s",
+		async (_case, returnToA) => {
+			using tempDir = TempDir.createSync("@omp-teardown-fork-then-switch-");
+			const REPLY = "MARK_REPLY_CARRIED_BY_FORK";
+			const RESULT = "MARK_RESULT_CARRIED_BY_FORK";
+			const { a, b, session } = await runA(tempDir);
+			const callId = "call_carried_by_fork";
+			const pending = pendingReply(session, REPLY, callId);
+			session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+			resultOf(session, callId, RESULT);
+			await pending.entered;
+			let copy: string | undefined;
+			try {
+				expect(await session.fork()).toBe(true);
+				copy = session.sessionManager.getSessionFile();
+				expect(copy).toBeDefined();
+				expect(copy).not.toBe(a);
+				const target = returnToA ? a : b;
+				expect(await session.switchSession(target)).toBe(true);
+				expect(session.sessionManager.getSessionFile()).toBe(target);
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			expect({
+				a: [await writesIn(a, REPLY), await writesIn(a, RESULT)],
+				fork: [await writesIn(copy, REPLY), await writesIn(copy, RESULT)],
+				b: [await writesIn(b, REPLY), await writesIn(b, RESULT)],
+			}).toEqual({ a: [1, 1], fork: [1, 1], b: [0, 0] });
+		},
+	);
+
+	async function replaceJournalInChild(a: string, cwd: string): Promise<void> {
+		const foreign = {
+			type: "session",
+			version: 3,
+			id: crypto.randomUUID(),
+			timestamp: new Date().toISOString(),
+			cwd,
+		};
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"--eval",
+				"await Bun.write(process.argv[1], process.argv[2] + '\\n')",
+				a,
+				JSON.stringify(foreign),
+			],
+			{
+				stderr: "inherit",
+				signal: AbortSignal.timeout(10_000),
+			},
+		);
+		expect(await child.exited).toBe(0);
+	}
+
+	it.each([
+		["without a queued B write", false],
+		["with a queued B write", true],
+	] as const)("a returned-to journal follows its own move-off %s", async (_case, queued) => {
+		using tempDir = TempDir.createSync("@omp-pending-return-to-origin-");
+		const { a, b, session } = await runA(tempDir);
+		const marker = "MARK_RETURNED_TO_ORIGIN";
+		const pending = pendingReply(session, marker, "call_after_return");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		let sibling: string | undefined;
+		const errors: Error[] = [];
+		const unsubscribe = session.sessionManager.onPersistenceError(error => errors.push(error));
+		try {
+			try {
+				expect(await session.switchSession(b)).toBe(true);
+				if (queued) emitted(session, "MARK_B_WRITE_WHILE_A_IS_PENDING");
+				expect(await session.switchSession(a)).toBe(true);
+				await replaceJournalInChild(a, tempDir.path());
+				session.sessionManager.appendMessage({
+					role: "user",
+					content: "forces the live writer to check the path",
+					timestamp: Date.now(),
+				});
+				await session.sessionManager.flush();
+				sibling = session.sessionManager.getSessionFile();
+				expect(sibling).toBeDefined();
+				expect(sibling).not.toBe(a);
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			expect({
+				foreign: await writesIn(a, marker),
+				sibling: await writesIn(sibling, marker),
+				b: await writesIn(b, marker),
+				errors,
+			}).toEqual({ foreign: 0, sibling: 1, b: 0, errors: [] });
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it("refuses a deferred reply when another process replaced its journal and no writer followed it", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-foreign-journal-");
+		const { a, b, session } = await runA(tempDir);
+		const marker = "MARK_REPLY_REFUSED_BY_FOREIGN_HEADER";
+		const pending = pendingReply(session, marker, "call_before_foreign_header");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const errors: Error[] = [];
+		const unsubscribe = session.sessionManager.onPersistenceError(error => errors.push(error));
+		try {
+			try {
+				expect(await session.switchSession(b)).toBe(true);
+				await replaceJournalInChild(a, tempDir.path());
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			expect({
+				a: await writesIn(a, marker),
+				b: await writesIn(b, marker),
+				errors: errors.map(error => error instanceof LeftTranscriptWriteError && error.sessionFile === a),
+			}).toEqual({ a: 0, b: 0, errors: [true] });
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it("a late result of a reply whose own write was refused is not written again, and is reported once", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-refused-late-result-");
+		const { a, b, session } = await runA(tempDir);
+		const REPLY = "MARK_REFUSED_REPLY";
+		const RESULT = "MARK_RESULT_OF_THE_REFUSED_REPLY";
+		const callId = "call_of_the_refused_reply";
+		const pending = pendingReply(session, REPLY, callId);
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const errors: Error[] = [];
+		const unsubscribe = session.sessionManager.onPersistenceError(error => errors.push(error));
+		try {
+			try {
+				expect(await session.switchSession(b)).toBe(true);
+				await replaceJournalInChild(a, tempDir.path());
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			// The reply's own write was refused, so its owner holds no journal that took it. Its result arrives
+			// after that: it follows the reply, which means it is written nowhere either, and the refusal the
+			// user and the agent are shown stays the one the reply already made.
+			resultOf(session, callId, RESULT);
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			expect({
+				a: [await writesIn(a, REPLY), await writesIn(a, RESULT)],
+				b: [await writesIn(b, REPLY), await writesIn(b, RESULT)],
+				refusals: errors.map(error => error instanceof LeftTranscriptWriteError && error.sessionFile === a),
+			}).toEqual({ a: [0, 0], b: [0, 0], refusals: [true] });
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it.each([
+		["without a competing lease", false],
+		["while another process holds the lease", true],
+	] as const)("a parked reply and late result share one journal %s", async (_case, contested) => {
+		using tempDir = TempDir.createSync("@omp-pending-contested-");
+		const staged = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const hook: ExtensionFactory = pi =>
+			pi.on("session_switch", async () => {
+				staged.resolve();
+				await proceed.promise;
+			});
+		const { a, b, session } = await runA(tempDir, { extensions: [hook] });
+		const aId = session.sessionManager.getSessionId();
+		const reply = "MARK_CONTESTED_PENDING_REPLY";
+		const result = "MARK_CONTESTED_LATE_RESULT";
+		const pending = pendingReply(session, reply, "call_on_contested_journal");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const switching = outcomeOf(session.switchSession(b));
+		await using holder = contested
+			? await LeaseProcess.start({ dsn: "", table: "", leaseTable: "", storage: "file" }, tempDir.join("holder"))
+			: undefined;
+		try {
+			await staged.promise;
+			pending.release();
+			await session.settleInFlightMessagePersistence();
+			expect(await writesIn(a, reply)).toBe(0);
+			if (holder)
+				expect((await holder.run({ op: "hold", file: a, sessionDir: path.dirname(a) })).sessionId).toBe(aId);
+			proceed.resolve();
+			expect(await switching).toBe("ran: true");
+			await session.settleInFlightMessagePersistence();
+			resultOf(session, "call_on_contested_journal", result);
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			const files = (await fs.promises.readdir(path.dirname(a))).filter(file => file.endsWith(".jsonl"));
+			const pairs = await Promise.all(
+				files.map(async file => {
+					const full = path.join(path.dirname(a), file);
+					return [await writesIn(full, reply), await writesIn(full, result)];
+				}),
+			);
+			expect({
+				matches: pairs.filter(pair => pair.some(Boolean)).sort(),
+				a: [await writesIn(a, reply), await writesIn(a, result)],
+				b: [await writesIn(b, reply), await writesIn(b, result)],
+			}).toEqual({ matches: [[1, 1]], a: contested ? [0, 0] : [1, 1], b: [0, 0] });
+		} finally {
+			pending.release();
+			proceed.resolve();
+			await switching;
+		}
+	});
+
+	it.each([
+		["on commit", false],
+		["on disposal before commit", true],
+	] as const)("a parked reply precedes its paused result %s", async (_case, disposed) => {
+		using tempDir = TempDir.createSync("@omp-pending-reply-disposal-order-");
+		const staged = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const hook: ExtensionFactory = pi =>
+			pi.on("session_switch", async () => {
+				staged.resolve();
+				await proceed.promise;
+			});
+		const { a, b, session } = await runA(tempDir, { extensions: [hook] });
+		const pending = pendingReply(session, "MARK_DISPOSE_TOOL_CALL", "call_before_dispose");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const switching = outcomeOf(session.switchSession(b));
+		try {
+			await staged.promise;
+			pending.release();
+			await session.settleInFlightMessagePersistence();
+			resultOf(session, "call_before_dispose", "MARK_DISPOSE_TOOL_RESULT");
+			if (disposed) {
+				await session.dispose({ drainTimeoutMs: 50 });
+				openSessions.splice(openSessions.indexOf(session), 1);
+			}
+			proceed.resolve();
+			const outcome = await switching;
+			if (disposed) expect(outcome).toMatch(/^failed: The session was disposed/);
+			else expect(outcome).toBe("ran: true");
+			await session.settleInFlightMessagePersistence();
+			const markers = /MARK_DISPOSE_TOOL_(?:CALL|RESULT)/g;
+			expect({ a: (await Bun.file(a).text()).match(markers), b: (await Bun.file(b).text()).match(markers) }).toEqual(
+				{ a: ["MARK_DISPOSE_TOOL_CALL", "MARK_DISPOSE_TOOL_RESULT"], b: null },
+			);
+		} finally {
+			pending.release();
+			proceed.resolve();
+			await switching;
+		}
+	});
+
+	it.each([
+		["without navigation", false],
+		["after navigation", true],
+	] as const)("a capture kept through /tree writes on its old branch %s", async (_case, navigate) => {
+		using tempDir = TempDir.createSync("@omp-pending-reply-tree-");
+		const { session } = await runA(tempDir);
+		const { sessionManager: manager } = session;
+		const oldLeaf = manager.getLeafId();
+		const marker = "MARK_REPLY_ON_LEFT_TREE_BRANCH";
+		const pending = pendingReply(session, marker, "call_on_left_tree_branch");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		let selected = oldLeaf;
+		try {
+			if (navigate) {
+				expect(
+					(await session.navigateTree(entryOf(session, A_ROOT), { requireIdle: true, origin: "outside" }))
+						.cancelled,
+				).toBe(false);
+				selected = manager.getLeafId();
+				expect(selected).not.toBe(oldLeaf);
+			}
+		} finally {
+			pending.release();
+		}
+		await session.settleInFlightMessagePersistence();
+		const entries = manager
+			.getEntries()
+			.filter(entry => entry.type === "message" && JSON.stringify(entry.message).includes(marker));
+		expect(entries.map(entry => entry.parentId)).toEqual([oldLeaf]);
+		const replyId = entries[0].id;
+		const result = "MARK_RESULT_ON_LEFT_TREE_BRANCH";
+		resultOf(session, "call_on_left_tree_branch", result);
+		await session.settleInFlightMessagePersistence();
+		await manager.flush();
+		const results = manager
+			.getEntries()
+			.filter(entry => entry.type === "message" && JSON.stringify(entry.message).includes(result));
+		expect(results.map(entry => entry.parentId)).toEqual([replyId]);
+		expect(manager.getLeafId()).toBe(navigate ? selected : results[0].id);
+		expect(JSON.stringify(session.messages).includes(marker)).toBe(!navigate);
+		expect(JSON.stringify(session.messages).includes(result)).toBe(!navigate);
+	});
+
+	it.each([
+		["every journal still holds its own", "none"],
+		["the first journal was replaced", "first"],
+		["both journals were replaced", "both"],
+		["both journals were replaced and the writer's own close fails", "close"],
+		["one replaced journal holds two parked replies", "same"],
+		["a parked reply and a paused result for a written reply are refused", "written"],
+		["a parked reply and a paused result for an unwritten reply are refused", "unwritten"],
+		["a parked reply and an unowned checkpoint write are refused", "checkpoint"],
+	] as const)("disposal writes each parked reply to its own journal when %s", async (_case, shape) => {
+		using tempDir = TempDir.createSync("@omp-pending-dispose-shapes-");
+		const staged = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		let holdSecondSwitch = false;
+		const hook: ExtensionFactory = pi =>
+			pi.on("session_switch", async () => {
+				if (!holdSecondSwitch) return;
+				staged.resolve();
+				await resume.promise;
+			});
+		const { a, b, session } = await runA(tempDir, { extensions: [hook] });
+		const c = await writeJournal(tempDir.join("c"), tempDir.path(), ["third journal"]);
+		const firstMark = "MARK_FIRST_PROBE_REPLY";
+		const secondMark = "MARK_SECOND_PROBE_REPLY";
+		const resultMark = "MARK_PAUSED_PROBE_RESULT";
+		const firstCall = "call_dispose_first";
+		const secondCall = "call_dispose_second";
+		const CLOSE = "injected final writer close failure";
+		const first = pendingReply(session, firstMark, firstCall);
+		let second: typeof first | undefined;
+		let switching: Promise<string> | undefined;
+		session.agent.emitExternalEvent({ type: "message_end", message: first.reply });
+		await first.entered;
+		try {
+			const queueSecond = () => {
+				second = pendingReply(session, secondMark, secondCall);
+				session.agent.emitExternalEvent({ type: "message_end", message: second.reply });
+				return second;
+			};
+			// Two parked replies for one journal, rather than one each for two.
+			const sameJournalReply = shape === "same" ? queueSecond() : undefined;
+			expect(await session.switchSession(b)).toBe(true);
+			const pausedResult = shape === "written" || shape === "unwritten";
+			if (pausedResult) {
+				// The reply's own write lands, or is refused, before the pause: its late result is the second
+				// outstanding write, and it belongs to the journal the reply chose either way.
+				if (shape === "unwritten") await replaceJournalInChild(a, tempDir.path());
+				first.release();
+				await session.settleInFlightMessagePersistence();
+				expect(await writesIn(a, firstMark)).toBe(shape === "written" ? 1 : 0);
+			}
+			const otherReply = shape === "checkpoint" ? undefined : (sameJournalReply ?? queueSecond());
+			if (pausedResult) await otherReply?.entered;
+			holdSecondSwitch = true;
+			switching = outcomeOf(session.switchSession(c));
+			await Promise.race([
+				staged.promise,
+				switching.then(outcome => {
+					throw new Error(outcome);
+				}),
+			]);
+			expect(session.sessionManager.getSessionFile()).toBe(c);
+			first.release();
+			otherReply?.release();
+			await session.settleInFlightMessagePersistence();
+			if (pausedResult) resultOf(session, firstCall, resultMark);
+			// A message the pause keeps for the journal the transition started on, owned by no reply.
+			if (shape === "checkpoint") emitted(session, secondMark);
+			expect(await writesIn(a, firstMark)).toBe(shape === "written" ? 1 : 0);
+			expect(await writesIn(shape === "same" ? a : b, secondMark)).toBe(0);
+			if (shape !== "none") await replaceJournalInChild(a, tempDir.path());
+			if (shape === "both" || shape === "close" || pausedResult || shape === "checkpoint") {
+				await replaceJournalInChild(b, tempDir.path());
+			}
+			const closeFailure = new Error(CLOSE);
+			if (shape === "close") {
+				spyOn(session.sessionManager, "close").mockImplementationOnce(async () => {
+					throw closeFailure;
+				});
+			}
+			const failure = await session.dispose({ drainTimeoutMs: 50 }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			openSessions.splice(openSessions.indexOf(session), 1);
+			// Which transcripts refused, in the order their writes were attempted; the same file twice when one
+			// transcript refused two of them.
+			const refusedFiles =
+				shape === "both" || shape === "close" || pausedResult || shape === "checkpoint"
+					? [a, b]
+					: shape === "same"
+						? [a, a]
+						: shape === "first"
+							? [a]
+							: [];
+			const causes = failure instanceof AggregateError ? failure.errors : failure ? [failure] : [];
+			// A close failure is carried ahead of the refusals it must not hide.
+			const refusals = shape === "close" ? causes.slice(1) : causes;
+			const message = failure instanceof Error ? failure.message : "";
+			// Every refusal keeps its own cause, and the one message a reader is shown names every transcript
+			// among them, once each, however many refused and whatever else failed alongside them. The exit paths
+			// ask whether the rejection holds the failure they know, by identity, through `disposalFailures`:
+			// wrapping the close failure must not change that answer, or the process stops exiting cleanly.
+			expect({
+				refusals: refusals.map((error: Error) => [a, b, c].find(file => error.message.includes(file))),
+				mentions: [a, b, c].map(file => message.split(file).length - 1),
+				aggregated: failure instanceof AggregateError,
+				namesClose: message.includes(CLOSE),
+				holdsClose: disposalFailures(failure).includes(closeFailure),
+				a: [await writesIn(a, firstMark), await writesIn(a, secondMark), await writesIn(a, resultMark)],
+				b: [await writesIn(b, firstMark), await writesIn(b, secondMark), await writesIn(b, resultMark)],
+				c: [await writesIn(c, firstMark), await writesIn(c, secondMark), await writesIn(c, resultMark)],
+			}).toEqual({
+				refusals: refusedFiles,
+				mentions: [refusedFiles.includes(a) ? 1 : 0, refusedFiles.includes(b) ? 1 : 0, 0],
+				aggregated: refusedFiles.length > 1,
+				namesClose: shape === "close",
+				holdsClose: shape === "close",
+				a: [shape === "none" ? 1 : 0, 0, 0],
+				b: [0, shape === "none" || shape === "first" ? 1 : 0, 0],
+				c: [0, 0, 0],
+			});
+			if (refusedFiles.length > 1 && shape !== "close") {
+				expect(message).toBe(
+					`${refusedFiles.length} writes a session disposal had to finish were refused, by ${[
+						...new Set(refusedFiles),
+					].join(", ")}`,
+				);
+			}
+		} finally {
+			first.release();
+			second?.release();
+			resume.resolve();
+			await switching;
+		}
+	});
+
+	it("a store that refuses the kept write and the close at once reports that one failure once", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-dispose-one-failure-");
+		const REPLY = "MARK_ONE_FAILURE_REPLY";
+		const RESULT = "MARK_ONE_FAILURE_RESULT";
+		const staged = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const hook: ExtensionFactory = pi =>
+			pi.on("session_switch", async () => {
+				staged.resolve();
+				await proceed.promise;
+			});
+		const { a, b, session } = await runA(tempDir, { extensions: [hook] });
+		const callId = "call_one_failure";
+		const pending = pendingReply(session, REPLY, callId);
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const switching = outcomeOf(session.switchSession(b));
+		try {
+			await staged.promise;
+			resultOf(session, callId, RESULT);
+			// Exactly one write for disposal to finish — the reply and its result, to the journal the run wrote.
+			// Two of them would make the kept-write failure an aggregate, which is a different error object and a
+			// different case from the one this row is for.
+			// A store refusing at teardown fails that write and the writer's own close with the same latched
+			// object: one failure, and the caller that asks what it is must not be handed it twice inside a
+			// wrapper it does not recognise.
+			const latched = new Error("injected latched store failure at teardown");
+			let keptWriteAttempts = 0;
+			let closeAttempts = 0;
+			// By the time the hook runs the manager is already on B, so the write disposal must finish for A goes
+			// through a detached writer. That writer and the live one fail with the same object.
+			const open = SessionManager.open.bind(SessionManager);
+			spyOn(SessionManager, "open").mockImplementation(async (...args: Parameters<typeof SessionManager.open>) => {
+				const writer = await open(...args);
+				if (args[0] !== a) return writer;
+				spyOn(writer, "flush").mockImplementation(async () => {
+					keptWriteAttempts++;
+					throw latched;
+				});
+				return writer;
+			});
+			spyOn(session.sessionManager, "close").mockImplementation(async () => {
+				closeAttempts++;
+				throw latched;
+			});
+			const failure = await session.dispose({ drainTimeoutMs: 50 }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			openSessions.splice(openSessions.indexOf(session), 1);
+			proceed.resolve();
+			// Both halves have to have been attempted, or the row would pass for the wrong reason: a rejection
+			// that only ever held one failure is the same object trivially.
+			expect({
+				keptWriteFailed: keptWriteAttempts > 0,
+				closeFailed: closeAttempts > 0,
+				same: failure === latched,
+				aggregated: failure instanceof AggregateError,
+				repeats: failure instanceof Error ? failure.message.split(latched.message).length - 1 : 0,
+				holds: disposalFailures(failure).includes(latched),
+			}).toEqual({
+				keptWriteFailed: true,
+				closeFailed: true,
+				same: true,
+				aggregated: false,
+				repeats: 1,
+				holds: true,
+			});
+		} finally {
+			pending.release();
+			proceed.resolve();
+			await switching;
+		}
+	});
+
+	it("disposal writes an unsettled reply and its paused tool result to A together, in order", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-dispose-unsettled-");
+		const REPLY = "MARK_UNSETTLED_REPLY";
+		const RESULT = "MARK_UNSETTLED_RESULT";
+		const staged = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const hook: ExtensionFactory = pi =>
+			pi.on("session_switch", async () => {
+				staged.resolve();
+				await proceed.promise;
+			});
+		const { a, b, session } = await runA(tempDir, { extensions: [hook] });
+		const callId = "call_unsettled_at_dispose";
+		const pending = pendingReply(session, REPLY, callId);
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const switching = outcomeOf(session.switchSession(b));
+		const markers = /MARK_UNSETTLED_(?:REPLY|RESULT)/g;
+		try {
+			await staged.promise;
+			// The result arrives while the transition's pause holds it and the capture is still running, which is
+			// the ordinary state: the reply has an owner, and nothing has parked it.
+			resultOf(session, callId, RESULT);
+			await session.dispose({ drainTimeoutMs: 50 });
+			openSessions.splice(openSessions.indexOf(session), 1);
+			proceed.resolve();
+			expect(await switching).toMatch(/^failed: The session was disposed/);
+			const atDispose = (await Bun.file(a).text()).match(markers);
+			// The capture that never ended before disposal ends now: it must not write either of them again.
+			pending.release();
+			await outcomeOf(session.settleInFlightMessagePersistence());
+			expect({
+				atDispose,
+				afterCapture: (await Bun.file(a).text()).match(markers),
+				b: (await Bun.file(b).text()).match(markers),
+			}).toEqual({ atDispose: [REPLY, RESULT], afterCapture: [REPLY, RESULT], b: null });
+		} finally {
+			pending.release();
+			proceed.resolve();
+			await switching;
+		}
+	});
+
+	it.each([
+		["while the reply's capture still runs", false],
+		["once the reply is parked", true],
+	] as const)(
+		"a reply left in A keeps its late result with it when the session is disposed %s",
+		async (_case, parked) => {
+			using tempDir = TempDir.createSync("@omp-pending-left-dispose-");
+			const staged = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			let hold = false;
+			const hook: ExtensionFactory = pi =>
+				pi.on("session_switch", async () => {
+					if (!hold) return;
+					staged.resolve();
+					await proceed.promise;
+				});
+			const { a, b, session } = await runA(tempDir, { extensions: [hook] });
+			const c = await writeJournal(tempDir.join("c"), tempDir.path(), ["third journal"]);
+			const REPLY = "MARK_LEFT_DISPOSE_REPLY";
+			const RESULT = "MARK_LEFT_DISPOSE_RESULT";
+			const pending = pendingReply(session, REPLY, "call_left_dispose");
+			session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+			await pending.entered;
+			let switching: Promise<string> | undefined;
+			const markers = /MARK_LEFT_DISPOSE_(?:REPLY|RESULT)/g;
+			try {
+				expect(await outcomeOf(session.switchSession(b))).toBe("ran: true");
+				// B to C, held: A's reply is in no journal yet, so its result is paused with B's events.
+				hold = true;
+				switching = outcomeOf(session.switchSession(c));
+				await staged.promise;
+				if (parked) {
+					pending.release();
+					await session.settleInFlightMessagePersistence();
+				}
+				expect(await writesIn(a, REPLY)).toBe(0);
+				resultOf(session, "call_left_dispose", RESULT);
+				await session.dispose({ drainTimeoutMs: 50 });
+				openSessions.splice(openSessions.indexOf(session), 1);
+				proceed.resolve();
+				pending.release();
+				await outcomeOf(session.settleInFlightMessagePersistence());
+				expect({
+					a: (await Bun.file(a).text()).match(markers),
+					b: (await Bun.file(b).text()).match(markers),
+					c: (await Bun.file(c).text()).match(markers),
+				}).toEqual({ a: [REPLY, RESULT], b: null, c: null });
+			} finally {
+				pending.release();
+				proceed.resolve();
+				await switching;
+			}
+		},
+	);
+
+	it("a pending reply follows its journal through /move when a later switch commits", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-moved-journal-");
+		const REPLY = "MARK_REPLY_BEFORE_MOVE";
+		const { a, b, session } = await runA(tempDir);
+		const pending = pendingReply(session, REPLY, "call_before_move");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const target = tempDir.join("moved");
+		fs.mkdirSync(target, { recursive: true });
+		const reported: string[] = [];
+		const unsubscribe = session.sessionManager.onPersistenceError(error => reported.push(error.message));
+		try {
+			await session.sessionManager.moveTo(tempDir.path(), target);
+			const moved = session.sessionManager.getSessionFile();
+			expect(moved).not.toBe(a);
+			try {
+				expect(await outcomeOf(session.switchSession(b))).toBe("ran: true");
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			// The journal the reply recorded moved with the session: the deferred write opens the file that
+			// exists, not the path the move left behind, and nothing is reported to the user or the agent.
+			expect({
+				moved: await writesIn(moved, REPLY),
+				a: await writesIn(a, REPLY),
+				b: await writesIn(b, REPLY),
+				reported,
+			}).toEqual({ moved: 1, a: 0, b: 0, reported: [] });
+		} finally {
+			unsubscribe();
+			pending.release();
+		}
+	});
+
+	it("a result of a reply left in A goes to A when a fresh reply takes its call id in the same step", async () => {
+		using tempDir = TempDir.createSync("@omp-teardown-left-result-raced-");
+		const REPLY = "MARK_LEFT_REPLY_RACED";
+		const RESULT = "MARK_RESULT_RACED_BY_CALL_ID";
+		const { a, b, session } = await runA(tempDir);
+		const callId = "ollama:0:read";
+		const pending = pendingReply(session, REPLY, callId);
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		try {
+			expect(await outcomeOf(session.switchSession(b))).toBe("ran: true");
+		} finally {
+			pending.release();
+		}
+		await session.settleInFlightMessagePersistence();
+		expect(await writesIn(a, REPLY)).toBe(1);
+		const model = session.model;
+		if (!model) throw new Error("Expected the session's model");
+		// The result is emitted first and a fresh reply takes its call id before either write runs: the result
+		// belongs to the reply it was bound to as it was emitted, not to whichever reply holds the id by then.
+		resultOf(session, callId, RESULT);
+		const fresh = {
+			...createAssistantMessage("MARK_B_REPLY_RACED"),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+		};
+		fresh.content.push({ type: "toolCall", id: callId, name: "read", arguments: { path: "other" } });
+		fresh.stopReason = "toolUse";
+		session.agent.emitExternalEvent({ type: "message_end", message: fresh });
+		await session.settleInFlightMessagePersistence();
+		await session.sessionManager.flush();
+		expect({ a: await writesIn(a, RESULT), b: await writesIn(b, RESULT) }).toEqual({ a: 1, b: 0 });
+	});
+
+	it.each([
+		["a committed switch", "switch"],
+		["a reload of the same journal", "reload"],
+	] as const)("a message queued behind a parked reply is written to A after it through %s", async (_case, kind) => {
+		using tempDir = TempDir.createSync("@omp-pending-queued-order-");
+		const REPLY = "MARK_PARKED_REPLY_ORDER";
+		const QUEUED = "MARK_QUEUED_BEHIND_THE_REPLY";
+		const staged = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const hook: ExtensionFactory = pi =>
+			pi.on("session_switch", async () => {
+				staged.resolve();
+				await proceed.promise;
+			});
+		const { a, b, session } = await runA(tempDir, { extensions: [hook] });
+		const pending = pendingReply(session, REPLY, "call_before_the_queued_message");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		emitted(session, QUEUED);
+		const switching = outcomeOf(session.switchSession(kind === "reload" ? a : b));
+		try {
+			await staged.promise;
+			// The capture ends inside the hold, so the reply parks for the transition's decision; the message
+			// queued behind it before the transition waits with it instead of overtaking it into A. Neither is
+			// on disk while the transition is still undecided, not even when it ends on the journal it started on.
+			pending.release();
+			await session.settleInFlightMessagePersistence();
+			expect({ held: [await writesIn(a, REPLY), await writesIn(a, QUEUED)] }).toEqual({ held: [0, 0] });
+			proceed.resolve();
+			expect(await switching).toBe("ran: true");
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			const written = await Bun.file(a).text();
+			expect({
+				reply: await writesIn(a, REPLY),
+				queued: await writesIn(a, QUEUED),
+				inOrder: written.indexOf(REPLY) < written.indexOf(QUEUED),
+				b: [await writesIn(b, REPLY), await writesIn(b, QUEUED)],
+			}).toEqual({ reply: 1, queued: 1, inOrder: true, b: [0, 0] });
+		} finally {
+			pending.release();
+			proceed.resolve();
+			await switching;
+		}
+	});
+
+	it("a message emitted after a reply parks is written to A after it when the switch commits", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-parked-order-");
+		const REPLY = "MARK_PARKED_REPLY_FIRST";
+		const LATER = "MARK_MESSAGE_EMITTED_AFTER_THE_PARK";
+		const staged = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const hook: ExtensionFactory = pi =>
+			pi.on("session_switch", async () => {
+				staged.resolve();
+				await proceed.promise;
+			});
+		const { a, b, session } = await runA(tempDir, { extensions: [hook] });
+		const pending = pendingReply(session, REPLY, "call_parked_before_the_later_message");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const switching = outcomeOf(session.switchSession(b));
+		try {
+			await staged.promise;
+			// The capture ends inside the hold, so the reply parks for the transition's decision. The message
+			// emitted after it is kept by the pause and written by the release, inside the transition, while the
+			// parked reply waits for the unpark the transition only schedules as it ends.
+			pending.release();
+			await session.settleInFlightMessagePersistence();
+			expect(await writesIn(a, REPLY)).toBe(0);
+			emitted(session, LATER);
+			proceed.resolve();
+			expect(await switching).toBe("ran: true");
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			const written = await Bun.file(a).text();
+			const reopened = await SessionManager.open(a, path.dirname(a), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			openManagers.push(reopened);
+			expect({
+				reply: await writesIn(a, REPLY),
+				later: await writesIn(a, LATER),
+				inOrder: written.indexOf(REPLY) < written.indexOf(LATER),
+				replayed: JSON.stringify(reopened.buildSessionContext().messages).match(
+					/MARK_(?:PARKED_REPLY_FIRST|MESSAGE_EMITTED_AFTER_THE_PARK)/g,
+				),
+				b: [await writesIn(b, REPLY), await writesIn(b, LATER)],
+			}).toEqual({ reply: 1, later: 1, inOrder: true, replayed: [REPLY, LATER], b: [0, 0] });
+		} finally {
+			pending.release();
+			proceed.resolve();
+			await switching;
+		}
+	});
+
+	it("a result paused by a switch that rolls back reaches A once the capture ends after it", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-rollback-result-");
+		const REPLY = "MARK_ROLLED_BACK_REPLY";
+		const RESULT = "MARK_ROLLED_BACK_RESULT";
+		const { a, b, session } = await runA(tempDir);
+		const callId = "call_paused_by_a_rollback";
+		const pending = pendingReply(session, REPLY, callId);
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		resultOf(session, callId, RESULT);
+		spyOn(SessionAdvisors.prototype, "restoreCost").mockImplementationOnce(() => {
+			throw new Error("injected failure in the publish step");
+		});
+		// The capture ends only after the transition has settled, so the reply's write decides its journal with no
+		// transition running and its result must follow it there.
+		expect(await outcomeOf(session.switchSession(b))).toMatch(/^failed:/);
+		pending.release();
+		await session.settleInFlightMessagePersistence();
+		await session.sessionManager.flush();
+		expect({
+			reply: await writesIn(a, REPLY),
+			result: await writesIn(a, RESULT),
+			b: [await writesIn(b, REPLY), await writesIn(b, RESULT)],
+		}).toEqual({ reply: 1, result: 1, b: [0, 0] });
+	});
+
+	it.each([
+		["a separate id", false],
+		["the same id in its header", true],
+	] as const)(
+		"a reply held from A stays in A when the session adopts and leaves a journal with %s",
+		async (_case, duplicate) => {
+			using tempDir = TempDir.createSync("@omp-pending-adopted-id-");
+			const { a, b, session } = await runA(tempDir);
+			const originalId = session.sessionManager.getSessionId();
+			const c = await writeJournal(tempDir.join("c"), tempDir.path(), ["intermediate journal"]);
+			const d = await writeJournal(tempDir.join("d"), tempDir.path(), ["final journal"]);
+			if (duplicate) {
+				// B is a different transcript that happens to carry A's id in its header: adopting it is not a move
+				// of A, and A's reply belongs to A.
+				const lines = (await Bun.file(b).text()).split("\n");
+				const header = lines.findIndex(line => line.trim() && JSON.parse(line).type === "session");
+				expect(header).toBeGreaterThanOrEqual(0);
+				lines[header] = JSON.stringify({ ...JSON.parse(lines[header]), id: originalId });
+				await Bun.write(b, lines.join("\n"));
+			}
+			const MARK = "MARK_REPLY_OF_THE_ADOPTED_ID";
+			const pending = pendingReply(session, MARK, "call_from_a");
+			session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+			await pending.entered;
+			try {
+				expect(await outcomeOf(session.switchSession(c))).toBe("ran: true");
+				expect(session.sessionManager.getSessionId()).not.toBe(originalId);
+				expect(await outcomeOf(session.switchSession(b))).toBe("ran: true");
+				expect(session.sessionManager.getSessionId() === originalId).toBe(duplicate);
+				expect(await outcomeOf(session.switchSession(d))).toBe("ran: true");
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			expect({
+				a: await writesIn(a, MARK),
+				b: await writesIn(b, MARK),
+				c: await writesIn(c, MARK),
+				d: await writesIn(d, MARK),
+			}).toEqual({ a: 1, b: 0, c: 0, d: 0 });
+		},
+	);
+
+	it("the diagnostic of a refused deferred write says the write was pending, not emitted during a transition", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-refused-diagnostic-");
+		const REPLY = "MARK_REFUSED_PENDING_REPLY";
+		const { a, b, session } = await runA(tempDir);
+		const pending = pendingReply(session, REPLY, "call_refused");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const diagnostics = spyOn(logger, "error");
+		const reported: Error[] = [];
+		const unsubscribe = session.sessionManager.onPersistenceError(error => reported.push(error));
+		try {
+			try {
+				expect(await outcomeOf(session.switchSession(b))).toBe("ran: true");
+				const open = SessionManager.open.bind(SessionManager);
+				spyOn(SessionManager, "open").mockImplementation(async (file, ...options) => {
+					if (file === a) throw new Error("injected: the outgoing journal refuses to open");
+					return open(file, ...options);
+				});
+			} finally {
+				pending.release();
+			}
+			await session.settleInFlightMessagePersistence();
+			await session.sessionManager.flush();
+			const logged = diagnostics.mock.calls
+				.filter(([message]) => message === "Session persistence error.")
+				.map(([, context]) => context?.error);
+			expect({
+				reported: reported.map(error => error instanceof LeftTranscriptWriteError && error.sessionFile === a),
+				logged,
+				a: await writesIn(a, REPLY),
+				b: await writesIn(b, REPLY),
+			}).toEqual({
+				reported: [true],
+				logged: [expect.stringContaining("pending when the session left")],
+				a: 0,
+				b: 0,
+			});
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it("a reply whose capture ends inside /move, after it repoints the writer, lands in the moved journal", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-move-window-");
+		const { a, session } = await runA(tempDir);
+		const manager = session.sessionManager;
+		const target = tempDir.join("moved");
+		fs.mkdirSync(target, { recursive: true });
+		const MARK = "MARK_REPLY_SETTLED_INSIDE_THE_MOVE";
+		const pending = pendingReply(session, MARK, "call_inside_the_move");
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		const inWindow = Promise.withResolvers<void>();
+		const finishMove = Promise.withResolvers<void>();
+		const flush = manager.flush.bind(manager);
+		let relocations = 0;
+		const unsubscribe = manager.onSessionRelocated(() => {
+			relocations++;
+		});
+		// Hold the move between repointing the writer and reporting it: the window the reply's write has to cross.
+		spyOn(manager, "flush").mockImplementationOnce(async () => {
+			inWindow.resolve();
+			await finishMove.promise;
+			await flush();
+		});
+		const reported: string[] = [];
+		const unsubscribeErrors = manager.onPersistenceError(error => reported.push(error.message));
+		const moving = outcomeOf(manager.moveTo(tempDir.path(), target));
+		try {
+			await inWindow.promise;
+			const moved = manager.getSessionFile();
+			expect(moved).toBe(path.join(target, path.basename(a)));
+			expect(relocations).toBe(0);
+			pending.release();
+			await session.settleInFlightMessagePersistence();
+			await flush();
+			finishMove.resolve();
+			expect(await moving).toBe("ran: undefined");
+			expect({
+				moved: await writesIn(moved, MARK),
+				old: await writesIn(a, MARK),
+				relocations,
+				reported,
+			}).toEqual({ moved: 1, old: 0, relocations: 1, reported: [] });
+		} finally {
+			pending.release();
+			finishMove.resolve();
+			await moving;
+			unsubscribe();
+			unsubscribeErrors();
+		}
+	});
+
+	it.each([
+		["a fresh id", false],
+		["the id it already had", true],
+	] as const)(
+		"a reply held from A reaches the journal its run wrote when a new session starts with %s",
+		async (_case, reuse) => {
+			using tempDir = TempDir.createSync("@omp-pending-reset-id-");
+			const { a, session } = await runA(tempDir);
+			const originalId = session.sessionManager.getSessionId();
+			const MARK = "MARK_REPLY_BEFORE_THE_RESET";
+			const pending = pendingReply(session, MARK, "call_before_the_reset");
+			session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+			await pending.entered;
+			const reported: string[] = [];
+			const unsubscribe = session.sessionManager.onPersistenceError(error => reported.push(error.message));
+			let reset: string | undefined;
+			try {
+				const options = { sessionDir: tempDir.join("fresh"), ...(reuse ? { sessionId: originalId } : {}) };
+				expect(await outcomeOf(session.newSession(options))).toBe("ran: true");
+				reset = session.sessionManager.getSessionFile();
+				expect(reset).not.toBe(a);
+				expect(session.sessionManager.getSessionId() === originalId).toBe(reuse);
+			} finally {
+				pending.release();
+			}
+			try {
+				await session.settleInFlightMessagePersistence();
+				await session.sessionManager.flush();
+				const directory = path.dirname(a);
+				const written = await Promise.all(
+					(await fs.promises.readdir(directory))
+						.filter(file => file.endsWith(".jsonl"))
+						.map(async file => {
+							const full = path.join(directory, file);
+							return [full, await writesIn(full, MARK)] as const;
+						}),
+				);
+				const holding = written.filter(([, count]) => count > 0).map(([file]) => file);
+				const selected = holding.length === 1 ? holding[0] : undefined;
+				let replayed = "";
+				if (selected) {
+					const reopened = await SessionManager.open(selected, directory, new FileSessionStorage(), {
+						suppressBreadcrumb: true,
+					});
+					openManagers.push(reopened);
+					replayed = JSON.stringify(reopened.buildSessionContext().messages);
+				}
+				// The reply goes to the journal its run wrote, and the new session's journal never takes it. With
+				// the id reused, that journal is no longer A: one session id holds one journal, so the store moves
+				// the transcript the new session took the id from onto a sibling under an id of its own, and the
+				// reply follows the transcript there. That sibling is a resumable fork of A — the picker finds it
+				// in A's own directory and labels it a fork of the old id — so reopening it replays A's turns and
+				// then the reply, which is what says the reply is still part of the conversation it was made in.
+				// One copy of the reply, counted over the entries and not the files that hold them. Nothing is
+				// refused, so nothing is reported.
+				expect({
+					copies: written.reduce((total, [, count]) => total + count, 0),
+					selectedIsA: selected === a,
+					replays: replayed.match(new RegExp(`${A_ROOT}|${A_LATER}|${MARK}`, "g")),
+					reset: await writesIn(reset, MARK),
+					reported,
+				}).toEqual({
+					copies: 1,
+					selectedIsA: !reuse,
+					replays: [A_ROOT, A_LATER, MARK],
+					reset: 0,
+					reported: [],
+				});
+			} finally {
+				unsubscribe();
+			}
+		},
+	);
+
+	it("a detached close leaves a live relocation in place for the reply's late result", async () => {
+		using tempDir = TempDir.createSync("@omp-pending-detached-close-relocation-");
+		const { a, b, session } = await runA(tempDir);
+		const callId = "call_retarget_guard";
+		const replyMark = "MARK_DETACHED_REPLY";
+		const resultMark = "MARK_DETACHED_LATE_RESULT";
+		const pending = pendingReply(session, replyMark, callId);
+		const reachedDrain = Promise.withResolvers<void>();
+		const releaseDrain = Promise.withResolvers<void>();
+		const live = session.sessionManager;
+		const storage = live.getStorage();
+		const drain = storage.drain.bind(storage);
+		const open = SessionManager.open.bind(SessionManager);
+		let closing = false;
+		let closeDrains = 0;
+		let detached: SessionManager | undefined;
+		const reported: string[] = [];
+		const stopReports = live.onPersistenceError(error => reported.push(error.message));
+		let notices = 0;
+		const stopNotices = live.onSessionRelocated(from => {
+			if (from === a) notices++;
+		});
+		session.agent.emitExternalEvent({ type: "message_end", message: pending.reply });
+		await pending.entered;
+		try {
+			expect(await session.switchSession(b)).toBe(true);
+			spyOn(SessionManager, "open").mockImplementation(async (...args: Parameters<typeof SessionManager.open>) => {
+				const writer = await open(...args);
+				if (args[0] !== a || !args[3]?.expectedSessionId) return writer;
+				detached = writer;
+				const close = writer.close.bind(writer);
+				spyOn(writer, "close").mockImplementationOnce(async () => {
+					closing = true;
+					await close();
+				});
+				return writer;
+			});
+			spyOn(storage, "drain").mockImplementation(async file => {
+				await drain(file);
+				// The ordinary file close drains once while holding the claim, then once after releasing it.
+				if (closing && file === a && ++closeDrains === 2) {
+					closing = false;
+					reachedDrain.resolve();
+					await releaseDrain.promise;
+				}
+			});
+			pending.release();
+			const settling = session.settleInFlightMessagePersistence();
+			await Promise.race([
+				reachedDrain.promise,
+				settling.then(() => {
+					throw new Error("The detached close did not reach its post-claim drain");
+				}),
+			]);
+			expect(detached?.getSessionFile()).toBe(a);
+			expect(await writesIn(a, replyMark)).toBe(1);
+			// The journal is relocated while that detached write is still closing: its own retarget must not put
+			// the journal back at the path it opened, or the late result would follow it to a file nothing writes.
+			expect(await session.switchSession(a)).toBe(true);
+			expect(live.getSessionFile()).toBe(a);
+			const movedDir = tempDir.join("detached-move");
+			await live.moveTo(tempDir.path(), movedDir);
+			const moved = path.join(movedDir, path.basename(a));
+			expect(live.getSessionFile()).toBe(moved);
+			expect(detached?.getSessionFile()).toBe(a);
+			expect(notices).toBe(1);
+			await session.switchSession(b);
+			releaseDrain.resolve();
+			await settling;
+			resultOf(session, callId, resultMark);
+			await session.settleInFlightMessagePersistence();
+			await live.flush();
+			expect({
+				moved: [await writesIn(moved, replyMark), await writesIn(moved, resultMark)],
+				old: [await writesIn(a, replyMark), await writesIn(a, resultMark)],
+				other: [await writesIn(b, replyMark), await writesIn(b, resultMark)],
+				reports: reported.length,
+			}).toEqual({ moved: [1, 1], old: [0, 0], other: [0, 0], reports: 0 });
+		} finally {
+			pending.release();
+			releaseDrain.resolve();
+			await session.settleInFlightMessagePersistence();
+			stopNotices();
+			stopReports();
+		}
 	});
 });

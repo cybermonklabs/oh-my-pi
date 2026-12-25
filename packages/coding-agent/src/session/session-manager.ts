@@ -2062,10 +2062,8 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 }
 
 /**
- * A session transition committed, but its write of the events the session emitted meanwhile to the transcript it
- * left failed: that transcript lacks them, and nothing retries the write. The session's current transcript is not
- * affected. Observers of {@link SessionManager.onPersistenceError} tell it from a failure of the session's own writes
- * by this class.
+ * A committed transition left a transcript that refused a pending write. The current transcript can still accept
+ * writes, so observers of {@link SessionManager.onPersistenceError} handle this separately.
  */
 export class LeftTranscriptWriteError extends Error {
 	constructor(
@@ -2074,9 +2072,10 @@ export class LeftTranscriptWriteError extends Error {
 		/** How many events it lacks: the ones the failed write had still to write. */
 		readonly unwritten: number,
 		cause: Error,
+		timing: "transition" | "deferred" = "transition",
 	) {
 		super(
-			`${unwritten} event(s) emitted while a session transition ran were not written to ${sessionFile}, the transcript the session left: ${cause.message}`,
+			`${unwritten} event(s) ${timing === "transition" ? "emitted while a session transition ran" : "pending when the session left"} were not written to ${sessionFile}, the transcript the session left: ${cause.message}`,
 			{ cause },
 		);
 		this.name = "LeftTranscriptWriteError";
@@ -2536,6 +2535,8 @@ export class SessionManager {
 	 * for it under another.
 	 */
 	#sessionFileChangedCallbacks = new Set<() => void>();
+	/** {@link onSessionRelocated} listeners: the same transcript, written at another path. */
+	#sessionRelocatedCallbacks = new Set<(from: string, to: string) => void>();
 	/** Every notice raised so far, replayed to each later subscriber. */
 	#persistenceNotices: SessionPersistenceNotice[] = [];
 	/**
@@ -2796,6 +2797,26 @@ export class SessionManager {
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
 		for (const observer of this.#sessionFileChangedCallbacks) this.#invokePersistenceObserver(observer, undefined);
+	}
+
+	/**
+	 * Observe this session's journal being *relocated*: the same transcript, written at a new path, by `moveTo` or
+	 * by the {@link rollbackMove} that puts it back. A relocation names both ends, so a reader that holds a
+	 * reference to the old path can follow it; the other file changes this manager reports — a resume, a branch, a
+	 * fork, a new session, a restored state — leave the old journal where it is and are not relocations. A move
+	 * onto a sibling after a conflict or a lost lease is reported by {@link onPersistenceNotice} instead, which
+	 * names the same two ends. Returns the unsubscribe.
+	 */
+	onSessionRelocated(callback: (from: string, to: string) => void): () => void {
+		this.#sessionRelocatedCallbacks.add(callback);
+		return () => this.#sessionRelocatedCallbacks.delete(callback);
+	}
+
+	#notifySessionRelocated(from: string | undefined, to: string | undefined): void {
+		if (from === undefined || to === undefined || from === to) return;
+		for (const observer of [...this.#sessionRelocatedCallbacks]) {
+			this.#invokePersistenceObserver(() => observer(from, to), undefined);
+		}
 	}
 
 	/**
@@ -6767,6 +6788,7 @@ export class SessionManager {
 	async #setSessionFile(
 		sessionFile: string,
 		options?: Pick<TranscriptLoadOptions, "throwIfMissing" | "preloaded"> & {
+			expectedSessionId?: string;
 			newSession?: NewSessionOptions;
 			keepClaim?: boolean;
 			/**
@@ -6935,6 +6957,9 @@ export class SessionManager {
 				throw new Error(
 					`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
 				);
+			}
+			if (options?.expectedSessionId !== undefined && loaded.header?.id !== options.expectedSessionId) {
+				throw new Error(`Session ${options.expectedSessionId} no longer holds journal "${resolvedSessionFile}".`);
 			}
 			// Every await of the load runs before the new file is set, so the file, the id and the entries change in
 			// one step: a write in between would claim the session left's id at the new file's path. The load itself
@@ -8608,6 +8633,9 @@ export class SessionManager {
 			// writes is settled here; a rollback restores the old one and
 			// notifies nothing.
 			this.#notifySessionFileChanged(previousSessionFile);
+			// The same transcript, written at another path: a reader holding the path it left can follow it there.
+			// A rollback is a relocation of its own, back to where it started.
+			this.#notifySessionRelocated(previousSessionFile, this.#sessionFile);
 		}
 	}
 
@@ -12285,6 +12313,8 @@ export class SessionManager {
 			suppressBreadcrumb?: boolean;
 			throwIfMissing?: boolean;
 			coldStore?: boolean;
+			/** Refuse before adopting a journal that now belongs to a different session. */
+			expectedSessionId?: string;
 		},
 	): Promise<SessionManager> {
 		return SessionManager.#open(filePath, sessionDir, storage, options, { awaitPendingAppends: true });
@@ -12305,6 +12335,7 @@ export class SessionManager {
 					suppressBreadcrumb?: boolean;
 					throwIfMissing?: boolean;
 					coldStore?: boolean;
+					expectedSessionId?: string;
 			  }
 			| undefined,
 		internal: { awaitPendingAppends: boolean },
@@ -12354,6 +12385,7 @@ export class SessionManager {
 		try {
 			await manager.#setSessionFile(key, {
 				throwIfMissing: options?.throwIfMissing,
+				expectedSessionId: options?.expectedSessionId,
 				newSession: { parentSession: options?.parentSession },
 				preloaded,
 				appendsAwaited: true,

@@ -4,6 +4,21 @@ import type { SessionContinuation } from "../session/session-listing";
 import { LeftTranscriptWriteError, type SessionPersistenceNotice } from "../session/session-manager";
 
 /**
+ * A `dispose()` rejection and every failure inside it. A rejection may BE the failure a caller is looking for and
+ * be an `AggregateError` at the same time — `SessionPersistenceIndeterminateError` is one, and a store still
+ * refusing at teardown rejects with that very object — so the rejection itself is always the first answer here.
+ * It may also WRAP that failure: a disposal that could not finish writes a transition left and then failed to
+ * close its own writer carries both in one error, so the transcripts the refusals name survive into the one
+ * message a reader is shown. A caller asking "is this the exclusive stop" or "is this the latched store failure"
+ * is asking about the failures, not about the envelope, and asks it of all of them, at any depth: an aggregate
+ * can carry an aggregate, and nothing promises it will not.
+ */
+export function disposalFailures(error: unknown): unknown[] {
+	if (!(error instanceof AggregateError)) return [error];
+	return [error, ...(error.errors as unknown[]).flatMap(disposalFailures)];
+}
+
+/**
  * First-failure notice. The store keeps the unlanded entries in memory and
  * retries the whole transcript on the next write, so this reports a retryable
  * condition and claims nothing about durability — the write may still land.
