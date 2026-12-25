@@ -684,6 +684,17 @@ export interface SessionStorage {
 	 */
 	listDirsSync(dir: string): string[];
 	/**
+	 * True when the store knows, without listing `dir`, that {@link listFilesSync}
+	 * and {@link listDirsSync} of it would name nothing and throw nothing: its
+	 * index holds no key below `dir`. False when they would name something, or
+	 * the store cannot tell. A walk handed many directories (every registered
+	 * agent's artifacts directory, most of which never got a child) skips those
+	 * it says so of. File storage has no such index: a probe of the file system
+	 * would answer at another moment than the listings, and without their
+	 * faults, so it lists every directory.
+	 */
+	listsNothingSync?(dir: string): boolean;
+	/**
 	 * Bring the synchronous view ({@link existsSync}, {@link statSync}, the
 	 * listings) up to date with writes other processes made to a shared
 	 * backend since this storage loaded it. Listing and lookup entry points
