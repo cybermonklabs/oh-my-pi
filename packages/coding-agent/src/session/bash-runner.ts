@@ -13,6 +13,7 @@ import {
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
+import type { IdleRecord } from "./agent-session-types";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -64,6 +65,11 @@ export interface BashRunnerHost {
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
+	/**
+	 * Makes a record that starts no turn at once, or holds it while a reset window that passed its reset point is open,
+	 * so it lands in the conversation that window started.
+	 */
+	recordIdle(record: IdleRecord): void;
 }
 
 /** Owns bash execution and preserves result ownership across transcript transitions. */
@@ -344,10 +350,14 @@ export class BashRunner {
 
 	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): void {
 		switch (destination.kind) {
-			case "current":
-				this.#host.agent.appendMessage(message);
-				destination.manager.appendMessage(message);
+			case "current": {
+				const manager = destination.manager;
+				this.#host.recordIdle({
+					make: () => this.#host.agent.appendMessage(message),
+					save: () => manager.appendMessage(message),
+				});
 				break;
+			}
 			case "detached":
 				destination.manager.appendMessage(message);
 				break;
