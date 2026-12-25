@@ -65,6 +65,8 @@ const MOCK_API_SOURCE = "test/parked-subagent-session-release";
  * reference the row keeps to it (`dropped`: none; `held`: one of its own, the control).
  */
 const RELEASE_PROBE = process.env.OMP_TEST_PARKED_RELEASE_PROBE;
+/** Set only in the process {@link censusInItsOwnProcess} starts: the name of the census row it runs. */
+const CENSUS_PROBE = process.env.OMP_TEST_PARKED_CENSUS_PROBE;
 /** The probe rows' own references, with `held`. */
 const heldByProbe: object[] = [];
 /** The keys {@link useMockWorkspace} replaces in each test, as the process had them when this file loaded. */
@@ -98,6 +100,17 @@ async function checkReleaseInItsOwnProcess(
 	reference: "dropped" | "held",
 	offline = false,
 ): Promise<void> {
+	await runInItsOwnProcess(`parked ${what} probe`, {
+		OMP_TEST_PARKED_RELEASE_PROBE: `${what}:${reference}`,
+		OMP_TEST_PARKED_RELEASE_OFFLINE: offline ? "1" : "0",
+	});
+}
+
+/**
+ * Runs the rows of this file that `pattern` names in a process of its own with concurrent JIT compilation off and
+ * `probeEnv` set, checks that exactly one row ran and it passed, and returns the process's output.
+ */
+async function runInItsOwnProcess(pattern: string, probeEnv: Record<string, string>): Promise<string> {
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
 	// The probe's own beforeEach makes its own home; it starts from the environment this file's beforeEach replaced.
@@ -107,17 +120,13 @@ async function checkReleaseInItsOwnProcess(
 		else env[key] = value;
 	}
 	env.BUN_JSC_useConcurrentJIT = "0";
-	env.OMP_TEST_PARKED_RELEASE_PROBE = `${what}:${reference}`;
-	env.OMP_TEST_PARKED_RELEASE_OFFLINE = offline ? "1" : "0";
-	const child = Bun.spawn(
-		[process.execPath, "test", import.meta.path, "--test-name-pattern", `parked ${what} probe`],
-		{
-			cwd: path.join(import.meta.dir, "../.."),
-			env,
-			stdout: "pipe",
-			stderr: "pipe",
-		},
-	);
+	Object.assign(env, probeEnv);
+	const child = Bun.spawn([process.execPath, "test", import.meta.path, "--test-name-pattern", pattern], {
+		cwd: path.join(import.meta.dir, "../.."),
+		env,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
 		new Response(child.stderr).text(),
@@ -128,6 +137,7 @@ async function checkReleaseInItsOwnProcess(
 	// Exactly the probe row ran, and passed: a pattern that matched no row would exit 0 too.
 	expect(output).toMatch(/^\s*1 pass$/m);
 	expect(output).toMatch(/^\s*0 fail$/m);
+	return output;
 }
 
 /** A WeakRef target read in a job stays alive until that job ends: collect from fresh event-loop turns. */
@@ -1457,9 +1467,31 @@ async function parkedChildRetention(
 	return { before, after };
 }
 
+/**
+ * Runs census row `probe` in a process of its own and checks that the row that ran and passed is `probe` itself and
+ * that no other row matched. A census snapshots the whole process heap, so it runs where the heap holds this file and
+ * that one case, not every test file a process ran before it.
+ */
+async function censusInItsOwnProcess(probe: string): Promise<void> {
+	const output = await runInItsOwnProcess(`^${probe}$`, { OMP_TEST_PARKED_CENSUS_PROBE: probe });
+	expect(output).toContain(`(pass) ${probe} [`);
+	expect(output).not.toMatch(/^\s*\d+ skip$/m);
+}
+
+/** Registers census case `name`: row `name` runs its body as a row of its own in the process it starts. */
+function censusCase(name: string, body: () => Promise<void>): void {
+	const probe = `parked census probe: ${name}`;
+	it.skipIf(RELEASE_PROBE !== undefined || CENSUS_PROBE !== undefined)(
+		name,
+		() => censusInItsOwnProcess(probe),
+		120_000,
+	);
+	it.skipIf(CENSUS_PROBE !== probe)(probe, body, 120_000);
+}
+
 // If this regresses, each `task` child a parent spawns on its thread gets a copy of the parent's whole skill list of its
 // own, and a parked one keeps it for as long as it can be revived.
-it("keeps no copy of its parent's skill list for each parked task child", async () => {
+censusCase("keeps no copy of its parent's skill list for each parked task child", async () => {
 	const fixture = markedSkills("fixture");
 	const parent = await skillParent(() => fixture.skills);
 	try {
@@ -1474,10 +1506,10 @@ it("keeps no copy of its parent's skill list for each parked task child", async 
 	} finally {
 		parent.close();
 	}
-}, 120_000);
+});
 
 // Control for the case above: if the census missed the copies parked children keep, both cases would pass.
-it("counts one skill list for each parked task child given a copy of its own", async () => {
+censusCase("counts one skill list for each parked task child given a copy of its own", async () => {
 	const fixture = markedSkills("fixture");
 	// A new array on each read, as when each spawn copies the list: each child keeps a copy of its own.
 	const parent = await skillParent(() => [...fixture.skills]);
@@ -1493,11 +1525,11 @@ it("counts one skill list for each parked task child given a copy of its own", a
 	} finally {
 		parent.close();
 	}
-}, 120_000);
+});
 
 // If this regresses, each vibe worker a parent spawns on its thread gets a copy of the parent's whole skill list of its
 // own, and a parked one keeps it for as long as it can be revived.
-it("keeps no copy of its parent's skill list for each parked vibe worker", async () => {
+censusCase("keeps no copy of its parent's skill list for each parked vibe worker", async () => {
 	const fixture = markedSkills("fixture");
 	const parent = await vibeParent(() => fixture.skills);
 	try {
@@ -1509,10 +1541,10 @@ it("keeps no copy of its parent's skill list for each parked vibe worker", async
 	} finally {
 		await parent.close();
 	}
-}, 120_000);
+});
 
 // Control for the case above: if the census missed the copies parked workers keep, both cases would pass.
-it("counts one skill list for each parked vibe worker given a copy of its own", async () => {
+censusCase("counts one skill list for each parked vibe worker given a copy of its own", async () => {
 	const fixture = markedSkills("fixture");
 	// A new array on each read, as when each spawn copies the list: each worker keeps a copy of its own.
 	const parent = await vibeParent(() => [...fixture.skills]);
@@ -1525,4 +1557,4 @@ it("counts one skill list for each parked vibe worker given a copy of its own", 
 	} finally {
 		await parent.close();
 	}
-}, 120_000);
+});
