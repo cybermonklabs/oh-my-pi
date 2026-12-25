@@ -1,4 +1,5 @@
 import { describe, expect, it, spyOn, vi } from "bun:test";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,6 +13,88 @@ function fakeStream() {
 	return {
 		writes,
 		stream: { write: (data: string) => (writes.push(data), true), writableLength: 42, once: () => {} },
+	};
+}
+
+/** A Node-like stream that every write backpressures until the test calls `drain()`. */
+function backpressuredStream(extra: { isTTY?: boolean; fd?: number } = {}) {
+	const events = new EventEmitter();
+	const writes: string[] = [];
+	const stream = {
+		...extra,
+		writableNeedDrain: false,
+		write(data: string) {
+			writes.push(data);
+			stream.writableNeedDrain = true;
+			return false;
+		},
+		once: (event: "drain", listener: () => void) => events.once(event, listener),
+	};
+	const drain = (): void => {
+		stream.writableNeedDrain = false;
+		events.emit("drain");
+	};
+	return { stream, writes, drain };
+}
+
+/** A file in a new temporary directory, opened for writing, to give a sink its fd; disposal closes and removes both. */
+async function outputFile() {
+	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-ui-sink-"));
+	const file = path.join(dir, "out.bin");
+	const handle = await fs.promises.open(file, "w");
+	return {
+		fd: handle.fd,
+		text: () => Bun.file(file).text(),
+		size: async () => (await fs.promises.stat(file)).size,
+		async [Symbol.asyncDispose]() {
+			await handle.close();
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		},
+	};
+}
+
+/** A sink on the tty stream `fd`: it writes the descriptor itself. */
+function fdSink(fd: number, options: { admits?: () => boolean; onError?: (error: unknown) => void } = {}) {
+	return streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false, ...options });
+}
+
+/** Fails the next fd writes with `codes`, one each, in order; later writes go through. Disposal restores `fs.writeSync`. */
+function failNextWrites(...codes: string[]): Disposable {
+	const write = spyOn(fs, "writeSync");
+	for (const code of codes) {
+		write.mockImplementationOnce(() => {
+			throw Object.assign(new Error(code), { code });
+		});
+	}
+	return { [Symbol.dispose]: () => write.mockRestore() };
+}
+
+/**
+ * Fails every fd write with EAGAIN while held, from the start until `release()`: the sink keeps its queue and its
+ * retry armed, and a retry after the release writes it. `hold()` holds again; `calls()` counts every `fs.writeSync`
+ * from now on. Disposal restores `fs.writeSync`.
+ */
+function eagainUntilRelease(): {
+	readonly hold: () => void;
+	readonly release: () => void;
+	readonly calls: () => number;
+	[Symbol.dispose](): void;
+} {
+	let holding = true;
+	const writeSync = fs.writeSync;
+	const write = spyOn(fs, "writeSync").mockImplementation((...args: unknown[]) => {
+		if (holding) throw Object.assign(new Error("EAGAIN"), { code: "EAGAIN" });
+		return Reflect.apply(writeSync, fs, args);
+	});
+	return {
+		hold: () => {
+			holding = true;
+		},
+		release: () => {
+			holding = false;
+		},
+		calls: () => write.mock.calls.length,
+		[Symbol.dispose]: () => write.mockRestore(),
 	};
 }
 
@@ -311,6 +394,204 @@ describe("streamSink", () => {
 				write.mockRestore();
 				fs.closeSync(fd);
 				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"writes nothing of a small tail discardQueued() drops while an EAGAIN retry is pending",
+		async () => {
+			await using out = await outputFile();
+			using _failing = failNextWrites("EAGAIN");
+			vi.useFakeTimers();
+			try {
+				const sink = fdSink(out.fd);
+				sink.write("stale frame");
+				sink.discardQueued?.();
+				vi.advanceTimersByTime(10);
+				await sink.flush();
+				expect(sink.pending()).toBe(0);
+			} finally {
+				vi.useRealTimers();
+			}
+			expect(await out.text()).toBe("");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"calls onIdle back only once a batch its drain callback queued has gone out",
+		async () => {
+			await using out = await outputFile();
+			using held = eagainUntilRelease();
+			const sink = fdSink(out.fd);
+			const batch = "Z".repeat(100 * 1024);
+			sink.write("first");
+			sink.onDrain(() => sink.write(batch));
+			const idle = Promise.withResolvers<number>();
+			sink.onIdle?.(() => idle.resolve(fs.fstatSync(out.fd).size));
+			held.release();
+			expect(await idle.promise).toBe("first".length + batch.length);
+			expect(await out.text()).toBe(`first${batch}`);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"keeps a flush a drain callback started pending until the write it queued completes",
+		async () => {
+			await using out = await outputFile();
+			using held = eagainUntilRelease();
+			const sink = fdSink(out.fd);
+			sink.write("batch-one-");
+			const callbackRan = Promise.withResolvers<void>();
+			let flushed = false;
+			sink.onDrain(() => {
+				held.hold();
+				sink.write("batch-two");
+				void sink.flush().then(() => {
+					flushed = true;
+				});
+				callbackRan.resolve();
+			});
+			held.release();
+			await callbackRan.promise;
+			await Promise.resolve();
+			expect(flushed).toBe(false);
+			held.release();
+			await sink.flush();
+			expect(flushed).toBe(true);
+			expect(await out.text()).toBe("batch-one-batch-two");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")("never calls an idle callback whose wait was cancelled", async () => {
+		await using out = await outputFile();
+		using held = eagainUntilRelease();
+		const sink = fdSink(out.fd);
+		sink.write("first");
+		let cancelledRan = false;
+		const cancel = sink.onIdle?.(() => {
+			cancelledRan = true;
+		});
+		const idle = Promise.withResolvers<void>();
+		sink.onIdle?.(idle.resolve);
+		cancel?.();
+		held.release();
+		await idle.promise;
+		expect(cancelledRan).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")("calls an idle callback back once a fatal write error ends it", async () => {
+		await using out = await outputFile();
+		using _failing = failNextWrites("EAGAIN", "EIO");
+		const failed = Promise.withResolvers<void>();
+		const errors: unknown[] = [];
+		const sink = fdSink(out.fd, {
+			onError: error => {
+				errors.push(error);
+				failed.resolve();
+			},
+		});
+		sink.write("first");
+		let idle = 0;
+		sink.onIdle?.(() => idle++);
+		expect(idle).toBe(0);
+		await failed.promise;
+		expect(errors).toHaveLength(1);
+		expect(idle).toBe(1);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"calls an idle callback back once dropQueued drops a backlog no write carries",
+		async () => {
+			await using out = await outputFile();
+			using _failing = failNextWrites("EAGAIN");
+			vi.useFakeTimers();
+			try {
+				const sink = fdSink(out.fd);
+				sink.write("F".repeat(16 * 1024));
+				let idle = 0;
+				sink.onIdle?.(() => idle++);
+				expect(idle).toBe(0);
+				expect(sink.dropQueued?.()).toBe("dropped");
+				expect(idle).toBe(1);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"calls an idle callback back once discardQueued drops its queue",
+		async () => {
+			await using out = await outputFile();
+			using _failing = failNextWrites("EAGAIN");
+			vi.useFakeTimers();
+			try {
+				const sink = fdSink(out.fd);
+				sink.write("F".repeat(16 * 1024));
+				let idle = 0;
+				sink.onIdle?.(() => idle++);
+				expect(idle).toBe(0);
+				sink.discardQueued?.();
+				expect(idle).toBe(1);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it("reports a stream sink idle at once while its stream still needs drain", () => {
+		const { stream, writes, drain } = backpressuredStream();
+		const sink = streamSink(stream);
+		sink.write("first");
+		sink.onDrain(() => sink.write("second"));
+		let idle = 0;
+		sink.onIdle?.(() => idle++);
+		expect(idle).toBe(1);
+		drain();
+		expect(writes).toEqual(["first", "second"]);
+		expect(idle).toBe(1);
+	});
+
+	it("settles a flush that a stream sink's drain callback started only once the batch it wrote has drained", async () => {
+		const { stream, writes, drain } = backpressuredStream();
+		const sink = streamSink(stream);
+		sink.write("first");
+		let flushed = false;
+		sink.onDrain(() => {
+			sink.write("second");
+			void sink.flush().then(() => {
+				flushed = true;
+			});
+		});
+		drain();
+		await Promise.resolve();
+		expect(writes).toEqual(["first", "second"]);
+		expect(flushed).toBe(false);
+		drain();
+		await Promise.resolve();
+		expect(flushed).toBe(true);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"starts no write of its queue while its owner does not admit its writes",
+		async () => {
+			await using out = await outputFile();
+			using held = eagainUntilRelease();
+			let open = true;
+			vi.useFakeTimers();
+			try {
+				const sink = fdSink(out.fd, { admits: () => open });
+				sink.write("F".repeat(256 * 1024));
+				open = false;
+				held.release();
+				vi.advanceTimersByTime(10);
+				expect(held.calls()).toBe(1);
+				expect(await out.size()).toBe(0);
+				sink.discardQueued?.();
+				await sink.flush();
+			} finally {
+				vi.useRealTimers();
 			}
 		},
 	);

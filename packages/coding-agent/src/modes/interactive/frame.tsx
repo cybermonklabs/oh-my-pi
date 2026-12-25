@@ -144,6 +144,8 @@ export interface AppFrameStartOptions {
 	readonly driver?: TerminalDriverOptions;
 	/** Render natively when the terminal speaks TSP (default true; headless renders pass false). */
 	readonly native?: boolean;
+	/** Aborted by a stop during the start: the host publishes nothing, and nothing is installed for it. */
+	readonly signal?: AbortSignal;
 }
 
 /** See the module docs. */
@@ -284,7 +286,9 @@ export class AppFrame {
 			...(this.#terminal?.clock ? { clock: this.#terminal.clock } : {}),
 			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
 			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
+			...(options.signal ? { signal: options.signal } : {}),
 		});
+		if (options.signal?.aborted) return;
 		// Tern draws omp's icons with its own Nerd Font: a native surface uses those symbols whatever the
 		// setting (startup re-applying it must not undo that), and a fallback to rows hands the setting back.
 		if (this.#followsNative) return;

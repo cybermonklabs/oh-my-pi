@@ -68,6 +68,7 @@ export interface ShellStartOptions extends Pick<
 	| "spinnerInterval"
 	| "reduceMotion"
 	| "clear"
+	| "signal"
 > {
 	readonly theme: Accessor<Theme>;
 	readonly title?: string;
@@ -246,6 +247,7 @@ export class Shell {
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
 			exitFlush: () => this.exitFlush?.() ?? {},
 			...(options.clear ? { clear: true } : {}),
+			...(options.signal ? { signal: options.signal } : {}),
 			beforeTerminalRenderer: ensureTerminalStylesLoaded,
 		});
 		// A stop() issued while the host started must not find it installed afterwards: hand it straight back.
