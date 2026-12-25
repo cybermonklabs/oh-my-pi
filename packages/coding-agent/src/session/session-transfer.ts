@@ -51,7 +51,7 @@ import {
 } from "./session-loader";
 import { sessionFactsReducer } from "./open-facts";
 import { SessionManager } from "./session-manager";
-import { FileSessionStorage } from "./session-storage";
+import { FileSessionStorage, isSpendSidecarName } from "./session-storage";
 import {
 	SESSION_TRANSFER_MESSAGE_TYPE,
 	type SessionTransferDetails,
@@ -316,7 +316,10 @@ async function* digestedChunks(chunks: AsyncIterable<Uint8Array>, digest: Bun.SH
 	}
 }
 
-/** Files under `dir` as `/`-separated relative paths, sorted; empty when `dir` does not exist. Symlinks are skipped. */
+/**
+ * Files under `dir` as `/`-separated relative paths, sorted; empty when `dir` does not exist. Symlinks are skipped,
+ * and so are spend sidecars: one names its journal's file here, which an imported copy is not.
+ */
 async function listFilesRecursive(dir: string): Promise<string[]> {
 	const files: string[] = [];
 	const walk = async (relative: string): Promise<void> => {
@@ -331,7 +334,7 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
 		for (const entry of entries) {
 			const child = relative ? `${relative}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) await walk(child);
-			else if (entry.isFile()) files.push(child);
+			else if (entry.isFile() && !isSpendSidecarName(entry.name)) files.push(child);
 		}
 	};
 	await walk("");

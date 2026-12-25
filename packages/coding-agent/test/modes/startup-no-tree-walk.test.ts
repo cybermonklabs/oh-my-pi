@@ -90,6 +90,8 @@ const TASK_RESULTS_COST = 2.25;
 const FLOOR = `$${OWN_COST.toFixed(2)} (+${TASK_RESULTS_COST.toFixed(2)} partial)`;
 /** The tree total once the Agent Hub has read every worker: the Hub raises the amount, the label stays. */
 const HUB_READ = `$${OWN_COST.toFixed(2)} (+${((WIDE + DEEP) * WORKER_COST).toFixed(2)} partial)`;
+/** The tree total, exact: every worker's spend from its published summary. */
+const KNOWN = `$${OWN_COST.toFixed(2)} (+${((WIDE + DEEP) * WORKER_COST).toFixed(2)})`;
 /** The text the HUD's idle agents control reads while this session's agent count is unknown. */
 const UNKNOWN_AGENTS = "No agents running · open the hub to load this session's agents";
 
@@ -499,9 +501,10 @@ function taskResult(n: number, cost: number) {
 /**
  * A root session, written through `SessionManager` with a compaction about 300 KiB before its end (so a resume
  * reads it from that compaction on; none with `compacted: false`), and a wide and a deep tree of finished workers
- * in its artifacts directory.
+ * in its artifacts directory: legacy journals with no spend summary, or with `published`, each journal written with
+ * its writer's spend summary ({@link WORKER_COST}).
  */
-async function writeTree(store: Store, cwd: string, { compacted = true } = {}): Promise<Tree> {
+async function writeTree(store: Store, cwd: string, { compacted = true, published = false } = {}): Promise<Tree> {
 	const writer = store.writer;
 	const manager = SessionManager.create(cwd, store.sessionDir, writer, { suppressBreadcrumb: true });
 	manager.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -531,7 +534,11 @@ async function writeTree(store: Store, cwd: string, { compacted = true } = {}): 
 		workers.push(path.join(dir, `Deep${n}.jsonl`));
 		dir = path.join(dir, `Deep${n}`);
 	}
-	for (const file of workers) await writer.writeText(file, workerTranscript(path.basename(file, ".jsonl")));
+	for (const file of workers) {
+		const text = workerTranscript(path.basename(file, ".jsonl"));
+		if (published) await writer.writeTextAtomic(file, text, { spendCost: WORKER_COST });
+		else await writer.writeText(file, text);
+	}
 	await writer.drain?.();
 	const marker = `${sessionId}${path.sep}`;
 	// The root's file name ends in its id, of hex digits and dashes: no store escapes anything in a path under it.
@@ -623,8 +630,6 @@ interface Reads {
 	first: string[];
 }
 
-const NONE: Reads = { backend: 0, backendBytes: 0, calls: 0, callBytes: 0, index: 0, transcript: 0, first: [] };
-
 /** Where a store's watches stood: the count of each list. */
 interface Mark {
 	backend: number;
@@ -649,6 +654,29 @@ function readsOf(store: Store, from: Mark = { backend: 0, calls: 0 }, to: Mark =
 		transcript: all.filter(read => read.transcript).length,
 		first: [...backend.slice(0, 5), ...calls.slice(0, 5)].map(read => read.what),
 	};
+}
+
+/** Storage calls that list the tree or read its index: no transcript byte. */
+const INDEX_CALLS =
+	/^(?:refresh|load|isLoaded|listFilesSync|listDirsSync|listUnderSync|listPrefixSync|existsSync|statSync)\(/;
+/** A statement or command that reads a transcript's bytes: SQL's parts or content, Redis's `GET`/`GETRANGE`. */
+const BODY_READ = /\b\w+_parts\b|\bcontent\b|\bGETRANGE\b|['"]GET['"]|^(?:get|getrange)\b/i;
+
+/**
+ * What `store` did that named the tree from `from` on, sorted by what the published spend allows after the first
+ * frame: `body`, any read of a transcript's bytes (none is allowed); `spend`, the paths each `readSpend` call named;
+ * `other`, a storage call that is neither a listing nor `readSpend` (none is allowed).
+ */
+function spendReadsOf(store: Store, from: Mark): { body: string[]; spend: number[]; other: string[] } {
+	const body: string[] = [];
+	const spend: number[] = [];
+	const other: string[] = [];
+	for (const read of store.backend.slice(from.backend)) if (BODY_READ.test(read.what)) body.push(read.what);
+	for (const read of store.calls.slice(from.calls)) {
+		if (read.what.startsWith("readSpend(")) spend.push(JSON.parse(read.what.slice("readSpend(".length, -1)).length);
+		else if (!INDEX_CALLS.test(read.what)) other.push(read.what);
+	}
+	return { body, spend, other };
 }
 
 /**
@@ -921,9 +949,9 @@ function cliSettings(): Settings {
 }
 
 /** Wait until the status line's cost segment reads `expected`; a failure names what it reads instead. */
-async function costBecomes(started: Interactive, expected: string, what: string): Promise<void> {
+async function costBecomes(started: Interactive, expected: string, what: string, timeoutMs = 10_000): Promise<void> {
 	try {
-		await until(() => started.cost() === expected, 10_000, { what });
+		await until(() => started.cost() === expected, timeoutMs, { what });
 	} catch {
 		expect(started.cost(), what).toBe(expected);
 	}
@@ -945,7 +973,7 @@ for (const { kind, url } of STORES) {
 		 */
 		async function withStore(
 			body: (store: Store, cwd: string, tree: Tree) => Promise<void>,
-			{ compacted = true } = {},
+			{ compacted = true, published = false } = {},
 		): Promise<void> {
 			AgentRegistry.resetGlobalForTests();
 			resetSettingsForTest();
@@ -956,7 +984,7 @@ for (const { kind, url } of STORES) {
 			const previous = defaultSessionStorage();
 			setDefaultSessionStorage(store.reader);
 			try {
-				const tree = await writeTree(store, cwd, { compacted });
+				const tree = await writeTree(store, cwd, { compacted, published });
 				store.tree = tree;
 				await body(store, cwd, tree);
 			} finally {
@@ -1025,16 +1053,180 @@ for (const { kind, url } of STORES) {
 					cost: started.cost(),
 					// The Agent Hub stays one click away while this session's agent count is unknown.
 					agents: { click: prop(agents, "actions"), label: hoverLabel(agents) },
-					// Nothing that names the tree, from the open through the idle window: no statement or command, no
-					// storage call, no byte.
-					reads: readsOf(store, started.opened),
+					// Nothing that reads a worker transcript, from the open through the idle window: after the first
+					// frame, a listing of the tree and its workers' spend summaries (in pages of at most 100 paths),
+					// which these legacy workers do not have.
+					reads: spendReadsOf(store, started.opened),
 				}).toEqual({
 					cost: FLOOR,
 					agents: { click: { click: "agents.open" }, label: UNKNOWN_AGENTS },
-					reads: NONE,
+					reads: { body: [], spend: [WIDE + DEEP], other: [] },
 				});
 			});
 		}, 120_000);
+
+		it("shows the tree total without the label once every worker published its spend, reading no transcript", async () => {
+			await withStore(
+				async (store, cwd, tree) => {
+					const started = await startInteractive(store, cwd, tree.rootFile);
+					try {
+						await costBecomes(started, KNOWN, "the tree total from the published summaries");
+						expect({
+							// The spend is known; the agent count is not until the Agent Hub reads the tree.
+							agents: hoverLabel(started.agentsSegment()),
+							reads: spendReadsOf(store, started.opened),
+						}).toEqual({ agents: UNKNOWN_AGENTS, reads: { body: [], spend: [WIDE + DEEP], other: [] } });
+					} finally {
+						await started.close();
+					}
+				},
+				{ published: true },
+			);
+		}, 120_000);
+
+		/** `body` with a published tree's root resumed in interactive mode, after `before` changed the store. */
+		async function withPublished(
+			body: (started: Started, store: Store, tree: Tree, cwd: string) => Promise<void>,
+			before?: (store: Store, cwd: string, tree: Tree) => Promise<void>,
+		) {
+			await withStore(
+				async (store, cwd, tree) => {
+					await before?.(store, cwd, tree);
+					await store.writer.drain?.();
+					const started = await startInteractive(store, cwd, tree.rootFile);
+					try {
+						await body(started, store, tree, cwd);
+					} finally {
+						await started.close();
+					}
+				},
+				{ published: true },
+			);
+		}
+
+		it("(a) clears the label with a spawn stub of this build in the tree, and keeps it for an older build's", async () => {
+			// A stub this build wrote: header and model change, no message (it published its spend, 0).
+			await withPublished(
+				async started => {
+					await costBecomes(started, KNOWN, "the tree total with a stub of this build");
+				},
+				async (store, cwd, tree) => {
+					const stub = await SessionManager.open(path.join(tree.artifacts, "StubNew.jsonl"), cwd, store.writer, {
+						suppressBreadcrumb: true,
+					});
+					stub.appendModelChange("anthropic/claude-sonnet-4-5");
+					await stub.ensureOnDisk();
+					await stub.close();
+				},
+			);
+			// A stub an older build wrote: a header alone, no summary. Its spend is not proven: partial, also after the
+			// hub read it.
+			await withPublished(
+				async started => {
+					await costBecomes(started, HUB_READ, "the tree total with an older stub");
+					for (let n = 0; n < 2; n++) {
+						await openHub(started);
+						started.mode.syncRunningSubagentBadge();
+						await costBecomes(started, HUB_READ, `the tree total once the hub read the stub (${n + 1})`);
+						await closeHub(started);
+					}
+				},
+				async (store, _cwd, tree) => {
+					const header = { type: "session", version: 3, id: "StubOld", timestamp: TIMESTAMP, cwd: "/project" };
+					await store.writer.writeText(path.join(tree.artifacts, "StubOld.jsonl"), `${JSON.stringify(header)}\n`);
+				},
+			);
+		}, 240_000);
+
+		it("keeps the label when a worker's journal loses its summary after the Agent Hub read its agent", async () => {
+			await withPublished(async (started, store, tree) => {
+				await openHub(started);
+				await costBecomes(started, KNOWN, "the tree total once the hub read it");
+				await closeHub(started);
+				// Another writer (an older build) rewrites one worker's journal with the same entries: its agent keeps
+				// the history the hub read, and no summary covers the bytes any more.
+				const changed = tree.workers[0]!;
+				await store.writer.writeText(changed, workerTranscript(path.basename(changed, ".jsonl")));
+				await store.writer.drain?.();
+				// The next complete pass (30 s in production, doubling while nothing changes) finds no summary there.
+				await costBecomes(started, HUB_READ, "the label back once that journal lost its summary", 60_000);
+			});
+		}, 120_000);
+
+		it("(b) counts each journal once after a /move with a killed and an idle live worker, label clear, hub opened twice", async () => {
+			await withPublished(async (started, store, tree, cwd) => {
+				await openHub(started);
+				await costBecomes(started, KNOWN, "the tree total once the hub read it");
+				await closeHub(started);
+				// Worker0 killed: aborted, no session. Worker1 idle and live, its own replies 0.375 so far.
+				expect(AgentRegistry.global().setStatus("Worker0", "aborted")).toBe(true);
+				registerLiveWorker("Worker1", tree.workers[1]!, 0.375, started.sessionManager.getSessionId());
+				const expected = `$${OWN_COST.toFixed(2)} (+${((WIDE + DEEP) * WORKER_COST - WORKER_COST + 0.375).toFixed(2)})`;
+				await costBecomes(started, expected, "the tree total before the move");
+				await started.session.moveSession(cwd, path.join(store.sessionDir, "..", "moved"));
+				expect(started.sessionManager.getSessionFile()).not.toBe(tree.rootFile);
+				await costBecomes(started, expected, "the moved tree's total");
+				for (let n = 0; n < 2; n++) {
+					await openHub(started);
+					started.mode.syncRunningSubagentBadge();
+					await costBecomes(started, expected, `the moved tree's total once the hub read it (${n + 1})`);
+					await closeHub(started);
+				}
+			});
+		}, 120_000);
+
+		it("(c) never shows a stale history as exact when the hub's refresh of a worker fails", async () => {
+			await withStore(
+				async (store, cwd, first) => {
+					const second = await writeTree(store, cwd, { compacted: false, published: true });
+					const started = await startInteractive(store, cwd, first.rootFile);
+					try {
+						await openHub(started);
+						await costBecomes(started, KNOWN, "the first root's tree total");
+						await closeHub(started);
+						await started.mode.handleResumeSession(second.rootFile);
+						// Worker0 of the first root spends 0.5 more, through a writer of this build.
+						const worker = await SessionManager.open(first.workers[0]!, cwd, store.writer, {
+							suppressBreadcrumb: true,
+						});
+						worker.appendMessage(reply("more", WORKER_COST));
+						await worker.close();
+						await store.writer.drain?.();
+						await started.mode.handleResumeSession(first.rootFile);
+						// Every read of that worker's history now conflicts: the registry keeps its old 0.5.
+						store.fullRead = async file => {
+							if (file === first.workers[0]) throw new SessionReadConflictError(file);
+						};
+						store.tree = first;
+						await openHub(started);
+						started.mode.syncRunningSubagentBadge();
+						const exact = `$${OWN_COST.toFixed(2)} (+${((WIDE + DEEP + 1) * WORKER_COST).toFixed(2)})`;
+						await costBecomes(started, exact, "the tree total from the worker's own summary");
+					} finally {
+						await started.close();
+					}
+				},
+				{ compacted: false, published: true },
+			);
+		}, 120_000);
+
+		for (const transition of ["fork", "branch"] as const) {
+			it(`(e) shows the copied tree's total, label clear, after a ${transition} whose source worker was killed`, async () => {
+				await withPublished(async (started, _store, tree) => {
+					await openHub(started);
+					await costBecomes(started, KNOWN, "the tree total once the hub read it");
+					await closeHub(started);
+					expect(AgentRegistry.global().setStatus("Worker0", "aborted")).toBe(true);
+					if (transition === "fork") await started.mode.handleForkCommand();
+					else expect((await started.session.branch(tree.lastRequest)).cancelled).toBe(false);
+					expect(started.sessionManager.getSessionFile()).not.toBe(tree.rootFile);
+					// Never the root's own spend shown exact while the copy of its tree is owed or under way.
+					const during = started.cost();
+					expect(during === KNOWN || during?.endsWith(" partial)")).toBe(true);
+					await costBecomes(started, KNOWN, `the copied tree's total after the ${transition}`);
+				});
+			}, 120_000);
+		}
 
 		it("a restart reads whole only the worker its last run wrote, and the tail of every older one", async () => {
 			// Route 3: `--restore` reads subagent transcripts to decide what to go on with, before the prompt. A
@@ -1489,7 +1681,7 @@ for (const { kind, url } of STORES) {
 			);
 		}, 120_000);
 
-		it("shows a zero worker spend as partial in a resumed session with no worker", async () => {
+		it("shows a zero worker spend as partial in a resumed session with no worker until its empty tree is read", async () => {
 			await withStore(async (store, cwd) => {
 				const writer = SessionManager.create(cwd, store.sessionDir, store.writer, { suppressBreadcrumb: true });
 				writer.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -1501,7 +1693,10 @@ for (const { kind, url } of STORES) {
 				const started = await startInteractive(store, cwd, rootFile);
 				try {
 					started.mode.syncRunningSubagentBadge();
-					expect(started.cost()).toBe("$0.25 (+0.00 partial)");
+					// Cut (1) labels the zero partial; once a pass of the published spend listed the tree, empty, there is
+					// no worker spend to show.
+					expect(["$0.25 (+0.00 partial)", "$0.25"]).toContain(started.cost() ?? "(no cost segment)");
+					await costBecomes(started, "$0.25", "the resumed session's spend once its empty tree is read");
 				} finally {
 					await started.close();
 				}
@@ -1524,12 +1719,14 @@ for (const { kind, url } of STORES) {
 					await openHub(started);
 					await closeHub(started);
 					started.mode.syncRunningSubagentBadge();
-					// The tree holds no agent: the HUD offers nothing to load, and the spend stays partial.
-					expect({ before, after: hoverLabel(started.agentsSegment()), cost: started.cost() }).toEqual({
+					// The tree holds no agent: the HUD offers nothing to load. Its spend shows cut (1)'s label until a
+					// complete pass of the published spend reads the tree, empty, and no worker spend is left to show.
+					expect({ before, after: hoverLabel(started.agentsSegment()) }).toEqual({
 						before: UNKNOWN_AGENTS,
 						after: "undefined",
-						cost: "$0.25 (+0.00 partial)",
 					});
+					expect(["$0.25 (+0.00 partial)", "$0.25"]).toContain(started.cost() ?? "(no cost segment)");
+					await costBecomes(started, "$0.25", "the resumed session's spend once its empty tree is read");
 				} finally {
 					await started.close();
 				}
@@ -1633,7 +1830,7 @@ for (const { kind, url } of STORES) {
 		}, 120_000);
 
 		for (const transition of ["fork", "branch"] as const) {
-			it(`labels the ${transition} of a created session with a killed worker partial`, async () => {
+			it(`never bills the ${transition} of a created session for its killed worker, and covers its empty tree`, async () => {
 				await withCreated(async (started, created) => {
 					const killed = runWorker(created, "Killed", 0.5);
 					started.mode.syncRunningSubagentBadge();
@@ -1647,8 +1844,14 @@ for (const { kind, url } of STORES) {
 						const requests = started.sessionManager.getEntries().filter(entry => entry.type === "message");
 						expect((await started.session.branch(requests[2]!.id)).cancelled).toBe(false);
 					}
-					// The copy holds none of the source's workers here, and is not this process's empty tree.
-					await costBecomes(started, "$0.00 (+0.00 partial)", `the ${transition}'s spend`);
+					// The copy holds none of the source's workers here, and is not this process's empty tree: cut (1)
+					// labels it partial, never with the source's spend, until a complete pass of the published spend
+					// lists its tree, empty, and the segment shows no subagent spend at all.
+					started.mode.syncRunningSubagentBadge();
+					expect([undefined, "$0.00 (+0.00 partial)"]).toContain(started.cost());
+					await until(() => started.cost() === undefined, 10_000, {
+						what: `the ${transition}'s empty tree covered`,
+					});
 				});
 			}, 120_000);
 		}
@@ -1674,14 +1877,36 @@ for (const { kind, url } of STORES) {
 			});
 		}, 120_000);
 
-		it("labels a created session's spend partial once its state is restored from a snapshot", async () => {
+		it("labels a created session's spend partial once its state is restored from a snapshot, until a new listing", async () => {
 			await withCreated(async (started, created) => {
 				registerLiveWorker("Live", created.fileOf("Live"), 0.4);
 				started.mode.syncRunningSubagentBadge();
 				expect(started.cost()).toBe("$0.00 (+0.40)");
 				started.sessionManager.restoreState(started.sessionManager.captureState());
-				// No sync is forced: the manager tells the lost provenance, and the status line repaints.
-				await costBecomes(started, "$0.00 (+0.40 partial)", "the spend after the restore");
+				// The manager tells the lost provenance: cut (1) labels it partial, and the published spend covers the
+				// tree again only after a listing that started after the loss (the live worker's own spend is exact).
+				started.mode.syncRunningSubagentBadge();
+				expect(["$0.00 (+0.40 partial)", "$0.00 (+0.40)"]).toContain(started.cost() ?? "(no cost segment)");
+				await costBecomes(started, "$0.00 (+0.40)", "the spend once the tree is listed again");
+			});
+		}, 120_000);
+
+		it("keeps a created session's spend partial after a restore when another writer added a journal before it", async () => {
+			await withCreated(async (started, created) => {
+				registerLiveWorker("Live", created.fileOf("Live"), 0.4);
+				started.mode.syncRunningSubagentBadge();
+				expect(started.cost()).toBe("$0.00 (+0.40)");
+				// A real wait, as in the startup case: the published spend's first pass (after the first frame, on real
+				// storage) lists the tree, empty, and gives the test no signal of its end. A pass still running at the
+				// write below lists the journal itself, so a short wait weakens the check, never fails it.
+				await Bun.sleep(1_500);
+				// Another writer (an older build) puts a worker journal with no summary in the tree, unseen by that pass.
+				const header = { type: "session", version: 3, id: "Other", timestamp: TIMESTAMP, cwd: "/project" };
+				await created.store.writer.writeText(created.fileOf("Other"), `${JSON.stringify(header)}\n`);
+				await created.store.writer.drain?.();
+				started.sessionManager.restoreState(started.sessionManager.captureState());
+				// The lost provenance asks for a new listing, which finds that journal with no summary: partial.
+				await costBecomes(started, "$0.00 (+0.40 partial)", "the spend once the tree is listed again");
 			});
 		}, 120_000);
 
@@ -1746,7 +1971,7 @@ for (const { kind, url } of STORES) {
 			});
 		}, 120_000);
 
-		it("labels the spend of a copied session partial (a foreign import persists one)", async () => {
+		it("labels the spend of a copied session partial until its tree is read (a foreign import persists one)", async () => {
 			await withStore(async (store, cwd) => {
 				const source = SessionManager.create(cwd, store.sessionDir, store.writer, { suppressBreadcrumb: true });
 				source.appendMessage(user("hello"));
@@ -1759,7 +1984,8 @@ for (const { kind, url } of STORES) {
 				const started = await startMode(copy, cwd);
 				try {
 					started.mode.syncRunningSubagentBadge();
-					expect(started.cost()).toBe("$0.25 (+0.00 partial)");
+					expect(["$0.25 (+0.00 partial)", "$0.25"]).toContain(started.cost() ?? "(no cost segment)");
+					await costBecomes(started, "$0.25", "the copy's spend once its empty tree is read");
 				} finally {
 					await started.close();
 				}
@@ -2048,7 +2274,7 @@ for (const { kind, url } of STORES) {
 			});
 		}, 120_000);
 
-		it("labels a created session's spend partial after a reload that adopts another session at the same path", async () => {
+		it("ends a created session's mark after a reload that adopts another session at the same path", async () => {
 			await withCreated(async (started, created) => {
 				registerLiveWorker("Live", created.fileOf("Live"), 0.4, created.id);
 				started.mode.syncRunningSubagentBadge();
@@ -2082,14 +2308,16 @@ for (const { kind, url } of STORES) {
 					adopted,
 					returned: started.sessionManager.getSessionId(),
 					started: started.sessionManager.startedSessionFile(),
-					partial: started.cost()?.endsWith(" partial)"),
 				}).toEqual({
 					before: "$0.00 (+0.40)",
 					adopted: header.id,
 					returned: created.id,
 					started: false,
-					partial: true,
 				});
+				// Cut (1)'s mark is gone, so its own rule labels the spend partial; the published spend covers the
+				// tree again once a complete pass lists it (here: the live worker alone, its own spend read).
+				expect(["$0.00 (+0.40 partial)", "$0.00 (+0.40)"]).toContain(started.cost() ?? "(no cost segment)");
+				await costBecomes(started, "$0.00 (+0.40)", "the spend once the tree is listed again");
 			});
 		}, 120_000);
 

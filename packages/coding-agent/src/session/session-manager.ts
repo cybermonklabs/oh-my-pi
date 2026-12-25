@@ -224,7 +224,26 @@ import {
 } from "./session-reducers";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import "./core-reducers";
-import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
+import {
+	addEntryUsage,
+	emptyUsageStatistics,
+	entryUsage,
+	storedUsageDirectSpend,
+	storedUsageOrigins,
+	taskUsageFrom,
+	usageReducer,
+} from "./session-usage";
+import { directSpendOf, type SessionSpend } from "./session-spend";
+import {
+	carrySpendSidecar,
+	copyTreeJournals,
+	heldJournalSpend,
+	markUncopiedJournals,
+	isSpendSidecarName,
+	moveSpendSidecar,
+	notJournalOrSidecar,
+	removeSpendSidecar,
+} from "./session-storage";
 import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
 import {
 	computeDefaultSessionDir,
@@ -440,6 +459,71 @@ export async function copySessionArtifacts(
 	destinationSessionFile: string,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<void> {
+	const destination = path.resolve(destinationSessionFile);
+	artifactsCopiesInFlight.set(destination, (artifactsCopiesInFlight.get(destination) ?? 0) + 1);
+	try {
+		await copySessionArtifactsNow(sourceSessionFile, destinationSessionFile, storage);
+	} finally {
+		const left = (artifactsCopiesInFlight.get(destination) ?? 1) - 1;
+		if (left > 0) artifactsCopiesInFlight.set(destination, left);
+		else artifactsCopiesInFlight.delete(destination);
+		artifactsCopyOwed.delete(destination);
+		for (const listener of artifactsCopiedListeners) {
+			try {
+				listener(destinationSessionFile);
+			} catch (err) {
+				logger.warn("Session artifacts copy listener failed", {
+					destinationSessionFile,
+					error: toError(err).message,
+				});
+			}
+		}
+	}
+}
+
+/** Sessions a fork made whose artifacts copy is owed: the fork's caller copies the tree next. */
+const artifactsCopyOwed = new Set<string>();
+/** Copies of a session's artifacts tree under way, by resolved destination session file. */
+const artifactsCopiesInFlight = new Map<string, number>();
+const artifactsCopiedListeners = new Set<(sessionFile: string) => void>();
+
+/**
+ * Whether a copy of a session's artifacts tree (its subagent journals) into `sessionFile`'s tree is owed or under
+ * way in this process: what the tree holds now is not all it will hold.
+ *
+ * A copy that ended without filling the tree is recorded here only when it could not leave its mark. It leaves an empty journal for each one it
+ * could not write (`markUncopiedJournals`), written **through the storage the copy used**, so what carries the
+ * mark is whatever that storage lists: a file on file storage, a row on a key-indexed one. That is what makes it
+ * incomplete to every reader of the tree — in this process and in any later one, and under any rename the session
+ * takes — rather than to readers of one backend. A mark made on disk would be invisible to the listing a keyed
+ * store's reader uses, and a process-local mark could not survive at all: it is keyed to the path the session
+ * had, and a `/move` or a second fork copies the short tree to a new path, where the copy succeeds, nothing is
+ * marked, and the label clears over a total that already lost spend.
+ */
+export function artifactsCopyPending(sessionFile: string): boolean {
+	const key = path.resolve(sessionFile);
+	return artifactsCopyOwed.has(key) || artifactsCopiesInFlight.has(key) || artifactsCopyUnmarked.has(key);
+}
+
+/**
+ * Sessions whose tree lost journals that could **not** be marked. The tree-resident mark is the mechanism and this
+ * is its fallback, each covering what the other cannot: the mark survives this process, a rename, a `/move` and a
+ * second fork, and this survives the storage being unable to take it — which is the same disk or the same
+ * unreachable store that made the copy fail in the first place, so the two fail together by construction.
+ */
+const artifactsCopyUnmarked = new Set<string>();
+
+/** Call `listener` with the destination session file each time a copy of an artifacts tree ends. Returns the unsubscribe. */
+export function onArtifactsCopied(listener: (sessionFile: string) => void): () => void {
+	artifactsCopiedListeners.add(listener);
+	return () => artifactsCopiedListeners.delete(listener);
+}
+
+async function copySessionArtifactsNow(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	storage: SessionStorage,
+): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
 	let realSource = sourceSessionFile;
@@ -456,6 +540,8 @@ export async function copySessionArtifacts(
 	// One stored tree for both keys: nothing to copy. On a store that keeps keys as given, a relative key's tree
 	// copies to the absolute key it resolves to, while the one directory on disk both name is left as it is.
 	if (sameSessionKey(storage, sourceStoredDir, destinationArtifactsDir)) return;
+	/** Whether any copier below could not do all of its work: the tree is then marked once, at the end. */
+	let incomplete = false;
 	try {
 		if (
 			path.resolve(sourceArtifactsDir) !== path.resolve(destinationArtifactsDir) &&
@@ -465,14 +551,34 @@ export async function copySessionArtifacts(
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
 			await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
+			// The journals are copied by `copyTreeJournals`, not by `cp`, so whether this copy wrote a given journal
+			// is known rather than inferred from its state: only a journal this copy created takes its source's
+			// summary, and one already there keeps its own (session-storage.ts).
 			await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
 				recursive: true,
 				force: false,
 				errorOnExist: false,
+				filter: notJournalOrSidecar,
 			});
+			// A fork keeps its source, so a journal it could not copy costs that journal rather than the copy. It
+			// is not nothing, though: the tree then holds less than the fork asked for, and a listing of it would
+			// otherwise read as a complete inventory of a tree whose every journal has a valid summary, clearing
+			// the `partial` label over a total that quietly lost spend. The failure is warned, as it was when
+			// `fs.cp` carried the journals and threw, and the destination is marked incomplete so no reader takes
+			// its tree for the whole of it.
+			const { failed } = await copyTreeJournals(sourceArtifactsDir, destinationArtifactsDir, { replace: false });
+			if (failed.length > 0) {
+				incomplete = true;
+				logger.warn("Some session journals were not copied", {
+					sourceArtifactsDir,
+					destinationArtifactsDir,
+					failed,
+				});
+			}
 		}
 	} catch (error) {
 		if (!isEnoent(error)) {
+			incomplete = true;
 			logger.warn("Failed to copy session artifacts", {
 				sourceArtifactsDir,
 				destinationArtifactsDir,
@@ -490,11 +596,39 @@ export async function copySessionArtifacts(
 			storage instanceof FileSessionStorage ? "*.jsonl" : "*",
 		);
 	} catch (error) {
+		incomplete = true;
 		logger.warn("Failed to copy subagent transcripts", {
 			sourceArtifactsDir: sourceStoredDir,
 			destinationArtifactsDir,
 			error: toError(error).message,
 		});
+	}
+	// Last, after every copier has had its turn: two of them cover the journals on file storage, and a journal one
+	// could not write the other often can. What is still missing is what this copy lost, and an empty journal with
+	// no sidecar left for each keeps the tree incomplete to every reader. Marking any earlier would put a
+	// placeholder where `copyTranscriptTree` was about to put the journal itself, which never replaces a file
+	// already at its destination — a mark that caused the loss it reports.
+	// Through the storage, from the tree the storage copy read: on a key-indexed store the journals are keys, and
+	// only a mark written as one is something its listing — the status line's — can see.
+	if (incomplete) {
+		const unmarked = await markUncopiedJournals(storage, sourceStoredDir, destinationArtifactsDir)
+			.then(result => result.unmarked)
+			.catch(err => {
+				logger.debug("Uncopied session journals not marked", { error: toError(err).message });
+				return [destinationArtifactsDir];
+			});
+		if (unmarked.length > 0) {
+			// The mark could not be written, and the condition that makes a mark necessary is the one that stops
+			// it being written: a disk with no room fails the journal copy, the transcript copy and the mark's own
+			// staged write alike. Without this the tree would read complete and exact while it is short, which is
+			// the loss the mark exists to report going unreported. Said at `warn`, as every copy failure beside it
+			// is, and held in this process as well, so the label stands here until the tree is marked for good.
+			artifactsCopyUnmarked.add(path.resolve(destinationSessionFile));
+			logger.warn("Some lost session journals could not be marked", {
+				destinationArtifactsDir,
+				unmarked,
+			});
+		}
 	}
 }
 
@@ -515,12 +649,30 @@ async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: 
 		await fs.promises.rename(from, to);
 		return;
 	}
+	if (isSpendSidecarName(from)) {
+		// Its journal's move binds it again (below); one with no journal beside it names nothing.
+		if (!fs.existsSync(from.slice(0, -".spend".length))) await fs.promises.unlink(from).catch(() => undefined);
+		return;
+	}
+	// A link moves the file's change time: the journal's summary, read before, is bound again after.
+	const held = heldJournalSpend(from);
 	try {
 		await fs.promises.link(from, to);
 	} catch (err) {
 		if (isEexist(err)) throw err;
 		await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
+		// A copy is a new file: it takes the summary read of the source before the copy, while the source still is
+		// what that reading named.
+		carrySpendSidecar(from, to, held);
+		await unlinkMovedSource(from, to);
+		removeSpendSidecar(from);
+		return;
 	}
+	await unlinkMovedSource(from, to);
+	moveSpendSidecar(from, to, held);
+}
+
+async function unlinkMovedSource(from: string, to: string): Promise<void> {
 	try {
 		await fs.promises.unlink(from);
 	} catch (err) {
@@ -1809,6 +1961,11 @@ interface SessionFileBody {
 	readonly bytes: number;
 	readonly oversizedLines: ReadonlySet<string>;
 	stamp: SessionBodyStamp;
+	/**
+	 * This session's direct spend over the body's entries, taken when the body was made: the `spendCost` its whole
+	 * write publishes (`SessionStorageWriteOptions`); undefined when it cannot be read.
+	 */
+	readonly spendCost: number | undefined;
 }
 
 /**
@@ -2433,6 +2590,8 @@ export class SessionManager {
 	 * under its kept claim.
 	 */
 	#startedSessionFile: string | undefined;
+	/** The origins {@link #preCutUsageOrigins} decoded, with the resume record they came from. */
+	#preCutOrigins: { record: unknown; origins: Record<string, true> | undefined } | undefined;
 	/**
 	 * The session id `#resetToNewSession` created with {@link #startedSessionFile}: a load that adopts another id at
 	 * the same path (a missing or empty journal gets a new one) ends the mark at once, before the load returns.
@@ -4340,7 +4499,7 @@ export class SessionManager {
 					refused = !commitGuard();
 					return !refused;
 				});
-			const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard };
+			const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard, spendCost: body.spendCost };
 			try {
 				await (this.#storage.writeLinesAtomic
 					? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -5186,6 +5345,7 @@ export class SessionManager {
 		const headerLine = this.#lineFor(this.#header, mask);
 		const entries = this.#entries;
 		const entryCount = entries.length;
+		const spendCost = this.#spendThrough(entryCount);
 		const manager = this;
 		const maskPass = { walked: 0, same: 0, storedSame: 0 };
 		const layout: SessionLineLayout = {
@@ -5246,6 +5406,7 @@ export class SessionManager {
 				return oversizedLines;
 			},
 			stamp,
+			spendCost,
 		};
 	}
 
@@ -5348,7 +5509,7 @@ export class SessionManager {
 				this.#closeWriterEventually();
 				for (let recoveries = 0; ; recoveries++) {
 					try {
-						const options = { expectedSize: this.#expectedDiskSize };
+						const options = { expectedSize: this.#expectedDiskSize, spendCost: body.spendCost };
 						if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 						else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);
 						break;
@@ -5599,6 +5760,7 @@ export class SessionManager {
 					const options = {
 						expectedSize: this.#expectedDiskSize,
 						commitGuard: () => !this.#released && this.#diskEpoch === epoch,
+						spendCost: body.spendCost,
 					};
 					try {
 						await (this.#storage.writeLinesAtomic
@@ -5809,6 +5971,87 @@ export class SessionManager {
 	}
 
 	/**
+	 * This session's direct spend ({@link directSpendOf}) through its entries before `end`: the usage fold's lifetime
+	 * total, less what the fold counted for the entries from `end` on. The fold counts each origin (`copyOf ?? id`) at
+	 * its first entry: every entry without `copyOf` counted, and a copy counted only where no entry before it, loaded
+	 * or before the cut of a session read from it on (the origins its resume record's usage state counted), holds its
+	 * origin. Undefined when the fold cannot be read, or a later copy's origin cannot be placed.
+	 */
+	#spendThrough(end: number): number | undefined {
+		let kept = 0;
+		let removed = 0;
+		let total: number | undefined;
+		try {
+			total = directSpendOf(this.getUsageStatistics());
+		} catch {
+			return undefined;
+		}
+		if (total === undefined) return undefined;
+		const entries = this.#entries;
+		for (let index = 0; index < entries.length; index++) {
+			const entry = entries[index]!;
+			// A completed `task` result's usage is the child's: the direct total never counted it.
+			if (entry.type !== "model_usage" && !(entry.type === "message" && entry.message.role === "assistant"))
+				continue;
+			const origin = entry.copyOf;
+			if (origin !== undefined) {
+				let counted = this.#index.has(origin);
+				for (let before = 0; before < index && !counted; before++) counted = entries[before]!.copyOf === origin;
+				if (!counted && this.#history) {
+					const preCut = this.#preCutUsageOrigins();
+					if (!preCut) return undefined;
+					counted = Object.hasOwn(preCut, origin);
+				}
+				if (counted) continue;
+			}
+			if (index < end) kept += entryUsage(entry)?.cost.total ?? 0;
+			else removed += entryUsage(entry)?.cost.total ?? 0;
+		}
+		// The spend before the cut, plus what the entries before `end` hold, each taken from where it is recorded:
+		// never the lifetime total less the rest. That subtraction is of two sums that do not cancel in binary
+		// floating point — $7.315 less $7.31 published half a cent as 0.004999999999999893, which a two-decimal
+		// display reads as $0.00, and a copy of the journal carries the residue on — and a later cost can be large
+		// enough to leave nothing of the prefix at all. Which source to use is decided by the session's history,
+		// not by comparing two floats: a session reading from a compaction's record takes the record's own stored
+		// totals as its baseline, and one that holds its whole history has none. Only a record this build cannot
+		// read leaves the subtraction, and then the figure is no worse than the fold it came from.
+		const baseline = this.#preCutDirectSpend();
+		if (baseline === undefined) return Math.max(0, total - removed);
+		return Math.max(0, baseline + kept);
+	}
+
+	/**
+	 * The direct spend of everything before the cut this session reads from: 0 for a session that holds its whole
+	 * history, the resume record's own stored totals for one that does not, and undefined for a record this build
+	 * cannot read. Taken from what was recorded, so no later cost enters it.
+	 */
+	#preCutDirectSpend(): number | undefined {
+		const record = this.#history?.record;
+		if (!record) return this.#history ? undefined : 0;
+		try {
+			return storedUsageDirectSpend(decodeReducerState(record.reducers, usageReducer.id));
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** The origins the resume record of a session read from its newest compaction's cut on counted, once decoded. */
+	#preCutUsageOrigins(): Record<string, true> | undefined {
+		const record = this.#history?.record;
+		if (!record) return undefined;
+		if (this.#preCutOrigins?.record !== record) {
+			let origins: Record<string, true> | undefined;
+			try {
+				origins = storedUsageOrigins(decodeReducerState(record.reducers, usageReducer.id));
+			} catch {
+				origins = undefined;
+			}
+			this.#preCutOrigins = { record, origins };
+		}
+		return this.#preCutOrigins.origins;
+	}
+
+	/**
 	 * Append every entry past `durable`'s issued position to the session file,
 	 * which holds exactly what the frontier issued. Never throws; a failure is
 	 * latched and the entries stay unsaved.
@@ -5847,7 +6090,9 @@ export class SessionManager {
 					bytes += lineBytes;
 					line = undefined;
 				}
-				this.#appendTailChunk(writer, durable, from, to, chunk, bytes);
+				const cost = this.#spendThrough(to);
+				const spend = cost === undefined ? undefined : { cost, size: durable.issuedSize + bytes };
+				this.#appendTailChunk(writer, durable, from, to, chunk, bytes, spend);
 				for (let index = from; index < to; index++) {
 					const entry = this.#entries[index]!;
 					const observed = layout.lines.get(entry.id)!;
@@ -5873,7 +6118,8 @@ export class SessionManager {
 
 	/**
 	 * Append `chunk`, the `bytes` of serialized entries `[start, end)` that
-	 * follow the frontier's issued position, and advance the frontier over
+	 * follow the frontier's issued position, with `spend`, this session's spend
+	 * through them ({@link SessionSpend}), and advance the frontier over
 	 * them: at once on storage that applies the bytes before returning, on
 	 * confirmation on a deferring backend. Throws when the writer refuses it.
 	 */
@@ -5884,11 +6130,12 @@ export class SessionManager {
 		end: number,
 		chunk: string,
 		bytes: number,
+		spend: SessionSpend | undefined,
 	): void {
 		// File writers apply the bytes to the OS page cache before returning,
 		// so a software crash right after still keeps them.
 		if (writer.appendSync && !this.#storage.defersSyncPublish) {
-			writer.appendSync(chunk);
+			writer.appendSync(chunk, spend);
 			durable.confirmed = durable.issued = end;
 			durable.confirmedSize = durable.issuedSize = durable.issuedSize + bytes;
 			this.#expectedDiskSize = durable.confirmedSize;
@@ -5900,9 +6147,9 @@ export class SessionManager {
 		// issued position lets the next append extend past these entries, and
 		// the durable size advances only on confirmation, so a lost publish
 		// never leaves the CAS token describing bytes the store never accepted.
-		if (writer.appendSync) writer.appendSync(chunk);
+		if (writer.appendSync) writer.appendSync(chunk, spend);
 		const appendedTo = this.#sessionFile ?? "";
-		const confirmation = writer.appendSync ? writer.flush() : writer.append(chunk);
+		const confirmation = writer.appendSync ? writer.flush() : writer.append(chunk, spend);
 		const startSize = durable.issuedSize;
 		durable.issued = end;
 		durable.issuedSize += bytes;
@@ -8257,6 +8504,9 @@ export class SessionManager {
 		// The fork is another journal that holds the same entries under the same ids.
 		this.#journal = { copiedFrom: this.#journal };
 
+		// The caller copies the session's artifacts tree (its subagent journals) into the fork next: until that copy
+		// ends, the fork's tree is not all there ({@link artifactsCopyPending}).
+		artifactsCopyOwed.add(path.resolve(this.#sessionFile));
 		await this.#rewriteAtomically();
 		this.#notifySessionFileChanged(oldSessionFile);
 		return { oldSessionFile, newSessionFile: this.#sessionFile };
@@ -9101,6 +9351,9 @@ export class SessionManager {
 			// release reports its own failure, and every write settled above.
 			await this.#storage.drain(this.#sessionFile).catch(() => undefined);
 			this.#forgetMoveOffs();
+			// The journal's last write (and its spend summary) has landed or failed: a reader may read its summary
+			// now. A held transcript settles when it is sent or dropped (see #heldSent, #dropHeld).
+			if (!this.#heldBasis) SessionManager.#journalSettled(this.#sessionFile);
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
 		this.#releaseHeldPaths();
@@ -9348,7 +9601,10 @@ export class SessionManager {
 				}
 				if (!this.#storedAsLeft(left, now.state, now.first))
 					return this.#dropHeld(sessionFile, "another writer changed the file");
-				const options = { expectedSize: now.state.kind === "present" ? now.state.size : null };
+				const options = {
+					expectedSize: now.state.kind === "present" ? now.state.size : null,
+					spendCost: body.spendCost,
+				};
 				try {
 					await (this.#storage.writeLinesAtomic
 						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
@@ -9380,11 +9636,37 @@ export class SessionManager {
 		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
 		this.#materializeOwnFreshBreadcrumb();
 		this.#unhold();
+		SessionManager.#journalSettled(this.#sessionFile);
 	}
 
 	#dropHeld(sessionFile: string, reason: string): void {
 		logger.warn("Dropped a held session transcript", { sessionFile, reason });
 		this.#unhold();
+		SessionManager.#journalSettled(sessionFile);
+	}
+
+	static readonly #journalSettledListeners = new Set<(sessionFile: string) => void>();
+
+	/**
+	 * Call `listener` with a journal's path each time a manager of this process stops writing it: its close settled
+	 * (landed, or failed with nothing held), or the transcript a refused close held was sent or dropped. The journal's
+	 * spend summary then names its last write, so a reader that kept a writer's live spend reads the summary now.
+	 * Returns the unsubscribe.
+	 */
+	static onJournalSettled(listener: (sessionFile: string) => void): () => void {
+		SessionManager.#journalSettledListeners.add(listener);
+		return () => SessionManager.#journalSettledListeners.delete(listener);
+	}
+
+	static #journalSettled(sessionFile: string | undefined): void {
+		if (!sessionFile) return;
+		for (const listener of SessionManager.#journalSettledListeners) {
+			try {
+				listener(sessionFile);
+			} catch (err) {
+				logger.warn("Session journal settle listener failed", { sessionFile, error: toError(err).message });
+			}
+		}
 	}
 
 	/** Drop this manager's move-offs from `sessionMoveOffs`, and from its own record of files it moved off. */
@@ -12050,6 +12332,7 @@ export class SessionManager {
 			try {
 				await manager.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), {
 					expectedSize: null,
+					spendCost: body.spendCost,
 				});
 			} catch (error) {
 				if (!(error instanceof SessionWriteConflictError)) throw error;
@@ -12156,7 +12439,10 @@ export class SessionManager {
 			cwd: path.resolve(cwd),
 		};
 		const file = path.join(sessionDir, `${fileSafeTimestamp(timestamp)}_${id}.jsonl`);
-		storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
+		// No entry yet: the spend it publishes is 0.
+		storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`, {
+			spendCost: 0,
+		});
 		return file;
 	}
 
