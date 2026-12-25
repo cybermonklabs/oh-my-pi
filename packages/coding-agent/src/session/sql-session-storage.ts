@@ -566,6 +566,42 @@ interface DialectQueries {
 	 * longer holding the same bytes at its offset (see {@link readParts}).
 	 */
 	partRowids: { next: Statement; insert: Statement } | undefined;
+	/**
+	 * PostgreSQL: the statements with which a full write keeps the stored
+	 * parts at the session's end whose bytes it leaves as they are (see
+	 * `SqlSessionStorageBackend.#keptRun`); undefined on MySQL and SQLite,
+	 * whose full writes replace every part.
+	 * - `layout`: the session row of `@path` and its parts, in one statement
+	 *   that returns no stored byte: one row per part in `start_offset` order,
+	 *   each with the row's `byte_len` and the byte length of its own `content`
+	 *   (`content_len`), and the part's start, byte length (`len`), the SHA-256
+	 *   of its bytes in hex (`digest`), computed on the server, and its row
+	 *   identity (`id`). A session with no part gives one row whose part
+	 *   columns are null; no session row, none.
+	 * - `check`: the start and row identity of each part of `@path` from
+	 *   `@from` on, in order, locked until the transaction ends.
+	 * - `deleteBefore`: delete the parts of `@path` that start before `@from`.
+	 * - `shift`: move the parts of `@path` from `@from` on by `@shift` bytes,
+	 *   in one statement. PostgreSQL checks the primary key at each row it
+	 *   updates, so this serves only when no part lands on the start of
+	 *   another: when each is longer than the shift.
+	 * - `shiftAside` and `shiftBack`: the same move in two statements, for any
+	 *   lengths: each part from `@from` on to `-1 - (start + @shift)`, an
+	 *   offset below 0 no part has, then each part below 0 to `-1 - start`.
+	 *
+	 * An update that moves a part gives it a new `xmin` and keeps its TOAST
+	 * value: a part stored out of line costs a new row version, not its bytes.
+	 */
+	keptParts:
+		| {
+				layout: Statement;
+				check: Statement;
+				deleteBefore: Statement;
+				shift: Statement;
+				shiftAside: Statement;
+				shiftBack: Statement;
+		  }
+		| undefined;
 	/** The blob table, `<table>_blobs`: one row per SHA-256 of a blob a session references and cannot draw again. */
 	createBlobsTable: string;
 	/** Add a blob row unless its hash has one; answers a row only when it added one (MySQL: `affectedRows`). */
@@ -1076,6 +1112,43 @@ interface PartRow {
 /** `stagedBytes` row. */
 interface StagedPartRow {
 	len: number | bigint | string;
+}
+
+/** `keptParts.layout` row: the session row's sizes, and one part's start, size, digest and identity (null for none). */
+interface PartLayoutRow {
+	byte_len: number | bigint | string | null;
+	content_len: number | bigint | string;
+	start_offset: number | bigint | string | null;
+	len: number | bigint | string | null;
+	digest: string | null;
+	id: string | null;
+}
+
+/** `keptParts.check` row. */
+interface KeptPartRow {
+	start_offset: number | bigint | string;
+	id: string;
+}
+
+/** `bytes` bytes of a body from byte `start`. */
+interface ByteRange {
+	start: number;
+	bytes: number;
+}
+
+/**
+ * PostgreSQL: the stored parts a full write keeps (see
+ * `SqlSessionStorageBackend.#keptRun`): those from `from` on, each moved by
+ * `shift` bytes (the new size less the stored one), so the new body's bytes
+ * from `from + shift` on are theirs and the write inserts only the bytes
+ * before. `parts` holds each one's start, byte length and row identity as
+ * the layout read found them; the swap finds them again under lock before
+ * it keeps them.
+ */
+interface KeptRun {
+	from: number;
+	shift: number;
+	parts: ReadonlyArray<{ offset: number; bytes: number; id: string }>;
 }
 
 /** `readChunksDigest` row: the digest in upper-case hex. */
@@ -2503,9 +2576,11 @@ function buildQueries(
 			? `AND EXISTS (SELECT 1 FROM ${parts} AS p WHERE p.path = @path ` +
 				`AND p.start_offset = ${bigint("@anchor")} AND ${partId} = @anchor_id) `
 			: "") +
-		// PostgreSQL's `xmin` changes with every insert, so the first part's identity is enough there. SQLite
-		// also finds the last part fetched unchanged, as a writer older than its rowid rule reuses rowids, and so
-		// does SQLite for a part the rule has no room for (see DialectQueries.partRowids).
+		// PostgreSQL's `xmin` changes with every insert and update. A full write inserts every part up to its last
+		// change and updates each kept part after it that it moves (see SqlSessionStorageBackend.#keptRun), so the
+		// first part's identity is enough there: a read that starts in a kept part it did not move reads only bytes
+		// both bodies hold. SQLite also finds the last part fetched unchanged, as a writer older than its rowid rule
+		// reuses rowids, and so does SQLite for a part the rule has no room for (see DialectQueries.partRowids).
 		(adapter === "sqlite"
 			? `AND (@last < 0 OR EXISTS (SELECT 1 FROM ${parts} AS q WHERE q.path = @path AND q.start_offset = @last ` +
 				"AND q.content = @last_content)) "
@@ -2763,6 +2838,35 @@ function buildQueries(
 						next: sql(`SELECT CAST(${nextRowid} AS TEXT) AS next_rowid FROM ${parts}`),
 						insert: sql(
 							`INSERT INTO ${parts} (rowid, path, start_offset, content) VALUES (@rowid, @path, @offset, @content)`,
+						),
+					}
+				: undefined,
+		keptParts:
+			adapter === "postgres"
+				? {
+						// Each part's bytes are converted once: `OFFSET 0` keeps the subquery from being inlined into both uses.
+						layout: sql(
+							`SELECT f.byte_len, ${byteLengthOf("f.content")} AS content_len, b.start_offset, ` +
+								"octet_length(b.bytes) AS len, encode(sha256(b.bytes), 'hex') AS digest, b.id " +
+								`FROM ${table} AS f LEFT JOIN LATERAL (SELECT p.start_offset, ` +
+								`convert_to(p.content, 'UTF8') AS bytes, ${partId} AS id FROM ${parts} AS p ` +
+								"WHERE p.path = f.path OFFSET 0) AS b ON true WHERE f.path = @path ORDER BY b.start_offset",
+						),
+						check: sql(
+							`SELECT p.start_offset, ${partId} AS id FROM ${parts} AS p WHERE p.path = @path ` +
+								`AND p.start_offset >= ${bigint("@from")} ORDER BY p.start_offset FOR UPDATE`,
+						),
+						deleteBefore: sql(`DELETE FROM ${parts} WHERE path = @path AND start_offset < ${bigint("@from")}`),
+						shift: sql(
+							`UPDATE ${parts} SET start_offset = start_offset + ${bigint("@shift")} ` +
+								`WHERE path = @path AND start_offset >= ${bigint("@from")}`,
+						),
+						shiftAside: sql(
+							`UPDATE ${parts} SET start_offset = -1 - (start_offset + ${bigint("@shift")}) ` +
+								`WHERE path = @path AND start_offset >= ${bigint("@from")}`,
+						),
+						shiftBack: sql(
+							`UPDATE ${parts} SET start_offset = -1 - start_offset WHERE path = @path AND start_offset < 0`,
 						),
 					}
 				: undefined,
@@ -3286,6 +3390,45 @@ const CHUNKS_DIGEST_BYTES = 16;
  */
 function partDigest(offset: number, bytes: Uint8Array): Buffer {
 	return new Bun.CryptoHasher("sha256").update(`${offset}:`).update(bytes).digest();
+}
+
+/**
+ * From one pass over `chunks`: the SHA-256 in hex of the bytes in each of
+ * `ranges` (in order, none overlapping; a range the bytes do not reach to its
+ * end gets none), and of all the bytes (`whole`). What a streamed full write
+ * compares with the stored parts' digests (see `SqlSessionStorageBackend.#keptRun`).
+ */
+async function rangeDigests(
+	chunks: AsyncIterable<Uint8Array>,
+	ranges: readonly ByteRange[],
+): Promise<{ digests: string[]; whole: string }> {
+	const digests: string[] = [];
+	const whole = new Bun.CryptoHasher("sha256");
+	let hasher = new Bun.CryptoHasher("sha256");
+	let position = 0;
+	for await (const chunk of chunks) {
+		whole.update(chunk);
+		const end = position + chunk.byteLength;
+		// The bytes of each range this chunk reaches, and the digest of each range it ends.
+		for (let range = ranges[digests.length]; range; range = ranges[digests.length]) {
+			const from = Math.max(range.start, position);
+			const to = Math.min(range.start + range.bytes, end);
+			if (from < to) hasher.update(chunk.subarray(from - position, to - position));
+			if (range.start + range.bytes > end) break;
+			digests.push(hasher.digest("hex"));
+			hasher = new Bun.CryptoHasher("sha256");
+		}
+		position = end;
+	}
+	return { digests, whole: whole.digest("hex") };
+}
+
+/** `chunks`, each added to `hasher` as it goes by. */
+async function* hashedChunks(chunks: AsyncIterable<Uint8Array>, hasher: Bun.CryptoHasher): AsyncGenerator<Uint8Array> {
+	for await (const chunk of chunks) {
+		hasher.update(chunk);
+		yield chunk;
+	}
 }
 
 /**
@@ -6210,16 +6353,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * over the bytes it yielded, so it yields one body's bytes or fails.
 	 *
 	 * A full write or a delete replaces every part of the session, the one the
-	 * read starts at included. So on PostgreSQL and SQLite the query of each
-	 * page also checks, in the same statement, that this part still has the row
-	 * identity the first query saw, and finds no parts when it does not: its
-	 * `xmin`, which changes with every insert, or its rowid, which no part
-	 * inserted in a later millisecond takes over (see
-	 * `DialectQueries.partRowids`). A page with no part where the read is, a
-	 * part that does not start where the previous one ended, or parts that end
-	 * short of the size mean a full write or a delete replaced the parts during
-	 * the read; it then fails with {@link SessionReadConflictError} instead of
-	 * yielding a mix of two bodies.
+	 * read starts at included; on PostgreSQL a full write keeps the parts after
+	 * its last change ({@link #keptRun}), so a read that starts in one it did
+	 * not move reads on only bytes both bodies hold. So on PostgreSQL and
+	 * SQLite the query of each page also checks, in the same statement, that
+	 * this part still has the row identity the first query saw, and finds no
+	 * parts when it does not: its `xmin`, which changes with every insert and
+	 * update, or its rowid, which no part inserted in a later millisecond
+	 * takes over (see `DialectQueries.partRowids`). A page with no part where
+	 * the read is, a part that does not start where the previous one ended,
+	 * or parts that end short of the size mean a full write or a delete
+	 * replaced the parts during the read; it then fails with
+	 * {@link SessionReadConflictError} instead of yielding a mix of two bodies.
 	 *
 	 * A writer older than SQLite's rowid rule still hands a new part the
 	 * largest rowid plus one, which after a delete or a truncate can be the
@@ -6675,12 +6820,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const sid = this.#ids ? storedSessionId(content) : undefined;
+		// PostgreSQL: the stored parts at the session's end that this content leaves as they are stay (see
+		// #keptRun). A write that creates the session finds none.
+		const kept =
+			expectedSize === null
+				? undefined
+				: await this.#keptRun("writeFull", path, bytes.byteLength, async ranges =>
+						ranges.map(range =>
+							new Bun.SHA256().update(bytes.subarray(range.start, range.start + range.bytes)).digest("hex"),
+						),
+					);
 		await this.#withBlobRefs(named, allowGone =>
 			this.#fencedTransaction("writeFull", fences, async transaction => {
 				this.#wrote(path);
 				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
 				// A created session also drops parts orphaned under its path.
-				await this.#replaceParts(transaction, path, bytes);
+				await this.#replaceParts(transaction, path, bytes, kept);
 				await this.#setIdRow(transaction, path, sid);
 				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
 				await this.#addRefs(transaction, path, named, allowGone, true);
@@ -6700,6 +6855,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * own. Each of these transactions writes under `path`'s lease, as
 	 * {@link writeFull}'s one transaction does: behind the claim fence, so the
 	 * swap commits only while this store may write the session.
+	 *
+	 * On PostgreSQL, given `again`, which yields the same bytes as `chunks`
+	 * from a pass of its own, the write first reads the session's stored
+	 * layout and the body from `again`, to find the stored parts at the
+	 * session's end that the body leaves as they are ({@link #keptRun}). Only
+	 * the bytes before them are staged; the swap keeps those parts, moved by
+	 * an update of their offset when the bytes before them changed length,
+	 * and fails as a conflict when another writer changed them since that
+	 * read. `chunks` must give the bytes that pass read, or the write fails
+	 * before the swap.
 	 */
 	async writeFullStream(
 		path: string,
@@ -6708,6 +6873,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		again?: () => AsyncIterable<Uint8Array>,
 	): Promise<void> {
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
@@ -6719,6 +6885,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#fencedTransaction("writeFullStream", fences, work);
 		};
 		try {
+			// PostgreSQL: the kept parts, and the SHA-256 of the body as the pass over `again` that found them read it.
+			let body: string | undefined;
+			const kept =
+				again && expectedSize !== null
+					? await this.#keptRun("writeFullStream", path, byteLength, async ranges => {
+							const pass = await rangeDigests(again(), ranges);
+							body = pass.whole;
+							return pass.digests;
+						})
+					: undefined;
+			// Only the bytes before the kept parts are staged; the swap keeps those parts where they are stored.
+			const stageEnd = kept ? kept.from + kept.shift : byteLength;
+			const streamedHash = kept ? new Bun.CryptoHasher("sha256") : undefined;
+			let streamed = 0;
 			let staged = 0;
 			let batch: Array<{ offset: number; content: string }> = [];
 			// The blobs the content names, as writeFull finds them in its whole text.
@@ -6734,18 +6914,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}
 				});
 			};
-			for await (const part of utf8Parts(chunks, PART_BYTES)) {
+			for await (const part of utf8Parts(streamedHash ? hashedChunks(chunks, streamedHash) : chunks, PART_BYTES)) {
 				named.add(part.text);
 				if (this.#ids && head.length < SESSION_HEADER_PREFIX_BYTES) {
 					head += part.text.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
 				}
-				batch.push({ offset: staged, content: part.text });
-				staged += part.byteLength;
-				if (batch.length === STAGING_PARTS_PER_TRANSACTION) await insertBatch();
+				// A part that holds the end of the staged bytes is cut there, where a kept part starts: on a character
+				// boundary.
+				const stage = Math.min(part.byteLength, stageEnd - streamed);
+				if (stage > 0) {
+					const content =
+						stage === part.byteLength ? part.text : Buffer.from(part.text).toString("utf8", 0, stage);
+					batch.push({ offset: streamed, content });
+					staged += stage;
+					if (batch.length === STAGING_PARTS_PER_TRANSACTION) await insertBatch();
+				}
+				streamed += part.byteLength;
 			}
 			if (batch.length > 0) await insertBatch();
-			if (staged !== byteLength) {
-				throw new Error(`SqlSessionStorage: a full write of ${path} streamed ${staged} bytes, not ${byteLength}`);
+			if (streamed !== byteLength) {
+				throw new Error(`SqlSessionStorage: a full write of ${path} streamed ${streamed} bytes, not ${byteLength}`);
+			}
+			if (streamedHash && streamedHash.digest("hex") !== body) {
+				throw new Error(`SqlSessionStorage: a full write of ${path} streamed other bytes than its first pass read`);
 			}
 			// As in writeFull, the blobs this content names land first (see SqlBlobTier), and a blob queued before
 			// them whose write's repairs are spent ends that land's pass.
@@ -6762,8 +6953,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const stagedParts = (await run(transaction, this.#q.stagedBytes, { path: staging })) as StagedPartRow[];
 					const found = stagedParts.reduce((total, part) => total + rowNumber(part.len), 0);
 					// A delete or rename of the session deleted this write's staging parts after they were written.
-					if (found !== byteLength) throw new SessionWriteConflictError(path, sessionSize, sessionSize);
-					await this.#deleteParts(transaction, path);
+					if (found !== staged) throw new SessionWriteConflictError(path, sessionSize, sessionSize);
+					// PostgreSQL: the kept parts stay, unless another writer changed them since the layout read. This
+					// write staged only the bytes before them, so it then fails as a conflict and replaces nothing.
+					if (!kept) await this.#deleteParts(transaction, path);
+					else if (!(await this.#keepParts(transaction, path, kept))) {
+						throw new SessionWriteConflictError(path, sessionSize, sessionSize);
+					}
 					// As a rename moves `src`'s parts (see #moveOnce), only when there are some: on MySQL an update
 					// that finds no row still locks a gap.
 					if (stagedParts.length > 0) await run(transaction, this.#q.renameParts, { src: staging, dst: path });
@@ -6834,24 +7030,124 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * old ones go, so none takes the rowid of a part it replaces. A part the
 	 * count would take past {@link SQLITE_MAX_ROWID}, and every part when the
 	 * largest rowid is that already, goes in with none, for SQLite to pick
-	 * (see `DialectQueries.partRowids`).
+	 * (see `DialectQueries.partRowids`). With `kept` (PostgreSQL), the parts it
+	 * names stay when they are still the ones the layout read found
+	 * ({@link #keepParts}), and only the bytes before them go in; when they
+	 * are not, every part is replaced, as without it.
 	 */
-	async #replaceParts(transaction: SqlSessionStorageTransaction, path: string, bytes: Buffer): Promise<void> {
+	async #replaceParts(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		bytes: Buffer,
+		kept?: KeptRun,
+	): Promise<void> {
 		const rowids = this.#q.partRowids;
 		const [first] = rowids ? ((await run(transaction, rowids.next, { now: Date.now() })) as RowidRow[]) : [];
 		const next = first?.next_rowid;
 		let rowid = typeof next === "string" ? BigInt(next) : undefined;
-		await this.#deleteParts(transaction, path);
-		for (let start = 0; start < bytes.byteLength;) {
-			const end = utf8PartEnd(bytes, start, PART_BYTES);
+		const before = kept && (await this.#keepParts(transaction, path, kept)) ? kept.from + kept.shift : undefined;
+		if (before === undefined) await this.#deleteParts(transaction, path);
+		const written = before === undefined ? bytes : bytes.subarray(0, before);
+		for (let start = 0; start < written.byteLength;) {
+			const end = utf8PartEnd(written, start, PART_BYTES);
 			await run(transaction, rowids ? rowids.insert : this.#q.insertPart, {
 				path,
 				offset: start,
-				content: bytes.toString("utf8", start, end),
+				content: written.toString("utf8", start, end),
 				rowid: rowid !== undefined && rowid <= SQLITE_MAX_ROWID ? rowid++ : null,
 			});
 			start = end;
 		}
+	}
+
+	/**
+	 * PostgreSQL: the stored parts at the end of `path` that a full write of
+	 * `byteLength` bytes keeps, or undefined when it keeps none and replaces
+	 * every part, as on MySQL and SQLite. One statement reads the stored
+	 * layout (`DialectQueries.keptParts`), and no stored byte; `digests` gives
+	 * the SHA-256 in hex of the new body's bytes in each range asked.
+	 *
+	 * A part is kept when the new body holds its bytes where they land after
+	 * the change before them, `shift` bytes later (the new size less the
+	 * stored one): the longest run of such parts that ends where the session
+	 * ends. No part before the run is kept, even one whose bytes did not
+	 * change: a chunked read anchored there ({@link readChunks}) would pass its
+	 * anchor check while it read on into the changed parts. Every part from
+	 * offset 0 up to the run is written anew, so a read anchored there finds
+	 * a new row identity and fails as a conflict. A read anchored in the run
+	 * reads on only when nothing moved, and then it reads only bytes both
+	 * bodies hold; a moved part has a new `xmin`. The run's first part lands
+	 * past offset 0, so the write always inserts the session's first part.
+	 *
+	 * A session with bytes in its row's own `content` (a row an older version
+	 * wrote), or whose parts do not tile `[0, byte_len)`, keeps none, as does a
+	 * body of one part or less, which is not worth the read.
+	 */
+	async #keptRun(
+		operation: PgOperation,
+		path: string,
+		byteLength: number,
+		digests: (ranges: readonly ByteRange[]) => Promise<ReadonlyArray<string | undefined>>,
+	): Promise<KeptRun | undefined> {
+		const queries = this.#q.keptParts;
+		if (!queries || byteLength <= PART_BYTES) return undefined;
+		const rows = (await this.#exclusive(() => this.#readOne(operation, queries.layout, { path }))) as PartLayoutRow[];
+		const session = rows[0];
+		if (!session || session.byte_len === null || rowNumber(session.content_len) > 0) return undefined;
+		const parts: Array<{ offset: number; bytes: number; digest: string; id: string }> = [];
+		let end = 0;
+		for (const row of rows) {
+			if (row.start_offset === null || row.len === null || row.digest === null || row.id === null) return undefined;
+			if (rowNumber(row.start_offset) !== end) return undefined;
+			parts.push({ offset: end, bytes: rowNumber(row.len), digest: row.digest, id: row.id });
+			end += rowNumber(row.len);
+		}
+		if (end !== rowNumber(session.byte_len)) return undefined;
+		const shift = byteLength - end;
+		// The parts that land past offset 0, from the end; then the run, from the end, while the bytes match.
+		let first = parts.length;
+		while (first > 0 && parts[first - 1].offset + shift > 0) first--;
+		const candidates = parts.slice(first);
+		if (candidates.length === 0) return undefined;
+		const found = await digests(candidates.map(part => ({ start: part.offset + shift, bytes: part.bytes })));
+		let from = candidates.length;
+		while (from > 0 && found[from - 1] === candidates[from - 1].digest) from--;
+		const kept = candidates.slice(from);
+		if (kept.length === 0) return undefined;
+		return { from: kept[0].offset, shift, parts: kept.map(({ offset, bytes, id }) => ({ offset, bytes, id })) };
+	}
+
+	/**
+	 * PostgreSQL: keep the parts `kept` names. When the parts of `path` from
+	 * `kept.from` on are exactly those, at the same starts with the same row
+	 * identities the layout read found (locked here until the transaction
+	 * ends), delete the parts before them, move them by `kept.shift` bytes,
+	 * and answer true. Otherwise change nothing and answer false: another
+	 * writer changed the session since that read. The move is one statement
+	 * when every kept part is longer than the shift, so that none lands on the
+	 * start of another, and two through offsets below 0 otherwise (see
+	 * `DialectQueries.keptParts`).
+	 */
+	async #keepParts(transaction: SqlSessionStorageTransaction, path: string, kept: KeptRun): Promise<boolean> {
+		const queries = this.#q.keptParts;
+		if (!queries) return false;
+		const rows = (await run(transaction, queries.check, { path, from: kept.from })) as KeptPartRow[];
+		const same =
+			rows.length === kept.parts.length &&
+			rows.every(
+				(row, index) => rowNumber(row.start_offset) === kept.parts[index].offset && row.id === kept.parts[index].id,
+			);
+		if (!same) return false;
+		await run(transaction, queries.deleteBefore, { path, from: kept.from });
+		if (kept.shift === 0) return true;
+		const values = { path, from: kept.from, shift: kept.shift };
+		if (kept.parts.every(part => part.bytes > Math.abs(kept.shift))) {
+			await run(transaction, queries.shift, values);
+		} else {
+			await run(transaction, queries.shiftAside, values);
+			await run(transaction, queries.shiftBack, { path });
+		}
+		return true;
 	}
 
 	/**

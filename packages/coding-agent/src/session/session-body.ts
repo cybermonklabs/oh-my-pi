@@ -554,10 +554,20 @@ export class FullBodies {
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
+			// `kept` is read again from its start for a backend that reads the body once before the stream.
 			publish: (mtimeMs, expectedSize, mayPublish) =>
 				publishStream(
 					chunks =>
-						writeFullStream.call(this.#backend, path, chunks, kept.byteLength, mtimeMs, kept.title, expectedSize),
+						writeFullStream.call(
+							this.#backend,
+							path,
+							chunks,
+							kept.byteLength,
+							mtimeMs,
+							kept.title,
+							expectedSize,
+							() => kept.chunks(),
+						),
 					kept.chunks(),
 					mayPublish,
 				),
@@ -641,6 +651,8 @@ export class FullBodies {
 								mtimeMs,
 								measured.title,
 								expectedSize,
+								// The lines read again, as the stream reads them, held to what they measured.
+								() => streamLines(lines, measured),
 							),
 						streamLines(lines, measured),
 						mayPublish,
