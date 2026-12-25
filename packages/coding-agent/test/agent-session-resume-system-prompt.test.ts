@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -14,12 +15,16 @@ import {
 	type ExtensionFactory,
 } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AppendOnlySystemPrompt } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
+import {
+	AppendOnlySystemPrompt,
+	systemPromptDigest,
+} from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { ObservedPromptCacheEntry } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-status";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { FileEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -335,7 +340,10 @@ describe("system prompt of a resumed session", () => {
 			const storedPrompts = sessionManager
 				.getBranchView()
 				.flatMap(entry =>
-					entry.type === "custom" && entry.customType === "system-prompt" && isRecord(entry.data)
+					entry.type === "custom" &&
+					entry.customType === "system-prompt" &&
+					isRecord(entry.data) &&
+					entry.data.journalOnly !== true
 						? [entry.data]
 						: [],
 				);
@@ -347,6 +355,239 @@ describe("system prompt of a resumed session", () => {
 			restoreFetch();
 		}
 	}
+
+	it("journals exact base prompts once across repeated turns, resume, and branches", async () => {
+		using tempDir = TempDir.createSync("@pi-journal-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), MODELS_WITH_UNBOUND_YML);
+		const promptA = ["First instruction α.\n", "Second block of prompt A."];
+		const promptB = ["New instruction β.", "\nSecond block of prompt B."];
+		const inputs = { appendSystemPrompt: "", modelId: "claude-sonnet-4-6" };
+		const first = await runProcess(tempDir, { ...inputs, systemPrompt: promptA }, ["first", "again"]);
+		const second = await runProcess(tempDir, { ...inputs, systemPrompt: promptB }, ["change"], first.sessionFile);
+		const sibling = await runProcess(
+			tempDir,
+			{ ...inputs, systemPrompt: promptB },
+			["on a sibling"],
+			first.sessionFile,
+			async (session, manager) => {
+				const ancestor = manager
+					.getBranchView()
+					.find(entry => entry.type === "message" && entry.message.role === "assistant");
+				if (!ancestor) throw new Error("Expected a reply under prompt A");
+				await session.navigateTree(ancestor.id);
+			},
+		);
+		const last = await runProcess(tempDir, { ...inputs, systemPrompt: promptA }, ["return"], first.sessionFile);
+
+		const entries = Bun.JSONL.parse(await Bun.file(first.sessionFile).text()) as FileEntry[];
+		const rows = entries.flatMap(entry =>
+			entry.type === "custom" && entry.customType === "system-prompt" && isRecord(entry.data) ? [entry.data] : [],
+		);
+		expect(rows).toHaveLength(2);
+		const [a, b] = rows;
+		expect(a).toEqual({ digest: expect.any(String), blocks: promptA, journalOnly: true });
+		expect(b).toEqual({ digest: expect.any(String), blocks: promptB, journalOnly: true });
+		expect(a?.digest).not.toBe(b?.digest);
+		const blocks = new Map(rows.map(row => [row.digest, row.blocks]));
+		const byId = new Map(entries.flatMap(entry => (entry.type === "session" ? [] : ([[entry.id, entry]] as const))));
+		const reconstructed = entries.flatMap(entry => {
+			if (entry.type !== "message" || entry.message.role !== "assistant") return [];
+			for (let parent = entry.parentId; parent;) {
+				const record = byId.get(parent);
+				if (!record) throw new Error(`Journal has no ancestor ${parent}`);
+				if (record.type === "custom" && record.customType === "system-prompt-digest") {
+					expect(typeof record.data).toBe("string");
+					return [blocks.get(record.data)];
+				}
+				parent = record.parentId;
+			}
+			throw new Error("Reply has no inherited system prompt digest");
+		});
+		const sent = [...first.requests, ...second.requests, ...sibling.requests, ...last.requests].map(request => {
+			if (!Array.isArray(request.system)) throw new Error("Expected provider system blocks");
+			return request.system.map(block => {
+				if (!isRecord(block) || typeof block.text !== "string") throw new Error("Expected provider text block");
+				return block.text;
+			});
+		});
+		expect(sent).toEqual([promptA, promptA, promptB, promptB, promptA]);
+		expect(reconstructed).toEqual(sent);
+	}, 60_000);
+
+	// A resume of a session of 1 MiB or more reads it from its newest compaction's cut on, so a prompt journaled
+	// before the cut is not among the entries it holds. The journal must still hold that prompt's blocks once.
+	it("journals a prompt once when a partial resume's cut hides its earlier record", async () => {
+		using tempDir = TempDir.createSync("@pi-journal-prompt-partial-");
+		const dir = tempDir.path();
+		const promptA = ["Journaled before the cut.", "Second block of prompt A."];
+		const promptB = ["First sent after the resume."];
+		const [digestA, digestB] = [systemPromptDigest(promptA), systemPromptDigest(promptB)];
+		const reply = (text: string): AssistantMessage => ({
+			role: "assistant",
+			content: [{ type: "text", text }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-opus-5-5",
+			usage: {
+				input: 10,
+				output: 2,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 12,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		const writer = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+		writer.appendModelChange("anthropic/claude-opus-5-5");
+		await writer.ensureOnDisk();
+		standaloneSessionTools(writer).recordPromptDigest(digestA, undefined, promptA);
+		let kept = "";
+		for (let n = 0; n < 400; n++) {
+			const text = `turn ${n} `.repeat(400);
+			const id = writer.appendMessage(
+				n % 2 === 0 ? { role: "user", content: text, timestamp: Date.now() } : reply(text),
+			);
+			if (n === 396) kept = id;
+		}
+		writer.appendCompaction("summary of the earlier turns", undefined, kept, 1000);
+		const file = writer.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		await writer.close();
+		expect(Bun.file(file).size).toBeGreaterThan(1024 * 1024);
+
+		const loads = { ...SessionManager.transcriptLoads };
+		const reader = await SessionManager.open(file, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+		try {
+			expect(SessionManager.transcriptLoads.partial - loads.partial).toBe(1);
+			expect(reader.isHistoryLoaded()).toBe(false);
+			expect(
+				reader.getEntriesView().some(entry => entry.type === "custom" && entry.customType === "system-prompt"),
+			).toBe(false);
+			const tools = standaloneSessionTools(reader);
+			tools.recordPromptDigest(digestA, undefined, promptA);
+			tools.recordPromptDigest(digestB, undefined, promptB);
+			tools.recordPromptDigest(digestA, undefined, promptA);
+			await reader.flush();
+			expect(reader.isHistoryLoaded()).toBe(false);
+		} finally {
+			await reader.close();
+		}
+
+		const rows = (Bun.JSONL.parse(await Bun.file(file).text()) as FileEntry[]).flatMap(entry =>
+			entry.type === "custom" && entry.customType === "system-prompt" ? [entry.data] : [],
+		);
+		expect(rows).toEqual([
+			{ digest: digestA, blocks: promptA, journalOnly: true },
+			{ digest: digestB, blocks: promptB, journalOnly: true },
+		]);
+	}, 60_000);
+
+	// The journal writes a prompt's blocks once per session file, so they can lie on a branch other than the replies
+	// that name them. A copy of one branch into a new session file (`/branch`) keeps, for each reply it holds, the
+	// blocks its prompt digest names: once, journal-only so no replay reads them, and no prompt no reply of it names.
+	it("keeps each copied reply's base prompt in a branched copy, once and journal-only, without an unnamed sibling prompt", async () => {
+		using tempDir = TempDir.createSync("@pi-journal-branch-copy-");
+		await Bun.write(tempDir.join("models.yml"), MODELS_WITH_UNBOUND_YML);
+		const promptA = ["Instruction of prompt A.\n", "Second block of prompt A."];
+		const promptB = ["Instruction of prompt B, sent only in the copy."];
+		const promptC = ["Instruction of prompt C, sent on a sibling branch only."];
+		const [digestA, digestB, digestC] = [promptA, promptB, promptC].map(systemPromptDigest);
+		const unbound = { appendSystemPrompt: "", modelId: "claude-sonnet-4-6" };
+		const beforeFirstPrompt = async (session: AgentSession, manager: SessionManager) => {
+			const first = manager.getBranchView().find(entry => entry.type === "message" && entry.message.role === "user");
+			if (!first) throw new Error("Expected a prompt on the branch");
+			await session.navigateTree(first.id);
+		};
+		const systemOf = (request: MessagesRequest | undefined) => {
+			if (!Array.isArray(request?.system)) throw new Error("Expected provider system blocks");
+			return request.system.map(block => {
+				if (!isRecord(block) || typeof block.text !== "string") throw new Error("Expected provider text block");
+				return block.text;
+			});
+		};
+
+		// A prefix-bound model stores prompt A's blocks on the first branch, in the form a resume replays.
+		const first = await runProcess(tempDir, { appendSystemPrompt: "", systemPrompt: promptA }, ["first"]);
+		const source = first.sessionFile;
+		// A sibling under prompt C, which no reply of the copied branch names.
+		const sibling = await runProcess(
+			tempDir,
+			{ ...unbound, systemPrompt: promptC },
+			["unrelated"],
+			source,
+			beforeFirstPrompt,
+		);
+		// The branch to copy: its replies name prompt A, whose blocks the file holds only on the first branch.
+		const copied = await runProcess(
+			tempDir,
+			{ ...unbound, systemPrompt: promptA },
+			["second", "follow"],
+			source,
+			beforeFirstPrompt,
+		);
+		const sourceRows = (Bun.JSONL.parse(await Bun.file(source).text()) as FileEntry[]).flatMap(entry =>
+			entry.type === "custom" && entry.customType === "system-prompt" ? [entry.data] : [],
+		);
+		expect(sourceRows).toEqual([
+			expect.objectContaining({ digest: digestA, blocks: promptA }),
+			{ digest: digestC, blocks: promptC, journalOnly: true },
+		]);
+		expect(sourceRows[0]).not.toHaveProperty("journalOnly");
+		// `/branch` at the newest prompt copies the path up to the reply before it into a new session file, which goes
+		// on under prompt B, so no later reply under prompt A journals its blocks there.
+		const branched = await runProcess(
+			tempDir,
+			{ ...unbound, systemPrompt: promptB },
+			["in the copy"],
+			source,
+			async (session, manager) => {
+				const newest = manager
+					.getBranchView()
+					.findLast(entry => entry.type === "message" && entry.message.role === "user");
+				if (!newest) throw new Error("Expected a prompt on the branch");
+				expect((await session.branch(newest.id)).cancelled).toBe(false);
+			},
+		);
+		const copy = branched.sessionFile;
+		expect(copy).not.toBe(source);
+		const reopened = await runProcess(tempDir, { ...unbound, systemPrompt: promptB }, ["after the reopen"], copy);
+
+		// The copy holds prompt A's blocks once, journal-only, and nothing of prompt C.
+		const entries = Bun.JSONL.parse(await Bun.file(copy).text()) as FileEntry[];
+		const rows = entries.flatMap(entry =>
+			entry.type === "custom" && entry.customType === "system-prompt" ? [entry.data] : [],
+		);
+		expect(rows).toEqual([
+			{ digest: digestA, blocks: promptA, journalOnly: true },
+			{ digest: digestB, blocks: promptB, journalOnly: true },
+		]);
+		// Each reply of the copy recovers, from its newest digest record, the prompt the provider received for it.
+		const blocks = new Map((rows as { digest: string; blocks: string[] }[]).map(row => [row.digest, row.blocks]));
+		const byId = new Map(entries.flatMap(entry => (entry.type === "session" ? [] : ([[entry.id, entry]] as const))));
+		const recovered = entries.flatMap(entry => {
+			if (entry.type !== "message" || entry.message.role !== "assistant") return [];
+			for (let parent = entry.parentId; parent;) {
+				const record = byId.get(parent);
+				if (!record) throw new Error(`Journal has no ancestor ${parent}`);
+				if (record.type === "custom" && record.customType === "system-prompt-digest") {
+					return [blocks.get(record.data as string)];
+				}
+				parent = record.parentId;
+			}
+			throw new Error("Reply has no inherited system prompt digest");
+		});
+		expect([first, sibling, copied, branched, reopened].map(run => run.requests.map(systemOf))).toEqual([
+			[promptA],
+			[promptC],
+			[promptA, promptA],
+			[promptB],
+			[promptB],
+		]);
+		// The copy's replies: the copied branch's first, then one in each process on the copy.
+		expect(recovered).toEqual([copied.requests[0], branched.requests[0], reopened.requests[0]].map(systemOf));
+	}, 90_000);
 
 	// Each prompt a prefix-bound model was sent with is stored on the branch once, whole, and a compaction moves a
 	// record before its cut to the store. If this regresses, the lookup that finds a stored prompt by its digest keeps

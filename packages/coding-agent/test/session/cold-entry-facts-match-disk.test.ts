@@ -60,6 +60,7 @@ import {
 	COLD_ENTRY_MARKS,
 	COLD_LIVE_VOICE_SCOPE,
 	COLD_OPENS_USER_TURN,
+	coldJournaledPrompt,
 	coldLiveVoiceScopeMark,
 	customMessageOpensUserTurn,
 	isEvalActivityEntry,
@@ -80,6 +81,7 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { buildResumeRecordCandidate, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { customMessageLiveVoiceScope, isRolloverRequestEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
@@ -98,7 +100,7 @@ import {
 	sessionReducerIdentities,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { storedPromptSummaryOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import { journaledPromptDigestOf, storedPromptSummaryOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { getBlobsDir, isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 
@@ -151,6 +153,26 @@ const MARK_READERS: Readonly<Record<string, readonly MarkReader[]>> = {
 	"omp.coldToolStartName": TOOL_START_READERS,
 	"omp.coldToolStartDetail": TOOL_START_READERS,
 	"omp.coldStoredPromptSummary": [{ name: "storedPromptSummaryOf", read: storedPromptSummaryOf }],
+	"omp.coldJournaledPrompt": [
+		{ name: "journaledPromptDigestOf", read: journaledPromptDigestOf },
+		{
+			// promptRecord in append-only-system-prompt.ts.
+			name: "whether a system-prompt record is journal-only",
+			read: entry =>
+				entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE
+					? (coldJournaledPrompt(entry)?.journalOnly ?? (isRecord(entry.data) && entry.data.journalOnly === true))
+					: undefined,
+		},
+		{
+			// The system-prompt case of branchFactsReducer's step in open-facts.ts.
+			name: "the reasoning boundary the branch facts take from a system-prompt record",
+			read: entry => {
+				const state = branchFactsReducer.init();
+				branchFactsReducer.step(state, entry, { onPath: true });
+				return state.responsesReasoningBoundaries;
+			},
+		},
+	],
 	"omp.coldOpensUserTurn": [{ name: "customMessageOpensUserTurn", read: customMessageOpensUserTurn }],
 };
 
@@ -610,7 +632,12 @@ function appendSystemPrompt(run: Run, manager: SessionManager): string {
 	const n = run.next();
 	const blocks = [rng.chance(0.5) ? `block ${n}` : `block ${n} ${BODY}`];
 	const data = rng.chance(0.2)
-		? { modelKey: "append-only", digest: `prompt-${n}`, blocks }
+		? {
+				modelKey: "append-only",
+				digest: `prompt-${n}`,
+				blocks,
+				reasoningBoundary: { through: n, epoch: `epoch-${n}` },
+			}
 		: {
 				digest: `prompt-${n}`,
 				blocks,
@@ -620,6 +647,11 @@ function appendSystemPrompt(run: Run, manager: SessionManager): string {
 				toolCommandNames: ["lookup"],
 				requestSwitches: { pruneToolDescriptions: rng.chance(0.5), intentTracing: rng.chance(0.5) },
 			};
+	// A reply's base prompt journaled for readers of the journal (`SessionTools.recordPromptDigest`), which no replay
+	// reads. Chosen by `n`, so each seed's random draws stay as they were.
+	if (n % 5 === 0 && !("modelKey" in data)) {
+		return manager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, { digest: data.digest, blocks, journalOnly: true });
+	}
 	return manager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, data);
 }
 
@@ -1285,6 +1317,11 @@ function bodyEdits(run: Run, entry: SessionEntry, n: number): BodyEdit[] {
 						requestSwitches: { pruneToolDescriptions: true, intentTracing: n % 2 === 0 },
 					});
 				},
+			},
+			{
+				name: "journal-only prompt",
+				diverges: false,
+				apply: t => setField(t, "data", { digest: `edited-${n}`, blocks: [BODY], journalOnly: true }),
 			},
 		];
 	}

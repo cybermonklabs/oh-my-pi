@@ -13,7 +13,7 @@ import {
 } from "./checkpoint-entries";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
 import { setOwnField } from "./cold-entries";
-import { approvedPlanFileOf, isEvalActivityEntry } from "./cold-message";
+import { approvedPlanFileOf, coldJournaledPrompt, isEvalActivityEntry } from "./cold-message";
 import { GOAL_MODE_CONTEXT_MESSAGE_TYPE, MODEL_FALLBACK_NOTICE_TYPE, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
 import { type ModelCandidates, readModelCandidatesEntry } from "./retry-fallback-chains";
 import {
@@ -279,8 +279,11 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 				) {
 					state.afterModelChange.served = true;
 				}
+				// A journal-only record holds no reasoning boundary. A cold one's mark says so, which keeps its body in the
+				// store.
 				if (
 					entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE &&
+					!coldJournaledPrompt(entry)?.journalOnly &&
 					isRecord(entry.data) &&
 					isRecord(entry.data.reasoningBoundary) &&
 					typeof entry.data.modelKey === "string" &&

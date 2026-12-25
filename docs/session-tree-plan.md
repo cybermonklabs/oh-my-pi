@@ -108,6 +108,7 @@ The `AgentSession.branch(entryId)` API, also used by extension/hook command cont
 - Builds root→leaf path via `getBranch(leafId)`; throws if missing.
 - Excludes existing `label` entries from copied path; an entry whose parent was an excluded label takes that label's parent, so every copied entry points at one the copy holds.
 - Rebuilds fresh label entries from the resolved label map (`labelsInEffect()`) for entries that remain in path, after the last copied entry and under new ids (`newestCopiedEntryId` names the newest entry kept under its own id, which records and `session_before_branch` name).
+- Writes, off the copied branch, a journal-only `system-prompt` record for each prompt digest a copied `system-prompt-digest` names whose blocks only another branch holds, so each copied reply keeps its base prompt.
 - Persistent mode: writes new JSONL file and switches manager to it; returns new file path.
 - In-memory mode: replaces in-memory entries; returns `undefined`.
 

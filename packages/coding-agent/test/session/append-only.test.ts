@@ -2160,7 +2160,8 @@ function appendOnlyRecords(session: AgentSession): SessionEntry[] {
 		.filter(
 			entry =>
 				entry.type === "custom" &&
-				(entry.customType === "openai-responses-prefix" || entry.customType === "system-prompt"),
+				(entry.customType === "openai-responses-prefix" ||
+					(entry.customType === "system-prompt" && !(isRecord(entry.data) && entry.data.journalOnly === true))),
 		);
 }
 
@@ -2700,7 +2701,13 @@ inventory(
 				}
 				const prompts = session.sessionManager
 					.getBranch()
-					.flatMap(entry => (entry.type === "custom" && entry.customType === "system-prompt" ? [entry.data] : []));
+					.flatMap(entry =>
+						entry.type === "custom" &&
+						entry.customType === "system-prompt" &&
+						!(isRecord(entry.data) && entry.data.journalOnly === true)
+							? [entry.data]
+							: [],
+					);
 				expect(prompts, "the recorded system prompt is the one the first request sent").toMatchObject([
 					{ blocks: leadingDeveloperTexts(first!) },
 				]);

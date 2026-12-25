@@ -104,9 +104,9 @@ async function sessionWithColdTurns(dir: string, newestCommand: string, newestIn
 /**
  * A session written with no resume record whose `turns` finished `bash` turns lie before the cut of `c1`, each a
  * prompt, a reply with one call, the call's start marker and its result: every one of them goes cold as the open
- * reads it.
+ * reads it. With `promptRecord`, a `system-prompt` record `sp` holding it comes first, before the cut too.
  */
-async function sessionWithFinishedTurns(dir: string, turns: number): Promise<string> {
+async function sessionWithFinishedTurns(dir: string, turns: number, promptRecord?: object): Promise<string> {
 	const file = path.join(dir, "session.jsonl");
 	const header: SessionHeader = {
 		type: "session",
@@ -122,6 +122,7 @@ async function sessionWithFinishedTurns(dir: string, turns: number): Promise<str
 		return line;
 	};
 	const entries: object[] = [];
+	if (promptRecord) entries.push(entry("sp", { type: "custom", customType: "system-prompt", data: promptRecord }));
 	for (let turn = 1; turn <= turns; turn++) {
 		const callId = `call_${turn}`;
 		const command = `ls ${turn}`;
@@ -266,5 +267,37 @@ describe("the readers a resume runs fold cold entries", () => {
 		};
 		const few = await clonesAtOpen(4);
 		expect(await clonesAtOpen(40)).toBe(few);
+	});
+
+	// A journal-only prompt record keeps a prompt's blocks for the journal's readers and holds no fact of the branch.
+	// Its mark says so, so the branch facts leave its blocks in the store. A record of an append-only model's reasoning
+	// boundary is read back for that boundary, which only its body holds.
+	it("leave a journal-only prompt record's blocks in the store, and read back a reasoning boundary's record", async () => {
+		const foldOf = async (record: object) => {
+			using dir = TempDir.createSync("@omp-cold-open-folds-");
+			const file = await sessionWithFinishedTurns(dir.path(), 2, record);
+			const cold = await open(file, true);
+			const whole = await open(file, false);
+			try {
+				expect(isColdEntry(cold.getEntry("sp")!)).toBe(true);
+				const answers = openAnswers(cold);
+				expect(answers).toEqual(openAnswers(whole));
+				return {
+					boundaries: answers.branch.responsesReasoningBoundaries,
+					reads: cold.coldStoreStats().materializations,
+				};
+			} finally {
+				await cold.close();
+				await whole.close();
+			}
+		};
+		expect(await foldOf({ digest: "prompt-a", blocks: [BODY], journalOnly: true })).toEqual({
+			boundaries: undefined,
+			reads: 0,
+		});
+		const boundary = { through: 3, epoch: "epoch-1" };
+		expect(
+			await foldOf({ modelKey: "openai/gpt-5", digest: "prompt-a", blocks: [BODY], reasoningBoundary: boundary }),
+		).toEqual({ boundaries: { "openai/gpt-5": boundary }, reads: 1 });
 	});
 });
