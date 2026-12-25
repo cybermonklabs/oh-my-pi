@@ -1113,8 +1113,8 @@ CARGO_MODE=ignored-and-doc-ignored NOT_MSG='ignore doctest|src/lib.rs - g.*(fail
 # B3: on Linux the crates' doctests run in Bazel, and under cargo only as the
 # build of each crate's doctests with its own features (O1-O5): the stub
 # refuses any other cargo test --doc of a crate under crates/ there, and the
-# job reads the doctests from the source (D1-D34 below).
-# D1-D34: on Linux each crate with a Bazel doctest target has its doctests
+# job reads the doctests from the source (D1-D40 below).
+# D1-D40: on Linux each crate with a Bazel doctest target has its doctests
 # read from its source (.github/sami/rust-test-doctest-forms.awk, no build):
 # a line of a doctest rustdoc runs that prints or holds a skip word fails the
 # job, named by file and line; a doc attribute the reader does not read
@@ -1185,6 +1185,24 @@ done
 # reader finds that Bazel's doctest target did not run is UNKNOWN, as the
 # cargo re-run's comparison was, both ways.
 DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//!\n//! ```\n//! assert_eq!(1, 1);\n//! ```\npub fn f() {}' NOT_MSG='stub:' run D34-doctest-bazel-did-not-run-is-unknown 1 'UNKNOWN: crates/diff/src/lib.rs:7: the doctest reader found a doctest here that no Bazel doctest target ran' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+# D36: a doctest rustdoc only compiles (no_run, compile_fail, alone or beside
+# other words rustdoc reads) is never run, so its lines that print pass; it
+# is still a doctest Bazel must run. D37, its controls: the same block as
+# one rustdoc runs, or with no_run in a class or braces, fails.
+for info in no_run compile_fail rust,no_run no_run,should_panic ignore-windows,no_run; do
+	DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//!\n//! ```'"$info"$'\n//! println!("compiled, never run");\n//! ```\npub fn f() {}' NOT_MSG='stub:|::error' run "D36-${info//,/-}-doctest-that-prints-passes" 0 'Doctests read from the source of 1 crates: 2; Bazel ran 2; lines that print or skip: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - f (line 3)' ok 'src/lib.rs - f (line 7) - compile' ok; } >\"\$bep\"; exit 0"
+done
+for info in rust '{.no_run}' 'rust {no_run}'; do
+	DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n//!\n//! ```'"$info"$'\n//! println!("runs");\n//! ```\npub fn f() {}' NOT_MSG='stub:' run "D37-${info//[^a-z_]/-}-doctest-that-prints-fails" 1 'crates/diff/src/lib.rs:8: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_run 'src/lib.rs - f (line 3)' ok 'src/lib.rs - f (line 7)' ok; } >\"\$bep\"; exit 0"
+done
+# D38-D40: a doc attribute's concat! of one-line literals and macro
+# metavariables is read, each metavariable as the word it is written as: one
+# that opens no doctest passes (D38), a literal in it that opens a doctest
+# that prints fails (D39), and a concat! with another macro in it is unread
+# (D40).
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("Availability of `", $name, "`.")]\npub fn f() {}' NOT_MSG='stub:|::error' run D38-concat-doc-attribute-of-literals-and-metavariables-passes 0 'Doctests read from the source of 1 crates: 1; Bazel ran 1; lines that print or skip: 0' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("```\\n", $name, "\\nprintln!(\\"x\\");\\n```")]\npub fn f() {}' NOT_MSG='stub:' run D39-concat-literal-opening-a-doctest-that-prints-fails 1 'crates/diff/src/lib.rs:6: a doctest rustdoc runs prints' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
+DOC_SRC=$'//! The crate.\n//!\n//! ```\n//! assert!(true);\n//! ```\n#[doc = concat!("```\\n", stringify!(println!("x")), "\\n```")]\npub fn f() {}' NOT_MSG='stub:' run D40-concat-with-a-nested-macro-is-unread 1 'UNKNOWN: crates/diff/src/lib.rs:6: a doc attribute whose value is not a one-line string literal' '' "{ $P; rt $D PASSED lt_pass a::one; dt $DOC PASSED doc_pass; } >\"\$bep\"; exit 0"
 # B4: the listings the drift check compares with the early ones.
 run J108-listings-for-the-drift-check 0 'Listings for the drift check: 2 binaries' '' "{ $P; rt $D PASSED lt_pass a::one; } >\"\$bep\"; exit 0"
 # R3-1: a line a test binary writes outside libtest's record (a child's or a

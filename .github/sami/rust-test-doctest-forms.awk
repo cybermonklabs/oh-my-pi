@@ -23,16 +23,21 @@
 # them. A block doc comment's nested /* */ are its text. Its lines are read
 # twice, with their leading `*` (rustdoc keeps it unless every line has it)
 # and without it, and either reading's finding counts. A doc attribute's
-# one-line string literal is doc text (\n, \t, \\, \" and \' decoded); any
-# other value (include_str!, concat!, a macro's $variable, a literal over
-# lines or with another escape), or a second doc attribute on its line, is
-# `unread`.
+# one-line string literal is doc text (\n, \t, \\, \" and \' decoded), and so
+# is a concat! on its line whose arguments are only such literals and macro
+# metavariables, each metavariable read as the word it is written as
+# ($name), so that only a literal can open a code block. Any other value
+# (include_str!, a concat! with anything else in it, a lone $variable, a
+# literal over lines or with another escape), or a second doc attribute on
+# its line, is `unread`.
 # In the doc text, a fenced block (``` or ~~~, after any indent, `>` or list
 # marker) is a doctest unless its info string names only plain lowercase
 # words none of which is a Rust one (text, sh, toml: not Rust to rustdoc),
 # or has a bare `ignore` (rustdoc lists it as ignored and runs nothing).
-# no_run and compile_fail make a doctest that is compiled and not run; its
-# lines are read all the same. A Rust block ends only at a closing fence
+# no_run and compile_fail make a doctest that is compiled and never run, so
+# its lines are not read for prints or skips; one in an info string of other
+# words (a comment, a class) may not be one rustdoc reads as such, and that
+# block is read as one it runs. A Rust block ends only at a closing fence
 # CommonMark takes (at its own block quote depth, at most 3 spaces in, no
 # list marker); any other block, at any fence-like line. An
 # indented code block (4 columns past
@@ -45,8 +50,8 @@
 # over-read can only fail the job, where an under-read would hide a doctest;
 # rust-test.sh checks that every doctest Bazel ran is a `test` here.
 
-function kind(info,    n, i, t, tok, ign, igt, nr, rust, plain, words) {
-	gsub(/[{}]/, " ", info)
+function kind(info,    n, i, t, tok, ign, igt, nr, rust, plain, words, braced) {
+	braced = gsub(/[{}]/, " ", info)
 	n = split(info, tok, /[ \t,]+/)
 	ign = 0; igt = 0; nr = 0; rust = 0; plain = 1; words = 0
 	for (i = 1; i <= n; i++) {
@@ -59,7 +64,10 @@ function kind(info,    n, i, t, tok, ign, igt, nr, rust, plain, words) {
 		else if (t ~ /^(rust|should_panic|test_harness|standalone_crate)$/ || t ~ /^edition[0-9]+$/ || t ~ /^E[0-9][0-9][0-9][0-9]$/) rust = 1
 		else if (t !~ /^[a-z][a-z0-9_+-]*$/) plain = 0
 	}
-	if (!plain || igt) return nr ? "build" : "run"
+	# Only a no_run in a plain info string, out of braces (rustdoc's classes
+	# and attributes), is sure to be one rustdoc reads.
+	if (!plain || (nr && braced)) return "run"
+	if (igt) return nr ? "build" : "run"
 	if (words && !rust) return "none"
 	if (ign) return "ignore"
 	if (nr) return "build"
@@ -154,9 +162,9 @@ function closes(r, base, oq, fch, run,    rr, k, q) {
 # (one rustdoc runs or compiles) ends only at a line closes() takes as its
 # closing fence, so a fence-like line in it (in a string, say) is read as
 # its code; any other block ends at any fence-like line, so what follows is
-# read as text. Both read more where they guess. The lines of a block
-# rustdoc compiles and does not run are read too: its info string may say
-# no_run in a comment or a class rustdoc reads as such.
+# read as text. Both read more where they guess. Only the lines of a block
+# rustdoc runs are read for prints and skips; one it only compiles (kind()'s
+# `build`) still ends only at its closing fence.
 function readtext(first,    i, r, t, k, base, infence, fch, flen, run, info, kd, prevopen, code, blank, open, oq) {
 	base = -1
 	for (i = 1; i <= ndoc; i++) {
@@ -172,7 +180,7 @@ function readtext(first,    i, r, t, k, base, infence, fch, flen, run, info, kd,
 		while (match(t " ", /^([-*+]|[0-9]+[.)])[ \t]+/)) { t = substr(t, RLENGTH + 1); sub(/^[ \t]+/, "", t) }
 		if (infence) {
 			if ((kd == "run" || kd == "build") ? closes(r, base, oq, fch, run) : (substr(t, 1, flen) == run && t ~ ("^" (fch == "`" ? "`" : "~") "+[ \t]*$"))) { infence = 0; prevopen = 1; continue }
-			if (kd == "run" || kd == "build") forms(docfile[i], docline[i], r)
+			if (kd == "run") forms(docfile[i], docline[i], r)
 			continue
 		}
 		if (t ~ /^(```|~~~)/) {
@@ -205,8 +213,9 @@ function readtext(first,    i, r, t, k, base, infence, fch, flen, run, info, kd,
 }
 
 # literal(s): the decoded text of the string literal at the start of s (its
-# opening quote included), or the empty string with bad set when it does not
-# end on this line or holds an escape not decoded here.
+# opening quote included), with litend the position of its closing quote in
+# s, or the empty string with bad set when it does not end on this line or
+# holds an escape not decoded here.
 function literal(s,    i, c, v, n) {
 	bad = 1
 	if (substr(s, 1, 1) != "\"") return ""
@@ -214,7 +223,7 @@ function literal(s,    i, c, v, n) {
 	n = length(s)
 	for (i = 2; i <= n; i++) {
 		c = substr(s, i, 1)
-		if (c == "\"") { bad = 0; return v }
+		if (c == "\"") { bad = 0; litend = i; return v }
 		if (c == "\\") {
 			c = substr(s, i + 1, 1)
 			i++
@@ -225,6 +234,34 @@ function literal(s,    i, c, v, n) {
 		} else v = v c
 	}
 	return ""
+}
+
+# concatenated(s): the text of the concat!(...) at the start of s, or the
+# empty string with bad set unless its arguments are only string literals
+# literal() decodes and macro metavariables ($name), ending on this line. A
+# metavariable is the word it is written as: what it expands to is the macro
+# caller's, and only a literal here can open a code block.
+function concatenated(s,    v, t) {
+	bad = 1
+	if (!match(s, /^concat![ \t]*\([ \t]*/)) return ""
+	s = substr(s, RLENGTH + 1)
+	v = ""
+	while (1) {
+		if (substr(s, 1, 1) == "\"") {
+			t = literal(s)
+			if (bad) return ""
+			v = v t
+			s = substr(s, litend + 1)
+		} else if (match(s, /^\$[A-Za-z_][A-Za-z0-9_]*/)) {
+			v = v substr(s, 1, RLENGTH)
+			s = substr(s, RLENGTH + 1)
+		} else { bad = 1; return "" }
+		match(s, /^[ \t]*,?[ \t]*/)
+		t = substr(s, 1, RLENGTH)
+		s = substr(s, RLENGTH + 1)
+		if (substr(s, 1, 1) == ")") { bad = 0; return v }
+		if (!index(t, ",")) { bad = 1; return "" }
+	}
 }
 
 # brackets(s): the `[` less the `]` of s, outside its string and char
@@ -341,7 +378,8 @@ pendattr && !/^[ \t]*$/ {
 # tell them apart), with the word doc more than once (another attribute,
 # split or not, may be beside it), or with a doc at its end or before a //
 # comment (its `=` may follow on the next line), is unread; one `doc =` with
-# a one-line string literal is doc text; any other value is unread. Only a
+# a one-line string literal, or a concat! concatenated() reads, is doc text;
+# any other value is unread. Only a
 # lone doc followed by `(`, `)`, `]` or `,` (#[doc(hidden)], #[cfg(doc)])
 # carries no doc text; any other use of the word (r#doc =, say) is unread.
 $0 ~ /#[ \t]*!?[ \t]*\[/ && (" " $0 " ") ~ /[^A-Za-z0-9_]doc[^A-Za-z0-9_]/ {
@@ -365,13 +403,14 @@ $0 ~ /#[ \t]*!?[ \t]*\[/ && (" " $0 " ") ~ /[^A-Za-z0-9_]doc[^A-Za-z0-9_]/ {
 	sub(/.*[\[(,][ \t]*doc[ \t]*=[ \t]*/, "", s)
 	k = (" " $0) ~ /#![ \t]*\[/ ? "inner" : "outer"
 	v = literal(s)
+	if (bad) v = concatenated(s)
 	if (!bad) {
 		n = split(v, part, /\n/)
 		for (j = 1; j <= n; j++) hold(part[j], k, 0)
 		next
 	}
 	flush()
-	out("unread", FILENAME, FNR, "a doc attribute whose value is not a one-line string literal with only \\n, \\t, \\\\, \\\" or \\' escapes")
+	out("unread", FILENAME, FNR, "a doc attribute whose value is not a one-line string literal with only \\n, \\t, \\\\, \\\" or \\' escapes, nor a concat! of only such literals and macro metavariables")
 	next
 }
 
