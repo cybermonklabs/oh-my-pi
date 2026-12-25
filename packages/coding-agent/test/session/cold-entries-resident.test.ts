@@ -16,6 +16,7 @@ import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/sess
 import {
 	type CompactionEntry,
 	CURRENT_SESSION_VERSION,
+	resolveSessionLeafId,
 	type SessionEntry,
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -236,6 +237,8 @@ async function holdingEveryEntry(session: StoredSession): Promise<SessionManager
 		...manager.captureState(),
 		header: header as SessionHeader,
 		entries: entries as SessionEntry[],
+		// The leaf a load of these entries takes: the snapshot's own is the empty manager's.
+		leafId: resolveSessionLeafId(entries as SessionEntry[]),
 	});
 	return manager;
 }

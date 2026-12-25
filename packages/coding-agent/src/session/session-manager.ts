@@ -1223,6 +1223,11 @@ interface SessionManagerStateSnapshot {
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
 	entries: SessionEntry[];
+	/**
+	 * The active leaf, which a replay of `entries` does not always give: a leaf moved back with `branch()`, or one
+	 * that entries another writer appended now follow (see `#adoptForeignEntries`).
+	 */
+	leafId: string | null;
 	storedLines: ReadonlyMap<string, StoredSessionLine>;
 	provenance: JournalProvenance;
 	provenanceWholeRevision: number;
@@ -3518,6 +3523,10 @@ export class SessionManager {
 		for (const entry of found.foreign) {
 			// A recovery that raced this one may already have kept it.
 			if (this.#index.has(entry.id)) continue;
+			// Each insert moves the leaf onto the entry it keeps, and the leaf goes back below: a branch view handed
+			// out before must not grow with entries off its branch. Detached at the first record kept, so an adoption
+			// that keeps none leaves the view, which reads in flight compare, as it was.
+			if (kept.length === 0) this.#index.detachBranchView();
 			this.#index.insert(entry);
 			kept.push(entry);
 		}
@@ -6311,6 +6320,7 @@ export class SessionManager {
 			// a rollback observe the move it is undoing.
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
+			leafId: this.#index.leafId(),
 			storedLines: new Map(this.#storedLines),
 			provenance: cell,
 			provenanceWholeRevision,
@@ -6406,6 +6416,8 @@ export class SessionManager {
 		this.#history = snapshot.history;
 		this.#historyLoad = undefined;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
+		// The leaf the snapshot had, not the newest entry the replay above leaves it on.
+		if (snapshot.leafId === null || this.#index.has(snapshot.leafId)) this.#index.setLeaf(snapshot.leafId);
 		this.#storedLines = new Map(snapshot.storedLines);
 		// Replace (never merge) provenance cell and per-entry provenance classes from the snapshot.
 		this.#journalProvenance = snapshot.provenance;
@@ -6474,7 +6486,9 @@ export class SessionManager {
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
-	 * sibling candidate the forward move dropped. The session file goes back
+	 * sibling candidate the forward move dropped. The entries and the leaf
+	 * stay as they are, a record another writer appended that the move took
+	 * in among them. The session file goes back
 	 * to the snapshot's own key: on a store that keeps keys as given, a
 	 * relative key's session would otherwise land at the absolute key the
 	 * resolved directory and its name make, apart from the key the restored
@@ -6501,18 +6515,26 @@ export class SessionManager {
 				`could not relocate the session back to ${snapshot.sessionDir} (${error instanceof Error ? error.message : String(error)}); the session file remains at ${movedFile}`,
 			);
 		}
-		// The inverse moveTo already rewrote the restored source file and left
-		// #expectedDiskSize describing that on-disk body. restoreState resets it
-		// to the pre-move snapshot size, so capture the post-relocation size and
-		// reapply it — otherwise the final rewrite would compare a stale size and
-		// reject an otherwise successful rollback.
-		const relocatedDiskSize = this.#expectedDiskSize;
-		const relocatedOversizedLines = this.#oversizedLines;
-		this.restoreState(snapshot);
+		// What the move changed goes back: the cwd, the directory, the file, the header with its title, and the
+		// runtime-only fallback and stashed sibling candidate it dropped. The entries, the leaf and the journal state
+		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
+		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
+		// which a rewrite of the snapshot's entries against that size would erase.
+		this.restoreState({
+			...this.#captureState(),
+			cwd: snapshot.cwd,
+			sessionDir: snapshot.sessionDir,
+			sessionFile: snapshot.sessionFile,
+			header: snapshot.header,
+			sessionName: snapshot.sessionName,
+			titleSource: snapshot.titleSource,
+			titleUpdatedAt: snapshot.titleUpdatedAt,
+			hasTitleSlot: snapshot.hasTitleSlot,
+			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
+			taskSiblingCandidate: snapshot.taskSiblingCandidate,
+		});
 		// Persist the captured header so disk and memory agree after a fresh open.
 		if (this.#persist && this.#sessionFile) {
-			this.#expectedDiskSize = relocatedDiskSize;
-			this.#oversizedLines = relocatedOversizedLines;
 			this.#durable = undefined;
 			this.#forceFileCreation = true;
 			this.#rewriteRequired = true;
