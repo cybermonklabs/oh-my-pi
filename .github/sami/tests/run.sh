@@ -10,7 +10,8 @@
 #     the tree's rust-test-tmpdir.sh, with a stub of rustdoc (doc_run).
 #   - fetch-verified.sh, with a stub in place of curl (cases F1 to F9: the
 #     fork's copy first, the upstream URLs after it), and ci-sources.sh list,
-#     the pins the release ci-sources must hold (cases CS*).
+#     the pins the release ci-sources must hold, and what upload and check
+#     print when list fails (cases CS*).
 #   - rust-test-parity.sh, against stubs of cargo and bazelisk query.
 #   - rust-test-early-listings.sh, against stubs of cargo metadata and
 #     bazelisk query, build and info, and test binaries that list their tests
@@ -1662,11 +1663,12 @@ fetch_net F12-every-source-stalls-and-the-fetch-still-ends 1 '::error title=Tarb
 FETCH_NET_BUDGET=20 FETCH_NET_TERM_AT_MARK=1 FETCH_NET_WANT_RC=143 fetch_net F13-a-terminated-fetch-leaves-no-curl-and-no-partial 1 '::error title=Tarball::stopped by SIGTERM' 30 stall ok
 FETCH_NET_BUDGET=20 FETCH_NET_WANT_RC=143 FETCH_NET_ENV=FETCH_VERIFIED_SIGNAL_SELF_AT_START=1 fetch_net F14-a-signal-before-the-pid-is-recorded-still-stops-curl 1 '::error title=Tarball::stopped by SIGTERM' 30 stall ok
 
-# --- ci-sources.sh list, upload ------------------------------------------------------
+# --- ci-sources.sh list, upload, check -----------------------------------------------
 # What the release ci-sources must hold: one line per pinned sha256 of the
-# fetch-verified.sh calls under .github (all of it but fetch-verified.sh, ci-sources.sh and these
-# tests), `<sha256> TAB <first URL's file name> TAB <each URL of every call, in order>`. Every
-# line there that names fetch-verified.sh, other than a comment, must be one call of the form
+# fetch-verified.sh calls under .github (all of it but fetch-verified.sh, ci-sources.sh, these
+# tests and sami-checks' ts-drift-pin.json), `<sha256> TAB <first URL's file name> TAB <each URL
+# of every call, in order>`. Every line there that names fetch-verified.sh, other than a comment,
+# must be one call of the form
 # `bash <path>/fetch-verified.sh "<title>" <destination> <sha256> <https URL>...`, each URL a
 # literal; any other line is UNKNOWN with its file and line, and list fails.
 # slist <name> <want> <message regex> <workflow body> [<script body>]: list on a
@@ -1755,6 +1757,34 @@ $cs_b	w	https://up/w" slist CS11-a-trailing-comment-ending-in-a-backslash-contin
 	"bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v
 echo next # the call after this fetches w \\
 bash .github/sami/fetch-verified.sh \"w\" \"\$D/w\" $cs_b https://up/w"
+# CS12: sami-checks' drift pin record names each pinned file by path, fetch-verified.sh among
+# them; a record of file digests is no call site, so list skips it. CS12b: list skips that one
+# path only; a record of the same name in another directory is read, and refused.
+SLIST_EXTRA=.github/sami-checks/ts-drift-pin.json SLIST_EXTRA_BODY="  {\"path\": \".github/sami/fetch-verified.sh\", \"pinned\": \"whole file\", \"sha256\": \"$cs_b\"}," \
+	SLIST_WANT="$cs_a	v	https://up/v" slist CS12-the-drift-pin-record-is-no-call 0 '' \
+	"bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v"
+SLIST_EXTRA=.github/sami-checks/old/ts-drift-pin.json SLIST_EXTRA_BODY="  {\"path\": \".github/sami/fetch-verified.sh\", \"pinned\": \"whole file\", \"sha256\": \"$cs_b\"}," \
+	slist CS12b-a-pin-record-at-another-path-is-read 1 'UNKNOWN: [.]github/sami-checks/old/ts-drift-pin[.]json:1: names fetch-verified[.]sh but is no call ' \
+	"bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v"
+# CS13: when list fails, upload and check print its refusal, the UNKNOWN line and then the
+# ::error line the job log shows, and stop there with exit 1, so the log names the line list
+# could not read. If upload went on past the refusal, the gh stub keeps it off the network;
+# check calls no gh, and fetch-verified.sh refuses the refusal's lines as no sha256 before any
+# download.
+cs_err='::error title=ci-sources::the pinned downloads could not be listed'
+for mode in upload check; do
+	if [ -n "$only" ] && ! [[ "CS13-$mode-names-why-the-list-failed" =~ $only ]]; then continue; fi
+	cs_root="$(mktemp -d "$scratch/slist.XXXXXX")"
+	mkdir -p "$cs_root/.github/workflows" "$cs_root/bin"
+	printf '%s\n' "  .github/sami/fetch-verified.sh \"w\" \"\$D/w\" $cs_b https://up/w" >"$cs_root/.github/workflows/a.yml"
+	printf '#!/usr/bin/env bash\necho "stub: gh $*"\nexit 1\n' >"$cs_root/bin/gh"
+	chmod +x "$cs_root/bin/gh"
+	out="$(PATH="$cs_root/bin:$PATH" GH_REPO=o/r GH_TOKEN=t bash "$repo/.github/sami/ci-sources.sh" "$mode" "$cs_root" 2>&1)"
+	rc=$?
+	if [ "$rc" != 1 ] || [ "$(printf '%s\n' "$out" | sed -n '2,$p')" != "$cs_err" ]; then out="$out
+(the script exited $rc and printed the lines above; want exit 1 and two lines, the second exactly: $cs_err)"; rc=0; fi
+	verdict "CS13-$mode-names-why-the-list-failed" 1 "$rc" '^UNKNOWN: [.]github/workflows/a[.]yml:1: names fetch-verified[.]sh but is no call ' "$out"
+done
 # CS5: the repository's own calls, every one readable; rust_test's bash 5.2.21
 # among them, the file run 50081658008 could not get.
 if [ -z "$only" ] || [[ CS5-the-repository =~ $only ]]; then

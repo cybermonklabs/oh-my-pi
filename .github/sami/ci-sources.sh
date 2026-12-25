@@ -6,10 +6,12 @@
 #   ci-sources.sh list [ROOT]     One line per sha256 of the fetch-verified.sh calls under
 #                                 ROOT/.github (ROOT defaults to the repository this script is in):
 #                                 `<sha256> TAB <first URL's file name> TAB <every URL, space-separated>`.
-#                                 Every file there is read but fetch-verified.sh, this script and
-#                                 .github/sami/tests. Each line that names fetch-verified.sh, other
-#                                 than a comment, must be one call (its continued lines joined) of
-#                                 the form
+#                                 Every file there is read but fetch-verified.sh, this script,
+#                                 .github/sami/tests and .github/sami-checks/ts-drift-pin.json (a
+#                                 record of pinned files' digests that names each one by path,
+#                                 fetch-verified.sh among them). Each line that names
+#                                 fetch-verified.sh, other than a comment, must be one call (its
+#                                 continued lines joined) of the form
 #                                   bash <path>/fetch-verified.sh "<title>" <destination> <sha256> <url>...
 #                                 with <sha256> 64 lowercase hex digits and each <url> a literal
 #                                 https URL (no quotes, no $). Any other such line prints an UNKNOWN
@@ -49,7 +51,8 @@ list() {
 		files+=("$f")
 	done < <(find "$root/.github" -type f \
 		! -path "$root/.github/sami/fetch-verified.sh" ! -path "$root/.github/sami/ci-sources.sh" \
-		! -path "$root/.github/sami/tests/*" -print 2>/dev/null | LC_ALL=C sort)
+		! -path "$root/.github/sami/tests/*" ! -path "$root/.github/sami-checks/ts-drift-pin.json" \
+		-print 2>/dev/null | LC_ALL=C sort)
 	if [ "${#files[@]}" = 0 ]; then
 		echo "UNKNOWN: no file under $root/.github"
 		return 1
@@ -163,7 +166,7 @@ list)
 	;;
 upload)
 	: "${GH_REPO:?GH_REPO names the repository}" "${GH_TOKEN:?GH_TOKEN is needed}"
-	table="$(pins "$root")"
+	table="$(pins "$root")" || { printf '%s\n' "$table"; exit 1; }
 	if ! assets >/dev/null 2>&1; then
 		gh release create "$tag" --prerelease --latest=false --title "$tag: pinned CI downloads" \
 			--notes "The fork's own copy of each file its CI downloads by a pinned sha256, named by that sha256 (.github/sami/ci-sources.sh, .github/sami/fetch-verified.sh)." ||
@@ -255,7 +258,7 @@ upload)
 	exit "$rc"
 	;;
 check)
-	table="$(pins "$root")"
+	table="$(pins "$root")" || { printf '%s\n' "$table"; exit 1; }
 	d="$(mktemp -d)"
 	n=0 rc=0
 	while IFS=$'\t' read -r sha name _; do
