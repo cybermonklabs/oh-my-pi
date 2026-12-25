@@ -1,0 +1,1 @@
+A session transition could not write {{count}} event(s) to `{{sessionFile}}`, the transcript this session left. That transcript lacks them, and nothing retries the write. This session's own transcript is not affected and keeps saving.

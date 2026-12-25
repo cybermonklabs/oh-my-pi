@@ -266,6 +266,40 @@ describe("LiveCommandController", () => {
 		expect(mounted.at(-1)).toBe(editor);
 		expect(controller.active).toBe(false);
 	});
+
+	// Mutation caught: stopIfActive stopping whatever call is active (the second call ends) instead of the captured one.
+	it("ends only the call a caller captured: a call started since keeps running", async () => {
+		const { ctx } = createContext();
+		const stopped: LiveSessionController[] = [];
+		const controller = new LiveCommandController(ctx, options => {
+			const session = new LiveSessionController(options);
+			vi.spyOn(session, "start").mockResolvedValue();
+			vi.spyOn(session, "stop").mockImplementation(async () => {
+				stopped.push(session);
+			});
+			return session;
+		});
+
+		try {
+			// Nothing captured: nothing ends.
+			await controller.stopIfActive(undefined);
+			await controller.handleCommand();
+			const first = controller.activeCall;
+			if (!first) throw new Error("Expected a live call");
+			await controller.stopIfActive(first);
+			expect(stopped).toContain(first);
+			expect(controller.activeCall).toBeUndefined();
+
+			await controller.handleCommand();
+			const second = controller.activeCall;
+			if (!second || second === first) throw new Error("Expected a second live call");
+			await controller.stopIfActive(first);
+			expect(controller.activeCall).toBe(second);
+			expect(stopped).not.toContain(second);
+		} finally {
+			await controller.stop();
+		}
+	});
 });
 
 describe("LiveSessionController with a caller-owned peer", () => {

@@ -3016,6 +3016,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			taskDepth: options.taskDepth ?? 0,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
+			// Undefined until the session exists: nothing transitions before then.
+			getSessionTransitions: () => (hasSession ? session : undefined),
 			sessionManager,
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			getEvalSessionId: () => session?.getEvalSessionId() ?? defaultEvalSessionId(toolSession),
@@ -6245,10 +6247,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// only while the target still runs that file. Left at the file of
 		// construction it would both hide the agent under the name of the
 		// transcript it just adopted and keep the name of the one it left pointing
-		// at it. Follow the manager, which reports every one of those paths.
-		sessionManager.onSessionFileChanged(() => {
+		// at it. Follow the session's binding: it reports every one of those paths, and a switch publishes the
+		// target's path only in the step that installs the target's messages, so a reader never finds one
+		// conversation's path over another's messages.
+		session.onSessionBindingChanged(sessionFile => {
 			if (session.isDisposed) return;
-			agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null, session);
+			agentRegistry.attachSession(resolvedAgentId, session, sessionFile ?? null, session);
 		});
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both

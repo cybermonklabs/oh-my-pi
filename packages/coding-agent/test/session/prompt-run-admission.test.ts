@@ -14,7 +14,7 @@ import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import { persistRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type AgentSession, SessionTransitionReentryError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
@@ -2636,7 +2637,11 @@ describe("prompt and triggered custom message run admission", () => {
 	 * Branches from a /btw answer while `duringFlush` runs: branchFromBtw() clears the queue, then waits in its session
 	 * flush, and its commit drops a prompt that took a nextTurn message in that wait.
 	 */
-	async function branchFromBtwHeldInFlush(session: AgentSession, duringFlush: () => Promise<void>): Promise<void> {
+	async function branchFromBtwHeldInFlush(
+		session: AgentSession,
+		duringFlush: () => Promise<void>,
+		failure?: Error,
+	): Promise<void> {
 		const leafId = session.sessionManager.getLeafId();
 		if (!leafId) throw new Error("Expected a leaf to branch the /btw answer from");
 		const flushing = Promise.withResolvers<void>();
@@ -2677,7 +2682,11 @@ describe("prompt and triggered custom message run admission", () => {
 		} finally {
 			releaseFlush.resolve();
 		}
-		expect((await branching).cancelled).toBe(false);
+		if (failure) {
+			await expect(branching).rejects.toBe(failure);
+		} else {
+			expect((await branching).cancelled).toBe(false);
+		}
 	}
 
 	it("puts a nextTurn message queued after a /btw branch's clear back on the /btw transcript once, when the branch's commit drops the prompt that took it", async () => {
@@ -2718,6 +2727,47 @@ describe("prompt and triggered custom message run admission", () => {
 		expect(copiesIn(view.requests[0]?.messages, GAP_NOTE)).toBe(1);
 		expect({ live: view.notesInLiveFile, seeded: view.notesInSeededFile }).toEqual({ live: [GAP_NOTE], seeded: [] });
 	}, 60_000);
+
+	for (const when of ["before rollback", "after rollback"] as const) {
+		it(`restores both nextTurn notes when the prompt admitted during a /btw flush ends ${when}`, async () => {
+			const FIRST_PROMPT = "Prompt that took the note before /btw.";
+			const GAP_PROMPT = "Prompt that took the note during /btw.";
+			const failure = new Error("The /btw copy could not reset its memory context.");
+			const view = await runTakeScenario(`btw-failed-${when}`, async ({ session, takeInPrompt }) => {
+				const first = await takeInPrompt(FIRST_PROMPT, QUEUED_NOTE);
+				await session.abort();
+				let gap: HeldTake | undefined;
+				const reset = vi
+					.spyOn(SessionMemory.prototype, "resetContextForNewTranscript")
+					.mockImplementationOnce(async () => {
+						await expect(session.newSession()).rejects.toBeInstanceOf(SessionTransitionReentryError);
+						if (when === "before rollback") await gap?.finish();
+						throw failure;
+					});
+				try {
+					await branchFromBtwHeldInFlush(
+						session,
+						async () => {
+							gap = await takeInPrompt(GAP_PROMPT, GAP_NOTE);
+						},
+						failure,
+					);
+					if (when === "after rollback") await gap?.finish();
+					await first.finish();
+				} finally {
+					reset.mockRestore();
+				}
+			});
+			const sent = expectDroppedTakes(view, [GAP_PROMPT, FIRST_PROMPT], [QUEUED_NOTE, GAP_NOTE]);
+			expect(sent).toContain("Abandoned answer.");
+			expect(sent).not.toContain("The /btw answer.");
+			expect(noteCopies(view.requests[0]?.messages, [QUEUED_NOTE, GAP_NOTE])).toEqual(
+				eachNote([QUEUED_NOTE, GAP_NOTE], 1),
+			);
+			expect(sent.indexOf(QUEUED_NOTE)).toBeLessThan(sent.indexOf(GAP_NOTE));
+			expect(view.notesInLiveFile).toEqual([QUEUED_NOTE, GAP_NOTE]);
+		}, 60_000);
+	}
 
 	const HIDDEN_NOTES = ["HIDDEN-NEXT-TURN-NOTE-DRAINED-FIRST", "HIDDEN-NEXT-TURN-NOTE-DRAINED-LAST"];
 	const HOLDING_PROMPT = "Prompt whose setup keeps the session busy while the hidden messages drain.";

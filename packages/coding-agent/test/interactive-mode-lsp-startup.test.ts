@@ -9,7 +9,7 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { LeftTranscriptWriteError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { LspStartupServerInfo } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -137,5 +137,16 @@ describe("InteractiveMode LSP startup events", () => {
 		expect(warning).not.toContain("\u001b");
 		writeFailure.mockRestore();
 		session.sessionManager.appendCustomEntry("persistence-recovery-probe", {});
+	});
+
+	it("says what a transcript a transition left lacks, with no retry promise", async () => {
+		await mode.init();
+		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+		session.sessionManager.reportPersistenceError(
+			new LeftTranscriptWriteError("/sessions/a/left.jsonl", 1, new Error("EACCES: permission denied")),
+		);
+		expect(showWarning.mock.calls.map(([warning]) => warning)).toEqual([
+			"Session transcript /sessions/a/left.jsonl lacks 1 event(s) a session transition could not write there (EACCES: permission denied). Nothing retries them; the current session keeps saving.",
+		]);
 	});
 });

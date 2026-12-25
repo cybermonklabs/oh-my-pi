@@ -169,7 +169,7 @@ import type { ResolveContext } from "../internal-urls/index";
 import { modelMentionChipLabel, shiftImageMarkers } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
 import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { isTranscriptEntry, type SessionContext } from "../session/session-context";
-import type { SessionManager } from "../session/session-manager";
+import { LeftTranscriptWriteError, type SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import type { RefreshSkillsOptions } from "../session/session-tools";
 import {
@@ -338,6 +338,7 @@ import { EventController } from "./controllers/event-controller";
 import { ExtensionUiController } from "./controllers/extension-ui-controller";
 import { InputController } from "./controllers/input-controller";
 import { LiveCommandController } from "./controllers/live-command-controller";
+import type { LiveSessionController } from "../live/controller";
 import { MCPCommandController } from "./controllers/mcp-command-controller";
 import { OmfgController } from "./controllers/omfg-controller";
 import { SelectorController } from "./controllers/selector-controller";
@@ -359,7 +360,7 @@ import {
 } from "./loop-limit";
 import type { LoopConditionConfig, LoopLimitRuntime } from "@oh-my-pi/pi-tui/status-line/loop";
 import { OAuthManualInputManager } from "./oauth-manual-input";
-import { formatPersistenceNotice } from "./persistence-failure";
+import { formatLeftTranscriptWriteFailure, formatPersistenceNotice } from "./persistence-failure";
 import { resolveComposerHint } from "@oh-my-pi/pi-tui/prompt/composer-hints";
 import { hintUsage } from "../utils/usage-counter";
 import {
@@ -1387,6 +1388,19 @@ const CTRL_L_APPEARANCE_RESPONSE_DEADLINE_MS = 2000;
 /** Repaint cadence of the open jobs sheet: output tails, pids and list ages are polled, not pushed. */
 const JOBS_SHEET_REFRESH_MS = 250;
 
+/**
+ * What a switch or reload of the session ends once it commits, captured before it starts. Until its decision it is
+ * reversible: a rollback discards it, and the outgoing live call and Vibe workers run on as if no switch had begun.
+ */
+interface PendingSwitchCommit {
+	/** The live call running when the switch began; a call started since is not the switch's to end. */
+	readonly liveCall: LiveSessionController | undefined;
+	/** Vibe scopes the switch leaves, suspended at the commit: the outgoing one, and any its reconcile cleared. */
+	readonly suspendScopes: VibeOwnerScope[];
+	/** The reconcile ran for the switch's target, whose workers are restored from its journal at the commit. */
+	rehydrate: boolean;
+}
+
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
 	session: AgentSession;
@@ -1840,7 +1854,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	// failure unblocks every waiter instead of hanging it.
 	#vibeSkillTail: Promise<void> = Promise.resolve();
 	#vibeSkillInFlight = 0;
-	#vibeScopeSuspendedForSwitch = false;
+	/** Set from a switch's start to its decision ({@link #commitSessionSwitch}); see {@link PendingSwitchCommit}. */
+	#pendingSwitchCommit: PendingSwitchCommit | undefined;
 	#goalContinuationTimer: NodeJS.Timeout | undefined;
 	/** Submitted continuation turns awaiting their asynchronously delivered `agent_end`. */
 	#pendingGoalContinuationTurns = 0;
@@ -2794,6 +2809,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		// all of which can reach setSessionName during init.
 		this.#eventBusUnsubscribers.push(
 			this.sessionManager.onPersistenceError(error => {
+				// A transcript a transition left lacks what it could not write: nothing retries it, and this session saves.
+				if (error instanceof LeftTranscriptWriteError) {
+					this.showWarning(formatLeftTranscriptWriteFailure(error));
+					return;
+				}
 				const detail = truncateToWidth(
 					replaceTabs(sanitizeText(error.message)).replace(/[\r\n]+/g, " "),
 					TRUNCATE_LENGTHS.LINE,
@@ -2931,11 +2951,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#redrawReplay = undefined;
 		});
 
-		// Restore mode from session (e.g. plan mode on resume)
+		// Restore mode from session (e.g. plan mode on resume). A switch or reload only captures, before it starts, what
+		// it ends: the live call and the Vibe scope it leaves end at its commit, and a rollback leaves both running.
 		this.session.setSessionBeforeSwitchReconciler?.(async () => {
-			await this.#liveCommandController.stop();
-			await this.#quiesceVibeForSessionSwitch();
+			const ownerScope = this.vibeModeEnabled ? this.#vibeModeOwnerScope : undefined;
+			this.#pendingSwitchCommit = {
+				liveCall: this.#liveCommandController.activeCall,
+				suspendScopes: ownerScope ? [ownerScope] : [],
+				rehydrate: false,
+			};
 		});
+		this.session.setSessionCommitReconciler?.(outcome => this.#commitSessionSwitch(outcome));
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
 		await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
 		this.#modesRestored = true;
@@ -5875,6 +5901,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			getAgentId: () => this.session.getAgentId() ?? null,
 			getSessionId: () => this.sessionManager.getSessionId(),
 			getSessionFile: () => this.sessionManager.getSessionFile() ?? null,
+			getSessionTransitions: () => this.session,
 			sessionManager: this.sessionManager,
 			asyncJobManager: this.session.asyncJobManager,
 			settings: this.session.settings,
@@ -5886,12 +5913,41 @@ export class InteractiveMode implements InteractiveModeContext {
 		};
 	}
 
-	async #quiesceVibeForSessionSwitch(): Promise<void> {
-		const ownerScope = this.#vibeModeOwnerScope;
-		if (!this.vibeModeEnabled || !ownerScope) return;
-		// A switch of the parent session stops the workers' turns and their own jobs.
-		await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
-		this.#vibeScopeSuspendedForSwitch = true;
+	/**
+	 * A switch's decision ({@link PendingSwitchCommit}). A commit ends the live call that ran when the switch began,
+	 * suspends the Vibe scopes it left (their turns and the workers' own jobs stop) and restores the target's workers
+	 * from its journal; a rollback ends nothing. The Vibe steps run even when ending the call fails.
+	 */
+	async #commitSessionSwitch(outcome: "committed" | "rolledBack"): Promise<void> {
+		const pending = this.#pendingSwitchCommit;
+		this.#pendingSwitchCommit = undefined;
+		if (!pending || outcome === "rolledBack") return;
+		try {
+			await this.#liveCommandController.stopIfActive(pending.liveCall);
+		} catch (error) {
+			logger.warn("Failed to end the live call at a session switch's commit", { error: String(error) });
+		}
+		const registry = VibeSessionRegistry.global();
+		for (const scope of pending.suspendScopes) {
+			await registry.suspendScope(scope, this.session.asyncJobManager);
+		}
+		if (pending.rehydrate) await registry.rehydrate(this.#vibeParentSession());
+	}
+
+	/** Suspends `scope`'s workers now, or at the commit of the switch in progress, whose rollback keeps them. */
+	async #suspendVibeScope(scope: VibeOwnerScope): Promise<void> {
+		const pending = this.#pendingSwitchCommit;
+		if (!pending) {
+			await VibeSessionRegistry.global().suspendScope(scope, this.session.asyncJobManager);
+			return;
+		}
+		const known = pending.suspendScopes.some(
+			held =>
+				held.ownerId === scope.ownerId &&
+				held.parentSessionId === scope.parentSessionId &&
+				held.parentSessionFile === scope.parentSessionFile,
+		);
+		if (!known) pending.suspendScopes.push(scope);
 	}
 
 	#updateGoalModeStatus(): void {
@@ -6060,11 +6116,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #clearTransientModeState(options?: {
-		preserveVibe?: boolean;
-		vibeScopeAlreadySuspended?: boolean;
-		restorePlanModel?: boolean;
-	}): Promise<void> {
+	async #clearTransientModeState(options?: { preserveVibe?: boolean; restorePlanModel?: boolean }): Promise<void> {
 		if (this.planModeEnabled || this.planModePaused) {
 			const previousModel = this.#planModePreviousModelState;
 			this.session.setPlanModeState(undefined);
@@ -6122,9 +6174,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.vibeModeEnabled = false;
 			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
-			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
-				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
-			}
+			if (ownerScope) await this.#suspendVibeScope(ownerScope);
 			this.#updateVibeModeStatus();
 		}
 	}
@@ -6133,8 +6183,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #reconcileModeFromSession(options?: { preserveActiveGoal?: boolean }): Promise<void> {
 		// Report only the restored result, not the cleared state in between.
 		using _hold = this.#holdModeChanges();
-		const vibeScopeAlreadySuspended = this.#vibeScopeSuspendedForSwitch;
-		this.#vibeScopeSuspendedForSwitch = false;
 		this.#guidedGoalInterviewActive = false;
 		const sessionContext = this.sessionManager.buildSessionContext();
 		const vibeSession = this.#vibeParentSession();
@@ -6158,10 +6206,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		// pre-plan model instead. A recorded model was already restored by switchSession.
 		await this.#clearTransientModeState({
 			preserveVibe,
-			vibeScopeAlreadySuspended,
 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
 		});
-		await VibeSessionRegistry.global().rehydrate(vibeSession);
+		// Inside a switch that has not committed, the restore (which can end a live worker a terminal record names)
+		// waits for its commit, as the clear's suspend does ({@link #commitSessionSwitch}).
+		const pendingSwitch = this.#pendingSwitchCommit;
+		if (pendingSwitch) pendingSwitch.rehydrate = true;
+		else await VibeSessionRegistry.global().rehydrate(vibeSession);
 		const goalEnabled = cfgGoalEnabled.get(this.session.settings);
 		if (!goalEnabled && (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused")) {
 			this.session.goalRuntime.clearAccounting();

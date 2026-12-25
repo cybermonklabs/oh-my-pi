@@ -1944,11 +1944,13 @@ interface WithheldChangeState<T extends WithheldChange> {
 	readonly change: T;
 	readonly due: boolean;
 	readonly recorded: boolean;
+	/** The session it is withheld for: a copy of the transcript takes it over ({@link SessionTools.followTranscriptCopy}). */
+	readonly sessionId: string;
 }
 
 /** `change`, if any, with the members {@link WithheldChangeState} keeps as they are now. */
 function withheldChangeState<T extends WithheldChange>(change: T | undefined): WithheldChangeState<T> | undefined {
-	return change && { change, due: change.due, recorded: change.recorded };
+	return change && { change, due: change.due, recorded: change.recorded, sessionId: change.sessionId };
 }
 
 /** The change `state` names with the members it kept put back; undefined without one. */
@@ -1957,6 +1959,7 @@ function restoreWithheldChange<T extends WithheldChange>(state: WithheldChangeSt
 	const { change } = state;
 	change.due = state.due;
 	change.recorded = state.recorded;
+	change.sessionId = state.sessionId;
 	return change;
 }
 

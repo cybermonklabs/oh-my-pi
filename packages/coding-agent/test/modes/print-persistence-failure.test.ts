@@ -15,7 +15,7 @@ import { runPrintMode } from "../../src/modes/print-mode";
 import { formatPersistenceFailure } from "../../src/modes/persistence-failure";
 import { registerRpcPersistenceSurface } from "../../src/modes/rpc/rpc-mode";
 import type { AgentSession } from "../../src/session/agent-session";
-import { SessionManager } from "../../src/session/session-manager";
+import { LeftTranscriptWriteError, SessionManager } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
 
 const tempDirs: TempDir[] = [];
@@ -368,6 +368,37 @@ describe("headless persistence-failure surface", () => {
 		expect(formatted).not.toContain("\t");
 		expect(formatted).not.toContain("\n");
 		expect(formatted).not.toContain("\u001b");
+	});
+
+	it("says what a left transcript lacks and promises no retry, in the RPC frame and the print line", () => {
+		const manager = makeSessionManager();
+		const frames: unknown[] = [];
+		const stderr = captureStderr();
+		registerRpcPersistenceSurface({ sessionManager: manager }, frame => {
+			frames.push(frame);
+		});
+		const failure = new LeftTranscriptWriteError(
+			"/sessions/a/left.jsonl",
+			2,
+			new Error("EACCES:\tpermission denied"),
+		);
+		try {
+			manager.reportPersistenceError(failure);
+		} finally {
+			stderr.restore();
+		}
+		const printed = formatPersistenceFailure(failure);
+		expect(frames).toHaveLength(1);
+		const frame = frames[0];
+		if (!isRecord(frame)) throw new Error(`expected a notice frame object, received ${String(frame)}`);
+		expect(String(frame.message)).toBe(printed);
+		expect(printed).toBe(
+			"Session transcript /sessions/a/left.jsonl lacks 2 event(s) a session transition could not write there (EACCES:   permission denied). Nothing retries them; the current session keeps saving.",
+		);
+		expect(printed).not.toContain("retried");
+		expect(printed).not.toContain("in memory");
+		// Reported, not latched: an RPC exit decision counts only the current transcript's failures.
+		expect(manager.getPersistenceFailure()).toBeUndefined();
 	});
 
 	it("reports a store failure latched before print mode subscribed, exactly once", async () => {

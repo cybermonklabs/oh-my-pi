@@ -96,10 +96,14 @@ export type SessionStateField = keyof SessionMirrorState;
 /** Fields a worker can read on a session homed elsewhere (queued senders are only mirrored, never polled). */
 export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom">;
 
-/** Change to a mirrored message list. */
+/**
+ * Change to a mirrored message list. `seq` orders the deltas one session sends: a replacing delta can reach main
+ * ahead of earlier ones (it rides the call that publishes the session's path), and main drops any delta older
+ * than one it applied.
+ */
 export type SessionMessagesDelta =
-	| { readonly kind: "append"; readonly messages: AgentMessage[] }
-	| { readonly kind: "replace"; readonly messages: AgentMessage[] };
+	| { readonly kind: "append"; readonly messages: AgentMessage[]; readonly seq?: number }
+	| { readonly kind: "replace"; readonly messages: AgentMessage[]; readonly seq?: number };
 
 /** Run-state transition reported by `subscribeRunState`. */
 export type SessionRunState = "running" | "idle";

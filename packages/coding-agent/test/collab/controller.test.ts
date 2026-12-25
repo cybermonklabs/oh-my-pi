@@ -360,7 +360,7 @@ describe("interactive collaboration startup", () => {
 	});
 
 	it.each(["/collab", "/join"])(
-		"%s recovers a real session whose persistence failed before notifying observers",
+		"%s works on the session its host observes after a /new whose persistence failed rolled back",
 		async command => {
 			mode = new InteractiveMode(
 				testSession.session,
@@ -381,29 +381,31 @@ describe("interactive collaboration startup", () => {
 			);
 			await expect(testSession.session.newSession()).rejects.toThrow("injected persistence failure");
 			persistence.mockRestore();
-			expect(testSession.sessionManager.getSessionId()).not.toBe(first.sessionId);
+			// The /new failed before its commit and rolled back: the session, and the host observing it, are the ones
+			// it started from.
+			expect({ sessionId: testSession.sessionManager.getSessionId(), stopped: first.stopped }).toEqual({
+				sessionId: first.sessionId,
+				stopped: false,
+			});
 			if (command === "/join") {
 				const remote = new CollabHost(makeControllerContext().ctx);
 				remoteHosts.push(remote);
 				await remote.start(RELAY_URL);
 				await executeBuiltinSlashCommand("/join " + remote.link, { ctx: mode });
-				expect(remote.participants.map(peer => peer.role)).toEqual(["host", "guest"]);
-				expect(first.stopped).toBe(true);
+				// The host is the session's own and live, not left stale by the failed /new: /join asks to stop it first.
+				expect(remote.participants.map(peer => peer.role)).toEqual(["host"]);
+				expect(first.stopped).toBe(false);
 				expect((await registry.listCollabHosts({ dir: tmp })).map(room => room.instanceId)).toEqual([
+					first.instanceId,
 					remote.instanceId,
 				]);
 				return;
 			}
-			await executeBuiltinSlashCommand("/collab", { ctx: mode });
-			const replacement = mode.collabHost;
-			expect(replacement).not.toBe(first);
-			expect(first.stopped).toBe(true);
+			expect(mode.collabHost).toBe(first);
 			expect(await registry.listCollabHosts({ dir: tmp })).toMatchObject([
-				{ sessionId: testSession.sessionManager.getSessionId(), generation: 2 },
+				{ sessionId: testSession.sessionManager.getSessionId(), generation: 1 },
 			]);
-			if (!replacement) throw new Error("slash command did not replace the stale host");
-			expect(mode.ui.render(200).join("\n")).toContain(replacement.webLink);
-			await joinAsWriter(replacement);
+			await joinAsWriter(first);
 		},
 	);
 

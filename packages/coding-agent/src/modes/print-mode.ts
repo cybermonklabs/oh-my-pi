@@ -434,7 +434,7 @@ async function runPrintModeCore(
 	let persistenceFailure: Error | undefined;
 	session.sessionManager.onPersistenceError(error => {
 		persistenceFailure = error;
-		writeStderrLine(formatPersistenceFailure(error.message));
+		writeStderrLine(formatPersistenceFailure(error));
 	});
 	session.sessionManager.onPersistenceNotice(notice => {
 		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);

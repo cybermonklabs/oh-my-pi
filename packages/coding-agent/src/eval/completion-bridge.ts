@@ -134,14 +134,29 @@ export function getCompletionHandle(id: string): CompletionHandleEntry | undefin
 	return completionHandles.get(id);
 }
 
-/** Cancel and remove every completion handle owned by an agent session. */
-export function releaseCompletionHandles(ownerId: string): void {
+/** Ids of the completion handles an agent session owns now; handle ids are never reused. */
+export function listCompletionHandles(ownerId: string): string[] {
+	const ids: string[] = [];
 	for (const [id, entry] of completionHandles) {
-		if (entry.ownerId !== ownerId) continue;
+		if (entry.ownerId === ownerId) ids.push(id);
+	}
+	return ids;
+}
+
+/** Cancel and remove exactly the completion handles `ids` (as {@link listCompletionHandles} named them). */
+export function releaseCompletionHandlesById(ids: readonly string[]): void {
+	for (const id of ids) {
+		const entry = completionHandles.get(id);
+		if (!entry) continue;
 		entry.controller.abort(new ToolError("Completion handle owner released"));
 		clearTimeout(entry.evictionTimer);
 		completionHandles.delete(id);
 	}
+}
+
+/** Cancel and remove every completion handle owned by an agent session. */
+export function releaseCompletionHandles(ownerId: string): void {
+	releaseCompletionHandlesById(listCompletionHandles(ownerId));
 }
 
 interface CompletionCandidate {

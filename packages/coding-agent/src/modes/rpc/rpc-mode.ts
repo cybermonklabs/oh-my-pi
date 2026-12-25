@@ -1533,7 +1533,7 @@ export function registerRpcPersistenceSurface(
 ): () => void {
 	const unsubscribeFailures = session.sessionManager.onPersistenceError(error => {
 		onFailure?.(error);
-		const message = formatPersistenceFailure(error.message);
+		const message = formatPersistenceFailure(error);
 		output({ type: "notice", level: "error", message, source: "session-persistence" });
 		process.stderr.write(`${message}\n`);
 	});

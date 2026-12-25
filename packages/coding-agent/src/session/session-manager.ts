@@ -1261,7 +1261,7 @@ interface PatchedEntryMask {
 	readonly records: SessionEntry[];
 }
 
-interface SessionManagerStateSnapshot {
+export interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
 	sessionId: string;
@@ -2062,6 +2062,28 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 }
 
 /**
+ * A session transition committed, but its write of the events the session emitted meanwhile to the transcript it
+ * left failed: that transcript lacks them, and nothing retries the write. The session's current transcript is not
+ * affected. Observers of {@link SessionManager.onPersistenceError} tell it from a failure of the session's own writes
+ * by this class.
+ */
+export class LeftTranscriptWriteError extends Error {
+	constructor(
+		/** The transcript the session left. */
+		readonly sessionFile: string,
+		/** How many events it lacks: the ones the failed write had still to write. */
+		readonly unwritten: number,
+		cause: Error,
+	) {
+		super(
+			`${unwritten} event(s) emitted while a session transition ran were not written to ${sessionFile}, the transcript the session left: ${cause.message}`,
+			{ cause },
+		);
+		this.name = "LeftTranscriptWriteError";
+	}
+}
+
+/**
  * This session moved to a new file and keeps saving there. Not a failure:
  * nothing is latched. Delivered through {@link SessionManager.onPersistenceNotice}.
  */
@@ -2419,6 +2441,8 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	/** Set by {@link leaveFailureReportsToOwner}: the owner reports this writer's failures, which it does not log. */
+	#ownerReportsFailures = false;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
 	/** Observer notifications withheld until their entries are proven durable. */
@@ -2738,11 +2762,13 @@ export class SessionManager {
 
 		if (!this.#diskFailureLogged) {
 			this.#diskFailureLogged = true;
-			logger.error("Session persistence error.", {
-				sessionFile: this.#sessionFile,
-				error: error.message,
-				stack: error.stack,
-			});
+			if (!this.#ownerReportsFailures) {
+				logger.error("Session persistence error.", {
+					sessionFile: this.#sessionFile,
+					error: error.message,
+					stack: error.stack,
+				});
+			}
 			this.#notifyPersistenceErrorObservers(error);
 		}
 
@@ -4103,10 +4129,12 @@ export class SessionManager {
 		forgetExternalizedImages(this.#blobs);
 		if (!this.#diskFailureLogged) {
 			this.#diskFailureLogged = true;
-			logger.error("Session persistence became indeterminate.", {
-				sessionFile: this.#sessionFile,
-				error: error.message,
-			});
+			if (!this.#ownerReportsFailures) {
+				logger.error("Session persistence became indeterminate.", {
+					sessionFile: this.#sessionFile,
+					error: error.message,
+				});
+			}
 			this.#notifyPersistenceErrorObservers(error);
 		}
 		return error;
@@ -6325,6 +6353,16 @@ export class SessionManager {
 	/** Capture complete entry history for external rollback readers; clones use the internal partial-state snapshot. */
 	captureState(): SessionManagerStateSnapshot {
 		this.#assertHistoryLoaded("capture the session's entry history");
+		return this.#captureState();
+	}
+
+	/**
+	 * A snapshot for {@link restoreState} only: the state and the entries this manager holds now, also those of a
+	 * session read from its newest compaction on (which {@link captureState} refuses, since a reader of its entries
+	 * would miss the older ones). A session transition takes it right before it moves this manager to another
+	 * journal, to put the manager back as it was if the transition ends without committing.
+	 */
+	captureRestorableState(): SessionManagerStateSnapshot {
 		return this.#captureState();
 	}
 
@@ -10471,6 +10509,30 @@ export class SessionManager {
 		return () => {
 			this.#persistenceErrorCallbacks.delete(cb);
 		};
+	}
+
+	/**
+	 * Report a failed write this manager did not make: a session transition's write to the transcript it left, which a
+	 * writer of its own makes ({@link leaveFailureReportsToOwner}). It is logged once and its observers hear it as a
+	 * persistence error of that kind; nothing is latched, so this manager's own flush() and close() still report only
+	 * its own writes, and nothing retries it.
+	 */
+	reportPersistenceError(error: LeftTranscriptWriteError): void {
+		logger.error("Session persistence error.", {
+			sessionFile: error.sessionFile,
+			unwritten: error.unwritten,
+			error: error.message,
+			stack: error.stack,
+		});
+		this.#notifyPersistenceErrorObservers(error);
+	}
+
+	/**
+	 * The owner of this writer reports its write failures (see {@link reportPersistenceError}): the writer still
+	 * latches and throws them, but logs none itself, so one failure makes one diagnostic.
+	 */
+	leaveFailureReportsToOwner(): void {
+		this.#ownerReportsFailures = true;
 	}
 
 	/**

@@ -1,7 +1,7 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import type { SessionContinuation } from "../session/session-listing";
-import type { SessionPersistenceNotice } from "../session/session-manager";
+import { LeftTranscriptWriteError, type SessionPersistenceNotice } from "../session/session-manager";
 
 /**
  * First-failure notice. The store keeps the unlanded entries in memory and
@@ -10,9 +10,23 @@ import type { SessionPersistenceNotice } from "../session/session-manager";
  * `sanitizeText` leaves tabs and newlines intact, so both are normalized here
  * to keep the result on one line.
  */
-export function formatPersistenceFailure(message: string): string {
+export function formatPersistenceFailure(failure: Error | string): string {
+	if (failure instanceof LeftTranscriptWriteError) return formatLeftTranscriptWriteFailure(failure);
+	const message = typeof failure === "string" ? failure : failure.message;
 	const detail = truncateToWidth(replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
 	return `Session persistence failed: ${detail}. Writes are retried; unsaved entries stay in memory until the store accepts them again.`;
+}
+
+/**
+ * A {@link LeftTranscriptWriteError}: a committed session transition could not write what the session emitted
+ * meanwhile to the transcript it left. Says what is lost and where, and promises no retry: nothing retries it, and
+ * the session's current transcript keeps saving.
+ */
+export function formatLeftTranscriptWriteFailure(error: LeftTranscriptWriteError): string {
+	const cause = error.cause instanceof Error ? error.cause.message : String(error.cause);
+	const detail = truncateToWidth(replaceTabs(sanitizeText(cause)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
+	const message = `Session transcript ${shortenPath(error.sessionFile)} lacks ${error.unwritten} event(s) a session transition could not write there (${detail}). Nothing retries them; the current session keeps saving.`;
+	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
 }
 
 /**

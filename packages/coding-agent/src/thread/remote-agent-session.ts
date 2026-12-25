@@ -1103,9 +1103,19 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
 	}
 
-	/** Bridge only: apply a message-list change in place (the array identity is stable). */
+	/** Order of the last message delta applied ({@link SessionMessagesDelta}). */
+	#messagesSeq = 0;
+
+	/**
+	 * Bridge only: apply a message-list change in place (the array identity is stable). A delta older than one
+	 * already applied is dropped: the newer one replaced the whole list.
+	 */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
+		if (delta.seq !== undefined) {
+			if (delta.seq <= this.#messagesSeq) return;
+			this.#messagesSeq = delta.seq;
+		}
 		if (delta.kind === "replace") {
 			// The replaced messages go, so every message entry's object is unpaired again.
 			this.#messages.length = 0;
