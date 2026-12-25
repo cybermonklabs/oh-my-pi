@@ -725,7 +725,7 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 				}
 				return prompted;
 			},
-			adapt: answer => answer ?? {},
+			adapt: answer => (answer === undefined ? {} : answer),
 		},
 		{ reducer: reducer("pi-envoy.held-notices"), queries: one, base: ({ all }) => readers.heldReplayNotices(all) },
 		{

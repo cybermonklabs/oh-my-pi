@@ -443,6 +443,11 @@ const PLUGIN_REDUCERS = [
 	"pi-legion.trial-journal",
 ];
 const HOUR = 3_600_000;
+/**
+ * The asks one reminder of pi-envoy's stale-ask check lists at most, due asks first, oldest first and then by id
+ * (`PROMPT_ASK_LIMIT` of envoy-client): it stamps no more due asks than these.
+ */
+const PROMPT_ASK_LIMIT = 20;
 /** How every answers list an older pi-envoy's request wrote begins (`SESSION_ANSWERS_MARKER` of envoy-client). */
 const ANSWERS_MARKER =
 	"[Dispatch: what people wrote to this session in the last 72 hours, newest first, word for word. Reference, not a new request.]";
@@ -1321,28 +1326,39 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		const askNext = seeded(seed + 0x2222_2222);
 		const staleAsker = plugins ? askNext() < 1 / 8 : false;
 		const otherAskSession = `ses_other_${seed}`;
-		const openAsks: string[] = [];
+		// Each open ask, by id, with the time it opened.
+		const openAsks = new Map<string, number>();
 		let askSerial = 0;
 		// The session's newest ledger: each prompted ask still open, with the time it was prompted.
 		let prompted = new Map<string, string>();
 		/**
 		 * pi-envoy's turn-end stale-ask check (`registerStaleAsksStop`): the run that continues its reminder records the
 		 * session's ledger as `evaluateStaleAsks` gives it, the asks prompted before that are still open, then those due
-		 * now, open and not prompted in the last 24 hours, stamped now; nothing where none is due. At times a ledger of
-		 * another session id follows, and at times an entry the ledger's reader refuses: one whose `prompted` is a list,
-		 * or one that names no session.
+		 * now, open and not prompted in the last 24 hours, the oldest {@link PROMPT_ASK_LIMIT} of them in its order,
+		 * stamped now; nothing where none is due. At times a ledger of another session id follows, and at times an entry
+		 * the ledger's reader refuses: one whose `prompted` is a list, or one that names no session.
 		 */
 		const staleAsks = () => {
-			for (let opened = Math.floor(askNext() * 3); opened > 0; opened--) openAsks.push(`ask-${seed}-${++askSerial}`);
-			if (openAsks.length > 1 && askNext() < 0.3) openAsks.splice(Math.floor(askNext() * openAsks.length), 1);
-			const due = openAsks.filter(id => {
-				const at = prompted.get(id);
-				return (at === undefined || Date.now() - Date.parse(at) >= 24 * HOUR) && askNext() < 0.5;
-			});
+			for (let opened = Math.floor(askNext() * 3); opened > 0; opened--) {
+				openAsks.set(`ask-${seed}-${++askSerial}`, Date.now());
+			}
+			if (openAsks.size > 1 && askNext() < 0.3) {
+				openAsks.delete([...openAsks.keys()][Math.floor(askNext() * openAsks.size)]!);
+			}
+			const due = [...openAsks]
+				.filter(([id]) => {
+					const at = prompted.get(id);
+					return (at === undefined || Date.now() - Date.parse(at) >= 24 * HOUR) && askNext() < 0.5;
+				})
+				.sort(
+					([leftId, left], [rightId, right]) => left - right || (leftId < rightId ? -1 : leftId > rightId ? 1 : 0),
+				)
+				.slice(0, PROMPT_ASK_LIMIT)
+				.map(([id]) => id);
 			if (due.length === 0) return;
 			const stamp = new Date().toISOString();
 			prompted = new Map([
-				...[...prompted].filter(([id]) => openAsks.includes(id)),
+				...[...prompted].filter(([id]) => openAsks.has(id)),
 				...due.map(id => [id, stamp] as const),
 			]);
 			const sessionId = session.getSessionId();

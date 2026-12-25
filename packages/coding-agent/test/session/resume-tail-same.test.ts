@@ -165,8 +165,9 @@ function pluginQueries(id: string, session: PodSession): unknown[] {
 		case "pi-envoy.card-reads":
 			return [{ cards: new Set(session.cards), owed: new Set() }];
 		case "pi-envoy.consumer-state":
-		case "pi-envoy.stale-asks":
 			return [session.envoySession];
+		case "pi-envoy.stale-asks":
+			return [session.envoySession, "other"];
 		case "pi-envoy.handled-attempts":
 			return [{ attempts: [], messages: [] }];
 		case "pi-envoy.command-receipts":
