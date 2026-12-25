@@ -58,11 +58,11 @@ fn killed(src: &str) -> String {
 	);
 }
 
-/// The subshell's loop, once it has said it runs (the file `/r`).
-const LOOP: &str = ": > /r; while :; do :; done";
+/// The subshell's loop, once it has said it runs (the file `/ready`).
+const LOOP: &str = ": > /ready; while :; do :; done";
 
 /// Until the subshell has started its loop.
-const STARTED: &str = "until [ -e /r ]; do :; done";
+const STARTED: &str = "until [ -e /ready ]; do :; done";
 
 // Failure mode: `kill $b` killed only the vproc that waits for the `( … )`,
 // and the subshell's loop ran on for the life of the shell: `wait $b`
@@ -99,9 +99,9 @@ fn a_signal_to_the_pid_of_a_nested_subshell_job_ends_the_inner_subshell() {
 	assert_eq!(killed(&src), "st=143\n", "{src}");
 }
 
-/// The inner subshell's loop, once it has written its `$BASHPID` (`/p`)
-/// and said it runs (`/r`).
-const INNER: &str = "echo $BASHPID > /p; : > /r; while :; do :; done";
+/// The inner subshell's loop, once it has written its `$BASHPID` (`/pid`)
+/// and said it runs (`/ready`).
+const INNER: &str = "echo $BASHPID > /pid; : > /ready; while :; do :; done";
 
 // Failure mode: the signal also followed a `( … )` that is not the whole
 // body of its subshell (`( :; ( list ) )`, `true && ( list )`, and where
@@ -117,7 +117,7 @@ fn a_signal_to_the_pid_of_a_subshell_job_spares_a_subshell_after_a_command() {
 		format!("( ! ( {INNER} ) )"),
 	] {
 		let src = format!(
-			"{job} & b=$!; {STARTED}; read -r i < /p; kill $b; wait $b; echo st=$?; kill -0 $i && \
+			"{job} & b=$!; {STARTED}; read -r i < /pid; kill $b; wait $b; echo st=$?; kill -0 $i && \
 			 echo running; kill $i"
 		);
 		assert_eq!(killed(&src), "st=143\nrunning\n", "{src}");
@@ -130,8 +130,8 @@ fn a_signal_to_the_pid_of_a_subshell_job_spares_a_subshell_after_a_command() {
 #[test]
 fn a_signal_to_the_pid_of_a_subshell_job_waits_in_its_trap_for_an_inner_subshell() {
 	let src = format!(
-		"( trap 'echo o' TERM; ( {INNER} ) ) & b=$!; {STARTED}; read -r i < /p; kill $b; kill -0 $i \
-		 && echo running; kill -KILL $b; wait $b; echo st=$?; kill $i"
+		"( trap 'echo o' TERM; ( {INNER} ) ) & b=$!; {STARTED}; read -r i < /pid; kill $b; kill -0 \
+		 $i && echo running; kill -KILL $b; wait $b; echo st=$?; kill $i"
 	);
 	assert_eq!(killed(&src), "running\nst=137\n", "{src}");
 }
@@ -161,15 +161,15 @@ fn a_signal_to_the_pid_of_a_redirected_subshell_job_ends_the_subshell() {
 }
 
 // Failure mode: `kill -STOP $!` stopped the job vproc only and the
-// subshell's loop ran on (its counter `/c` moved while the shell ran more
+// subshell's loop ran on (its counter `/count` moved while the shell ran more
 // than a turn of ops); `kill -CONT $!` then had nothing to continue.
 #[test]
 fn stop_and_cont_to_the_pid_of_a_subshell_job_reach_the_subshell() {
-	let src = "( : > /r; n=0; while :; do n=$((n+1)); echo $n > /c; done ) & b=$!; until [ -e /r ] \
-	           && read -r a < /c; do :; done; kill -STOP $b; read -r a < /c; k=0; until [ $k = \
-	           1000 ]; do k=$((k+1)); done; read -r c < /c; [ \"$a\" = \"$c\" ] && echo stopped; \
-	           kill -CONT $b; until read -r d < /c && [ \"$d\" != \"$c\" ]; do :; done; echo \
-	           running; kill $b; wait $b; echo st=$?";
+	let src = "( : > /ready; n=0; while :; do n=$((n+1)); echo $n > /count; done ) & b=$!; until [ \
+	           -e /ready ] && read -r a < /count; do :; done; kill -STOP $b; read -r a < /count; \
+	           k=0; until [ $k = 1000 ]; do k=$((k+1)); done; read -r c < /count; [ \"$a\" = \
+	           \"$c\" ] && echo stopped; kill -CONT $b; until read -r d < /count && [ \"$d\" != \
+	           \"$c\" ]; do :; done; echo running; kill $b; wait $b; echo st=$?";
 	assert_eq!(killed(src), "stopped\nrunning\nst=143\n", "{src}");
 }
 

@@ -197,34 +197,34 @@ fn a_script_without_shebang_in_a_job_ignores_int_only_in_the_jobs_own_process() 
 	let reset = "trap -- '' SIGQUIT\n";
 	let mut wrong = Vec::new();
 	for (src, want, masks) in [
-		("/w/ns & wait", kept, vec![both]),
-		("/w/ns 2>/dev/null & wait", kept, vec![both]),
-		("true | /w/ns & wait", kept, vec![both]),
-		("( exec /w/ns ) & wait", kept, vec![both]),
-		("( /w/ns ) & wait", reset, vec![quit]),
-		("{ /w/ns; } & wait", reset, vec![quit]),
-		("( :; /w/ns ) & wait", reset, vec![quit]),
-		(": && /w/ns & wait", reset, vec![quit]),
-		("( true | /w/ns ) & wait", reset, vec![quit]),
-		("f() { /w/ns; }; f & wait", reset, vec![quit]),
-		("/w/ns \"$(echo a)\" & wait", kept, vec![both]),
-		("/w/ns `echo a` & wait", kept, vec![both]),
-		("/w/ns <(:) & wait", kept, vec![both]),
-		("/w/ns 2>\"$(echo /dev/null)\" & wait", kept, vec![both]),
-		("true | /w/ns \"$(echo a)\" & wait", kept, vec![both]),
-		("! /w/ns & wait", kept, vec![both]),
-		("( trap '' INT; trap - INT; exec /w/ns ) & wait", reset, vec![quit]),
-		("( trap '' INT; trap - INT; ( exec /w/ns ) ) & wait", reset, vec![quit]),
-		("( trap 'echo x' INT; trap - INT; exec /w/ns ) & wait", reset, vec![quit]),
+		("/work/ns & wait", kept, vec![both]),
+		("/work/ns 2>/dev/null & wait", kept, vec![both]),
+		("true | /work/ns & wait", kept, vec![both]),
+		("( exec /work/ns ) & wait", kept, vec![both]),
+		("( /work/ns ) & wait", reset, vec![quit]),
+		("{ /work/ns; } & wait", reset, vec![quit]),
+		("( :; /work/ns ) & wait", reset, vec![quit]),
+		(": && /work/ns & wait", reset, vec![quit]),
+		("( true | /work/ns ) & wait", reset, vec![quit]),
+		("f() { /work/ns; }; f & wait", reset, vec![quit]),
+		("/work/ns \"$(echo a)\" & wait", kept, vec![both]),
+		("/work/ns `echo a` & wait", kept, vec![both]),
+		("/work/ns <(:) & wait", kept, vec![both]),
+		("/work/ns 2>\"$(echo /dev/null)\" & wait", kept, vec![both]),
+		("true | /work/ns \"$(echo a)\" & wait", kept, vec![both]),
+		("! /work/ns & wait", kept, vec![both]),
+		("( trap '' INT; trap - INT; exec /work/ns ) & wait", reset, vec![quit]),
+		("( trap '' INT; trap - INT; ( exec /work/ns ) ) & wait", reset, vec![quit]),
+		("( trap 'echo x' INT; trap - INT; exec /work/ns ) & wait", reset, vec![quit]),
 	] {
 		let fs = MemFs::new();
-		fs.add_file("/w/ns", b"trap -p INT QUIT; /x/p; kill -INT $$; echo alive\n", 0o755);
+		fs.add_file("/work/ns", b"trap -p INT QUIT; /x/p; kill -INT $$; echo alive\n", 0o755);
 		let seen = Arc::new(Mutex::new(Vec::new()));
 		let record = Arc::clone(&seen);
 		let host = FakeHost::new()
 			.with_fs(fs)
 			.with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
-				if spec.path == "/w/ns" {
+				if spec.path == "/work/ns" {
 					return Err(std::io::Error::from_raw_os_error(ENOEXEC));
 				}
 				record.lock().push(spec.sigmask_ign);

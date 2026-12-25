@@ -5906,12 +5906,12 @@ mod file_substitution_identity {
 		for (name, mode) in [("bash", ModeId::Bash), ("zsh", ModeId::Zsh)] {
 			for fault in [Fault::None, Fault::Snapshot { every: 1 }] {
 				let fs = MemFs::new();
-				fs.add_file("/f", b"value\n", 0o644);
+				fs.add_file("/file", b"value\n", 0o644);
 				let host = FakeHost::new().with_fs(fs);
 				let init = ShellInit { mode, argv0: name.into(), ..skeleton_init(&[]) };
 				let mut rig = Rig::new(host, init);
 				let next = rig.shell().k.next_vpid;
-				let read = b"x=$(< /f); printf '[%s]\\n' \"$x\"";
+				let read = b"x=$(< /file); printf '[%s]\\n' \"$x\"";
 				assert_eq!(rig.run(Script::command(read.to_vec()), fault), 0, "{name} {fault:?}");
 				assert_eq!(rig.shell().k.next_vpid, next, "{name} {fault:?}: no pid for the read");
 				assert_eq!(rig.host.stdout.bytes().as_slice(), b"[value]\n", "{name} {fault:?}");
