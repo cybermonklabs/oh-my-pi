@@ -584,6 +584,8 @@ export interface SessionAdvisorsHost {
 	sessionId(): string;
 	/** Put an advisor's provider session under the primary session's account pools. */
 	restrictOAuthAccounts(providerSessionId: string): void;
+	/** An advisor's review settled: no prompt of that advisor, and so no tool call of it, is in flight. */
+	onAdvisorReviewSettled?(): void;
 	/** Whether the owning session is the top-level main session or a spawned subagent (`"main"` when omitted). */
 	agentKind?(): "main" | "sub";
 }
@@ -693,6 +695,11 @@ export class SessionAdvisors {
 		this.#advisorStreamFn = options.streamFn;
 		this.#createTransformProviderContext = options.createTransformProviderContext;
 		if (this.#advisorEnabled) this.#buildAdvisorRuntime();
+	}
+
+	/** Whether any live advisor is running a review (its prompts, and so its tool calls, may be in flight). */
+	get reviewInFlight(): boolean {
+		return this.#advisors.some(advisor => advisor.runtime.busy);
 	}
 
 	/** Queues eligible primary updates for each live advisor. */
@@ -1741,6 +1748,7 @@ export class SessionAdvisors {
 						.emitSessionEvent({ type: "advisor_yielded" })
 						.catch(err => logger.debug("advisor yield notification failed", { err: String(err) }));
 				},
+				notifyReviewSettled: () => this.#host.onAdvisorReviewSettled?.(),
 			});
 
 			const advisorRef: ActiveAdvisor = {

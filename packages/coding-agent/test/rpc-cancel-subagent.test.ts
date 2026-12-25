@@ -305,6 +305,7 @@ describe("handleRpcCancelSubagent", () => {
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
 			trackIrcReply: () => {},
+			clearEditSnapshots: () => {},
 			subscribeRunState: (listener: (state: "running" | "idle") => void) => {
 				runStateListeners.add(listener);
 				return () => runStateListeners.delete(listener);
@@ -551,6 +552,7 @@ describe("handleRpcCancelSubagent", () => {
 			trackIrcReply: () => {},
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
+			clearEditSnapshots: () => {},
 		} as unknown as AgentSession;
 		// Session creation registers the id, as the SDK does: the run reserved it first.
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
@@ -957,6 +959,7 @@ describe("handleRpcCancelSubagent", () => {
 			holdIrcWakes: () => () => {},
 			trackIrcReply: () => {},
 			isParentIrcSteer: () => false,
+			clearEditSnapshots: () => {},
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
 		} as unknown as AgentSession;

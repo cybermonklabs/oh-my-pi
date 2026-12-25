@@ -194,6 +194,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		holdIrcWakes: () => () => {},
 		subscribeRunState: () => () => {},
 		isParentIrcSteer: (message: AgentMessage) => parentSteers.has(message),
+		clearEditSnapshots: () => {},
 		asyncJobManager: options?.asyncJobManager,
 	};
 	return {

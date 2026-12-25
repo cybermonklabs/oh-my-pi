@@ -13,7 +13,7 @@ import {
 	openArchive,
 	parseArchivePathCandidates,
 } from "@oh-my-pi/pi-utils/ar";
-import { getEditStore, recordFullySeenRows } from "../edit/store";
+import { editStoreForCall, recordFullySeenRows } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -402,10 +402,16 @@ const snapshotStampsByStore = new WeakMap<EditStore, LRUCache<string, SnapshotSt
  * read, so a write racing the read invalidates the stamp instead of pinning a
  * stale tag.
  */
-async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly string[]): Promise<(string | null)[]> {
+async function recordSnapshotTags(
+	session: ToolSession,
+	signal: AbortSignal | undefined,
+	snapshotPaths: readonly string[],
+): Promise<(string | null)[]> {
+	const stats = await Promise.all(snapshotPaths.map(filePath => stat(filePath, { bigint: true }).catch(() => null)));
+	// Looked up after the stats: a call aborted meanwhile records nothing.
+	const store = editStoreForCall(session, signal);
 	const stamps = snapshotStampsByStore.get(store) ?? new LRUCache<string, SnapshotStamp>({ max: SNAPSHOT_STAMP_MAX });
 	snapshotStampsByStore.set(store, stamps);
-	const stats = await Promise.all(snapshotPaths.map(filePath => stat(filePath, { bigint: true }).catch(() => null)));
 	return snapshotPaths.map((filePath, index) => {
 		const st = stats[index];
 		if (!st) {
@@ -1147,7 +1153,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					// file is unchanged; over-cap / unreadable files get no tag (and
 					// therefore plain, non-editable line output).
 					const tags = await recordSnapshotTags(
-						getEditStore(this.session),
+						this.session,
+						signal,
 						editable.map(entry => entry.snapshotPath),
 					);
 					for (let index = 0; index < editable.length; index++) {
@@ -1206,7 +1213,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					}
 					if (hashContext?.tag) {
 						recordFullySeenRows(
-							getEditStore(this.session),
+							editStoreForCall(this.session, signal),
 							hashContext.path,
 							hashContext.tag,
 							modelOut.join("\n"),

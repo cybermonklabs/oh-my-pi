@@ -5901,6 +5901,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getEditStore(toolSession).close();
 			getEditStore(advisorToolSession).close();
 		});
+		// A subagent's finished run empties the same stores (`clearEditSnapshots`); they stay open for its next turn.
+		// The advisors' store empties only while no advisor review runs, so a review in flight keeps its reads.
+		session.addEditSnapshotOwner(toolSession);
+		session.addAdvisorEditSnapshotOwner(advisorToolSession);
 		if (ownedSkillDescriptionStore) {
 			// Let in-flight compressions land before releasing the file.
 			session.addDisposer(

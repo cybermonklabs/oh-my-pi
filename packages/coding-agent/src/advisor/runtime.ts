@@ -108,6 +108,8 @@ export interface AdvisorRuntimeHost {
 	 *  hard-stops), so the host can repaint UI that reflects whether the
 	 *  advisor is still going to comment on the current yield. */
 	notifyIdle?(): void;
+	/** Called whenever a review's drain stops, whatever its outcome: no prompt of this runtime is in flight. */
+	notifyReviewSettled?(): void;
 	/**
 	 * Whether primary assistant thinking blocks (`_thinking:_`) are included in
 	 * deltas rendered for this advisor. Defaults to `true`. Setting `false`
@@ -391,6 +393,10 @@ export class AdvisorRuntime {
 
 	get backlog(): number {
 		return this.#backlog;
+	}
+	/** True while a review runs: its prompts, and so its tool calls, may be in flight. */
+	get busy(): boolean {
+		return this.#busy;
 	}
 	get quotaExhausted(): boolean {
 		return this.#quotaExhausted;
@@ -1813,6 +1819,11 @@ export class AdvisorRuntime {
 				} catch (err) {
 					logger.debug("advisor idle notification failed", { err: String(err) });
 				}
+			}
+			try {
+				this.host.notifyReviewSettled?.();
+			} catch (err) {
+				logger.debug("advisor settle notification failed", { err: String(err) });
 			}
 		}
 	}

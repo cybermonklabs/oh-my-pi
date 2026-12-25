@@ -24,6 +24,24 @@ export function getEditStore(session: EditStoreOwner): EditStore {
 	return session.editStore;
 }
 
+/** Closed, so it keeps nothing: {@link editStoreForCall}'s store for a call whose signal aborted. */
+let abortedCallStore: EditStore | undefined;
+
+/**
+ * The store a tool call records what it read in: the session's while the call's signal is live, else a closed
+ * store that keeps nothing. A cancelled run or a passed deadline aborts the call's signal, and the loop drops
+ * what the call returns after that; its reads stay out of the session's store too, which the finished run
+ * may already have emptied. Look the store up at the moment of recording, after the call's last await.
+ */
+export function editStoreForCall(session: EditStoreOwner, signal: AbortSignal | undefined): EditStore {
+	if (!signal?.aborted) return getEditStore(session);
+	if (!abortedCallStore) {
+		abortedCallStore = new EditStore();
+		abortedCallStore.close();
+	}
+	return abortedCallStore;
+}
+
 /**
  * Count the stores sessions create from now on (the memory sampler) until the returned release runs. Each release
  * counts once; the last open hold's release forgets every tracked store.

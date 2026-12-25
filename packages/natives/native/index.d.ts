@@ -251,6 +251,12 @@ export declare class EditStore {
   relocate(from: string, to: string): void
   clear(): void
   /**
+   * Drop every snapshot and keep the named clipboard registers and no-op
+   * counters: a run's reads go when it ends, and its cuts stay for a later
+   * turn.
+   */
+  clearSnapshots(): void
+  /**
    * Estimated bytes of snapshots and provenance the store retains: the
    * figure its byte ceiling bounds. Zero once closed.
    */

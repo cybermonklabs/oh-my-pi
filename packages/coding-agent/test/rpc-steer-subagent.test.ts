@@ -296,6 +296,7 @@ describe("handleRpcSteerSubagent", () => {
 			trackIrcReply: () => {},
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
+			clearEditSnapshots: () => {},
 		} as unknown as AgentSession;
 		// A new session's ref reads running from its registration, before its first turn: session creation registers
 		// it, as the SDK does once the run reserved the id.

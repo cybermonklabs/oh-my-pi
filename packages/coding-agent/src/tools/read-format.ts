@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { countNewlines } from "@oh-my-pi/pi-utils";
 import { WeakValueMap } from "@oh-my-pi/pi-utils/weak-value-map";
-import { getEditStore } from "../edit/store";
+import { editStoreForCall } from "../edit/store";
 import {
 	formatHashlineHeader,
 	formatNumberedLines,
@@ -88,15 +88,16 @@ function recordFullHashlineContext(
 	absolutePath: string | undefined,
 	displayPath: string,
 	fullText: string,
-	sourceStartLine?: number,
+	sourceStartLine: number | undefined,
+	signal: AbortSignal | undefined,
 ): HashlineHeaderContext | undefined {
 	if (!absolutePath || !path.isAbsolute(absolutePath)) return undefined;
 	// An excerpt must never replace the backing file's full edit snapshot.
 	const normalized = sourceStartLine === undefined ? normalizeToLF(fullText) : undefined;
 	const tag =
 		normalized === undefined
-			? getEditStore(session).recordSnapshotFile(absolutePath)
-			: getEditStore(session).recordSnapshot(absolutePath, normalized);
+			? editStoreForCall(session, signal).recordSnapshotFile(absolutePath)
+			: editStoreForCall(session, signal).recordSnapshot(absolutePath, normalized);
 	if (!tag) return undefined;
 	return {
 		header: formatReadHashlineHeader(displayPath, tag),
@@ -110,8 +111,10 @@ export async function readHashlineHeaderContext(
 	absolutePath: string,
 	cwd: string,
 	displayPath?: string,
+	signal?: AbortSignal,
 ): Promise<HashlineHeaderContext> {
-	return hashlineHeaderContextForText(session, absolutePath, cwd, await Bun.file(absolutePath).text(), displayPath);
+	const text = await Bun.file(absolutePath).text();
+	return hashlineHeaderContextForText(session, absolutePath, cwd, text, displayPath, signal);
 }
 
 /**
@@ -125,8 +128,9 @@ export function hashlineHeaderContextForText(
 	cwd: string,
 	fullText: string,
 	displayPath: string = formatPathRelativeToCwd(absolutePath, cwd),
+	signal?: AbortSignal,
 ): HashlineHeaderContext {
-	const context = recordFullHashlineContext(session, absolutePath, displayPath, fullText);
+	const context = recordFullHashlineContext(session, absolutePath, displayPath, fullText, undefined, signal);
 	if (!context) throw new ToolError(`Cannot record hashline snapshot for non-absolute path: ${absolutePath}`);
 	return context;
 }
@@ -249,16 +253,17 @@ function recordInMemorySeenLines(
 	absolutePath: string | undefined,
 	fullText: string,
 	seenLines: readonly number[] | undefined,
-	sourceStartLine?: number,
+	sourceStartLine: number | undefined,
+	signal: AbortSignal | undefined,
 ): void {
 	if (!absolutePath || !path.isAbsolute(absolutePath) || !seenLines || seenLines.length === 0) return;
 	if (sourceStartLine !== undefined) {
-		getEditStore(session).recordSnapshotFile(
+		editStoreForCall(session, signal).recordSnapshotFile(
 			absolutePath,
 			seenLines.map(line => line + sourceStartLine - 1),
 		);
 	} else {
-		getEditStore(session).recordSnapshot(absolutePath, normalizeToLF(fullText), [...seenLines]);
+		editStoreForCall(session, signal).recordSnapshot(absolutePath, normalizeToLF(fullText), [...seenLines]);
 	}
 }
 
@@ -344,6 +349,8 @@ export interface InMemoryTextOptions {
 	ignoreResultLimits?: boolean;
 	raw?: boolean;
 	immutable?: boolean;
+	/** The reading call's signal: once it aborts, what this read records is dropped ({@link editStoreForCall}). */
+	signal?: AbortSignal;
 }
 
 /**
@@ -475,6 +482,7 @@ export async function buildInMemoryTextResult(
 					formatPathRelativeToCwd(options.sourcePath, session.cwd),
 					text,
 					options.sourceStartLine,
+					options.signal,
 				)
 			: undefined;
 	let emittedHashlineHeader = false;
@@ -588,10 +596,10 @@ export async function buildInMemoryTextResult(
 	}
 
 	if (hashContext?.tag && options.sourcePath && seenLines) {
-		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
+		editStoreForCall(session, options.signal).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
 	}
 	if (options.raw === true && options.sourcePath && options.immutable !== true && rawSeenLines) {
-		recordInMemorySeenLines(session, options.sourcePath, text, rawSeenLines, options.sourceStartLine);
+		recordInMemorySeenLines(session, options.sourcePath, text, rawSeenLines, options.sourceStartLine, options.signal);
 	}
 	resultBuilder.text(outputText);
 	if (truncationInfo) {
@@ -631,6 +639,7 @@ export async function buildInMemoryMultiRangeResult(
 					formatPathRelativeToCwd(options.sourcePath, session.cwd),
 					text,
 					options.sourceStartLine,
+					options.signal,
 				)
 			: undefined;
 	let emittedHashlineHeader = false;
@@ -707,7 +716,7 @@ export async function buildInMemoryMultiRangeResult(
 	}
 	const finalText = notices.length > 0 ? appendReadNotice(outputText, notices.join("\n"), details) : outputText;
 	if (hashContext?.tag && options.sourcePath && seenLines) {
-		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
+		editStoreForCall(session, options.signal).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
 	}
 	if (options.raw === true && options.sourcePath && options.immutable !== true && visibleSpans.length > 0) {
 		recordInMemorySeenLines(
@@ -716,6 +725,7 @@ export async function buildInMemoryMultiRangeResult(
 			text,
 			lineNumbersFromSpans(visibleSpans),
 			options.sourceStartLine,
+			options.signal,
 		);
 	}
 	resultBuilder.text(finalText);

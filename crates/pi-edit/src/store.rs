@@ -14,10 +14,12 @@ use xxhash_rust::{xxh32::Xxh32, xxh64::xxh64};
 pub const DEFAULT_MAX_PATHS: usize = 256;
 /// Full-file versions retained per path.
 pub const DEFAULT_MAX_VERSIONS_PER_PATH: usize = 4;
-/// Global ceiling on retained snapshot allocations, measured in estimated
-/// bytes. Hash-map buckets, allocator rounding, and caller-held snapshots are
-/// outside this budget.
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Ceiling on one store's retained snapshot allocations, measured in
+/// estimated bytes. Hash-map buckets, allocator rounding, and caller-held
+/// snapshots are outside this budget. It is paid per live store, and one
+/// process holds many: an omp session can hold three (its own, its tools',
+/// and its advisors'), and a lead and each of its subagents hold their own.
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Files larger than this are never snapshotted from disk.
 pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Consecutive identical no-ops before the guard escalates.
@@ -437,6 +439,15 @@ impl EditStore {
 		*state = StoreState { closed: state.closed, ..StoreState::default() };
 	}
 
+	/// Remove every snapshot and keep the clipboard's named registers and the
+	/// no-op counters: a run's reads go when it ends, and a cut made in it can
+	/// still be pasted in a later turn. A closed store stays closed.
+	pub fn clear_snapshots(&self) {
+		let mut state = self.inner.lock();
+		state.histories = HashMap::new();
+		state.retained_bytes = 0;
+	}
+
 	/// Remove everything, as [`Self::clear`] does, and drop every later write:
 	/// the owner released the store, and a call still in flight that records
 	/// afterwards would otherwise keep its snapshot until the store is dropped.
@@ -665,6 +676,48 @@ mod tests {
 		assert!(store.retained_bytes() > one);
 		store.clear();
 		assert_eq!(store.retained_bytes(), 0);
+	}
+
+	#[test]
+	fn default_store_holds_at_most_sixteen_mib() {
+		// Each store pays the default ceiling on its own: a process holds one
+		// for each session's tools, advisors, and prompt mentions.
+		let store = EditStore::new();
+		let megabyte = "x".repeat(1024 * 1024);
+		for index in 0..17 {
+			store.record(Path::new(&format!("file-{index}")), &megabyte, None);
+		}
+		assert!(store.head(Path::new("file-0")).is_none());
+		assert!(store.head(Path::new("file-16")).is_some());
+		assert!(store.retained_bytes() <= 16 * 1024 * 1024);
+	}
+
+	#[test]
+	fn clear_snapshots_keeps_named_registers_and_noop_counts() {
+		let store = EditStore::new();
+		let path = Path::new("a");
+		store.record(path, "alpha\nbravo\n", None);
+		let mut batch = store.start_clipboard_batch();
+		batch
+			.named
+			.get_or_insert_default()
+			.insert("carry".to_owned(), vec!["bravo".to_owned()]);
+		store.commit_clipboard(&batch);
+		assert_eq!(store.record_noop(path, 7), (1, false));
+
+		store.clear_snapshots();
+		assert!(store.head(path).is_none());
+		assert_eq!(store.retained_bytes(), 0);
+		let named = store.start_clipboard_batch().named.unwrap_or_default();
+		assert_eq!(named.get("carry"), Some(&vec!["bravo".to_owned()]));
+		assert_eq!(store.record_noop(path, 7), (2, false));
+		// Emptied, not closed: a later read records again.
+		store.record(path, "alpha\nbravo\n", None);
+		assert!(store.head(path).is_some());
+
+		// The full clear still drops the registers.
+		store.clear();
+		assert!(store.start_clipboard_batch().named.is_none());
 	}
 
 	#[test]

@@ -11,7 +11,7 @@ import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstReplaceChange, type AstReplaceFileChange, astEdit, type ShellFilesystem } from "@oh-my-pi/pi-natives";
 
 import { $envpos, isRecord, prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import { getEditStore } from "../edit/store";
+import { editStoreForCall } from "../edit/store";
 import { normalizeToLF } from "../edit/normalize";
 import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -346,14 +346,13 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 			const useHashLines = resolveFileDisplayMode(this.session).hashLines;
 			const hashContexts = new Map<string, { tag: string }>();
 			if (useHashLines) {
-				const snapshotStore = getEditStore(this.session);
 				for (const relativePath of fileList) {
 					// A `local://` result binds to its backing file.
 					const snapshotPath = await resultSnapshotPath(relativePath, this.session.cwd, resolveContext);
 					if (snapshotPath === undefined) continue;
 					try {
 						const fullText = normalizeToLF(await Bun.file(snapshotPath).text());
-						const tag = snapshotStore.recordSnapshot(snapshotPath, fullText);
+						const tag = editStoreForCall(this.session, signal).recordSnapshot(snapshotPath, fullText);
 						hashContexts.set(relativePath, { tag });
 					} catch {
 						// Best-effort: if a file disappears between ast-edit and rendering, emit plain line output.
@@ -471,13 +470,15 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 						// so the model's next hashline edit anchors against fresh tags.
 						const freshTagLines: string[] = [];
 						if (useHashLines) {
-							const snapshotStore = getEditStore(this.session);
 							for (const relativePath of appliedFileList) {
 								const appliedPath = await resultSnapshotPath(relativePath, this.session.cwd, applyContext);
 								if (appliedPath === undefined) continue;
 								try {
 									const fullText = normalizeToLF(await Bun.file(appliedPath).text());
-									const freshTag = snapshotStore.recordSnapshot(appliedPath, fullText);
+									const freshTag = editStoreForCall(this.session, signal).recordSnapshot(
+										appliedPath,
+										fullText,
+									);
 									freshTagLines.push(formatHashlineHeader(relativePath, freshTag));
 								} catch {
 									// File disappeared between apply and re-read; skip its tag.

@@ -39,7 +39,7 @@ import {
 	isIdaDatabasePath,
 } from "../ida";
 import { normalizeToLF } from "../edit/normalize";
-import { getEditStore, recordFullySeenRows } from "../edit/store";
+import { editStoreForCall, getEditStore, recordFullySeenRows } from "../edit/store";
 import { extractUriScheme, InternalUrlRouter, type SchemeSpec, sessionResolveContext } from "../internal-urls";
 import { isMarkdownPath } from "@oh-my-pi/pi-tui/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
@@ -1706,6 +1706,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					sourcePath: absolutePath,
 					entityLabel: "file",
 					raw: rawSelector,
+					signal,
 				});
 				if (suffixResolution) {
 					const firstText = bridgeResult.content.find((c): c is TextContent => c.type === "text");
@@ -1857,19 +1858,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		if (shouldAddHashLines && outputText) {
 			const tag = buffered
-				? getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText)
-				: getEditStore(this.session).recordSnapshotFile(absolutePath);
+				? editStoreForCall(this.session, signal).recordSnapshot(absolutePath, buffered.normalizedText)
+				: editStoreForCall(this.session, signal).recordSnapshotFile(absolutePath);
 			if (tag) {
-				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cutLines);
+				recordFullySeenRows(editStoreForCall(this.session, signal), absolutePath, tag, outputText, cutLines);
 				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
 			}
 		} else if (rawSelector && visibleSpans.length > 0) {
 			const rawSeenLines = lineNumbersFromSpans(visibleSpans);
 			if (rawSeenLines.length > 0) {
 				if (buffered) {
-					getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText, rawSeenLines);
+					editStoreForCall(this.session, signal).recordSnapshot(
+						absolutePath,
+						buffered.normalizedText,
+						rawSeenLines,
+					);
 				} else {
-					getEditStore(this.session).recordSnapshotFile(absolutePath, rawSeenLines);
+					editStoreForCall(this.session, signal).recordSnapshotFile(absolutePath, rawSeenLines);
 				}
 			}
 		}
@@ -2463,6 +2468,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				details: { resolvedPath: renderAbsolutePath },
 				sourcePath: renderAbsolutePath,
 				entityLabel: "notebook",
+				signal,
 			});
 		} else if (shouldConvertWithMarkit) {
 			// Convert document via markit.
@@ -2481,6 +2487,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					},
 					sourcePath: renderAbsolutePath,
 					entityLabel: "document",
+					signal,
 				});
 			} else if (result.error) {
 				content = [{ type: "text", text: `[Cannot read ${ext} file: ${result.error || "conversion failed"}]` }];
@@ -2540,6 +2547,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					entityLabel: "file",
 					ignoreResultLimits: true,
 					immutable,
+					signal,
 				});
 			}
 
@@ -2573,13 +2581,20 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 									this.session.cwd,
 									buffered.normalizedText,
 									summaryDisplayPath,
+									signal,
 								)
-							: await readHashlineHeaderContext(this.session, absolutePath, this.session.cwd, summaryDisplayPath)
+							: await readHashlineHeaderContext(
+									this.session,
+									absolutePath,
+									this.session.cwd,
+									summaryDisplayPath,
+									signal,
+								)
 						: undefined;
 					const bodyText = footer ? `${renderedSummary.text}\n\n${footer}` : renderedSummary.text;
 					const modelText = prependHashlineHeader(bodyText, summaryHashContext);
 					if (summaryHashContext?.tag) {
-						getEditStore(this.session).recordSeenLinesFromBody(
+						editStoreForCall(this.session, signal).recordSeenLinesFromBody(
 							absolutePath,
 							summaryHashContext.tag,
 							renderedSummary.text,
@@ -2639,6 +2654,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								sourcePath: absolutePath,
 								entityLabel: "file",
 								raw: isRawSelector(sel),
+								signal,
 							});
 							if (suffixResolution) {
 								const firstText = bridgeResult.content.find((c): c is TextContent => c.type === "text");
@@ -2900,13 +2916,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							!wasTruncated &&
 							prefixLines === undefined;
 						const tag = buffered
-							? getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText)
+							? editStoreForCall(this.session, signal).recordSnapshot(absolutePath, buffered.normalizedText)
 							: isWholeFile
-								? getEditStore(this.session).recordSnapshot(
+								? editStoreForCall(this.session, signal).recordSnapshot(
 										absolutePath,
 										normalizeToLF(`${collectedLines.join("\n")}${hasTrailingNewline ? "\n" : ""}`),
 									)
-								: getEditStore(this.session).recordSnapshotFile(absolutePath);
+								: editStoreForCall(this.session, signal).recordSnapshotFile(absolutePath);
 						if (tag) {
 							hashContext = hashlineHeaderContext(
 								formatPathRelativeToCwd(renderAbsolutePath, this.session.cwd),
@@ -3073,16 +3089,26 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					}
 
 					if (hashContext?.tag) {
-						recordFullySeenRows(getEditStore(this.session), absolutePath, hashContext.tag, outputText, cutLines);
+						recordFullySeenRows(
+							editStoreForCall(this.session, signal),
+							absolutePath,
+							hashContext.tag,
+							outputText,
+							cutLines,
+						);
 					}
 					if (rawSelector && !immutable && !firstLineExceedsLimit && collectedLines.length > 0) {
 						// A raw read emits no header, but recording the range it displayed
 						// lets a same-content hashline tag inherit its provenance.
 						const seenLines = contiguousLineNumbers(startLineDisplay, collectedLines.length);
 						if (buffered) {
-							getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText, seenLines);
+							editStoreForCall(this.session, signal).recordSnapshot(
+								absolutePath,
+								buffered.normalizedText,
+								seenLines,
+							);
 						} else {
-							getEditStore(this.session).recordSnapshotFile(absolutePath, seenLines);
+							editStoreForCall(this.session, signal).recordSnapshotFile(absolutePath, seenLines);
 						}
 					}
 
@@ -3301,6 +3327,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			entityLabel: "resource",
 			ignoreResultLimits: resource.unbounded ?? spec.unbounded === true,
 			immutable: resource.immutable,
+			signal,
 		});
 	}
 

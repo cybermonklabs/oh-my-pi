@@ -177,7 +177,7 @@ async function resolveConflict(
 	history?.invalidate(entry.id);
 	history?.reconcilePath(absolutePath, { blocks: scanConflictLines(newContent.split("\n"), 1) });
 
-	const header = maybeWriteSnapshotHeader(session, absolutePath, newContent);
+	const header = maybeWriteSnapshotHeader(session, signal, absolutePath, newContent);
 	const range =
 		entry.startLine === entry.endLine ? `line ${entry.startLine}` : `lines ${entry.startLine}\u2013${entry.endLine}`;
 	const summary = `Resolved conflict #${entry.id} at ${range} in ${entry.displayPath}.`;
@@ -441,7 +441,7 @@ async function resolveAllConflicts(
 		getEditStore(session).invalidate(absolutePath);
 		for (const entry of resolvedEntries) history.invalidate(entry.id);
 		history.reconcilePath(absolutePath, { blocks: scanConflictLines(text.split("\n"), 1) });
-		const header = maybeWriteSnapshotHeader(session, absolutePath, text);
+		const header = maybeWriteSnapshotHeader(session, signal, absolutePath, text);
 		succeededFiles.push({ displayPath: sample.displayPath, count: resolvedEntries.length, header });
 		totalResolvedIds += resolvedEntries.length;
 	}

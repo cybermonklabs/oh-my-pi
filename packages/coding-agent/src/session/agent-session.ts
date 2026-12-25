@@ -168,7 +168,7 @@ import { buildServiceTierByFamily, isServiceTierForFamily, serviceTierSettingToT
 import { combine, type SettingChange, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
-import { getEditStore } from "../edit/store";
+import { type EditStoreOwner, getEditStore } from "../edit/store";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import type { EvalPreludeDefinition } from "../eval/preludes";
@@ -1598,6 +1598,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#disposers: Array<() => void> = [];
 	/** Releases registered via {@link addRetainedMemoryRelease}; every post-dispose memory release runs them all. */
 	#retainedMemoryReleases: Array<() => void> = [];
+	/** Tool sessions whose read-snapshot stores {@link clearEditSnapshots} empties beside this session's own. */
+	#editSnapshotOwners: EditStoreOwner[] = [];
+	/** Advisor tool sessions: {@link #clearIdleAdvisorEditSnapshots} empties their stores while no review is in flight. */
+	#advisorEditSnapshotOwners: EditStoreOwner[] = [];
 	/** Idle recap and idle compaction, once the owner opts in via {@link enableIdleMaintenance}. */
 	#idleMaintenance: IdleMaintenance | undefined;
 	/** Last (enable, providerId) tuple resolved by `#syncAppendOnlyContext` — used to skip no-op invalidations. */
@@ -4458,6 +4462,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			createCodexCompactionContext: createMaintenanceCodexCompactionContext,
 			sessionId: () => this.sessionId,
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
+			// In a subagent, an advisor holds read snapshots only while a review runs.
+			onAdvisorReviewSettled: () => {
+				if (this.#agentKind === "sub") this.#clearIdleAdvisorEditSnapshots();
+			},
 			agentKind: () => this.#agentKind,
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
@@ -4842,6 +4850,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	addRetainedMemoryRelease(release: () => void): void {
 		this.#retainedMemoryReleases.push(release);
+	}
+
+	/** Registers a tool session whose read-snapshot store {@link clearEditSnapshots} empties too. */
+	addEditSnapshotOwner(owner: EditStoreOwner): void {
+		this.#editSnapshotOwners.push(owner);
+	}
+
+	/**
+	 * Registers the advisors' tool session. Its store empties only while no advisor review is in flight: in a
+	 * subagent, when a review settles, and at a run end that finds none running.
+	 */
+	addAdvisorEditSnapshotOwner(owner: EditStoreOwner): void {
+		this.#advisorEditSnapshotOwners.push(owner);
+	}
+
+	/**
+	 * Empty this session's read-snapshot stores, so a subagent whose run ended holds none while it idles. Emptied,
+	 * not closed: a later turn's reads record again, and an edit of a file read in an earlier run reads it first.
+	 * Only snapshots go: a named `CUT` register stays for a later turn's `PUT`.
+	 */
+	clearEditSnapshots(): void {
+		this.editStore?.clearSnapshots();
+		for (const owner of this.#editSnapshotOwners) owner.editStore?.clearSnapshots();
+		this.#clearIdleAdvisorEditSnapshots();
+	}
+
+	/** Empty the advisors' stores unless a review is still running; one that is empties them as it settles. */
+	#clearIdleAdvisorEditSnapshots(): void {
+		if (this.#advisors.reviewInFlight) return;
+		for (const owner of this.#advisorEditSnapshotOwners) owner.editStore?.clearSnapshots();
 	}
 
 	/**
@@ -10475,7 +10513,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Close this session's edit stores after the terminal dispose flush, on every dispose path. */
 	#releaseEditSnapshots(): void {
-		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
+		// Native snapshots (up to 16 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
 		// Closed, and created closed when no call made one yet, so a call still in
 		// flight records nothing.

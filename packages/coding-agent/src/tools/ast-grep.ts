@@ -5,7 +5,7 @@ import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstFindMatch, astGrep, type ShellFilesystem } from "@oh-my-pi/pi-natives";
 
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import { getEditStore } from "../edit/store";
+import { editStoreForCall } from "../edit/store";
 
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -321,7 +321,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				const snapshotPaths = await Promise.all(
 					fileList.map(relativePath => resultSnapshotPath(relativePath, this.session.cwd, resolveContext)),
 				);
-				const store = getEditStore(this.session);
+				const store = editStoreForCall(this.session, signal);
 				for (let index = 0; index < fileList.length; index++) {
 					const snapshotPath = snapshotPaths[index];
 					if (snapshotPath === undefined) continue;
@@ -367,7 +367,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
 				}
 				if (hashContext?.tag) {
-					getEditStore(this.session).recordSeenLinesFromBody(
+					editStoreForCall(this.session, signal).recordSeenLinesFromBody(
 						hashContext.path,
 						hashContext.tag,
 						modelOut.join("\n"),

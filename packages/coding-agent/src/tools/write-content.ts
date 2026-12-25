@@ -4,7 +4,7 @@
  */
 import { formatHashlineHeader, stripHashlinePrefixes } from "@oh-my-pi/pi-tui/tools/hashline-format";
 import { normalizeToLF } from "../edit/normalize";
-import { getEditStore } from "../edit/store";
+import { editStoreForCall } from "../edit/store";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import type { ToolSession } from "./index";
 import { formatPathRelativeToCwd } from "./path-utils";
@@ -95,12 +95,13 @@ export function stripWriteContent(session: ToolSession, content: string): { text
  */
 export function maybeWriteSnapshotHeader(
 	session: ToolSession,
+	signal: AbortSignal | undefined,
 	absolutePath: string,
 	content: string,
 	displayPath = formatPathRelativeToCwd(absolutePath, session.cwd),
 ): string | undefined {
 	if (!resolveFileDisplayMode(session).hashLines) return undefined;
 	const normalized = normalizeToLF(content);
-	const tag = getEditStore(session).recordSnapshot(absolutePath, normalized, []);
+	const tag = editStoreForCall(session, signal).recordSnapshot(absolutePath, normalized, []);
 	return formatHashlineHeader(displayPath, tag);
 }
