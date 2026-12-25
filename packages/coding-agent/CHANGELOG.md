@@ -186,6 +186,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- In RPC mode, a long `bash` loop no longer ends omp with exit code `1` (`RPC output spool limit ... exceeded`) while the client reads slowly: a progress update of a tool call that a newer one replaces no longer stays in the output spool. The client still gets the call's last update, its result and every other frame. A host tool or custom tool must send its whole result so far in each update.
 - The `ask` tool no longer tells the model that preselected answers are submitted when the user is slow to answer. By default it waits, and only `ask.timeout` submits them. ([#24185](https://github.com/can1357/oh-my-pi/pull/24185) by [@Xytronix](https://github.com/Xytronix))
 - `/clear` in a subagent no longer drops a peer IRC message (one from an agent other than its parent or its own subagents, or a broadcast leg) that waits for a turn of its own while the task executor drives the run, while a pooled task owns the worker, or until the assignment is prompted: the message reaches the cleared conversation in that turn. `/clear` still discards the subagent's other queued IRC records and asides.
 
