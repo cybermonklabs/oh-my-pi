@@ -4,6 +4,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import type { Extension, TodoBackendDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { defaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { type JSXNode, type KeyEvent, signal, type TextEdit, type UiNode } from "@oh-my-pi/pi-tui";
@@ -68,6 +69,7 @@ function shellContext(extra: Record<string, unknown> = {}) {
 		settings: Settings.instance,
 		keybindings: { keysFor: () => [] },
 		statusLine: { previewSettings: vi.fn() },
+		sessionManager: { getStorage: () => defaultSessionStorage() },
 		...extra,
 	} as unknown as InteractiveModeContext;
 	return { ctx, overlays, focused };

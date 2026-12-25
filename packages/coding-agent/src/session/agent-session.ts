@@ -23079,10 +23079,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const root = this.sessionFile;
 		if (!root || !this.sessionManager.isSessionOnDisk()) return Promise.resolve();
 		if (this.#subagentHydration?.root === root) return this.#subagentHydration.promise;
-		const promise: Promise<void> = registerPersistedSubagents(AgentRegistry.global(), root, {
-			shouldContinue: () => this.sessionFile === root,
-			storage: this.sessionManager.getStorage(),
-		})
+		// A session moved to a sibling copies its artifacts there, subagent transcripts included, in the background;
+		// a flush waits for that copy. Some callers drop this promise, so a failed flush is logged and the scan runs.
+		const promise: Promise<void> = this.sessionManager
+			.flush()
+			.catch(error => {
+				logger.warn("Session flush before persisted subagent cost hydration failed", {
+					rootSessionFile: root,
+					error: String(error),
+				});
+			})
+			.then(() =>
+				registerPersistedSubagents(AgentRegistry.global(), root, {
+					shouldContinue: () => this.sessionFile === root,
+					storage: this.sessionManager.getStorage(),
+				}),
+			)
 			.catch(error => {
 				logger.warn("Persisted subagent cost hydration failed", { rootSessionFile: root, error: String(error) });
 			})
