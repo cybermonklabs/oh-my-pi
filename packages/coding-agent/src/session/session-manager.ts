@@ -266,7 +266,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 } from "./session-storage";
-import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
+import { type SessionTitleUpdate, serializeTitleSlot, slottedTitle } from "./session-title-slot";
 import {
 	copyTranscriptTree,
 	moveTranscriptTree,
@@ -1031,6 +1031,20 @@ export class SessionEntryIndex {
 		return this.#labels.entries();
 	}
 
+	/**
+	 * Set the labels as `entries`, in their order, give them: a target's later label wins, as a load of the file
+	 * gives them. For entries another writer's records placed among this manager's own, which `insert` met in
+	 * another order.
+	 */
+	relabel(entries: readonly SessionEntry[]): void {
+		this.#labels.clear();
+		for (const entry of entries) {
+			if (entry.type !== "label") continue;
+			if (entry.label) this.#labels.set(entry.targetId, entry.label);
+			else this.#labels.delete(entry.targetId);
+		}
+	}
+
 	usageSnapshot(): UsageStatistics {
 		return { ...this.#usage };
 	}
@@ -1506,6 +1520,11 @@ interface SessionBodyStamp {
 	revision: number;
 	/** Serialized title slot and header lines. */
 	prefix: string;
+	/**
+	 * The owed title generation (`#titleOwedGeneration`) when the title slot line was serialized: a body that lands
+	 * at the session file holds the title standing then, which settles every title store owed up to it.
+	 */
+	titleGeneration: number;
 	layout: SessionLineLayout;
 }
 
@@ -1541,6 +1560,23 @@ interface DurableFrontier {
 	issued: number;
 	issuedSize: number;
 	readonly confirmedAhead: Map<number, { end: number; bytes: number }>;
+}
+
+/**
+ * Whether `entry` is a `title_change` record whose fields hold a title: a string title, a source that is one of
+ * the two, as the title slot's reader takes them, and a time a date reads (the slot stores it as an ISO time, a
+ * fixed width). Another writer's record can hold anything; one that does not counts as no record.
+ */
+function isTitleRecord(entry: SessionEntry): entry is TitleChangeEntry {
+	if (entry.type !== TITLE_CHANGE_ENTRY_TYPE) return false;
+	const record = entry as Partial<Record<keyof TitleChangeEntry, unknown>>;
+	return (
+		typeof record.title === "string" &&
+		(record.source === "user" || record.source === "auto") &&
+		typeof record.timestamp === "string" &&
+		record.timestamp.length <= 64 &&
+		Number.isFinite(Date.parse(record.timestamp))
+	);
 }
 
 /** A frontier proving the first `count` entries of `generation` occupy exactly `size` bytes, with nothing pending. */
@@ -1780,7 +1816,20 @@ interface ForeignEntries {
 	/** How many of this manager's entries, in order from the first, the file holds before them. */
 	shared: number;
 	extendsFrontier: boolean;
+	/**
+	 * The ids of the entries the file holds, in the file's order (an id the file repeats at its first place). Set by a
+	 * whole read (`#foreignEntryScan`), where the file can hold the foreign entries between entries both writers hold,
+	 * or those in another order than `#entries`; unset, the foreign entries all go at `at`.
+	 */
+	order?: readonly string[];
 }
+
+/**
+ * What the disk task of a title store found (see `#storeOwedTitle`): the title stored (or nothing owed); an entry
+ * missing from storage, so no slot write ahead of its record; the slot write refused because the journal's size is
+ * not the one this manager wrote and took in; the slot write refused otherwise, or no frontier to check it against.
+ */
+type TitleStoreOutcome = "stored" | "unsaved" | "conflict" | "refused";
 
 /**
  * One full-file serialization: title slot, header, and entry lines in file
@@ -2311,6 +2360,15 @@ export class SessionManager {
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
+	/**
+	 * The title that stands, set by a rename or taken from another writer's records, is owed to the store
+	 * ({@link #storeOwedTitle}) while the newest owed store (`#titleOwedGeneration`) is past the newest done one
+	 * (`#titleStoredGeneration`). A store writes the title as it stands when it runs, so it settles every store owed
+	 * up to then. What a session owes is that session's: a manager that leaves it stores it there first and then
+	 * drops what is left ({@link #settleOwedTitle}).
+	 */
+	#titleOwedGeneration = 0;
+	#titleStoredGeneration = 0;
 	#entriesArray: SessionEntry[] = [];
 	#storedLines = new Map<string, StoredSessionLine>();
 	/**
@@ -3572,7 +3630,9 @@ export class SessionManager {
 	 * transcript is not this session's journal (its first entry is not this
 	 * session's header), and the visit stops there. `at` is where they go in
 	 * `#entries` to keep the file's order: after the last entry both hold, so
-	 * this manager's entries the file lacks still follow them.
+	 * this manager's entries the file lacks still follow them; `order` lists
+	 * every entry the file holds in its order, for a file that holds them
+	 * elsewhere or this manager's entries in another order.
 	 * `extendsFrontier` reports that the file is this manager's first
 	 * `shared` entries, at least the durable frontier's, followed only by
 	 * them: another writer (a clone's original healing a missed entry) may
@@ -3591,6 +3651,8 @@ export class SessionManager {
 		let sharedInOrder = true;
 		const foreign: SessionEntry[] = [];
 		const shared = new Set<string>();
+		const order: string[] = [];
+		const listed = new Set<string>();
 		return {
 			visit: raw => {
 				if (ownJournal === undefined) {
@@ -3600,9 +3662,17 @@ export class SessionManager {
 				const entry = raw as SessionEntry;
 				if (!this.#index.has(entry.id)) {
 					foreign.push(entry);
+					if (!listed.has(entry.id)) {
+						listed.add(entry.id);
+						order.push(entry.id);
+					}
 					return true;
 				}
 				shared.add(entry.id);
+				if (!listed.has(entry.id)) {
+					listed.add(entry.id);
+					order.push(entry.id);
+				}
 				const sharedEntry = this.#index.get(entry.id);
 				if (
 					foreign.length > 0 ||
@@ -3633,7 +3703,7 @@ export class SessionManager {
 					shared.size >= durable.confirmed;
 				let at = this.#entries.length;
 				while (at > 0 && !shared.has(this.#entries[at - 1]!.id)) at--;
-				return { foreign, at, shared: shared.size, extendsFrontier };
+				return { foreign, at, shared: shared.size, extendsFrontier, order };
 			},
 		};
 	}
@@ -3649,7 +3719,10 @@ export class SessionManager {
 	 * them with the rest. A `tool_result_prune` record among them blanks the
 	 * tool results it names, and an `entry_patch` record sets its fields on
 	 * the entries it names, as a load does: the rewrite writes those effects
-	 * inline and the patch record empty.
+	 * inline and the patch record empty. The labels and the title follow the
+	 * journal's order of all the entries: the title that stands is taken and
+	 * stored, in the title slot in place or by the next whole rewrite
+	 * ({@link #takeStandingTitle}), on every path that takes entries in.
 	 */
 	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
 		const leaf = this.#index.leafId();
@@ -3676,7 +3749,10 @@ export class SessionManager {
 			kept.push(entry);
 		}
 		this.#index.setLeaf(leaf);
-		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		const titlesBefore = this.#entries.filter(isTitleRecord);
+		this.#entries = found.order
+			? this.#entriesInFileOrder(kept, found.order)
+			: [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
 		this.#expectedDiskSize = diskSize;
 		const pruned = applyToolResultPrunes(kept, targets);
 		const patched = applyEntryPatches(kept, targets);
@@ -3705,6 +3781,287 @@ export class SessionManager {
 				sessionFile: this.#sessionFile,
 				adopted: kept.length,
 			});
+		// The index met the entries in the order they were inserted; the journal orders them as `#entries` does.
+		if (kept.length > 0 || found.order) this.#index.relabel(this.#entries);
+		this.#takeStandingTitle(kept, titlesBefore);
+	}
+
+	/**
+	 * `#entries` and `kept` as the file orders them (`order`), then this manager's entries the file lacks, in their
+	 * order: a rewrite then keeps the file's order, the one the journal's records are read in.
+	 */
+	#entriesInFileOrder(kept: readonly SessionEntry[], order: readonly string[]): SessionEntry[] {
+		const byId = new Map<string, SessionEntry>();
+		for (const entry of this.#entries) byId.set(entry.id, entry);
+		for (const entry of kept) byId.set(entry.id, entry);
+		const placed: SessionEntry[] = [];
+		for (const id of order) {
+			const entry = byId.get(id);
+			if (!entry) continue;
+			placed.push(entry);
+			byId.delete(id);
+		}
+		for (const entry of this.#entries) if (byId.has(entry.id)) placed.push(entry);
+		return placed;
+	}
+
+	/**
+	 * Take, and store, the title the journal gives once `kept`, another writer's entries, joined `#entries` at
+	 * their place in the journal. Nothing changes unless a title record is new (one of `kept`) or moved out of the
+	 * order `titlesBefore`, the records before, held them in. Records fold in journal order as
+	 * {@link setSessionName} takes titles: a user rename replaces the title, an auto title only one that is no
+	 * user's. When the records before explain the title this manager held (their fold gives it), the fold of all
+	 * the records, in their new order, gives the title. When they do not (a branch copy that inherited a later
+	 * rename than the records it holds, a session read from its newest compaction on, a title from before records
+	 * were kept), that title stands for everything up to the last record this manager held, and only the records
+	 * after it fold over it. A record whose title, source or time cannot be a title's counts as none
+	 * ({@link isTitleRecord}). The title changes when the record the fold gives has another source or another whole
+	 * title than the one this manager holds (the record's own when the slot gave this manager only a cut of it).
+	 * When the title changed, or `kept` holds a title record (its writer may have written the slot and the
+	 * recent-sessions title index), the title that stands is recorded in that index and stored as a rename stores
+	 * it ({@link #storeTitleInPlace}). A record holds the title as the store keeps it, a held value masked; the
+	 * slot write masks it again without nesting a marker.
+	 */
+	#takeStandingTitle(kept: readonly SessionEntry[], titlesBefore: readonly TitleChangeEntry[]): void {
+		const titles = this.#entries.filter(isTitleRecord);
+		const keptIds = new Set<string>();
+		for (const entry of kept) if (isTitleRecord(entry)) keptIds.add(entry.id);
+		let from = titles.findIndex(entry => keptIds.has(entry.id));
+		let known = 0;
+		for (let index = 0; index < titles.length && (from < 0 || index < from); index++) {
+			const entry = titles[index]!;
+			if (keptIds.has(entry.id)) continue;
+			if (titlesBefore[known]?.id !== entry.id) {
+				from = index;
+				break;
+			}
+			known++;
+		}
+		if (from < 0) return;
+		const fold = (records: readonly TitleChangeEntry[], source?: SessionTitleSource) => {
+			let taken: TitleChangeEntry | undefined;
+			for (const entry of records) {
+				if (entry.source !== "user" && source === "user") continue;
+				taken = entry;
+				source = entry.source;
+			}
+			return taken;
+		};
+		// Whether `entry` gives the title this manager holds: its title, or the cut of it a title slot holds, which
+		// is what a session read from its journal holds.
+		const holds = (entry: TitleChangeEntry) =>
+			entry.source === this.#titleSource &&
+			(entry.title === this.#sessionName ||
+				slottedTitle({
+					title: entry.title,
+					source: entry.source,
+					updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
+				}).title === this.#sessionName);
+		const before = fold(titlesBefore);
+		const explained = before ? holds(before) : this.#sessionName === undefined;
+		let lastKnown = -1;
+		titles.forEach((entry, index) => {
+			if (!keptIds.has(entry.id)) lastKnown = index;
+		});
+		const taken = explained ? fold(titles) : fold(titles.slice(lastKnown + 1), this.#titleSource);
+		// The title this manager holds, whole: the title of the record that gives it when the records before explain
+		// it (the slot holds a cut of a long one, which another long title can share), else the one it holds.
+		const held = explained && before ? before.title : this.#sessionName;
+		const changed = taken !== undefined && (taken.source !== this.#titleSource || taken.title !== held);
+		if (taken && changed) {
+			this.#sessionName = taken.title;
+			this.#titleSource = taken.source;
+			this.#titleUpdatedAt = new Date(Date.parse(taken.timestamp)).toISOString();
+			this.#header.title = taken.title;
+			this.#header.titleSource = taken.source;
+			if (taken.source === "user") this.#titleRevision++;
+			this.#notifySessionNameListeners();
+		}
+		if (!changed && keptIds.size === 0) return;
+		// The recent-sessions title index follows, as a rename's does (setSessionName): also when the title stays,
+		// since the other writer may have recorded its own title there, as it may have written the slot.
+		const stands = this.#sessionName;
+		if (stands !== undefined && this.#persist && this.#storage instanceof FileSessionStorage) {
+			recordMaskedHistory(this, stands, "title", stored => recordSessionTitle(this.#sessionId, stored));
+		}
+		this.#storeTitleInPlace();
+	}
+
+	/**
+	 * Owe the store of the title that stands, as a rename does ({@link #persistTitleChangeEntry}), with no record of
+	 * its own, and start it ({@link #storeOwedTitle}). It is owed until stored: `flush()` and `close()` store it too,
+	 * the one past a {@link seal} as well, as the entries appended before the seal are kept.
+	 */
+	#storeTitleInPlace(): void {
+		if (!this.#persist || !this.#sessionFile) return;
+		this.#titleOwedGeneration++;
+		// A file with no slot gets the title from a whole rewrite, which `flush()` or `close()` makes: one started
+		// here would race the write that took the records in.
+		if (!this.#hasTitleSlot) {
+			this.#rewriteRequired = true;
+			return;
+		}
+		void this.#storeOwedTitle(false).catch(() => undefined);
+	}
+
+	/** Whether a store of the title that stands is owed ({@link #titleOwedGeneration}). */
+	#owesTitle(): boolean {
+		return this.#titleOwedGeneration > this.#titleStoredGeneration;
+	}
+
+	/** Record the owed stores up to `generation` done. */
+	#titleStored(generation: number): void {
+		if (generation > this.#titleStoredGeneration) this.#titleStoredGeneration = generation;
+	}
+
+	/**
+	 * Store a title this session owes ({@link #titleOwedGeneration}) before this manager leaves the session for
+	 * another, so the next one gets none of it. A store that fails is logged: the title's record is in the journal.
+	 */
+	async #storeTitleOfSessionLeft(): Promise<void> {
+		if (!this.#owesTitle()) return;
+		await this.#storeOwedTitle(this.#released).catch((error: unknown) => {
+			logger.warn("A title the session owed was unstored when this manager left it", {
+				sessionFile: this.#sessionFile,
+				error: String(error),
+			});
+		});
+	}
+
+	/** Drop what this manager owes the session it leaves: a store owed there is never the next session's. */
+	#settleOwedTitle(): void {
+		if (this.#owesTitle()) {
+			logger.warn("A title the session owed was dropped when this manager left it", {
+				sessionFile: this.#sessionFile,
+			});
+		}
+		this.#titleStoredGeneration = this.#titleOwedGeneration;
+	}
+
+	/**
+	 * Store the title a rename, a take-in ({@link #storeTitleInPlace}) or a failed delete's held title owes, as it
+	 * stands when the store runs, so this manager's stores land in the order it decided the titles and each holds
+	 * the newest: in the title slot in place where the file has one, on the disk queue behind the writes in
+	 * progress, checked against the journal this manager wrote and took in (its size, `durable.issuedSize`, and the
+	 * session its header names), so it writes nothing over a journal another writer changed since or over another
+	 * session put at the path; else by a whole rewrite, which gives the file a slot, and whose body, once it lands,
+	 * settles the title it holds ({@link #recordPublish}). A pending drop of the file holds it for the file that follows; a batch's or a move's own rewrite
+	 * publishes it. No slot gets a title ahead of its record: while an entry is missing from storage, the write that
+	 * retries the entries carries the title (`flush()`, `close()`), except a failed delete's held title
+	 * (`slotAheadOfRecord`), which goes through the slot at once. The disk task only decides; a whole write it
+	 * leads to runs once it settled.
+	 *
+	 * A refused slot write (the size check included) falls back to a whole rewrite, whose conflict recovery takes
+	 * another writer's new records in and decides the title again. `terminal` is the store `close()` makes past a
+	 * seal, which takes nothing in: the slot in place, or the body published whole as close's terminal write
+	 * publishes it (no slot, an entry missing, a refused slot write); a journal another writer changed since makes
+	 * it reject and write nothing, as the title this manager decided may no longer stand.
+	 */
+	async #storeOwedTitle(terminal: boolean, { slotAheadOfRecord = false } = {}): Promise<void> {
+		if (!this.#owesTitle() || !this.#persist || !this.#sessionFile) return;
+		const owed = this.#titleOwedGeneration;
+		const drop = this.#pendingDropOfSessionFile();
+		if (drop) {
+			drop.titleHeld = true;
+			this.#titleStored(owed);
+			return;
+		}
+		if (this.#atomicEntryBatch || this.#sessionFileRelocating) {
+			this.#rewriteRequired = true;
+			return;
+		}
+		if (!this.#hasTitleSlot) {
+			if (terminal) {
+				await this.#publishBodyForTitle(owed);
+				return;
+			}
+			if (this.#released) return;
+			this.#rewriteRequired = true;
+			// While an entry is missing from storage a whole rewrite would only fail again: the write that retries it does.
+			// A whole rewrite gives the file a slot; the body that lands settles the title it holds (#recordPublish).
+			if (!this.#hasUnsavedEntries()) await this.#rewriteAtomically();
+			return;
+		}
+		const epoch = this.#diskEpoch;
+		let conflict: SessionWriteConflictError | undefined;
+		const outcome = await this.#scheduleDiskWork(
+			async (): Promise<TitleStoreOutcome> => {
+				const sessionFile = this.#sessionFile;
+				const generation = this.#titleOwedGeneration;
+				if (generation <= this.#titleStoredGeneration || !sessionFile) return "stored";
+				const held = this.#pendingDropOfSessionFile();
+				if (held) {
+					held.titleHeld = true;
+					this.#titleStored(generation);
+					return "stored";
+				}
+				if (!slotAheadOfRecord && this.#hasUnsavedEntries()) return "unsaved";
+				const durable = this.#durable;
+				if (durable?.generation !== this.#entriesGeneration) return "refused";
+				const update: SessionTitleUpdate = {
+					title: this.#sessionName,
+					source: this.#titleSource,
+					updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
+				};
+				try {
+					// Checked against the journal this manager wrote and took in: its size, and the session its header names.
+					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()), {
+						expectedSize: durable.issuedSize,
+						sessionId: this.#sessionId,
+					});
+					this.#titleStored(generation);
+					return "stored";
+				} catch (error) {
+					if (!(error instanceof SessionWriteConflictError)) return "refused";
+					conflict = error;
+					return "conflict";
+				}
+			},
+			terminal ? { ignoreEpoch: true } : { epoch },
+		);
+		if (outcome === undefined || outcome === "stored") return;
+		if (outcome === "unsaved" && !terminal) {
+			this.#rewriteRequired = true;
+			return;
+		}
+		if (terminal) {
+			if (outcome === "conflict") {
+				throw new Error(
+					"The session's title was not stored: another writer changed its journal after this session was sealed.",
+					{ cause: conflict },
+				);
+			}
+			await this.#publishBodyForTitle(this.#titleOwedGeneration);
+			return;
+		}
+		if (!this.#released && this.#diskEpoch === epoch) {
+			// The rewrite's conflict recovery takes another writer's new records in and decides the title again; the body
+			// that lands settles the title it holds (#recordPublish), and a rewrite a seal skipped or the store refused
+			// leaves it owed, for the next `flush()` or `close()`.
+			this.#rewriteRequired = true;
+			await this.#rewriteAtomically();
+		}
+	}
+
+	/**
+	 * The store `close()` makes past a seal when the slot cannot take the title (the file has none, an entry is
+	 * missing from storage, or the store refused the slot write): publish the body whole, the missing records with
+	 * the title, as close's terminal write publishes it, with the store's conflict check and the lease's move off
+	 * another holder's file. Rejects when that publish fails, so close reports the title unsaved and the slot keeps
+	 * what it held. Entries a release dropped, or a stop under OMP_SESSION_EXCLUSIVE=1, write nothing.
+	 */
+	async #publishBodyForTitle(owed: number): Promise<void> {
+		if (this.#entriesReleased || this.#exclusiveStop) return;
+		const sessionFile = this.#sessionFile;
+		if (!sessionFile) return;
+		const operationError = new Error("A title the session owed was unstored when the session closed.");
+		await this.#scheduleDiskWork(
+			async () => {
+				await this.#publishAuthoritativeBody(sessionFile, operationError);
+				this.#titleStored(owed);
+			},
+			{ ignoreEpoch: true },
+		);
 	}
 
 	/**
@@ -4490,7 +4847,7 @@ export class SessionManager {
 					refused = !commitGuard();
 					return !refused;
 				});
-			const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard };
+			const options = { expectedSize: this.#expectedDiskSize, sessionId: this.#sessionId, commitGuard: guard };
 			try {
 				await (this.#storage.writeLinesAtomic
 					? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -5114,6 +5471,9 @@ export class SessionManager {
 		this.#expectedDiskSize = bytes;
 		SessionManager.#storeAccepted(this.#storage, this);
 		this.#oversizedLines = new Set(oversizedLines);
+		// The slot that landed holds the title standing when the body was serialized, whatever the entries did since:
+		// it settles the title stores owed up to then (generations only grow, so no later decision).
+		if (atSessionFile) this.#titleStored(stamp.titleGeneration);
 		if (!atSessionFile || stamp.generation !== this.#entriesGeneration) {
 			if (atSessionFile) {
 				for (const entry of this.#entries) {
@@ -5385,6 +5745,7 @@ export class SessionManager {
 			entryCount,
 			revision: this.#bodyRevision,
 			prefix: titleLine + headerLine,
+			titleGeneration: this.#titleOwedGeneration,
 			layout,
 		};
 		return {
@@ -5498,7 +5859,7 @@ export class SessionManager {
 				this.#closeWriterEventually();
 				for (let recoveries = 0; ; recoveries++) {
 					try {
-						const options = { expectedSize: this.#expectedDiskSize };
+						const options = { expectedSize: this.#expectedDiskSize, sessionId: this.#sessionId };
 						if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 						else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);
 						break;
@@ -5742,6 +6103,7 @@ export class SessionManager {
 					const body = this.#serializeBody(writeToken);
 					const options = {
 						expectedSize: this.#expectedDiskSize,
+						sessionId: this.#sessionId,
 						commitGuard: () => !this.#released && this.#diskEpoch === epoch,
 					};
 					try {
@@ -6094,63 +6456,25 @@ export class SessionManager {
 	/**
 	 * Persist a title change. Its `title_change` entry is the new leaf, so it
 	 * goes through the ordinary append path; the fixed title slot is content,
-	 * rewritten in place when it can be and otherwise carried by the next full
-	 * rewrite.
+	 * stored as any title this manager owes is ({@link #storeOwedTitle}): in
+	 * place when it can be, otherwise by a full rewrite, and never ahead of the
+	 * record. The store writes the title as it stands when it runs, which can
+	 * take in another writer's user rename over this manager's auto title
+	 * ({@link #takeStandingTitle}), and is the newest of this manager's titles:
+	 * a store queued earlier writes no older title after it.
 	 */
-	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
+	async #persistTitleChangeEntry(entry: TitleChangeEntry): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		// Owed before the append: a whole publish the append makes at once carries this title and settles it.
+		const owedBefore = this.#titleOwedGeneration;
+		this.#titleOwedGeneration++;
 		this.#appendToSessionFile(entry);
-		if (!this.#shouldHaveSessionFile()) return;
-		const drop = this.#pendingDropOfSessionFile();
-		if (drop) {
-			drop.titleHeld = true;
+		if (!this.#shouldHaveSessionFile()) {
+			// No file yet: its first write gives it the slot. This rename owes nothing of its own.
+			if (this.#titleStoredGeneration === owedBefore) this.#titleStored(this.#titleOwedGeneration);
 			return;
 		}
-		// A batch's or a move's own full rewrite publishes the slot, and while an
-		// entry is missing from storage a full rewrite would only fail again.
-		if (this.#atomicEntryBatch || this.#sessionFileRelocating || this.#hasUnsavedEntries()) {
-			this.#rewriteRequired = true;
-			return;
-		}
-		if (!this.#hasTitleSlot) {
-			this.#rewriteRequired = true;
-			await this.#rewriteAtomically();
-			return;
-		}
-		await this.#writeTitleSlot(update);
-	}
-
-	/**
-	 * Write `update` into the title slot in place on the disk queue. When that
-	 * fails, rewrite the whole file as any full rewrite does
-	 * ({@link #rewriteAtomically}), once that disk work settled: it waits for a
-	 * recovery in flight, the entries recorded meanwhile follow it as one
-	 * append, and it settles with a recovery it hands its refusal to. A write
-	 * that moved the disk epoch meanwhile (a synchronous rewrite, a repair)
-	 * already published the header, and with it the title.
-	 */
-	async #writeTitleSlot(update: SessionTitleUpdate): Promise<void> {
-		const epoch = this.#diskEpoch;
-		const slotFailed = await this.#scheduleDiskWork(
-			async () => {
-				const sessionFile = this.#sessionFile;
-				if (this.#released || !sessionFile) return false;
-				const drop = this.#pendingDropOfSessionFile();
-				if (drop) {
-					drop.titleHeld = true;
-					return false;
-				}
-				try {
-					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()));
-					return false;
-				} catch {
-					this.#rewriteRequired = true;
-					return true;
-				}
-			},
-			{ epoch },
-		);
-		if (slotFailed && this.#diskEpoch === epoch) await this.#rewriteAtomically();
+		await this.#storeOwedTitle(false);
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {
@@ -6166,6 +6490,7 @@ export class SessionManager {
 
 	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
 		const previousSessionFile = this.#sessionFile;
+		this.#settleOwedTitle();
 		this.#diskTail = Promise.resolve();
 		this.#forgetMoveOffs();
 		this.#clearDiskError();
@@ -6858,9 +7183,10 @@ export class SessionManager {
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
-	 * sibling candidate the forward move dropped. The entries and the leaf
-	 * stay as they are, a record another writer appended that the move took
-	 * in among them. The session file goes back
+	 * sibling candidate the forward move dropped. The entries, the leaf and
+	 * the title stay as they are, a record another writer appended that the
+	 * move took in among them, and the rename such a record gives (a move
+	 * changes no title). The session file goes back
 	 * to the snapshot's own key: on a store that keeps keys as given, a
 	 * relative key's session would otherwise land at the absolute key the
 	 * resolved directory and its name make, apart from the key the restored
@@ -6887,21 +7213,20 @@ export class SessionManager {
 				`could not relocate the session back to ${snapshot.sessionDir} (${error instanceof Error ? error.message : String(error)}); the session file remains at ${movedFile}`,
 			);
 		}
-		// What the move changed goes back: the cwd, the directory, the file, the header with its title, and the
+		// What the move changed goes back: the cwd, the directory, the file, the header (its title aside), and the
 		// runtime-only fallback and stashed sibling candidate it dropped. The entries, the leaf and the journal state
 		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
 		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
-		// which a rewrite of the snapshot's entries against that size would erase.
+		// which a rewrite of the snapshot's entries against that size would erase. A move changes no title, so the
+		// title stays too: a rename such a record gave (#takeStandingTitle) is the session's, which the snapshot's
+		// older title would overwrite in the title slot.
+		const current = this.#captureState();
 		this.restoreState({
-			...this.#captureState(),
+			...current,
 			cwd: snapshot.cwd,
 			sessionDir: snapshot.sessionDir,
 			sessionFile: snapshot.sessionFile,
-			header: snapshot.header,
-			sessionName: snapshot.sessionName,
-			titleSource: snapshot.titleSource,
-			titleUpdatedAt: snapshot.titleUpdatedAt,
-			hasTitleSlot: snapshot.hasTitleSlot,
+			header: { ...snapshot.header, title: current.header.title, titleSource: current.header.titleSource },
 			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
 			taskSiblingCandidate: snapshot.taskSiblingCandidate,
 		});
@@ -7074,6 +7399,9 @@ export class SessionManager {
 		for (let pass = 0; this.#queuedConflictRecovery && pass <= MAX_WRITE_CONFLICT_RECOVERIES; pass++) {
 			await this.#queuedConflictRecovery;
 		}
+		// A title the session left owes (a take-in on a journal with no slot waits for a whole write) is stored there
+		// before the switch gives up its claim: none of it is the next session's.
+		await this.#storeTitleOfSessionLeft();
 		// A write the drain or a recovery was the first to see refused can stop the session: it stays the session the
 		// stop judges, and the switch leaves nothing.
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
@@ -7226,6 +7554,9 @@ export class SessionManager {
 				}
 				drainedTail = this.#diskTail;
 			}
+			// A title such a write took in for the session left (a journal with no slot owes it a whole write) is
+			// stored there, before the new file is set.
+			await this.#storeTitleOfSessionLeft();
 			// A write in the session left that the gap drains were the first to see refused can stop the session too.
 			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 			// A writer a write opened since then is the session left's too: its appends go there.
@@ -7247,6 +7578,8 @@ export class SessionManager {
 			if (resolvedSessionFile !== requestedFile && this.#sessionDir === path.dirname(requestedFile)) {
 				this.#sessionDir = path.dirname(resolvedSessionFile);
 			}
+			// What the session left still owes is dropped with it, never stored in the one opened.
+			this.#settleOwedTitle();
 			this.#sessionFile = resolvedSessionFile;
 			// A move owed off the file it had is the session left's: the load below is judged afresh.
 			this.#moveOffOwed = undefined;
@@ -8110,6 +8443,8 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
+		// A title the session left owes is stored there first, unless the caller abandons what it holds.
+		if (!abandoning) await this.#storeTitleOfSessionLeft();
 		this.#refusedSessionSwitch = undefined;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
 		const sessionFile = this.#resetToNewSession(options);
@@ -8223,16 +8558,14 @@ export class SessionManager {
 				// must not append the ones the file is missing.
 				this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: this.#entries.length };
 				// The file stays: publish what the delete held back. A title alone
-				// goes through the title slot; anything else needs a full rewrite.
+				// goes through the title slot at once, ahead of its record, which
+				// the next append writes; anything else needs a full rewrite.
 				if (drop.deferredRewrite || (drop.titleHeld && !this.#hasTitleSlot)) {
 					this.#rewriteRequired = true;
 					await this.#rewriteAtomically().catch(() => undefined);
 				} else if (drop.titleHeld) {
-					await this.#writeTitleSlot({
-						title: this.#sessionName,
-						source: this.#titleSource,
-						updatedAt: this.#titleUpdatedAt,
-					}).catch(() => undefined);
+					this.#titleOwedGeneration++;
+					await this.#storeOwedTitle(false, { slotAheadOfRecord: true }).catch(() => undefined);
 				}
 			}
 			throw failure;
@@ -8413,6 +8746,8 @@ export class SessionManager {
 		const loadFailure = await this.#writeEntriesWaitingForLoad();
 		if (loadFailure) throw loadFailure;
 		await this.#drainAndCloseWriter();
+		// A title the session left owes is stored there, not in the fork.
+		await this.#storeTitleOfSessionLeft();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
 		// Read once the drain is over: a write it ran can move the session to a sibling, which is the session
@@ -8421,6 +8756,7 @@ export class SessionManager {
 		if (!oldSessionFile) return undefined;
 		const parentSessionId = this.#sessionId;
 		this.#recordLeftSession(parentSessionId, oldSessionFile);
+		this.#settleOwedTitle();
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -9079,6 +9415,8 @@ export class SessionManager {
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
 		}
+		// A title this session owes whose store has not run, waited for its record, or found no slot to write.
+		if (this.#owesTitle()) await this.#storeOwedTitle(this.#released);
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
 	}
@@ -9538,7 +9876,10 @@ export class SessionManager {
 				}
 				if (!this.#storedAsLeft(left, now.state, now.first))
 					return this.#dropHeld(sessionFile, "another writer changed the file");
-				const options = { expectedSize: now.state.kind === "present" ? now.state.size : null };
+				const options = {
+					expectedSize: now.state.kind === "present" ? now.state.size : null,
+					sessionId: this.#sessionId,
+				};
 				try {
 					await (this.#storage.writeLinesAtomic
 						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
@@ -9591,6 +9932,14 @@ export class SessionManager {
 		// Settle any queued rewrite before healing the tail or closing the writer.
 		await this.#pendingWholeRewrite;
 		if (this.#sessionFile && this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle(true);
+		// A title this session owed before a seal is stored as the entries before it are, never ahead of a record
+		// still missing; a store that fails is reported once the rest of the close has run.
+		let titleFailure: unknown;
+		if (this.#owesTitle()) {
+			await this.#storeOwedTitle(this.#released).catch(error => {
+				titleFailure = error;
+			});
+		}
 		await this.#scheduleDiskWork(async () => {
 			const hadWriter = this.#writer !== undefined;
 			await this.#closeWriterHandle();
@@ -9664,6 +10013,8 @@ export class SessionManager {
 		// After a terminal release the entries are gone, so a latched failure
 		// cannot be shown harmless.
 		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
+		// The title that stands is still not in the store.
+		if (titleFailure !== undefined && this.#owesTitle()) throw titleFailure;
 	}
 
 	/** Drop this manager's hold on its cold store, closing the store when no other manager holds it. */
@@ -10836,11 +11187,13 @@ export class SessionManager {
 		this.#entries.push(entry);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		await this.#persistTitleChangeEntry(entry);
 		// Keep the recent-sessions title index current so welcome-screen lookups
-		// never have to content-scan this session's file.
+		// never have to content-scan this session's file, with the title that
+		// stands after the append (it can take in another writer's rename).
 		if (this.#persist && this.#storage instanceof FileSessionStorage) {
-			recordMaskedHistory(this, title, "title", stored => recordSessionTitle(this.#sessionId, stored));
+			const stands = this.#sessionName ?? title;
+			recordMaskedHistory(this, stands, "title", stored => recordSessionTitle(this.#sessionId, stored));
 		}
 
 		this.#notifySessionNameListeners();
@@ -12190,6 +12543,8 @@ export class SessionManager {
 		this.#header = header;
 		this.#entries = [...entriesToKeep, ...labels];
 		this.#recordLeftSession(this.#sessionId, sourceSessionFile);
+		// Its callers flush first, which stores a title the source owes; the copy gets none of it.
+		this.#settleOwedTitle();
 		this.#sessionId = newSessionId;
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;

@@ -40,8 +40,16 @@ export interface FullBody {
 	/**
 	 * Store the body, unless `mayPublish` (the commit guard) answers false
 	 * before the write starts or, for a streamed write, at the stream's end.
+	 * `sessionId`, with a size to check against, is the session the caller
+	 * writes: a backend that checks it refuses a path whose stored header
+	 * names another session.
 	 */
-	publish(mtimeMs: number, expectedSize: number | null | undefined, mayPublish?: () => boolean): Promise<void>;
+	publish(
+		mtimeMs: number,
+		expectedSize: number | null | undefined,
+		mayPublish?: () => boolean,
+		sessionId?: string,
+	): Promise<void>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
 	/** Free what the body holds, once its publish (and any read-back) has settled. */
@@ -469,9 +477,9 @@ export class FullBodies {
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
 			title,
-			publish: async (mtimeMs, expectedSize, mayPublish) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, sessionId) => {
 				if (mayPublish?.() === false) return;
-				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize);
+				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize, sessionId);
 			},
 			// The stored text as it is: the title metadata the read returns beside it is not the body's.
 			isStored: async () => (await this.#backend.readFull(path))?.text === content,
@@ -554,10 +562,19 @@ export class FullBodies {
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
-			publish: (mtimeMs, expectedSize, mayPublish) =>
+			publish: (mtimeMs, expectedSize, mayPublish, sessionId) =>
 				publishStream(
 					chunks =>
-						writeFullStream.call(this.#backend, path, chunks, kept.byteLength, mtimeMs, kept.title, expectedSize),
+						writeFullStream.call(
+							this.#backend,
+							path,
+							chunks,
+							kept.byteLength,
+							mtimeMs,
+							kept.title,
+							expectedSize,
+							sessionId,
+						),
 					kept.chunks(),
 					mayPublish,
 				),
@@ -629,7 +646,7 @@ export class FullBodies {
 		return {
 			byteLength: measured.bytes,
 			title: measured.title,
-			publish: async (mtimeMs, expectedSize, mayPublish) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, session) => {
 				try {
 					await publishStream(
 						chunks =>
@@ -641,6 +658,7 @@ export class FullBodies {
 								mtimeMs,
 								measured.title,
 								expectedSize,
+								session,
 							),
 						streamLines(lines, measured),
 						mayPublish,

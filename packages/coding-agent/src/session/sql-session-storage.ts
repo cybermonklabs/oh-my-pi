@@ -46,6 +46,7 @@ import {
 	sessionLeaseId,
 	storeUnavailable,
 	storedSessionHeader,
+	storedHeaderNamesAnotherSession,
 	storedSessionId,
 	tryAcquireSessionLease,
 } from "./session-storage";
@@ -6660,6 +6661,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		sessionId?: string,
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
@@ -6672,7 +6674,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.#withBlobRefs(named, allowGone =>
 			this.#fencedTransaction("writeFull", fences, async transaction => {
 				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize, sessionId);
 				// A created session also drops parts orphaned under its path.
 				await this.#replaceParts(transaction, path, bytes);
 				await this.#setIdRow(transaction, path, sid);
@@ -6702,6 +6704,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		sessionId?: string,
 	): Promise<void> {
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
@@ -6751,7 +6754,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// The session's size as this write finds it under the row lock: the
 					// size check's, or, for a write without one, read here.
 					const sessionSize = expectedSize === undefined ? await this.#lockSize(transaction, path) : expectedSize;
-					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
+					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize, sessionId);
 					await this.#deleteStaging(transaction, prefix, stagingAt(now - STALE_STAGING_MS));
 					const stagedParts = (await run(transaction, this.#q.stagedBytes, { path: staging })) as StagedPartRow[];
 					const found = stagedParts.reduce((total, part) => total + rowNumber(part.len), 0);
@@ -6780,7 +6783,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Lock `path`'s row for a full write and give it the new metadata: insert
 	 * it when `expectedSize` is null (a conflict when it exists), otherwise
-	 * check its `byte_len` against `expectedSize` when given, then upsert it.
+	 * check its `byte_len` against `expectedSize` when given, and that the
+	 * bytes it holds name no other session than `sessionId`, the session the
+	 * caller writes ({@link #checkSameSession}; a caller that replaces a path
+	 * with another session's content passes none), then upsert it.
 	 */
 	async #replaceRow(
 		transaction: SqlSessionStorageTransaction,
@@ -6789,6 +6795,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title: SessionTitleUpdate | undefined,
 		byteLength: number,
 		expectedSize: number | null | undefined,
+		sessionId: string | undefined,
 	): Promise<void> {
 		const row = {
 			path,
@@ -6810,8 +6817,46 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (expectedSize !== undefined) {
 			const actualSize = await this.#lockSize(transaction, path);
 			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+			await this.#checkSameSession(transaction, path, sessionId, expectedSize);
 		}
 		await run(transaction, this.#q.upsertRow, row);
+	}
+
+	/**
+	 * Refuse ({@link SessionWriteConflictError}) a write of session
+	 * `sessionId` checked at `size` when the bytes `path` holds start with a
+	 * header naming another session ({@link storedHeaderNamesAnotherSession}):
+	 * another writer put another session's journal at the path, of that
+	 * length. The caller holds the session row's lock, which every writer of
+	 * the bytes takes first, so this statement, after it in the same
+	 * transaction, reads the committed head: PostgreSQL takes a snapshot per
+	 * statement, and on MySQL it is the transaction's first consistent read,
+	 * the fences and the lock being locking reads. The header is read from the
+	 * bytes, not the id row, which is a hint and which no-ids mode lacks; a
+	 * header that cannot be read refuses nothing.
+	 */
+	async #checkSameSession(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		sessionId: string | undefined,
+		size: number,
+	): Promise<void> {
+		if (sessionId === undefined) return;
+		const rows = (await run(transaction, this.#q.readSlices, {
+			path,
+			prefix: SESSION_HEADER_PREFIX_BYTES,
+			suffix: 0,
+		})) as SliceRow[];
+		const head = utf8DecoderKeepingBom.decode(
+			joinSliceBytes(
+				rows.find(row => rowNumber(row.kind) === 0)?.head ?? null,
+				rows
+					.filter(row => rowNumber(row.kind) === 1)
+					.map(row => ({ offset: rowNumber(row.start_offset), bytes: row.head })),
+			),
+		);
+		const found = storedHeaderNamesAnotherSession(head, sessionId);
+		if (found !== undefined) throw new SessionWriteConflictError(path, size, size, found);
 	}
 
 	async #lockSize(transaction: SqlSessionStorageTransaction, path: string): Promise<number | null> {
@@ -6851,9 +6896,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Rejects with `ENOENT`, writing nothing, when the table holds no row at
 	 * `path` as the update runs; on MySQL also when the update changes no row
-	 * and the row read after it does not hold every value the update set.
+	 * and the row read after it does not hold every value the update set. With
+	 * `expectedSize`, a store that claims sessions first checks the row's size
+	 * under its lock, as an append does ({@link #checkAppendSize}), and that
+	 * the bytes name no other session than `sessionId`
+	 * ({@link #checkSameSession}), and rejects with
+	 * {@link SessionWriteConflictError}, writing nothing, when another writer
+	 * changed the session since the title was decided, or put another session
+	 * at the path.
 	 */
-	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		mtimeMs: number,
+		expectedSize?: number,
+		sessionId?: string,
+	): Promise<void> {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const values = {
@@ -6864,6 +6922,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			mtime: mtimeMs,
 		};
 		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
+			await this.#checkAppendSize(transaction, path, expectedSize, sessionId);
 			const result = await run(transaction, this.#q.updateTitle, values);
 			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
 			// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
@@ -7607,16 +7666,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * write (another writer that claims nothing, such as an older omp, changed
 	 * or replaced the file), so `SessionManager` can read the file back and
 	 * keep that writer's entries, or move off, instead of mixing this
-	 * session's lines into whatever the file now holds.
+	 * session's lines into whatever the file now holds; and to set a title it
+	 * decided from bytes another writer has changed since, or that name
+	 * another session than `sessionId` ({@link #checkSameSession}; appends
+	 * pass none). The size is read under the row's lock, held to the end of
+	 * the transaction.
 	 */
 	async #checkAppendSize(
 		transaction: SqlSessionStorageTransaction,
 		path: string,
 		expectedSize: number | undefined,
+		sessionId?: string,
 	): Promise<void> {
 		if (expectedSize === undefined || !this.#gate) return;
 		const actualSize = await this.#lockSize(transaction, path);
 		if ((actualSize ?? 0) !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		await this.#checkSameSession(transaction, path, sessionId, expectedSize);
 	}
 
 	async truncate(path: string, mtimeMs: number): Promise<void> {

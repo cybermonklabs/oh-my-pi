@@ -15,6 +15,7 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	type SessionTitleWriteOptions,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
@@ -239,7 +240,12 @@ export interface SessionStorageBackend {
 	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
-	 * UTF-8 byte length differs from `expectedSize`.
+	 * UTF-8 byte length differs from `expectedSize`. With a numeric
+	 * `expectedSize`, a backend that checks `sessionId` (SQL storage that
+	 * claims sessions) also rejects when the stored bytes start with a header
+	 * naming another session: the caller writes its own session, not whatever
+	 * took the path. A caller that replaces a path with another session's
+	 * content passes none.
 	 */
 	writeFull(
 		path: string,
@@ -247,6 +253,7 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		sessionId?: string,
 	): Promise<void>;
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
@@ -265,6 +272,7 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		sessionId?: string,
 	): Promise<void>;
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
@@ -288,9 +296,19 @@ export interface SessionStorageBackend {
 	appendBatch?(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void>;
 	/**
 	 * Set the session's title metadata and time; its stored bytes and size stay as they are. Rejects with
-	 * `ENOENT`, writing nothing, when the store holds no session at `path`.
+	 * `ENOENT`, writing nothing, when the store holds no session at `path`. `expectedSize`, set, is the size of the
+	 * session the title was decided from, which a backend that guards appends (SQL storage that claims sessions)
+	 * checks the stored size against in the update's own transaction, with `sessionId` the session's header names,
+	 * rejecting with `SessionWriteConflictError` and writing nothing when another writer changed the session since or
+	 * put another session at the path; others ignore both.
 	 */
-	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
+	updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		mtimeMs: number,
+		expectedSize?: number,
+		sessionId?: string,
+	): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
 	/**
 	 * Remove `paths`. With `dir` (a key prefix ending in `/`), SQL backends
@@ -368,10 +386,12 @@ interface EnqueueOptions {
 	trackDrain: boolean;
 	/**
 	 * Chain on the uncaught per-path pending op so an op queued behind a
-	 * failed one fail-fasts instead of running. Only positional publishes
-	 * with no backend CAS token (backend.append) opt in: absolute publishes
-	 * carry their own backend validation and run to converge (e.g. a
-	 * superseding title update over a failed one).
+	 * failed one fail-fasts instead of running. Positional publishes with no
+	 * backend CAS token (backend.append) opt in, and so does a title update
+	 * checked against the size the ops before it leave: a failed one would
+	 * leave another size. Absolute publishes carry their own backend
+	 * validation and run to converge (e.g. a superseding title update over a
+	 * failed one).
 	 */
 	abortOnPredecessorFailure?: boolean;
 	/**
@@ -1462,7 +1482,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize, options?.sessionId);
 	}
 
 	/**
@@ -1476,16 +1496,23 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize, options?.sessionId);
 	}
 
 	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
-	#queueFullWrite(path: string, body: FullBody, expectedSize: number | null | undefined): void {
+	#queueFullWrite(
+		path: string,
+		body: FullBody,
+		expectedSize: number | null | undefined,
+		sessionId: string | undefined,
+	): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
-		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
+		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize, undefined, sessionId), {
+			trackDrain: true,
+		});
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
 	}
@@ -1493,26 +1520,66 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Set `path`'s title in the backend's metadata. The index takes only the
 	 * update's time: readers read the title with the bytes, from the backend.
+	 * With `options.expectedSize` the update is checked: the caller's size is
+	 * what this store holds for the path, every write it queued before the
+	 * call included, and the backend refuses the update when its stored size
+	 * is not that one, or its stored header names another session than
+	 * `options.sessionId`. When the store is open, the path loaded and no
+	 * asynchronous write of it waits for its turn, the index is checked and the
+	 * update queued in the same step, so no refresh and no later write of the
+	 * caller comes between them. A checked update queues behind the path's last
+	 * operation uncaught: a write of this store the backend refused (one that
+	 * met another writer's bytes, of whatever length) refuses it too.
 	 */
-	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		options?: SessionTitleWriteOptions,
+	): Promise<void> {
+		const expectedSize = options?.expectedSize;
+		if (
+			expectedSize !== undefined &&
+			!this.#deferredOpen &&
+			this.#pathLoaded(path) &&
+			!this.#asyncWriteTail.has(path)
+		) {
+			await this.#queueTitleUpdate(path, title, options);
+			return;
+		}
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
-			const previous = this.#index.get(path);
-			if (!previous) throw enoent(path);
-			const mtimeMs = this.#allocMtimeMs();
-			this.#index.set(path, { ...previous, mtimeMs });
-			this.#pushFrame(path, { mtimeMs, previous });
-			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
-				trackDrain: false,
-			});
-			this.#trackFrame(path, mtimeMs, pending);
-			try {
-				await pending;
-			} catch (err) {
-				throw toError(err);
-			}
+			await this.#queueTitleUpdate(path, title, options);
 		});
+	}
+
+	/**
+	 * Queue the backend's update of `path`'s title, after checking the index against `options.expectedSize` when it
+	 * is set (synchronously, before the first await), and settle the index frame with it.
+	 */
+	async #queueTitleUpdate(
+		path: string,
+		title: SessionTitleUpdate,
+		options: SessionTitleWriteOptions | undefined,
+	): Promise<void> {
+		const expectedSize = options?.expectedSize;
+		const previous = this.#index.get(path);
+		if (!previous) throw enoent(path);
+		if (expectedSize !== undefined) this.#assertExpectedSize(path, expectedSize);
+		const mtimeMs = this.#allocMtimeMs();
+		this.#index.set(path, { ...previous, mtimeMs });
+		this.#pushFrame(path, { mtimeMs, previous });
+		const pending = this.#enqueuePath(
+			path,
+			() => this.#backend.updateSessionTitle(path, title, mtimeMs, expectedSize, options?.sessionId),
+			{ trackDrain: false, abortOnPredecessorFailure: expectedSize !== undefined },
+		);
+		this.#trackFrame(path, mtimeMs, pending);
+		try {
+			await pending;
+		} catch (err) {
+			throw toError(err);
+		}
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -2181,7 +2248,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				await this.#enqueuePath(
 					path,
 					async () => {
-						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
+						await ready.publish(mtimeMs, options?.expectedSize, mayPublish, options?.sessionId);
 						if (refused) return false;
 					},
 					{ trackDrain: false },
