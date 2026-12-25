@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/clear` and `/new` no longer start a run from the old conversation while clearing it. A prompt sent meanwhile is reported as dropped; a `!` or `$` command waits for the reset boundary to commit and can be cancelled before it starts. Earlier commands keep their output in the old conversation. Records received after the reset point are saved in the successor conversation, and displayable records and live command output remain visible after the screen is replaced. `/clear` stays cleared even with full-history display enabled; a later full-history reload still recovers earlier history. A failed `/new` no longer carries queued messages or the old plan's approval into its successor ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
