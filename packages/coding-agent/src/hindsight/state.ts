@@ -49,6 +49,7 @@ import {
 import { memoryTranscriptReducer, readMemoryTranscript } from "./memory-transcript";
 import { RecallFailureWait, type RecallWait, recallSkippedNotice } from "./recall-wait";
 import {
+	codesMatch,
 	cutParts,
 	fromCodes,
 	persistRetainedThrough,
@@ -118,7 +119,11 @@ interface RetainOwnership {
 	headerId: string | undefined;
 	sessionFile: string | undefined;
 	scope: string;
+	/** The session's own append document of the scope. */
+	ownDocumentId: string | undefined;
 	bodies: SessionReducerWindowCache;
+	/** The bank left a request of this retain unanswered: it asks nothing more about other sessions' documents. */
+	unanswered: boolean;
 }
 /** One transcript retain request: its document, its text, its time and the `session_id` its metadata names. */
 interface RetainRequest {
@@ -129,10 +134,11 @@ interface RetainRequest {
 }
 /**
  * How the bank answered one append-mode write: `sent` (accepted), `conflict` (409: its operation id
- * is in use, nothing was written), `no-text` (400 on an append to a bank that keeps no document
+ * is in use, nothing was written), `too-large` (413 on a replace to a bank that keeps document text:
+ * the windows go again as an append), `no-text` (400 on an append to a bank that keeps no document
  * text) or `refused` (400, 413 or 422 otherwise).
  */
-type AppendOutcome = "sent" | "conflict" | "no-text" | "refused";
+type AppendOutcome = "sent" | "conflict" | "too-large" | "no-text" | "refused";
 /**
  * What a subagent alias reads from its parent state: the routing it copies, the snippets
  * the developer prompt shows, and the recall pause it shares. A subagent worker holds a
@@ -457,6 +463,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	#heldRetainTries = 0;
 	/** The session a held retain belongs to: its next try sends nothing once the state holds another. */
 	#heldRetainOwnership?: Pick<RetainOwnership, "headerId" | "sessionFile" | "scope">;
+	/**
+	 * The other session's document whose repair a retain tried last: the next retain starts after
+	 * it, so that one whose reads get no answer cannot keep the rest waiting.
+	 */
+	#lastRepairTried?: string;
 	/** Metadata sources of `hindsight.retainMetadata` already logged as having no known form. */
 	readonly #warnedMetadataSources = new Set<string>();
 	#disposed = false;
@@ -937,12 +948,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
 		}
-		if (this.config.retainMode === "last-turn") {
-			await this.#retainSinceMarker(false);
-			return;
-		}
-		if (this.config.retainMode === "append") {
-			await this.#appendRetain(false);
+		if (this.config.retainMode !== "full-session") {
+			await this.#retainFromPosition(false);
 			return;
 		}
 		try {
@@ -989,12 +996,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	async #forceRetain(): Promise<void> {
-		if (this.config.retainMode === "last-turn") {
-			await this.#retainSinceMarker(true);
-			return;
-		}
-		if (this.config.retainMode === "append") {
-			await this.#appendRetain(true);
+		if (this.config.retainMode !== "full-session") {
+			await this.#retainFromPosition(true);
 			return;
 		}
 		const sessionManager = this.session.sessionManager;
@@ -1028,6 +1031,18 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
+	 * A retain of a mode that keeps its position in the session file: this session's own window
+	 * first, then the repairs that it still has to do of other sessions' documents.
+	 */
+	async #retainFromPosition(forced: boolean): Promise<void> {
+		const sessionManager = this.session.sessionManager;
+		const ownership = this.#retainOwnership(sessionManager);
+		if (this.config.retainMode === "append") await this.#appendRetain(sessionManager, ownership, forced);
+		else await this.#retainSinceMarker(sessionManager, ownership, forced);
+		await this.#repairOtherDocuments(sessionManager, ownership);
+	}
+
+	/**
 	 * A `last-turn` retain: sends what no earlier retain to this scope sent, as one new
 	 * document, then appends a marker naming the last entry it sent (the reducer's retain window).
 	 * `forced` (`/memory enqueue`) also sends the last turns again. Runs inside
@@ -1051,9 +1066,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * parts, since the store's writer masks each part on its own and would miss a secret that a
 	 * cut splits. The first send is the text unmasked; a resend sends the record's joined parts.
 	 */
-	async #retainSinceMarker(forced: boolean): Promise<void> {
-		const sessionManager = this.session.sessionManager;
-		const ownership = this.#retainOwnership(sessionManager);
+	async #retainSinceMarker(
+		sessionManager: SessionManager,
+		ownership: RetainOwnership,
+		forced: boolean,
+	): Promise<void> {
 		const { scope } = ownership;
 		this.#resetRetentionCache();
 		let sentMessages = 0;
@@ -1134,6 +1151,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				});
 			}
 		} catch (err) {
+			ownership.unanswered = true;
 			logger.warn(forced ? "Hindsight: forced retain failed" : "Hindsight: auto-retain failed", {
 				providerSessionId: this.sessionId,
 				bankId: this.bankId,
@@ -1145,16 +1163,25 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	/**
 	 * Sends again each unfinished record of the scope, as each becomes the newest, by its own
 	 * mode's resend, until none is left: either mode finishes the other's records. An append claim
-	 * of a document other than `currentDocument` is finished whole: when its operation turns out
-	 * lost, one replace of that document follows here. False when this run must stop: a flush
-	 * failed, the manager moved to another session, or another retain moved the position on.
+	 * of a document other than `currentDocument` leaves that document's repair pending
+	 * ({@link #repairOtherDocuments}). Its resend erases nothing newer, a replace included: the
+	 * session that made the claim sends it again, under the same operation id, before any later
+	 * write, so where that session went on the bank holds the id and does nothing.
+	 *
+	 * This does not hold for a replace that a copy claimed itself, as an earlier client's repair
+	 * did: no other file holds its id, so it could erase what the other session wrote since. Such a
+	 * claim has neither a window nor entities of its own, and it ends unsent. A session's own
+	 * `/memory enqueue` can look the same where no entity keys are set; ending that one unsent
+	 * leaves out no text, since earlier claims hold all of it and the repair covers those.
+	 *
+	 * False when this run must stop: a flush failed, the manager moved to another session, or
+	 * another retain moved the position on.
 	 */
 	async #finishUnfinished(
 		sessionManager: SessionManager,
 		ownership: RetainOwnership,
 		currentDocument: string | undefined,
 	): Promise<boolean> {
-		const repaired = new Set<string>();
 		for (;;) {
 			const read = await readMemoryTranscript(sessionManager, { scope: ownership.scope }, ownership.bodies);
 			if (!this.#ownsSession(sessionManager, ownership)) return false;
@@ -1164,12 +1191,45 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				continue;
 			}
 			const claim = read.unfinishedAppend!;
-			const outcome = await this.#sendAppendClaim(sessionManager, ownership, claim, true);
-			if (outcome === undefined) return false;
-			if (claim.documentId !== currentDocument && !repaired.has(claim.documentId)) {
-				repaired.add(claim.documentId);
-				await this.#claimRepair(sessionManager, ownership, claim);
+			const { replace, parts, entities } = claim.data;
+			let kind: "resend" | "other" | "unsent" = "other";
+			if (claim.documentId === currentDocument) kind = "resend";
+			else if (claim.documentId !== ownership.ownDocumentId && replace && parts.length + entities.length === 0) {
+				kind = "unsent";
 			}
+			if (!(await this.#sendAppendClaim(sessionManager, ownership, claim, kind))) return false;
+		}
+	}
+
+	/**
+	 * Tries once the repair of each document that the retain does not write and whose marker says
+	 * `repairPending` (a whole-file copy, its parent's), and sends what the try claims. It runs after
+	 * the session's own window, which so never waits for it, and stops at the first request that the
+	 * bank leaves unanswered: a retain waits for one unanswered request about these documents at
+	 * most, however many there are (a copy of a copy has several). What is left stays pending for
+	 * the next retain, which starts after the document tried last.
+	 */
+	async #repairOtherDocuments(sessionManager: SessionManager, ownership: RetainOwnership): Promise<void> {
+		if (ownership.unanswered || !this.#ownsSession(sessionManager, ownership)) return;
+		const { ownDocumentId, scope } = ownership;
+		const written = this.config.retainMode === "append" ? ownDocumentId : undefined;
+		try {
+			const read = await readMemoryTranscript(sessionManager, { scope }, ownership.bodies);
+			if (read.unfinished) return;
+			const pending = read.repairDocuments?.filter(id => id !== written) ?? [];
+			const from = this.#lastRepairTried === undefined ? 0 : pending.indexOf(this.#lastRepairTried) + 1;
+			for (const documentId of [...pending.slice(from), ...pending.slice(0, from)]) {
+				if (ownership.unanswered || !this.#ownsSession(sessionManager, ownership)) return;
+				this.#lastRepairTried = documentId;
+				const claim = await this.#claimRepair(sessionManager, ownership, documentId);
+				if (claim && !(await this.#sendAppendClaim(sessionManager, ownership, claim, "other"))) return;
+			}
+		} catch (err) {
+			logger.warn("Hindsight: repair of another session's document failed; a later retain tries again", {
+				providerSessionId: this.sessionId,
+				bankId: this.bankId,
+				error: String(err),
+			});
 		}
 	}
 
@@ -1192,10 +1252,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	/**
 	 * An append-mode retain: each message after the scope's position goes to the session's one
 	 * document of the scope ({@link appendDocumentId}), as one async write with its own
-	 * `operation_id`. A document's first write, a write after `/memory enqueue` (`forced`) or after
-	 * the client lost track of what the document holds (`replaceNext`), and every write to a bank
-	 * that keeps no document text replaces the document with every claim's text; any other write
-	 * appends. Runs inside {@link #drainRetains}.
+	 * `operation_id`. A document's first write, a write after `/memory enqueue` (`forced`), and every
+	 * write to a bank that keeps no document text replace the document with every claim's text; any
+	 * other write appends. After a write that the bank may lack (`replaceNext`), the next append also
+	 * carries each claim whose operation the bank did not complete ({@link #unstoredOperations}).
+	 * Runs inside {@link #drainRetains}.
 	 *
 	 * Each run first finishes every unfinished record of the scope ({@link #finishUnfinished}).
 	 * A document has at most one open write: before a new write, the client reads each operation
@@ -1210,23 +1271,22 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * text, and every send of the claim, the first one included, sends that stored form, so each
 	 * send of a claim is the same request whatever the mask holds by then.
 	 */
-	async #appendRetain(forced: boolean): Promise<void> {
-		const sessionManager = this.session.sessionManager;
-		const ownership = this.#retainOwnership(sessionManager);
+	async #appendRetain(sessionManager: SessionManager, ownership: RetainOwnership, forced: boolean): Promise<void> {
 		// A retry held for another session ends here: the state no longer holds that session.
 		if (this.#heldRetainOwnership && !this.#ownsSession(sessionManager, this.#heldRetainOwnership)) {
 			this.#clearHeldRetain();
 		}
-		const { headerId, scope } = ownership;
+		const { headerId, ownDocumentId: documentId, scope } = ownership;
 		this.#resetRetentionCache();
-		if (!headerId) return;
-		const documentId = appendDocumentId(headerId, scope);
+		if (!headerId || !documentId) return;
 		const extract: AppendExtractOptions = {
 			cwd: sessionManager.getCwd(),
 			excludePatterns: this.config.retainExcludePatterns ?? NO_PATTERNS,
 			editMode: resolveEditMode(this.session),
 		};
 		let replaceAll = forced;
+		// A forced run sends the document whole, unless the bank refused that replace.
+		let replaceRefused = false;
 		let sentMessages = 0;
 		let userTurns = this.lastRetainedTurn;
 		try {
@@ -1264,13 +1324,19 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				const keepsText = await this.#readBankKeepsText();
 				if (!this.#ownsSession(sessionManager, ownership)) return;
 				if (state.openOperationIds.length > 0) {
-					const read = await this.#readOperations(state.openOperationIds);
-					if (!this.#ownsSession(sessionManager, ownership)) return;
-					if (read.lost || read.open.length !== state.openOperationIds.length) {
-						state = { ...state, openOperationIds: read.open, replaceNext: state.replaceNext || read.lost };
-						this.#writeAppendState(sessionManager, ownership, documentId, state);
+					const read = await this.#settleOpenOperations(sessionManager, ownership, documentId, state);
+					if (!read) return;
+					state = read;
+					if (state.openOperationIds.length > 0) {
+						this.#holdAppendRetain(forced, ownership);
+						return;
 					}
-					if (read.open.length > 0) {
+				}
+				let carry: string[] | undefined;
+				if (state.replaceNext && state.written && keepsText && (!forced || replaceRefused)) {
+					carry = await this.#unstoredOperations(sessionManager, ownership, documentId);
+					if (!this.#ownsSession(sessionManager, ownership)) return;
+					if (carry === undefined) {
 						this.#holdAppendRetain(forced, ownership);
 						return;
 					}
@@ -1306,7 +1372,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				state = { ...fresh, openOperationIds: [], replaceNext: fresh.replaceNext || state.replaceNext };
 				window = read.appendWindow!;
 				if (window.length === 0 && !(state.written && state.replaceNext)) break;
-				const replace = state.replaceNext || !state.written || !keepsText;
+				const replace = carry === undefined && (state.replaceNext || !state.written || !keepsText);
 				const transcript =
 					window.length > 0
 						? prepareRetentionTranscript(
@@ -1324,7 +1390,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 						scope,
 						documentId,
 						documentText: true,
-						documentRequest: { replace, parts, entities: [] },
+						documentRequest: { replace, parts, entities: [], carry },
 					},
 					ownership.bodies,
 				);
@@ -1339,9 +1405,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				const text = document.documentText!;
 				const lastEntryId = window.at(-1)?.entryId ?? read.retained?.entryId;
 				if (!text || lastEntryId === undefined) {
-					// Nothing left after the cut: the position still moves past the window.
+					// Nothing left after the cut: the position still moves past the window, and a repair
+					// with nothing to carry is done.
 					const last = window.at(-1);
-					if (last) this.#writeAppendState(sessionManager, ownership, documentId, state, last.entryId);
+					const settled = carry === undefined ? state : { ...state, replaceNext: false };
+					if (last || carry) this.#writeAppendState(sessionManager, ownership, documentId, settled, last?.entryId);
 					break;
 				}
 				const operationId = appendOperationId(
@@ -1373,11 +1441,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					metadata: storedMetadata,
 					entities,
 					...(window[0] ? { firstEntryCodes: toCodes(window[0].entryId) } : {}),
+					...(carry ? { carryCodes: carry.map(toCodes) } : {}),
 				};
 				const entryId = persistAppendClaim(sessionManager, data);
 				const claim: UnfinishedAppend = { data, entryId, lastEntryId, documentId, operationId };
-				const outcome = await this.#sendAppendClaim(sessionManager, ownership, claim, false);
+				const outcome = await this.#sendAppendClaim(sessionManager, ownership, claim, "new");
 				if (outcome === undefined) return;
+				if (outcome === "too-large" || (outcome === "refused" && data.replace)) replaceRefused = true;
 				if (outcome === "sent") {
 					for (const record of window) sentMessages += record.messages.length;
 				}
@@ -1394,6 +1464,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				});
 			}
 		} catch (err) {
+			ownership.unanswered = true;
 			logger.warn(forced ? "Hindsight: forced retain failed" : "Hindsight: auto-retain failed", {
 				providerSessionId: this.sessionId,
 				bankId: this.bankId,
@@ -1406,56 +1477,25 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	/**
 	 * Sends `claim` as it was claimed (its joined parts, or for a replace every earlier claim's
 	 * text and its own; its metadata; the document's entities so far), then records the answer in
-	 * a marker while the claim is still the newest record of its scope. `resend`: the claim may
-	 * have reached the bank before, so the document's open operations, its own included, are read
-	 * after the answer. Undefined when this run must stop, sending or writing nothing more.
+	 * a marker while the claim is still the newest record of its scope. A `resend` may have reached
+	 * the bank before, so the document's open operations, its own included, are read after the
+	 * answer. An `other` claim is of a document that the retain does not write itself: its marker
+	 * says `repairPending` while no read has shown that the bank completed it, and
+	 * {@link #repairOtherDocuments} reads that. An `unsent` claim ends as an `other` one does, but
+	 * nothing is sent: its operation's status says whether the bank took it before. Undefined when
+	 * this run must stop, sending or writing nothing more.
 	 */
 	async #sendAppendClaim(
 		sessionManager: SessionManager,
 		ownership: RetainOwnership,
 		claim: UnfinishedAppend,
-		resend: boolean,
+		kind: "new" | "resend" | "other" | "unsent",
 	): Promise<AppendOutcome | undefined> {
 		if (!(await this.#durable(sessionManager, ownership, claim.entryId))) return undefined;
-		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
-		if (!this.#ownsPending(sessionManager, ownership, claim.entryId)) return undefined;
+		const outcome = kind === "unsent" ? "sent" : await this.#postAppendClaim(sessionManager, ownership, claim);
+		if (outcome === undefined || !this.#ownsPending(sessionManager, ownership, claim.entryId)) return undefined;
 		const { data, documentId, operationId } = claim;
 		const { scope } = ownership;
-		const request = await readMemoryTranscript(
-			sessionManager,
-			{
-				scope,
-				documentId,
-				documentText: true,
-				documentRequest: {
-					replace: data.replace,
-					parts: data.parts,
-					entities: data.entities,
-					before: claim.entryId,
-				},
-			},
-			ownership.bodies,
-		);
-		if (!this.#ownsPending(sessionManager, ownership, claim.entryId)) return undefined;
-		let outcome: AppendOutcome;
-		try {
-			await this.client.retain(this.bankId, request.documentText!, {
-				documentId,
-				context: this.config.retainContext,
-				metadata: { ...data.metadata, session_id: fromCodes(data.sessionIdCodes) },
-				tags: this.retainTags,
-				timestamp: new Date(data.sourceTime),
-				async: true,
-				updateMode: data.replace ? "replace" : "append",
-				operationId,
-				entities: request.documentEntities,
-			});
-			outcome = "sent";
-		} catch (err) {
-			if (!(err instanceof HindsightError)) throw err;
-			outcome = await this.#appendRefusal(err, data.replace, documentId);
-		}
-		if (!this.#ownsPending(sessionManager, ownership, claim.entryId)) return undefined;
 		const prior = sessionManager.readReducer(
 			memoryTranscriptReducer,
 			{ scope, documentId, metadataOnly: true },
@@ -1466,9 +1506,18 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			outcome === "sent" || outcome === "no-text"
 				? [...new Set([...prior.openOperationIds, operationId])]
 				: prior.openOperationIds;
-		let replaceNext = outcome === "conflict" || outcome === "no-text" || (prior.replaceNext && !data.replace);
-		if (resend && open.length > 0) {
-			const read = await this.#readOperations(open);
+		// An append that carries the claims the bank did not complete is the repair `replaceNext` asked for.
+		let replaceNext =
+			outcome === "conflict" ||
+			outcome === "too-large" ||
+			outcome === "no-text" ||
+			(prior.replaceNext && !data.replace && data.carryCodes === undefined);
+		// A refusal passes over the claim's own window, not the earlier ones it held: after a replace, or a
+		// carry with a window of its own, they go in an append of their own. Refused alone, they are given up.
+		if (outcome === "refused" && data.replace) replaceNext = await this.#readBankKeepsText();
+		else if (outcome === "refused" && data.carryCodes !== undefined) replaceNext = data.parts.length > 0;
+		if (kind === "resend" && open.length > 0) {
+			const read = await this.#readOperations(ownership, open);
 			open = read.open;
 			replaceNext ||= read.lost;
 		}
@@ -1482,21 +1531,72 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			openOperationCodes: open.map(toCodes),
 			replaceNext,
 			refused: outcome === "refused",
+			...(outcome === "refused" ? { passedOver: true } : {}),
 			...(outcome === "refused" && data.firstEntryCodes ? { firstEntryCodes: data.firstEntryCodes } : {}),
+			...((kind === "other" || kind === "unsent") && (replaceNext || open.length > 0)
+				? { repairPending: true }
+				: {}),
 		});
 		return outcome;
 	}
 
+	/** Posts the request of `claim` as it was claimed; undefined when the record is no longer the state's to send. */
+	async #postAppendClaim(
+		sessionManager: SessionManager,
+		ownership: RetainOwnership,
+		claim: UnfinishedAppend,
+	): Promise<AppendOutcome | undefined> {
+		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
+		if (!this.#ownsPending(sessionManager, ownership, claim.entryId)) return undefined;
+		const { data, documentId, operationId } = claim;
+		const request = await readMemoryTranscript(
+			sessionManager,
+			{
+				scope: ownership.scope,
+				documentId,
+				documentText: true,
+				documentRequest: {
+					replace: data.replace,
+					parts: data.parts,
+					entities: data.entities,
+					before: claim.entryId,
+					carry: data.carryCodes?.map(fromCodes),
+				},
+			},
+			ownership.bodies,
+		);
+		if (!this.#ownsPending(sessionManager, ownership, claim.entryId)) return undefined;
+		try {
+			await this.client.retain(this.bankId, request.documentText!, {
+				documentId,
+				context: this.config.retainContext,
+				metadata: { ...data.metadata, session_id: fromCodes(data.sessionIdCodes) },
+				tags: this.retainTags,
+				timestamp: new Date(data.sourceTime),
+				async: true,
+				updateMode: data.replace ? "replace" : "append",
+				operationId,
+				entities: request.documentEntities,
+			});
+			return "sent";
+		} catch (err) {
+			if (!(err instanceof HindsightError)) throw err;
+			return this.#appendRefusal(err, data.replace, documentId);
+		}
+	}
+
 	/**
 	 * What a refused append-mode write means. 409: the operation id is in use, so the document
-	 * is sent whole next. 400 on an append to a bank that, read again, keeps no document text:
-	 * the document is sent whole once the write's own operation is final. Any other 400, 413 or
-	 * 422 passes the window over. Every other failure is thrown: the claim stays unfinished.
+	 * is repaired next. 413 on a replace to a bank that keeps document text: the windows the bank
+	 * lacks go next as an append. 400 on an append to a bank that, read again, keeps no document
+	 * text: the document is sent whole once the write's own operation is final. Any other 400, 413
+	 * or 422 passes the claim's own window over ({@link #sendAppendClaim} says what stays owed).
+	 * Every other failure is thrown: the claim stays unfinished.
 	 */
 	async #appendRefusal(err: HindsightError, replace: boolean, documentId: string): Promise<AppendOutcome> {
 		const status = err.statusCode ?? 0;
 		if (status === 409) {
-			logger.warn("Hindsight: retain operation id in use; sending the document whole next", {
+			logger.warn("Hindsight: retain operation id in use; repairing the document next", {
 				bankId: this.bankId,
 				documentId,
 				error: String(err),
@@ -1504,6 +1604,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			return "conflict";
 		}
 		if (!REJECTED_PAYLOAD_STATUSES.has(status)) throw err;
+		if (status === 413 && replace && (await this.#readBankKeepsText())) {
+			logger.warn("Hindsight: replace too large for the bank; sending what it lacks as an append next", {
+				bankId: this.bankId,
+				documentId,
+				error: String(err),
+			});
+			return "too-large";
+		}
 		if (status === 400 && !replace && !(await this.#readBankKeepsText(true))) return "no-text";
 		logger.warn("Hindsight: retain refused by bank; passing over window", {
 			providerSessionId: this.sessionId,
@@ -1516,36 +1624,130 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
-	 * After a finished claim of a document that this run does not write, whose state now says
-	 * `replaceNext` with no open operation: claims a replace of that document from this file's
-	 * claims, which {@link #finishUnfinished} then sends (a whole-file copy repairing its parent's).
+	 * One try at the repair of `documentId`, a document that the retain does not write. Once the
+	 * document's operations are final, claims an append that carries what the bank did not complete.
+	 * Claims nothing and leaves the repair pending while an operation is open or its read gets no
+	 * answer; ends the repair when the bank lacks nothing.
+	 *
+	 * A bank that keeps no document text takes only a replace. This session may replace its own
+	 * document (an append document that a `last-turn` retain finishes), never another session's:
+	 * that session may have written more since this file was copied, and nothing here can tell. The
+	 * repair then ends with a log line, and the other session's own next retain repairs its document.
 	 */
 	async #claimRepair(
 		sessionManager: SessionManager,
 		ownership: RetainOwnership,
-		claim: UnfinishedAppend,
-	): Promise<void> {
-		const { documentId } = claim;
+		documentId: string,
+	): Promise<UnfinishedAppend | undefined> {
 		const { scope } = ownership;
-		const read = await readMemoryTranscript(
+		const { appendState } = await readMemoryTranscript(
 			sessionManager,
-			{ scope, documentId, documentText: true, hasEntry: claim.lastEntryId },
+			{ scope, documentId, metadataOnly: true },
 			ownership.bodies,
 		);
-		if (!this.#ownsSession(sessionManager, ownership)) return;
-		const state = read.appendState!;
-		if (!state.replaceNext || state.openOperationIds.length > 0 || read.unfinished || !read.hasEntry) return;
-		const text = read.documentText;
-		if (!text) return;
-		const operationId = appendOperationId(this.bankId, documentId, "replace", state.lastOperationId, text);
-		persistAppendClaim(sessionManager, {
-			...claim.data,
-			lastEntryCodes: toCodes(claim.lastEntryId),
+		if (!this.#ownsSession(sessionManager, ownership)) return undefined;
+		const state = await this.#settleOpenOperations(sessionManager, ownership, documentId, appendState!);
+		if (!state?.replaceNext || state.openOperationIds.length > 0) return undefined;
+		const keepsText = await this.#readBankKeepsText();
+		if (!this.#ownsSession(sessionManager, ownership)) return undefined;
+		if (!keepsText && documentId !== ownership.ownDocumentId) {
+			logger.warn("Hindsight: bank keeps no document text; leaving a lost write to the session that made it", {
+				providerSessionId: this.sessionId,
+				bankId: this.bankId,
+				documentId,
+			});
+			this.#writeAppendState(sessionManager, ownership, documentId, { ...state, repairPending: false });
+			return undefined;
+		}
+		const carry = keepsText ? await this.#unstoredOperations(sessionManager, ownership, documentId) : undefined;
+		if (keepsText && !carry) return undefined;
+		const repair = await readMemoryTranscript(
+			sessionManager,
+			{
+				scope,
+				documentId,
+				documentText: true,
+				documentRequest: { replace: !keepsText, parts: [], entities: [], carry },
+			},
+			ownership.bodies,
+		);
+		if (!this.#ownsSession(sessionManager, ownership) || repair.unfinished) return undefined;
+		const text = repair.documentText;
+		if (!text) {
+			this.#writeAppendState(sessionManager, ownership, documentId, { ...state, replaceNext: false });
+			return undefined;
+		}
+		// This session's own windows may have moved the position past the repaired ones since.
+		const lastEntryId = repair.retained?.entryId;
+		if (lastEntryId === undefined) return undefined;
+		const { carryCodes: _carried, firstEntryCodes, ...base } = repair.documentClaim!;
+		const operationId = appendOperationId(
+			this.bankId,
+			documentId,
+			keepsText ? "append" : "replace",
+			state.lastOperationId,
+			text,
+		);
+		const data = {
+			...base,
+			...(firstEntryCodes && codesMatch(base.lastEntryCodes, lastEntryId) ? { firstEntryCodes } : {}),
+			lastEntryCodes: toCodes(lastEntryId),
 			operationCodes: toCodes(operationId),
-			replace: true,
+			replace: !keepsText,
 			parts: [],
 			entities: [],
-		});
+			...(carry ? { carryCodes: carry.map(toCodes) } : {}),
+		};
+		const entryId = persistAppendClaim(sessionManager, data);
+		return { data, entryId, lastEntryId, documentId, operationId };
+	}
+
+	/**
+	 * The operation ids of the claims of `documentId` that the bank may lack, in file order: each
+	 * claim not passed over, from the newest back to the first write that the bank completed or
+	 * the first plain append, whose claim was made only once every write before it was known
+	 * stored, so an operation that the bank has forgotten since sends nothing again. An earlier
+	 * client's refused replace that no write has held since keeps the walk going until it is
+	 * reached. Undefined when an operation is still open or its read failed, so that nothing the
+	 * bank may still apply is sent twice. A failed operation that had applied part of its write
+	 * is sent again whole, so that part may repeat.
+	 */
+	async #unstoredOperations(
+		sessionManager: SessionManager,
+		ownership: RetainOwnership,
+		documentId: string,
+	): Promise<string[] | undefined> {
+		const read = await readMemoryTranscript(
+			sessionManager,
+			{
+				scope: ownership.scope,
+				documentId,
+				documentText: true,
+				documentRequest: { replace: false, parts: [], entities: [] },
+			},
+			ownership.bodies,
+		);
+		const claims = read.repairClaims ?? [];
+		const known = new Set(claims.map(claim => claim.operationId));
+		const owed = new Set(claims.filter(claim => claim.owed).map(claim => claim.operationId));
+		const unstored: string[] = [];
+		for (let index = claims.length - 1; index >= 0; index--) {
+			const { operationId, replace, plain, holds } = claims[index]!;
+			owed.delete(operationId);
+			const status = await this.#readOperation(ownership, operationId);
+			if (status === "completed") {
+				// A replace holds every claim before it.
+				if (replace) break;
+				for (const held of holds) owed.delete(held);
+			} else if (status === "lost") {
+				unstored.unshift(operationId);
+				for (const held of holds) if (known.has(held)) owed.add(held);
+			} else {
+				return undefined;
+			}
+			if ((status === "completed" || plain) && owed.size === 0) break;
+		}
+		return unstored;
 	}
 
 	/**
@@ -1579,34 +1781,68 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			openOperationCodes: state.openOperationIds.map(toCodes),
 			replaceNext: state.replaceNext,
 			refused: false,
+			...(state.repairPending && (state.replaceNext || state.openOperationIds.length > 0)
+				? { repairPending: true }
+				: {}),
 		});
 	}
 
-	/** Reads each operation of `ids`: those still open, and whether any ended without its write applied. */
-	async #readOperations(ids: readonly string[]): Promise<{ open: string[]; lost: boolean }> {
+	/**
+	 * `state` of `documentId` once each of its open operations is read, recorded in a marker when a
+	 * read showed one final. Undefined when the manager moved to another session meanwhile.
+	 */
+	async #settleOpenOperations(
+		sessionManager: SessionManager,
+		ownership: RetainOwnership,
+		documentId: string,
+		state: AppendDocumentState,
+	): Promise<AppendDocumentState | undefined> {
+		const read = await this.#readOperations(ownership, state.openOperationIds);
+		if (!this.#ownsSession(sessionManager, ownership)) return undefined;
+		if (read.open.length === state.openOperationIds.length) return state;
+		const settled = { ...state, openOperationIds: read.open, replaceNext: state.replaceNext || read.lost };
+		this.#writeAppendState(sessionManager, ownership, documentId, settled);
+		return settled;
+	}
+
+	/**
+	 * Reads each operation of `ids`: those still open, and whether any ended without its write
+	 * applied. After one read without an answer the rest count as open too.
+	 */
+	async #readOperations(
+		ownership: RetainOwnership,
+		ids: readonly string[],
+	): Promise<{ open: string[]; lost: boolean }> {
 		const open: string[] = [];
 		let lost = false;
-		for (const id of ids) {
-			let status: string | undefined;
-			try {
-				status = (await this.client.getOperation(this.bankId, id)).status;
-			} catch (err) {
-				logger.debug("Hindsight: operation read failed; it stays open", {
-					bankId: this.bankId,
-					operationId: id,
-					error: String(err),
-				});
-				open.push(id);
-				continue;
+		for (const [index, id] of ids.entries()) {
+			const status = await this.#readOperation(ownership, id);
+			if (status === "unanswered") {
+				open.push(...ids.slice(index));
+				break;
 			}
-			const final =
-				status !== undefined && Object.hasOwn(FINAL_OPERATION_STATES, status)
-					? FINAL_OPERATION_STATES[status]
-					: undefined;
-			if (final === undefined) open.push(id);
-			else if (final === "lost") lost = true;
+			if (status === "open") open.push(id);
+			else if (status === "lost") lost = true;
 		}
 		return { open, lost };
+	}
+
+	/** How operation `id` stands: `open` until it is final, `unanswered` when the read fails. */
+	async #readOperation(ownership: RetainOwnership, id: string): Promise<"completed" | "lost" | "open" | "unanswered"> {
+		try {
+			const { status } = await this.client.getOperation(this.bankId, id);
+			return status !== undefined && Object.hasOwn(FINAL_OPERATION_STATES, status)
+				? FINAL_OPERATION_STATES[status]!
+				: "open";
+		} catch (err) {
+			ownership.unanswered = true;
+			logger.debug("Hindsight: operation read failed; it counts as open", {
+				bankId: this.bankId,
+				operationId: id,
+				error: String(err),
+			});
+			return "unanswered";
+		}
 	}
 
 	/** The bank's resolved `config.store_document_text`, read once per state, and again on `refresh`. */
@@ -1693,11 +1929,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	/** The session `sessionManager` holds now and this state's scope: what a retain checks it still owns. */
 	#retainOwnership(sessionManager: SessionManager): RetainOwnership {
+		const headerId = sessionManager.getHeader()?.id;
+		const scope = this.#retainScope();
 		return {
-			headerId: sessionManager.getHeader()?.id,
+			headerId,
 			sessionFile: sessionManager.getSessionFile(),
-			scope: this.#retainScope(),
+			scope,
+			ownDocumentId: headerId ? appendDocumentId(headerId, scope) : undefined,
 			bodies: new SessionReducerWindowCache(),
+			unanswered: false,
 		};
 	}
 

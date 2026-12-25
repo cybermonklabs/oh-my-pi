@@ -41,11 +41,16 @@ import {
 	appendClaimOf,
 	appendDocumentEntities,
 	appendMarkerOf,
+	type AppendRepairClaim,
+	appendRepairClaims,
 	appendRequestText,
+	documentClaims,
 	findAppendState,
 	HINDSIGHT_APPEND_ENTRY_TYPE,
 	HINDSIGHT_APPEND_PENDING_ENTRY_TYPE,
+	type HindsightAppendPendingEntryData,
 	nextAppendWindow,
+	pendingRepairDocuments,
 	type UnfinishedAppend,
 	unfinishedAppendOf,
 } from "./append-entry";
@@ -232,6 +237,8 @@ export interface MemoryTranscriptQuery {
 		readonly parts: readonly string[];
 		readonly entities: readonly RetainEntity[];
 		readonly before?: string;
+		/** An append's carried claims, by operation id ({@link appendRequestText}). */
+		readonly carry?: readonly string[];
 	};
 	/** Read only position/ownership metadata, not an unfinished request's body. */
 	readonly metadataOnly?: boolean;
@@ -265,6 +272,8 @@ export interface MemoryTranscriptAnswer {
 	unfinished?: UnfinishedTranscriptRecord;
 	unfinishedRetain?: UnfinishedRetain;
 	unfinishedAppend?: UnfinishedAppend;
+	/** `pendingRepairDocuments` of the scope; absent when there is none. */
+	repairDocuments?: string[];
 	/** `newestPendingRecord` of the scope. */
 	newestPending?: string;
 	/** `nextRetainWindow` of the scope. */
@@ -273,9 +282,13 @@ export interface MemoryTranscriptAnswer {
 	appendWindow?: Omit<AppendEntryRecord, "index">[];
 	/** `findAppendState` of the scope's document. */
 	appendState?: AppendDocumentState;
-	/** `appendRequestText` of a replace of the document with no parts of its own. */
+	/** `appendRequestText` of the {@link MemoryTranscriptQuery.documentRequest}, a replace with no parts by default. */
 	documentText?: string;
 	documentEntities?: RetainEntity[];
+	/** `appendRepairClaims` of the document before the claim of the {@link MemoryTranscriptQuery.documentRequest}. */
+	repairClaims?: AppendRepairClaim[];
+	/** The document's newest claim before that request's, whole. */
+	documentClaim?: HindsightAppendPendingEntryData;
 	hasEntry?: boolean;
 	mayComplete?: boolean;
 	/** The messages of the newest `recallTurns` user turns (`sliceLastTurnsByUserBoundary` of `extractMessages`). */
@@ -514,9 +527,9 @@ function documentsOf(journal: readonly SessionEntry[], scope: string): Set<strin
  * The bounded form of `state` a record stores: the entries from where the next windows can start (a retain's position
  * entry, or its overlap turns before it, the turns of a first or forced retain or append, the recall query's turns)
  * and, before that, each scope's marker the position comes from with every newer one, each scope's newest pending
- * record with the entry it names, and each append document's newest claim and newest marker; any other entry is
- * dropped. Every entry it keeps it keeps without its body ({@link frameOf}), so its size follows the count of those
- * entries, not their text.
+ * record with the entry it names, each append document's newest claim and newest marker, and every marker of a
+ * refused write, which says for good what the document's claims hold; any other entry is dropped. Every entry it
+ * keeps it keeps without its body ({@link frameOf}), so its size follows the count of those entries, not their text.
  */
 function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptState {
 	const { journal } = state;
@@ -570,6 +583,9 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 			const last = journal.findIndex(entry => entry.id === fromCodes(record.data.lastEntryCodes));
 			if (last !== -1) picks.add(last);
 		}
+		journal.forEach((entry, index) => {
+			if (appendMarkerOf(entry, scope)?.refused) picks.add(index);
+		});
 		for (const document of documentsOf(journal, scope)) {
 			const claim = journal.findLastIndex(entry => {
 				const data = appendClaimOf(entry, scope);
@@ -1040,14 +1056,14 @@ export const memoryTranscriptReducer: SessionReducer<
 	MemoryTranscriptQuery
 > = {
 	id: "core.memory-transcript",
-	// 5: a bound trims the tool results to what a first append can name and marks the map (`toolResultsKept`).
-	version: 5,
+	// 6: a bound keeps every marker of a refused append write.
+	version: 6,
 	scope: "file",
 	retains:
 		"by id and without their bodies, the messages and Hindsight records from each scope's retain position entry " +
 		"and from where the next retain, append and recall windows can start, by the memory settings; before that " +
-		"each scope's position marker and newer markers, newest pending record and append documents' newest claim " +
-		"and marker",
+		"each scope's position marker and newer markers, newest pending record, append documents' newest claim " +
+		"and marker, and markers of refused append writes",
 	init: () => ({
 		journal: [],
 		orders: [],
@@ -1143,6 +1159,10 @@ export const memoryTranscriptReducer: SessionReducer<
 				else answer.unfinishedAppend = unfinishedAppendOf(journal, unfinished);
 			}
 		}
+		if (!query.metadataOnly) {
+			const repairs = pendingRepairDocuments(journal, scope);
+			if (repairs.length > 0) answer.repairDocuments = repairs;
+		}
 		answer.newestPending = newestPendingRecord(journal, scope);
 		if (query.completing) {
 			const { pendingEntryId, lastEntryId } = query.completing;
@@ -1169,7 +1189,12 @@ export const memoryTranscriptReducer: SessionReducer<
 					request?.replace ?? true,
 					request?.parts ?? [],
 					before,
+					request?.carry,
 				);
+				if (request) {
+					answer.repairClaims = appendRepairClaims(journal, scope, query.documentId, before);
+					answer.documentClaim = documentClaims(journal, scope, query.documentId, before).at(-1);
+				}
 				answer.documentEntities = appendDocumentEntities(
 					journal,
 					scope,

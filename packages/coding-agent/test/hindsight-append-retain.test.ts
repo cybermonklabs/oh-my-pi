@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BUILTIN_TOOLS, HIDDEN_TOOLS, MemoryRecallTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, type TempDir } from "@oh-my-pi/pi-utils";
 import recallSourceFactsFixture from "./fixtures/hindsight-1.2.0/recall_source_facts.json";
@@ -17,13 +18,16 @@ import recallSourceFactsTruncatedFixture from "./fixtures/hindsight-1.2.0/recall
 import {
 	APPEND_DOC_ID_RE,
 	APPEND_MARKER,
+	APPEND_PENDING,
 	appendConfig,
 	appendSettings,
 	arrival,
 	assistantMessage,
 	type BankEntity,
+	type BankRequest,
 	branchAt,
 	cleanUp,
+	codesOf,
 	customData,
 	entryIdOf,
 	expectEachOnce,
@@ -46,9 +50,11 @@ import {
 	switchTo,
 	tempDir,
 	transcriptBlocks,
+	transcriptOf,
 	turn,
 	UUID_RE,
 } from "./hindsight-retain-harness";
+import { KiB, pathSince } from "./session/resume-tail-fixture";
 
 afterEach(cleanUp);
 
@@ -185,6 +191,195 @@ function expectInOrder(text: string, values: readonly string[]): void {
 	}
 }
 
+/**
+ * Writes what the client before append repairs wrote for the window of `question <n>`: a marker
+ * asking for the document whole, a replace claim whose text joins every claim's text with a blank
+ * line, its send under a new operation id (answered as `mode` says; `refused` is the 413 that
+ * client passed over), and the marker after it. Returns the bank's record of that send.
+ */
+async function writeEarlierWholeReplace(
+	omp: Process,
+	bank: FakeBank,
+	n: string,
+	mode: "answer" | "fail-later" | "refused",
+): Promise<BankRequest> {
+	const sm = omp.sessionManager;
+	const claims = sm
+		.getEntries()
+		.map(entry => customData(entry, APPEND_PENDING) as Record<string, unknown> | undefined)
+		.filter(data => data !== undefined);
+	const last = claims.at(-1)!;
+	const parts = [
+		transcriptOf([
+			["user", `question ${n}`],
+			["assistant", `reply to question ${n}`],
+		]),
+	];
+	const text = [...claims.map(claim => (claim.parts as string[]).join("")), ...parts].join("\n\n");
+	const operationId = crypto.randomUUID();
+	const lastEntryId = entryIdOf(sm, `reply to question ${n}`);
+	const marker = {
+		version: 1,
+		scopeCodes: last.scopeCodes,
+		documentCodes: last.documentCodes,
+		refused: false,
+	};
+	sm.appendCustomEntry(APPEND_MARKER, {
+		...marker,
+		lastEntryCodes: last.lastEntryCodes,
+		lastOperationCodes: last.operationCodes,
+		openOperationCodes: [],
+		replaceNext: true,
+	});
+	sm.appendCustomEntry(APPEND_PENDING, {
+		...last,
+		lastEntryCodes: codesOf(lastEntryId),
+		firstEntryCodes: codesOf(entryIdOf(sm, `question ${n}`)),
+		operationCodes: codesOf(operationId),
+		replace: true,
+		parts,
+	});
+	bank.next(mode === "refused" ? "status:413" : mode);
+	const sent = bank.retain("bank", text, {
+		documentId: String.fromCharCode(...(last.documentCodes as number[])),
+		async: true,
+		updateMode: "replace",
+		operationId,
+	} as Parameters<FakeBank["retain"]>[2]);
+	if (mode === "refused") await expect(sent).rejects.toThrow("413");
+	else await sent;
+	sm.appendCustomEntry(APPEND_MARKER, {
+		...marker,
+		lastEntryCodes: codesOf(lastEntryId),
+		lastOperationCodes: codesOf(operationId),
+		openOperationCodes: mode === "refused" ? [] : [codesOf(operationId)],
+		replaceNext: false,
+		refused: mode === "refused",
+	});
+	return bank.requests.at(-1)!;
+}
+
+/** Writes what the earlier client wrote for a plain append of the turn `question <n>`, which the bank completed. */
+async function writeEarlierAppend(omp: Process, bank: FakeBank, n: string): Promise<void> {
+	const sm = omp.sessionManager;
+	const last = sm
+		.getEntries()
+		.map(entry => customData(entry, APPEND_PENDING) as Record<string, unknown> | undefined)
+		.findLast(data => data !== undefined)!;
+	const text = transcriptOf([
+		["user", `question ${n}`],
+		["assistant", `reply to question ${n}`],
+	]);
+	const operationId = crypto.randomUUID();
+	const lastEntryCodes = codesOf(entryIdOf(sm, `reply to question ${n}`));
+	sm.appendCustomEntry(APPEND_PENDING, {
+		...last,
+		lastEntryCodes,
+		firstEntryCodes: codesOf(entryIdOf(sm, `question ${n}`)),
+		operationCodes: codesOf(operationId),
+		replace: false,
+		parts: [text],
+	});
+	await bank.retain("bank", text, {
+		documentId: String.fromCharCode(...(last.documentCodes as number[])),
+		async: true,
+		updateMode: "append",
+		operationId,
+	} as Parameters<FakeBank["retain"]>[2]);
+	sm.appendCustomEntry(APPEND_MARKER, {
+		version: 1,
+		scopeCodes: last.scopeCodes,
+		documentCodes: last.documentCodes,
+		lastEntryCodes,
+		lastOperationCodes: codesOf(operationId),
+		openOperationCodes: [],
+		replaceNext: false,
+		refused: false,
+	});
+}
+
+/** Writes about `bytes` of requests and replies that no retain sent, about 3.9 KB each. */
+function pad(omp: Process, bytes: number): void {
+	for (let written = 0, n = 0; written < bytes; n++) {
+		const text = `padding ${n} `.repeat(320);
+		if (n % 2 === 0) omp.sessionManager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+		else omp.reply(text);
+		written += text.length;
+	}
+}
+
+/**
+ * A whole-file copy that holds an unfinished write of its parent: the bank stored `question one`,
+ * accepted the write of `question two` (an append, or a replace where it keeps no document text)
+ * and never answered it, the file was copied, and the parent's process stopped. `operationId` is
+ * the unanswered write's, still pending.
+ */
+async function copyWithUnfinishedAppend(
+	dir: TempDir,
+	bank: FakeBank,
+): Promise<{ copyFile: string; parentFile: string; parentDocId: string; operationId: string }> {
+	const parent = new Process(newSession(dir), bank, appendConfig());
+	const parentHeaderId = headerIdOf(parent);
+	parent.userTurn("question one");
+	await parent.endTurn();
+	const held = bank.next("fail-later", { hold: true });
+	parent.userTurn("question two");
+	parent.emitEnd();
+	await arrival(held, "the parent's write of question two");
+	const request = heldRequest(held);
+	const forked = await parent.sessionManager.fork();
+	if (!forked) throw new Error("fork made no file");
+	await parent.stop();
+	return {
+		copyFile: forked.newSessionFile,
+		parentFile: forked.oldSessionFile,
+		parentDocId: expectAppendDocumentId(request.documentId, parentHeaderId),
+		operationId: expectUuid(request.operationId),
+	};
+}
+
+/**
+ * Leaves in a copy's file what the client before append repairs left when it stopped in the middle
+ * of its repair of the parent's document: the marker that ended the parent's claim and asked for
+ * the document whole, then a replace claim without a window, under an operation id that no other
+ * file holds. `applied`: the bank stored that replace before the stop. Returns its operation id.
+ */
+async function leaveEarlierCopyRepair(copy: Process, bank: FakeBank, applied: boolean): Promise<string> {
+	const sm = copy.sessionManager;
+	const claims = sm
+		.getEntries()
+		.map(entry => customData(entry, APPEND_PENDING) as Record<string, unknown> | undefined)
+		.filter(data => data !== undefined);
+	const last = claims.at(-1)!;
+	const operationId = crypto.randomUUID();
+	sm.appendCustomEntry(APPEND_MARKER, {
+		version: 1,
+		scopeCodes: last.scopeCodes,
+		lastEntryCodes: last.lastEntryCodes,
+		documentCodes: last.documentCodes,
+		lastOperationCodes: last.operationCodes,
+		openOperationCodes: [],
+		replaceNext: true,
+		refused: false,
+	});
+	sm.appendCustomEntry(APPEND_PENDING, {
+		...last,
+		operationCodes: codesOf(operationId),
+		replace: true,
+		parts: [],
+		entities: [],
+	});
+	if (applied) {
+		await bank.retain("bank", claims.map(claim => (claim.parts as string[]).join("")).join("\n\n"), {
+			documentId: String.fromCharCode(...(last.documentCodes as number[])),
+			async: true,
+			updateMode: "replace",
+			operationId,
+		} as Parameters<FakeBank["retain"]>[2]);
+	}
+	return operationId;
+}
+
 describe("Hindsight append retain", () => {
 	beforeEach(startClock);
 	afterEach(() => {
@@ -294,6 +489,35 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
+	it("a stop after the bank stored an append that carries a failed window resends the same request, and the document holds each message once", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank, appendConfig());
+		first.userTurn("question one");
+		await first.endTurn();
+		const failQ2 = bank.next("fail-later");
+		first.userTurn("question two");
+		await first.endTurn();
+		await arrival(failQ2, "the fail-later append of question two");
+		bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
+		const { request: held, file } = await holdAndStop(first, "question three", "store-and-hold");
+		expect(held.updateMode).toBe("append");
+		expect(messageTexts(held.content)).toEqual([...turn("two"), ...turn("three")]);
+
+		const fromReq = bank.requests.length;
+		const second = new Process(await reopen(dir, file), bank, appendConfig());
+		second.userTurn("question four");
+		await second.endTurn();
+		await second.exit();
+
+		const [resend, next, ...rest] = bank.requests.slice(fromReq);
+		expect(resend).toEqual({ ...held, seq: resend!.seq });
+		expect(next!.updateMode).toBe("append");
+		expect(messageTexts(next!.content)).toEqual(turn("four"));
+		expect(rest).toEqual([]);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+	});
+
 	it("a resume, /clear, a session switch and back, and a fork at a reply each go on in one document per session", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -387,7 +611,7 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
 	});
 
-	it("an operation id the bank answers 409 for makes the client send the document whole as a replace under a new operation id", async () => {
+	it("an operation id the bank answers 409 for is repaired at once by an append that carries its window, under a new operation id", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
 		const headerId = headerIdOf(omp);
@@ -406,19 +630,17 @@ describe("Hindsight append retain", () => {
 		await omp.endTurn();
 		await omp.exit();
 
-		const repair = bank.requests.find(req => req.seq > conflictReq.seq && req.updateMode === "replace");
-		expect(repair).toBeDefined();
-		expect(repair?.documentId).toBe(docId);
-		expect(repair?.async).toBe(true);
-		expect(expectUuid(repair?.operationId)).not.toBe(conflictOpId);
-		const repairMessages = messageTexts(repair?.content ?? "");
-		expect(repairMessages).toContain("question one");
-		expect(repairMessages).toContain("question two");
+		const after = bank.requests.filter(req => req.seq > conflictReq.seq);
+		expect(after.map(req => req.updateMode)).toEqual(["append", "append"]);
+		expect(after[0]?.documentId).toBe(docId);
+		expect(expectUuid(after[0]?.operationId)).not.toBe(conflictOpId);
+		expect(messageTexts(after[0]?.content ?? "")).toEqual(turn("two"));
+		expect(messageTexts(after[1]?.content ?? "")).toEqual(turn("three"));
 		expect(bank.documents.size).toBe(1);
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	it("an append whose operation failed is read after its replay, and the client sends the document whole before its next window", async () => {
+	it("an append whose operation failed is read after its replay, and the next append carries its window", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
 		const first = new Process(newSession(dir), bank, appendConfig());
@@ -441,7 +663,7 @@ describe("Hindsight append retain", () => {
 		expect(heldRequest(replayHold).operationId).toBe(failedOpId);
 		await second.stop();
 
-		// Second resume: resends (replay answer), reads getOperation (failed), then replaces whole under a new id.
+		// Second resume: resends (replay answer), reads getOperation (failed), then appends what the bank lacks.
 		const fromReq = bank.requests.length;
 		const fromOps = bank.operationReads.length;
 		const third = new Process(await reopen(dir, file), bank, appendConfig());
@@ -449,32 +671,26 @@ describe("Hindsight append retain", () => {
 		await third.exit();
 
 		const finalReqs = bank.requests.slice(fromReq);
-		const resend = finalReqs[0];
-		const replace = finalReqs.find(req => req.updateMode === "replace");
-		expect(resend?.documentId).toBe(docId);
-		expect(resend?.operationId).toBe(failedOpId);
-		expect(replace).toBeDefined();
-		expect(replace?.documentId).toBe(docId);
-		expect(replace?.async).toBe(true);
-		expect(expectUuid(replace?.operationId)).not.toBe(failedOpId);
+		expect(finalReqs.map(req => [req.operationId === failedOpId, req.updateMode])).toEqual([
+			[true, "append"],
+			[false, "append"],
+		]);
+		const repair = finalReqs[1]!;
+		expect(repair.documentId).toBe(docId);
+		expectUuid(repair.operationId);
+		expect(messageTexts(repair.content)).toEqual([...turn("two"), ...turn("three")]);
 
 		const failedRead = bank.operationReads
 			.slice(fromOps)
 			.find(read => read.operationId === failedOpId && read.status === "failed");
 		expect(failedRead).toBeDefined();
-		expect(failedRead!.seq).toBeGreaterThan(resend!.seq);
-		expect(failedRead!.seq).toBeLessThan(replace!.seq);
-
-		// No new append was sent before the repair replace.
-		const newAppendBeforeReplace = finalReqs.find(
-			req => req.seq > resend!.seq && req.seq < replace!.seq && req.updateMode === "append",
-		);
-		expect(newAppendBeforeReplace).toBeUndefined();
+		expect(failedRead!.seq).toBeGreaterThan(finalReqs[0]!.seq);
+		expect(failedRead!.seq).toBeLessThan(repair.seq);
 		expect(bank.documents.size).toBe(1);
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	it("an append answered and later failed, with no replay, is read before the next window and the document is sent whole", async () => {
+	it("an append answered and later failed, with no replay, is read before the next window, and that window's append carries it", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
 		const headerId = headerIdOf(omp);
@@ -496,20 +712,82 @@ describe("Hindsight append retain", () => {
 		await omp.exit();
 
 		const nextReqs = bank.requests.slice(fromReq);
-		expect(nextReqs.length).toBeGreaterThanOrEqual(1);
-		const replace = nextReqs[0]!;
-		expect(replace.documentId).toBe(docId);
-		expect(replace.updateMode).toBe("replace");
-		expect(replace.async).toBe(true);
-		expect(expectUuid(replace.operationId)).not.toBe(failedOpId);
+		expect(nextReqs).toHaveLength(1);
+		const repair = nextReqs[0]!;
+		expect(repair.documentId).toBe(docId);
+		expect(repair.updateMode).toBe("append");
+		expect(repair.async).toBe(true);
+		expect(expectUuid(repair.operationId)).not.toBe(failedOpId);
+		expect(messageTexts(repair.content)).toEqual([...turn("two"), ...turn("three")]);
 
 		const failedRead = bank.operationReads
 			.slice(fromOps)
 			.find(read => read.operationId === failedOpId && read.status === "failed");
 		expect(failedRead).toBeDefined();
-		expect(failedRead!.seq).toBeLessThan(replace.seq);
+		expect(failedRead!.seq).toBeLessThan(repair.seq);
 		expect(bank.documents.size).toBe(1);
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
+	});
+
+	it("after a failed append and a repair that completed, the next append sends its own window alone", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+
+		const failLater = bank.next("fail-later");
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await arrival(failLater, "the fail-later append of question two");
+		const failedOpId = expectUuid(heldRequest(failLater).operationId);
+		bank.failOperation(failedOpId);
+		omp.userTurn("question three");
+		await omp.endTurn();
+		const repair = bank.requests.at(-1)!;
+		expect(messageTexts(repair.content)).toEqual([...turn("two"), ...turn("three")]);
+
+		const fromReq = bank.requests.length;
+		const fromOps = bank.operationReads.length;
+		omp.userTurn("question four");
+		await omp.endTurn();
+		await omp.exit();
+
+		const next = bank.requests.slice(fromReq);
+		expect(next.map(req => req.updateMode)).toEqual(["append"]);
+		expect(messageTexts(next[0]!.content)).toEqual(turn("four"));
+		expect(bank.operationReads.slice(fromOps).map(read => [read.operationId, read.status])).toEqual([
+			[expectUuid(repair.operationId), "completed"],
+		]);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+	});
+
+	it("an append whose operation failed after writing part of its window is carried whole: its text may repeat, and none is missing", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const docId = bank.requests[0]!.documentId!;
+
+		const failLater = bank.next("fail-later");
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await arrival(failLater, "the fail-later append of question two");
+		bank.failOperation(expectUuid(heldRequest(failLater).operationId), { applied: true });
+
+		const fromReq = bank.requests.length;
+		omp.userTurn("question three");
+		await omp.endTurn();
+		await omp.exit();
+
+		const next = bank.requests.slice(fromReq);
+		expect(next.map(req => req.updateMode)).toEqual(["append"]);
+		expect(messageTexts(next[0]!.content)).toEqual([...turn("two"), ...turn("three")]);
+		expect(messageTexts(bank.documents.get(docId) ?? "")).toEqual([
+			...turn("one"),
+			...turn("two"),
+			...turn("two"),
+			...turn("three"),
+		]);
 	});
 
 	it("an operation still pending at the next retain stays open across a restart and is read again", async () => {
@@ -569,61 +847,130 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
 	});
 
-	it("two repairs with the same text after two failures get different operation ids, and each resend keeps its own", async () => {
+	it("two failed appends in a row are both carried by the next append, each write under its own operation id", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		const headerId = headerIdOf(omp);
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const docId = expectAppendDocumentId(bank.requests[0]?.documentId, headerId);
+
+		const failQ2 = bank.next("fail-later");
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await arrival(failQ2, "the fail-later append of question two");
+		const op2 = expectUuid(heldRequest(failQ2).operationId);
+		bank.failOperation(op2);
+
+		const failRepair = bank.next("fail-later");
+		omp.userTurn("question three");
+		await omp.endTurn();
+		await arrival(failRepair, "the fail-later repair carrying question two");
+		const repair1 = heldRequest(failRepair);
+		expect(repair1.updateMode).toBe("append");
+		expect(messageTexts(repair1.content)).toEqual([...turn("two"), ...turn("three")]);
+		const repair1OpId = expectUuid(repair1.operationId);
+		bank.failOperation(repair1OpId);
+
+		const fromReq = bank.requests.length;
+		omp.userTurn("question four");
+		await omp.endTurn();
+		await omp.exit();
+
+		const next = bank.requests.slice(fromReq);
+		expect(next.map(req => req.updateMode)).toEqual(["append"]);
+		const repair2 = next[0]!;
+		expect(repair2.documentId).toBe(docId);
+		expect(messageTexts(repair2.content)).toEqual([...turn("two"), ...turn("three"), ...turn("four")]);
+		expect(new Set([op2, repair1OpId, expectUuid(repair2.operationId)]).size).toBe(3);
+		expect(bank.requests.some(req => req.updateMode === "replace" && req.seq > bank.requests[0]!.seq)).toBe(false);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+	});
+
+	it("a replace that the bank refuses as too large is followed, in the same run, by an append of what the bank lacks", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const failQ2 = bank.next("fail-later");
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await arrival(failQ2, "the fail-later append of question two");
+		bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
+
+		const fromReq = bank.requests.length;
+		const tooLarge = bank.next("status:413");
+		await omp.enqueue();
+		await arrival(tooLarge, "the replace the bank refuses as too large");
+		omp.userTurn("question three");
+		await omp.endTurn();
+		await omp.exit();
+
+		const next = bank.requests.slice(fromReq);
+		expect(next.map(req => req.updateMode)).toEqual(["replace", "append", "append"]);
+		expect(messageTexts(next[1]!.content)).toEqual(turn("two"));
+		expect(messageTexts(next[2]!.content)).toEqual(turn("three"));
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
+	});
+
+	it("a session the earlier client left with a failed whole replace sends, on its next retain after a resume, only the windows the bank lacks, as one append", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
 		const first = new Process(newSession(dir), bank, appendConfig());
-		const headerId = headerIdOf(first);
 		first.userTurn("question one");
 		await first.endTurn();
-		const docId = expectAppendDocumentId(bank.requests[0]?.documentId, headerId);
-
 		const failQ2 = bank.next("fail-later");
 		first.userTurn("question two");
 		await first.endTurn();
 		await arrival(failQ2, "the fail-later append of question two");
 		bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
-
-		// First repair replace (holds text of q1 + q2): stored as fail-later and held so client stops before its marker.
-		const repair1Hold = bank.next("fail-later", { hold: true });
-		void first.enqueue();
-		await arrival(repair1Hold, "the first repair replace");
-		const repair1 = heldRequest(repair1Hold);
-		expect(repair1.documentId).toBe(docId);
-		expect(repair1.updateMode).toBe("replace");
-		const repair1OpId = expectUuid(repair1.operationId);
+		first.userTurn("question three");
+		const oldReplace = await writeEarlierWholeReplace(first, bank, "three", "fail-later");
+		bank.failOperation(oldReplace.operationId!);
 		const file = sessionFileOf(first.sessionManager);
-		await first.stop();
-		bank.failOperation(repair1OpId);
+		await first.exit();
 
-		// Reopen: resends repair 1 under repair1OpId (replay), reads it failed, then sends repair 2 (same text, new id) held.
+		const fromReq = bank.requests.length;
 		const second = new Process(await reopen(dir, file), bank, appendConfig());
-		const repair1Resend = bank.next("answer");
-		const repair2Hold = bank.next("store-and-hold");
-		second.emitEnd();
-		await arrival(repair1Resend, "the resend of repair 1");
-		expect(heldRequest(repair1Resend).operationId).toBe(repair1OpId);
-		await arrival(repair2Hold, "the second repair replace");
-		const repair2 = heldRequest(repair2Hold);
-		expect(repair2.documentId).toBe(docId);
-		expect(repair2.updateMode).toBe("replace");
-		expect(repair2.content).toBe(repair1.content);
-		const repair2OpId = expectUuid(repair2.operationId);
-		expect(repair2OpId).not.toBe(repair1OpId);
-		await second.stop();
+		second.userTurn("question four");
+		await second.endTurn();
+		await second.exit();
 
-		// Third process: resends repair 2 under repair2OpId.
-		const fromThird = bank.requests.length;
-		const third = new Process(await reopen(dir, file), bank, appendConfig());
-		await third.endTurn();
-		await third.exit();
+		const next = bank.requests.slice(fromReq);
+		expect(next.map(req => req.updateMode)).toEqual(["append"]);
+		expect(messageTexts(next[0]!.content)).toEqual([...turn("two"), ...turn("three"), ...turn("four")]);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+	});
 
-		const repair2Resend = bank.requests[fromThird];
-		expect(repair2Resend?.documentId).toBe(docId);
-		expect(repair2Resend?.operationId).toBe(repair2OpId);
-		expect(repair2Resend?.updateMode).toBe("replace");
-		expect(bank.documents.size).toBe(1);
-		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
+	it("a document the earlier client stored whole with blank lines between its windows gets only a failed window again", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank, appendConfig());
+		first.userTurn("question one");
+		await first.endTurn();
+		first.userTurn("question two");
+		const oldReplace = await writeEarlierWholeReplace(first, bank, "two", "answer");
+		expect(oldReplace.content).toContain("[assistant:end]\n\n[role: user]");
+		const docId = oldReplace.documentId!;
+		const file = sessionFileOf(first.sessionManager);
+		await first.exit();
+
+		const second = new Process(await reopen(dir, file), bank, appendConfig());
+		const failQ3 = bank.next("fail-later");
+		second.userTurn("question three");
+		await second.endTurn();
+		await arrival(failQ3, "the fail-later append of question three");
+		bank.failOperation(expectUuid(heldRequest(failQ3).operationId));
+		const fromReq = bank.requests.length;
+		second.userTurn("question four");
+		await second.endTurn();
+		await second.exit();
+
+		const next = bank.requests.slice(fromReq);
+		expect(next.map(req => req.updateMode)).toEqual(["append"]);
+		expect(messageTexts(next[0]!.content)).toEqual([...turn("three"), ...turn("four")]);
+		expect(bank.documents.get(docId)?.startsWith(oldReplace.content)).toBe(true);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
 	});
 
 	it("a bank that keeps no document text gets each retain as a whole replace", async () => {
@@ -902,7 +1249,7 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("alpha"), ...turn("beta")]);
 	});
 
-	it("a whole-file copy holding an unfinished append finishes it in the parent's document, also when its operation failed, then starts its own document", async () => {
+	it("a whole-file copy holding an unfinished append finishes it in the parent's document, also when its operation failed by an append that carries it, then starts its own document", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
 		const parent = new Process(newSession(dir), bank, appendConfig());
@@ -944,11 +1291,11 @@ describe("Hindsight append retain", () => {
 		expect(failedRead).toBeDefined();
 		expect(failedRead!.seq).toBeGreaterThan(resend.seq);
 
-		const parentRepair = childReqs.find(
-			req => req.documentId === parentDocId && req.updateMode === "replace" && req.seq > failedRead!.seq,
-		);
-		expect(parentRepair).toBeDefined();
+		const parentRepair = childReqs.find(req => req.documentId === parentDocId && req.seq > failedRead!.seq);
+		expect(parentRepair?.updateMode).toBe("append");
+		expect(messageTexts(parentRepair?.content ?? "")).toEqual(turn("two"));
 		expect(expectUuid(parentRepair?.operationId)).not.toBe(failedOpId);
+		expect(childReqs.some(req => req.updateMode === "replace" && req.documentId === parentDocId)).toBe(false);
 
 		const childWrite = childReqs.find(req => req.documentId !== parentDocId);
 		const childDocId = expectAppendDocumentId(childWrite?.documentId, childHeaderId);
@@ -958,6 +1305,596 @@ describe("Hindsight append retain", () => {
 		expect(messageTexts(bank.documents.get(parentDocId) ?? "")).toEqual([...turn("one"), ...turn("two")]);
 		expect(messageTexts(bank.documents.get(childDocId) ?? "")).toEqual(turn("in copy"));
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("in copy")]);
+	});
+
+	it("a copy whose repair of its parent's document meets one failed status read finishes the repair on a later retain, and its own turns do not wait", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const { copyFile, parentDocId, operationId } = await copyWithUnfinishedAppend(dir, bank);
+		bank.failOperation(operationId);
+
+		// The first read finds the append failed; the second, before the repair, gets no answer.
+		let reads = 0;
+		bank.dropRead = id => id === operationId && ++reads === 2;
+		const child = new Process(await reopen(dir, copyFile), bank, appendConfig());
+		child.userTurn("question in copy");
+		await child.endTurn();
+		expect(bank.operationReads.at(-1)?.status).toBe("unanswered");
+		expect(messageTexts(bank.documents.get(parentDocId) ?? "")).toEqual(turn("one"));
+		expect(bank.documentTexts()).toContainEqual(turn("in copy"));
+
+		child.userTurn("question next in copy");
+		await child.endTurn();
+		expect(messageTexts(bank.documents.get(parentDocId) ?? "")).toEqual([...turn("one"), ...turn("two")]);
+
+		const fromReq = bank.requests.length;
+		await child.enqueue();
+		await child.exit();
+		expect(bank.requests.slice(fromReq).filter(request => request.documentId === parentDocId)).toEqual([]);
+		expect(bank.documents.size).toBe(2);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("in copy"), ...turn("next in copy")]);
+	});
+
+	it("while no status read of the parent's append is answered, a copy sends each of its own turns at that turn's end, and after a restart it repairs the parent's document", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const { copyFile, parentDocId, operationId } = await copyWithUnfinishedAppend(dir, bank);
+		bank.failOperation(operationId);
+
+		bank.dropRead = id => id === operationId;
+		const child = new Process(await reopen(dir, copyFile), bank, appendConfig());
+		const own: string[] = [];
+		for (const n of ["A", "B", "C"]) {
+			const fromRead = bank.operationReads.length;
+			child.userTurn(`question ${n}`);
+			own.push(...turn(n));
+			await child.endTurn();
+			expect(bank.documentTexts()).toEqual([turn("one"), own]);
+			// An unanswered read costs one request timeout: the copy's own window goes before it.
+			const unanswered = bank.operationReads.slice(fromRead).filter(read => read.status === "unanswered");
+			expect(unanswered).toHaveLength(1);
+			expect(bank.requests.at(-1)!.seq).toBeLessThan(unanswered[0]!.seq);
+		}
+		await child.exit();
+
+		bank.dropRead = undefined;
+		const resumed = new Process(await reopen(dir, copyFile), bank, appendConfig());
+		resumed.userTurn("question D");
+		await resumed.endTurn();
+		await resumed.exit();
+
+		const repair = bank.requests.findLast(request => request.documentId === parentDocId)!;
+		expect(repair.updateMode).toBe("append");
+		expect(messageTexts(repair.content)).toEqual(turn("two"));
+		expect(bank.documentTexts()).toEqual([
+			[...turn("one"), ...turn("two")],
+			[...own, ...turn("D")],
+		]);
+	});
+
+	it("a copy follows its parent's append until its operation is final: one that fails later is repaired, one that completes is not sent again nor read again", async () => {
+		for (const end of ["fails", "completes"] as const) {
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const { copyFile, parentDocId, operationId } = await copyWithUnfinishedAppend(dir, bank);
+
+			const child = new Process(await reopen(dir, copyFile), bank, appendConfig());
+			child.userTurn("question A");
+			await child.endTurn();
+			expect(bank.documentTexts()).toEqual([turn("one"), turn("A")]);
+
+			if (end === "fails") bank.failOperation(operationId);
+			else bank.runOperation(operationId);
+			const fromReq = bank.requests.length;
+			child.userTurn("question B");
+			await child.endTurn();
+			const toParent = bank.requests.slice(fromReq).filter(request => request.documentId === parentDocId);
+			expect(toParent.map(request => messageTexts(request.content))).toEqual(end === "fails" ? [turn("two")] : []);
+
+			const fromRead = bank.operationReads.length;
+			child.userTurn("question C");
+			await child.endTurn();
+			await child.exit();
+			expect(bank.operationReads.slice(fromRead).some(read => read.operationId === operationId)).toBe(false);
+			expect(bank.documentTexts()).toEqual([
+				[...turn("one"), ...turn("two")],
+				[...turn("A"), ...turn("B"), ...turn("C")],
+			]);
+		}
+	});
+
+	it("a copy that changed to last-turn retains still finishes the repair of its parent's append document", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const { copyFile, parentDocId, operationId } = await copyWithUnfinishedAppend(dir, bank);
+		bank.failOperation(operationId);
+
+		let reads = 0;
+		bank.dropRead = id => id === operationId && ++reads === 2;
+		const child = new Process(await reopen(dir, copyFile), bank);
+		child.userTurn("question A");
+		await child.endTurn();
+		expect(messageTexts(bank.documents.get(parentDocId) ?? "")).toEqual(turn("one"));
+		child.userTurn("question B");
+		await child.endTurn();
+		await child.exit();
+
+		expect(messageTexts(bank.documents.get(parentDocId) ?? "")).toEqual([...turn("one"), ...turn("two")]);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("A"), ...turn("B")]);
+	});
+
+	for (const [mode, config] of [
+		["append", appendConfig()],
+		["last-turn", {}],
+	] as const) {
+		it(`in ${mode} mode, a copy of a copy sends its own window before it reads its ancestors' writes, stops at the first read without an answer, and still repairs each ancestor's document`, async () => {
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const { copyFile, parentDocId, operationId: parentOp } = await copyWithUnfinishedAppend(dir, bank);
+			bank.failOperation(parentOp);
+
+			// The first copy leaves its parent's repair pending, and its own first write unanswered.
+			bank.dropRead = () => true;
+			const middle = new Process(await reopen(dir, copyFile), bank, appendConfig());
+			bank.next("answer");
+			const held = bank.next("fail-later", { hold: true });
+			middle.userTurn("question in copy");
+			middle.emitEnd();
+			await arrival(held, "the first copy's own write");
+			const middleDocId = heldRequest(held).documentId!;
+			const middleOp = expectUuid(heldRequest(held).operationId);
+			bank.failOperation(middleOp);
+			const forked = await middle.sessionManager.fork();
+			if (!forked) throw new Error("fork made no file");
+			await middle.stop();
+
+			bank.dropRead = id => id === parentOp || id === middleOp;
+			const last = new Process(await reopen(dir, forked.newSessionFile), bank, config);
+			for (const n of ["A", "B"]) {
+				const fromReq = bank.requests.length;
+				const fromRead = bank.operationReads.length;
+				last.userTurn(`question ${n}`);
+				await last.endTurn();
+				const own = bank.requests
+					.slice(fromReq)
+					.find(request => messageTexts(request.content)[0] === `question ${n}`);
+				const unanswered = bank.operationReads.slice(fromRead).filter(read => read.status === "unanswered");
+				expect(unanswered).toHaveLength(1);
+				expect(own!.seq).toBeLessThan(unanswered[0]!.seq);
+			}
+
+			// A read that never gets an answer keeps the other ancestor waiting for one retain at most.
+			bank.dropRead = id => id === middleOp;
+			for (const n of ["C", "D"]) {
+				last.userTurn(`question ${n}`);
+				await last.endTurn();
+			}
+			expect(messageTexts(bank.documents.get(parentDocId) ?? "")).toEqual([...turn("one"), ...turn("two")]);
+			expect(bank.documents.has(middleDocId)).toBe(false);
+
+			bank.dropRead = undefined;
+			last.userTurn("question E");
+			await last.endTurn();
+			await last.exit();
+			expect(messageTexts(bank.documents.get(middleDocId) ?? "")).toEqual(turn("in copy"));
+			expectEachOnce(
+				bank,
+				["one", "two", "in copy", "A", "B", "C", "D", "E"].flatMap(n => turn(n)),
+			);
+		});
+	}
+
+	it("on a bank that keeps no document text, a copy never replaces its parent's document: the parent's newer turns stay, and the parent's own next retain repairs a lost write", async () => {
+		for (const parentGoesOn of [
+			"before the copy opens",
+			"before its repair is due",
+			"after its repair ended",
+		] as const) {
+			const dir = tempDir();
+			const bank = new FakeBank();
+			bank.storeDocumentText = false;
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			warn.mockClear();
+			const { copyFile, parentFile, parentDocId, operationId } = await copyWithUnfinishedAppend(dir, bank);
+			bank.failOperation(operationId);
+			const parentTurnThree = async () => {
+				const parent = new Process(await reopen(dir, parentFile), bank, appendConfig());
+				parent.userTurn("question three");
+				await parent.endTurn();
+				await parent.exit();
+				expect(messageTexts(bank.documents.get(parentDocId) ?? "")).toEqual(
+					["one", "two", "three"].flatMap(n => turn(n)),
+				);
+			};
+			if (parentGoesOn === "before the copy opens") await parentTurnThree();
+
+			// The copy finishes the parent's unanswered write under its own id, then no read of it is answered.
+			bank.dropRead = id => id === operationId;
+			const child = new Process(await reopen(dir, copyFile), bank, appendConfig());
+			let fromReq = bank.requests.length;
+			child.userTurn("question A");
+			await child.endTurn();
+			expect(
+				bank.requests.slice(fromReq).flatMap(req => (req.documentId === parentDocId ? [req.operationId] : [])),
+			).toEqual([operationId]);
+			bank.dropRead = undefined;
+			if (parentGoesOn === "before its repair is due") await parentTurnThree();
+
+			const parentText = bank.documents.get(parentDocId)!;
+			fromReq = bank.requests.length;
+			child.userTurn("question B");
+			await child.endTurn();
+			const fromRead = bank.operationReads.length;
+			child.userTurn("question C");
+			await child.endTurn();
+			await child.enqueue();
+			await child.exit();
+			expect(bank.requests.slice(fromReq).filter(request => request.documentId === parentDocId)).toEqual([]);
+			expect(bank.documents.get(parentDocId)).toBe(parentText);
+			expect(bank.operationReads.slice(fromRead).some(read => read.operationId === operationId)).toBe(false);
+			expect(warn.mock.calls.filter(([, context]) => context?.documentId === parentDocId)).toHaveLength(1);
+			if (parentGoesOn === "after its repair ended") await parentTurnThree();
+		}
+	});
+
+	it("on a bank that keeps no document text, a session that changed to last-turn retains repairs its own append document whole", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		bank.storeDocumentText = false;
+		const first = new Process(newSession(dir), bank, appendConfig());
+		first.userTurn("question one");
+		await first.endTurn();
+		const { request: held, file } = await holdAndStop(first, "question two", "fail-later", { hold: true });
+		bank.failOperation(expectUuid(held.operationId));
+
+		const second = new Process(await reopen(dir, file), bank);
+		second.userTurn("question three");
+		await second.endTurn();
+		await second.exit();
+		expect(messageTexts(bank.documents.get(held.documentId!) ?? "")).toEqual([...turn("one"), ...turn("two")]);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
+	});
+
+	for (const keepsText of [true, false]) {
+		it(`on a bank that keeps ${keepsText ? "" : "no "}document text, a copy never sends the whole replace of its parent's document that the earlier client left unanswered: the parent's newer turns stay`, async () => {
+			for (const applied of [false, true]) {
+				const dir = tempDir();
+				const bank = new FakeBank();
+				bank.storeDocumentText = keepsText;
+				const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+				warn.mockClear();
+				const { copyFile, parentFile, parentDocId, operationId } = await copyWithUnfinishedAppend(dir, bank);
+				bank.failOperation(operationId);
+				const earlier = new Process(await reopen(dir, copyFile), bank, appendConfig());
+				earlier.userTurn("question A");
+				const replaceId = await leaveEarlierCopyRepair(earlier, bank, applied);
+				await earlier.exit();
+
+				const parent = new Process(await reopen(dir, parentFile), bank, appendConfig());
+				parent.userTurn("question three");
+				await parent.endTurn();
+				await parent.exit();
+				const parentTexts = messageTexts(bank.documents.get(parentDocId)!);
+				expect(new Set(parentTexts)).toEqual(new Set(["one", "two", "three"].flatMap(n => turn(n))));
+
+				const fromReq = bank.requests.length;
+				const copy = new Process(await reopen(dir, copyFile), bank, appendConfig());
+				for (const n of ["B", "C"]) {
+					copy.userTurn(`question ${n}`);
+					await copy.endTurn();
+				}
+				const fromRead = bank.operationReads.length;
+				copy.userTurn("question D");
+				await copy.endTurn();
+				await copy.exit();
+
+				// What the bank has not applied goes as an append where that is possible, and stays the parent's where not.
+				const repaired = keepsText && !applied ? [turn("two")] : [];
+				const toParent = bank.requests.slice(fromReq).filter(request => request.documentId === parentDocId);
+				expect(toParent.map(request => [request.updateMode, messageTexts(request.content)])).toEqual(
+					repaired.map(texts => ["append", texts]),
+				);
+				expect(messageTexts(bank.documents.get(parentDocId)!)).toEqual([...parentTexts, ...repaired.flat()]);
+				const own = [...bank.documents].flatMap(([id, text]) => (id === parentDocId ? [] : [messageTexts(text)]));
+				expect(own).toEqual([["A", "B", "C", "D"].flatMap(n => turn(n))]);
+
+				// The operation's status settles it: nothing is owed after that, and only a dropped repair is logged.
+				expect(bank.operationReads.some(read => read.operationId === replaceId)).toBe(true);
+				expect(bank.operationReads.slice(fromRead).some(read => read.operationId === replaceId)).toBe(false);
+				const logged = warn.mock.calls.filter(([, context]) => context?.documentId === parentDocId);
+				expect(logged).toHaveLength(!keepsText && !applied ? 1 : 0);
+			}
+		});
+	}
+
+	it("a copy sends its parent's unanswered `/memory enqueue` again under the parent's operation id where the record shows whose it is, and never sends it where it does not", async () => {
+		Bun.env.OMP_HINDSIGHT_TEST_ISSUE = "ACME-1";
+		for (const entityKeys of [["issue"], []]) {
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const config = appendConfig({
+				"hindsight.retainMetadata": { issue: "env:OMP_HINDSIGHT_TEST_ISSUE" },
+				"hindsight.retainEntityKeys": entityKeys,
+			});
+			const parent = new Process(newSession(dir), bank, config);
+			parent.userTurn("question one");
+			await parent.endTurn();
+			const held = bank.next("drop-and-hold");
+			void parent.enqueue();
+			await arrival(held, "the parent's /memory enqueue");
+			const { documentId, operationId } = heldRequest(held);
+			const forked = await parent.sessionManager.fork();
+			if (!forked) throw new Error("fork made no file");
+			await parent.stop();
+
+			const fromReq = bank.requests.length;
+			const copy = new Process(await reopen(dir, forked.newSessionFile), bank, config);
+			for (const n of ["A", "B"]) {
+				copy.userTurn(`question ${n}`);
+				await copy.endTurn();
+			}
+			await copy.exit();
+			const toParent = bank.requests.slice(fromReq).filter(request => request.documentId === documentId);
+			expect(toParent.map(request => request.operationId)).toEqual(entityKeys.length > 0 ? [operationId] : []);
+			expectEachOnce(bank, [...turn("one"), ...turn("A"), ...turn("B")]);
+		}
+	});
+
+	it("a session the earlier client left after a whole replace the bank refused as too large gets every window the bank lacks, and no other", async () => {
+		for (const wentOn of [[], ["four", "five"]]) {
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const first = new Process(newSession(dir), bank, appendConfig());
+			first.userTurn("question one");
+			await first.endTurn();
+			const failQ2 = bank.next("fail-later");
+			first.userTurn("question two");
+			await first.endTurn();
+			await arrival(failQ2, "the fail-later append of question two");
+			bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
+			first.userTurn("question three");
+			await writeEarlierWholeReplace(first, bank, "three", "refused");
+			for (const n of wentOn) {
+				first.userTurn(`question ${n}`);
+				await writeEarlierAppend(first, bank, n);
+			}
+			const file = sessionFileOf(first.sessionManager);
+			await first.exit();
+
+			const fromReq = bank.requests.length;
+			const second = new Process(await reopen(dir, file), bank, appendConfig());
+			for (const n of ["six", "seven"]) {
+				second.userTurn(`question ${n}`);
+				await second.endTurn();
+			}
+			await second.exit();
+
+			const next = bank.requests.slice(fromReq);
+			expect(next.map(req => [req.updateMode, messageTexts(req.content)])).toEqual([
+				["append", ["two", "three", "six"].flatMap(n => turn(n))],
+				["append", turn("seven")],
+			]);
+			expectEachOnce(
+				bank,
+				["one", "two", "three", ...wentOn, "six", "seven"].flatMap(n => turn(n)),
+			);
+		}
+	});
+
+	for (const status of [422, 413] as const) {
+		it(`a ${status} on an append that carries an earlier window passes over the new window alone: the carried one goes in an append of its own`, async () => {
+			const bank = new FakeBank();
+			const omp = new Process(newSession(tempDir()), bank, appendConfig());
+			omp.userTurn("question one");
+			await omp.endTurn();
+			const failQ2 = bank.next("fail-later");
+			omp.userTurn("question two");
+			await omp.endTurn();
+			await arrival(failQ2, "the fail-later append of question two");
+			bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
+
+			const fromReq = bank.requests.length;
+			bank.next(`status:${status}`);
+			for (const n of ["three", "four"]) {
+				omp.userTurn(`question ${n}`);
+				await omp.endTurn();
+			}
+			await omp.exit();
+
+			expect(bank.requests.slice(fromReq).map(req => messageTexts(req.content))).toEqual([
+				[...turn("two"), ...turn("three")],
+				turn("two"),
+				turn("four"),
+			]);
+			expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("four")]);
+		});
+	}
+
+	it("a bank that also refuses the carried windows alone gets them no more, and later turns still reach it", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const failQ2 = bank.next("fail-later");
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await arrival(failQ2, "the fail-later append of question two");
+		bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
+
+		const fromReq = bank.requests.length;
+		bank.next("status:422");
+		bank.next("status:422");
+		for (const n of ["three", "four", "five"]) {
+			omp.userTurn(`question ${n}`);
+			await omp.endTurn();
+		}
+		await omp.exit();
+
+		expect(bank.requests.slice(fromReq).map(req => messageTexts(req.content))).toEqual([
+			[...turn("two"), ...turn("three")],
+			turn("two"),
+			turn("four"),
+			turn("five"),
+		]);
+		expectEachOnce(bank, [...turn("one"), ...turn("four"), ...turn("five")]);
+	});
+
+	it("a 422 on the replace of /memory enqueue leaves the window the bank lacks owed: it goes as an append", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const failQ2 = bank.next("fail-later");
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await arrival(failQ2, "the fail-later append of question two");
+		bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
+
+		const fromReq = bank.requests.length;
+		bank.next("status:422");
+		await omp.enqueue();
+		omp.userTurn("question three");
+		await omp.endTurn();
+		await omp.exit();
+
+		expect(bank.requests.slice(fromReq).map(req => [req.updateMode, messageTexts(req.content)])).toEqual([
+			["replace", [...turn("one"), ...turn("two")]],
+			["append", turn("two")],
+			["append", turn("three")],
+		]);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
+	});
+
+	it("operations the bank has forgotten are not sent again: a repair reaches back no further than the newest plain append", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		for (const n of ["one", "two", "three"]) {
+			omp.userTurn(`question ${n}`);
+			await omp.endTurn();
+		}
+		const failQ4 = bank.next("fail-later");
+		omp.userTurn("question four");
+		await omp.endTurn();
+		await arrival(failQ4, "the fail-later append of question four");
+		for (const request of bank.requests.slice(0, 3)) bank.forgetOperation(expectUuid(request.operationId));
+		bank.failOperation(expectUuid(heldRequest(failQ4).operationId));
+
+		const fromReq = bank.requests.length;
+		omp.userTurn("question five");
+		await omp.endTurn();
+		await omp.exit();
+
+		expect(bank.requests.slice(fromReq).map(req => messageTexts(req.content))).toEqual([
+			[...turn("four"), ...turn("five")],
+		]);
+		expectEachOnce(
+			bank,
+			["one", "two", "three", "four", "five"].flatMap(n => turn(n)),
+		);
+	});
+
+	it("a repair reaches back no further than the newest write the bank completed", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const failQ2 = bank.next("fail-later");
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await arrival(failQ2, "the fail-later append of question two");
+		bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
+		omp.userTurn("question three");
+		await omp.endTurn();
+		const failReplace = bank.next("fail-later");
+		omp.userTurn("question four");
+		await omp.enqueue();
+		await arrival(failReplace, "the fail-later replace of /memory enqueue");
+		bank.failOperation(expectUuid(heldRequest(failReplace).operationId));
+
+		const fromReq = bank.requests.length;
+		omp.userTurn("question five");
+		await omp.endTurn();
+		await omp.exit();
+
+		expect(bank.requests.slice(fromReq).map(req => messageTexts(req.content))).toEqual([
+			[...turn("four"), ...turn("five")],
+		]);
+		expectEachOnce(
+			bank,
+			["one", "two", "three", "four", "five"].flatMap(n => turn(n)),
+		);
+	});
+
+	it("a replace of what the bank already holds leaves the stored text byte for byte as the appends made it", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		for (const n of ["one", "two", "three"]) {
+			omp.userTurn(`question ${n}`);
+			await omp.endTurn();
+		}
+		const [documentId] = bank.documents.keys();
+		const appended = bank.documents.get(documentId!);
+		await omp.enqueue();
+		await omp.exit();
+
+		expect(bank.requests.at(-1)!.updateMode).toBe("replace");
+		expect(bank.documents.get(documentId!)).toBe(appended!);
+	});
+
+	it("after a partial resume, a window the bank refused before the compaction cut is not carried again", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank, appendConfig());
+		pad(first, 1100 * KiB);
+		first.userTurn("question one");
+		await first.endTurn();
+		const failQ2 = bank.next("fail-later");
+		first.userTurn("question two");
+		await first.endTurn();
+		await arrival(failQ2, "the fail-later append of question two");
+		bank.failOperation(expectUuid(heldRequest(failQ2).operationId));
+		// The append of three, carrying two, is refused; two then goes alone, and that append fails too.
+		bank.next("status:422");
+		const failAlone = bank.next("fail-later");
+		first.userTurn("question three");
+		await first.endTurn();
+		await arrival(failAlone, "the append of question two alone");
+		bank.failOperation(expectUuid(heldRequest(failAlone).operationId));
+		// The next window moves the position past the refused one, and its append fails as well.
+		const failQ4 = bank.next("fail-later");
+		first.userTurn("question four");
+		await first.endTurn();
+		await arrival(failQ4, "the fail-later append of question four");
+		bank.failOperation(expectUuid(heldRequest(failQ4).operationId));
+		// A fifth window, whose append fails too, moves the position and its overlap turns past the refused claim,
+		// and turns that no retain sends push the claim behind the turns the bound keeps whole.
+		const failQ5 = bank.next("fail-later");
+		first.userTurn("question five");
+		await first.endTurn();
+		await arrival(failQ5, "the fail-later append of question five");
+		bank.failOperation(expectUuid(heldRequest(failQ5).operationId));
+		const unsent = Array.from({ length: 8 }, (_, index) => `unsent ${index}`);
+		for (const text of unsent) first.userTurn(text);
+		const kept = first.sessionManager.appendMessage({ role: "user", content: "kept", timestamp: Date.now() });
+		first.reply("reply to kept");
+		first.sessionManager.appendCompaction("summary", undefined, kept, 1000);
+		const file = sessionFileOf(first.sessionManager);
+		await first.exit();
+
+		const before = { ...SessionManager.transcriptLoads };
+		const manager = await reopen(dir, file);
+		expect(pathSince(before)).toBe("partial");
+		const second = new Process(manager, bank, appendConfig());
+		const fromReq = bank.requests.length;
+		await second.endTurn();
+		await second.exit();
+
+		const rest = [...unsent.flatMap(text => [text, `reply to ${text}`]), "kept", "reply to kept"];
+		expect(bank.requests.slice(fromReq).map(req => messageTexts(req.content))).toEqual([
+			[...turn("two"), ...turn("four"), ...turn("five"), ...rest],
+		]);
+		expect(manager.isHistoryLoaded()).toBe(false);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("four"), ...turn("five"), ...rest]);
 	});
 
 	it("a session with an unfinished last-turn record finishes it under its own id before its append document starts", async () => {

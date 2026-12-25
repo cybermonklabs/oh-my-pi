@@ -214,12 +214,12 @@ export interface BankRecallRequest {
 /** State of a tracked async operation in {@link FakeBank}. */
 export type BankOperationState = "pending" | "processing" | "completed" | "failed" | "cancelled";
 
-/** One logged `getOperation` call. */
+/** One logged `getOperation` call; `unanswered` for one that {@link FakeBank.dropRead} dropped. */
 export interface BankOperationRead {
 	seq: number;
 	bankId: string;
 	operationId: string;
-	status: BankOperationState | "not_found";
+	status: BankOperationState | "not_found" | "unanswered";
 }
 
 /** One logged `getBankConfig` call. */
@@ -352,6 +352,8 @@ export class FakeBank extends HindsightApi {
 	onRequest: ((request: BankRequest) => void | Promise<void>) | undefined;
 	/** When set, any retain call for which this returns an HTTP status throws {@link HindsightError} with it. */
 	refuseStatus: ((request: BankRequest) => number | undefined) | undefined;
+	/** When set, a `getOperation` call for which this returns true throws, as one whose answer is lost on the way does. */
+	dropRead: ((operationId: string) => boolean) | undefined;
 	failing = false;
 	blocking = false;
 	inFlight = 0;
@@ -585,10 +587,17 @@ export class FakeBank extends HindsightApi {
 		return hold;
 	}
 
-	/** Marks a stored operation `failed` without applying its text to the document. */
-	failOperation(operationId: string): void {
+	/**
+	 * Marks a stored operation `failed`. `applied`: it wrote its text to the document first, as a
+	 * Hindsight retain that failed after one of its sub-batches committed.
+	 */
+	failOperation(operationId: string, options?: { applied?: boolean }): void {
 		const op = this.#operations.get(operationId);
 		if (!op) throw new Error(`FakeBank has no operation ${operationId}`);
+		if (options?.applied && !op.applied) {
+			this.#keep(op.request);
+			op.applied = true;
+		}
 		op.status = "failed";
 	}
 
@@ -601,6 +610,11 @@ export class FakeBank extends HindsightApi {
 			op.applied = true;
 		}
 		op.status = "completed";
+	}
+
+	/** Drops the record of an operation, as a bank that prunes old operations does: a read answers `not_found`. */
+	forgetOperation(operationId: string): void {
+		if (!this.#operations.delete(operationId)) throw new Error(`FakeBank has no operation ${operationId}`);
 	}
 
 	/** Whether the bank has recorded an async operation with `operationId`. */
@@ -619,6 +633,10 @@ export class FakeBank extends HindsightApi {
 
 	async #getOperation(bankId: string, operationId: string): Promise<Record<string, unknown>> {
 		const op = this.#operations.get(operationId);
+		if (this.dropRead?.(operationId)) {
+			this.operationReads.push({ seq: ++this.#seq, bankId, operationId, status: "unanswered" });
+			throw new Error("operation status read timed out");
+		}
 		if (!op || op.bankId !== bankId) {
 			this.operationReads.push({ seq: ++this.#seq, bankId, operationId, status: "not_found" });
 			return { ...operationNotFoundFixture.response, operation_id: operationId, id: operationId };

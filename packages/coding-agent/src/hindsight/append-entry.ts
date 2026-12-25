@@ -7,14 +7,16 @@
  * and operation ids, whether the write replaces the document, and the metadata and entities it is
  * sent with. Once the bank answers, a marker (`hindsight_append`) names the window's last entry,
  * which is the scope's position (shared with `last-turn` markers, `retain-entry.ts`), the
- * document's last operation, the operations that no read has shown final yet, whether the next
- * write must send the document whole, and whether the bank refused the write (storing the
- * window's first entry when it did). A claim with no marker of its scope after it is unfinished:
- * the next retain sends it again, the same request, under its own operation id.
+ * document's last operation, the operations that no read has shown final yet, whether the bank
+ * may lack an earlier write, and whether the bank refused the write (storing the window's first
+ * entry when it did). A claim with no marker of its scope after it is unfinished: the next retain
+ * sends it again, the same request, under its own operation id.
  *
- * A replace is built from the claims, never from the entries: the joined parts of every earlier
- * claim of the document that the bank did not refuse, followed by its own. Every field that a
- * reader matches on or makes an id from is a number, a boolean or a list of UTF-16 code units.
+ * A write's text is built from the claims, never from the entries. A replace sends the joined
+ * parts of every earlier claim of the document that is not passed over ({@link documentLedger}),
+ * followed by its own. An append sends its own parts, after those of each earlier claim it
+ * carries: the claims whose operations the bank did not complete. Every field that a reader
+ * matches on or makes an id from is a number, a boolean or a list of UTF-16 code units.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionEntry } from "../session/session-entries";
@@ -30,8 +32,8 @@ export const HINDSIGHT_APPEND_PENDING_ENTRY_TYPE = "hindsight_append_pending";
 /** Namespace of the append mode's operation ids (UUID v5). */
 const OPERATION_ID_NAMESPACE = "3d6a8f52-1c4e-4b7a-9e2d-5f0c8b1a7e64";
 
-/** Separates the claims' texts in a replace, as a transcript separates its messages. */
-const CLAIM_SEPARATOR = "\n\n";
+/** Separates the claims' texts in a write, as Hindsight joins an append to the stored text. */
+const CLAIM_SEPARATOR = "\n";
 
 /** A claim: one write of an append document, recorded before it is sent. */
 export interface HindsightAppendPendingEntryData {
@@ -52,6 +54,8 @@ export interface HindsightAppendPendingEntryData {
 	entities: RetainEntity[];
 	/** UTF-16 code units of the window's first entry id; omitted when the write adds no window and on older records. */
 	firstEntryCodes?: number[];
+	/** Operation ids of the earlier claims whose parts this append sends again, in file order. */
+	carryCodes?: number[][];
 }
 
 /** A marker: the document's state after a write, and the scope's position. */
@@ -63,12 +67,23 @@ export interface HindsightAppendEntryData {
 	lastOperationCodes: number[];
 	/** Operation ids that no read has shown final yet. */
 	openOperationCodes: number[][];
-	/** The client cannot know what the document holds: its next write sends it whole. */
+	/** The bank may lack an earlier write: the next write sends again what it did not complete. */
 	replaceNext: boolean;
 	/** The bank refused the write of the claim that `lastOperationCodes` names. */
 	refused: boolean;
+	/**
+	 * On a `refused` marker: the refusal passes the claim's own window over. An earlier client's
+	 * markers lack it, and its refused replace passed nothing over ({@link documentLedger}).
+	 */
+	passedOver?: true;
 	/** UTF-16 code units of the refused window's first entry id; omitted on accepted markers and older records. */
 	firstEntryCodes?: number[];
+	/**
+	 * The retain that wrote this marker does not write the document itself (a whole-file copy, its
+	 * parent's), and the bank has not completed the document's writes: each retain tries the repair
+	 * again until a later marker of the document says otherwise by leaving this out.
+	 */
+	repairPending?: true;
 }
 
 function isMetadata(value: unknown): value is Record<string, string> {
@@ -114,7 +129,8 @@ export function isHindsightAppendPendingEntryData(data: unknown): data is Hindsi
 		isMetadata(data.metadata) &&
 		"entities" in data &&
 		isEntities(data.entities) &&
-		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes))
+		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes)) &&
+		(!("carryCodes" in data) || (Array.isArray(data.carryCodes) && data.carryCodes.every(isCodes)))
 	);
 }
 
@@ -139,7 +155,9 @@ export function isHindsightAppendEntryData(data: unknown): data is HindsightAppe
 		typeof data.replaceNext === "boolean" &&
 		"refused" in data &&
 		typeof data.refused === "boolean" &&
-		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes))
+		(!("passedOver" in data) || data.passedOver === true) &&
+		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes)) &&
+		(!("repairPending" in data) || data.repairPending === true)
 	);
 }
 
@@ -203,28 +221,34 @@ export function persistAppendMarker(
 export interface AppendDocumentState {
 	/** Operation ids that no read has shown final yet, from the document's newest marker. */
 	openOperationIds: string[];
-	/** The next write sends the document whole. */
+	/** The bank may lack an earlier write of the document. */
 	replaceNext: boolean;
 	/** The last operation id sent for the document, refused and failed ones included; "" before the first. */
 	lastOperationId: string;
 	/** A claim of the document that the bank did not refuse exists, so a later write may append. */
 	written: boolean;
+	/** The document's newest marker says that this file still has its repair to do. */
+	repairPending: boolean;
 }
 
-/** The operation ids of `documentId` whose writes a marker of `scope` says the bank refused. */
-function refusedOperations(entries: readonly SessionEntry[], scope: string, documentId: string): Set<string> {
-	const refused = new Set<string>();
+/** The `refused` marker of `scope` for each write of `documentId` that the bank refused, by operation id. */
+function refusalMarkers(
+	entries: readonly SessionEntry[],
+	scope: string,
+	documentId: string,
+): Map<string, HindsightAppendEntryData> {
+	const refusals = new Map<string, HindsightAppendEntryData>();
 	for (const entry of entries) {
 		const marker = appendMarkerOf(entry, scope);
 		if (marker?.refused && codesMatch(marker.documentCodes, documentId)) {
-			refused.add(fromCodes(marker.lastOperationCodes));
+			refusals.set(fromCodes(marker.lastOperationCodes), marker);
 		}
 	}
-	return refused;
+	return refusals;
 }
 
 /** The claims of `documentId` before index `before`, in file order. */
-function documentClaims(
+export function documentClaims(
 	entries: readonly SessionEntry[],
 	scope: string,
 	documentId: string,
@@ -238,17 +262,66 @@ function documentClaims(
 	return claims;
 }
 
-/** The claims of `documentId` before index `before` that the bank did not refuse, in file order. */
-function keptClaims(
+/** A claim as a repair reads it: what the outcome of its operation says about the document. */
+export interface AppendRepairClaim {
+	operationId: string;
+	replace: boolean;
+	/** Neither a replace nor a carry: claimed only once every write before it was known stored or passed over. */
+	plain: boolean;
+	/** The earlier claims whose text this write holds, stored or lost with it. */
+	holds: string[];
+	/** An earlier client's refused replace that no write has held since. */
+	owed: boolean;
+}
+
+/**
+ * The claims of `documentId` before index `before`: `kept`, those whose text the document is to
+ * hold, and `repair`, the same claims as a repair reads them.
+ *
+ * A refused write's claim is passed over, but for one: an earlier client's replace, which that
+ * client passed over too (its marker has no `passedOver`). The bank refused the whole document
+ * there, not the claim's window, so the window stays owed until a write holds it. It is given up
+ * when the bank refuses a write that held it and held nothing that could go without it.
+ */
+function documentLedger(
 	entries: readonly SessionEntry[],
 	scope: string,
 	documentId: string,
 	before: number,
-): HindsightAppendPendingEntryData[] {
-	const refused = refusedOperations(entries, scope, documentId);
-	return documentClaims(entries, scope, documentId, before).filter(
-		claim => !refused.has(fromCodes(claim.operationCodes)),
-	);
+): { kept: HindsightAppendPendingEntryData[]; repair: AppendRepairClaim[] } {
+	const refusals = refusalMarkers(entries, scope, documentId);
+	const claims = documentClaims(entries, scope, documentId, before);
+	const passedOver = new Set<string>();
+	const earlierRefused: string[] = [];
+	const unheld = new Set<string>();
+	const repair: AppendRepairClaim[] = [];
+	for (const claim of claims) {
+		const operationId = fromCodes(claim.operationCodes);
+		const refusal = refusals.get(operationId);
+		const holds = claim.replace
+			? earlierRefused.filter(id => !passedOver.has(id))
+			: (claim.carryCodes?.map(fromCodes) ?? []);
+		if (refusal && (refusal.passedOver || !claim.replace)) {
+			passedOver.add(operationId);
+			if (refusal.passedOver && !refusal.replaceNext) {
+				for (const held of holds) if (unheld.delete(held)) passedOver.add(held);
+			}
+			continue;
+		}
+		if (refusal) {
+			earlierRefused.push(operationId);
+			unheld.add(operationId);
+		} else {
+			for (const held of holds) unheld.delete(held);
+		}
+		const plain = !claim.replace && claim.carryCodes === undefined;
+		repair.push({ operationId, replace: claim.replace, plain, holds, owed: false });
+	}
+	for (const claim of repair) claim.owed = unheld.has(claim.operationId);
+	return {
+		kept: claims.filter(claim => !passedOver.has(fromCodes(claim.operationCodes))),
+		repair: repair.filter(claim => !passedOver.has(claim.operationId)),
+	};
 }
 
 /** The state of `documentId`: its newest marker of `scope`, and the claims the file holds. */
@@ -262,15 +335,30 @@ export function findAppendState(
 		const candidate = appendMarkerOf(entries[index], scope);
 		if (candidate && codesMatch(candidate.documentCodes, documentId)) marker = candidate;
 	}
-	const claims = documentClaims(entries, scope, documentId, entries.length);
-	const refused = refusedOperations(entries, scope, documentId);
-	const last = claims.at(-1);
+	const { kept, repair } = documentLedger(entries, scope, documentId, entries.length);
+	const last = documentClaims(entries, scope, documentId, entries.length).at(-1);
 	return {
 		openOperationIds: marker ? marker.openOperationCodes.map(fromCodes) : [],
-		replaceNext: marker?.replaceNext ?? false,
+		replaceNext: (marker?.replaceNext ?? false) || repair.some(claim => claim.owed),
 		lastOperationId: last ? fromCodes(last.operationCodes) : "",
-		written: claims.some(claim => !refused.has(fromCodes(claim.operationCodes))),
+		written: kept.length > 0,
+		repairPending: marker?.repairPending ?? false,
 	};
+}
+
+/** The documents whose newest marker of `scope` says that this file still has their repair to do. */
+export function pendingRepairDocuments(entries: readonly SessionEntry[], scope: string): string[] {
+	const seen = new Set<string>();
+	const pending: string[] = [];
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const marker = appendMarkerOf(entries[index], scope);
+		if (!marker) continue;
+		const documentId = fromCodes(marker.documentCodes);
+		if (seen.has(documentId)) continue;
+		seen.add(documentId);
+		if (marker.repairPending) pending.push(documentId);
+	}
+	return pending;
 }
 
 /** An append claim to send: one that a retain just made, or one left unfinished that it sends again. */
@@ -298,26 +386,21 @@ export function unfinishedAppendOf(
 	};
 }
 
-/**
- * The text of a replace of `documentId` claimed at index `before`: the joined parts of each
- * earlier claim of the document that the bank did not refuse, in file order, then `ownParts`.
- */
-function appendDocumentText(
+/** The claims of `documentId` before index `before` as a repair reads them, in file order. */
+export function appendRepairClaims(
 	entries: readonly SessionEntry[],
 	scope: string,
 	documentId: string,
-	ownParts: readonly string[],
-	before: number,
-): string {
-	return [...keptClaims(entries, scope, documentId, before).map(claim => joinParts(claim.parts)), joinParts(ownParts)]
-		.filter(text => text !== "")
-		.join(CLAIM_SEPARATOR);
+	before: number = entries.length,
+): AppendRepairClaim[] {
+	return documentLedger(entries, scope, documentId, before).repair;
 }
 
 /**
- * The text of a write of `documentId` claimed at index `before` with its own `parts`: a replace
- * sends {@link appendDocumentText}, an append its own joined parts. The claim's operation id is
- * made from this text, and its send sends it.
+ * The text of a write of `documentId` claimed at index `before` with its own `parts`. A replace
+ * sends the joined parts of each earlier claim that is not passed over, an append those of
+ * each earlier claim whose operation id `carry` names; both then send `parts`. The claim's
+ * operation id is made from this text, and its send sends it.
  */
 export function appendRequestText(
 	entries: readonly SessionEntry[],
@@ -326,13 +409,20 @@ export function appendRequestText(
 	replace: boolean,
 	parts: readonly string[],
 	before: number = entries.length,
+	carry: readonly string[] = [],
 ): string {
-	return replace ? appendDocumentText(entries, scope, documentId, parts, before) : joinParts(parts);
+	const carried = new Set(carry);
+	const earlier = documentLedger(entries, scope, documentId, before).kept.filter(
+		claim => replace || carried.has(fromCodes(claim.operationCodes)),
+	);
+	return [...earlier.map(claim => joinParts(claim.parts)), joinParts(parts)]
+		.filter(text => text !== "")
+		.join(CLAIM_SEPARATOR);
 }
 
 /**
  * The entities a write of `documentId` claimed at index `before` carries: those of each earlier
- * claim of the document that the bank did not refuse, then `ownEntities`, without repeats.
+ * claim of the document that is not passed over, then `ownEntities`, without repeats.
  * Hindsight keeps a document's entities from its last write, so each write names them all.
  */
 export function appendDocumentEntities(
@@ -345,7 +435,7 @@ export function appendDocumentEntities(
 	const seen = new Set<string>();
 	const entities: RetainEntity[] = [];
 	for (const entity of [
-		...keptClaims(entries, scope, documentId, before).flatMap(claim => claim.entities),
+		...documentLedger(entries, scope, documentId, before).kept.flatMap(claim => claim.entities),
 		...ownEntities,
 	]) {
 		const key = `${entity.type}\n${entity.text}`;
