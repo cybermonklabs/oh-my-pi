@@ -20,6 +20,7 @@ import {
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
+	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
@@ -809,13 +810,15 @@ const LEASE_RELEASE_GRACE_MS = 250;
 const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
 /**
  * How long a write's fence waits for another transaction's lock of the
- * lease row (a takeover's update in flight): a fence that waited this long
- * refuses the write, the session held by the other process.
+ * lease row, which a takeover's update or a heartbeat in flight can hold.
+ * On PostgreSQL a fence that waited this long refuses the write as a
+ * temporary refusal and keeps the claim; on MySQL and MariaDB it refuses
+ * the write as held by the other process.
  */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
  * The PostgreSQL heartbeat's local lock wait and idle-in-transaction bounds.
- * Both leave 1.5 s before a fenced write marks its claim lost, so the server
+ * Both leave 1.5 s before a fenced write's lock wait runs out, so the server
  * ends a heartbeat that cannot commit before its locks can consume that fence.
  */
 const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
@@ -3579,7 +3582,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * session setting crosses a transaction-mode pool, and the update binds
 	 * the holder token and the session ids. Its row locks can last through the
 	 * runner's COMMIT round trip, but the server ends a stalled transaction
-	 * 1.5 s before a fence would mark its claim lost. A heartbeat whose
+	 * 1.5 s before a fenced write's lock wait runs out. A heartbeat whose
 	 * transaction or COMMIT answer is lost (the server ended a stalled one, and
 	 * the runner closed its connection) is a failed beat: it leaves every claim
 	 * as it is until another database answer proves it held or lost, and the
@@ -3708,14 +3711,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * row's gap, on PostgreSQL the session's advisory lock (see `fenceLock`),
 	 * so a claim of it waits for the write and the write never lands after the
 	 * claim. A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
-	 * another transaction's lock (a takeover in flight), then refuses the
-	 * write: another process holds the session. On MySQL and MariaDB a fence
-	 * read refused by another transaction's lock throws the whole transaction
+	 * another transaction's lock. On PostgreSQL its reads wait within its
+	 * `lock_timeout`, in one attempt; a timeout leaves ownership unconfirmed,
+	 * so it aborts the write with {@link SessionLeaseFenceTimeoutError} and
+	 * keeps any claim for a later check. On MySQL and MariaDB a fence read
+	 * refused by another transaction's lock throws the whole transaction
 	 * away, and the write runs again from its start within that bound, so no
 	 * statement of the write ever runs after a refusal in the same
 	 * transaction, which MariaDB with `innodb_rollback_on_timeout` ON has
-	 * already rolled back (see {@link retryLockRefusals}). PostgreSQL's fence
-	 * reads wait within its `lock_timeout`, in one attempt. A SQLite claim has
+	 * already rolled back (see {@link retryLockRefusals}); past the bound it
+	 * refuses the write: another process holds the session. A SQLite claim has
 	 * no lease row: `BEGIN IMMEDIATE` already keeps every other writer out,
 	 * and its OS lock keeps every other claimant.
 	 */
@@ -3748,7 +3753,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the transaction (the login's, the database's or the server's), so the
 	 * write that follows waits as that default says. On MySQL and MariaDB a
 	 * refused read before `deadline` throws {@link FenceLockRefused}, so the
-	 * caller runs the whole transaction again; one at or past it refuses the write.
+	 * caller runs the whole transaction again; one at or past it refuses the
+	 * write. A PostgreSQL read that times out throws {@link SessionLeaseFenceTimeoutError}.
 	 */
 	async #runFences(
 		transaction: SqlSessionStorageTransaction,
@@ -3772,6 +3778,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// Nothing more runs in this transaction: MariaDB may have rolled it back already.
 				if (!postgres && performance.now() < deadline) throw new FenceLockRefused(err);
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId });
+				if (postgres) throw new SessionLeaseFenceTimeoutError(file, sessionId, err);
 			}
 			if (claim) this.#markLost(claim);
 			throw new SessionLeaseLostError(file, sessionId);

@@ -387,6 +387,34 @@ export class SessionLeaseLostError extends Error {
 	}
 }
 
+/** The {@link SessionLeaseFenceTimeoutError} code, which {@link isSessionStoreOutage} counts as an outage. */
+const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
+
+/**
+ * A content write to `path` was refused because its lease check on session
+ * `sessionId` waited past its bound for another transaction's lock of the
+ * lease row (PostgreSQL's `lock_timeout`, SQLSTATE 55P03, the `cause`). The
+ * check did not complete, so ownership is unconfirmed rather than lost: the
+ * write changed nothing and the claim stands. It is a temporary store refusal
+ * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
+ * its pending changes, and its next write checks the lease again.
+ */
+export class SessionLeaseFenceTimeoutError extends Error {
+	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
+	readonly path: string;
+	readonly sessionId: string;
+
+	constructor(path: string, sessionId: string, cause: unknown) {
+		super(
+			`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
+			{ cause },
+		);
+		this.name = "SessionLeaseFenceTimeoutError";
+		this.path = path;
+		this.sessionId = sessionId;
+	}
+}
+
 /** The process that holds a session's claim, as a waiting claimant is told. */
 export interface SessionClaimHolder {
 	host: string;
@@ -480,7 +508,8 @@ type StoreRefusal = "outage" | "permission";
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
  * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; and a SQLite database that is full, or read-only.
+ * closed or not answered; a SQLite database that is full, or read-only; and a lease check that timed
+ * out with ownership unconfirmed ({@link SessionLeaseFenceTimeoutError}).
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ENOSPC: "outage",
@@ -493,6 +522,7 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
 	SQLITE_FULL: "outage",
 	SQLITE_READONLY: "permission",
+	[SESSION_LEASE_FENCE_TIMEOUT_CODE]: "outage",
 };
 /**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a

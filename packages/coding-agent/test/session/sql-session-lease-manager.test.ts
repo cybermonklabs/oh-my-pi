@@ -3,10 +3,11 @@
  * when it opens it, keeps writing through a stall of the database it cannot
  * confirm its claim through, and moves to a sibling at once when another
  * holder took the session over — unless the launcher named the session, which
- * then stops instead of writing a sibling. The exit record a session writes
- * as it ends is logged as recorded only where the store holds it. SQLite
- * always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
- * `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * then stops instead of writing a sibling. On PostgreSQL a write whose lease
+ * check times out keeps the session and its id, and a later write sends what
+ * it refused. The exit record a session writes as it ends is logged as
+ * recorded only where the store holds it. SQLite always; PostgreSQL and MySQL
+ * when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
@@ -24,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
+	isSessionStoreOutage,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	setDefaultSessionStorage,
@@ -36,6 +38,7 @@ import type {
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { collectGarbage, countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
+import { nextTurn as eventLoopTurn } from "../helpers/refusing-session-stores";
 import {
 	appendAsOlderBuild,
 	type GatedClient,
@@ -45,6 +48,7 @@ import {
 	LeaseProcess,
 	openLeaseDb,
 	ROW_LEASE_BACKENDS,
+	rejection,
 	reserveWrapped,
 	STILL,
 	TcpProxy,
@@ -1398,6 +1402,405 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		});
 	});
 }
+
+const postgresLeaseUrl = ROW_LEASE_BACKENDS.find(({ adapter }) => adapter === "postgres")?.url;
+
+/**
+ * Session {@link ID} resumed in a store of `db` with one more turn saved: the stored row then, and `edit`,
+ * which sets its first user turn's text in place, as a maintenance pass edits a stored entry.
+ */
+async function resumedWithSavedTurn(db: LeaseDb) {
+	const storage = await db.open({ lease: STILL });
+	const file = sessionFile(db);
+	await storage.writeText(file, transcript(ID, "original user turn"));
+	await storage.drain();
+	const { manager, notices } = await resume(storage, file);
+	manager.appendMessage(userTurn("turn saved before the lease check"));
+	await manager.flush();
+	const before = await db.row(file);
+	const turn = manager.getEntries().find(entry => entry.id === "m1");
+	if (!before || turn?.type !== "message" || turn.message.role !== "user") {
+		throw new Error("Expected the stored transcript and its first user turn");
+	}
+	const message = turn.message;
+	const edit = (text: string): void => {
+		message.content = text;
+	};
+	return { storage, file, manager, notices, before, edit };
+}
+
+describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
+	const writeCases = [
+		{ write: "append", trigger: "flush", recovery: "" },
+		{ write: "whole rewrite", trigger: "peer write", recovery: " and recovers when another session saves" },
+		{ write: "whole rewrite", trigger: "next append", recovery: " and recovers on its next ordinary append" },
+	] as const;
+	for (const missingHolder of [true, false]) {
+		for (const { write, trigger, recovery } of writeCases) {
+			if (missingHolder && trigger === "next append") continue;
+			const scenario = missingHolder ? "forks on a missing holder" : "keeps the session through a lock timeout";
+			it(`${write} ${scenario}${missingHolder ? "" : recovery}`, async () => {
+				await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+				const file = sessionFile(db);
+				const original = "original user turn";
+				const pending = "change waiting on the lease fence";
+				const kept = "turn saved before the lease check";
+				const fences: Array<{ form: "opening" | "standalone"; error: unknown }> = [];
+				let holder: string | undefined;
+				const storage = await db.open({
+					lease: STILL,
+					// Observe the server's answer before storage can translate it into a lease loss.
+					wrap: client => ({
+						options: client.options,
+						unsafe: client.unsafe.bind(client),
+						transaction: client.transaction.bind(client),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, connection => ({
+							async unsafe(query, values) {
+								const checksHolder =
+									holder !== undefined &&
+									query.includes("SELECT holder FROM ") &&
+									query.includes(db.leaseTable) &&
+									query.includes("FOR SHARE") &&
+									(values?.includes(ID) || query.includes(`'${ID}'`)) &&
+									(values?.includes(holder) || query.includes(`'${holder}'`));
+								const form = query.startsWith("BEGIN ") ? "opening" : "standalone";
+								try {
+									const result = await connection.unsafe(query, values);
+									if (checksHolder) fences.push({ form, error: undefined });
+									return result;
+								} catch (error) {
+									if (checksHolder) fences.push({ form, error });
+									throw error;
+								}
+							},
+						})),
+					}),
+				});
+				await storage.writeText(file, transcript(ID, original));
+				await storage.drain();
+				const { manager, notices } = await resume(storage, file);
+				try {
+					manager.appendMessage(userTurn(kept));
+					await manager.flush();
+					const before = await db.row(file);
+					const [lease] = await db.leases(ID);
+					if (!before || !lease) throw new Error("Expected the original transcript and its lease row");
+					holder = lease.holder;
+					// Every write sends its fence as a statement of its own, after the opening.
+					const form = "standalone";
+					const persist = write === "append" ? manager.flush.bind(manager) : manager.rewriteEntries.bind(manager);
+
+					if (missingHolder) {
+						await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1 AND holder = @2`, [ID, holder]);
+						expect(await db.leases(ID)).toEqual([]);
+					}
+					const unlock = missingHolder ? undefined : await db.lockLeaseRow(ID);
+					try {
+						if (write === "append") {
+							manager.appendMessage(userTurn(pending));
+						} else {
+							const turn = manager.getEntries().find(entry => entry.id === "m1");
+							if (turn?.type !== "message" || turn.message.role !== "user") {
+								throw new Error("Expected the original user turn");
+							}
+							turn.message.content = pending;
+						}
+
+						// A fork can let flush succeed even when the original write was refused.
+						let settled = false;
+						const finish = () => {
+							settled = true;
+						};
+						void persist().then(finish, finish);
+						await until(() => settled, 12_000, { what: "the manager's fenced write to settle" });
+						expect(fences[0]).toEqual({
+							form,
+							error: missingHolder ? undefined : expect.objectContaining({ errno: "55P03" }),
+						});
+						expect(await db.row(file)).toEqual(before);
+
+						if (missingHolder) {
+							const sibling = manager.getSessionFile() ?? "";
+							expect(manager.getSessionId()).not.toBe(ID);
+							expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+							await manager.flush();
+							expect(await db.paths()).toEqual([file, sibling].sort());
+							expect((await db.row(sibling))?.content.split(pending)).toHaveLength(2);
+							expect(await db.row(file)).toEqual(before);
+							return;
+						}
+
+						expect((await db.leases(ID)).map(row => row.holder)).toEqual([holder]);
+						expect({
+							id: manager.getSessionId(),
+							file: manager.getSessionFile(),
+							notices,
+							paths: await db.paths(),
+						}).toEqual({ id: ID, file, notices: [], paths: [file] });
+					} finally {
+						await unlock?.();
+					}
+
+					fences.length = 0;
+					const expectedPaths = [file];
+					const nextTurn = "ordinary turn after the refused rewrite";
+					let atomicPaths: string[] = [];
+					if (trigger === "flush") {
+						await manager.flush();
+					} else if (trigger === "next append") {
+						const atomic = spyOn(storage, "writeLinesAtomic");
+						try {
+							manager.appendMessage(userTurn(nextTurn));
+							await manager.flush();
+							atomicPaths = atomic.mock.calls.map(([target]) => target);
+						} finally {
+							atomic.mockRestore();
+						}
+					} else {
+						const other = SessionManager.create(db.dir.path(), path.dirname(file), storage, {
+							suppressBreadcrumb: true,
+						});
+						const otherTurn = "another session's saved turn";
+						try {
+							other.appendMessage(createAssistantMessage(otherTurn));
+							await other.flush();
+						} finally {
+							// The other manager's close waits for the queued sends on this store to settle.
+							await other.close();
+						}
+						const otherFile = other.getSessionFile();
+						if (!otherFile || otherFile === file) throw new Error("Expected another session's own transcript");
+						expect((await db.row(otherFile))?.content).toContain(otherTurn);
+						expectedPaths.push(otherFile);
+					}
+					const stored = (await db.row(file))?.content ?? "";
+					expect({ copies: stored.split(pending).length - 1, fence: fences[0] }).toEqual({
+						copies: 1,
+						fence: { form, error: undefined },
+					});
+					if (trigger === "next append") {
+						expect(atomicPaths).toEqual([file]);
+						expect(stored.split(nextTurn)).toHaveLength(2);
+					}
+					expect(stored).toContain(kept);
+					expect(stored.includes(original)).toBe(write === "append");
+					expect(Bun.JSONL.parse(stored)).toContainEqual(expect.objectContaining({ type: "session", id: ID }));
+					expect({
+						id: manager.getSessionId(),
+						file: manager.getSessionFile(),
+						notices,
+						paths: await db.paths(),
+					}).toEqual({ id: ID, file, notices: [], paths: expectedPaths.sort() });
+				} finally {
+					await manager.close().catch(() => undefined);
+				}
+			}, 30_000);
+		}
+	}
+
+	// If this regresses, a takeover that lands while a refused rewrite waits gets the old holder's write.
+	it("whole rewrite refused by a lock timeout moves to a sibling when another holder takes the session before the retry", async () => {
+		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+		const { file, manager, notices, before, edit } = await resumedWithSavedTurn(db);
+		const pending = "change waiting on the lease fence";
+		const nextTurn = "turn that meets the new holder";
+		try {
+			let takeover: Promise<unknown> | undefined;
+			const unlock = await db.lockLeaseRow(ID);
+			try {
+				edit(pending);
+				const refusal = await rejection(manager.rewriteEntries());
+				expect({
+					outage: isSessionStoreOutage(refusal),
+					id: manager.getSessionId(),
+					notices: [...notices],
+					paths: await db.paths(),
+				}).toEqual({ outage: true, id: ID, notices: [], paths: [file] });
+				expect(refusal).toMatchObject({ cause: { errno: "55P03" } });
+				// Another process takes the session over; its update waits for the lock held here.
+				takeover = db.sql(`UPDATE ${db.leaseTable} SET holder = @1 WHERE session_id = @2`, ["another holder", ID]);
+			} finally {
+				await unlock();
+			}
+			await takeover;
+			manager.appendMessage(userTurn(nextTurn));
+			await until(() => manager.getSessionId() !== ID, 10_000, { what: "the move to a sibling" });
+			await manager.flush();
+			const sibling = manager.getSessionFile() ?? "";
+			const moved = (await db.row(sibling))?.content ?? "";
+			expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+			expect(await db.row(file)).toEqual(before);
+			expect({ pending: moved.split(pending).length - 1, nextTurn: moved.split(nextTurn).length - 1 }).toEqual({
+				pending: 1,
+				nextTurn: 1,
+			});
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	// If this regresses, Ctrl+C's synchronous flush reports a failure instead of appending the turn.
+	it("appends a turn in flushSync while a rewrite refused by a lock timeout is owed", async () => {
+		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+		const { file, manager, edit } = await resumedWithSavedTurn(db);
+		const pending = "change waiting on the lease fence";
+		const nextTurn = "turn flushed synchronously";
+		try {
+			const unlock = await db.lockLeaseRow(ID);
+			try {
+				edit(pending);
+				const refusal = await rejection(manager.rewriteEntries());
+				expect({ outage: isSessionStoreOutage(refusal), id: manager.getSessionId() }).toEqual({
+					outage: true,
+					id: ID,
+				});
+				expect(refusal).toMatchObject({ cause: { errno: "55P03" } });
+				// The turn's append and the rewrite it queues meet the lock too, so the turn waits unsaved and no
+				// rewrite is pending when flushSync runs.
+				manager.appendMessage(userTurn(nextTurn));
+				await expect(manager.flush()).rejects.toMatchObject({ cause: { errno: "55P03" } });
+			} finally {
+				await unlock();
+			}
+			let thrown: unknown;
+			try {
+				manager.flushSync();
+			} catch (error) {
+				thrown = error;
+			}
+			await manager.flush();
+			const stored = (await db.row(file))?.content ?? "";
+			expect({
+				thrown,
+				pending: stored.split(pending).length - 1,
+				nextTurn: stored.split(nextTurn).length - 1,
+				id: manager.getSessionId(),
+			}).toEqual({ thrown: undefined, pending: 1, nextTurn: 1, id: ID });
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	// If this regresses, a write of another session rewrites a session after its manager closed and gave its claim up.
+	it("leaves the store's retry queue once its close lands, so another session's write does not rewrite it", async () => {
+		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+		const { storage, file, manager, edit } = await resumedWithSavedTurn(db);
+		const pending = "change waiting on the lease fence";
+		let refusal: unknown;
+		const unlock = await db.lockLeaseRow(ID);
+		try {
+			edit(pending);
+			refusal = await rejection(manager.rewriteEntries());
+		} finally {
+			await unlock();
+		}
+		await manager.close();
+		const closed = await db.row(file);
+		const other = SessionManager.create(db.dir.path(), path.dirname(file), storage, { suppressBreadcrumb: true });
+		try {
+			other.appendMessage(createAssistantMessage("another session's saved turn"));
+			await other.flush();
+		} finally {
+			// Its close sends every session the store still counts as refused.
+			await other.close();
+		}
+		const otherFile = other.getSessionFile();
+		if (!otherFile || otherFile === file) throw new Error("Expected another session's own transcript");
+		expect(refusal).toMatchObject({ cause: { errno: "55P03" } });
+		expect({
+			paths: await db.paths(),
+			row: await db.row(file),
+			edited: closed?.content.includes(pending),
+		}).toEqual({ paths: [file, otherFile].sort(), row: closed, edited: false });
+	}, 30_000);
+
+	// If this regresses, a session left while its queued rewrite waits on a conflict recovery has that recovery
+	// run against the successor's file, and the outgoing session never gets the edit or the older build's turn.
+	for (const leave of ["newSession", "fork"] as const) {
+		it(`${leave} keeps the outgoing session until its queued rewrite's conflict recovery has settled`, async () => {
+			await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+			const { storage, file, manager, edit } = await resumedWithSavedTurn(db);
+			const pending = "change waiting on the lease fence";
+			const appended = "turn whose rewrite meets an older build";
+			const olderTurn = "the older build's turn";
+			const parked = Promise.withResolvers<void>();
+			const resumeRecovery = Promise.withResolvers<void>();
+			let parkRecovery = false;
+			let olderBuildAppends = false;
+			const events: string[] = [];
+			const refresh = storage.refresh.bind(storage);
+			const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
+			// The recovery of the queued rewrite's conflict reloads the store's index before it reads the file again.
+			const refreshes = spyOn(storage, "refresh").mockImplementation(async () => {
+				if (parkRecovery) {
+					parkRecovery = false;
+					events.push("recovery parked");
+					parked.resolve();
+					await resumeRecovery.promise;
+				}
+				await refresh();
+			});
+			// Once armed, an older build appends right before the next whole rewrite publishes, so the store refuses it.
+			const rewrites = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
+				if (!olderBuildAppends || target !== file) return writeLinesAtomic(target, lines, options);
+				olderBuildAppends = false;
+				await appendAsOlderBuild(db, file, "older1", olderTurn);
+				parkRecovery = true;
+				try {
+					await writeLinesAtomic(target, lines, options);
+					events.push("queued rewrite published");
+				} catch (error) {
+					events.push(
+						error instanceof SessionWriteConflictError ? "queued rewrite refused" : "queued rewrite failed",
+					);
+					throw error;
+				}
+			});
+			try {
+				const unlock = await db.lockLeaseRow(ID);
+				try {
+					edit(pending);
+					expect(await rejection(manager.rewriteEntries())).toMatchObject({ cause: { errno: "55P03" } });
+				} finally {
+					await unlock();
+				}
+				// The turn's own append lands first; the whole rewrite it queues then meets the older build's turn.
+				olderBuildAppends = true;
+				manager.appendMessage(userTurn(appended));
+				await parked.promise;
+				const atPark = (await db.row(file))?.content ?? "";
+
+				const left = leave === "newSession" ? manager.newSession() : manager.fork();
+				// Nothing between the drain and the identity change waits on I/O, so without the wait for the queued
+				// rewrite the identity has changed within these turns.
+				for (let turn = 0; turn < 3; turn++) await eventLoopTurn();
+				const duringRecovery = manager.getSessionId();
+				resumeRecovery.resolve();
+				await left;
+				const stored = (await db.row(file))?.content ?? "";
+				expect({
+					events,
+					atPark: [pending, appended, olderTurn].map(text => atPark.split(text).length - 1),
+					duringRecovery,
+					left: manager.getSessionId() !== ID && manager.getSessionFile() !== file,
+					copies: [pending, appended, olderTurn].map(text => stored.split(text).length - 1),
+				}).toEqual({
+					events: ["queued rewrite refused", "recovery parked"],
+					atPark: [0, 1, 1],
+					duringRecovery: ID,
+					left: true,
+					copies: [1, 1, 1],
+				});
+			} finally {
+				resumeRecovery.resolve();
+				refreshes.mockRestore();
+				rewrites.mockRestore();
+				await manager.close().catch(() => undefined);
+			}
+		}, 30_000);
+	}
+});
 
 /** What the exit recorder logs about its record: that it was recorded, or that it failed. */
 const EXIT_RECORD_LOGS: Record<string, true> = { "Session exit recorded": true, "Failed to record session exit": true };
