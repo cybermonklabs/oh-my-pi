@@ -39,10 +39,9 @@ const WORDS = [
 	"Use a disposable session store and count the encoded reducer states and the complete entry identifier set.",
 ].join(" ");
 /**
- * The session reducers pi-envoy and pi-legion register at Legion commit df5ea21e17b2eee761af8dd2d26067b0b0c0ce1c, in
- * the order they declare them: `envoySessionReducers` (packages/pi-envoy/src/session-reducers.ts, declared at
- * extensions/envoy.ts:832-836), then `legionSessionReducers` (packages/pi-legion/src/session-reducers.ts, declared at
- * extensions/legion.ts:186-187).
+ * The session reducers pi-envoy and pi-legion register, in the order they declare them: `envoySessionReducers`
+ * (packages/pi-envoy/src/session-reducers.ts, declared in extensions/envoy.ts), then `legionSessionReducers`
+ * (packages/pi-legion/src/session-reducers.ts, declared in extensions/legion.ts).
  */
 export const PLUGIN_REDUCERS: readonly string[] = [
 	"pi-envoy.role-record",
@@ -57,10 +56,25 @@ export const PLUGIN_REDUCERS: readonly string[] = [
 	"pi-envoy.live-context",
 	"pi-envoy.card-reads",
 	"pi-envoy.user-turn-origins",
+	"pi-envoy.stale-asks",
 	"pi-legion.phase-stall",
 	"pi-legion.workspace-notices",
 	"pi-legion.trial-journal",
 ];
+
+/**
+ * The `prompted` map of the session's stale-ask ledger written in `hour`: the ask opened in each of the last 72 hours,
+ * still open, stamped when it opened.
+ */
+function staleAskLedger(hour: number): Record<string, string> {
+	const from = Math.max(0, hour - 71);
+	return Object.fromEntries(
+		Array.from({ length: hour - from + 1 }, (_, n) => [
+			`ask-${from + n}`,
+			new Date(START + (from + n) * HOUR + 25 * 60_000).toISOString(),
+		]),
+	);
+}
 
 export interface PluginSizeRow {
 	hour: number;
@@ -319,6 +333,7 @@ function measure(
 		resume: { stream_id: "fixture-stream", seq: hour * 12 },
 		follows: expected.follows,
 	});
+	check("pi-envoy.stale-asks", session, staleAskLedger(hour - 1));
 	check("pi-envoy.replay-ledger", "state", { state: { topics: expected.topics }, ledger: [] });
 	check("pi-envoy.held-notices", undefined, [{ id: expected.notice, content: "envoy: the stream was recreated" }]);
 	const events = Array.from({ length: 48 }, (_, n) => `event-${hour * 12 - 47 + n}`);
@@ -477,6 +492,10 @@ async function generate(
 						isError: false,
 						timestamp: now,
 					});
+					manager.appendCustomEntry("envoy-stale-asks-prompted", {
+						session_id: session,
+						prompted: staleAskLedger(hour),
+					});
 					// Historical verdict bodies remain a size input; current plugins only discard them.
 					const gate = manager.appendCustomEntry("advisor-gate", {
 						tool: "dispatch",
@@ -560,6 +579,7 @@ async function generate(
 			"envoy-replay-state",
 			"envoy-replay-notice",
 			"envoy-message",
+			"envoy-stale-asks-prompted",
 			"legion-phase-stall",
 			"legion-phase-reminder",
 			"advisor-gate",
@@ -574,6 +594,7 @@ async function generate(
 		assert.equal(custom("envoy-replay-delivered").length, hours * 12);
 		assert.equal(custom("envoy-dispatch-command-receipt").length, hours * 2);
 		assert.equal(custom("legion-phase-stall").length, hours * 2);
+		assert.equal(custom("envoy-stale-asks-prompted").length, hours);
 		assert.equal(custom("envoy-dispatch-handled-attempt").length, hours);
 		assert.equal(custom("envoy-dispatch-message-taken").length, hours);
 		assert.equal(custom("envoy-replay-state").length, result.followChanges);

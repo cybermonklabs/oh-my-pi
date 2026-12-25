@@ -430,6 +430,16 @@ function appendPluginKinds(manager: SessionManager, round: number, written: PodS
 	manager.appendCustomEntry("envoy-dispatch-first", { content: `dispatch first ${round}` });
 	manager.appendCustomEntry("envoy-runtime-context", { kind: "model", text: `runtime context ${round}`, at });
 	manager.appendCustomEntry("envoy-stop-withdrawn", { turnId: `turn-${round}`, messageIds: [message], at });
+	// Stale-ask ledgers of the session and of another, then an entry their reader refuses: its `prompted` is a list.
+	const stamp = new Date(at).toISOString();
+	manager.appendCustomEntry("envoy-stale-asks-prompted", {
+		session_id: session,
+		prompted: { [`ask-${round}`]: stamp },
+	});
+	manager.appendCustomEntry("envoy-stale-asks-prompted", {
+		session_id: "other",
+		prompted: { [`ask-other-${round}`]: stamp },
+	});
 	manager.appendCustomEntry("envoy-stale-asks-prompted", { session_id: session, prompted: [`ask-${round}`] });
 	manager.appendCustomMessageEntry("dispatch-ask-reminder", "An ask is still open.", false);
 }

@@ -438,6 +438,7 @@ const PLUGIN_REDUCERS = [
 	"pi-envoy.replay-ledger",
 	"pi-envoy.held-notices",
 	"pi-envoy.consumer-state",
+	"pi-envoy.stale-asks",
 	"pi-legion.workspace-notices",
 	"pi-legion.trial-journal",
 ];
@@ -758,6 +759,14 @@ interface PluginCases {
 	workspaceNoticesPastBound: number;
 	/** More than 16 trial records on the branch before the cut: `pi-legion.trial-journal` keeps the newest 16 keys. */
 	trialRecordsPastBound: number;
+	/** Ledgers of pi-envoy's turn-end stale-ask check of the session: `pi-envoy.stale-asks` keeps the newest valid one. */
+	staleAskLedgers: number;
+	/** Ledgers of another session id in the same file, which the state keeps apart from the session's own. */
+	foreignStaleAskLedgers: number;
+	/** Entries of the ledger's kind that its reader refuses, each written after a valid ledger of the session. */
+	invalidStaleAskEntries: number;
+	/** Composed records whose span from the previous record's cut holds an entry of the ledger's kind. */
+	staleAskEntriesOnPreviousRecord: number;
 	/** Delivery ledgers restored from a resume over a record and compared with one restored from every entry. */
 	ledgerRestores: number;
 	/** Frames those ledgers answered only once their omissions loaded every entry. */
@@ -846,6 +855,10 @@ function noPluginCases(): PluginCases {
 		handedPastBound: 0,
 		workspaceNoticesPastBound: 0,
 		trialRecordsPastBound: 0,
+		staleAskLedgers: 0,
+		foreignStaleAskLedgers: 0,
+		invalidStaleAskEntries: 0,
+		staleAskEntriesOnPreviousRecord: 0,
 		ledgerRestores: 0,
 		ledgerFramesWaited: 0,
 		absentFramesWaited: 0,
@@ -1174,10 +1187,12 @@ function onUncappedRecords(
  * other in fifty a flood of cards in replays days apart, one of them thousands of cards long. One session in eight, by
  * draws of a stream of its own, runs under a Legion trial as its root or as a Task child: a request journals each
  * `experiments` record of the process's launch that the branch does not journal yet, and at times one it journals
- * already, and a restart at times launches another trial, at times one of more than 16 experiments. At each compaction
- * and at the head, a delivery ledger restored from a resume over the newest record must answer every frame as one
- * restored from every entry, with a frame no entry names that hits a dropped slice's filter where the omissions are
- * dense.
+ * already, and a restart at times launches another trial, at times one of more than 16 experiments. One session in
+ * eight, by draws of another stream of its own, runs pi-envoy's turn-end stale-ask check: a run that continues its
+ * reminder records the session's ledger, at times followed by a ledger of another session id and at times by an entry
+ * the ledger's reader refuses. At each compaction and at the head, a delivery ledger restored from a resume over the
+ * newest record must answer every frame as one restored from every entry, with a frame no entry names that hits a
+ * dropped slice's filter where the omissions are dense.
  * Without `plugins` none of these entries is written and no choice is drawn for them.
  * At each compaction every bounded reducer's bound is applied to its state folded from every entry before the cut, and
  * counted where it drops something, and the keys it dropped are kept to count the later entries that touch them again;
@@ -1301,6 +1316,58 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 					: arms.map(record => ({ ...record, live: { ...record.live, rootSessionId, ancestry: "verified" } }));
 		};
 		if (trialRole !== undefined) launchTrial();
+		// The stale-ask check's choices come from another stream of their own, as the trial's do: no session of
+		// `CARD_READS_REGRESSION_SEEDS` runs the check either.
+		const askNext = seeded(seed + 0x2222_2222);
+		const staleAsker = plugins ? askNext() < 1 / 8 : false;
+		const otherAskSession = `ses_other_${seed}`;
+		const openAsks: string[] = [];
+		let askSerial = 0;
+		// The session's newest ledger: each prompted ask still open, with the time it was prompted.
+		let prompted = new Map<string, string>();
+		/**
+		 * pi-envoy's turn-end stale-ask check (`registerStaleAsksStop`): the run that continues its reminder records the
+		 * session's ledger as `evaluateStaleAsks` gives it, the asks prompted before that are still open, then those due
+		 * now, open and not prompted in the last 24 hours, stamped now; nothing where none is due. At times a ledger of
+		 * another session id follows, and at times an entry the ledger's reader refuses: one whose `prompted` is a list,
+		 * or one that names no session.
+		 */
+		const staleAsks = () => {
+			for (let opened = Math.floor(askNext() * 3); opened > 0; opened--) openAsks.push(`ask-${seed}-${++askSerial}`);
+			if (openAsks.length > 1 && askNext() < 0.3) openAsks.splice(Math.floor(askNext() * openAsks.length), 1);
+			const due = openAsks.filter(id => {
+				const at = prompted.get(id);
+				return (at === undefined || Date.now() - Date.parse(at) >= 24 * HOUR) && askNext() < 0.5;
+			});
+			if (due.length === 0) return;
+			const stamp = new Date().toISOString();
+			prompted = new Map([
+				...[...prompted].filter(([id]) => openAsks.includes(id)),
+				...due.map(id => [id, stamp] as const),
+			]);
+			const sessionId = session.getSessionId();
+			session.appendCustomEntry("envoy-stale-asks-prompted", {
+				session_id: sessionId,
+				prompted: Object.fromEntries(prompted),
+			});
+			pluginCases.staleAskLedgers++;
+			if (askNext() < 0.2) {
+				session.appendCustomEntry("envoy-stale-asks-prompted", {
+					session_id: otherAskSession,
+					prompted: { [`ask-other-${seed}-${askSerial}`]: stamp },
+				});
+				pluginCases.foreignStaleAskLedgers++;
+			}
+			if (askNext() < 0.2) {
+				session.appendCustomEntry(
+					"envoy-stale-asks-prompted",
+					askNext() < 0.5
+						? { session_id: sessionId, prompted: [...prompted.keys()] }
+						: { prompted: Object.fromEntries(prompted) },
+				);
+				pluginCases.invalidStaleAskEntries++;
+			}
+		};
 		// One session in six spends on side calls past the two buckets of 1,024 origins a usage state keeps, and one in
 		// seven appends to a bank that refuses most writes, whose person writes every few dozen entries, so a document's
 		// refusals pass the 16 a state keeps.
@@ -2487,6 +2554,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				plugin("pi-envoy.handled-attempts", { attempts: [], messages: [] }),
 				plugin("pi-envoy.command-receipts", { session: envoySession, keys: [] }),
 				plugin("pi-envoy.user-turn-origins", []),
+				plugin("pi-envoy.stale-asks", opened.getSessionId()),
+				plugin("pi-envoy.stale-asks", otherAskSession),
 				...[...new Set(workspace.map(row => row.notice))].map(notice =>
 					plugin("pi-legion.workspace-notices", notice),
 				),
@@ -2988,6 +3057,12 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				) {
 					cases.appendRecordsOnPreviousRecord++;
 				}
+				if (
+					plugins &&
+					span.some(entry => entry.type === "custom" && entry.customType === "envoy-stale-asks-prompted")
+				) {
+					pluginCases.staleAskEntriesOnPreviousRecord++;
+				}
 				// A marker in the span that moves a scope's position from where the base record's cut left it.
 				if (hindsight && span.some(entry => [...retainScopes([entry]).values()].some(Boolean))) {
 					const [atBase, atCut] = [entries.slice(0, from), entries.slice(0, cut)];
@@ -3162,6 +3237,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 					session.appendCustomMessageEntry("irc:incoming", `notice ${written}`, true);
 				}
 			}
+			// The reminder's continuation is a run no person's message starts.
+			if (staleAsker && !byUser && askNext() < 0.3) staleAsks();
 			if (plugins) request(byUser);
 			// One run in ten ends at a reply the person stopped before it wrote anything, at times its first.
 			const stopped = next() < 0.1;
