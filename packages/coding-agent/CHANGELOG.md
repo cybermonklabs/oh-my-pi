@@ -132,6 +132,7 @@
 
 ### Fixed
 
+- A subagent run the provider rate-limited to death now ends saying so — `HTTP 429`, the wait the response asked for in its `retry-after` header, and that the assignment may be launched again — instead of handing the parent a raw provider blob or `SYSTEM WARNING: Subagent ended without a final message.`, which is also what a fault in the agent's own work looks like (INFRA-3570)
 - A subagent whose first transcript write to PostgreSQL session storage fails (the server ending the transaction for idleness, SQLSTATE 25P03, or any other error of the store's database or client) now starts and runs, told that its writes failed, instead of ending with only `PostgresError: terminating connection due to idle-in-transaction timeout`; a transaction the server ended for idleness runs once more on a new connection (INFRA-9126)
 - Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).
 - PostgreSQL-backed sessions keep their ID when a write's lease check times out. The next persistence attempt checks ownership again before saving pending entries or edits.

@@ -826,6 +826,224 @@ describe("runSubprocess yield reminders", () => {
 		expect(result.stderr).toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
 	});
 
+	/**
+	 * A rate-limited death and a fault in the agent's own work are the same
+	 * string to a parent today: exit 1 and
+	 * `SYSTEM WARNING: Subagent ended without a final message.` One asks to be
+	 * launched again; the other asks to be read.
+	 */
+	function rateLimitedAssistant(retryAfterMs?: number): AssistantMessage {
+		return {
+			...createAssistantStopMessage(""),
+			stopReason: "error",
+			errorStatus: 429,
+			errorMessage:
+				'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your organization\'s rate limit of 10,000,000 input tokens per minute"}}',
+			...(retryAfterMs === undefined ? {} : { errorRetryAfterMs: retryAfterMs }),
+		};
+	}
+
+	it("names the rate limit and the wait it asked for when a 429 ends a run with no result", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const failed = rateLimitedAssistant(3_000);
+			state.messages.push(failed);
+			emit({ type: "message_end", message: failed });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-rate-limited" });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("rate-limited this subagent (HTTP 429)");
+		expect(result.stderr).toContain("asked to retry after 3000ms");
+		expect(result.stderr).not.toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
+	});
+
+	it("names the rate limit without a wait when the 429 carried no retry-after", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const failed = rateLimitedAssistant();
+			state.messages.push(failed);
+			emit({ type: "message_end", message: failed });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-rate-limited-no-hint" });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("rate-limited this subagent (HTTP 429)");
+		expect(result.stderr).toContain("It stated no wait.");
+	});
+
+	/**
+	 * A provider that states its wait in the body rather than a header must not
+	 * be reported as stating none: omp's own retry policy parses these forms
+	 * (turn-recovery.ts -> `extractProviderRetryHint`) and honours them, so the
+	 * sentence the parent reads would contradict the wait the run just made.
+	 */
+	it("names a wait the 429 stated only in its body text", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const failed: AssistantMessage = {
+				...rateLimitedAssistant(),
+				errorMessage: "429 Rate limit exceeded; your quota will reset in 13 minutes.",
+			};
+			state.messages.push(failed);
+			emit({ type: "message_end", message: failed });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-rate-limited-body-wait" });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("rate-limited this subagent (HTTP 429)");
+		expect(result.stderr).toContain("asked to retry after 780000ms");
+		expect(result.stderr).not.toContain("It stated no wait.");
+	});
+
+	/**
+	 * Header and body both state a wait, and they disagree. The retry policy
+	 * merges them longest-first (turn-recovery.ts:3994 -> extractRetryHint), so
+	 * the run waits the 13 minutes; a sentence reporting the 3,000 ms header
+	 * would contradict the wait the parent's child actually made.
+	 */
+	it("states the wait the retry policy takes when header and body disagree", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const failed: AssistantMessage = {
+				...rateLimitedAssistant(3_000),
+				errorMessage: "429 Rate limit exceeded; your quota will reset in 13 minutes.",
+			};
+			state.messages.push(failed);
+			emit({ type: "message_end", message: failed });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-rate-limited-both-sources" });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("asked to retry after 780000ms");
+		expect(result.stderr).not.toContain("asked to retry after 3000ms");
+	});
+
+	/** The other direction: the header is the longer of the two, so it is the wait the run takes. */
+	it("states the header's wait when it is longer than the body's", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const failed: AssistantMessage = {
+				...rateLimitedAssistant(900_000),
+				errorMessage: "429 Rate limit exceeded; your quota will reset in 13 minutes.",
+			};
+			state.messages.push(failed);
+			emit({ type: "message_end", message: failed });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-rate-limited-header-longer" });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("asked to retry after 900000ms");
+		expect(result.stderr).not.toContain("asked to retry after 780000ms");
+	});
+
+	/**
+	 * The shown text can carry omp's own request-dump path, and such a path can
+	 * contain `retry-after-ms=…`. That is a local file name, not a wait the
+	 * provider asked for: parsing it invents one.
+	 */
+	it("invents no wait from a number in the display-only text", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const failed: AssistantMessage = {
+				...rateLimitedAssistant(),
+				errorMessage: "429 Quota exceeded in pool frost-71",
+				errorDisplayMessage:
+					"429 Quota exceeded in pool frost-71 (request dump: /tmp/omp-dump/retry-after-ms=99000/body.json)",
+			};
+			state.messages.push(failed);
+			emit({ type: "message_end", message: failed });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-rate-limited-display-dump" });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("rate-limited this subagent (HTTP 429)");
+		expect(result.stderr).toContain("It stated no wait.");
+		expect(result.stderr).not.toContain("99000ms");
+	});
+
+	it("leaves a non-rate-limit provider error ending exactly as it is", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const failed: AssistantMessage = {
+				...createAssistantStopMessage(""),
+				stopReason: "error",
+				errorStatus: 400,
+				errorMessage: "400 invalid_request_error: tools[0].name is not valid",
+			};
+			state.messages.push(failed);
+			emit({ type: "message_end", message: failed });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-bad-request" });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toBe("[openai/mock] 400 invalid_request_error: tools[0].name is not valid");
+		expect(result.stderr).not.toContain("rate-limited");
+	});
+
+	it("keeps the provider's own 429 text inside the named reason", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const failed = rateLimitedAssistant(3_000);
+			state.messages.push(failed);
+			emit({ type: "message_end", message: failed });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-rate-limited-keeps-text" });
+
+		expect(result.stderr).toContain("rate limit of 10,000,000 input tokens per minute");
+		expect(result.stderr).toContain("launch it again");
+	});
+
+	/**
+	 * A custom registered stream can answer `429` with no usable identity at
+	 * all: `provider: ""`, `model: " "` (packages/ai/src/stream.ts:1645, seen on
+	 * a live run). The attribution prefix is then skipped, so the rate-limit
+	 * reason and the provider's own diagnostic must still both reach the parent
+	 * — the diagnostic is the only thing naming which pool ran out.
+	 */
+	it("keeps the reason and the diagnostic when the 429 names no provider or model", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const failed: AssistantMessage = {
+				...rateLimitedAssistant(3_000),
+				provider: "",
+				model: " ",
+				errorMessage: "429 Quota exceeded in pool frost-71",
+			};
+			state.messages.push(failed);
+			emit({ type: "message_end", message: failed });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-rate-limited-no-identity" });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("rate-limited this subagent (HTTP 429)");
+		expect(result.stderr).toContain("asked to retry after 3000ms");
+		expect(result.stderr).toContain("Quota exceeded in pool frost-71");
+	});
+
+	it("says nothing about a rate limit when the run delivers a result", async () => {
+		const session = createMockSession(({ emit, state }) => {
+			const done = createAssistantStopMessage("## Report\nThe work finished.");
+			state.messages.push(done);
+			emit({ type: "message_end", message: done });
+		});
+		mockCreateAgentSession(session);
+
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-no-rate-limit", structured: false });
+
+		expect(result.output).toContain("The work finished.");
+		expect(result.stderr ?? "").not.toContain("rate-limited");
+	});
+
 	it("keeps null yield warning when subagent submits success without data", async () => {
 		const session = createMockSession(({ promptIndex, emit, state }) => {
 			if (promptIndex === 1) {
