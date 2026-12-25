@@ -278,12 +278,14 @@ export function isPostgresLeaseFenceTimeout(error: unknown): boolean {
 
 /**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
- * read-only transaction (25006, a pooled backend left read-only), a full disk (53100), too many
- * connections (53300), and a server that ends or refuses connections (57P01-57P03). PgBouncer forwards a
- * server's login error to its clients with the server's SQLSTATE, except 57P03, for which they wait.
+ * read-only transaction (25006, a pooled backend left read-only), a transaction ended for idleness
+ * (25P03), a full disk (53100), too many connections (53300), and a server that ends or refuses
+ * connections (57P01-57P03). PgBouncer forwards a server's login error to its clients with the
+ * server's SQLSTATE, except 57P03, for which they wait.
  */
 const STORE_REFUSED_SQLSTATES: Record<string, true> = {
 	"25006": true,
+	"25P03": true,
 	"53100": true,
 	"53300": true,
 	"57P01": true,
@@ -334,7 +336,7 @@ function isPgBouncerRefusal(message: string): boolean {
 }
 
 /** A write conflict, a held publish lock and a lost lease are faults in who writes, never the store refusing. */
-function isWriterFault(error: unknown): boolean {
+export function isWriterFault(error: unknown): boolean {
 	return (
 		error instanceof SessionWriteConflictError ||
 		error instanceof SessionLockError ||
@@ -354,6 +356,31 @@ function isWriterFault(error: unknown): boolean {
  */
 export function isSessionStoreWriteRefusal(error: unknown): boolean {
 	return refusalOf(error, 0) !== undefined;
+}
+
+/** The codes Bun's SQL clients give their own errors and the servers' answers, and SQLite's result codes. */
+const SQL_STORE_CODE_RE = /^(?:ERR_POSTGRES_|ERR_MYSQL_|ERR_SQLITE_|SQLITE_)/;
+
+/**
+ * Whether `error`, or an error it wraps (an `AggregateError`'s errors, a `cause`; four levels at most), is an error of
+ * a SQL session store's database or of its client: a server's answer, a connection refused, ended or closed. A file
+ * system's error (`ENOTDIR`, `ENOENT`, `EACCES`, ...) is not one, nor a fault in who writes ({@link isWriterFault}),
+ * nor an `AggregateError` that holds one.
+ */
+export function isSqlStoreError(error: unknown): boolean {
+	return sqlStoreErrorIn(error, 0);
+}
+
+function sqlStoreErrorIn(error: unknown, depth: number): boolean {
+	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return false;
+	if (error instanceof AggregateError) {
+		const errors: unknown[] = error.errors;
+		if (errors.some(isWriterFault)) return false;
+		return errors.some(inner => sqlStoreErrorIn(inner, depth + 1));
+	}
+	const { code } = error as { code?: unknown };
+	if (typeof code === "string" && SQL_STORE_CODE_RE.test(code)) return true;
+	return sqlStoreErrorIn(error.cause, depth + 1);
 }
 
 /**

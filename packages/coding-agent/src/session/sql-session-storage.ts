@@ -4044,6 +4044,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * has read at start-up which of them this server takes, then with those.
 	 */
 	#openings = PG_PROBE_OPENINGS;
+	/** Errors that answered the first round trip of a {@link #postgres} attempt (its opening, checks and `after`). */
+	readonly #firstRoundTripErrors = new WeakSet<object>();
 	/** The errors {@link #postgres} threw after its last repairless attempt (see {@link repairsSpent}). */
 	readonly #spentRepairs = new WeakSet<object>();
 	/** The blob table's writes and reads; every content write below waits for the blobs queued before it. */
@@ -4740,9 +4742,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * session setting crosses a transaction-mode pool, and the update binds
 	 * the holder token and the session ids. Its row locks can last through the
 	 * runner's COMMIT round trip and conflict with a held fence's
-	 * `FOR SHARE`. A heartbeat whose transaction or COMMIT answer is lost
-	 * (the server ended a stalled one and the runner closed its connection)
-	 * is a failed beat: it leaves every claim
+	 * `FOR SHARE`. A heartbeat the server ended for idleness (SQLSTATE 25P03,
+	 * the client stalled between its statements) runs once more within the
+	 * same beat, on a new connection, from its opening (see {@link #postgres});
+	 * its claims' validity still counts from the first attempt's send. A
+	 * heartbeat whose transaction or COMMIT answer is lost otherwise (the
+	 * runner closed its connection) is a failed beat: it leaves every claim
 	 * as it is until another database answer proves it held or lost, and the
 	 * next beat runs on a new connection.
 	 */
@@ -5093,13 +5098,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			];
 		}
 		return this.#retryConflicts(async () => {
-			let fenced = false;
 			try {
 				await this.#postgres(
 					operation,
 					"write",
 					async (transaction, answers) => {
-						fenced = true;
 						if (fence) {
 							// The fence's last statement, before the bound goes back: a held row, or another holder's.
 							const found = (answers.at(-2) ?? []).length > 0;
@@ -5110,8 +5113,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					after,
 				);
 			} catch (err) {
-				// In the first round trip only the fence waits for a lock.
-				if (!fence || fenced || !isLockTimeoutError(err)) throw err;
+				// In the first round trip only the fence waits for a lock. Whether the lock timeout answered the first
+				// round trip is the last attempt's: a transaction the server ended for idleness ran again from its opening.
+				const inFirstRoundTrip = typeof err === "object" && err !== null && this.#firstRoundTripErrors.has(err);
+				if (!fence || !inFirstRoundTrip || !isLockTimeoutError(err)) throw err;
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
 				throw storeUnavailable("PostgreSQL session lease check timed out", err);
 			}
@@ -5211,6 +5216,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let indexMade = false;
 		let idsMade = idStatements !== undefined;
 		await this.#postgres("open", "start-up", async transaction => {
+			// Each attempt decides afresh: a transaction the server ended for idleness runs again (see #postgres).
+			indexMade = false;
+			idsMade = idStatements !== undefined;
 			const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
 			const missing: string[] = [];
 			// The path index goes with the table, so the login that makes the table owns both.
@@ -5457,6 +5465,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *   closed and its error thrown. The read-only check's refusal is no
 	 *   such end, though under `exit_on_error` it arrives as a `FATAL`: the
 	 *   store closes the connection and throws {@link READ_ONLY_REFUSAL}, once.
+	 * - SQLSTATE 25P03 at any later step, `COMMIT` included: the server ended
+	 *   the transaction while it sat idle before its `COMMIT` (the client
+	 *   stalled between two statements past `idle_in_transaction_session_timeout`),
+	 *   so nothing of it committed. The store closes the connection and runs
+	 *   the attempt once more on a new one, from its opening; a second 25P03 is
+	 *   thrown.
 	 * - The connection ended after the opening's answer, `COMMIT` included:
 	 *   the store closes it and throws, and runs nothing again, since whether
 	 *   `work` committed is unknown and an append is not idempotent.
@@ -5479,6 +5493,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		// Whether the attempt ran again once already because its connection ended in the first round trip.
 		let endedOnce = false;
+		// Whether the attempt ran again once already because the server ended it for idleness (SQLSTATE 25P03).
+		let idleOnce = false;
 		for (let attempt = 1; ;) {
 			const reserving = this.#client.reserve?.();
 			if (!reserving) throw new Error(PG_NO_RESERVE);
@@ -5503,6 +5519,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
 							throw new Error(READ_ONLY_REFUSAL);
 						}
+						if (typeof err === "object" && err !== null) this.#firstRoundTripErrors.add(err);
 						throw err;
 					}
 					state = "open";
@@ -5518,6 +5535,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const sqlstate = pgSqlstate(err);
 				// Any state: the first round trip's catch sets it from its COMMIT, which flow analysis does not follow.
 				const left = state as PgTransactionState;
+				// The server ended the transaction while it sat idle before its COMMIT, so nothing of it committed:
+				// it runs once more, from its opening, on a new connection, wherever the answer arrived. A second such
+				// end is thrown, before any other run-again could spend its own budget on it.
+				if (sqlstate === "25P03") {
+					await reserved.close();
+					if (idleOnce) throw err;
+					idleOnce = true;
+					logger.warn("SqlSessionStorage runs a transaction again: the server ended it for idleness", {
+						operation,
+						sqlstate,
+					});
+					continue;
+				}
 				if (left === "ended") {
 					await reserved.close();
 					if (endedOnce) throw err;
@@ -5798,6 +5828,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const problems: string[] = [];
 		let pathIndexed = true;
 		await this.#read("open", async executor => {
+			// Each attempt reads afresh: a transaction the server ended for idleness runs again (see #postgres).
+			problems.length = 0;
+			pathIndexed = true;
 			const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: this.#relation(this.#table) })) as Array<{
 				indexed: boolean;
 			}>;

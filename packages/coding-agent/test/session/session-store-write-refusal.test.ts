@@ -11,6 +11,8 @@ import { SessionPersistenceIndeterminateError } from "@oh-my-pi/pi-coding-agent/
 import {
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
+	isSqlStoreError,
+	SessionLeaseLostError,
 	SessionLockError,
 	SessionWriteConflictError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -61,6 +63,11 @@ const cases: Array<[string, unknown, Kind]> = [
 		"outage",
 	],
 	["a full database disk (53100)", pgServerError("53100", "could not extend file"), "outage"],
+	[
+		"a transaction the server ended for idleness (25P03): nothing of it committed",
+		pgServerError("25P03", "terminating connection due to idle-in-transaction timeout"),
+		"outage",
+	],
 	["PgBouncer with PostgreSQL down, the first query (08P01)", pgServerError("08P01", "query_wait_timeout"), "outage"],
 	[
 		"PgBouncer with PostgreSQL down, after a failed login (08P01)",
@@ -230,6 +237,52 @@ describe("isSessionStoreWriteRefusal and isSessionStoreOutage", () => {
 				refusal: kind !== "none",
 				outage: kind === "outage",
 			});
+		});
+	}
+});
+
+/**
+ * Which errors are a SQL store's own, from its database or its client: a subagent's first transcript write that
+ * fails with one leaves its session started with the failure reported (`SessionManager.#writeNewSessionFile`),
+ * where any other error (a file system's, a fault in who writes) still fails the start.
+ */
+const sqlStoreCases: Array<[string, unknown, boolean]> = [
+	["a PostgreSQL server error", pgServerError("XX000", "could not read block 0"), true],
+	["a transaction the server ended for idleness (25P03)", pgServerError("25P03", "terminating connection"), true],
+	[
+		"a PostgreSQL connection closed mid-query",
+		shaped({ name: "PostgresError", code: "ERR_POSTGRES_CONNECTION_CLOSED" }, "Connection closed"),
+		true,
+	],
+	["a MySQL server error", shaped({ name: "MySQLError", code: "ERR_MYSQL_SERVER_ERROR", errno: 1205 }), true],
+	["a busy SQLite database", shaped({ name: "SQLiteError", code: "SQLITE_BUSY", errno: 5 }), true],
+	[
+		"an uncoded store error whose cause is a PostgreSQL error",
+		new Error("a fence's lock read failed", { cause: pgServerError("XX000", "internal") }),
+		true,
+	],
+	[
+		"a failed repair that met a PostgreSQL error",
+		new SessionPersistenceIndeterminateError(pgServerError("XX000", "internal"), [new Error("no match")]),
+		true,
+	],
+	["a non-directory where a directory belongs (ENOTDIR)", shaped({ code: "ENOTDIR" }), false],
+	["a missing path (ENOENT)", shaped({ code: "ENOENT" }), false],
+	["a write conflict", new SessionWriteConflictError("/s.jsonl", 10, 12), false],
+	[
+		"an AggregateError holding a writer fault beside a PostgreSQL error",
+		new AggregateError([pgServerError("XX000", "internal"), new SessionWriteConflictError("/s.jsonl", 10, 12)]),
+		false,
+	],
+	["a lost lease", new SessionLeaseLostError("/s.jsonl", "01a2a555-9126-7000-8000-000000000001"), false],
+	["an error with no code", new Error("boom"), false],
+	["a value that is not an error", { code: "ERR_POSTGRES_SERVER_ERROR" }, false],
+];
+
+describe("isSqlStoreError", () => {
+	for (const [what, error, sql] of sqlStoreCases) {
+		it(`${sql ? "is" : "is not"} a SQL store's error: ${what}`, () => {
+			expect(isSqlStoreError(error)).toBe(sql);
 		});
 	}
 });

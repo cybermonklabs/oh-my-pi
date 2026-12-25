@@ -249,6 +249,8 @@ import {
 	isSameJournalFile,
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
+	isSqlStoreError,
+	isWriterFault,
 	MemorySessionStorage,
 	retryRacedRead,
 	SESSION_DRAFT_NAME,
@@ -5443,12 +5445,18 @@ export class SessionManager {
 
 	/**
 	 * The first write of a new session file (a subagent's transcript, a seance
-	 * fork). A store that refuses it leaves the session as a refused append
-	 * does: the refusal is latched and reported, the entries stay in memory,
-	 * and a later write sends them (this session's next append, or a write
-	 * another session lands on the same store, see {@link #storeAccepted}).
-	 * One attempt, no wait. Any other error rejects, as before. Resolves to
-	 * whether the write landed.
+	 * fork). A store that refuses it, or a SQL store whose database or client
+	 * fails it ({@link isSqlStoreError}: an ended connection, SQLSTATE 25P03,
+	 * any server error), leaves the session as a failed append does: the
+	 * failure is latched and reported (see {@link #noteDiskFailure}), the
+	 * entries stay in memory, and a later write sends them (this session's next
+	 * append, or, after a refusal, a write another session lands on the same
+	 * store, see {@link #storeAccepted}). So such a failure never ends the
+	 * session's start: a subagent whose first transcript write failed runs,
+	 * and is told its writes failed. One attempt, no wait. A fault in who
+	 * writes (a write conflict, a held publish lock, a lost lease; see
+	 * {@link isWriterFault}) and any other error (a file system's `ENOTDIR`,
+	 * say) reject, as before. Resolves to whether the write landed.
 	 */
 	async #writeNewSessionFile(): Promise<boolean> {
 		this.#forceFileCreation = true;
@@ -5456,7 +5464,7 @@ export class SessionManager {
 			await this.#rewriteAtomically();
 			return true;
 		} catch (error) {
-			if (!isSessionStoreWriteRefusal(error)) throw error;
+			if (isWriterFault(error) || !(isSessionStoreWriteRefusal(error) || isSqlStoreError(error))) throw error;
 			this.#rewriteRequired = true;
 			return false;
 		}

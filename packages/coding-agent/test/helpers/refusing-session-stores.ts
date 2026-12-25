@@ -137,7 +137,8 @@ export type SqlRefusal = "read-only" | "connection" | "permission";
  * SQLite behind the client interface the SQL store drives, failing as a PostgreSQL store behind a
  * pooler does while `refusal` is set: "read-only" refuses every write with 25006 (a pooled backend left
  * in a read-only transaction), "connection" refuses every statement (the pooler is down), and
- * "permission" fails every write with 42501 (a role without the grant), which is not a refusal.
+ * "permission" fails every write with 42501 (a role without the grant), which is not a refusal but is an error
+ * of the SQL store (isSqlStoreError).
  */
 export class RefusingSqlClient implements SqlSessionStorageClient {
 	readonly options: SqlSessionStorageClient["options"];

@@ -5,8 +5,10 @@
  * connection is refused or whose transaction is read-only), the session still starts, as one started
  * any other way does: the refusal is latched and reported, the entries stay in memory, and a later
  * write sends them once the store accepts writes again. The first write is one attempt, with no wait.
- * A write conflict, a held publish lock, a database permission error and every other error that is not
- * a refusal still stop the session, as before.
+ * So does any other error of a SQL store's database or client (isSqlStoreError: a database permission
+ * error, an ended connection, a server error): a subagent whose first transcript write failed runs on,
+ * told of the failure (INFRA-9126). A write conflict, a held publish lock and every other error (a file
+ * system's, a claim store's) still stop the session, as before.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -67,7 +69,7 @@ describe("a new session file whose first write the store refuses", () => {
 		await manager.close();
 	});
 
-	for (const refusal of ["read-only", "connection"] as const) {
+	for (const refusal of ["read-only", "connection", "permission"] as const) {
 		it(`opens and writes every entry once a SQL store that refused with a ${refusal} error accepts writes`, async () => {
 			const client = new RefusingSqlClient(new SQL("sqlite::memory:"));
 			const storage = await SqlSessionStorage.create({ client });
@@ -94,7 +96,9 @@ describe("a new session file whose first write the store refuses", () => {
 			const manager = await SessionManager.open(sessionFile, sessionDir, storage, { initialCwd: "/cwd" });
 			const errors: string[] = [];
 			manager.onPersistenceError(error => errors.push(error.message));
-			expect(errors[0]).toContain(refusal === "connection" ? "Failed to connect" : "read-only");
+			expect(errors[0]).toContain(
+				{ connection: "Failed to connect", "read-only": "read-only", permission: "permission denied" }[refusal],
+			);
 			expect(await storedSqlContent(client, sessionFile)).toBe("");
 
 			manager.appendMessage({ role: "user", content: "while refused", timestamp: Date.now() });
@@ -188,19 +192,6 @@ describe("errors that are not refusals still reject the open, as before", () => 
 			SessionManager.open(sessionFile, sessionDir, undefined, { initialCwd: dir.path() }),
 		).rejects.toBeInstanceOf(SessionLockError);
 		expect(fs.existsSync(sessionFile)).toBe(false);
-	});
-
-	it("a database permission error on the first write", async () => {
-		const client = new RefusingSqlClient(new SQL("sqlite::memory:"));
-		const storage = await SqlSessionStorage.create({ client });
-		const sessionFile = path.resolve("/sessions/permission/child.jsonl");
-
-		client.refusal = "permission";
-		await expect(
-			SessionManager.open(sessionFile, path.dirname(sessionFile), storage, { initialCwd: "/cwd" }),
-		).rejects.toThrow("permission denied");
-		client.refusal = undefined;
-		await client.end();
 	});
 
 	it("an ownership claim that throws on the first write", async () => {
