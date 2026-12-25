@@ -3171,6 +3171,7 @@ describe("AgentSession message pipeline", () => {
 		setMnemopiSessionState(session, {
 			aliasOf: undefined,
 			setSessionId(_sessionId: string) {},
+			agentStartRecallFoldDue: () => false,
 			conversationTracking() {
 				return {
 					lastRetainedTurn: 0,
@@ -3273,6 +3274,7 @@ describe("AgentSession message pipeline", () => {
 		setMnemopiSessionState(session, {
 			aliasOf: undefined,
 			setSessionId(_sessionId: string) {},
+			agentStartRecallFoldDue: () => false,
 			resetConversationTracking() {
 				remembered = false;
 			},
@@ -3371,6 +3373,7 @@ describe("AgentSession message pipeline", () => {
 		setMnemopiSessionState(session, {
 			aliasOf: undefined,
 			setSessionId(_sessionId: string) {},
+			agentStartRecallFoldDue: () => false,
 			resetConversationTracking() {
 				remembered = false;
 			},

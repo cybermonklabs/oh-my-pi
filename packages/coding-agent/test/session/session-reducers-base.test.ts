@@ -179,6 +179,7 @@ interface PluginReaders {
 	restorePhaseStallEntry: (branch: readonly unknown[]) => unknown;
 	branchHoldsWorkspaceRecreatedNotice: (branch: readonly unknown[], id: string) => boolean;
 	hasPreparedTrialPolicy: (entries: readonly unknown[]) => boolean;
+	staleAskLedgerOf: (value: unknown) => { prompted: Readonly<Record<string, string>> } | undefined;
 }
 let plugins: PluginReaders | undefined;
 
@@ -196,21 +197,35 @@ beforeAll(async () => {
 	// The plugins are no dependency of this package: their readers come from the tree OMP_TEST_RESUME_EXTENSIONS names.
 	const packages = envoy!.slice(0, -"pi-envoy/extensions/envoy.ts".length);
 	const load = (file: string) => import(`${packages}${file}`);
-	const [missed, cardAge, cardWake, receipts, records, transcript, branch, pictures, turns, stall, workspace, trial] =
-		await Promise.all([
-			load("pi-envoy/src/missed-messages.ts"),
-			load("pi-envoy/src/card-age.ts"),
-			load("pi-envoy/src/card-wake.ts"),
-			load("pi-envoy/src/dispatch-command-receipts.ts"),
-			load("pi-envoy/src/session-records.ts"),
-			load("pi-envoy/src/transcript-messages.ts"),
-			load("pi-envoy/src/transcript-branch.ts"),
-			load("pi-shared/src/delivery-pictures.ts"),
-			load("pi-shared/src/dispatch-user-turn.ts"),
-			load("pi-shared/src/phase-stall.ts"),
-			load("pi-legion/src/workspace-recreated.ts"),
-			load("pi-legion/src/arm-prompt-exposure.ts"),
-		]);
+	const [
+		missed,
+		cardAge,
+		cardWake,
+		receipts,
+		records,
+		transcript,
+		branch,
+		pictures,
+		turns,
+		stall,
+		workspace,
+		trial,
+		staleAsks,
+	] = await Promise.all([
+		load("pi-envoy/src/missed-messages.ts"),
+		load("pi-envoy/src/card-age.ts"),
+		load("pi-envoy/src/card-wake.ts"),
+		load("pi-envoy/src/dispatch-command-receipts.ts"),
+		load("pi-envoy/src/session-records.ts"),
+		load("pi-envoy/src/transcript-messages.ts"),
+		load("pi-envoy/src/transcript-branch.ts"),
+		load("pi-shared/src/delivery-pictures.ts"),
+		load("pi-shared/src/dispatch-user-turn.ts"),
+		load("pi-shared/src/phase-stall.ts"),
+		load("pi-legion/src/workspace-recreated.ts"),
+		load("pi-legion/src/arm-prompt-exposure.ts"),
+		load("envoy-client/src/stale-asks.ts"),
+	]);
 	plugins = {
 		registered,
 		replaySnapshot: missed.replaySnapshot,
@@ -230,6 +245,7 @@ beforeAll(async () => {
 		restorePhaseStallEntry: stall.restorePhaseStallEntry,
 		branchHoldsWorkspaceRecreatedNotice: workspace.branchHoldsWorkspaceRecreatedNotice,
 		hasPreparedTrialPolicy: trial.hasPreparedTrialPolicy,
+		staleAskLedgerOf: staleAsks.staleAskLedgerOf,
 	};
 }, 120_000);
 
@@ -634,8 +650,8 @@ function withoutRecords(value: unknown): unknown {
 
 /**
  * Each pi-envoy and pi-legion reducer beside the plugins' reader over every entry it replaces, as the plugins' own tests
- * compare them, and the record query of `pi-legion.trial-journal` beside a copy of the reader it replaced, which
- * pi-legion no longer holds.
+ * compare them, and `pi-envoy.stale-asks` and the record query of `pi-legion.trial-journal` each beside a copy of the
+ * reader it replaced, which the plugins no longer hold.
  */
 function pluginCases(readers: PluginReaders): BaseCase[] {
 	const reducer = (id: string): AnySessionReducer => {
@@ -694,6 +710,22 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 			reducer: reducer("pi-envoy.consumer-state"),
 			queries: (_view, session) => ({ own: session.envoySession, other: "other" }),
 			base: ({ all }, query) => readers.consumerSnapshot(all, query as string),
+		},
+		{
+			reducer: reducer("pi-envoy.stale-asks"),
+			queries: (_view, session) => ({ own: session.envoySession, other: "other" }),
+			// The reader the reducer replaced, `ledgerOf` of pi-envoy's src/stale-asks-stop.ts without the process's own
+			// cooldowns: the `prompted` map of the newest entry among every entry that names the session and that
+			// envoy-client's `staleAskLedgerOf` takes, else an empty map, where the reducer answers undefined.
+			base: ({ all }, query) => {
+				let prompted: Readonly<Record<string, string>> = {};
+				for (const data of customData(all, "envoy-stale-asks-prompted")) {
+					const ledger = data.session_id === query ? readers.staleAskLedgerOf(data) : undefined;
+					if (ledger) prompted = ledger.prompted;
+				}
+				return prompted;
+			},
+			adapt: answer => (answer === undefined ? {} : answer),
 		},
 		{ reducer: reducer("pi-envoy.held-notices"), queries: one, base: ({ all }) => readers.heldReplayNotices(all) },
 		{

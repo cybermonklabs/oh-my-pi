@@ -155,7 +155,10 @@ const UNJOURNALED_TRIAL_RECORD = {
 	},
 };
 
-/** The queries a pod's plugins read their reducers with, by reducer id; any other reducer is read once with none. */
+/**
+ * The queries a pod's plugins read their reducers with, by reducer id, and for `pi-envoy.stale-asks` also session
+ * "other", whose ledgers the generated sessions hold beside the session's own; any other reducer is read once with none.
+ */
 function pluginQueries(id: string, session: PodSession): unknown[] {
 	switch (id) {
 		case "pi-envoy.replay-ledger":
@@ -166,6 +169,8 @@ function pluginQueries(id: string, session: PodSession): unknown[] {
 			return [{ cards: new Set(session.cards), owed: new Set() }];
 		case "pi-envoy.consumer-state":
 			return [session.envoySession];
+		case "pi-envoy.stale-asks":
+			return [session.envoySession, "other"];
 		case "pi-envoy.handled-attempts":
 			return [{ attempts: [], messages: [] }];
 		case "pi-envoy.command-receipts":
