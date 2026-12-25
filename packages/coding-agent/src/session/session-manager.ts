@@ -243,6 +243,7 @@ import {
 	defaultSessionStorage,
 	DRAFT_ONLY_SESSION_MARKER,
 	FileSessionStorage,
+	isPostgresLeaseFenceTimeout,
 	isSameJournalFile,
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
@@ -2238,7 +2239,7 @@ export class SessionManager {
 	/**
 	 * Content or header changes no full rewrite has published yet (load
 	 * migration or sanitize, `rewriteEntries()`, header edits, a new file).
-	 * Appends never wait for it: the next full rewrite carries it.
+	 * Appends leave it to the next full rewrite unless a PostgreSQL lease fence timed out.
 	 */
 	#rewriteRequired = false;
 	/** What the session file durably holds; appends extend it and anything else republishes. */
@@ -2483,11 +2484,10 @@ export class SessionManager {
 	/** The {@link loadHistory} of {@link #history} in flight. */
 	#historyLoad: Promise<void> | undefined;
 	/**
-	 * The whole rewrite that a synchronous write of a session read from its newest compaction's cut on handed to
-	 * {@link #rewriteAtomically}, which reads the entries before the cut first (see {@link #rewriteWithHistory}). Never
-	 * rejects: a failure is latched, and flush and close report it.
+	 * An atomic rewrite queued by a synchronous write that needs older history
+	 * or to retry a PostgreSQL lease fence timeout. Failures are latched for flush and close.
 	 */
-	#historyRewrite: Promise<void> | undefined;
+	#pendingWholeRewrite: Promise<void> | undefined;
 	/**
 	 * A move off `file` (session `sessionId`) that a session read from its newest compaction's cut on owes: a write, a
 	 * refused claim or a lease loss found another writer owning the file while the entries before the cut were not
@@ -2646,12 +2646,9 @@ export class SessionManager {
 	 * once per failure episode, so the agent is warned once.
 	 */
 	#noteDiskFailure(errorLike: unknown): Error {
-		// A write the lease fence refused is no storage failure: the claim is lost, and the loss moves or stops the
-		// session (see #onSessionClaimLost); a subagent transcript follows its parent. Once a main session is sealed
-		// (a dispose's close), nothing moves or stops it any more, so the entries a write of its file carried are lost:
-		// that refusal is the failure close() reports. A stopped session reports through its stop. A subagent
-		// transcript (its path under its parent's stem) never takes that path, sealed or not: its claim is its parent's
-		// lease, which it neither moves off nor stops.
+		// Lease loss moves or stops a live session (see #onSessionClaimLost). A sealed main session instead
+		// reports a refused final write from close(). A stopped session reports its stop and a subagent
+		// follows its parent's lease.
 		if (errorLike instanceof SessionLeaseLostError) {
 			const file = this.#sessionFile;
 			const root = file ? sessionLeaseRoot(file) : undefined;
@@ -4901,13 +4898,15 @@ export class SessionManager {
 		}
 		if (stamp.layout.resumes.size > 0) this.#loadRevision++;
 		this.#durable = durableFrontier(stamp.generation, stamp.entryCount, bytes);
+		const allEntries = stamp.entryCount === this.#entries.length;
 		if (
-			stamp.entryCount === this.#entries.length &&
+			(allEntries || this.#owesLeaseFenceRewrite()) &&
 			stamp.revision === this.#bodyRevision &&
 			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)
 		) {
 			this.#rewriteRequired = false;
-			this.#clearDiskError();
+			// The body edit has landed even if appends that raced it still need confirmation.
+			if (allEntries) this.#clearDiskError();
 		}
 	}
 
@@ -5310,15 +5309,19 @@ export class SessionManager {
 		}
 		// Nothing more goes through a writer of a file the session moves off, as the move would close it.
 		if (this.#owesMoveOff()) this.#closeWriterEventually();
-		if (this.#historyRewrite) return;
+		this.#queueWholeRewrite();
+	}
+
+	#queueWholeRewrite(): void {
+		if (this.#pendingWholeRewrite) return;
 		const rewrite: Promise<void> = this.#rewriteAtomically()
 			.catch((error: unknown) => {
 				this.#noteDiskFailure(error);
 			})
 			.finally(() => {
-				if (this.#historyRewrite === rewrite) this.#historyRewrite = undefined;
+				if (this.#pendingWholeRewrite === rewrite) this.#pendingWholeRewrite = undefined;
 			});
-		this.#historyRewrite = rewrite;
+		this.#pendingWholeRewrite = rewrite;
 	}
 
 	/**
@@ -5599,6 +5602,11 @@ export class SessionManager {
 		// The size check and the writer read the store's view of the file: wait for its directory to load.
 		if (this.#sessionFile && this.#waitsForScope(this.#sessionFile)) {
 			this.#fileIsCurrent = false;
+			return;
+		}
+		// The pending rewrite's post-publish call must be able to send entries that raced it.
+		if (!this.#pendingWholeRewrite && !this.#queuedConflictRecovery && this.#owesLeaseFenceRewrite()) {
+			this.#queueWholeRewrite();
 			return;
 		}
 		// Not written yet, a structural change, another live owner, or bytes
@@ -6672,9 +6680,8 @@ export class SessionManager {
 		// An append to this file that is still running (a stopped work pool's discards) lands first,
 		// so the session loads it and its next entry follows it. `#open` waits before its own load.
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
-		// A whole rewrite that waits for the entries before the newest compaction's cut of the session left
-		// (#rewriteWithHistory) publishes it, or the sibling it moves to, before the switch reads anything.
-		await this.#historyRewrite;
+		// Let the old session finish a queued rewrite before its entries and claim are replaced.
+		await this.#pendingWholeRewrite;
 		// Entries that wait for the store to load the session file are written to it before the switch leaves it; when
 		// that load fails, the switch rejects with the failure, as flush() does, and changes nothing.
 		const loadFailure = await this.#writeEntriesWaitingForLoad();
@@ -6827,11 +6834,11 @@ export class SessionManager {
 				pass < GAP_DRAIN_PASSES &&
 				(this.#diskTail !== drainedTail ||
 					this.#queuedConflictRecovery ||
-					this.#historyRewrite ||
+					this.#pendingWholeRewrite ||
 					this.#pendingAppendConfirmations.size > 0);
 				pass++
 			) {
-				await this.#historyRewrite;
+				await this.#pendingWholeRewrite;
 				await this.#drainWrites();
 				for (let wait = 0; this.#queuedConflictRecovery && wait <= MAX_WRITE_CONFLICT_RECOVERIES; wait++) {
 					await this.#queuedConflictRecovery;
@@ -7928,9 +7935,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Start the load of `file` by its key as {@link #scopeLoad}. When it lands, the entries that waited are written
-	 * as an append would write them, or, after a {@link seal}, left to {@link close} ({@link #closeOwesPublish}); a
-	 * failed load is reported as a failed write is, and kept as {@link #failedScopeLoad}.
+	 * Load `file` by key before resuming writes that depend on the index.
+	 * After a seal those writes belong to close. A failure is latched with the failed scope.
 	 */
 	#startScopeLoad(file: string): void {
 		const load: Promise<void> = (async () => {
@@ -7939,7 +7945,7 @@ export class SessionManager {
 			() => {
 				if (this.#scopeLoad === load) this.#scopeLoad = undefined;
 				if (this.#failedScopeLoad?.file === file) this.#failedScopeLoad = undefined;
-				if (this.#hasUnsavedEntries()) {
+				if (this.#hasUnsavedEntries() || this.#owesLeaseFenceRewrite()) {
 					if (this.#released) this.#closeOwesPublish = true;
 					else this.#appendToCurrentSessionFile();
 				}
@@ -8655,9 +8661,7 @@ export class SessionManager {
 	 * the current file, this waits for the delete to settle first. After an
 	 * `OMP_SESSION_EXCLUSIVE=1` stop it rejects with the stop
 	 * ({@link SessionExclusiveStopError}) while storage does not hold every entry.
-	 * A whole rewrite that waits for the entries before the newest compaction's
-	 * cut (see {@link #rewriteWithHistory}) lands first, its move to a sibling
-	 * and that sibling's artifact copy included.
+	 * A queued whole rewrite settles first along with any sibling's artifact copy.
 	 */
 	async flush(): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
@@ -8669,7 +8673,7 @@ export class SessionManager {
 		for (let pass = 0; pass < 4; pass++) {
 			// Failures below are reported through the latch; whether they cost an
 			// entry is decided once everything has settled.
-			await this.#historyRewrite;
+			await this.#pendingWholeRewrite;
 			await this.#scheduleDiskWork(async () => {
 				const writer = this.#writer;
 				if (writer?.isOpen() && !writer.getError()) await writer.flush();
@@ -8683,7 +8687,7 @@ export class SessionManager {
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
 			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle();
-			if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#historyRewrite) break;
+			if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) break;
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
 		}
@@ -8748,7 +8752,7 @@ export class SessionManager {
 	flushSyncThenConfirm(): Promise<void> | undefined {
 		if (!this.#storage.defersSyncPublish) {
 			this.flushSync();
-			return this.#historyRewrite ? this.flush() : undefined;
+			return this.#pendingWholeRewrite ? this.flush() : undefined;
 		}
 		let flushed: Promise<void>;
 		try {
@@ -8956,6 +8960,11 @@ export class SessionManager {
 		return SessionManager.#refusedSessions.get(SessionManager.#storeKey(this.#storage))?.has(this) ?? false;
 	}
 
+	/** A whole body edit may still be pending even when every entry has a stored line. */
+	#owesLeaseFenceRewrite(): boolean {
+		return this.#rewriteRequired && this.#waitsForStore() && isPostgresLeaseFenceTimeout(this.#diskFailure);
+	}
+
 	/**
 	 * A write just landed on `storage`: send the oldest session the store
 	 * refused, other than `sender`, once more, after the landing write returns.
@@ -9005,18 +9014,21 @@ export class SessionManager {
 	}
 
 	/**
-	 * One more write of this live session's entries after the store refused
-	 * them: the write its next append would make (the missing tail, or the
-	 * whole body where the durable frontier is lost), under its atomic
-	 * persistence lock so it never overlaps a repair, and settled before this
-	 * resolves. A session that wrote meanwhile, or is closing, is left alone.
-	 * Never rejects: a refusal is latched and keeps the session queued.
+	 * Retry a live session's refused write under its atomic persistence lock.
+	 * A PostgreSQL lease fence timeout can leave a whole body edit pending even when no entry is missing.
+	 * Otherwise send the missing entries as the next append would.
 	 */
 	async #resendRefusedEntries(): Promise<void> {
 		try {
 			await this.#withAtomicPersistenceLock(async () => {
-				if (this.#released || this.#atomicEntryBatch || !this.#sessionFile || !this.#hasUnsavedEntries()) return;
-				this.#appendToCurrentSessionFile();
+				if (this.#released || this.#atomicEntryBatch || !this.#sessionFile) return;
+				const rewrite = this.#owesLeaseFenceRewrite();
+				if (!rewrite && !this.#hasUnsavedEntries()) return;
+				if (!rewrite || !this.#pendingWholeRewrite) this.#appendToCurrentSessionFile();
+				if (rewrite) {
+					await this.#scopeSettled();
+					await this.#pendingWholeRewrite;
+				}
 				await Promise.all(this.#pendingAppendConfirmations);
 			});
 		} catch {
@@ -9188,9 +9200,8 @@ export class SessionManager {
 		// entry is decided once everything has settled, as in flush(). A prior
 		// `flushSync` can self-conflict with this manager's own unconfirmed
 		// deferred publish, so the drain still runs and that publish can confirm.
-		// A whole rewrite that waits for the entries before the newest
-		// compaction's cut lands first (see #rewriteWithHistory).
-		await this.#historyRewrite;
+		// Settle any queued rewrite before healing the tail or closing the writer.
+		await this.#pendingWholeRewrite;
 		if (this.#sessionFile && this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle(true);
 		await this.#scheduleDiskWork(async () => {
 			const hadWriter = this.#writer !== undefined;
@@ -9212,12 +9223,12 @@ export class SessionManager {
 		// A parent follow publishes this transcript in the parent's sibling before the claim goes.
 		for (
 			let pass = 0;
-			(this.#parentMoveFollow || this.#queuedConflictRecovery || this.#historyRewrite) && pass < 4;
+			(this.#parentMoveFollow || this.#queuedConflictRecovery || this.#pendingWholeRewrite) && pass < 4;
 			pass++
 		) {
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
-			await this.#historyRewrite;
+			await this.#pendingWholeRewrite;
 			await this.#scheduleDiskWork(async () => {
 				await this.#storage.drain(this.#sessionFile);
 			}).catch(() => undefined);
@@ -10889,11 +10900,11 @@ export class SessionManager {
 	}
 
 	/**
-	 * Rewrite the session file after in-place entry updates (e.g. pruning old tool
-	 * outputs). Use sparingly. It persists content changes only; re-parenting
-	 * entries in place is not supported. A failed rewrite leaves later appends
-	 * incremental, and its edits reach the file with the next full rewrite.
-	 * Field updates that {@link patchEntries} can describe go through it instead.
+	 * Rewrite the session file after in-place entry updates such as pruning tool output.
+	 * Entry parents must stay the same. Use {@link patchEntries} for changes it can describe.
+	 * After a PostgreSQL lease fence timeout, the next append or a successful write
+	 * by another session on the same store retries the rewrite. After other failures,
+	 * appends stay incremental until the next full rewrite carries the edits.
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.#bodyRevision++;

@@ -130,6 +130,7 @@
 
 ### Fixed
 
+- PostgreSQL-backed sessions keep their ID when a write's lease check times out. The next persistence attempt checks ownership again before saving pending entries or edits.
 - `omp --restore` and `/restart` go on only with the subagents that were active in the session's last run, not with ones an earlier run cut off and later runs left alone; a session last run by an older omp, which records no run boundary, has no subagent restored ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))
 - `omp --restore` checks bounded transcript windows before loading conversations and registers only the matching subagents it needs, without scanning the full roster.
 - The first subagent started after a restart no longer waits for a scan of every earlier transcript in its session tree before its session exists. Its prompt lists the live peers and counts the parked peers already known; `history://`, `agent://`, messages to parked agents and restore still find parked agents on demand. In a session tree of 4,341 transcripts in SQL session storage, creating that subagent's session had taken 1,120,515 ms.

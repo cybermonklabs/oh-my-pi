@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as net from "node:net";
 import * as path from "node:path";
 import {
+	isSessionStoreOutage,
 	SessionLeaseLostError,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -988,7 +989,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 	);
 
 	it(
-		"refuses an append whose lease row another transaction holds past 2 s, with SessionLeaseLostError, writing nothing",
+		"refuses an append past the fence's lock bound while keeping the claim and writing nothing",
 		async () => {
 			await using rig = await openRig(url);
 			const { writer, stored } = await warmWriter(rig);
@@ -1001,10 +1002,10 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 				await unlock();
 			}
 			const waitedMs = performance.now() - started;
-			expect(error).toBeInstanceOf(SessionLeaseLostError);
-			expect(error).toMatchObject({ path: rig.file, sessionId: ID });
+			expect(isSessionStoreOutage(error)).toBe(true);
+			expect(error).toMatchObject({ cause: { errno: "55P03" } });
 			expect({ withinTheFenceBound: waitedMs >= 1900 && waitedMs < 4500 }).toEqual({ withinTheFenceBound: true });
-			expect(rig.storage.sessionClaimLost?.(ID)).toBe(true);
+			expect(rig.storage.sessionClaimLost?.(ID)).toBe(false);
 			await writer.close().catch(() => undefined);
 			expect((await rig.db.row(rig.file))?.content).toBe(stored);
 		},

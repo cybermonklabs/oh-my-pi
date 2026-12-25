@@ -235,17 +235,13 @@ export class SessionLeaseLostError extends Error {
  */
 type StoreRefusal = "outage" | "permission";
 
-/**
- * The code of {@link storeUnavailable}'s errors: a store omp knows no error codes of (a
- * `SessionStorageModuleHost` provider's) that cannot reach its backing service for now.
- */
 const SESSION_STORE_UNAVAILABLE_CODE = "ERR_SESSION_STORE_UNAVAILABLE";
 
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
  * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; a SQLite database that is full, or read-only; and a provider's store that
- * cannot reach its service ({@link storeUnavailable}).
+ * closed or not answered; a SQLite database that is full, or read-only; and a store's
+ * explicit temporary refusal ({@link storeUnavailable}).
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ENOSPC: "outage",
@@ -262,14 +258,24 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 };
 
 /**
- * The error a store throws for a write its backing service could not take for now (a server that is
- * down or unreachable). omp counts it as an outage, as a refused PostgreSQL connection: a session keeps
- * its entries and writes them once the store accepts writes again. `cause` is the transport's own error.
+ * A store can report a temporary refusal when a write must wait, such as
+ * when a lease check times out with ownership unconfirmed. The session
+ * keeps pending changes for persistence recovery. `cause` is the original error.
  */
 export function storeUnavailable(message: string, cause?: unknown): Error {
 	const error = new Error(message, cause === undefined ? undefined : { cause });
 	return Object.assign(error, { code: SESSION_STORE_UNAVAILABLE_CODE });
 }
+
+/** Recognize the SQL store's temporary refusal when its PostgreSQL lease fence times out. */
+export function isPostgresLeaseFenceTimeout(error: unknown): boolean {
+	if (!(error instanceof Error) || !("code" in error) || error.code !== SESSION_STORE_UNAVAILABLE_CODE) {
+		return false;
+	}
+	const cause: unknown = error.cause;
+	return cause instanceof Error && "errno" in cause && cause.errno === "55P03";
+}
+
 /**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
  * read-only transaction (25006, a pooled backend left read-only), a full disk (53100), too many

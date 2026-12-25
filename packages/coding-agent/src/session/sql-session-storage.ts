@@ -44,6 +44,7 @@ import {
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
+	storeUnavailable,
 	storedSessionHeader,
 	storedSessionId,
 	tryAcquireSessionLease,
@@ -1241,11 +1242,7 @@ const LEASE_SWEEP_LOCK_BOUND_MS = 2000;
  * in flight that commits within it, and sees that write.
  */
 const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
-/**
- * How long a write's fence waits for another transaction's lock of the
- * lease row (a takeover's update in flight): a fence that waited this long
- * refuses the write, the session held by the other process.
- */
+/** Bound fence waits on lease locks, which either a heartbeat or a takeover can hold. */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
  * The PostgreSQL heartbeat's local lock wait and idle-in-transaction bounds.
@@ -4985,17 +4982,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * and sees what the write committed. For a session this store does not
 	 * hold, PostgreSQL's fence takes the shared advisory lock instead, and
 	 * MySQL's fence locks the row or its gap.
-	 * A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
-	 * another transaction's lock (a takeover in flight), then refuses the
-	 * write: another process holds the session. On MySQL and MariaDB a fence
-	 * read refused by another transaction's lock throws the whole transaction
-	 * away, and the write runs again from its start within that bound, so no
-	 * statement of the write ever runs after a refusal in the same
-	 * transaction, which MariaDB with `innodb_rollback_on_timeout` ON has
-	 * already rolled back (see {@link retryLockRefusals}). PostgreSQL's fence
-	 * reads wait within its `lock_timeout`, in one attempt. A SQLite claim has
-	 * no lease row: `BEGIN IMMEDIATE` already keeps every other writer out,
-	 * and its OS lock keeps every other claimant.
+	 * A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for another
+	 * transaction's lock. A PostgreSQL lock timeout leaves ownership
+	 * unconfirmed, so it aborts the write and preserves the claim for a
+	 * later check. MySQL and MariaDB retry a refused lock read in a new
+	 * transaction within that bound. MariaDB with `innodb_rollback_on_timeout`
+	 * ON may already have rolled the transaction back (see {@link retryLockRefusals}).
+	 * A SQLite claim has no lease row. `BEGIN IMMEDIATE` excludes other writers
+	 * and the OS lock excludes other claimants.
 	 */
 	async #fencedTransaction(
 		operation: PgOperation,
@@ -5051,6 +5045,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// Nothing more runs in this transaction: MariaDB may have rolled it back already.
 				if (!postgres && performance.now() < deadline) throw new FenceLockRefused(err);
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId });
+				if (postgres) throw storeUnavailable("PostgreSQL session lease check timed out", err);
 			}
 			throw this.#fenceRefusal(fence);
 		}
@@ -5074,11 +5069,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the holder written in, see {@link LeaseQueries.fenceText}, then `SET
 	 * LOCAL lock_timeout TO DEFAULT`, so the append waits for the session
 	 * row's lock as the login's default says); `work` sends the second, the
-	 * append statement ({@link DialectQueries.pgAppend}); `COMMIT` is the
-	 * third. Within its bound the fence refuses as {@link #runFences} does,
-	 * and a fence whose wait passed it refuses the write the same way. A fence
-	 * of a session id that is not canonical runs as {@link #fencedTransaction}
-	 * runs it, its values bound, in round trips of its own.
+	 * append statement ({@link DialectQueries.pgAppend}) and `COMMIT` is the
+	 * third round trip. A PostgreSQL fence timeout aborts the write while
+	 * keeping any claim. A noncanonical session id uses
+	 * {@link #fencedTransaction} with bound values.
 	 */
 	async #appendTransaction(
 		operation: "append" | "appendBatch",
@@ -5119,7 +5113,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// In the first round trip only the fence waits for a lock.
 				if (!fence || fenced || !isLockTimeoutError(err)) throw err;
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
-				throw this.#fenceRefusal(fence);
+				throw storeUnavailable("PostgreSQL session lease check timed out", err);
 			}
 		});
 	}
