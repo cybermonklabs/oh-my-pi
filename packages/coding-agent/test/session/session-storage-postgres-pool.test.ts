@@ -7,7 +7,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { POSTGRES_TRANSACTION_POOLER, until } from "./sql-session-lease-fixture";
 
 const POSTGRES_DSN = process.env.OMP_TEST_POSTGRES_DSN;
-const POOL_MAX = 4;
+const POOL_MAX = 2;
 const IDLE_WAIT_TIMEOUT_MS = 25_000;
 const POLL_INTERVAL_MS = 50;
 
