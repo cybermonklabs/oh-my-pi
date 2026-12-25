@@ -1030,8 +1030,23 @@ mod tests {
 					&& out.lines().any(|line| line == COMPLETE),
 				"{test} did not complete exactly in its child:\n{out}{err}"
 			);
-			print!("{out}");
-			eprint!("{err}");
+			// Pass on only what the test printed in its child, not libtest's
+			// lines or COMPLETE, as builtins' own_process does: a skip printed
+			// there must still reach this test's output.
+			let started = format!("test {test} ... ");
+			for line in out.lines() {
+				let line = line.strip_prefix(started.as_str()).unwrap_or(line);
+				let libtest = line.is_empty()
+					|| line == "ok"
+					|| line.starts_with("running ")
+					|| line.starts_with("test result: ");
+				if !libtest && line != COMPLETE {
+					println!("{line}");
+				}
+			}
+			for line in err.lines().filter(|line| !line.is_empty()) {
+				eprintln!("{line}");
+			}
 			return;
 		}
 
