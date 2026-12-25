@@ -62,6 +62,11 @@ export interface Args {
 	resume?: string | true;
 	resumeInCwd?: boolean;
 	/**
+	 * `--allow-unleased-resume`: this command's explicit opt-in to resume a session on a store that takes no ownership
+	 * lease (Redis, a module's store), where another omp process could write the same session.
+	 */
+	allowUnleasedResume?: boolean;
+	/**
 	 * `--restore`: resume the session {@link resume} names, then go on with what its last
 	 * process left unfinished (the turn it was in, the subagents it was running).
 	 */
@@ -396,6 +401,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			result.continue = true;
 		} else if (arg === "--resume-in-cwd") {
 			result.resumeInCwd = true;
+		} else if (arg === "--allow-unleased-resume") {
+			result.allowUnleasedResume = true;
 		} else if (arg === "--from-claude") {
 			result.fromClaude = true;
 		} else if (arg === "--from-codex") {

@@ -51,7 +51,14 @@ for (const [kind, url] of configs) {
 				modelRegistry: new ModelRegistry(auth, tmp.join("models.yml")),
 				agentId: "Main",
 			});
-			await handleRpcSessionChange(session, { type: "switch_session", sessionPath: file });
+			// This store takes no ownership lease (Redis), so RPC `switch_session` to a stored session is refused
+			// without the command's own `allowUnleasedResume`: this case switches on purpose, to see which id its
+			// consumers then report. A store that leases ignores the field.
+			await handleRpcSessionChange(session, {
+				type: "switch_session",
+				sessionPath: file,
+				allowUnleasedResume: true,
+			});
 			const switched = manager.getSessionId();
 			await session.reload();
 			const reloaded = manager.getSessionId();

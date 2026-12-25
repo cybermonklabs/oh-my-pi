@@ -5337,6 +5337,8 @@ pub struct OpenSessionParams {
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
 	pub model_id: Option<String>,
+	#[serde(rename = "allowUnleasedResume", default, skip_serializing_if = "Option::is_none")]
+	pub allow_unleased_resume: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5630,6 +5632,8 @@ pub struct SwitchSessionParams {
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
 	pub model_id: Option<String>,
+	#[serde(rename = "allowUnleasedResume", default, skip_serializing_if = "Option::is_none")]
+	pub allow_unleased_resume: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6426,7 +6430,7 @@ impl Command for NewSessionCommand {
 	}
 }
 
-/// Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
+/// Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request. On a session store that takes no ownership lease (Redis, a module's store) a resume fails unless allowUnleasedResume is true.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenSessionCommand {
 	#[serde(rename = "sessionDir")]
@@ -6435,6 +6439,8 @@ pub struct OpenSessionCommand {
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
 	pub model_id: Option<String>,
+	#[serde(rename = "allowUnleasedResume", default, skip_serializing_if = "Option::is_none")]
+	pub allow_unleased_resume: Option<bool>,
 }
 
 impl Command for OpenSessionCommand {
@@ -7174,7 +7180,7 @@ impl Command for ExportHtmlCommand {
 	}
 }
 
-/// Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.
+/// Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session. On a session store that takes no ownership lease (Redis, a module's store) the switch fails and keeps the current session unless allowUnleasedResume is true.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwitchSessionCommand {
 	#[serde(rename = "sessionPath")]
@@ -7183,6 +7189,8 @@ pub struct SwitchSessionCommand {
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
 	pub model_id: Option<String>,
+	#[serde(rename = "allowUnleasedResume", default, skip_serializing_if = "Option::is_none")]
+	pub allow_unleased_resume: Option<bool>,
 }
 
 impl Command for SwitchSessionCommand {

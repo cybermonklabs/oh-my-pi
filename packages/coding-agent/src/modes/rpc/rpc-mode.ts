@@ -1063,7 +1063,13 @@ export async function handleRpcSessionChange(
 		}
 
 		case "switch_session": {
-			const options = requestedModel ? { model: requestedModel } : undefined;
+			const options =
+				requestedModel || command.allowUnleasedResume === true
+					? {
+							...(requestedModel ? { model: requestedModel } : {}),
+							...(command.allowUnleasedResume === true ? { allowUnleasedResume: true } : {}),
+						}
+					: undefined;
 			const cancelled = !(await session.switchSession(command.sessionPath, options));
 			if (!cancelled) subagentRegistry?.clear();
 			return { type: "switch_session", data: { cancelled } };
@@ -1103,7 +1109,8 @@ export type RpcOpenSessionSession = Pick<
  *
  * With `model`, the session uses that model instead of its saved one, like an
  * explicit `--model`; otherwise a saved model that cannot be restored fails the
- * switch (see {@link AgentSession.switchSession}).
+ * switch (see {@link AgentSession.switchSession}). `allowUnleasedResume` is the
+ * call's opt-in to resume on a store that takes no ownership lease.
  *
  * @throws Error when the process runs without session persistence (`--no-session`).
  */
@@ -1112,6 +1119,7 @@ export async function openRpcSession(
 	sessionDir: string,
 	subagentRegistry?: RpcSubagentResetRegistry,
 	model?: Model,
+	allowUnleasedResume = false,
 ): Promise<RpcOpenSessionResult> {
 	if (!session.sessionFile) throw new Error("open_session requires session persistence (omit --no-session)");
 	const dir = path.resolve(sessionDir);
@@ -1124,7 +1132,12 @@ export async function openRpcSession(
 	let cancelled = false;
 	if (!alreadyOpen) {
 		cancelled = latest
-			? !(await session.switchSession(latest, model ? { model } : undefined))
+			? !(await session.switchSession(
+					latest,
+					model || allowUnleasedResume
+						? { ...(model ? { model } : {}), ...(allowUnleasedResume ? { allowUnleasedResume: true } : {}) }
+						: undefined,
+				))
 			: !(await session.newSession({ sessionDir: dir }));
 		if (!cancelled) subagentRegistry?.clear();
 	}
@@ -2436,7 +2449,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await goalController.beginSessionChange();
 				let result: RpcOpenSessionResult | undefined;
 				try {
-					result = await openRpcSession(session, command.sessionDir, subagentRegistry, requestedModel);
+					result = await openRpcSession(
+						session,
+						command.sessionDir,
+						subagentRegistry,
+						requestedModel,
+						command.allowUnleasedResume === true,
+					);
 				} finally {
 					// Opening the session that is already open leaves a live run going (see below).
 					await goalController.endSessionChange({ detachedRun: session.sessionFile !== fileBeforeOpen });

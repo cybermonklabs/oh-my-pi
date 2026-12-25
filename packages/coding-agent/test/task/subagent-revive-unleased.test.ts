@@ -262,3 +262,26 @@ it("frees the journal when the failed revive's own disposal fails, and keeps the
 		unchanged: fs.readFileSync(spawned.sessionFile, "utf8") === transcript,
 	}).toEqual({ free: true, unchanged: true });
 });
+
+it("judges the revive as an entry point before it writes, so a leaseless store gets to judge it", async () => {
+	const spawned = await parkedSubagent("ReviveClaimsAtEntry");
+	// The leaseless-store rule reaches a revive only when its lease confirmation says it is an entry point, and no
+	// subagent build can pass `allowUnleasedResume` instead (`task/spawn-spec.ts` records it as "N").
+	// `createAgentSession` confirms an entry-point lease of its own LATER, so this asserts the FIRST confirmation on
+	// this journal, which is the builder's own before its first write: a filter over every confirmation would pass
+	// with the flag dropped here. What the flag then decides is covered on a real leaseless store in
+	// `test/session/leaseless-store-resume.test.ts`.
+	const seen: Array<{ file: string | undefined; options: unknown }> = [];
+	const confirmWriterLease = SessionManager.prototype.confirmWriterLease;
+	vi.spyOn(SessionManager.prototype, "confirmWriterLease").mockImplementation(function (
+		this: SessionManager,
+		options?: Parameters<SessionManager["confirmWriterLease"]>[0],
+	) {
+		seen.push({ file: this.getSessionFile(), options });
+		return confirmWriterLease.call(this, options);
+	});
+	await env.revive(spawned.id);
+	const onThisJournal = seen.filter(claim => claim.file === spawned.sessionFile);
+	expect(onThisJournal.length).toBeGreaterThan(0);
+	expect(onThisJournal[0]?.options).toMatchObject({ entryPoint: true });
+});

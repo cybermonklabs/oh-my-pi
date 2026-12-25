@@ -148,6 +148,7 @@ const OPTION_COMPARES = {
 	agentRegistry: "data",
 	allowRestrictedCustomTools: "data",
 	allowSessionModelFallback: "data",
+	allowUnleasedResume: "data",
 	appendSystemPrompt: "data",
 	autoApprove: "data",
 	autoTitle: "data",

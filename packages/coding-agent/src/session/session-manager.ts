@@ -257,15 +257,17 @@ import {
 	type SessionClaimHolder,
 	SessionHeldElsewhereError,
 	SessionLeaseLostError,
-	type SessionLeaseUnavailableError,
+	SessionLeaseUnavailableError,
 	SessionReadConflictError,
 	type SessionStorage,
 	type SessionStorageWriter,
+	SessionStoreUnleasedError,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
 	sessionLeaseRoot,
+	sessionStoreTakesNoLease,
 	unleasedClaimError,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
@@ -352,6 +354,13 @@ type StoredTranscriptState =
 export function mintSessionId(): string {
 	return Bun.randomUUIDv7();
 }
+
+/**
+ * The managers of this thread that an agent loop owns ({@link SessionManager.claimForWriting}): on a store that takes
+ * no ownership lease, a subagent transcript in the artifacts directory of a journal one of them holds goes on as
+ * that journal's tree does. Weak, so a manager nobody holds drops out.
+ */
+const writerManagers = new Set<WeakRef<SessionManager>>();
 
 /**
  * Whether this process runs under `OMP_SESSION_EXCLUSIVE=1`: its launcher
@@ -1194,6 +1203,8 @@ interface SessionManagerStateSnapshot {
 	history: SessionHistory | undefined;
 	/** Whether the session was opened from the store (see `#openedFromStore`): its id then, else undefined. */
 	openedFromStore: string | undefined;
+	/** The session the opt-in to resume on a store that takes no lease was given for (see `#unleasedConsent`). */
+	unleasedConsent: string | undefined;
 }
 
 /** {@link SessionManager.coldStoreStats}: how much of the session lives in its cold entry store. */
@@ -2045,6 +2056,12 @@ export class SessionManager {
 	 */
 	static readonly transcriptLoads = { partial: 0, full: 0, history: 0, recovery: 0 };
 	/**
+	 * How many managers of this process registered as writers of a store that takes no ownership lease (see
+	 * `writerManagers`, which only such a store reads and sweeps). A store that leases registers none, so this stays
+	 * where it was. For tests and measurements.
+	 */
+	static writerRegistrations = 0;
+	/**
 	 * Full-history retries by the reason the bounded reader could not answer, and reducer-window operations' local
 	 * whole reads by the reason their window was refused ({@link readReducerWindow}). Keys are refusal reasons, not
 	 * operation labels; a byte-limit reason includes its operation label when constructed.
@@ -2533,13 +2550,27 @@ export class SessionManager {
 	 */
 	#writerOwned = false;
 	/** The lease {@link confirmWriterLease} last confirmed, with the claim held before it, for {@link startAgentLoop}. */
-	#startGrant: { lease: WriterLease; claimBefore: SessionClaimRecord | undefined } | undefined;
+	#startGrant:
+		| {
+				lease: WriterLease;
+				claimBefore: SessionClaimRecord | undefined;
+				options: { allowUnleasedResume?: boolean; entryPoint?: boolean } | undefined;
+		  }
+		| undefined;
 	/**
 	 * The id of the session the last load adopted from the store, unless that load read again the journal this
 	 * manager already had (a reload keeps the value it had). Cleared by a new session. While it is the id this
 	 * manager has, the session is a resume ({@link #isResume}): one this manager opened rather than created.
 	 */
 	#openedFromStore: string | undefined;
+	/**
+	 * The id of the session this manager resumed with the call's explicit opt-in on a store that takes no ownership
+	 * lease (`allowUnleasedResume`). Bound to that session: a load of another one, or a new session, clears it, so
+	 * coming back to the session later needs the opt-in again.
+	 */
+	#unleasedConsent: string | undefined;
+	/** This manager's entry in {@link writerManagers}, once an agent loop owns it. */
+	#writerRef: WeakRef<SessionManager> | undefined;
 	/**
 	 * Journals this manager handed to a clone of itself
 	 * ({@link cloneCurrentSession}), by session id, while that clone still
@@ -3044,8 +3075,8 @@ export class SessionManager {
 	 * second caller taking it over while the first is still starting is not a
 	 * state this reverses.
 	 */
-	claimForWriting(): () => void {
-		return this.#claimForWriting(this.#sessionClaim);
+	claimForWriting(options?: { allowUnleasedResume?: boolean; entryPoint?: boolean }): () => void {
+		return this.#claimForWriting(this.#sessionClaim, options);
 	}
 
 	/**
@@ -3058,9 +3089,11 @@ export class SessionManager {
 	 * A resume nobody has claimed yet is first claimed as an open is ({@link claimOpenedSession}). A session another
 	 * live process holds moves to a sibling first, which is the session the loop then writes under its own lease: the
 	 * held journal is never written. A manager that persists nothing has no journal to lease: it gets
-	 * {@link NO_JOURNAL}.
+	 * {@link NO_JOURNAL}. `options` go to the {@link startAgentLoop} that takes this lease, which judges them as
+	 * {@link claimForWriting} does: the wait itself judges no consent, so a store that takes no ownership lease is
+	 * judged once, by the start that follows it.
 	 */
-	async confirmWriterLease(): Promise<WriterGrant> {
+	async confirmWriterLease(options?: { allowUnleasedResume?: boolean; entryPoint?: boolean }): Promise<WriterGrant> {
 		if (!this.#persist || !this.#sessionFile) return NO_JOURNAL;
 		const claimBefore = this.#sessionClaim;
 		if (!this.#writerOwned && this.#isResume() && claimBefore?.sessionId !== this.#sessionId) {
@@ -3078,7 +3111,7 @@ export class SessionManager {
 		if (!sessionFile) return NO_JOURNAL;
 		try {
 			const lease = await this.#writeLease(sessionFile);
-			this.#startGrant = { lease, claimBefore };
+			this.#startGrant = { lease, claimBefore, options };
 			return lease;
 		} catch (error) {
 			// A resume whose claim the store answered without its lease (its claim statement failed) gives it back.
@@ -3113,18 +3146,40 @@ export class SessionManager {
 				? this.#sessionClaim?.lease
 				: this.#unclaimedLease;
 		if (grant !== current) throw new SessionLeaseLostError(sessionFile ?? grant.file, this.#sessionId);
-		return this.#claimForWriting(startGrant?.lease === grant ? startGrant.claimBefore : this.#sessionClaim);
+		return startGrant?.lease === grant
+			? this.#claimForWriting(startGrant.claimBefore, startGrant.options)
+			: this.#claimForWriting(this.#sessionClaim);
 	}
 
 	/** {@link claimForWriting}, whose undo gives back any claim other than `claimBefore`, the one held before it. */
-	#claimForWriting(claimBefore: SessionClaimRecord | undefined): () => void {
+	#claimForWriting(
+		claimBefore: SessionClaimRecord | undefined,
+		options?: { allowUnleasedResume?: boolean; entryPoint?: boolean },
+	): () => void {
 		const alreadyOwned = this.#writerOwned;
 		this.#writerOwned = true;
 		this.#claimSession();
-		const refusal = this.#unleasedResumeRefusal();
+		const refusal =
+			this.#unleasedResumeRefusal() ??
+			// A store that takes no ownership lease refuses a person's or an agent's resume (the loop
+			// `createAgentSession` builds); a program claiming its own session in process is not refused, since that
+			// is not the two-process case and there is nobody to tell. A store that DOES lease is checked above on
+			// every path: a lease it cannot take is a conflict this process can see.
+			(options?.entryPoint === true && this.#isResume()
+				? this.#leaselessRefusal(this.#sessionId, this.#sessionFile, options.allowUnleasedResume === true)
+				: undefined);
 		if (refusal) {
 			this.#writerOwned = alreadyOwned;
 			throw refusal;
+		}
+		const consentBefore = this.#unleasedConsent;
+		if (options?.allowUnleasedResume && this.#isResume()) this.#unleasedConsent = this.#sessionId;
+		// Only a store that takes no ownership lease reads this registry (a subagent transcript goes on as the tree
+		// it belongs to does), and only its own reads sweep it, so a store that leases registers nothing.
+		if (!this.#writerRef && sessionStoreTakesNoLease(this.#storage)) {
+			this.#writerRef = new WeakRef(this);
+			writerManagers.add(this.#writerRef);
+			SessionManager.writerRegistrations++;
 		}
 		if (alreadyOwned) return () => {};
 		let undone = false;
@@ -3132,6 +3187,9 @@ export class SessionManager {
 			if (undone) return;
 			undone = true;
 			if (!this.#writerOwned) return;
+			// A startup that never reached its agent loop leaves no opt-in behind: a later call on this manager
+			// gives its own, or is refused.
+			this.#unleasedConsent = consentBefore;
 			this.#writerOwned = false;
 			const claimed = this.#sessionClaim;
 			if (claimed === claimBefore) return;
@@ -3140,6 +3198,50 @@ export class SessionManager {
 			// claim this manager no longer holds must not read as held.
 			this.#sessionClaim = undefined;
 		};
+	}
+
+	/**
+	 * Refuse here, before this caller writes anything, when a person's or an agent's resume of the session this
+	 * manager has may not go on: its store takes no ownership lease and the call did not opt in
+	 * ({@link SessionStoreUnleasedError}), or its claim holds no lease at all
+	 * ({@link SessionLeaseUnavailableError}, which refuses on every path).
+	 *
+	 * An entry point that WRITES before it claims calls this first: the CLI's relocation of a session whose
+	 * directory is gone rewrites the journal's cwd, and a subagent revive rewrites its header's workspace roots,
+	 * both before `createAgentSession` or `claimOpenedSession` would have judged the resume. A refusal after such
+	 * a write has already changed a journal another omp process may hold.
+	 */
+	assertResumableAtEntry(options?: { allowUnleasedResume?: boolean }): void {
+		const refusal =
+			this.#unleasedResumeRefusal() ??
+			(this.#isResume()
+				? this.#leaselessRefusal(this.#sessionId, this.#sessionFile, options?.allowUnleasedResume === true)
+				: undefined);
+		if (refusal) throw refusal;
+	}
+
+	/**
+	 * Whether a live agent loop of this process holds `file` on `storage`: that journal itself, or the tree it is a
+	 * transcript in. A write aimed at a path rather than at the session's own manager (a title rename, a custom
+	 * entry appended to a session this process left) asks this when the store takes no ownership lease: nothing
+	 * else there tells this process's session from another omp process's, so a write it cannot vouch for would
+	 * land in a journal another process may be writing.
+	 */
+	static holdsJournalForWriting(file: string, storage: SessionStorageReads): boolean {
+		const key = path.resolve(file);
+		for (const ref of writerManagers) {
+			const manager = ref.deref();
+			if (!manager) {
+				writerManagers.delete(ref);
+				continue;
+			}
+			if (manager.#released || !manager.#writerOwned || manager.#storage !== storage) continue;
+			const held = manager.#sessionFile;
+			if (held !== undefined && path.resolve(held) === key) return true;
+			const dir = artifactsDirectoryFor(held);
+			if (dir !== null && file.startsWith(artifactsKeyPrefix(dir))) return true;
+		}
+		return false;
 	}
 
 	/**
@@ -3216,6 +3318,64 @@ export class SessionManager {
 		this.#giveUp(claim, "released");
 		this.#sessionClaim = undefined;
 		return refusal;
+	}
+
+	/**
+	 * Why `sessionId` at `file`, opened from the store, must not be resumed by this manager: the store is shared and
+	 * takes no ownership lease ({@link sessionStoreTakesNoLease}), and neither the call (`allow`), this manager's
+	 * opt-in for that session ({@link #unleasedConsent}), nor the tree `file` belongs to ({@link #heldTreeHolds})
+	 * consents. `undefined` when it may go on.
+	 */
+	#leaselessRefusal(
+		sessionId: string,
+		file: string | undefined,
+		allow: boolean,
+	): SessionStoreUnleasedError | undefined {
+		if (!this.#persist || !sessionStoreTakesNoLease(this.#storage)) return undefined;
+		if (allow || this.#unleasedConsent === sessionId) return undefined;
+		if (file !== undefined && this.#heldTreeHolds(file)) return undefined;
+		return new SessionStoreUnleasedError(sessionId);
+	}
+
+	/**
+	 * Whether `file` is a transcript in the artifacts directory of a journal that a writer manager of this thread
+	 * holds on this same store, or of one such a manager held and then left (a switch, `/new`): a subagent
+	 * transcript goes on as the tree it belongs to does. This is the consent
+	 * {@link appendCustomEntriesToFile} gives a path-aimed write through `thisProcessWroteIt`.
+	 *
+	 * The left journals count because the agent registry deliberately keeps an earlier session's subagents after a
+	 * `/new` or a session switch (`registry/persisted-agents.ts`), and reviving one of them is a supported
+	 * operation (`AgentsApi.ensureLive(id, { parentSessionFile })`). Refusing it would refuse a journal a manager
+	 * of this process held, naming an opt-in no subagent build can pass (`task/spawn-spec.ts` records
+	 * `allowUnleasedResume: "N"`).
+	 *
+	 * What this vouches for is exactly "a tree a writer manager of this process held": by creation, by a resume
+	 * that opted in, or by a program's own in-process switch, which {@link setSessionFile} without `entryPoint`
+	 * is deliberately not refused for. That last one is why this is NOT "a tree this process wrote": a program
+	 * can switch a writer manager onto a journal another process wrote, and its tree is vouched for from then.
+	 * That reach is older than the left journals; leaving the session now keeps it rather than ending it.
+	 *
+	 * A manager stops vouching when it is sealed, which {@link AgentSession.dispose} does before it closes, so a
+	 * live loop's own teardown ends its consent. A bare {@link close} sets neither the writer flag nor the seal,
+	 * so a manager closed WITHOUT a dispose goes on vouching until a collection drops its weak reference.
+	 */
+	#heldTreeHolds(file: string): boolean {
+		const treeHolds = (journal: string | undefined): boolean => {
+			const dir = artifactsDirectoryFor(journal);
+			return dir !== null && file.startsWith(artifactsKeyPrefix(dir));
+		};
+		for (const ref of writerManagers) {
+			const manager = ref.deref();
+			if (!manager) {
+				writerManagers.delete(ref);
+				continue;
+			}
+			if (manager === this || manager.#released || !manager.#writerOwned || manager.#storage !== this.#storage)
+				continue;
+			if (treeHolds(manager.#sessionFile)) return true;
+			for (const left of manager.#leftSessions.values()) if (treeHolds(left.file)) return true;
+		}
+		return false;
 	}
 
 	/** The lease this session is written under: its parent session's for a subagent transcript (see `sessionLeaseId`). */
@@ -3301,9 +3461,18 @@ export class SessionManager {
 	 * terminal's last session (and in the custom-session-files registry) here,
 	 * once this claim did not refuse it: a refused resume, and an open a close
 	 * or a seal ended while it claimed, record nothing.
+	 *
+	 * `options.entryPoint` marks the CLI's own resume (`main.ts`): only there does a store that takes no ownership
+	 * lease refuse. A program claiming the session it opened in process is not refused, as its `claimForWriting`
+	 * is not: that is one process writing its own store, and there is nobody to tell. A store that DOES lease is
+	 * judged on every path, this one included.
 	 */
 	async claimOpenedSession(
-		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder | undefined) => void } = {},
+		options: {
+			waitMs?: number;
+			onWait?: (holder: SessionClaimHolder | undefined) => void;
+			entryPoint?: boolean;
+		} = {},
 	): Promise<void> {
 		const closes = this.#closes;
 		let claimed = false;
@@ -3319,6 +3488,7 @@ export class SessionManager {
 	async #claimOpened(options: {
 		waitMs?: number;
 		onWait?: (holder: SessionClaimHolder | undefined) => void;
+		entryPoint?: boolean;
 	}): Promise<void> {
 		if (this.#released) return;
 		if (!this.#storage.acquireSessionClaim) {
@@ -3328,7 +3498,11 @@ export class SessionManager {
 			// first write, as before. A wait a close, a seal or a switch ended claims nothing: a closed manager
 			// must not take the session back from the next process.
 			if (stillOurs && this.#isResume() && !this.#released) this.#claimSession();
-			const refusal = this.#unleasedResumeRefusal();
+			const refusal =
+				this.#unleasedResumeRefusal() ??
+				(options.entryPoint === true && this.#isResume()
+					? this.#leaselessRefusal(this.#sessionId, this.#sessionFile, false)
+					: undefined);
 			if (refusal) throw refusal;
 			return;
 		}
@@ -6316,6 +6490,7 @@ export class SessionManager {
 		this.#sessionId = options?.sessionId ?? this.#mintCreatedSessionId();
 		// A session this manager creates, also under an id its caller names, is no resume.
 		this.#openedFromStore = undefined;
+		this.#unleasedConsent = undefined;
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
@@ -6786,6 +6961,7 @@ export class SessionManager {
 			coldCutModel: this.#coldCutModel,
 			history: this.#history,
 			openedFromStore: this.#openedFromStore,
+			unleasedConsent: this.#unleasedConsent,
 		};
 	}
 
@@ -6913,6 +7089,7 @@ export class SessionManager {
 		// context holds.
 		this.#coldCutModel = snapshot.coldCutModel;
 		this.#openedFromStore = snapshot.openedFromStore;
+		this.#unleasedConsent = snapshot.unleasedConsent;
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
 		// A rolled-back switch gives up the claim it took on the session it opened.
@@ -7037,12 +7214,29 @@ export class SessionManager {
 	 */
 	async setSessionFile(
 		sessionFile: string,
-		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } },
+		options?: {
+			claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void };
+			/**
+			 * The call's explicit opt-in to resume on a store that takes no ownership lease (Redis, a module's
+			 * store): without it an entry-point switch is refused ({@link SessionStoreUnleasedError}).
+			 */
+			allowUnleasedResume?: boolean;
+			/**
+			 * This switch is a person's or an agent's resume (an RPC or ACP request, the TUI's picker,
+			 * {@link AgentSession.switchSession}), not a program's own call into this manager. Only such a switch is
+			 * refused on a store that takes no ownership lease: a program that built its own storage object and
+			 * switches in process is not the two-process case the refusal exists for, and there is nobody to tell.
+			 */
+			entryPoint?: boolean;
+		},
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 		const previousSessionFile = this.#sessionFile;
 		const switched: { left?: { id: string; file: string } } = {};
-		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
+		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched, {
+			allowUnleasedResume: options?.allowUnleasedResume === true,
+			entryPoint: options?.entryPoint === true,
+		});
 		const left = switched.left;
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
 		this.#notifySessionFileChanged(previousSessionFile);
@@ -7073,14 +7267,25 @@ export class SessionManager {
 		sessionFile: string,
 		claimOption: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } | undefined,
 		switched: { left?: { id: string; file: string } },
+		resume: { allowUnleasedResume: boolean; entryPoint: boolean },
 	): Promise<void> {
 		const storage = this.#storage;
 		// A manager an agent loop owns writes whatever it adopts, so its switch judges the target before the load
 		// even when the caller asked for no claim: a refusal after the adoption would leave the session changed for
 		// a caller that has no rollback of its own (the public `setSessionFile`). Such a switch waits for no holder.
 		const claim = claimOption ?? (this.#writerOwned ? {} : undefined);
+		// A store that takes no ownership lease has no claim to take for the target, so a person's or an agent's
+		// switch judges it by its header instead. A program's own switch in process is not refused: it is not the
+		// two-process case, and there is nobody to tell.
+		if (this.#persist && resume.entryPoint && sessionStoreTakesNoLease(storage)) {
+			return this.#setLeaselessSessionFile(sessionFile, switched, resume.allowUnleasedResume);
+		}
 		if (!claim || (!storage.acquireSessionClaim && !storage.claimSession) || !this.#persist) {
-			return this.#setSessionFile(sessionFile, { switched });
+			return this.#setSessionFile(sessionFile, {
+				switched,
+				allowUnleasedResume: resume.allowUnleasedResume,
+				entryPoint: resume.entryPoint,
+			});
 		}
 		// The claim is taken on the key the switch loads, so it never lands on another session's absolute key.
 		const key = await SessionManager.#sessionKey(sessionFile, storage);
@@ -7138,7 +7343,11 @@ export class SessionManager {
 		}
 		// File storage: a session another process holds loads as before, and moves to a sibling at its first write.
 		if (!release && !storage.acquireSessionClaim) {
-			return this.#setSessionFile(key, { switched, claimingSwitch: { probedId: sessionId } });
+			return this.#setSessionFile(key, {
+				switched,
+				claimingSwitch: { probedId: sessionId },
+				entryPoint: resume.entryPoint,
+			});
 		}
 		// The claim is this call's until the load adopts it with the id: every other way out lets it go, a throw, a
 		// file that holds another session by then, or one emptied since its header was read (a new session starts
@@ -7150,6 +7359,7 @@ export class SessionManager {
 				switched,
 				keepClaim: rereads,
 				claimingSwitch: { probedId: sessionId },
+				entryPoint: resume.entryPoint,
 			});
 		} finally {
 			if (!claimed.adopted) {
@@ -7196,6 +7406,42 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * {@link setSessionFile}'s switch on a store that takes no ownership lease: the session at `sessionFile` is refused
+	 * before anything changes ({@link SessionStoreUnleasedError}) unless the call opts in, the switch reads again the
+	 * journal this manager has, or the session belongs to a tree a live agent loop of this thread holds
+	 * ({@link #leaselessRefusal}). A journal this process created and left is refused too. The load checks again the
+	 * session it read, should another one have appeared at the path since this probe.
+	 */
+	async #setLeaselessSessionFile(
+		sessionFile: string,
+		switched: { left?: { id: string; file: string } },
+		allowUnleasedResume: boolean,
+	): Promise<void> {
+		const key = await SessionManager.#sessionKey(sessionFile, this.#storage);
+		await SessionManager.#pendingAppends.get(path.resolve(key));
+		const sessionId = await readSessionHeaderId(key, this.#storage);
+		if (sessionId !== undefined && !this.#readsAgainItsJournal(sessionId, key)) {
+			const refusal = this.#leaselessRefusal(sessionId, key, allowUnleasedResume);
+			if (refusal) throw refusal;
+		}
+		await this.#setSessionFile(key, {
+			switched,
+			allowUnleasedResume,
+			entryPoint: true,
+			leaselessSwitch: { probedId: sessionId },
+		});
+	}
+
+	/** Whether `sessionId` at `file` is the session and journal this manager has now (a reload). */
+	#readsAgainItsJournal(sessionId: string, file: string): boolean {
+		return (
+			this.#sessionId === sessionId &&
+			this.#sessionFile !== undefined &&
+			sameJournal(this.#storage, this.#sessionFile, file)
+		);
+	}
+
 	async #setSessionFile(
 		sessionFile: string,
 		options?: Pick<TranscriptLoadOptions, "throwIfMissing" | "preloaded"> & {
@@ -7224,6 +7470,19 @@ export class SessionManager {
 			 * session's claim before this manager takes it, and refuses one whose lease cannot be taken.
 			 */
 			claimingSwitch?: { probedId: string | undefined };
+			/**
+			 * Set by a switch on a store that takes no ownership lease ({@link #setLeaselessSessionFile}): the session
+			 * id its header probe found and judged. A load that reads another session there judges that one too, before
+			 * this manager takes it.
+			 */
+			leaselessSwitch?: { probedId: string | undefined };
+			/**
+			 * The call's explicit opt-in to resume on a store that takes no ownership lease: recorded for the session
+			 * the load adopts ({@link #unleasedConsent}).
+			 */
+			allowUnleasedResume?: boolean;
+			/** This load serves a person's or an agent's resume: see {@link setSessionFile}. */
+			entryPoint?: boolean;
 			/**
 			 * Set to the session the switch leaves, read once the drain and the claim release are over (see
 			 * {@link setSessionFile}): a write the drain runs, or a lease loss while the claim waited, can move the
@@ -7464,6 +7723,26 @@ export class SessionManager {
 				const target = await this.#claimChangedSwitchTarget(loadedId, resolvedSessionFile, probedId);
 				changedTarget = { sessionId: loadedId, ...target, holder: undefined, adopted: false };
 			}
+			const leaselessSwitch = options?.leaselessSwitch;
+			if (
+				leaselessSwitch &&
+				loadedId !== undefined &&
+				loadedId !== leaselessSwitch.probedId &&
+				!(
+					loadedId === priorSessionId &&
+					priorSessionFile !== undefined &&
+					sameJournal(this.#storage, priorSessionFile, resolvedSessionFile)
+				)
+			) {
+				const refusal = this.#leaselessRefusal(
+					loadedId,
+					resolvedSessionFile,
+					options?.allowUnleasedResume === true,
+				);
+				if (refusal) throw refusal;
+				// Past here the load is adopted: a refusal of the same session later leaves the manager on it, so the
+				// write path's own check (`#sessionOwnedElsewhere`) sends the next write to a sibling.
+			}
 			// The switch commits here: it gives up the session it leaves for the target, whose lease must still be
 			// current. A lease the store lost since it confirmed the claim (another holder took the session over)
 			// refuses the switch, which keeps the session it had with its claim.
@@ -7580,7 +7859,11 @@ export class SessionManager {
 		}
 		this.#adoptLoadedTranscript(header, loaded);
 		// Opened from the store: a resume, unless this load read again the journal the manager already had.
-		if (!sameAsPriorJournal) this.#openedFromStore = header.id;
+		if (!sameAsPriorJournal) {
+			this.#openedFromStore = header.id;
+			// The opt-in is the call's, for the session it opens: one opened without it has none.
+			this.#unleasedConsent = options?.allowUnleasedResume ? header.id : undefined;
+		}
 		SessionManager.transcriptLoads[loaded.history ? "partial" : "full"]++;
 		this.#expectedDiskSize = sourceSize;
 		this.#oversizedLines = loaded.oversizedLines;
@@ -7644,11 +7927,20 @@ export class SessionManager {
 		// The agent loop that owns this manager now writes this journal: claim it
 		// here rather than at its first append, so a roster scan cannot offer the
 		// adopted transcript as revivable in between. This is the claim the
-		// session goes on under, so a resume refuses here too: the lease may have
-		// become one this process cannot take since the switch probed it.
+		// session goes on under, and every caller that leads to a write passes
+		// here, {@link setSessionFile} without a claim included, so a resume
+		// refuses here whether its lease cannot be taken (the lease may have
+		// become one this process cannot take since the switch probed it) or its
+		// store takes none and the call did not opt in.
 		if (this.#writerOwned) {
 			this.#claimSession();
-			const refusal = this.#unleasedResumeRefusal();
+			const refusal =
+				this.#unleasedResumeRefusal() ??
+				// Only a person's or an agent's switch is refused for a store that takes no lease at all; a store
+				// that does lease is checked above on every path.
+				(options?.entryPoint === true && this.#isResume()
+					? this.#leaselessRefusal(this.#sessionId, this.#sessionFile, options.allowUnleasedResume === true)
+					: undefined);
 			if (refusal) throw refusal;
 		}
 	}
@@ -10232,6 +10524,20 @@ export class SessionManager {
 	}
 
 	/**
+	 * Refuse a workspace-root change that would rewrite a resumed session's header, before the change is made:
+	 * this rewrite runs before anything else of its caller's writes, and a caller that has not taken the session
+	 * for writing has passed no entry point yet. A subagent revive writes its workspace roots before the loop it
+	 * builds claims the session, so the resume is judged here, where the write would be, rather than at that
+	 * claim. A caller that already claimed (the SDK, which claims before it merges its roots, and any program
+	 * that owns the session in process) is past that judgement and writes as before. Judged before the roots
+	 * change, so a refused call leaves this manager's roots and its journal alike as they were.
+	 */
+	#assertWorkspaceRewriteAllowed(): void {
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		if (!this.#writerOwned) this.assertResumableAtEntry();
+	}
+
+	/**
 	 * Add a workspace directory. Normalizes (relative to cwd), dedupes, rejects
 	 * the cwd itself, persists to the session header, and triggers an atomic
 	 * rewrite so the change survives a crash. Returns the resolved absolute
@@ -10243,6 +10549,7 @@ export class SessionManager {
 			throw new Error("The current working directory is already the primary workspace root.");
 		}
 		if (this.#additionalDirectories.includes(resolved)) return null;
+		this.#assertWorkspaceRewriteAllowed();
 		this.#additionalDirectories = [...this.#additionalDirectories, resolved];
 		// In fallback the transcript is still in the stale bucket; keep
 		// workspace edits runtime-only until relocation.
@@ -10263,6 +10570,7 @@ export class SessionManager {
 		const resolved = normalizeWorkspaceDirectory(directory, this.#cwd);
 		const idx = this.#additionalDirectories.findIndex(p => path.resolve(p) === resolved);
 		if (idx === -1) return null;
+		this.#assertWorkspaceRewriteAllowed();
 		this.#additionalDirectories = this.#additionalDirectories.filter((_, i) => i !== idx);
 		// In fallback keep edits runtime-only until relocation.
 		if (this.#fallbackRuntimeOnly) {
@@ -10292,6 +10600,7 @@ export class SessionManager {
 		) {
 			return;
 		}
+		this.#assertWorkspaceRewriteAllowed();
 		this.#additionalDirectories = next;
 		if (this.#additionalDirectories.length > 0) {
 			this.#header.additionalDirectories = this.#additionalDirectories;
@@ -11313,7 +11622,11 @@ export class SessionManager {
 			? await storage.acquireSessionClaim(sessionId, sessionPath)
 			: storage.claimSession
 				? storage.claimSession(sessionId, sessionPath)
-				: () => {};
+				: // As the custom-entry append: a store that takes no lease answers no claim, so a rename goes on
+					// only for a journal a live agent loop of this process holds.
+					SessionManager.holdsJournalForWriting(sessionPath, storage)
+					? () => {}
+					: null;
 		if (!probe) return null;
 		let manager: SessionManager | undefined;
 		try {
@@ -11348,7 +11661,15 @@ export class SessionManager {
 		options?: { holding?: readonly string[] },
 	): Promise<CustomEntriesAppend> {
 		if (this.#exclusiveStop) return Promise.resolve("refused");
-		return SessionManager.appendCustomEntriesToFile(sessionId, sessionPath, entries, this.#storage, options);
+		// On a store that takes no ownership lease nothing keeps a second omp process off a journal, so the append
+		// needs this process to be able to name it as its own. A session THIS manager left is such a journal: this
+		// process wrote it, and went on in another one ({@link getLeftSessions}), which is the case the work pool
+		// asks for. A manager of a second process has no such record of it, and is refused.
+		const left = this.#leftSessions.get(sessionId);
+		return SessionManager.appendCustomEntriesToFile(sessionId, sessionPath, entries, this.#storage, {
+			...options,
+			thisProcessWroteIt: left !== undefined && sameJournal(this.#storage, left.file, sessionPath),
+		});
 	}
 
 	/**
@@ -11375,7 +11696,7 @@ export class SessionManager {
 		sessionPath: string,
 		entries: ReadonlyArray<{ customType: string; data: unknown }>,
 		storage: SessionStoreInput = defaultSessionStorage(),
-		options?: { holding?: readonly string[] },
+		options?: { holding?: readonly string[]; thisProcessWroteIt?: boolean },
 	): Promise<CustomEntriesAppend> {
 		const resolvedPath = path.resolve(sessionPath);
 		const append = async (): Promise<CustomEntriesAppend> => {
@@ -11387,7 +11708,14 @@ export class SessionManager {
 				? await storage.acquireSessionClaim(sessionId, key)
 				: storage.claimSession
 					? storage.claimSession(sessionId, key)
-					: () => {};
+					: // A store that takes no ownership lease answers no claim, so there is nothing here that keeps a
+						// second omp process off this journal. The append goes on only for a journal this process can
+						// name as its own: one a live agent loop holds, or one `options.thisProcessWroteIt` vouches
+						// for. Any other is a journal another omp process may be writing, and the caller treats the
+						// refusal as it treats a session another process owns.
+						options?.thisProcessWroteIt === true || SessionManager.holdsJournalForWriting(key, storage)
+						? () => {}
+						: null;
 			if (!release) return "refused";
 			let manager: SessionManager | undefined;
 			try {
@@ -12977,6 +13305,12 @@ export class SessionManager {
 	 * @param options.breadcrumbAtClaim Record the session as this terminal's last session (and in the
 	 *   custom-session-files registry) only once {@link claimOpenedSession} has claimed it: a resume the claim refuses
 	 *   records nothing. A caller that passes it calls {@link claimOpenedSession} before it uses the session.
+	 * @param options.allowUnleasedResume The caller's explicit opt-in to resume the session on a store that takes no
+	 *   ownership lease (Redis, a module's store). Opening reads only; without it the entry points that resume a
+	 *   person's or an agent's session refuse ({@link SessionStoreUnleasedError}): the CLI's own
+	 *   `claimOpenedSession({ entryPoint: true })`, the `claimForWriting` of the loop `createAgentSession` builds,
+	 *   and `AgentSession.switchSession`. A program's own `claimOpenedSession()`, `claimForWriting()`,
+	 *   `setSessionFile()` and `moveTo()` are not refused.
 	 */
 	static async open(
 		filePath: string,
@@ -12989,6 +13323,7 @@ export class SessionManager {
 			breadcrumbAtClaim?: boolean;
 			throwIfMissing?: boolean;
 			coldStore?: boolean;
+			allowUnleasedResume?: boolean;
 		},
 	): Promise<SessionManager> {
 		return SessionManager.#open(filePath, sessionDir, storage, options, { awaitPendingAppends: true });
@@ -13010,6 +13345,7 @@ export class SessionManager {
 					breadcrumbAtClaim?: boolean;
 					throwIfMissing?: boolean;
 					coldStore?: boolean;
+					allowUnleasedResume?: boolean;
 			  }
 			| undefined,
 		internal: { awaitPendingAppends: boolean },
@@ -13065,6 +13401,7 @@ export class SessionManager {
 				appendsAwaited: true,
 				opened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },
 				head: probed.head,
+				allowUnleasedResume: options?.allowUnleasedResume,
 			});
 		} catch (error) {
 			manager.#releaseHeldPaths();
@@ -13131,7 +13468,7 @@ export class SessionManager {
 		recordedCwd: string,
 		cwd: string,
 		sessionDir?: string,
-		options: { breadcrumbAtClaim?: boolean } = {},
+		options: { allowUnleasedResume?: boolean; entryPoint?: boolean; breadcrumbAtClaim?: boolean } = {},
 	): Promise<SessionManager> {
 		// Anchor at the missing recorded cwd: `open` otherwise falls back to the
 		// launch cwd, which would make the `moveTo` below a no-op whenever the move
@@ -13139,9 +13476,14 @@ export class SessionManager {
 		// relocation source, not a directory we enter.
 		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, {
 			initialCwd: recordedCwd,
+			allowUnleasedResume: options?.allowUnleasedResume,
 			breadcrumbAtClaim: options.breadcrumbAtClaim,
 		});
 		try {
+			// The move rewrites the journal (its header cwd at least), so a person's or an agent's resume is judged
+			// here, before that write, rather than at the claim behind it: a refusal afterwards would have changed a
+			// journal another omp process may hold.
+			if (options?.entryPoint === true) manager.assertResumableAtEntry(options);
 			await manager.moveTo(cwd, sessionDir);
 		} catch (error) {
 			await manager.close();
@@ -13215,6 +13557,8 @@ export class SessionManager {
 		options: {
 			onSessionContinuation?: (continuation: SessionContinuation) => void;
 			breadcrumbAtClaim?: boolean;
+			/** The caller's explicit opt-in to resume on a store that takes no ownership lease (see {@link open}). */
+			allowUnleasedResume?: boolean;
 		} = {},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
@@ -13297,13 +13641,24 @@ export class SessionManager {
 						continuation?.session.path ?? breadcrumb.sessionFile,
 						undefined,
 						storage,
-						{ initialCwd: breadcrumbCwd, breadcrumbAtClaim: options.breadcrumbAtClaim },
+						{
+							initialCwd: breadcrumbCwd,
+							allowUnleasedResume: options.allowUnleasedResume,
+							breadcrumbAtClaim: options.breadcrumbAtClaim,
+						},
 					);
 					try {
+						// `--continue` is the command's own resume, and this move rewrites the journal: the store is
+						// judged before the write, not at the claim behind it.
+						manager.assertResumableAtEntry(options);
 						await manager.moveTo(cwd, sessionDir);
 						if (continuation) options.onSessionContinuation?.(continuation);
 						return manager;
 					} catch (err) {
+						if (err instanceof SessionStoreUnleasedError || err instanceof SessionLeaseUnavailableError) {
+							await manager.close();
+							throw err;
+						}
 						if (!(err instanceof SessionMoveRefusedError)) throw err;
 						// Another live omp process still writes the session (the
 						// project was renamed under it): leave it there and continue
@@ -13344,7 +13699,8 @@ export class SessionManager {
 
 		const manager = new SessionManager(cwd, dir, true, storage);
 		manager.#breadcrumbAtClaim = options.breadcrumbAtClaim === true;
-		if (chosenSession) await manager.setSessionFile(chosenSession);
+		if (chosenSession)
+			await manager.setSessionFile(chosenSession, { allowUnleasedResume: options.allowUnleasedResume });
 		else manager.#resetToNewSession();
 		return manager;
 	}

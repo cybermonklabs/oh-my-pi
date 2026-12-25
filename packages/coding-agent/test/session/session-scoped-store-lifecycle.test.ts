@@ -394,8 +394,11 @@ for (const c of configs)
 				let error: unknown;
 				try {
 					selected = (await resolveResumeTarget(X.slice(0, 8), w.cwd))?.session.path;
+					// The Redis backend takes no ownership lease, so `omp --resume` there is refused without
+					// `--allow-unleased-resume`: this case resumes through the command on purpose, to see which
+					// session its prefix lookup selects. A store that leases ignores the flag.
 					const m = await createSessionManager(
-						parseArgs(["--resume", X.slice(0, 8)]),
+						parseArgs(["--resume", X.slice(0, 8), "--allow-unleased-resume"]),
 						w.cwd,
 						Settings.isolated({ "marketplace.autoUpdate": "off" }),
 					);
