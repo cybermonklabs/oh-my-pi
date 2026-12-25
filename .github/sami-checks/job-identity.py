@@ -11,8 +11,8 @@ requires of a reusable workflow), its matrix values (`toJSON(matrix)`, null for 
 `strategy.job-index` and `strategy.job-total` (0 and 1 for a job with no matrix, so a reader can tell whether
 every entry of a job ran), as one line of JSON. A job that calls a workflow has no strategy, so a call path
 names one call. The step names no shell where the job's own default shell (its `defaults.run.shell`, else its
-file's) is bash or unset: every runner these jobs use is Linux or macOS, whose default shell is bash, or Windows
-under a file whose defaults say bash; under any other default shell it says `shell: bash`. It sets
+file's) is bash or unset: every runner these jobs use is Linux or macOS, whose default shell is bash; under any
+other default shell it says `shell: bash`. It sets
 working-directory only where the job's or its file's defaults set one, which may not exist yet at the first step.
 A job holds exactly one identity step (a step named "Job identity", or one that prints TITLE): a reader takes
 two notices as no identity.

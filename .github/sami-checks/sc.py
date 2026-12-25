@@ -204,8 +204,8 @@ ORPHAN_CONTROL_TESTS = tuple(f"testkit::suites::orphan_jobs::{t}" for t in (
 # Seconds an omp-shell binary is assumed to take when the weights file does not name it.
 DEFAULT_WEIGHT = 5.0
 # The platform rows: platform-checks.yml, called on the candidate, tests these crates on these
-# platforms (the fork's hand-run platform rows: omp-shell, macOS and Windows).
-PLATFORMS = ("macos", "windows")
+# platforms (the fork's hand-run platform row: omp-shell on macOS).
+PLATFORMS = ("macos",)
 PLATFORM_CRATES = "omp-shell"
 # Each platform's tests run in this many parallel legs, one nextest partition each (count:k/N).
 PLATFORM_PARTITIONS = 3
@@ -267,7 +267,6 @@ ROWS = (
     ("coding-agent --isolate, files that need a MySQL-family server (ts.sh sql), on a MariaDB service", "ts-sql"),
     ("check:ts", "checkts"),
     ("macOS: omp-shell, platform checks", "macos"),
-    ("Windows: omp-shell, platform checks", "windows"),
     ("clippy --tests, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt)", "clippy"),
     ("skip prints the summary reads", "skipforms"),
     ("omp-shell set, gVisor (uid 1000)", "gv-set-uid1000"),
@@ -5287,14 +5286,17 @@ def selftest_in(d):
     check("platform timeout reads FAIL with its test named",
           (got["macos"]["status"], got["macos"]["failures"], got["macos"]["passed"], got["macos"]["ignored"], got["macos"]["seconds"]),
           ("FAIL", ["omp-shell::a::y (TIMEOUT)"], 1, 1, 2220.0))
-    check("platform the report gives no verdict for", got["windows"]["status"], "UNKNOWN")
+    pc_report(commit, [("ubuntu", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0")])
+    check("platform the report gives no verdict for", platform_results(pc, commit)[0]["status"], "UNKNOWN")
     # A platform whose head build failed: its UNKNOWN names the first compiler error.
-    os.makedirs(os.path.join(pc, "pc-build-windows-head"))
-    write("pc/pc-build-windows-head/build.env", "sha=x\nexit=101\nseconds=898\n")
-    write("pc/pc-build-windows-head/build-head.log", "   Compiling omp-shell v1.0.0\r\nerror[E0063]: missing field `on_busy`\r\n"
-          "   --> crates\\omp-shell\\src\\sys\\spawn\\windows\\tests.rs:688:11\r\nerror: could not compile `omp-shell`\r\n")
-    note = {r["row"]: r for r in platform_results(pc, commit)}["windows"]["note"]
-    check("platform build failure named", "failed (exit 101): error[E0063]: missing field `on_busy` at crates\\omp-shell\\src\\sys\\spawn\\windows\\tests.rs:688:11" in note, True)
+    os.makedirs(os.path.join(pc, "pc-build-macos-head"))
+    write("pc/pc-build-macos-head/build.env", "sha=x\nexit=101\nseconds=898\n")
+    write("pc/pc-build-macos-head/build-head.log", "   Compiling omp-shell v1.0.0\nerror[E0063]: missing field `on_busy`\n"
+          "   --> crates/shell/src/sys/spawn/unix/tests.rs:688:11\nerror: could not compile `omp-shell`\n")
+    note = platform_results(pc, commit)[0]["note"]
+    check("platform build failure named", "failed (exit 101): error[E0063]: missing field `on_busy` at crates/shell/src/sys/spawn/unix/tests.rs:688:11" in note, True)
+    # The cases below are of a head that built.
+    os.remove(os.path.join(pc, "pc-build-macos-head", "build.env"))
     pc_report(commit, [("macos", "UNKNOWN (no test list: no archive) run=? ignored=?")])
     check("platform UNKNOWN verdict", platform_results(pc, commit)[0]["status"], "UNKNOWN")
     pc_report(commit, [("macos", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0")])
@@ -5339,7 +5341,7 @@ def selftest_in(d):
         finally:
             globals()["junit_cases"] = junit_ok
         check(f"platform rows with {what}: the report's UNKNOWN stands, its note says why, and every row is written",
-              got, {"macos": ("UNKNOWN", secs, True), "windows": ("UNKNOWN", 0.0)})
+              got, {"macos": ("UNKNOWN", secs, True)})
 
     # The rustfmt row: one workspace's `cargo fmt --all --check -v`, in the shape cargo prints it (the
     # target roots, the rustfmt command, then `Diff in` and the lines of each place).
@@ -6064,7 +6066,7 @@ def selftest_in(d):
     # The summary: a unit no job reported is UNKNOWN, and so is its row (the silent-shard control):
     # an omp-shell binary, a clippy crate, a platform, a cargo workspace of the rustfmt row and the memory bench.
     fmt_ws = rustfmt_workspaces() or ["Cargo.toml"]
-    silent = {("set-root", "omp-shell::zle_pty", "root"), ("clippy", "omp-vfs", "runner"), ("windows", PLATFORM_CRATES, "runner"),
+    silent = {("set-root", "omp-shell::zle_pty", "root"), ("clippy", "omp-vfs", "runner"), ("macos", PLATFORM_CRATES, "runner"),
               ("rustfmt", fmt_ws[-1], "runner"), ("membench", MEMBENCH_UNIT, "runner")}
     res = os.path.join(d, "res")
     build = os.path.join(d, "build")
@@ -6113,8 +6115,7 @@ def selftest_in(d):
     check("summary names the silent clippy crate UNKNOWN", "`omp-vfs` (runner): UNKNOWN: no result" in out, True)
     check("summary row of the silent clippy crate",
           "| clippy --tests, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt) | **UNKNOWN** | 5 / 0 / 0 / 1 |" in out, True)
-    check("summary row of the silent platform", "| Windows: omp-shell, platform checks | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out, True)
-    check("summary row of a platform that reported", "| macOS: omp-shell, platform checks | **PASS** | 1 / 0 / 0 / 0 |" in out, True)
+    check("summary row of the silent platform", "| macOS: omp-shell, platform checks | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out, True)
     check("summary names the silent rustfmt workspace UNKNOWN", f"`{fmt_ws[-1]}` (runner): UNKNOWN: no result" in out, True)
     check("summary row of the silent rustfmt workspace",
           f"| rustfmt: cargo fmt --check, per cargo workspace | **UNKNOWN** | {len(fmt_ws) - 1} / 0 / 0 / 1 |" in out, True)
@@ -6127,8 +6128,9 @@ def selftest_in(d):
         # The root unit's file is silent.json: a later case replaces it under that name.
         name = "silent.json" if row == "set-root" else f"silent-{row}.json"
         json.dump(result(row, unit, who, "PASS", 0, 1, passed=1), open(os.path.join(res, name), "w"))
-    rc, _ = summary()
+    rc, out = summary()
     check("summary exit when every unit passed", rc, 0)
+    check("summary row of a platform that reported", "| macOS: omp-shell, platform checks | **PASS** | 1 / 0 / 0 / 0 |" in out, True)
     # The summary's exit (SUMMARY_EXIT), each case planted on the passing results above: a row that
     # failed exits 1; a row that could not be read, with no fault, exits 2, never 1; both together exit
     # 1, also as two units of one row, which then reads FAIL; every row passing exits 0. Its first
@@ -9039,8 +9041,8 @@ def selftest_in(d):
     # Self-skips on the platform rows. sami-checks.yml calls the platform checks with
     # keep_success_output, and pc.py's report writes passes.json: each test's kept output of each
     # passing attempt it counted. A test whose output holds a skip marker reads as on the Linux rows:
-    # its unit UNKNOWN by name, KNOWN with a `skips: ` entry of its row, user, unit and test (one
-    # platform's entry never covers the other's, and no Linux row's pass covers it), PASS with no
+    # its unit UNKNOWN by name, KNOWN with a `skips: ` entry of its row, user, unit and test (its
+    # entry never covers another row's, and no Linux row's pass covers it), PASS with no
     # marker, partial with a partial-skip entry's lines and witness. A passing attempt whose output
     # is empty or not in passes.json could not show a marker: its unit reads UNKNOWN.
     kept_platform = {}
@@ -9093,7 +9095,7 @@ def selftest_in(d):
         json.dump(r, open(os.path.join(res, f"{platform}.json"), "w"))
         return r, summary()
 
-    mac_title, win_title = (next(t for t, k in ROWS if k == p) for p in ("macos", "windows"))
+    mac_title, runner_title = (next(t for t, k in ROWS if k == p) for p in ("macos", "set-runner"))
     ns_b, ns_t = "omp-shell::process_shell", "a_uid_without_a_password_entry_has_each_shells_defaults"
     ns_n = f"{ns_b}::{ns_t}"
     ns_line = f"UNCOMPARED: {ns_t}: no user namespace to map a uid without an entry: Err(Os {{ code: 2 }})"
@@ -9111,10 +9113,16 @@ def selftest_in(d):
     check("a macOS self-skip with a matching skips: entry reads KNOWN",
           (f"| {mac_title} | **KNOWN** | 0 / 1 / 0 / 0 |" in out,
            f"SKIPPED ITSELF `{ns_n}`: KNOWN (macOS has no user namespace)" in out, rc), (True, True, 0))
-    r, (rc, out) = platform_skips("pskip2", "windows", [plain, (ns_b, ns_t, ran.format(ns_t) + ns_line + "\n")])
-    check("a macOS skips: entry does not cover the same self-skip on Windows",
-          (f"| {win_title} | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out, f"| {mac_title} | **KNOWN** |" in out, rc), (True, True, 2))
-    json.dump(result("windows", PLATFORM_CRATES, "runner", "PASS", 0, 1, passed=1, tests=[("t", 1.0)]), open(os.path.join(res, "windows.json"), "w"))
+    # A platform's entry covers no other row's self-skip, even one of the same user, unit and test.
+    set_runner_lib = paths[("set-runner", PI_SHELL, "runner")]
+    set_runner_kept = open(set_runner_lib).read()
+    json.dump(dict(result("set-runner", PI_SHELL, "runner", "UNKNOWN", 0, 1, passed=1, tests=[("t", 1.0), (ns_n, 1.0)],
+                          self_skipped=[ns_n], skip_lines={ns_n: [ns_line]}), skip_only=True), open(set_runner_lib, "w"))
+    rc, out = summary()
+    check("a macOS skips: entry does not cover the same self-skip on another row",
+          (f"- **{runner_title}** `omp-shell` (runner): UNKNOWN: 1 test(s) skipped themselves here and passed as no other user: {ns_n}" in out,
+           f"| {mac_title} | **KNOWN** |" in out, rc), (True, True, 2))
+    open(set_runner_lib, "w").write(set_runner_kept)
     known_list(ns_entry.replace("UNCOMPARED: ", "UNCOMPARED: x"))
     rc, out = summary()
     check("a macOS skips: entry whose line starts otherwise leaves the self-skip UNKNOWN",
@@ -10210,7 +10218,7 @@ def selftest_in(d):
                 k for k in ROW_KEYS if k.startswith("gv-")),
              ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "ts-sql", "gvisor",
               "skip-forms"]),
-            ("windows", "windows", ["platforms"]),
+            ("macos", "macos", ["platforms"]),
             ("rustfmt", "rustfmt", ["rustfmt"]),
             ("membench", "membench", ["membench"]),
             ("bazel-lock", "bazel-lock", ["bazel-lock"]),
@@ -10218,10 +10226,10 @@ def selftest_in(d):
         r = plan_out(rows=rows)
         check(f"plan: rows={rows} runs its rows and the jobs they need, and no other",
               (r.get("rows"), json.loads(r.get("jobs", "null"))) if isinstance(r, dict) else r, (want_rows, want_jobs))
-    r = plan_out(rows="set-root,gv-builtins-uid1000,windows")
+    r = plan_out(rows="set-root,gv-builtins-uid1000,macos")
     check("plan: the matrices hold only the selected rows' entries",
           (r.get("set"), r.get("gvisor"), r.get("platforms"), r.get("builtins")) if isinstance(r, dict) else r,
-          (json.dumps(set_matrix()), json.dumps([m for m in gvisor_matrix() if m["part"] == "builtins"]), "windows", "[]"))
+          (json.dumps(set_matrix()), json.dumps([m for m in gvisor_matrix() if m["part"] == "builtins"]), "macos", "[]"))
     # The control: the same rows under a workflow whose docs job needs a build that needs the tools.
     fake = os.path.join(d, "fake-workflow.yml")
     open(fake, "w").write("jobs:\n  plan: {}\n  tools:\n    needs: plan\n  build:\n    needs: [plan, tools]\n"
@@ -10231,8 +10239,8 @@ def selftest_in(d):
     # A control must be in the run: a plant or a silent job of a row it does not run fails the plan.
     for rows, silent, plant, ok in (("changelog", "", "docs", False), ("docs", "", "docs", True),
                                     ("docs", "set-root-2", "", False), ("set-root", "set-root-2", "", True),
-                                    ("windows", "macos-bash", "", False), ("macos", "macos-bash", "", True),
-                                    ("docs", "platforms", "", False), ("windows", "platforms", "", True),
+                                    ("docs", "macos-bash", "", False), ("macos", "macos-bash", "", True),
+                                    ("docs", "platforms", "", False), ("macos", "platforms", "", True),
                                     ("ts-small", "", "ts-native", False), ("ts-native", "", "ts-native", True),
                                     ("ts-native", "", "ts-small", False), ("ts-small", "", "ts-small", True)):
         r = plan_out(rows=rows, silent=silent, plant=plant)

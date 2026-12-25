@@ -1,4 +1,4 @@
-# Platform checks: a fork member's Rust tests on macos-15, windows-2025 and ubuntu-24.04
+# Platform checks: a fork member's Rust tests on macos-15 and ubuntu-24.04
 # (ubuntu also as root, on a real kernel with fs.protected_* set), head against an optional
 # base, with an optional planted fault. Started by hand (workflow_dispatch), or called by
 # another workflow of this repository (workflow_call, the same inputs; sami-checks.yml calls it
@@ -9,7 +9,7 @@
 # platform-checks, so every check shares that ref's caches:
 #
 #   gh workflow run platform-checks.yml --repo cybermonklabs/oh-my-pi --ref platform-checks \
-#     -f head=<sha> [-f base=<sha>] [-f plant=<sha>] [-f platforms=macos,windows,ubuntu] \
+#     -f head=<sha> [-f base=<sha>] [-f plant=<sha>] [-f platforms=macos,ubuntu] \
 #     [-f crates=omp-shell] [-f filter='<nextest filterset>'] [-f repeat=1] [-f legs=1] \
 #     [-f retries=0] [-f flaky_passes=false] [-f timeout_minutes=10] [-f as_root=false]
 #     [-f skip_bash_install=false] [-f keep_success_output=false]
@@ -59,7 +59,7 @@
 #
 # Cache size. A job after the platforms keeps the newest cargo cache per platform and toolchain
 # in this ref and deletes the ones it supersedes, so the steady state is one entry per platform
-# (about 0.36-0.64 GB macOS, 0.42 GB Windows, 0.38 GB ubuntu) for each toolchain in use. It runs
+# (about 0.36-0.64 GB macOS, 0.38 GB ubuntu) for each toolchain in use. It runs
 # no member code: it checks out nothing and only lists and deletes cache entries, and it alone
 # holds actions: write. A failure of this job does not change the run's conclusion.
 #
@@ -112,9 +112,9 @@ on:
         default: ""
         type: string
       platforms: &in_platforms
-        description: "Comma-separated, no spaces: macos, windows, ubuntu"
+        description: "Comma-separated, no spaces: macos, ubuntu"
         required: false
-        default: "macos,windows,ubuntu"
+        default: "macos,ubuntu"
         type: string
       crates: &in_crates
         description: "Comma-separated packages whose tests are built"
@@ -255,8 +255,6 @@ jobs:
       legs: ${{ steps.plan.outputs.legs }}
       builds_macos: ${{ steps.plan.outputs.builds_macos }}
       legs_macos: ${{ steps.plan.outputs.legs_macos }}
-      builds_windows: ${{ steps.plan.outputs.builds_windows }}
-      legs_windows: ${{ steps.plan.outputs.legs_windows }}
       builds_ubuntu: ${{ steps.plan.outputs.builds_ubuntu }}
       legs_ubuntu: ${{ steps.plan.outputs.legs_ubuntu }}
       plant_tree: ${{ steps.trees.outputs.plant_tree }}
@@ -386,27 +384,6 @@ jobs:
       keep_success_output: ${{ inputs.keep_success_output }}
       skip_bash_install: ${{ inputs.skip_bash_install }}
 
-  windows:
-    name: windows
-    needs: plan
-    if: inputs.head != '' && needs.plan.outputs.legs_windows != '[]'
-    # No cache-mode: as for macos.
-    uses: ./.github/workflows/platform-checks-platform.yml
-    with:
-      sc_call: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks.yml:windows"
-      builds: ${{ needs.plan.outputs.builds_windows }}
-      legs: ${{ needs.plan.outputs.legs_windows }}
-      plant_tree: ${{ needs.plan.outputs.plant_tree }}
-      head: ${{ inputs.head }}
-      base: ${{ inputs.base }}
-      plant: ${{ inputs.plant }}
-      crates: ${{ inputs.crates }}
-      filter: ${{ inputs.filter }}
-      retries: ${{ inputs.retries }}
-      timeout_minutes: ${{ inputs.timeout_minutes }}
-      keep_success_output: ${{ inputs.keep_success_output }}
-      skip_bash_install: ${{ inputs.skip_bash_install }}
-
   ubuntu:
     name: ubuntu
     needs: plan
@@ -430,7 +407,7 @@ jobs:
 
   report:
     name: report
-    needs: [plan, macos, windows, ubuntu]
+    needs: [plan, macos, ubuntu]
     if: ${{ always() && inputs.head != '' && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     cache-mode: none
@@ -506,7 +483,7 @@ jobs:
     # key prefix up to the environment hash, and delete the ones it supersedes. No checkout and no member code; this job alone
     # may delete cache entries.
     name: keep one cargo cache per platform
-    needs: [plan, macos, windows, ubuntu]
+    needs: [plan, macos, ubuntu]
     # Only on a dispatch of this file: a call runs in the caller's ref, whose caches are not this
     # job's to delete.
     if: ${{ always() && inputs.head != '' && needs.plan.result == 'success' && needs.plan.outputs.called == 'false' }}
