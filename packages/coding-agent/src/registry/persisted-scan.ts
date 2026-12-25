@@ -38,7 +38,9 @@ import {
 	findAttachedJournalRef,
 	type LiveJournalHolder,
 	type LiveOwnedEntry,
+	localDirEntries,
 	noteSuppressedTranscript,
+	persistedPeerJournalId,
 	type PersistedScanOptions,
 	sessionFileBelongsToRoot,
 } from "./persisted-agents";
@@ -430,17 +432,6 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 		.map(name => path.join(dir, name));
 }
 
-/** Sidecars stay local even when the transcripts are database rows. */
-async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
-	try {
-		return await fs.promises.readdir(dir, { withFileTypes: true });
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ENOTDIR") return [];
-		throw error;
-	}
-}
-
 /**
  * The few records a roster row needs: a subagent's first `session_init`, or an advisor's header.
  * A key-indexed store supplies a bounded prefix, then windows when the init lies past that prefix.
@@ -788,8 +779,8 @@ async function registerPersistedSubagentsFromDir(
 		sessionFile: string,
 		liveness: LiveJournalHolder,
 	): Promise<void> => {
-		if (isAdvisorTranscriptName(entryName)) return;
-		const id = entryName.slice(0, -".jsonl".length);
+		const id = persistedPeerJournalId(entryName);
+		if (id === undefined) return;
 		const live = findAttachedJournalRef(registry, sessionFile, liveness);
 		if (live?.sessionFile) {
 			noteSuppressedTranscript(id, sessionFile, "free");

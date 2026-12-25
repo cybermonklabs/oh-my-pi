@@ -28,8 +28,8 @@ import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, lookOnceMore, sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import { IrcBus } from "../irc/bus";
-import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
+import { resolveLocalIrcRecipient } from "../irc/bus";
+import { enqueueSend, executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
@@ -261,23 +261,6 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
 	return undefined;
 }
 
-/**
- * The registered agent a message to `named` means: the id itself when
- * registered (or `all`), the sender's parent for `parent`, else the one agent
- * whose id matches ignoring case. A miss keeps the name as typed so a
- * caller can discover parked refs and try again.
- */
-function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
-	if (named === "all" || registry.get(named)) return named;
-	if (named.toLowerCase() === "parent") {
-		const parentId = registry.get(senderId)?.parentId;
-		if (parentId) return parentId;
-	}
-	const lower = named.toLowerCase();
-	const [match, ...others] = registry.list().filter(ref => ref.kind !== "advisor" && ref.id.toLowerCase() === lower);
-	return match && others.length === 0 ? match.id : named;
-}
-
 /** Find the live caller or one of its own direct children; a reused id never grants ownership. */
 function controlTarget(
 	session: ToolSession,
@@ -416,7 +399,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (session.getPlanModeState?.()?.enabled) {
 				throw new Error("Agent model controls are unavailable in plan mode.");
 			}
-			const to = resolveRecipient(registry, senderId, named);
+			const to = resolveLocalIrcRecipient(registry, senderId, named);
 			const target = controlTarget(session, registry, senderId, to);
 			const value = content.trim();
 			if (!value) throw new Error(`agent:// writes to /${field} require a non-empty value.`);
@@ -441,37 +424,20 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
-		let to = remote ? named : resolveRecipient(registry, senderId, named);
+		const to = remote ? named : resolveLocalIrcRecipient(registry, senderId, named);
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start.
-		const recipient = registry.get(to);
-		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running")
-				? undefined
-				: session.asyncJobManager?.getJob(to);
-		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
-			return {
-				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
-				details: { message: { op: "send", from: senderId, to } },
-			};
-		}
-		const sessionFileHint = session.getSessionFile?.();
-		const storage = sessionTreeStorage(session);
-		if (!remote && to !== "all" && !recipient && sessionFileHint) {
-			await ensurePersistedRoster(registry, sessionFileHint, storage);
-			to = resolveRecipient(registry, senderId, named);
-			if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
-		}
-		// executeSend asks the roster again: a latch this refresh settled answers at once, and a recipient
-		// still missing waits there for the re-scans that could restore it, or is told to send again.
-		const result = await executeSend(
-			{ registry, senderId, sessionFileHint, storage },
-			{ to, message: content, progress, remote },
-		);
+		const deps = {
+			registry,
+			senderId,
+			sessionFileHint: session.getSessionFile?.(),
+			storage: sessionTreeStorage(session),
+			resolveLocalNames: !remote,
+		};
+		const params = { to, message: content, progress, remote };
+		const manager = session.asyncJobManager;
+		const result = manager ? enqueueSend(manager, deps, params) : await executeSend(deps, params);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
 		const message = result.details;
 		return {

@@ -284,6 +284,8 @@ export class RemoteIrcBus
 		send: "call",
 		sentSince: "callSync",
 		unansweredSends: "callSync",
+		trackQueuedSend: "callSync",
+		onQueuedSendSettled: "callSync",
 		lastMessageAt: "callSync",
 		wait: "call",
 		take: "callSync",

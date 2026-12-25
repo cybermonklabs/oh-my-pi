@@ -71,7 +71,7 @@ const DEFAULT_MAX_RUNNING_JOBS = 15;
 export const ASYNC_JOB_MANAGER_SHUTDOWN_REASON = Symbol("AsyncJobManager shutdown");
 
 /** Kind of work a managed job runs; drives job-row badges and delivery labels. */
-export type AsyncJobType = "bash" | "task" | "eval";
+export type AsyncJobType = "bash" | "task" | "eval" | "message";
 
 /** Settled job-body payload: delivery text plus its parsed structured output. */
 export interface AsyncJobRunResult {
@@ -79,6 +79,8 @@ export interface AsyncJobRunResult {
 	structured?: StructuredSubagentOutput;
 	/** See {@link AsyncJob.agentOutputPublished}. */
 	agentOutputPublished?: boolean;
+	/** Keep the result available for inspection without pushing it to the owner. */
+	silent?: boolean;
 }
 
 /**
@@ -304,6 +306,11 @@ export interface AsyncJobManagerOptions {
 	consumedResultEvictionMs?: number;
 }
 
+interface MessageDeliveryOwner {
+	ownerId: string;
+	sink: AsyncJobDeliverySink;
+}
+
 interface AsyncJobDelivery {
 	jobId: string;
 	text: string;
@@ -311,6 +318,7 @@ interface AsyncJobDelivery {
 	nextAttemptAt: number;
 	lastError?: string;
 	ownerId?: string;
+	messageOwners?: readonly MessageDeliveryOwner[];
 	promise?: Promise<void>;
 	/**
 	 * Job-body metadata a sink needs to render the delivered result,
@@ -354,6 +362,8 @@ export interface AsyncJobRegisterOptions {
 	slug?: string;
 	/** Registry id of the agent that owns this job; used to scope cancelAll. */
 	ownerId?: string;
+	/** Ancestors that may receive a message failure after its sender's sink closes. */
+	messageFailureOwners?: readonly string[];
 	/** Registry id of the subagent this job runs; see {@link AsyncJob.agentId}. */
 	agentId?: string;
 	onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
@@ -553,6 +563,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Session-wide ids already exposed on background/settled jobs; auto slugs never recycle these. */
 	readonly #usedAutoIds = new Set<string>();
 	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
+	readonly #messageOwners = new WeakMap<AsyncJob, readonly MessageDeliveryOwner[]>();
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #maxRunningJobsOption: AsyncJobManagerOptions["maxRunningJobs"];
 	readonly #retentionMs: number;
@@ -711,6 +722,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
 		};
+		if (type === "message" && options?.ownerId !== undefined) {
+			const owners: MessageDeliveryOwner[] = [];
+			for (const ownerId of new Set([options.ownerId, ...(options.messageFailureOwners ?? [])])) {
+				const sink = this.#deliverySinks.get(ownerId);
+				if (sink) owners.push({ ownerId, sink });
+			}
+			this.#messageOwners.set(job, owners);
+		}
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
 			job.progressText = text;
@@ -751,7 +770,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					job.status = "completed";
 					job.resultText = text;
 					this.#recordAgentReply(job);
-					this.#enqueueDelivery(id, text);
+					if (typeof outcome !== "string" && outcome.silent === true) this.#suppressedDeliveries.add(id);
+					else this.#enqueueDelivery(id, text);
 				}
 			} catch (error) {
 				job.endTime = Date.now();
@@ -806,7 +826,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				structured: result.structured,
 				agentOutputPublished: result.agentOutputPublished,
 			},
-			result.text,
+			result.silent === true ? undefined : result.text,
 		);
 	}
 
@@ -829,7 +849,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		label: string,
 		options: { id?: string; ownerId?: string; agentId?: string },
 		settled: Pick<AsyncJob, "status" | "resultText" | "errorText" | "structured" | "agentOutputPublished">,
-		deliveryText: string,
+		deliveryText: string | undefined,
 	): string {
 		if (this.#disposed) throw new Error("Async job manager is disposed");
 		const now = Date.now();
@@ -848,7 +868,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#jobs.set(job.id, job);
 		this.#evicted.delete(job.id);
 		this.#recordAgentReply(job);
-		this.#enqueueDelivery(job.id, deliveryText);
+		if (deliveryText === undefined) this.#suppressedDeliveries.add(job.id);
+		else this.#enqueueDelivery(job.id, deliveryText);
 		this.#scheduleEviction(job.id);
 		this.#notifyJobsChanged(job.id);
 		return job.id;
@@ -1060,9 +1081,39 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * teardown can tag its owned jobs with {@link ASYNC_JOB_MANAGER_SHUTDOWN_REASON}
 	 * before `dispose()` runs — the task executor reads it to park (not
 	 * tombstone) a subagent interrupted purely by process shutdown.
+	 * A scoped cleanup first hands accepted messages to a live ancestor.
 	 */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
+		if (filter?.ownerId !== undefined) this.#handoffMessageJobs(filter.ownerId);
 		this.#cancelJobs(filter, reason);
+	}
+
+	#handoffMessageJobs(ownerId: string): void {
+		for (const job of this.#jobs.values()) {
+			if (job.ownerId !== ownerId || (job.status !== "running" && job.status !== "failed")) continue;
+			const owners = this.#messageOwners.get(job);
+			if (!owners) continue;
+			const remaining = owners.slice(owners.findIndex(owner => owner.ownerId === ownerId) + 1);
+			const fallback = this.#liveMessageOwner(remaining);
+			if (!fallback) continue;
+			// An attempt already at its sink owns its receipt.
+			if (this.isJobResultConsumed(job.id) || this.#inFlightDeliveries.some(delivery => delivery.jobId === job.id)) {
+				continue;
+			}
+			job.ownerId = fallback.ownerId;
+			const route = remaining.slice(remaining.indexOf(fallback));
+			this.#messageOwners.set(job, route);
+			for (const delivery of this.#deliveries) {
+				if (delivery.jobId !== job.id) continue;
+				delivery.ownerId = fallback.ownerId;
+				delivery.messageOwners = route;
+			}
+			this.#notifyJobsChanged(job.id);
+		}
+	}
+
+	#liveMessageOwner(owners: readonly MessageDeliveryOwner[] | undefined): MessageDeliveryOwner | undefined {
+		return owners?.find(owner => this.#deliverySinks.get(owner.ownerId) === owner.sink);
 	}
 
 	transferJobs(jobIds: string[], ownerId: string): string[] {
@@ -1647,12 +1698,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			return;
 		}
 		const job = this.#jobs.get(jobId);
+		const messageOwners = job ? this.#messageOwners.get(job) : undefined;
+		const messageOwner = this.#liveMessageOwner(messageOwners);
+		if (job && messageOwner) job.ownerId = messageOwner.ownerId;
 		this.#queueDelivery({
 			jobId,
 			text,
 			attempt: 0,
 			nextAttemptAt: Date.now(),
 			ownerId: job?.ownerId,
+			messageOwners,
 			jobSnapshot: job
 				? {
 						type: job.type,
@@ -1727,7 +1782,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	#deliverDelivery(delivery: AsyncJobDelivery): Promise<void> {
-		const sink = this.#resolveDeliverySink(delivery.ownerId);
+		const messageOwner = this.#liveMessageOwner(delivery.messageOwners);
+		const sink =
+			delivery.messageOwners === undefined ? this.#resolveDeliverySink(delivery.ownerId) : messageOwner?.sink;
+		if (messageOwner) {
+			// Once an attempt starts, a lost receipt cannot authorize a second sink.
+			delivery.ownerId = messageOwner.ownerId;
+			delivery.messageOwners = [messageOwner];
+			const job = this.#jobs.get(delivery.jobId);
+			if (job) {
+				job.ownerId = messageOwner.ownerId;
+				this.#messageOwners.set(job, delivery.messageOwners);
+			}
+		}
 		if (!sink) {
 			// Dead-letter: owned delivery with no live sink (session disposed or
 			// parked), or unowned delivery with no default sink. Drop it — the

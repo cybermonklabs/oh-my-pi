@@ -718,10 +718,11 @@ export interface ExtensionModelFailure {
 /** Runtime host mode exposed to Pi-compatible extensions. */
 export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 
-/** Host wiring for the owning session's async jobs, backing `ctx.getAsyncJobSnapshot`/`ctx.cancelAsyncJob`. */
+/** Host wiring for the owning session's async jobs. */
 export interface ExtensionAsyncJobAccess {
 	getSnapshot(): AsyncJobSnapshot | null;
 	cancel(id: string): boolean;
+	backgroundToolCall?(sessionId: string, toolCallId: string): string | undefined;
 }
 
 /**
@@ -970,6 +971,8 @@ export interface ExtensionContext {
 	cancelAsyncJob(id: string): boolean;
 	/** Live work and the next managed timer deadline (ISO 8601), if any; {@link PendingWork} says whose jobs count. */
 	pendingWork(): PendingWork;
+	/** Hand a running tool call in this session to the job manager. Returns the job ID on acceptance. */
+	backgroundToolCall(toolCallId: string): string | undefined;
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
 	/** Whether UI is available (false in print/RPC mode) */

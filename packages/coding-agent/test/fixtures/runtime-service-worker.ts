@@ -185,6 +185,9 @@ const probe: RuntimeProbe = async (op, ...args) => {
 		case "finish":
 			body(args[0]).finish.resolve(String(args[1]));
 			return true;
+		case "finishResult":
+			body(args[0]).finish.resolve(args[1] as AsyncJobRunResult);
+			return true;
 		case "append":
 			body(args[0]).tap?.append(String(args[1]));
 			return true;

@@ -1,15 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { toolSession } from "../helpers/ucodingagen7";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { sessionJsonl } from "../helpers/ucodingagen8";
 
@@ -181,6 +182,100 @@ describe("write agent:// messaging", () => {
 		}
 	});
 
+	it("delivers a queued miscased cold write before a later exact-case write", async () => {
+		using dir = TempDir.createSync("@omp-cold-queued-agent-message-");
+		const senderFile = dir.join("root", "Sender.jsonl");
+		const peerFile = dir.join("root", "Older7.jsonl");
+		await Bun.write(dir.join("root.jsonl"), sessionJsonl("queued-message-root"));
+		await Bun.write(
+			peerFile,
+			sessionJsonl("queued-message-older7", [
+				{ type: "session_init", id: "init", systemPrompt: ["test"], task: "earlier work", tools: ["read"] },
+			]),
+		);
+		registerPeer("Sender");
+		const messages: IrcMessage[] = [];
+		const lifecycle = AgentLifecycleManager.global();
+		lifecycle.setPersistedSubagentReviverFactory(
+			async ref =>
+				ref.sessionFile === peerFile
+					? async () =>
+							({
+								deliverIrcMessage: async (message: IrcMessage) => {
+									messages.push(message);
+									return "woken";
+								},
+								dispose: async () => {},
+							}) as AgentSession
+					: undefined,
+			() => 0,
+		);
+		const restored = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const discover = persistedAgents.ensurePersistedRoster;
+		const scan = vi.spyOn(persistedAgents, "ensurePersistedRoster").mockImplementationOnce(async (...args) => {
+			const root = await discover(...args);
+			restored.resolve();
+			await release.promise;
+			return root;
+		});
+		const exactReachedBus = Promise.withResolvers<void>();
+		const bus = IrcBus.global();
+		const send = bus.send.bind(bus);
+		const receipts = new Map<string, IrcDeliveryReceipt>();
+		const sends = vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
+			const delivery = send(message, signal);
+			if (message.body === "second") exactReachedBus.resolve();
+			const receipt = await delivery;
+			receipts.set(message.body, receipt);
+			return receipt;
+		});
+		const reviveReached = Promise.withResolvers<"revive">();
+		const ensureLive = lifecycle.ensureLiveTarget.bind(lifecycle);
+		const revivals = vi.spyOn(lifecycle, "ensureLiveTarget").mockImplementation((id, options) => {
+			if (id === "Older7") reviveReached.resolve("revive");
+			return ensureLive(id, options);
+		});
+		const manager = new AsyncJobManager({});
+		const tool = new WriteTool({
+			...makeSession({ senderId: "Sender" }),
+			cwd: dir.path(),
+			taskDepth: 1,
+			getSessionFile: () => senderFile,
+			asyncJobManager: manager,
+		});
+		try {
+			expect(registry.get("Older7")).toBeUndefined();
+			const first = await tool.execute("first-cold-send", { path: "agent://older7", content: "first" });
+			expect(first.details?.message).toMatchObject({ to: "older7", jobId: expect.any(String) });
+			await restored.promise;
+			expect(registry.get("Older7")).toMatchObject({ status: "parked", session: null, sessionFile: peerFile });
+			const second = await tool.execute("later-exact-send", { path: "agent://Older7", content: "second" });
+			expect(second.details?.message).toMatchObject({ to: "Older7", jobId: expect.any(String) });
+			await exactReachedBus.promise;
+			const checkpoint = Promise.withResolvers<"held">();
+			setImmediate(() => checkpoint.resolve("held"));
+			expect(await Promise.race([reviveReached.promise, checkpoint.promise])).toBe("held");
+			expect(messages).toEqual([]);
+			release.resolve();
+			await manager.waitForAll();
+			expect(receipts.get("first")).toEqual({ to: "Older7", outcome: "revived" });
+			expect(receipts.get("second")).toEqual({ to: "Older7", outcome: "woken" });
+			expect(messages.map(({ to, body }) => ({ to, body }))).toEqual([
+				{ to: "Older7", body: "first" },
+				{ to: "Older7", body: "second" },
+			]);
+		} finally {
+			release.resolve();
+			await manager.waitForAll();
+			await manager.dispose();
+			scan.mockRestore();
+			sends.mockRestore();
+			revivals.mockRestore();
+			await lifecycle.dispose();
+		}
+	});
+
 	it("holds a message for a spawned agent that has not started yet, counting it as sent", async () => {
 		const manager = new AsyncJobManager({});
 		const start = Promise.withResolvers<string>();
@@ -194,6 +289,12 @@ describe("write agent:// messaging", () => {
 		try {
 			const result = await new WriteTool(session).execute("early", { path: "agent://Queued", content: "use v2" });
 			expect(result.isError).toBeFalsy();
+			const jobId = result.details?.message?.jobId;
+			if (!jobId) throw new Error("Expected a queued message job");
+			const delivery = manager.getJob(jobId);
+			if (!delivery) throw new Error(`Expected message job ${jobId}`);
+			await delivery.promise;
+			expect(delivery.status).toBe("completed");
 			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject([{ to: "Queued" }]);
 			expect(IrcBus.global().take("Queued")).toMatchObject({ from: "Main", to: "Queued", body: "use v2" });
 		} finally {

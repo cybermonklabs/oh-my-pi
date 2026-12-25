@@ -15793,6 +15793,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getAsyncJobSnapshot: () => this.getAsyncJobSnapshot(),
 			cancelAsyncJob: id => this.cancelAsyncJob(id),
 			pendingWork: () => this.pendingWork(),
+			backgroundToolCall: () => undefined,
 			waitForIdle: () => this.waitForIdle(),
 			newSession: async options => {
 				const success = await this.newSession({ parentSession: options?.parentSession });
