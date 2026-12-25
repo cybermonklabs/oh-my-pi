@@ -130,6 +130,7 @@
 
 ### Fixed
 
+- Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).
 - PostgreSQL-backed sessions keep their ID when a write's lease check times out. The next persistence attempt checks ownership again before saving pending entries or edits.
 - `omp --restore` and `/restart` go on only with the subagents that were active in the session's last run, not with ones an earlier run cut off and later runs left alone; a session last run by an older omp, which records no run boundary, has no subagent restored ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))
 - `omp --restore` checks bounded transcript windows before loading conversations and registers only the matching subagents it needs, without scanning the full roster.

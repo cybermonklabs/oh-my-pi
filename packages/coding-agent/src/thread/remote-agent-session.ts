@@ -248,6 +248,8 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
+	/** Retain the home worker for a pending command, even after the mirror closes. */
+	readonly retainHome?: () => () => void;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -392,6 +394,9 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	readonly tokenRate: TokenRateMeter;
 	readonly #host: SessionHostClient | undefined;
+	readonly #retainHome: (() => () => void) | undefined;
+	readonly #holds = new Set<() => void>();
+	#abandonOn: AbortSignal | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	#state: SessionMirrorState;
@@ -436,6 +441,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.home = init.home;
 		this.agentId = init.agentId;
 		this.#host = init.host;
+		this.#retainHome = init.retainHome;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
 		this.#state = init.state;
@@ -1058,15 +1064,37 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	/** Dispose on the home worker; a session that is already gone counts as disposed. */
-	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
-		if (this.#closed !== undefined) return;
+	/**
+	 * Dispose on the home worker. When the lifecycle stops waiting, release the holds for this
+	 * dispose and any other pending commands, even if the mirror has already closed.
+	 */
+	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
+		const disposing = this.#closed === undefined ? this.#command("dispose", options) : undefined;
+		if (wait) this.#abandonHoldsOn(wait);
+		if (!disposing) return;
 		try {
-			await this.#command("dispose", options);
+			await disposing;
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}
 	}
+
+	#abandonHoldsOn(wait: AbortSignal): void {
+		if (wait.aborted) {
+			this.#dropHolds();
+			return;
+		}
+		if (this.#holds.size === 0 || this.#abandonOn) return;
+		this.#abandonOn = wait;
+		wait.addEventListener("abort", this.#dropHolds, { once: true });
+	}
+
+	readonly #dropHolds = (): void => {
+		for (const release of this.#holds) release();
+		this.#holds.clear();
+		this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
+		this.#abandonOn = undefined;
+	};
 
 	/** Bridge only: merge a state patch from the publisher. */
 	applyPatch(patch: Partial<SessionMirrorState>): void {
@@ -1386,11 +1414,23 @@ export class RemoteAgentSession implements AgentViewSession {
 		...args: SessionHostProtocol[K]["args"]
 	): Promise<SessionHostProtocol[K]["result"]> {
 		if (this.#closed !== undefined || !this.#host) throw this.#goneError();
+		// The home sends `closed` before its dispose reply, so the open-session hold can end while this awaits.
+		const release = this.#retainHome?.();
+		if (release) this.#holds.add(release);
 		try {
 			return await this.#host.remote.call(method, ...args);
 		} catch (error) {
 			if (error instanceof RpcClosedError) throw this.#goneError();
 			throw error;
+		} finally {
+			if (release) {
+				this.#holds.delete(release);
+				release();
+				if (this.#holds.size === 0) {
+					this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
+					this.#abandonOn = undefined;
+				}
+			}
 		}
 	}
 }

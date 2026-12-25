@@ -282,12 +282,16 @@ export function reviveTableEntriesForTests(id: string): number {
  * Revive `expected` from the table entry `entry` names. Main calls it for every adoption of this thread's agents.
  * An entry that is gone leaves nothing to revive warm: main's lifecycle then revives cold.
  */
-async function reviveParked(expected: AgentRef, entry: ParkedReviveEntry): Promise<AgentSessionHandle> {
+async function reviveParked(
+	expected: AgentRef,
+	entry: ParkedReviveEntry,
+	wait?: AbortSignal,
+): Promise<AgentSessionHandle> {
 	const parked = parkedRevives.get(entry.token);
 	if (parked?.agentId !== entry.agentId) {
 		throw new WarmReviveInputsMissingError(`This worker keeps no revive state of ${entry.agentId}'s adoption`);
 	}
-	return runReviver(parked.revive, expected);
+	return runReviver(parked.revive, expected, wait);
 }
 
 /** Drop the table entry `entry` names, once main's adoption let go of it; every other adoption's entry stays. */
