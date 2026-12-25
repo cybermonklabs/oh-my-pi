@@ -80,6 +80,7 @@ export type AgentLifecycleProtocol = {
 	adopt: RpcMethod<[id: string, opts: AdoptOptions, expected?: AgentRefExpectation], void>;
 	has: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	reclaimDeadCorpse: RpcMethod<[id: string, expected: AgentRef], boolean>;
+	abortParked: RpcMethod<[id: string, expected: AgentRef], boolean>;
 	manages: RpcMethod<[registry: AgentRegistryApi], boolean>;
 	isParking: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	isReleasing: RpcMethod<[id: string], boolean>;

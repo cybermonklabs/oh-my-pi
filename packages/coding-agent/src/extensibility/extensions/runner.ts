@@ -2100,7 +2100,9 @@ export class ExtensionRunner {
 	}
 
 	#hasHookWithoutReducer(type: string): boolean {
-		return this.extensions.some(ext => ext.handlers.has(type) && !ext.sessionReducerIds?.size);
+		return this.extensions.some(
+			ext => ext.handlers.has(type) && !ext.sessionReducerIds?.size && !ext.readsNoSessionHistory,
+		);
 	}
 
 	async #runHandlerWithTimeout<TEvent extends { type: string }, R>(
@@ -2213,7 +2215,9 @@ export class ExtensionRunner {
 		if (
 			SESSION_IDENTITY_EVENTS[event.type] &&
 			this.sessionManager.isHistoryLoaded?.() === false &&
-			extensions.some(ext => ext.handlers.has(event.type) && !ext.sessionReducerIds?.size)
+			extensions.some(
+				ext => ext.handlers.has(event.type) && !ext.sessionReducerIds?.size && !ext.readsNoSessionHistory,
+			)
 		) {
 			await this.sessionManager.loadHistory("extension hook without a reducer");
 		}

@@ -130,6 +130,7 @@
 
 ### Fixed
 
+- `omp --resume` of a compacted session no longer crashes at startup with "Cannot walk a branch past the newest compaction's cut"; a session whose record an older version wrote is read whole until its next compaction.
 - Remote MCP servers can recover without a restart when their first connection fails after a header command returns no value. A command failure from another request does not trigger a retry, and disconnecting or replacing the server with an on-demand config cancels its retry.
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
 - A completed assistant reply stays in the journal when the user interrupts while its request capture settles. HTTP capture skips requests whose local send throws before accepting them.

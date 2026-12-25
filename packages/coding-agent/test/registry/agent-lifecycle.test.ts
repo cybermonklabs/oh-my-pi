@@ -237,6 +237,49 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("Corpse-Sub")).toBe(respawn);
 	});
 
+	it("abortParked refuses a parked ref while a revive of it is in flight, and the revive then attaches", async () => {
+		const revived = makeSessionStub();
+		const parked = registry.register({
+			id: "Reviving-Sub",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile: "/tmp/Reviving-Sub.jsonl",
+			status: "parked",
+		});
+		const gate = deferred();
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => async () => {
+				await gate.promise;
+				return revived.session;
+			},
+			() => 0,
+		);
+		const revive = lifecycle.ensureLive("Reviving-Sub");
+		await flushAsync();
+		// The revive holds the ref, which is still parked and sessionless: a retirement must lose to it.
+		expect(registry.get("Reviving-Sub")).toBe(parked);
+		expect(parked.status).toBe("parked");
+		expect(parked.session ?? null).toBeNull();
+		expect(await lifecycle.abortParked("Reviving-Sub", parked)).toBe(false);
+		gate.resolve();
+		expect(await revive).toBe(revived.session);
+		expect(registry.get("Reviving-Sub")?.session).toBe(revived.session);
+
+		// The control: a parked ref no revive holds is retired; a later ensureLive takes the path of a killed ref, which
+		// this one, with no transcript, cannot reopen.
+		const idle = registry.register({
+			id: "Idle-Sub",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			status: "parked",
+		});
+		expect(await lifecycle.abortParked("Idle-Sub", idle)).toBe(true);
+		expect(registry.get("Idle-Sub")?.status).toBe("aborted");
+		await expect(lifecycle.ensureLive("Idle-Sub")).rejects.toThrow(/was killed and has no transcript to resume from/);
+	});
+
 	it("reclaimDeadCorpse preserves an unadopted parked ref when its persisted session can cold-revive", async () => {
 		const revived = makeSessionStub();
 		const cold = registry.register({

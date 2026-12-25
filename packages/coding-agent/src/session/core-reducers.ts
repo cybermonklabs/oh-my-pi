@@ -7,6 +7,7 @@ import { autoresearchControlReducer } from "../autoresearch/state";
 import { memoryTranscriptReducer, memoryTranscriptSettings } from "../hindsight/memory-transcript";
 import { recallReducer } from "../memory-backend/recall-entry";
 import { todoReducer } from "../tools/todo";
+import { vibeLifecycleReducer } from "../vibe/lifecycle";
 import { dateCwdPlacementsReducer } from "./date-cwd-reminder";
 import { restorableTurnReducer, turnTailReducer } from "./exit-diagnostics";
 import { modelMentionsReducer } from "./model-mentions";
@@ -42,6 +43,7 @@ export function coreSessionReducers(): [AnySessionReducer, SessionReducerOptions
 		[modelMentionsReducer, {}],
 		[dateCwdPlacementsReducer, {}],
 		[imageDropsReducer, {}],
+		[vibeLifecycleReducer, {}],
 		[memoryTranscriptReducer, { settings: memoryTranscriptSettings }],
 	];
 	return reducers as [AnySessionReducer, SessionReducerOptions][];

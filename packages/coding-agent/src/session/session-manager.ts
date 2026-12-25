@@ -37,6 +37,7 @@ import {
 } from "@oh-my-pi/pi-utils/entry-patches";
 import { isTaskToolDetails, type StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
@@ -47,6 +48,7 @@ import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hin
 import { messageVersions } from "../hindsight/transcript";
 import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../hindsight/memory-transcript";
 import { hasStoredPromptRanges, sealStoredPromptRanges } from "./session-tools";
+import { type TodoHudReading, todoReducer } from "../tools/todo";
 import {
 	coalesceStoredSessionLines,
 	storedSessionLine,
@@ -1495,6 +1497,26 @@ interface TailCut {
 	record: ResumeRecord;
 	/** The record's id set, which a reader requires. */
 	ids: ResumeIdSet;
+}
+
+/** Why an admission refuses a stored resume record that this build's declarations or states do not match. */
+const REFUSED_DECLARATIONS = "resume declarations or states changed";
+
+/** Why a host whose declarations are bound refuses a resume record before it adopts a session read from its cut. */
+type AdmissionRefusal = "clock before record" | typeof REFUSED_DECLARATIONS;
+
+/**
+ * Whether a host whose extension declarations are bound refuses the resume record of `loaded`, a read from its newest
+ * compaction's cut on, as {@link SessionManager.admitHistory} refuses one: built after now, or not one this build reads
+ * with its declarations and states (strict {@link readResumeRecord}). Undefined for a whole read and an admitted record.
+ */
+function admissionRefusal(loaded: LoadedTranscript): AdmissionRefusal | undefined {
+	const history = loaded.history;
+	if (!history) return undefined;
+	if (Date.now() < history.record.builtAt) return "clock before record";
+	const compaction = loaded.index.get(history.compactionId);
+	if (compaction?.type === "compaction" && readResumeRecord(compaction, history.sessionId)) return undefined;
+	return REFUSED_DECLARATIONS;
 }
 
 /**
@@ -6532,18 +6554,36 @@ export class SessionManager {
 	 * {@link SessionExclusiveStopError} and records no session as left.
 	 * Entries of the session left that wait for a key-indexed store to load
 	 * its file are written to it first; when that load fails, the switch
-	 * rejects with the failure and changes nothing.
+	 * rejects with the failure and changes nothing. With `admit` (a host whose
+	 * extension declarations are bound, as a switch's are), a resume record
+	 * this build refuses is refused before the session is adopted, again
+	 * after the awaits of the load and still before the adoption, and a last
+	 * time at the end (its workspace probe and its drains run while another
+	 * caller can bind a declaration or change a reducer's setting). That last
+	 * check and the first notification are one step, with no await between
+	 * them, so no reader meets a record refused after it; a reader scheduled
+	 * inside the whole read that check starts does meet the session on its
+	 * cut, which is why the check before the adoption exists, and why a
+	 * render shows what it last showed (status-line/host.ts). The record
+	 * stays as it is stored until the session's next compaction writes one
+	 * this build reads.
 	 */
 	async setSessionFile(
 		sessionFile: string,
-		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } },
+		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void }; admit?: boolean },
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 		const previousSessionFile = this.#sessionFile;
 		const switched: { left?: { id: string; file: string } } = {};
-		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
+		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched, options?.admit === true);
 		const left = switched.left;
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
+		// The check and the notification below are one step: an await between them would let a declaration change
+		// after the check (a microtask a reader queues), which is what the check is for. A refused record is read
+		// whole first, and a session that holds every entry cannot be refused after that; a reader scheduled inside
+		// that read still meets the cut, which the check before the adoption above keeps rare and a render survives.
+		const refusal = options?.admit === true ? this.#resumeRecordRefusal() : undefined;
+		if (refusal) await this.loadHistory(refusal);
 		this.#notifySessionFileChanged(previousSessionFile);
 	}
 
@@ -6572,10 +6612,11 @@ export class SessionManager {
 		sessionFile: string,
 		claim: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } | undefined,
 		switched: { left?: { id: string; file: string } },
+		admit: boolean,
 	): Promise<void> {
 		const storage = this.#storage;
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
-			return this.#setSessionFile(sessionFile, { switched });
+			return this.#setSessionFile(sessionFile, { switched, admit });
 		}
 		// The claim is taken on the key the switch loads, so it never lands on another session's absolute key.
 		const key = await SessionManager.#sessionKey(sessionFile, storage);
@@ -6584,7 +6625,7 @@ export class SessionManager {
 		// append's session or this one moves to a sibling.
 		await SessionManager.#pendingAppends.get(path.resolve(key));
 		const sessionId = await readSessionHeaderId(key, storage);
-		if (!sessionId) return this.#setSessionFile(key, { switched });
+		if (!sessionId) return this.#setSessionFile(key, { switched, admit });
 		// A reload of the session this manager holds keeps its own claim through the load: a write in between (a work
 		// pool's record; a reload cancels no jobs) takes that claim, not the switch's handover slot, which is the only
 		// one left once the manager gives its own back and which a write's claim cannot share. The adoption then lets
@@ -6616,7 +6657,7 @@ export class SessionManager {
 		// there, under an id of its own).
 		const claimed = { sessionId, release, holder, adopted: false };
 		try {
-			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads });
+			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads, admit });
 		} finally {
 			if (!claimed.adopted) release?.();
 		}
@@ -6659,6 +6700,8 @@ export class SessionManager {
 			 * {@link #loadTranscriptTail}).
 			 */
 			head?: SessionHead;
+			/** Refuse a resume record this build refuses before adoption ({@link setSessionFile}'s `admit`). */
+			admit?: boolean;
 		},
 	): Promise<void> {
 		// An append to this file that is still running (a stopped work pool's discards) lands first,
@@ -6778,10 +6821,20 @@ export class SessionManager {
 			// is one whose claim another process refused: the adoption below moves it to a sibling (or its parent
 			// follow does), published whole, before any await could read the entries before a cut.
 			const refusedClaim = options?.claimed?.release === null;
-			loaded =
-				(!tailRead || preloaded || resolvedSessionFile !== requestedFile || refusedClaim
+			let tail =
+				!tailRead || preloaded || resolvedSessionFile !== requestedFile || refusedClaim
 					? undefined
-					: await this.#loadTranscriptTail(resolvedSessionFile, options?.head, options?.throwIfMissing)) ??
+					: await this.#loadTranscriptTail(resolvedSessionFile, options?.head, options?.throwIfMissing);
+			// A host whose declarations are bound (`admit`) checks the record as admitHistory() does, before the
+			// session is adopted: a refused one is read whole, so nothing that sees the session meets it.
+			const admission = tail && options?.admit ? admissionRefusal(tail) : undefined;
+			if (admission) {
+				SessionManager.historyFallbacks[admission] = (SessionManager.historyFallbacks[admission] ?? 0) + 1;
+				tail?.coldStore?.close();
+				tail = undefined;
+			}
+			loaded =
+				tail ??
 				(await this.#loadTranscript(resolvedSessionFile, {
 					throwIfMissing: options?.throwIfMissing,
 					preloaded,
@@ -6832,6 +6885,22 @@ export class SessionManager {
 			}
 			// A write in the session left that the gap drains were the first to see refused can stop the session too.
 			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+			// The workspace probe and the drains above await, and a declaration bound or a reducer's setting changed
+			// while they ran leaves a record this build refuses. Read the session whole here, where this manager still
+			// holds the session it had and every reader of it reads that one: a refused cut adopted first is what each
+			// scheduled reader (a status line's render) meets until a load after the adoption finishes, and a read of
+			// it throws where no caller can catch it.
+			if (options?.admit === true && loaded.history) {
+				const refusal = admissionRefusal(loaded);
+				if (refusal) {
+					SessionManager.historyFallbacks[refusal] = (SessionManager.historyFallbacks[refusal] ?? 0) + 1;
+					loaded.coldStore?.close();
+					loaded = await this.#loadTranscript(resolvedSessionFile, {
+						throwIfMissing: options?.throwIfMissing,
+						refresh: refreshWithRead,
+					});
+				}
+			}
 			// A writer a write opened since then is the session left's too: its appends go there.
 			if (this.#writer) this.#closeWriterEventually();
 			if (reprobed) {
@@ -7123,20 +7192,27 @@ export class SessionManager {
 		return this.#history === undefined;
 	}
 
+	/**
+	 * Why this build refuses the resume record a session read from its newest compaction on was read with, if it does:
+	 * the record was built after this clock reads now, or the compaction no longer holds a record this build's
+	 * declarations and states can be read under. Synchronous, so a caller can check it and act on it in one step,
+	 * with nothing of another caller's between (see {@link setSessionFile}). Undefined for a session read whole.
+	 */
+	#resumeRecordRefusal(): string | undefined {
+		const history = this.#history;
+		if (!history) return undefined;
+		const compaction = this.#index.get(history.compactionId);
+		return Date.now() < history.record.builtAt
+			? "clock before record"
+			: compaction?.type !== "compaction" || !readResumeRecord(compaction, history.sessionId)
+				? "resume declarations or states changed"
+				: undefined;
+	}
+
 	/** Admit the stored states only after the host has bound its final extension declarations. */
 	async admitHistory(): Promise<void> {
-		const history = this.#history;
-		if (!history) return;
-		const compaction = this.#index.get(history.compactionId);
-		const reason =
-			Date.now() < history.record.builtAt
-				? "clock before record"
-				: compaction?.type !== "compaction" || !readResumeRecord(compaction, history.sessionId)
-					? "resume declarations or states changed"
-					: undefined;
-		if (reason) {
-			await this.loadHistory(reason);
-		}
+		const reason = this.#resumeRecordRefusal();
+		if (reason) await this.loadHistory(reason);
 	}
 
 	/** Retry only a side-effect-free reader after it asks for history outside the loaded tail. */
@@ -11426,6 +11502,12 @@ export class SessionManager {
 	/** {@link conversationTip} of the session at its active leaf. */
 	getConversationTip(): SessionEntry | undefined {
 		return this.readReducer(sessionFactsReducer).conversationTip;
+	}
+
+	/** {@link TodoHudReading} of `phases` at the active leaf, from the to-do reducer's stored state and the tail. */
+	getTodoHud(phases: readonly TodoPhase[]): TodoHudReading {
+		const { snapshot, hud } = this.readReducer(todoReducer, phases);
+		return { snapshot, hud };
 	}
 
 	/**

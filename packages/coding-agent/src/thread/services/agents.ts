@@ -415,6 +415,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 		adopt: (lifecycle, id, opts, expected) => lifecycle.adopt(id, bridge.adopted(lifecycle, id, opts), expected),
 		has: (lifecycle, id, expected) => lifecycle.has(id, expected),
 		reclaimDeadCorpse: (lifecycle, id, expected) => lifecycle.reclaimDeadCorpse(id, expected),
+		abortParked: (lifecycle, id, expected) => lifecycle.abortParked(id, expected),
 		manages: (lifecycle, registry) => lifecycle.manages(registry),
 		isParking: (lifecycle, id, expected) => lifecycle.isParking(id, expected),
 		isReleasing: (lifecycle, id) => lifecycle.isReleasing(id),

@@ -38,6 +38,7 @@ import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-r
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import { fullReadSessionReducer } from "../session/session-reducers";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
 import { generateTaskName, sanitizeAgentId } from "../task/name-generator";
@@ -51,13 +52,15 @@ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { calculateTokensPerSecond } from "../utils/token-rate";
 
 import {
-	parseLifecycleEvent,
 	VIBE_LIFECYCLE_CUSTOM_TYPE,
 	VIBE_LIFECYCLE_VERSION,
+	type VibeLifecycleAnswer,
 	type VibeLifecycleBase,
 	type VibeLifecycleEvent,
+	type VibeLifecycleScope,
 	type VibeSpawnLifecycleEvent,
 	type VibeTombstoneReason,
+	vibeLifecycleReducer,
 } from "./lifecycle";
 import { type VibeCli } from "@oh-my-pi/pi-tui/tools/vibe";
 
@@ -104,7 +107,14 @@ export interface VibeParentSession {
 	getSessionFile: () => string | null;
 	sessionManager?: ToolSession["sessionManager"] &
 		Partial<
-			Pick<SessionManager, "appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState">
+			Pick<
+				SessionManager,
+				| "appendModeChange"
+				| "appendEntriesAtomically"
+				| "recoverPersistenceFromCurrentState"
+				| "readReducer"
+				| "withHistory"
+			>
 		>;
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
@@ -112,12 +122,22 @@ export interface VibeParentSession {
 	getModelString?: () => string | undefined;
 }
 
-interface VibeRestoreCandidate {
-	spawn: VibeSpawnLifecycleEvent;
-	turnCount: number;
-	lastActivityAt: number;
-	inFlight: boolean;
-	tombstoneReason?: VibeTombstoneReason;
+/**
+ * What the parent session's lifecycle records leave of `scope`'s workers ({@link vibeLifecycleReducer}): from the
+ * reducer's stored state on a session a resume read from its newest compaction on, so no entry before the cut is read;
+ * folded over every entry by a session manager without reducer reads, which always holds them all.
+ */
+async function persistedLifecycle(
+	sessionManager: NonNullable<VibeParentSession["sessionManager"]>,
+	scope: VibeLifecycleScope,
+): Promise<VibeLifecycleAnswer> {
+	const query = { ownerId: scope.ownerId, parentSessionId: scope.parentSessionId };
+	if (!sessionManager.readReducer) {
+		const entries = sessionManager.getEntries();
+		return fullReadSessionReducer(vibeLifecycleReducer, entries, sessionManager.getBranch(), Date.now(), query);
+	}
+	const read = () => sessionManager.readReducer!(vibeLifecycleReducer, query);
+	return sessionManager.withHistory ? await sessionManager.withHistory(read) : read();
 }
 
 interface ResolvedVibeWorker {
@@ -429,23 +449,10 @@ export class VibeSessionRegistry {
 		);
 	}
 
-	#hasInMemoryTombstone(session: VibeParentSession, record: VibeRecord): boolean {
-		let terminalReason: VibeTombstoneReason | undefined;
-		for (const entry of session.sessionManager?.getEntries() ?? []) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (
-				!event ||
-				event.id !== record.id ||
-				event.ownerId !== record.ownerId ||
-				event.parentSessionId !== record.parentSessionId
-			) {
-				continue;
-			}
-			if (event.action === "tombstone") terminalReason = event.reason;
-			else if (event.action === "tombstone-revoked" && terminalReason === "mode-exit") terminalReason = undefined;
-		}
-		return terminalReason !== undefined;
+	/** Whether the parent session's records leave a tombstone of `record`'s worker in force, on any branch. */
+	async #hasInMemoryTombstone(session: VibeParentSession, record: VibeRecord): Promise<boolean> {
+		if (!session.sessionManager) return false;
+		return (await persistedLifecycle(session.sessionManager, record)).tombstones.has(record.id);
 	}
 
 	async #persistModeExit(
@@ -585,19 +592,20 @@ export class VibeSessionRegistry {
 		}));
 	}
 
-	#persistedIds(session: VibeParentSession, scope: VibeOwnerScope): Set<string> {
-		const ids = new Set<string>();
-		for (const entry of session.sessionManager?.getEntries() ?? []) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (event?.ownerId === scope.ownerId && event.parentSessionId === scope.parentSessionId) ids.add(event.id);
-		}
+	/** Every worker id `scope`'s records name, on any branch, and every live record's id in `scope`. */
+	async #persistedIds(session: VibeParentSession, scope: VibeOwnerScope): Promise<Set<string>> {
+		const ids = new Set(session.sessionManager ? (await persistedLifecycle(session.sessionManager, scope)).ids : []);
 		for (const record of this.#records.values()) {
 			if (matchesScope(record, scope)) ids.add(record.id);
 		}
 		return ids;
 	}
 
+	/**
+	 * The worker transcript `spawn` names, under the parent's artifacts directory, when it exists. A restore reads none
+	 * of its bytes: a worker's revive reads its session contract when the worker is first used, and refuses a
+	 * transcript that holds none ("has no persisted session contract").
+	 */
 	async #resolvePersistedChild(
 		parentSessionFile: string,
 		spawn: VibeSpawnLifecycleEvent,
@@ -613,8 +621,7 @@ export class VibeSessionRegistry {
 			return undefined;
 		}
 		try {
-			const persisted = await SessionManager.peekSessionInit(childSessionFile, storage);
-			return persisted?.init ? childSessionFile : undefined;
+			return (await storage.exists(childSessionFile)) ? childSessionFile : undefined;
 		} catch {
 			return undefined;
 		}
@@ -703,59 +710,21 @@ export class VibeSessionRegistry {
 		});
 	}
 
-	/** Reconcile resumable and terminal workers from the persisted parent journal. */
+	/**
+	 * Reconcile resumable and terminal workers from the persisted parent journal: its lifecycle records as the
+	 * lifecycle reducer folds them ({@link persistedLifecycle}), which a session a resume read from its newest
+	 * compaction on reads from the record's stored state. No worker transcript is read ({@link #resolvePersistedChild}).
+	 */
 	async rehydrate(session: VibeParentSession): Promise<number> {
 		const sessionFile = session.getSessionFile();
 		const sessionManager = session.sessionManager;
 		if (!sessionFile || !sessionManager) return 0;
 		const scope = this.ownerScope(session);
 		const childStorage = sessionTreeStorage(session);
-		const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
-		const terminalIntents = new Map<string, VibeTombstoneReason>();
-		for (const entry of sessionManager.getEntries()) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
-			if (event.action === "spawn") allSpawns.set(event.id, event);
-			else if (event.action === "tombstone") terminalIntents.set(event.id, event.reason);
-			else if (event.action === "tombstone-revoked" && terminalIntents.get(event.id) === "mode-exit") {
-				terminalIntents.delete(event.id);
-			}
-		}
+		const lifecycle = await persistedLifecycle(sessionManager, scope);
 
-		const candidates = new Map<string, VibeRestoreCandidate>();
-		for (const entry of sessionManager.getBranch()) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
-			const eventTime = Date.parse(entry.timestamp);
-			if (event.action === "spawn") {
-				candidates.set(event.id, {
-					spawn: event,
-					turnCount: 0,
-					lastActivityAt: Number.isFinite(eventTime) ? eventTime : event.createdAt,
-					inFlight: false,
-				});
-				continue;
-			}
-			const candidate = candidates.get(event.id);
-			if (!candidate) continue;
-			candidate.lastActivityAt = Number.isFinite(eventTime) ? eventTime : candidate.lastActivityAt;
-			if (event.action === "turn-started" && event.turn >= candidate.turnCount) {
-				candidate.turnCount = event.turn;
-				candidate.inFlight = true;
-			} else if (event.action === "turn-settled" && event.turn >= candidate.turnCount) {
-				candidate.turnCount = event.turn;
-				candidate.inFlight = false;
-			} else if (event.action === "tombstone") {
-				candidate.tombstoneReason = event.reason;
-			} else if (event.action === "tombstone-revoked" && candidate.tombstoneReason === "mode-exit") {
-				candidate.tombstoneReason = undefined;
-			}
-		}
-
-		for (const id of terminalIntents.keys()) {
-			const spawn = allSpawns.get(id);
+		for (const id of lifecycle.tombstones.keys()) {
+			const spawn = lifecycle.spawns.get(id);
 			if (!spawn) continue;
 			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, childStorage, {
 				requireAgentMatch: false,
@@ -766,9 +735,9 @@ export class VibeSessionRegistry {
 		}
 
 		let restored = 0;
-		for (const candidate of candidates.values()) {
+		for (const candidate of lifecycle.onBranch) {
 			const { spawn } = candidate;
-			if (candidate.tombstoneReason || terminalIntents.has(spawn.id) || candidate.turnCount < 1) continue;
+			if (candidate.tombstoneReason || lifecycle.tombstones.has(spawn.id) || candidate.turnCount < 1) continue;
 			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, childStorage);
 			if (!childSessionFile) continue;
 			const key = scopeKey(scope, spawn.id);
@@ -846,7 +815,7 @@ export class VibeSessionRegistry {
 				storage: sessionTreeStorage(session),
 			});
 		}
-		const reservedIds = this.#persistedIds(session, scope);
+		const reservedIds = await this.#persistedIds(session, scope);
 		for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
 		await session.agentOutputManager.reserve(reservedIds);
 		const id = await session.agentOutputManager.allocate(sanitizeAgentId(args.name) || generateTaskName());
@@ -1143,13 +1112,19 @@ export class VibeSessionRegistry {
 			record => matchesScope(record, scope) && !(record.state === "dead" && record.terminalPersisted),
 		);
 		if (records.length === 0) {
-			const entries = session.sessionManager?.getBranch() ?? [];
-			for (let index = entries.length - 1; index >= 0; index--) {
-				const entry = entries[index];
-				if (entry.type !== "mode_change") continue;
-				if (entry.mode === "none") return 0;
-				break;
-			}
+			// The newest mode change on the branch can lie before the newest compaction's cut of a session a resume read
+			// from there: this read, at a mode exit with no live worker, loads the history it needs.
+			const manager = session.sessionManager;
+			const newestMode = () => {
+				const entries = manager?.getBranch() ?? [];
+				for (let index = entries.length - 1; index >= 0; index--) {
+					const entry = entries[index];
+					if (entry.type === "mode_change") return entry.mode;
+				}
+				return undefined;
+			};
+			const mode = manager?.withHistory ? await manager.withHistory(newestMode) : newestMode();
+			if (mode === "none") return 0;
 		}
 		try {
 			await this.#persistModeExit(session, scope, records);
@@ -1195,7 +1170,7 @@ export class VibeSessionRegistry {
 					if (!recover) throw new ToolError("Vibe tombstone recovery requires parent-session persistence.");
 					await recover.call(session.sessionManager);
 				}
-				if (!this.#hasInMemoryTombstone(session, record) && record.childSessionFile) {
+				if (!(await this.#hasInMemoryTombstone(session, record)) && record.childSessionFile) {
 					if (!(await this.#appendTombstone(session, record, reason))) {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before termination.`);
 					}
@@ -1246,7 +1221,7 @@ export class VibeSessionRegistry {
 			if (recover) {
 				try {
 					await recover.call(session.sessionManager);
-					if (!this.#hasInMemoryTombstone(session, record) && record.childSessionFile) {
+					if (!(await this.#hasInMemoryTombstone(session, record)) && record.childSessionFile) {
 						if (!(await this.#appendTombstone(session, record, reason))) {
 							throw new ToolError(`Vibe session "${record.id}" changed parent scope before termination.`);
 						}
@@ -1455,7 +1430,9 @@ export class VibeSessionRegistry {
 					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result);
 				} catch (error) {
 					if (error instanceof VibeTurnError) throw error;
-					await this.#finishTurn(session, manager, record, ownJobId);
+					// Decided before the bookkeeping, which can start a queued turn: a revive that cannot ever succeed.
+					const retirement = options.first ? undefined : await this.#retirementOf(record);
+					await this.#finishTurn(session, manager, record, ownJobId, retirement);
 					const reason = error instanceof Error ? error.message : String(error);
 					record.lastActivity = firstLine(`turn failed: ${reason}`);
 					throw new VibeTurnError(
@@ -1470,12 +1447,36 @@ export class VibeSessionRegistry {
 		return jobId;
 	}
 
-	/** Post-turn bookkeeping shared by success and failure paths: clear the in-flight turn, flush the queue. */
+	/**
+	 * Whether `record`'s worker, parked when its follow-up turn failed, has a transcript that reads and holds no session
+	 * contract (`session_init`): a revive of it can never succeed (persisted-revive refuses such a transcript), so the
+	 * worker is retired ({@link #finishTurn}). `ref` is the parked ref to retire, unset where a revive took the ref
+	 * while the transcript was read. Read only once a follow-up turn failed, never at a restore. Undefined for a worker
+	 * that was not parked, a transcript that holds a contract, and an unreadable one, which may read again later.
+	 */
+	async #retirementOf(record: VibeRecord): Promise<{ ref: AgentRef | undefined } | undefined> {
+		const registered = this.#registeredAgent(record);
+		if (!record.childSessionFile || registered?.status !== "parked" || registered.session) return undefined;
+		const peek = await SessionManager.peekSessionInit(record.childSessionFile, record.childStorage).catch(() => null);
+		if (peek === null || peek.init !== null) return undefined;
+		const now = this.#registeredAgent(record);
+		return { ref: now === registered && now.status === "parked" && !now.session ? registered : undefined };
+	}
+
+	/**
+	 * Post-turn bookkeeping shared by success and failure paths: clear the in-flight turn, flush the queue. A follow-up
+	 * that failed for a worker that can never be revived (`retirement`, {@link #retirementOf}) ends the worker instead:
+	 * its ref turns `aborted` in one step with the last check that no revive holds it
+	 * ({@link AgentLifecycleManager.abortParked}), so no revive of the parked ref starts after, then an `unrecoverable`
+	 * tombstone goes into the parent session, so a restore no longer lists it; its queued messages are not sent. A
+	 * retirement that lost to a revive keeps the ref that revive made live.
+	 */
 	async #finishTurn(
 		session: ToolSession,
 		manager: AsyncJobManagerApi,
 		record: VibeRecord,
 		settledJobId: string,
+		retirement?: { ref: AgentRef | undefined },
 	): Promise<void> {
 		record.lastJobId = settledJobId;
 		record.turn = undefined;
@@ -1485,9 +1486,23 @@ export class VibeSessionRegistry {
 			record.state = "dead";
 			return;
 		}
-		// Only an idle/parked ref with this parent's exact child file is resumable.
+		if (
+			retirement?.ref &&
+			record.childSessionFile &&
+			(await AgentLifecycleManager.global().abortParked(record.id, retirement.ref))
+		) {
+			record.state = "dead";
+			record.terminalPersisted = await this.#appendTombstone(session, record, "unrecoverable");
+			return;
+		}
+		// Only an idle/parked ref with this parent's exact child file is resumable. A retirement that lost to a revive
+		// keeps the ref the revive made live, still `running` while the lifecycle finishes it.
 		const registered = this.#registeredAgent(record);
-		record.state = registered && (registered.status === "idle" || registered.status === "parked") ? "idle" : "dead";
+		const revivedMeanwhile = retirement !== undefined && registered?.status === "running" && !!registered.session;
+		record.state =
+			registered && (registered.status === "idle" || registered.status === "parked" || revivedMeanwhile)
+				? "idle"
+				: "dead";
 		if (record.state === "dead") {
 			record.terminalPersisted = await this.#appendTombstone(session, record, "unrecoverable");
 			return;

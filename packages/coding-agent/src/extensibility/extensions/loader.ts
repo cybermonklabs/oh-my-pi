@@ -74,7 +74,7 @@ import type {
 	ToolInfo,
 	TranscriptPresenter,
 } from "./types";
-import { toExtensionPathEntry } from "./types";
+import { READS_NO_SESSION_HISTORY, toExtensionPathEntry } from "./types";
 
 installLegacyPiSpecifierShim();
 
@@ -650,6 +650,8 @@ async function bindExtension(
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
 		extension.moduleHash = imported.moduleHash;
+		// A host factory whose handlers read no session history keeps that mark in every session it is bound into.
+		if (Object.hasOwn(factory, READS_NO_SESSION_HISTORY)) extension.readsNoSessionHistory = true;
 		// A host's inline factory has no module path: a child session rebinds it at `inline` scope, under the owner
 		// that factory already has.
 		const owner = imported.scope === "inline" ? inlineReducerOwner(factory, extensionPath) : imported.resolvedPath;
@@ -691,6 +693,7 @@ export async function loadExtensionFromFactory(
 	name = "<inline>",
 ): Promise<Extension> {
 	const extension = createExtension(name, name);
+	if (Object.hasOwn(factory, READS_NO_SESSION_HISTORY)) extension.readsNoSessionHistory = true;
 	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, inlineReducerOwner(factory, name));
 	await runExtensionFactory(factory, api, runtime);
 	return extension;

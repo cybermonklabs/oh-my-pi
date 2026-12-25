@@ -4,6 +4,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Component, padding, truncateToWidth, visibleWidth } from "../index";
 import { formatNumber, getProjectDir } from "@oh-my-pi/pi-utils";
 import { theme } from "../theme";
+import { historyStillLoading } from "./host";
 import type { FooterHost, FooterSession } from "./host";
 import { shortenPath } from "../render/render-utils";
 import { sanitizeStatusText } from "../chrome/shared";
@@ -175,6 +176,20 @@ export class FooterComponent implements Component {
 	 * the description is unchanged.
 	 */
 	describe(): NativeNode {
+		try {
+			this.#shownNode = this.#describeNow();
+		} catch (error) {
+			// As the status bar does (`historyStillLoading`): a session being read whole again cannot answer these
+			// reads, and a render that throws is fatal to the process, so the footer shows what it last showed.
+			if (!historyStillLoading(this.session.sessionManager, error) || !this.#shownNode) throw error;
+		}
+		return this.#shownNode;
+	}
+
+	#shownNode: NativeNode | undefined;
+	#shownLines: readonly string[] | undefined;
+
+	#describeNow(): NativeNode {
 		const state = this.session.state;
 		// Cumulative usage: the session manager's running rollup spans every entry
 		// in the session (so it survives compaction) and already folds in the usage
@@ -242,6 +257,15 @@ export class FooterComponent implements Component {
 	}
 
 	render(width: number): readonly string[] {
+		try {
+			this.#shownLines = this.#renderNow(width);
+		} catch (error) {
+			if (!historyStillLoading(this.session.sessionManager, error) || !this.#shownLines) throw error;
+		}
+		return this.#shownLines;
+	}
+
+	#renderNow(width: number): readonly string[] {
 		const state = this.session.state;
 
 		// Cumulative usage comes from the session manager's running rollup, which

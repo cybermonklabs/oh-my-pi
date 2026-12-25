@@ -35,6 +35,7 @@ import {
 	todoSnapshotPhases,
 	USER_TODO_EDIT_CUSTOM_TYPE,
 } from "./session-entries";
+import { VIBE_LIFECYCLE_CUSTOM_TYPE } from "../vibe/lifecycle";
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "./tool-result-prunes";
 
 /** What an entry's kind says about where it lies. */
@@ -329,6 +330,7 @@ function coreCarryCustomTypes(): ReadonlySet<string> {
 		TOOL_RESULT_PRUNE_CUSTOM_TYPE,
 		TOOL_EXECUTION_START_CUSTOM_TYPE,
 		"plan-reference-prompt",
+		VIBE_LIFECYCLE_CUSTOM_TYPE,
 	]);
 	return coreCarryTypes;
 }

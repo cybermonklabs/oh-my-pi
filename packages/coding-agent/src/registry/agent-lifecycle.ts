@@ -297,6 +297,8 @@ export interface AgentLifecycleApi {
 	has(id: string, expected?: AgentRefExpectation): boolean;
 	/** Reclaim a provably-dead parked corpse so a fresh spawn can reuse its id. */
 	reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean>;
+	/** End a parked ref no revive can bring back: `aborted`, in one step with the check that no revive holds it. */
+	abortParked(id: string, expected: AgentRef): Promise<boolean>;
 	/** True when this lifecycle owns `registry` (identity comparison). */
 	manages(registry: AgentRegistryApi): boolean;
 	/** True while a park is disposing this agent's session. */
@@ -528,6 +530,21 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return false;
 		}
 		return this.#registry.unregister(id, ref);
+	}
+
+	/**
+	 * End a parked ref that no revive can bring back (a Vibe worker whose transcript holds no session contract), in one
+	 * step with the last check: the ref must still be the registered, parked, sessionless ref, with no adoption, park
+	 * or revive of it in flight. It then turns `aborted`, a killed ref, so no revive of the parked ref starts once this
+	 * resolves true: a later {@link ensureLive} takes the reopen path of a killed ref, which rebuilds only a transcript
+	 * that holds a session contract (main's manager checks and turns it in one synchronous step; a worker's proxy asks
+	 * main). False, changing nothing, where any of that no longer holds.
+	 */
+	async abortParked(id: string, expected: AgentRef): Promise<boolean> {
+		const ref = this.#registry.get(id);
+		if (ref !== expected || ref.status !== "parked" || ref.session) return false;
+		if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return false;
+		return this.#registry.setStatus(id, "aborted", ref);
 	}
 
 	/**

@@ -22,6 +22,7 @@ import {
 	visibleWidth,
 } from "../index";
 import { adjustHsv, formatNumber, getProjectDir, hexToRgb, logger, rgbToHex } from "@oh-my-pi/pi-utils";
+import { historyStillLoading, NO_USAGE_STATISTICS } from "./host";
 import type {
 	ActiveRepoContext,
 	StatusAccountIdentity as OAuthAccountIdentity,
@@ -2696,18 +2697,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.refreshUsageInBackground();
 
 		// Get usage statistics
-		const aggregateUsageStats = this.session.sessionManager?.getUsageStatistics() ?? {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			orchestrationInput: 0,
-			orchestrationOutput: 0,
-			orchestrationCacheRead: 0,
-			premiumRequests: 0,
-			cost: 0,
-		};
+		const aggregateUsageStats = this.session.sessionManager?.getUsageStatistics() ?? NO_USAGE_STATISTICS;
 		const usageStats = {
 			...aggregateUsageStats,
 			tokensPerSecond: this.#getTokensPerSecond(),
@@ -3075,7 +3065,35 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		return 0;
 	}
 
+	/**
+	 * The line for `layout`, and what every entry point of this bar builds through. A session a resume read from
+	 * its newest compaction on answers a segment's read from its resume record; while such a session is read whole
+	 * again, because a declaration bound or a reducer's setting changed since that record was built, the read
+	 * throws. A render is not a caller that can wait for it, and an uncaught error of a render reaches the process,
+	 * which treats it as fatal: the bar shows the line it last built, or none, until the read answers again.
+	 */
 	#buildStatusLine(width: number, layout: StatusLineLayout = "box", previewTitle?: string): CachedStatusLine {
+		try {
+			return this.#buildStatusLineNow(width, layout, previewTitle);
+		} catch (error) {
+			if (!historyStillLoading(this.session.sessionManager, error)) throw error;
+			const shown = this.#statusLineRenderCache[layout];
+			return (
+				shown ?? {
+					content: "",
+					dimmedContent: "",
+					width: 0,
+					availableWidth: width,
+					renderRevision: this.#renderRevision,
+					inputRevision: this.#statusLineInputRevision,
+					previewTitle,
+					externalInputs: this.#externalInputsProbe,
+				}
+			);
+		}
+	}
+
+	#buildStatusLineNow(width: number, layout: StatusLineLayout, previewTitle?: string): CachedStatusLine {
 		const effectiveSettings = this.#resolveSettings();
 		const externalInputs = this.#externalInputsProbe;
 		this.#readStatusLineExternalInputs(externalInputs);

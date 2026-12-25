@@ -2763,6 +2763,11 @@ export interface Extension {
 	moduleHash?: string;
 	/** Reducers declared by this factory, used to admit its open-time hooks before any runs. */
 	sessionReducerIds?: Set<string>;
+	/**
+	 * Set for a host adapter whose handlers read none of the session's entries (`readsNoSessionHistory`): its
+	 * session hooks run without the history load a hook of an extension without a reducer gets first.
+	 */
+	readsNoSessionHistory?: true;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;
@@ -2813,6 +2818,18 @@ export interface PreparedExtension extends ExtensionPathEntry {
 
 /** A prepared extension as a host may build it: one with no `scope` is read as `explicit`. */
 export type PreparedExtensionInput = Omit<PreparedExtension, "scope"> & { scope?: ExtensionScope };
+
+/** The tag {@link readsNoSessionHistory} sets on a host factory. */
+export const READS_NO_SESSION_HISTORY = Symbol("omp.extension.readsNoSessionHistory");
+
+/**
+ * Mark `factory`, a host adapter, as one whose handlers read none of the session's entries
+ * ({@link Extension.readsNoSessionHistory}): its session hooks need no history load first.
+ */
+export function readsNoSessionHistory(factory: ExtensionFactory): ExtensionFactory {
+	Object.defineProperty(factory, READS_NO_SESSION_HISTORY, { value: true });
+	return factory;
+}
 
 /**
  * The entry of an extension source a caller passed. A bare path, or a host-built prepared extension with no

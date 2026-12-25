@@ -329,6 +329,10 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 		return this.#remote.call("reclaimDeadCorpse", id, expected);
 	}
 
+	abortParked(id: string, expected: AgentRef): Promise<boolean> {
+		return this.#remote.call("abortParked", id, expected);
+	}
+
 	/** Identity across the link: only main's registry (this worker's proxy of it) is managed. */
 	manages(registry: AgentRegistryApi): boolean {
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);

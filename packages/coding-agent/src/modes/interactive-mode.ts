@@ -222,12 +222,7 @@ import {
 import { setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
 import { GOAL_COMPLETED_CUSTOM_TYPE, TODO_HUD_STATE_CUSTOM_TYPE } from "../session/session-entries";
-import {
-	createTodoHudStateData,
-	getTodoHudVisibility,
-	nextActionableTask,
-	type TodoHudStateEntryData,
-} from "../tools/todo";
+import { nextActionableTask, type TodoHudStateEntryData, todoHudStateDataOf } from "../tools/todo";
 import {
 	formatPhaseDisplayName,
 	isClosedTodo,
@@ -5345,7 +5340,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#syncTodoHudState(owner: AgentViewSession): void {
 		this.#cancelTodoAutoClearTimer();
 		const phases = this.todoPhases;
-		const persisted = getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
+		const persisted = owner.sessionManager.getTodoHud(phases).hud;
 		this.#todoHudHidden = persisted === "dismissed";
 		if (persisted || phases.length === 0) return;
 		const tasks = phases.flatMap(phase => phase.tasks);
@@ -5366,7 +5361,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#todoAutoClearTimer = undefined;
 			await owner.settleInFlightMessagePersistence();
 			if (!isCurrent()) return;
-			const data = createTodoHudStateData(owner.sessionManager.getBranch(), this.todoPhases, "dismissed");
+			const data = todoHudStateDataOf(owner.sessionManager.getTodoHud(this.todoPhases), "dismissed");
 			if (!data) return;
 			owner.sessionManager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
 			await owner.sessionManager.flush();
@@ -10157,7 +10152,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const appendReveal = (data: TodoHudStateEntryData): void => {
 				owner.sessionManager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
 			};
-			const data = createTodoHudStateData(owner.sessionManager.getBranch(), this.todoPhases, "revealed");
+			const data = todoHudStateDataOf(owner.sessionManager.getTodoHud(this.todoPhases), "revealed");
 			if (data) {
 				try {
 					appendReveal(data);
@@ -10180,11 +10175,7 @@ export class InteractiveMode implements InteractiveModeContext {
 							JSON.stringify(this.todoPhases) !== snapshotKey
 						)
 							return;
-						const settledData = createTodoHudStateData(
-							owner.sessionManager.getBranch(),
-							this.todoPhases,
-							"revealed",
-						);
+						const settledData = todoHudStateDataOf(owner.sessionManager.getTodoHud(this.todoPhases), "revealed");
 						if (settledData) appendReveal(settledData);
 					})
 					.catch(error => logger.warn("Failed to persist TODO HUD reveal", { error }));

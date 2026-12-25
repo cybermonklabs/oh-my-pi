@@ -95,6 +95,12 @@ export interface StatusLineSession {
 			/** Portion of `cost` carried by completed subagent task results. */
 			subagentCost?: number;
 		};
+		/**
+		 * False while a session a resume read from its newest compaction on has not read the entries before that
+		 * cut: the reads of such a session are answered from its resume record, and a record this build refuses
+		 * leaves them with nothing to answer from until the session is read whole ({@link readUsageStatistics}).
+		 */
+		isHistoryLoaded?(): boolean;
 	};
 	modelRegistry: {
 		isUsingSubscription(model: Model): boolean;
@@ -130,7 +136,42 @@ export interface FooterSession {
 	 * entry in the session, so compaction does not reset the counters, and it
 	 * folds in usage carried by completed `task` tool results.
 	 */
-	sessionManager: { getUsageStatistics: StatusLineSession["sessionManager"]["getUsageStatistics"] };
+	sessionManager: Pick<StatusLineSession["sessionManager"], "getUsageStatistics" | "isHistoryLoaded">;
+}
+
+/** What a session manager's usage read answers with. */
+export type SessionUsageStatistics = ReturnType<StatusLineSession["sessionManager"]["getUsageStatistics"]>;
+
+/** Zeros, for a host with no session manager. */
+export const NO_USAGE_STATISTICS: SessionUsageStatistics = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	orchestrationInput: 0,
+	orchestrationOutput: 0,
+	orchestrationCacheRead: 0,
+	premiumRequests: 0,
+	cost: 0,
+};
+
+/**
+ * Whether `error` is a read of a session that has not read the entries before its newest compaction's cut, made
+ * while the session is still reading them: the reads of such a session are answered from its resume record, and a
+ * record this build refuses leaves them with nothing to answer from until the whole read lands. A renderer shows
+ * what it last showed in that case; every other failure, and any failure of a session that holds every entry, is
+ * the caller's and is thrown.
+ */
+export function historyStillLoading(
+	sessionManager: Pick<StatusLineSession["sessionManager"], "isHistoryLoaded">,
+	error: unknown,
+): boolean {
+	return (
+		error instanceof Error &&
+		error.name === "SessionHistoryNotLoadedError" &&
+		sessionManager.isHistoryLoaded?.() === false
+	);
 }
 
 /**

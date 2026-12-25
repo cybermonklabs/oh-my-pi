@@ -29,6 +29,7 @@ import type { TokenRateMeter } from "../utils/token-rate";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
+import type { TodoHudReading } from "../tools/todo";
 import type { AgentSession } from "./agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
 import type {
@@ -195,6 +196,11 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getLeafId(): string | null;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
+	/**
+	 * The to-do HUD's reading for the phases it shows ({@link TodoHudReading}): of a session a resume read from its
+	 * newest compaction on, from the stored state of the to-do reducer, without the entries before the cut.
+	 */
+	getTodoHud(phases: readonly TodoPhase[]): TodoHudReading;
 	/** Artifacts directory of the consulted seance source, when this is a seance session. */
 	getSeanceSourceArtifactsDir(): string | null;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */

@@ -5,6 +5,7 @@ import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { semanticSessionValue } from "./reducer-readers";
 import {
@@ -79,6 +80,8 @@ const REDUCED: Record<string, Read> = {
 	getLastModelChangeRole: manager => manager.getLastModelChangeRole(),
 	getSessionLocalModelChange: manager => manager.getSessionLocalModelChange(),
 	getConversationTip: manager => manager.getConversationTip(),
+	// The HUD's reading of the list the session restores, as the interactive mode reads it at startup.
+	getTodoHud: manager => manager.getTodoHud(manager.readReducer(todoReducer, undefined).phases),
 	getLeafEntry: manager => manager.getLeafEntry(),
 	getBranchSelectionVersion: manager => manager.getBranchSelectionVersion(),
 	getBranchFromCut: manager => manager.getBranchFromCut(),
