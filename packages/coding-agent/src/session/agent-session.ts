@@ -813,25 +813,52 @@ const FORK_TRAILING_RECORD_TYPES: Partial<Record<SessionEntry["type"], true>> = 
 	credential_pin: true,
 };
 /**
- * One session transition in its session's tree of transitions. Transitions it starts itself queue
- * on its `childTail`; it hands its parent's queue on once it and every one in `nested` settled.
+ * A requested session transition. Once it runs it owns its session until its commit or rollback, with its cleanup,
+ * has settled.
  */
-interface SessionTransitionTurn {
-	readonly parent: SessionTransitionTurn | undefined;
-	readonly nested: Set<Promise<unknown>>;
-	childTail: Promise<void>;
-	released: boolean;
+interface SessionTransitionOwner {
+	/** It released its session: its commit or rollback, with its cleanup, has settled. */
+	settled: boolean;
 }
 /**
- * Marks work running inside session transitions with the innermost transition of each session on
- * the path (so one that goes through another session still counts as nested in its own), and the
- * body a transition's entry point is about to run, so a transition started from inside one queues
- * among that one's own instead of behind it.
+ * Marks work running inside session transitions with the owner of each session whose transition is on the path
+ * (so one that goes through another session's transition still counts as inside it). Work on that path while one of
+ * those owners has not settled is inside a live transition: it gets no transition, and no wait, on a session that is
+ * busy ({@link SessionTransitionReentryError}). Once every owner on its path settled, it queues as any other caller.
  */
-const sessionTransitionTurnScope = new AsyncLocalStorage<{
-	readonly turns: ReadonlyMap<object, SessionTransitionTurn>;
-	readonly body?: { readonly session: object; entered: boolean };
+const sessionTransitionScope = new AsyncLocalStorage<{
+	readonly owners: ReadonlyMap<object, SessionTransitionOwner>;
 }>();
+/** Whether the caller runs inside a session transition that has not settled (see {@link sessionTransitionScope}). */
+function insideLiveSessionTransition(): boolean {
+	const store = sessionTransitionScope.getStore();
+	if (!store) return false;
+	for (const owner of store.owners.values()) if (!owner.settled) return true;
+	return false;
+}
+/** Whether {@link refuseSessionTransition} has asked the process-wide rejection handler to log refusals. */
+let refusalsInterceptedProcessWide = false;
+/**
+ * `error` as the rejection a refused transition or wait returns, with a handler that logs it attached: a hook may start
+ * a transition and not wait for it, and a refusal nobody handles would reach the process-wide handler, which ends the
+ * process with every agent in it. A promise an async caller derives from the refused one and drops (a send that awaited
+ * the refused wait, say) reaches that handler too; the handler logs a refusal instead of ending the process. A caller
+ * that waits for the promise still gets the error.
+ */
+function refuseSessionTransition(error: SessionTransitionReentryError): Promise<never> {
+	if (!refusalsInterceptedProcessWide) {
+		refusalsInterceptedProcessWide = true;
+		// The main thread's handler; a worker thread applies the same rule in its own (session/transition-refusal.ts).
+		postmortem.interceptUnhandledRejections(reason => {
+			if (!(reason instanceof SessionTransitionReentryError)) return false;
+			logger.warn("Session transition refused, and no caller handled the refusal", { error: reason.message });
+			return true;
+		});
+	}
+	const refused = Promise.reject(error);
+	refused.catch(() => logger.warn("Session transition refused", { error: error.message }));
+	return refused;
+}
 /** The values a preparation's rollback can bring back. */
 type PreparationValue = "model" | "thinking" | "retryFallback";
 /**
@@ -900,6 +927,25 @@ export class SessionBusyError extends Error {
 	constructor(action: string) {
 		super(`Cannot ${action} while session maintenance or user work is still running`);
 		this.name = "SessionBusyError";
+	}
+}
+
+/**
+ * A session transition (a switch, a new session, a fork, a branch, a /btw branch, a tree navigation or a context
+ * reset), or a wait for one, was requested from inside a session transition that is still running (its hooks, its
+ * reconcilers, its callbacks, or work they started, awaited or not) for a session that is busy with a transition:
+ * the same session, or another one with a transition running or queued. A transition never waits for another
+ * session's transition, so none can wait for one that waits for it: this one is refused at once. A request for an
+ * idle session runs.
+ */
+export class SessionTransitionReentryError extends Error {
+	constructor(action: string, options?: { otherSession?: boolean }) {
+		super(
+			options?.otherSession
+				? `Cannot ${action}: a session transition is running here, and the session it is for is busy with a transition of its own, so the two could wait for each other. Start it after that hook returns, for example from a later command.`
+				: `Cannot ${action}: another session transition of this session is still running and asked for it from its own hook or callback. Start it after that hook returns, for example from a later command.`,
+		);
+		this.name = "SessionTransitionReentryError";
 	}
 }
 
@@ -2173,34 +2219,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Latest `session_init` of the transcript the model calls ran on; `init` is null when it has none. */
 	#sessionInit: { sessionFile: string | undefined; init: PersistedSessionInit | null } | undefined;
 	/** The generation changes switchSession has made and may still undo, each settling when its
-	 *  switch commits or restores its previous generation on rollback. A switch started from
-	 *  another one's hooks and not awaited outlives it, so they settle in any order: each switch
-	 *  removes only its own (see #beginSessionGenerationChange), and every promise held here is
-	 *  still pending. newSession never rolls its generation back, so it does not delay stale
-	 *  aside/SDK calls. */
+	 *  switch commits or restores its previous generation on rollback. One transition runs at a time
+	 *  ({@link #enterSessionTransition}), so the one held here is its own (see
+	 *  #beginSessionGenerationChange). newSession never rolls its generation back, so it does not
+	 *  delay stale aside/SDK calls. */
 	readonly #pendingSessionGenerationChanges = new Set<Promise<void>>();
-	/** Readiness barrier for the outermost session/transcript transition, including all
-	 *  hooks and rollback reconciliation, independently of when its generation settles. */
-	#sessionTransitionSettled: Promise<void> | undefined;
-	#resolveSessionTransition: (() => void) | undefined;
-	#sessionTransitionDepth = 0;
-	/** Root of this session's transition tree: transitions requested from outside any running one queue on it. */
-	readonly #sessionTransitionRoot: SessionTransitionTurn = {
-		parent: undefined,
-		nested: new Set(),
-		childTail: Promise.resolve(),
-		released: false,
-	};
-	/** Transitions requested from outside and not yet released (queued, running, or awaiting nested ones). */
+	/** Settles once every session transition requested so far has settled: the next one waits for it. */
+	#sessionTransitionTail: Promise<void> = Promise.resolve();
+	/** Session transitions requested and not yet settled: queued, or running (its rollback and cleanup included). */
 	#queuedSessionTransitions = 0;
-	/** Each using declaration disposes one depth, so nested transitions reuse this token. */
+	/** Ends a transition's body ({@link #beginSessionTransition}). */
 	readonly #sessionTransitionScope: Disposable = {
 		[Symbol.dispose]: () => {
-			if (--this.#sessionTransitionDepth !== 0) return;
-			const resolve = this.#resolveSessionTransition;
-			this.#sessionTransitionSettled = undefined;
-			this.#resolveSessionTransition = undefined;
-			resolve?.();
 			// Deliveries held while the transcript was swapped go to whichever session it settled on.
 			this.yieldQueue.requestIdleFlush();
 		},
@@ -2623,17 +2653,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * restores it and its records still wake.
 	 */
 	#resumeIrcRecordsAfterSessionTransition(sessionGeneration: number): void {
-		void this.waitForSessionTransition()
-			.then(async () => {
+		// Started by the rollback of the transition it waits for: a callback, since nothing may wait for it.
+		this.onSessionTransitionsSettled(() => {
+			void (async () => {
 				if (await this.#sessionGenerationChanged(sessionGeneration)) return;
 				this.#resumeStrandedIrcAsides();
-			})
-			.catch(error => logger.warn("IRC record resume after a session transition failed", { error: String(error) }))
-			// Every way out of the wait — the records went with a committed transcript, they woke,
-			// they folded, or the wait itself failed — ends here, so none of them can leave the end
-			// they carried open. A record that still wakes, or a wake that now holds them, makes
-			// this a no-op.
-			.finally(() => this.#settleCancelledContinuation());
+			})()
+				.catch(error =>
+					logger.warn("IRC record resume after a session transition failed", { error: String(error) }),
+				)
+				// Every way out — the records went with a committed transcript, they woke, they folded, or the
+				// resume itself failed — ends here, so none of them can leave the end they carried open. A record
+				// that still wakes, or a wake that now holds them, makes this a no-op.
+				.finally(() => this.#settleCancelledContinuation());
+		});
 	}
 
 	/**
@@ -2723,6 +2756,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #sessionGenerationChanged(sessionGeneration: number): Promise<boolean> {
 		while (this.#sessionGeneration !== sessionGeneration) {
 			if (this.#pendingSessionGenerationChanges.size === 0) return true;
+			// Through admission, as any wait for a transition: from inside a live transition (a hook of another
+			// session's, say, whose send reaches this one mid-switch) it is refused instead of waiting for a
+			// transition that may be waiting for the caller.
+			if (insideLiveSessionTransition()) {
+				await refuseSessionTransition(
+					new SessionTransitionReentryError("wait for a session transition", { otherSession: true }),
+				);
+			}
 			// Every change held here is still pending, so each pass waits for a real settle: the loop
 			// cannot spin on a settled promise, which would starve the event loop and every timer.
 			await Promise.race(this.#pendingSessionGenerationChanges);
@@ -2797,7 +2838,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await contextReplacement;
 				// A transition (/new, /clear, a switch) aborts long before it replaces the transcript, so
 				// let it settle first: only then does the session generation say which transcript is live.
-				if (this.isSessionTransitioning) await this.waitForSessionTransition();
+				// A wake runs detached (#wakeForIrc starts it with `void`): nothing a transition waits for
+				// waits for it, so it waits through the settle callback.
+				if (this.isSessionTransitioning) {
+					await new Promise<void>(resolve => this.onSessionTransitionsSettled(resolve));
+				}
 				// The transcript these records were sent to was replaced (/new, /clear, a switch): drop them with it.
 				if (
 					this.#sessionGeneration !== sessionGeneration &&
@@ -9656,105 +9701,101 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * requested and waiting for an earlier one to finish.
 	 */
 	get isSessionTransitioning(): boolean {
-		return this.#sessionTransitionDepth > 0 || this.#queuedSessionTransitions > 0;
+		return this.#queuedSessionTransitions > 0;
 	}
 
 	/**
 	 * Wait until all active and requested session/transcript transitions have settled, including
-	 * rollback and the transitions they started.
+	 * their rollback and cleanup: the one way to await settlement. Called from inside a session
+	 * transition that is still running (its hooks, reconcilers or callbacks, or work they started,
+	 * awaited or not) while this session is busy, it is refused at once with
+	 * {@link SessionTransitionReentryError}: that transition may be waiting for the caller, and a
+	 * transition never waits for another session's. Work nothing awaits uses
+	 * {@link onSessionTransitionsSettled}.
 	 */
-	async waitForSessionTransition(): Promise<void> {
-		while (this.#sessionTransitionSettled || this.#queuedSessionTransitions > 0) {
-			await (this.#sessionTransitionSettled ?? this.#sessionTransitionRoot.childTail);
+	waitForSessionTransition(): Promise<void> {
+		if (this.#queuedSessionTransitions > 0 && insideLiveSessionTransition()) {
+			return refuseSessionTransition(
+				new SessionTransitionReentryError("wait for a session transition", { otherSession: true }),
+			);
 		}
+		return this.#transitionsSettled();
+	}
+
+	/**
+	 * Call `callback` once every session/transcript transition requested so far has settled (on a microtask when
+	 * none is pending), from anywhere, a running transition's own context included. It returns nothing to wait
+	 * for: a detached watcher (a status report, a re-check, a wake) goes on in the callback, so no transition can
+	 * end up waiting for it. A callback that throws is logged.
+	 */
+	onSessionTransitionsSettled(callback: () => void): void {
+		void this.#transitionsSettled()
+			.then(callback)
+			.catch(error => logger.warn("Session transition settle callback failed", { error: String(error) }));
+	}
+
+	/** Settles once every transition requested so far has settled. Private: see {@link waitForSessionTransition}. */
+	async #transitionsSettled(): Promise<void> {
+		while (this.#queuedSessionTransitions > 0) await this.#sessionTransitionTail;
 	}
 
 	#beginSessionTransition(): Disposable {
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
-		if (this.#sessionTransitionDepth++ === 0) {
-			const settled = Promise.withResolvers<void>();
-			this.#sessionTransitionSettled = settled.promise;
-			this.#resolveSessionTransition = settled.resolve;
-		}
 		return this.#sessionTransitionScope;
 	}
 
 	/**
-	 * Starts a session transition (switch, new session, fork, branch, tree navigation, context reset).
-	 * Each entry point calls this first with a call of itself, and runs its own body when this returns
-	 * `undefined`. A transition snapshots the session and restores that snapshot when it rolls back,
-	 * so one that overlapped another would either restore over the other's result or snapshot a
-	 * session the other was still changing. So transitions run one after another at every level:
-	 * one requested from outside queues behind every earlier one, and one that a running transition
-	 * starts itself (from its hooks or callbacks, through any session) queues only behind the earlier
-	 * ones that same transition started, never behind the transition itself, since that would wait for
-	 * itself. A transition hands its queue on once those nested in it have settled too, awaited or not.
+	 * Starts a session transition (`action`: a switch, a new session, a fork, a branch, a /btw branch, a tree
+	 * navigation, a context reset) whose body is `run`. A transition snapshots the session and restores that snapshot
+	 * when it rolls back, so one transition owns its session from the moment it runs until its commit or rollback,
+	 * with its cleanup, has settled:
+	 * - one requested from outside any running transition queues behind every earlier one of this session (FIFO);
+	 * - one requested from inside a session transition that still runs (its hooks, reconcilers or callbacks, or work
+	 *   they started, awaited or not, of any session) runs at once if this session is idle, and is refused at once
+	 *   with {@link SessionTransitionReentryError} if it is busy (a transition running or queued): a transition never
+	 *   waits for another session's, so no two can wait for each other, and none runs beside the owner of its
+	 *   session on one session manager.
 	 */
-	#enterSessionTransition<T>(rerun: () => Promise<T>): Promise<T> | undefined {
-		const store = sessionTransitionTurnScope.getStore();
-		const body = store?.body;
-		if (body && body.session === this && !body.entered) {
-			// This call is the re-entry that runs the transition's body.
-			body.entered = true;
-			return undefined;
+	#enterSessionTransition<T>(action: string, run: () => Promise<T>): Promise<T> {
+		const store = sessionTransitionScope.getStore();
+		if (this.#queuedSessionTransitions > 0 && insideLiveSessionTransition()) {
+			const own = store?.owners.get(this);
+			const error = new SessionTransitionReentryError(action, { otherSession: !own || own.settled });
+			return refuseSessionTransition(error);
 		}
-		// The innermost transition of this session on the caller's path, if it is still running.
-		let parent = store?.turns.get(this);
-		while (parent?.released) parent = parent.parent;
-		return this.#runSessionTransition(rerun, parent ?? this.#sessionTransitionRoot, store?.turns);
+		return this.#runSessionTransition(run, store?.owners);
 	}
 
 	/**
-	 * Runs a session transition once every transition requested before it under the same parent has
-	 * finished, nested ones included. A transition still waiting when the session is disposed never
-	 * runs: its caller gets an error instead of a change to a session that is gone.
+	 * Runs a session transition once every transition requested before it has settled. It owns the session until
+	 * its body, with its rollback and cleanup, has settled. A transition still waiting when the session is disposed
+	 * never runs: its caller gets an error instead of a change to a session that is gone.
 	 */
 	async #runSessionTransition<T>(
-		rerun: () => Promise<T>,
-		parent: SessionTransitionTurn,
-		outerTurns: ReadonlyMap<object, SessionTransitionTurn> | undefined,
+		run: () => Promise<T>,
+		outerOwners: ReadonlyMap<object, SessionTransitionOwner> | undefined,
 	): Promise<T> {
-		const previous = parent.childTail;
+		const previous = this.#sessionTransitionTail;
 		const done = Promise.withResolvers<void>();
-		parent.childTail = done.promise;
-		const fromOutside = parent === this.#sessionTransitionRoot;
-		if (fromOutside) this.#queuedSessionTransitions++;
-		const turn: SessionTransitionTurn = { parent, nested: new Set(), childTail: Promise.resolve(), released: false };
-		const turns = new Map(outerTurns);
-		turns.set(this, turn);
+		this.#sessionTransitionTail = done.promise;
+		this.#queuedSessionTransitions++;
+		const owner: SessionTransitionOwner = { settled: false };
+		const owners = new Map(outerOwners);
+		owners.set(this, owner);
 		const disposedWhenRequested = this.#isDisposed;
-		const run = (async () => {
-			try {
-				await previous;
-				if (this.#isDisposed && !disposedWhenRequested) {
-					throw new Error("The session was disposed before this session transition could run.");
-				}
-				return await sessionTransitionTurnScope.run({ turns, body: { session: this, entered: false } }, rerun);
-			} finally {
-				void this.#releaseSessionTransitionTurn(turn, done, fromOutside);
+		try {
+			await previous;
+			if (this.#isDisposed && !disposedWhenRequested) {
+				throw new Error("The session was disposed before this session transition could run.");
 			}
-		})();
-		if (!fromOutside) {
-			// The parent waits for this transition's whole subtree, not only its body: `done` settles
-			// once this transition and every one nested in it, at any depth, have settled.
-			parent.nested.add(done.promise);
-			void done.promise.then(() => parent.nested.delete(done.promise));
+			return await sessionTransitionScope.run({ owners }, run);
+		} finally {
+			owner.settled = true;
+			this.#queuedSessionTransitions--;
+			done.resolve();
 		}
-		return run;
-	}
-
-	/** Hands a parent's queue on once a transition and every one nested in it have settled. */
-	async #releaseSessionTransitionTurn(
-		turn: SessionTransitionTurn,
-		done: PromiseWithResolvers<void>,
-		fromOutside: boolean,
-	): Promise<void> {
-		while (turn.nested.size > 0) await Promise.allSettled(turn.nested);
-		turn.released = true;
-		if (fromOutside) this.#queuedSessionTransitions--;
-		done.resolve();
 	}
 
 	/** Register cleanup that runs when this AgentSession adopts a different session ID. */
@@ -10513,9 +10554,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Returns `undefined` without mutating anything while a response is
 	 * streaming or a foreground bash/python execution is in flight.
 	 */
-	async resetSessionContext(): Promise<ResetSessionContextResult | undefined> {
-		const queued = this.#enterSessionTransition(() => this.resetSessionContext());
-		if (queued) return queued;
+	resetSessionContext(): Promise<ResetSessionContextResult | undefined> {
+		return this.#enterSessionTransition("reset the session context", () => this.#resetSessionContext());
+	}
+
+	async #resetSessionContext(): Promise<ResetSessionContextResult | undefined> {
 		using _transition = this.#beginSessionTransition();
 		// Refuse while a response streams OR a foreground user bash/python
 		// execution is in flight: those complete via recordBashResult()/
@@ -16106,7 +16149,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const promptGeneration = this.#promptGeneration;
 			await contextReplacement;
 			// A transition (/new, /clear, a switch) aborts long before it replaces the transcript, so let it
-			// settle first: only then does the session generation tell an abort from a session change.
+			// settle first: only then does the session generation tell an abort from a session change. Through
+			// admission: a send from inside a transition of this session (a hook that awaits it, or a send it
+			// started) is refused at once instead of waiting for the transition that may be waiting for it.
 			if (this.isSessionTransitioning) await this.waitForSessionTransition();
 			// A session change or disposal during the wait drops the message with the transcript it was sent to, with no
 			// turn: an aside or another message sent with `triggerTurn` that was admitted before the disposal too.
@@ -18191,9 +18236,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options - Optional initial messages and parent session path
 	 * @returns true if completed, false if cancelled by hook
 	 */
-	async newSession(options?: NewSessionOptions): Promise<boolean> {
-		const queued = this.#enterSessionTransition(() => this.newSession(options));
-		if (queued) return queued;
+	newSession(options?: NewSessionOptions): Promise<boolean> {
+		return this.#enterSessionTransition("start a new session", () => this.#newSession(options));
+	}
+
+	async #newSession(options?: NewSessionOptions): Promise<boolean> {
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
 		const previousSessionFile = this.sessionFile;
@@ -18358,9 +18405,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Either refusal throws {@link SessionBusyError} before any session state is discarded.
 	 * @returns true if completed, false if cancelled by hook or not persisting
 	 */
-	async fork(entryId?: string, options?: { requireIdle?: boolean }): Promise<boolean> {
-		const queued = this.#enterSessionTransition(() => this.fork(entryId, options));
-		if (queued) return queued;
+	fork(entryId?: string, options?: { requireIdle?: boolean }): Promise<boolean> {
+		return this.#enterSessionTransition("fork the session", () => this.#fork(entryId, options));
+	}
+
+	async #fork(entryId?: string, options?: { requireIdle?: boolean }): Promise<boolean> {
 		using _transition = this.#beginSessionTransition();
 		// A fork copies every entry, and its entry can be older than the newest compaction's cut: those are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
@@ -20305,7 +20354,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * back the requested model, its candidates and the route that served them.
 	 * @returns true if switch completed, false if cancelled by hook or cwd change
 	 */
-	async switchSession(
+	switchSession(
 		sessionPath: string,
 		options?: {
 			onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
@@ -20325,8 +20374,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onModelFallback?: (warning: string) => void;
 		},
 	): Promise<boolean> {
-		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));
-		if (queued) return queued;
+		return this.#enterSessionTransition("switch sessions", () => this.#switchSession(sessionPath, options));
+	}
+
+	async #switchSession(sessionPath: string, options?: Parameters<AgentSession["switchSession"]>[1]): Promise<boolean> {
 		const explicitModel = options?.model;
 		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
@@ -20917,13 +20968,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *   - selectedImages: Image attachments of the selected user message (for editor draft restore)
 	 *   - cancelled: True if a hook cancelled the branch
 	 */
-	async branch(entryId: string): Promise<{
+	branch(entryId: string): Promise<{
 		selectedText: string;
 		selectedImages: ImageContent[];
 		cancelled: boolean;
 	}> {
-		const queued = this.#enterSessionTransition(() => this.branch(entryId));
-		if (queued) return queued;
+		return this.#enterSessionTransition("branch the session", () => this.#branch(entryId));
+	}
+
+	async #branch(entryId: string): Promise<{
+		selectedText: string;
+		selectedImages: ImageContent[];
+		cancelled: boolean;
+	}> {
 		using _transition = this.#beginSessionTransition();
 		// The entry can be older than the newest compaction's cut: those entries are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
@@ -21100,17 +21157,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Promotes a completed /btw answer from the explicitly authorized session and leaf. */
-	async branchFromBtw(
+	branchFromBtw(
 		question: string,
 		assistantMessage: AssistantMessage,
 		leafId: string,
 		sessionId: string,
 		images?: ImageContent[],
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
-		const queued = this.#enterSessionTransition(() =>
-			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
+		return this.#enterSessionTransition("branch /btw", () =>
+			this.#branchFromBtw(question, assistantMessage, leafId, sessionId, images),
 		);
-		if (queued) return queued;
+	}
+
+	async #branchFromBtw(
+		question: string,
+		assistantMessage: AssistantMessage,
+		leafId: string,
+		sessionId: string,
+		images?: ImageContent[],
+	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
 		using _transition = this.#beginSessionTransition();
 		// The branch copies the path from its root: the entries before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
@@ -21259,7 +21324,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options.customInstructions Custom instructions for summarizer
 	 * @returns Result with editorText/editorImages (if user message) and cancelled status
 	 */
-	async navigateTree(
+	navigateTree(
 		targetId: string,
 		options: {
 			summarize?: boolean;
@@ -21295,15 +21360,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<NavigateTreeResult> {
 		// Public and called by hosts directly (ACP, RPC, an extension's context): its branch summary is this
 		// session's model call, in its model-call scope, so the process's guards key it on this session.
-		return this.#inLogContext(() => this.#navigateTreeInScope(targetId, options));
+		return this.#inLogContext(() =>
+			this.#enterSessionTransition("navigate the session tree", () => this.#navigateTreeInScope(targetId, options)),
+		);
 	}
 
 	async #navigateTreeInScope(
 		targetId: string,
 		options: NonNullable<Parameters<AgentSession["navigateTree"]>[1]>,
 	): Promise<NavigateTreeResult> {
-		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
-		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		// The target and the branch it starts can be older than the newest compaction's cut: those entries are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();

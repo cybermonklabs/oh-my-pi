@@ -1,7 +1,8 @@
 /**
  * Fake session state for RPC settlement tests whose settle waits keep AgentSession's contract:
  * `waitForAdmittedSubmissions()` resolves once `hasAdmittedSubmission` is false, `waitForStreamEnd()`
- * once `isStreaming` is false or the session is disposed, `waitForSessionTransition()` once
+ * once `isStreaming` is false or the session is disposed, `waitForSessionTransition()` (and the
+ * `onSessionTransitionsSettled()` callback) once
  * `isSessionTransitioning` is false (the transition scope ended; a dispose that starts meanwhile does
  * not end it), and `waitForQueueDrain()` once `queuedMessageCount` is 0 or the session is disposed — at
  * once when already satisfied and never while held.
@@ -118,6 +119,9 @@ export function fakeSettleSession() {
 		waitForAdmittedSubmissions: () => flags.whenCleared("hasAdmittedSubmission"),
 		waitForStreamEnd: () => flags.whenCleared("isStreaming"),
 		waitForSessionTransition: () => flags.whenCleared("isSessionTransitioning"),
+		onSessionTransitionsSettled: (callback: () => void) => {
+			void flags.whenCleared("isSessionTransitioning").then(callback);
+		},
 		// Reads the count through the session: a test that installs its own `queuedMessageCount` getter
 		// over its own queue gets a wait that never resolves at once while that queue holds a message.
 		waitForQueueDrain: (): Promise<void> => flags.whenQueueDrained(() => session.queuedMessageCount),

@@ -30,6 +30,7 @@ import { MessagePort, parentPort } from "node:worker_threads";
 import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
+import { installWorkerRefusalHandling } from "../session/transition-refusal";
 import { isThreadId, setCurrentThreadId } from "./identity";
 import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "./protocol";
 import { type RpcFrame, RpcLink } from "./rpc";
@@ -63,9 +64,8 @@ globalThis.addEventListener("error", event => {
 		err: event instanceof ErrorEvent ? (event.error ?? event.message) : event,
 	});
 });
-globalThis.addEventListener("unhandledrejection", event => {
-	logger.error("Unhandled rejection in subagent worker", { err: Reflect.get(event, "reason") });
-});
+// A refused session transition a caller dropped is logged and keeps the worker; any other rejection ends it.
+installWorkerRefusalHandling();
 
 let frameHandler: ((frame: RpcFrame) => void) | undefined;
 let started = false;

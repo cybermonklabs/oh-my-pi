@@ -3797,7 +3797,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.session.isSessionTransitioning) {
 			if (this.#modeChangeAwaitsSessionTransition) return;
 			this.#modeChangeAwaitsSessionTransition = true;
-			void this.session.waitForSessionTransition().then(() => {
+			this.session.onSessionTransitionsSettled(() => {
 				this.#modeChangeAwaitsSessionTransition = false;
 				this.#notifyModeChanged();
 			});

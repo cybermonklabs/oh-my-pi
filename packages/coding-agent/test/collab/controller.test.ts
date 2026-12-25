@@ -154,6 +154,10 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 				state.transitionWaited?.();
 				await state.transition;
 			},
+			onSessionTransitionsSettled: (callback: () => void) => {
+				state.transitionWaited?.();
+				void Promise.resolve(state.transition).then(callback);
+			},
 			isStreaming: false,
 			queuedMessageCount: 0,
 			sessionName: "controller-test",
