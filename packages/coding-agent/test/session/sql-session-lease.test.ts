@@ -10,7 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	postgresWriteIdleCapMs,
@@ -1366,7 +1366,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 60_000);
 
-		it("refuses a write whose fence waits past its lock bound on the lease row, and counts the claim lost", async () => {
+		it(`refuses a write past the fence's lock bound and ${adapter === "postgres" ? "keeps" : "loses"} the claim`, async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -1390,10 +1390,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await unlock();
 			}
 			expect({
-				refused: outcome instanceof SessionLeaseLostError,
+				refused: adapter === "postgres" ? isSessionStoreOutage(outcome) : outcome instanceof SessionLeaseLostError,
 				withinBound: elapsedMs < LOCK_SLACK_MS,
 				lost: storage.sessionClaimLost?.(ID),
-			}).toEqual({ refused: true, withinBound: true, lost: true });
+			}).toEqual({ refused: true, withinBound: true, lost: adapter !== "postgres" });
+			if (adapter === "postgres") expect(outcome).toMatchObject({ cause: { errno: "55P03" } });
 			await storage.drain().catch(() => undefined);
 			expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
 			release?.();

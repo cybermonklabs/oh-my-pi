@@ -1390,6 +1390,179 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	});
 }
 
+const postgresLeaseUrl = ROW_LEASE_BACKENDS.find(({ adapter }) => adapter === "postgres")?.url;
+
+describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
+	const writeCases = [
+		{ write: "optimized append", trigger: "flush", recovery: "" },
+		{ write: "whole rewrite", trigger: "peer write", recovery: " and recovers when another session saves" },
+		{ write: "whole rewrite", trigger: "next append", recovery: " and recovers on its next ordinary append" },
+	] as const;
+	for (const missingHolder of [true, false]) {
+		for (const { write, trigger, recovery } of writeCases) {
+			if (missingHolder && trigger === "next append") continue;
+			const scenario = missingHolder ? "forks on a missing holder" : "keeps the session through a lock timeout";
+			it(`${write} ${scenario}${missingHolder ? "" : recovery}`, async () => {
+				await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+				const file = sessionFile(db);
+				const original = "original user turn";
+				const pending = "change waiting on the lease fence";
+				const kept = "turn saved before the lease check";
+				const fences: Array<{ form: "opening" | "standalone"; error: unknown }> = [];
+				let holder: string | undefined;
+				const storage = await db.open({
+					lease: STILL,
+					// Observe the server's answer before storage can translate it into a lease loss.
+					wrap: client => ({
+						options: client.options,
+						unsafe: client.unsafe.bind(client),
+						transaction: client.transaction.bind(client),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, connection => ({
+							async unsafe(query, values) {
+								const checksHolder =
+									holder !== undefined &&
+									query.includes("SELECT holder FROM ") &&
+									query.includes(db.leaseTable) &&
+									query.includes("FOR SHARE") &&
+									(values?.includes(ID) || query.includes(`'${ID}'`)) &&
+									(values?.includes(holder) || query.includes(`'${holder}'`));
+								const form = query.startsWith("BEGIN ") ? "opening" : "standalone";
+								try {
+									const result = await connection.unsafe(query, values);
+									if (checksHolder) fences.push({ form, error: undefined });
+									return result;
+								} catch (error) {
+									if (checksHolder) fences.push({ form, error });
+									throw error;
+								}
+							},
+						})),
+					}),
+				});
+				await storage.writeText(file, transcript(ID, original));
+				await storage.drain();
+				const { manager, notices } = await resume(storage, file);
+				try {
+					manager.appendMessage(userTurn(kept));
+					await manager.flush();
+					const before = await db.row(file);
+					const [lease] = await db.leases(ID);
+					if (!before || !lease) throw new Error("Expected the original transcript and its lease row");
+					holder = lease.holder;
+					const form = write === "optimized append" ? "opening" : "standalone";
+					const persist =
+						write === "optimized append" ? manager.flush.bind(manager) : manager.rewriteEntries.bind(manager);
+
+					if (missingHolder) {
+						await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1 AND holder = @2`, [ID, holder]);
+						expect(await db.leases(ID)).toEqual([]);
+					}
+					const unlock = missingHolder ? undefined : await db.lockLeaseRow(ID);
+					try {
+						if (write === "optimized append") {
+							manager.appendMessage(userTurn(pending));
+						} else {
+							const turn = manager.getEntries().find(entry => entry.id === "m1");
+							if (turn?.type !== "message" || turn.message.role !== "user") {
+								throw new Error("Expected the original user turn");
+							}
+							turn.message.content = pending;
+						}
+
+						// A fork can let flush succeed even when the original write was refused.
+						let settled = false;
+						const finish = () => {
+							settled = true;
+						};
+						void persist().then(finish, finish);
+						await until(() => settled, 12_000, { what: "the manager's fenced write to settle" });
+						expect(fences[0]).toEqual({
+							form,
+							error: missingHolder ? undefined : expect.objectContaining({ errno: "55P03" }),
+						});
+						expect(await db.row(file)).toEqual(before);
+
+						if (missingHolder) {
+							const sibling = manager.getSessionFile() ?? "";
+							expect(manager.getSessionId()).not.toBe(ID);
+							expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+							await manager.flush();
+							expect(await db.paths()).toEqual([file, sibling].sort());
+							expect((await db.row(sibling))?.content.split(pending)).toHaveLength(2);
+							expect(await db.row(file)).toEqual(before);
+							return;
+						}
+
+						expect((await db.leases(ID)).map(row => row.holder)).toEqual([holder]);
+						expect({
+							id: manager.getSessionId(),
+							file: manager.getSessionFile(),
+							notices,
+							paths: await db.paths(),
+						}).toEqual({ id: ID, file, notices: [], paths: [file] });
+					} finally {
+						await unlock?.();
+					}
+
+					fences.length = 0;
+					const expectedPaths = [file];
+					const nextTurn = "ordinary turn after the refused rewrite";
+					let atomicPaths: string[] = [];
+					if (trigger === "flush") {
+						await manager.flush();
+					} else if (trigger === "next append") {
+						const atomic = spyOn(storage, "writeLinesAtomic");
+						try {
+							manager.appendMessage(userTurn(nextTurn));
+							await manager.flush();
+							atomicPaths = atomic.mock.calls.map(([target]) => target);
+						} finally {
+							atomic.mockRestore();
+						}
+					} else {
+						const other = SessionManager.create(db.dir.path(), path.dirname(file), storage, {
+							suppressBreadcrumb: true,
+						});
+						const otherTurn = "another session's saved turn";
+						try {
+							other.appendMessage(createAssistantMessage(otherTurn));
+							await other.flush();
+						} finally {
+							// The other manager's close waits for the queued sends on this store to settle.
+							await other.close();
+						}
+						const otherFile = other.getSessionFile();
+						if (!otherFile || otherFile === file) throw new Error("Expected another session's own transcript");
+						expect((await db.row(otherFile))?.content).toContain(otherTurn);
+						expectedPaths.push(otherFile);
+					}
+					const stored = (await db.row(file))?.content ?? "";
+					expect({ copies: stored.split(pending).length - 1, fence: fences[0] }).toEqual({
+						copies: 1,
+						fence: { form, error: undefined },
+					});
+					if (trigger === "next append") {
+						expect(atomicPaths).toEqual([file]);
+						expect(stored.split(nextTurn)).toHaveLength(2);
+					}
+					expect(stored).toContain(kept);
+					expect(stored.includes(original)).toBe(write === "optimized append");
+					expect(Bun.JSONL.parse(stored)).toContainEqual(expect.objectContaining({ type: "session", id: ID }));
+					expect({
+						id: manager.getSessionId(),
+						file: manager.getSessionFile(),
+						notices,
+						paths: await db.paths(),
+					}).toEqual({ id: ID, file, notices: [], paths: expectedPaths.sort() });
+				} finally {
+					await manager.close().catch(() => undefined);
+				}
+			}, 30_000);
+		}
+	}
+});
+
 /** What the exit recorder logs about its record: that it was recorded, or that it failed. */
 const EXIT_RECORD_LOGS: Record<string, true> = { "Session exit recorded": true, "Failed to record session exit": true };
 

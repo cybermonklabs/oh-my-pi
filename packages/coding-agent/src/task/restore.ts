@@ -142,6 +142,7 @@ function summarizeRestoreSubject(
 	branch: readonly SessionEntry[],
 	restorable: boolean,
 	hasChildren: boolean,
+	transcript: string,
 ): RestoreSubject {
 	const stranded = restorable && endsOnCredentialUnavailableTurn(branch);
 	return {
@@ -156,7 +157,7 @@ function summarizeRestoreSubject(
 		turnStartedAt: stranded ? lastTurnStartedAt(branch) : undefined,
 		lastMessageAt: restorable ? lastMessageTime(branch) : undefined,
 		init: restorable ? extractSessionInit(sub.entries) : null,
-		spawned: hasChildren ? readSpawnedSubagents(sub.entries, sub.leafId) : undefined,
+		spawned: hasChildren ? readSpawnedSubagents(sub.entries, sub.leafId, transcript) : undefined,
 		cutOffBatch: restorable && hasChildren ? cutOffCallBatch(branch) : undefined,
 	};
 }
@@ -888,15 +889,17 @@ function messageStartedAt(entry: Extract<SessionEntry, { type: "message" }>): nu
  *   an aborted one too, so the process ended inside it (a hard kill). Its window ends at the next
  *   input after it, when the conversation went on.
  * A call before the live one got its result, an older turn ended, and a branch the parent left is
- * not on this one, so none of them opens a window.
+ * not on this one, so none of them opens a window. `onCycle` hears of entries whose parents run in
+ * a cycle ({@link replyStreamStartedAt}).
  */
 function cutOffWindows(
 	conversation: readonly SessionEntry[],
 	entries: readonly SessionEntry[],
 	continued: boolean,
+	onCycle: () => void,
 ): CutOffWindow[] {
 	const windows: CutOffWindow[] = [];
-	const live = liveCallWindow(conversation, entries, continued);
+	const live = liveCallWindow(conversation, entries, continued, onCycle);
 	if (live) windows.push(live);
 	const answered = new Set<string>();
 	for (const entry of conversation) {
@@ -921,12 +924,13 @@ function liveCallWindow(
 	conversation: readonly SessionEntry[],
 	entries: readonly SessionEntry[],
 	continued: boolean,
+	onCycle: () => void,
 ): CutOffWindow | undefined {
 	const open = (startedAt: number | undefined): CutOffWindow | undefined =>
 		startedAt === undefined ? undefined : { startedAt, endedAt: Number.POSITIVE_INFINITY };
 	for (let index = conversation.length - 1; index >= 0; index--) {
 		const entry = conversation[index]!;
-		if (isTurnInput(entry)) return open(replyStreamStartedAt(conversation, entries, index));
+		if (isTurnInput(entry)) return open(replyStreamStartedAt(conversation, entries, index, onCycle));
 		if (entry.type !== "message") continue;
 		const { message } = entry;
 		if (message.role === "toolResult") {
@@ -1028,20 +1032,34 @@ function settledJobIds(entry: SessionEntry): string[] {
  * branch it left, the new reply began after the parent went back to the latest point the two
  * branches share, which only an entry the selected branch wrote after that point can place (a
  * branch summary, say): its time, and undefined with none, since a spawn of the replaced reply
- * made after its last saved entry cannot be told from one of the new reply.
+ * made after its last saved entry cannot be told from one of the new reply. An entry whose walk up
+ * its parents meets an id again before it reaches the selected branch (their parents run in a
+ * cycle off it, which a corrupt file can hold) forks from no point of the selected branch:
+ * `onCycle` hears of it.
  */
 function replyStreamStartedAt(
 	conversation: readonly SessionEntry[],
 	entries: readonly SessionEntry[],
 	inputIndex: number,
+	onCycle: () => void,
 ): number | undefined {
 	const onBranch = new Map(conversation.map((entry, index) => [entry.id, index]));
 	const parentOf = new Map(entries.map(entry => [entry.id, entry.parentId]));
+	const walked = new Set<string>();
 	let forkIndex = -1;
 	for (const entry of entries) {
 		if (onBranch.has(entry.id)) continue;
+		walked.clear();
 		let ancestor = entry.parentId;
-		while (ancestor && !onBranch.has(ancestor)) ancestor = parentOf.get(ancestor) ?? null;
+		while (ancestor && !onBranch.has(ancestor)) {
+			if (walked.has(ancestor)) {
+				onCycle();
+				ancestor = null;
+				break;
+			}
+			walked.add(ancestor);
+			ancestor = parentOf.get(ancestor) ?? null;
+		}
 		const forkedAt = ancestor ? onBranch.get(ancestor) : undefined;
 		if (forkedAt !== undefined && forkedAt >= inputIndex && forkedAt > forkIndex) forkIndex = forkedAt;
 	}
@@ -1068,21 +1086,31 @@ function replyStreamStartedAt(
  * a resume and a `/restart` before any input), or a context message sits between the reply and
  * where its results go (the eval snapshot a `/tree` move writes, then a kill, a crash, a signal or a
  * `/restart`; a `/tree` summary), so restore asks the model again. None of the entries of a branch
- * that fails a side is returned.
+ * that fails a side is returned. An entry whose walk up its parents meets an id again before it
+ * reaches the selected branch or an entry already placed (their parents run in a cycle off the
+ * selected branch, which a corrupt file can hold) is on no branch off it: `onCycle` hears of it.
  */
-function replayLeftEntryIds(entries: readonly SessionEntry[], branch: readonly SessionEntry[]): Set<string> {
+function replayLeftEntryIds(
+	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
+	onCycle: () => void,
+): Set<string> {
 	const branchIndex = new Map(branch.map((entry, index) => [entry.id, index]));
 	const byId = new Map(entries.map(entry => [entry.id, entry]));
 	// Each off-branch entry's branch: the off-branch entry whose parent is on the selected branch (null: none, as
-	// for an entry whose parents run in a cycle, which a corrupt file can hold).
+	// for an entry whose parents run in a cycle off the selected branch, which a corrupt file can hold).
 	const rootOf = new Map<string, string | null>();
 	const branchRoot = (entry: SessionEntry): string | null => {
 		const path = new Set<string>();
 		let root: string | null = null;
-		for (let current: SessionEntry | undefined = entry; current && !path.has(current.id);) {
+		for (let current: SessionEntry | undefined = entry; current;) {
 			const known = rootOf.get(current.id);
 			if (known !== undefined) {
 				root = known;
+				break;
+			}
+			if (path.has(current.id)) {
+				onCycle();
 				break;
 			}
 			path.add(current.id);
@@ -1239,10 +1267,31 @@ function leftByReplay(entry: SessionEntry, calls: ReadonlySet<string>): boolean 
 	return entry.type !== "reset_boundary";
 }
 
-function readSpawnedSubagents(entries: readonly SessionEntry[], leafId: string | null): SpawnedSubagents {
+/**
+ * Whether the walk from the leaf that gave `branch` ({@link activeBranch}) stopped at an entry it had already passed:
+ * the branch's first entry names a parent on the branch, which only entries whose parents run in a cycle (a corrupt
+ * file can hold one) give. Such a branch reaches no root. A parent the walk does not follow (none, or an empty id)
+ * counts as none.
+ */
+function branchRunsIntoCycle(branch: readonly SessionEntry[]): boolean {
+	const parentId = branch[0]?.parentId;
+	if (!parentId) return false;
+	return branch.some(entry => entry.id === parentId);
+}
+
+function readSpawnedSubagents(
+	entries: readonly SessionEntry[],
+	leafId: string | null,
+	transcript: string | undefined,
+): SpawnedSubagents {
+	let parentCycle = false;
+	const onCycle = () => {
+		parentCycle = true;
+	};
 	const named = new Set<string>();
 	for (const entry of entries) for (const id of recordedAgentIds(entry)) named.add(id);
 	const branch = activeBranch(entries, leafId);
+	if (branchRunsIntoCycle(branch)) onCycle();
 	const discardedAt = new Map<string, number>();
 	// From the root on: a discard of an id's spawn stands until a later record takes the run up again (a `task`
 	// result or an `owed` record that names it) or hands over a run of it that was not aborted, at or after the
@@ -1304,7 +1353,7 @@ function readSpawnedSubagents(entries: readonly SessionEntry[], leafId: string |
 	// restored turn's replay leaves the records of its cut-off batch on a branch of their own, and call ids
 	// do not repeat.
 	const owedCalls = new Map<string, string[]>();
-	const replayLeft = replayLeftEntryIds(entries, branch);
+	const replayLeft = replayLeftEntryIds(entries, branch, onCycle);
 	for (const entry of entries) {
 		const job = readEvalAgentJobRecord(entry);
 		if (job?.state === "owed" && job.spawnCallIds) owedCalls.set(job.agentId, job.spawnCallIds);
@@ -1322,6 +1371,12 @@ function readSpawnedSubagents(entries: readonly SessionEntry[], leafId: string |
 		}
 		return ids;
 	};
+	const windows = cutOffWindows(conversation, entries, hasRestorableTurn(branch), onCycle);
+	if (parentCycle) {
+		logger.warn("Transcript holds entries whose parents run in a cycle; restore stops at the first repeat", {
+			transcript,
+		});
+	}
 	return {
 		current,
 		inConversation,
@@ -1334,7 +1389,7 @@ function readSpawnedSubagents(entries: readonly SessionEntry[], leafId: string |
 		clearedAt,
 		conversationCalls: toolCallIds(conversation),
 		savedCalls: toolCallIds(entries),
-		cutOffWindows: cutOffWindows(conversation, entries, hasRestorableTurn(branch)),
+		cutOffWindows: windows,
 	};
 }
 
@@ -1464,7 +1519,11 @@ class SpawnRecords {
 	/** What the parent `key` records (`null`: the session itself); undefined for a parent not collected. */
 	#ofParent(key: string | null): SpawnedSubagents | undefined {
 		if (key === null) {
-			this.#session ??= readSpawnedSubagents(this.#sessionManager.getEntries(), this.#sessionManager.getLeafId());
+			this.#session ??= readSpawnedSubagents(
+				this.#sessionManager.getEntries(),
+				this.#sessionManager.getLeafId(),
+				this.#sessionManager.getSessionFile(),
+			);
 			return this.#session;
 		}
 		return this.#subSessions[key]?.spawned;

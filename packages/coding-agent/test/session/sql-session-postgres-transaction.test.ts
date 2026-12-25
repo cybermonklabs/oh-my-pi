@@ -36,7 +36,11 @@ import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/sessi
 import type { SessionStorageBackend } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionLeaseLostError, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	isSessionStoreOutage,
+	SessionLeaseLostError,
+	SessionWriteConflictError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	postgresWriteIdleCapMs,
@@ -1560,7 +1564,7 @@ describe("the lease", () => {
 		release?.();
 	});
 
-	it("an append whose fence waits past its bound in its first round trip (55P03) refuses as its fence would, with SessionLeaseLostError: COMMIT, release(), no warning, the claim lost", async () => {
+	it("refuses an append on a first-round-trip fence timeout and keeps its claim: COMMIT, release(), no warning", async () => {
 		const repairs = watchRepairs();
 		const { fake, storage } = await openOnFake({}, { claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, FILE);
@@ -1570,14 +1574,14 @@ describe("the lease", () => {
 		const writer = storage.openWriter(FILE);
 		const error = await rejection(writer.append("line\n"));
 		fake.server.refuse.length = 0;
-		expect(error).toBeInstanceOf(SessionLeaseLostError);
-		expect(error).toMatchObject({ path: FILE, sessionId: ID });
+		expect(isSessionStoreOutage(error)).toBe(true);
+		expect(error).toMatchObject({ cause: { errno: "55P03" } });
 		const [refused, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
 		expect(sqls(refused).slice(1)).toEqual(["COMMIT"]);
 		expect(ends(refused)).toEqual({ releases: 1, closes: 0 });
 		expect(repairs()).toEqual([]);
-		expect(storage.sessionClaimLost?.(ID)).toBe(true);
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
 		expect(fake.server.sessions.get(FILE)).toBe(size);
 		await writer.close().catch(() => undefined);
 		release?.();
