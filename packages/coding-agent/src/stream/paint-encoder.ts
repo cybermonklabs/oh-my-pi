@@ -109,8 +109,8 @@ export class StreamPaintEncoder {
 	#redactor: StreamRedactor;
 	/** Raw rows of the latest paint; normalized and redacted only when drained. */
 	#pendingRawViewport: readonly string[] | undefined;
-	/** Already-encoded viewport awaiting (re)send; set only by {@link resync}. */
-	#pendingViewport: StreamRow[] | undefined;
+	/** Replay the last paint from its raw rows if the redactor has changed. */
+	#lastRawViewport: readonly string[] | undefined;
 	/** Raw history rows; normalized and redacted only when drained. */
 	#pendingHistory: string[] = [];
 	#pendingHistorySkipped = 0;
@@ -139,8 +139,7 @@ export class StreamPaintEncoder {
 			this.#pendingReset ||
 			this.#pendingHistory.length > 0 ||
 			this.#pendingHistorySkipped > 0 ||
-			this.#pendingRawViewport !== undefined ||
-			this.#pendingViewport !== undefined
+			this.#pendingRawViewport !== undefined
 		);
 	}
 
@@ -168,11 +167,11 @@ export class StreamPaintEncoder {
 		this.#pendingColumns = paint.columns;
 		this.#pendingRows = paint.rows;
 		this.#pendingRawViewport = paint.viewport;
-		this.#pendingViewport = undefined;
 	}
 
 	/** Redact rows drained from now on with `redactor`; cached rows are dropped so the next drain re-redacts. */
 	setRedactor(redactor: StreamRedactor): void {
+		redactor.retainBrokerBearers(this.#redactor);
 		this.#redactor = redactor;
 		this.#rowCache.clear();
 	}
@@ -180,7 +179,7 @@ export class StreamPaintEncoder {
 	/** Make the next drain emit a full viewport snapshot, re-sending the last one when nothing is pending. */
 	resync(): void {
 		this.#pendingForceFull = true;
-		if (this.#pendingRawViewport === undefined) this.#pendingViewport ??= this.#lastViewport;
+		this.#pendingRawViewport ??= this.#lastRawViewport;
 	}
 
 	/**
@@ -191,11 +190,7 @@ export class StreamPaintEncoder {
 	drain(options?: { screen?: boolean }): StreamScreenFrame[] {
 		if (this.#redactor.refreshSecrets()) {
 			this.#rowCache.clear();
-			// Resync can resend normalized rows instead of a fresh paint.
-			if (this.#pendingRawViewport === undefined) {
-				const previous = this.#pendingViewport ?? this.#lastViewport;
-				this.#pendingViewport = previous?.map(row => this.#redactor.redactRow(row));
-			}
+			this.#pendingRawViewport ??= this.#lastRawViewport;
 		}
 		const frames: StreamScreenFrame[] = [];
 		if (this.#pendingReset) frames.push({ t: "reset" });
@@ -214,27 +209,21 @@ export class StreamPaintEncoder {
 		}
 
 		const raw = this.#pendingRawViewport;
-		const pendingViewport = this.#pendingViewport;
 		const forceFull = this.#pendingForceFull || this.#pendingReset || resized || this.#pendingAlt;
 		this.#pendingReset = false;
 		this.#pendingHistory = [];
 		this.#pendingHistorySkipped = 0;
 		this.#pendingForceFull = false;
-		if (raw === undefined && pendingViewport === undefined) return frames;
+		if (raw === undefined) return frames;
 		if (options?.screen === false) {
 			this.#pendingForceFull = true;
 			return frames;
 		}
 		this.#pendingRawViewport = undefined;
-		this.#pendingViewport = undefined;
-		let viewport: StreamRow[];
-		if (raw === undefined) {
-			viewport = pendingViewport!;
-		} else {
-			const cache = new Map<string, StreamRow>();
-			viewport = this.#encodeRows(raw, cache);
-			this.#rowCache = cache;
-		}
+		this.#lastRawViewport = raw;
+		const cache = new Map<string, StreamRow>();
+		const viewport = this.#encodeRows(raw, cache);
+		this.#rowCache = cache;
 
 		const last = this.#lastViewport;
 		this.#lastViewport = viewport;

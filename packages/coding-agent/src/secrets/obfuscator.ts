@@ -240,14 +240,14 @@ export class SecretObfuscator {
 	 */
 	#key: string | undefined;
 	#keyProvider: (() => string) | undefined;
-	readonly #readPlainSecret: (() => string | undefined) | undefined;
+	readonly #readPlainSecrets: (() => Iterable<string>) | undefined;
 
 	constructor(
 		entries: SecretEntry[],
 		key: string | (() => string) = defaultPlaceholderKey(),
-		readPlainSecret?: () => string | undefined,
+		readPlainSecrets?: () => Iterable<string>,
 	) {
-		this.#readPlainSecret = readPlainSecret;
+		this.#readPlainSecrets = readPlainSecrets;
 		if (typeof key === "function") {
 			this.#keyProvider = key;
 		} else {
@@ -456,23 +456,27 @@ export class SecretObfuscator {
 		return this.#hasAny;
 	}
 
-	/** Add a refreshed literal without forgetting earlier values or their placeholders. */
+	/** Add refreshed literals without forgetting earlier values or their placeholders. */
 	#refreshPlainSecret(): void {
-		if (!this.#obfuscating) return;
-		const secret = this.#readPlainSecret?.();
-		if (
-			!secret ||
-			secret.length < MIN_OBFUSCATE_SECRET_LEN ||
-			this.#plainMappings.has(secret) ||
-			this.#replaceMappings.has(secret)
-		)
-			return;
-		this.#configuredSecretValues.add(secret);
-		const placeholder = this.#createPlaceholder(secret);
-		const index = this.#nextIndex++;
-		this.#plainMappings.set(secret, index);
-		this.#registerObfuscateMapping(index, secret, placeholder);
-		this.#hasAny = true;
+		if (!this.#obfuscating || this.#readPlainSecrets === undefined) return;
+		const pending = new Set<string>();
+		for (const secret of this.#readPlainSecrets()) {
+			if (
+				secret.length < MIN_OBFUSCATE_SECRET_LEN ||
+				this.#plainMappings.has(secret) ||
+				this.#replaceMappings.has(secret)
+			)
+				continue;
+			this.#configuredSecretValues.add(secret);
+			pending.add(secret);
+		}
+		for (const secret of pending) {
+			const placeholder = this.#createPlaceholder(secret);
+			const index = this.#nextIndex++;
+			this.#plainMappings.set(secret, index);
+			this.#registerObfuscateMapping(index, secret, placeholder);
+			this.#hasAny = true;
+		}
 	}
 
 	/** Whether outbound text is currently obfuscated: secrets exist and obfuscation is switched on. */

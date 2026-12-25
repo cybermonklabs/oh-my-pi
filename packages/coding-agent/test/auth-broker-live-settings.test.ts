@@ -1,16 +1,20 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { type AuthBrokerServerHandle, allowAuthBrokerForTests, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import { runAuthBrokerCommand } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
+import { buildSecretObfuscator, deobfuscateToolArguments } from "@oh-my-pi/pi-coding-agent/secrets";
+import { SessionStoreMasker } from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import {
 	createAuthStorageSettingsSync,
 	describeAuthBrokerStartupError,
 	resolveAuthBrokerConfig,
 } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
+import { StreamRedactor } from "@oh-my-pi/pi-coding-agent/stream/redactor";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgAuthBrokerUrl } from "@oh-my-pi/pi-coding-agent/config/model-settings";
@@ -132,6 +136,97 @@ describe("auth broker settings take effect live", () => {
 		await expect(resolveAuthBrokerConfig()).resolves.toEqual(after);
 		await fs.unlink(file);
 		await expect(resolveAuthBrokerConfig()).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
+	});
+
+	it("masks a bearer discovered before startup even after the file rotates", async () => {
+		const agentDir = tempDir.join("agent");
+		const file = tempDir.join("broker.json");
+		const url = "https://origin.example";
+		const first = "first-discovered-broker-fixture";
+		const next = "next-discovered-broker-fixture";
+		using _broker = allowAuthBrokerForTests(url);
+		process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+		await fs.writeFile(file, JSON.stringify({ url, token: first }), { mode: 0o600 });
+		expect(await resolveAuthBrokerConfig()).toEqual({ url, token: first });
+		await fs.writeFile(file, JSON.stringify({ url, token: next }));
+
+		const text = `bearers ${first} and ${next}`;
+		const obfuscator = await buildSecretObfuscator(tempDir.path(), agentDir, agentDir);
+		if (!obfuscator) throw new Error("Missing secret obfuscator");
+		const masked = obfuscator.obfuscate(text);
+		expect(masked.includes(first) || masked.includes(next)).toBe(false);
+		expect(deobfuscateToolArguments(obfuscator, { text: masked })).toEqual({ text });
+
+		const redactor = await StreamRedactor.load(tempDir.path(), []);
+		expect(redactor.redactRow(text)).toBe("bearers •••••• and ••••••");
+		const masker = new SessionStoreMasker({ agentDir });
+		expect(masker.snapshot(tempDir.path()).maskText(text)).toBe(
+			"bearers [REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE] and [REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]",
+		);
+
+		const latest = "latest-discovered-broker-fixture";
+		await fs.writeFile(file, JSON.stringify({ url, token: latest }));
+		const afterRotation = obfuscator.obfuscate(`${text} and ${latest}`);
+		expect([first, next, latest].some(value => afterRotation.includes(value))).toBe(false);
+		expect(deobfuscateToolArguments(obfuscator, { text: masked })).toEqual({ text });
+		expect(deobfuscateToolArguments(obfuscator, { text: afterRotation })).toEqual({ text: `${text} and ${latest}` });
+	});
+
+	it.each([false, true])("reports an oversized credential safely (JSON=%s)", async json => {
+		const file = tempDir.join("private-broker-config.json");
+		const broker = await startBroker(tempDir.path(), "status-fixture-key");
+		brokers.push(broker);
+		const { url } = broker.handle;
+		const token = TOKEN;
+		process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+		const prefix = JSON.stringify({ url, token });
+		await fs.writeFile(file, prefix.padEnd(1024 * 1024, " "), { mode: 0o600 });
+		expect(await resolveAuthBrokerConfig()).toEqual({ url, token });
+		await fs.appendFile(file, " ");
+
+		const exitCode = process.exitCode;
+		const stdout = spyOn(process.stdout, "write").mockReturnValue(true);
+		const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
+		try {
+			await runAuthBrokerCommand({ action: "status", flags: { json } });
+			const output = (json ? stdout : stderr).mock.calls.map(([text]) => String(text)).join("");
+			const message = "OMP_AUTH_BROKER_TOKEN_FILE must be at most 1 MiB.";
+			if (json) expect(JSON.parse(output)).toEqual({ ok: false, error: message });
+			else expect(output).toBe(`${message}\n`);
+			expect((json ? stderr : stdout).mock.calls).toHaveLength(0);
+			expect(process.exitCode).toBe(1);
+		} finally {
+			process.exitCode = exitCode ?? 0;
+			stdout.mockRestore();
+			stderr.mockRestore();
+		}
+	});
+
+	it("refuses a credential that grows between its descriptor stat and read", async () => {
+		const file = tempDir.join("broker.json");
+		const url = "https://origin.example";
+		using _broker = allowAuthBrokerForTests(url);
+		process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+		await fs.writeFile(file, JSON.stringify({ url, token: "growing-broker-fixture" }), { mode: 0o600 });
+		const open = fs.open;
+		const openings = spyOn(fs, "open").mockImplementation(async (...args) => {
+			const handle = await open(...args);
+			if (args[0] === file) {
+				const stat = handle.stat.bind(handle);
+				const statThenGrow = async (...options: Parameters<fs.FileHandle["stat"]>) => {
+					const beforeGrowth = await stat(...options);
+					await fs.appendFile(file, " ");
+					return beforeGrowth;
+				};
+				spyOn(handle, "stat").mockImplementation(statThenGrow as fs.FileHandle["stat"]);
+			}
+			return handle;
+		});
+		try {
+			await expect(resolveAuthBrokerConfig()).rejects.toThrow("must not grow while it is read");
+		} finally {
+			openings.mockRestore();
+		}
 	});
 
 	it("maps credential-file errors to a safe startup message", async () => {

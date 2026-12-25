@@ -19,7 +19,6 @@
 		"OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
 		"OMP_AUTH_BROKER_SNAPSHOT_TTL_MS",
 		"OMP_AUTH_BROKER_TOKEN",
-		"OMP_AUTH_BROKER_TOKEN_FILE",
 		"OMP_AUTH_BROKER_URL"
 	],
 	"packages/ai/src/auth/cascade.ts": [
@@ -404,6 +403,9 @@
 	],
 	"packages/coding-agent/src/modes/warp-events.ts": [
 		"WARP_CLI_AGENT_PROTOCOL_VERSION"
+	],
+	"packages/coding-agent/src/session/auth-broker-config.ts": [
+		"OMP_AUTH_BROKER_TOKEN_FILE"
 	],
 	"packages/coding-agent/src/session/runtime-identity.ts": [
 		"OMP_BUILD_LABEL"

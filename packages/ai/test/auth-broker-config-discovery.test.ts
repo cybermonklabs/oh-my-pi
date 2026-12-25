@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	allowAuthBrokerForTests,
+	AuthBrokerCredentialFileError,
 	discoverAuthStorage,
 	loadAuthAccountPolicyConfig,
 	resolveAuthBrokerConfig,
@@ -175,6 +176,29 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 				}
 			});
 		}
+	});
+
+	test("refuses a credential file over 1 MiB without its path or its bearer", async () => {
+		const file = path.join(agentDir, "fixture-private-path");
+		const credential = { url: "https://origin.example", token: "fixtureOversizedBearer31415" };
+		using _broker = allowAuthBrokerForTests(credential.url);
+		await withEnv({ ...SUPPRESS_AUTH_BROKER_ENV, OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			await fs.writeFile(file, JSON.stringify(credential), { mode: 0o600 });
+			expect(await resolveAuthBrokerConfig({ agentDir })).toEqual(credential);
+
+			// Valid but for an extra field: every masker skips a file this large, so none would hold the bearer.
+			await fs.writeFile(file, JSON.stringify({ ...credential, padding: "x".repeat(1024 * 1024) }));
+			const error = await resolveAuthBrokerConfig({ agentDir }).then(
+				() => undefined,
+				(err: unknown) => err,
+			);
+			expect(error).toBeInstanceOf(AuthBrokerCredentialFileError);
+			for (const shown of [String(error), Bun.inspect(error)]) {
+				expect(shown).not.toContain(file);
+				expect(shown).not.toContain(credential.token);
+			}
+			expect((error as Error).cause).toBeUndefined();
+		});
 	});
 
 	test.skipIf(process.getuid === undefined)("rejects a private credential file owned by another user", async () => {

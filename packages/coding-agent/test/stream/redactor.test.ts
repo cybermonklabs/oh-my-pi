@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { StreamPaintEncoder } from "@oh-my-pi/pi-coding-agent/stream/paint-encoder";
 import { StreamRedactor } from "@oh-my-pi/pi-coding-agent/stream/redactor";
 import { logger } from "@oh-my-pi/pi-utils";
 
@@ -57,6 +58,16 @@ describe("StreamRedactor", () => {
 		} finally {
 			warn.mockRestore();
 		}
+	});
+
+	it("does not redact the same replacement again when replaying the last viewport", () => {
+		const size = { rows: 1, columns: 12 };
+		const encoder = new StreamPaintEncoder(size, new StreamRedactor([/./g], []));
+		encoder.push({ ...size, viewport: ["x"], history: [], reset: false, alt: false });
+		const original = [{ t: "viewport" as const, rows: ["••••••"] }];
+		expect(encoder.drain()).toEqual(original);
+		encoder.resync();
+		expect(encoder.drain()).toEqual(original);
 	});
 
 	it("redacts a connection URL password without hiding the username or host", () => {

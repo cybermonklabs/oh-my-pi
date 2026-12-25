@@ -32,6 +32,11 @@ import {
 } from "../auth-storage";
 import * as AIError from "../error";
 import { AuthBrokerClient, AuthBrokerError } from "./client";
+import {
+	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
+	AUTH_BROKER_TOKEN_FILE_ENV,
+	observeAuthBrokerFileBearer,
+} from "./credential-file-bearers";
 import { type AuthBrokerAccountPool, type AuthBrokerProviderPool, RemoteAuthCredentialStore } from "./remote-store";
 import { readAuthBrokerSnapshotCache, scheduleAuthBrokerSnapshotCacheWrite } from "./snapshot-cache";
 import { DEFAULT_SNAPSHOT_CACHE_TTL_MS, type SnapshotResponse } from "./types";
@@ -44,7 +49,7 @@ export interface AuthBrokerClientConfig {
 /** A credential file diagnostic whose reason never includes its path or contents. */
 export class AuthBrokerCredentialFileError extends AIError.ConfigurationError {
 	constructor(reason: string) {
-		super(`OMP_AUTH_BROKER_TOKEN_FILE ${reason}.`);
+		super(`${AUTH_BROKER_TOKEN_FILE_ENV} ${reason}.`);
 	}
 }
 
@@ -180,7 +185,21 @@ async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientC
 			if (uid !== undefined && (stat.mode & 0o077n) !== 0n) {
 				throw new AuthBrokerCredentialFileError("must not grant any permission to group or other users");
 			}
-			const text = await handle.readFile("utf8");
+			if (stat.size > AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES) {
+				throw new AuthBrokerCredentialFileError("must be at most 1 MiB");
+			}
+			// Read one byte beyond the stat size to detect growth without an unbounded read.
+			const buffer = Buffer.allocUnsafe(Number(stat.size) + 1);
+			let length = 0;
+			while (length < buffer.length) {
+				const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+				if (bytesRead === 0) break;
+				length += bytesRead;
+			}
+			if (length === buffer.length) {
+				throw new AuthBrokerCredentialFileError("must not grow while it is read");
+			}
+			const text = buffer.toString("utf8", 0, length);
 			let value: unknown;
 			try {
 				value = JSON.parse(text);
@@ -536,10 +555,12 @@ export async function resolveAuthBrokerConfig(
 ): Promise<AuthBrokerClientConfig | null> {
 	// Do not read a developer's credential file in tests with no declared broker.
 	if (isBunTestRuntime() && testBrokerDeclarations.size === 0) return null;
-	const credentialFile = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+	const credentialFile = process.env[AUTH_BROKER_TOKEN_FILE_ENV];
 	if (credentialFile !== undefined) {
 		const config = await readBrokerCredentialFile(credentialFile);
-		return isBunTestRuntime() && !isDeclaredTestBroker(config.url) ? null : config;
+		if (isBunTestRuntime() && !isDeclaredTestBroker(config.url)) return null;
+		observeAuthBrokerFileBearer(credentialFile, config.token);
+		return config;
 	}
 
 	const agentDir = options.agentDir ?? getAgentDir();

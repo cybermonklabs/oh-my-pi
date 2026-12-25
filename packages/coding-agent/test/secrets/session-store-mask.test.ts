@@ -2,13 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { collectEnvSecrets } from "@oh-my-pi/pi-coding-agent/secrets";
+import type { Context } from "@oh-my-pi/pi-ai";
+import { buildSecretObfuscator, collectEnvSecrets } from "@oh-my-pi/pi-coding-agent/secrets";
+import { obfuscateProviderContext } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { loadSecretsFile } from "@oh-my-pi/pi-coding-agent/secrets/secrets-file";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import * as storeMatcher from "@oh-my-pi/pi-coding-agent/secrets/session-store-matcher";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { StreamPaintEncoder } from "@oh-my-pi/pi-coding-agent/stream/paint-encoder";
 import { StreamRedactor } from "@oh-my-pi/pi-coding-agent/stream/redactor";
 import { getAgentDir, isRecord, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 import { failNextReads, plainYml, settledClock, sourceReadWarnings, YML_MARKER } from "../helpers/masker-sources";
@@ -640,6 +643,70 @@ describe("K32: a source rewritten in the clock tick of its read", () => {
 		start = opens.mock.calls.length;
 		expect(masker.snapshot(cwd).maskText(text)).toBe(masked(3));
 		expect(openedSince(start)).toEqual([]);
+	});
+});
+
+describe("a broker credential rewritten in place in the clock tick of its read", () => {
+	const url = "https://fixture-broker.example";
+	// One length, so the rewrite leaves the file's size as the reader saw it.
+	const first = "alphaSameTickBearer0001";
+	const next = "bravoSameTickBearer0002";
+
+	/**
+	 * The credential file of `first`, each stat of which reports the stamp that write left, and its
+	 * same-size in-place rewrite to `next`. Linux sets ctime to the current time on every change and no
+	 * call sets it back, so only a stubbed stat shows the file as two writes in one filesystem tick leave it.
+	 */
+	async function credentialRewrittenInTick(): Promise<{ file: string; rewrite: () => Promise<void> }> {
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: first }));
+		await fs.promises.chmod(file, 0o600);
+		const realStatSync = fs.statSync;
+		const stamp = realStatSync(file, { bigint: true });
+		spyOn(fs, "statSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) =>
+			target === file ? stamp : realStatSync(target, options)) as typeof fs.statSync);
+		const rewrite = async (): Promise<void> => {
+			await Bun.write(file, JSON.stringify({ url, token: next }));
+			const real = realStatSync(file, { bigint: true });
+			// Still the file the stamp names, so a reader that opens it again reads `next`.
+			expect([real.dev, real.ino, real.size]).toEqual([stamp.dev, stamp.ino, stamp.size]);
+		};
+		return { file, rewrite };
+	}
+
+	it("the provider obfuscator masks the rewritten bearer", async () => {
+		const { file, rewrite } = await credentialRewrittenInTick();
+		const saved = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		try {
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const obfuscator = await buildSecretObfuscator(cwd, agentDir, agentDir);
+			const before: Context = { messages: [{ role: "user", content: `before ${first}`, timestamp: 1 }] };
+			expect(JSON.stringify(obfuscateProviderContext(obfuscator, before))).not.toContain(first);
+
+			await rewrite();
+			const after: Context = { messages: [{ role: "user", content: `after ${next}`, timestamp: 2 }] };
+			expect(JSON.stringify(obfuscateProviderContext(obfuscator, after))).not.toContain(next);
+		} finally {
+			restoreEnvValue("OMP_AUTH_BROKER_TOKEN_FILE", saved);
+		}
+	});
+
+	it("the stream redactor masks the rewritten bearer", async () => {
+		const { file, rewrite } = await credentialRewrittenInTick();
+		const saved = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		const size = { columns: 40, rows: 1 };
+		const paint = (row: string) => ({ history: [], viewport: [row], reset: false, alt: false, ...size });
+		try {
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const encoder = new StreamPaintEncoder(size, await StreamRedactor.load(cwd, []));
+			encoder.push(paint(`first ${first}`));
+			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["first ••••••"] }]);
+
+			await rewrite();
+			encoder.push(paint(`next ${next}`));
+			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["next ••••••"] }]);
+		} finally {
+			restoreEnvValue("OMP_AUTH_BROKER_TOKEN_FILE", saved);
+		}
 	});
 });
 

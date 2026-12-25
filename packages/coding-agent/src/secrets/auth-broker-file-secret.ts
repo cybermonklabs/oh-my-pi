@@ -1,34 +1,28 @@
-import type { BigIntStats } from "node:fs";
 import * as path from "node:path";
-import { AUTH_BROKER_TOKEN_FILE_ENV, authBrokerFileBearer, type Env } from "./env-secrets";
-import { MIB, readSecretFileSync } from "./secrets-file";
+import {
+	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
+	AUTH_BROKER_TOKEN_FILE_ENV,
+	observeAuthBrokerFileBearer,
+	observedAuthBrokerFileBearers,
+} from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
+import { authBrokerFileBearer } from "./env-secrets";
+import { readSecretFileSync } from "./secrets-file";
 
-/** Return the bearer on a new read. A consumer keeps every value it has already received. */
-export function createAuthBrokerBearerReader(env: () => Env = () => process.env): () => string | undefined {
-	let previousFile: string | undefined;
-	let previousStat: BigIntStats | undefined;
-	return () => {
-		try {
-			const file = env()[AUTH_BROKER_TOKEN_FILE_ENV];
-			if (!file || !path.isAbsolute(file)) return undefined;
-			const read = readSecretFileSync(file, {
-				maxBytes: MIB,
-				unchanged: stat =>
-					file === previousFile &&
-					previousStat?.dev === stat.dev &&
-					previousStat.ino === stat.ino &&
-					previousStat.size === stat.size &&
-					previousStat.mtimeNs === stat.mtimeNs &&
-					previousStat.ctimeNs === stat.ctimeNs,
-			});
-			if ("text" in read) {
-				previousFile = file;
-				previousStat = read.stat;
-				return authBrokerFileBearer(read.text);
-			}
-		} catch {
-			// Recovery on a later read does not discard previously held bearers or expose file data.
+/** Refresh at the outbound boundary: an in-place rewrite can preserve the stat. */
+export function readAuthBrokerFileBearers(): Iterable<string> {
+	const file = process.env[AUTH_BROKER_TOKEN_FILE_ENV];
+	if (!file || !path.isAbsolute(file)) return [];
+	try {
+		const read = readSecretFileSync(file, {
+			maxBytes: AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
+			unchanged: () => false,
+		});
+		if ("text" in read) {
+			const bearer = authBrokerFileBearer(read.text);
+			if (bearer !== undefined) observeAuthBrokerFileBearer(file, bearer);
 		}
-		return undefined;
-	};
+	} catch {
+		// A failed read can contain the path and does not discard observed bearers.
+	}
+	return observedAuthBrokerFileBearers(file);
 }
