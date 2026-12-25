@@ -359,6 +359,9 @@ interface LockWait {
 	attempts: number;
 	error: Error;
 	timer: Timer | undefined;
+	expiry: Timer | undefined;
+	awaited: boolean;
+	driving: boolean;
 	readonly ended: PromiseWithResolvers<void>;
 }
 
@@ -2679,10 +2682,15 @@ export class SessionManager {
 	 */
 	#lockWait: LockWait | undefined;
 	/**
-	 * Set while {@link close} runs its writes: a lock wait they meet is latched at once, as the base did, since a
-	 * close that went on with entries unsaved and nothing latched would resolve as if they had landed.
+	 * Set while {@link close} runs its writes: a lock wait they meet is latched at once, since a close that went on
+	 * with entries unsaved and nothing latched would resolve as if they had landed.
 	 */
 	#closing = false;
+	/**
+	 * Set while an operation holds the atomic persistence lock: a {@link flush} then sends a lock-wait window's
+	 * entries itself ({@link #driveLockWait}), since the window's own sends take that lock.
+	 */
+	#atomicLockHeld = false;
 	/**
 	 * The lock-wait failures a window took. An indexed store's drain hands back a path's first failure later, once,
 	 * also after a send of the entries landed; such a report of one of these is no failure any more.
@@ -3081,9 +3089,14 @@ export class SessionManager {
 			attempts: 1,
 			error: toError(errorLike),
 			timer: undefined,
+			expiry: undefined,
+			awaited: false,
+			driving: false,
 			ended: Promise.withResolvers<void>(),
 		};
 		this.#lockWait = wait;
+		wait.expiry = setTimeout(() => this.#expireLockWait(wait), windowMs);
+		wait.expiry.unref();
 		logger.warn("Session write waits behind a database lock; it is sent again until it lands", {
 			sessionId: wait.sessionId,
 			sessionFile: wait.file,
@@ -3101,8 +3114,8 @@ export class SessionManager {
 
 	/**
 	 * A send of the window's entries after {@link LOCK_WAIT_RESEND_MS}. While a send is still on its way (the entries
-	 * handed, not confirmed) the window waits for its answer even past its end, so a landing then still ends it as
-	 * landed, and a failure then latches with no second window.
+	 * handed, not confirmed) it only waits for the next pause. Neither this nor a send it starts ends the window by
+	 * time: {@link #expireLockWait} does, so a send held behind the atomic persistence lock cannot keep it open.
 	 */
 	#scheduleLockWaitResend(wait: LockWait): void {
 		if (this.#lockWait !== wait || wait.timer) return;
@@ -3117,23 +3130,69 @@ export class SessionManager {
 				this.#scheduleLockWaitResend(wait);
 				return;
 			}
-			const expired = performance.now() - wait.since >= wait.windowMs;
-			if (expired || !this.#lockWaitLive()) {
-				this.#endLockWait(wait, expired ? "expired" : "left");
+			if (!this.#lockWaitLive()) {
+				this.#endLockWait(wait, "left");
 				this.#latchDiskFailure(wait.error);
+				return;
+			}
+			if (wait.driving) {
+				this.#scheduleLockWaitResend(wait);
 				return;
 			}
 			wait.attempts++;
 			void this.#sendOnce().finally(() => this.#scheduleLockWaitResend(wait));
 		}, LOCK_WAIT_RESEND_MS);
-		wait.timer.unref();
+		if (!wait.awaited) wait.timer.unref();
+	}
+
+	/** The end of the window by time: its last lock wait is latched unless the entries landed meanwhile. */
+	#expireLockWait(wait: LockWait): void {
+		if (this.#lockWait !== wait) return;
+		this.#endLockWait(wait, "expired");
+		if (!this.#entriesStored()) this.#latchDiskFailure(wait.error);
+	}
+
+	/**
+	 * Wait for the window to end, its timers referenced from now on: a host with nothing else running (print mode
+	 * awaiting its dispose, RPC once stdin closed) would otherwise exit between sends, its entries unsaved.
+	 */
+	async #awaitLockWait(): Promise<void> {
+		const wait = this.#lockWait;
+		if (!wait) return;
+		wait.awaited = true;
+		wait.timer?.ref();
+		wait.expiry?.ref();
+		await wait.ended.promise;
+	}
+
+	/**
+	 * Wait for the window to end while sending its entries from here, at the window's pace, the window's own sends
+	 * standing aside meanwhile. For a {@link flush} under the atomic persistence lock: the window's sends take that
+	 * lock, so a flush there that only waited would wait for itself. The window's end ends the wait at once, also with a
+	 * send still on its way: a send's fence can wait past the expiry.
+	 */
+	async #driveLockWait(): Promise<void> {
+		for (let wait = this.#lockWait; wait; wait = this.#lockWait) {
+			wait.driving = true;
+			try {
+				if (this.#hasUnsavedEntries()) {
+					wait.attempts++;
+					await Promise.race([this.#healMissingEntriesAndSettle(), wait.ended.promise]);
+				}
+				if (this.#lockWait === wait) await Promise.race([wait.ended.promise, Bun.sleep(LOCK_WAIT_RESEND_MS)]);
+			} finally {
+				wait.driving = false;
+			}
+		}
 	}
 
 	#endLockWait(wait: LockWait, outcome: "landed" | "expired" | "failed" | "left", cause?: unknown): void {
 		if (this.#lockWait !== wait) return;
 		this.#lockWait = undefined;
 		clearTimeout(wait.timer);
+		clearTimeout(wait.expiry);
 		wait.timer = undefined;
+		wait.expiry = undefined;
 		const context: Record<string, unknown> = {
 			sessionId: wait.sessionId,
 			sessionFile: wait.file,
@@ -4845,8 +4904,10 @@ export class SessionManager {
 		this.#atomicPersistenceTail = predecessor.catch(() => undefined).then(() => turn.promise);
 		await predecessor.catch(() => undefined);
 		try {
+			this.#atomicLockHeld = true;
 			return await operation();
 		} finally {
+			this.#atomicLockHeld = false;
 			turn.resolve();
 		}
 	}
@@ -10047,11 +10108,14 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return append();
 		if (this.#atomicEntryBatch) throw new Error("Atomic persistence lock ownership was violated.");
 		try {
+			// A whole rewrite would meet the lock the window waits behind, so the window's entries land first.
+			if (this.#lockWait) await this.flush();
 			await this.ensureOnDisk();
 			await this.flush();
 		} catch (error) {
-			const operationError = toError(error);
-			await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+			// A write that waited past its lock bound wrote nothing: the store holds what it confirmed, with nothing to
+			// repair, and a repair would only wait behind the same lock.
+			if (!isSessionStoreLockWait(error)) await this.#authoritativelyRewriteCurrentStateLocked(toError(error));
 			this.#notifyDurableEntries();
 			throw error;
 		}
@@ -10172,6 +10236,9 @@ export class SessionManager {
 	 * are sent again after a lock wait past its bound (see {@link #noteDiskFailure}),
 	 * this waits for that to end first: a send lands, or the store's
 	 * {@link SessionStorage.lockWaitWindowMs} passes and the failure is latched.
+	 * Under the atomic persistence lock a window that passes rejects at once:
+	 * the rest of the flush would wait behind the send still on its way, while
+	 * the caller holds the lock every other write of the session needs.
 	 */
 	async flush(): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
@@ -10179,7 +10246,11 @@ export class SessionManager {
 		if (this.#scopeLoad) await this.#scopeSettled();
 		if (!this.#persist || !this.#sessionFile) return;
 		do {
-			if (this.#lockWait) await this.#lockWait.ended.promise;
+			if (this.#lockWait && !this.#atomicLockHeld) await this.#awaitLockWait();
+			else if (this.#lockWait) {
+				await this.#driveLockWait();
+				if (isSessionStoreLockWait(this.#diskFailure) && !this.#entriesStored()) throw this.#diskFailure;
+			}
 			// A refused write found while draining may start a parent follow (see
 			// #followParentMove); its publish in the parent's sibling is flushed too.
 			for (let pass = 0; pass < 4; pass++) {
@@ -10399,7 +10470,7 @@ export class SessionManager {
 			return;
 		}
 		let failed = false;
-		if (this.#lockWait) await this.#lockWait.ended.promise;
+		if (this.#lockWait) await this.#awaitLockWait();
 		this.#closing = true;
 		try {
 			await this.#closeLocked();

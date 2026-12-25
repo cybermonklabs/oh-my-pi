@@ -1257,35 +1257,40 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			kept?.();
 		}, 30_000);
 
-		it("holds a claim whose statement waits past its bound on this store's own fresh lease row, left by a release that gave up behind the same lock", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: { expiryMs: 60_000, heartbeatMs: 1000 } });
-			const file = sessionFile(db);
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			await storage.writeText(file, transcript(ID, "owner"));
-			await storage.drain();
-			const unlock = await db.lockLeaseRow(ID);
-			let again: (() => void) | null | undefined;
-			let elapsedMs = 0;
-			try {
-				release?.();
+		for (const stale of [false, true]) {
+			it(`${stale ? "refuses" : "holds"} a claim whose statement waits past its bound on this store's own ${stale ? "stale" : "fresh"} lease row, left by a release that gave up behind the same lock`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const lease = stale ? STILL : { expiryMs: 60_000, heartbeatMs: 1000 };
+				const storage = await db.open({ lease });
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				await storage.writeText(file, transcript(ID, "owner"));
 				await storage.drain();
-				const started = performance.now();
-				again = await storage.acquireSessionClaim?.(ID, file);
-				elapsedMs = performance.now() - started;
-			} finally {
-				await unlock();
-			}
-			expect({
-				held: again === null ? "refused" : typeof again,
-				afterItsBound: elapsedMs >= 4500,
-				lost: storage.sessionClaimLost?.(ID),
-			}).toEqual({ held: "function", afterItsBound: true, lost: false });
-			await storage.writeText(file, transcript(ID, "after the claim"));
-			await storage.drain();
-			expect((await db.row(file))?.content).toBe(transcript(ID, "after the claim"));
-			again?.();
-		}, 30_000);
+				if (stale) await db.ageLease(ID, lease.expiryMs + 60_000);
+				const unlock = await db.lockLeaseRow(ID);
+				let again: (() => void) | null | undefined;
+				let elapsedMs = 0;
+				try {
+					release?.();
+					await storage.drain();
+					const started = performance.now();
+					again = await storage.acquireSessionClaim?.(ID, file);
+					elapsedMs = performance.now() - started;
+				} finally {
+					await unlock();
+				}
+				expect({
+					held: again === null ? "refused" : typeof again,
+					afterItsBound: elapsedMs >= 4500,
+					lost: storage.sessionClaimLost?.(ID),
+				}).toEqual({ held: stale ? "refused" : "function", afterItsBound: true, lost: false });
+				if (stale) return;
+				await storage.writeText(file, transcript(ID, "after the claim"));
+				await storage.drain();
+				expect((await db.row(file))?.content).toBe(transcript(ID, "after the claim"));
+				again?.();
+			}, 30_000);
+		}
 
 		for (const stale of [false, true]) {
 			it(`refuses an acquire behind a holder stalled inside a write (its lease ${stale ? "stale" : "fresh"}) once the wait ends, never later and never as held`, async () => {
@@ -1648,8 +1653,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			30_000,
 		);
 
-		for (const stale of [false, true]) {
-			it(`refuses a write whose fence waits past its bound while another holder takes its lease row over (its heartbeat ${stale ? "stale" : "fresh"}), and counts the claim lost`, async () => {
+		for (const row of ["fresh", "stale", "gone"] as const) {
+			it(`refuses a write whose fence waits past its bound while its lease row is ${row === "gone" ? "deleted" : `taken over by another holder (its heartbeat ${row})`}, and counts the claim lost`, async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				let gate: GatedClient | undefined;
 				const probe = new RegExp(
@@ -1673,8 +1678,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const commit = Promise.withResolvers<void>();
 				const taking = taker.begin(async transaction => {
 					await transaction.unsafe(
-						`UPDATE ${db.leaseTable} SET holder = ${placeholder(1)}, heartbeat_at = ${DB_NOW[adapter]} - ${placeholder(2)} WHERE session_id = ${placeholder(3)}`,
-						["f".repeat(32), stale ? STILL.expiryMs + 60_000 : 0, ID],
+						row === "gone"
+							? `DELETE FROM ${db.leaseTable} WHERE session_id = ${placeholder(1)}`
+							: `UPDATE ${db.leaseTable} SET holder = ${placeholder(1)}, heartbeat_at = ${DB_NOW[adapter]} - ${placeholder(2)} WHERE session_id = ${placeholder(3)}`,
+						row === "gone" ? [ID] : ["f".repeat(32), row === "stale" ? STILL.expiryMs + 60_000 : 0, ID],
 					);
 					taken.resolve();
 					await commit.promise;

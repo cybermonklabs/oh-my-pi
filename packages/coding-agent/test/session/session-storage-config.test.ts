@@ -597,6 +597,8 @@ describe("resolveSessionStorage", () => {
 		["a string", '"30000"'],
 		["zero", "0"],
 		["NaN", "NaN"],
+		["Infinity", "Infinity"],
+		["negative", "-1"],
 	] as const) {
 		it(`refuses a storage whose lockWaitWindowMs is ${label}`, async () => {
 			const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "bad-window.mjs");
