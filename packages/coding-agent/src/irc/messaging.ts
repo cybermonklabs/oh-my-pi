@@ -90,7 +90,7 @@ export function pendingMessageDeliveries(
 
 /** Reserve routing order before a remote manager can start the job body. */
 export function enqueueSend(
-	manager: AsyncJobManagerApi | undefined,
+	manager: AsyncJobManagerApi,
 	deps: SendContext,
 	params: SendParams,
 ): AgentToolResult<CoordinationDetails> {
@@ -99,7 +99,6 @@ export function enqueueSend(
 	const { registry, senderId: from } = deps;
 	const to = params.to.trim();
 	const details: CoordinationDetails = { op: "send", from, to };
-	if (!manager) return coordinationErrorResult("Peer messaging requires a background job manager.", details);
 
 	let senders = outboxes.get(registry);
 	if (!senders) outboxes.set(registry, (senders = new Map()));

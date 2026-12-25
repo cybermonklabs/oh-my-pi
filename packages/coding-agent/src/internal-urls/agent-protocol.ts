@@ -27,7 +27,7 @@ import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import { enqueueSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
+import { enqueueSend, executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
@@ -444,11 +444,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-		const result = enqueueSend(
-			session.asyncJobManager,
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), storage: sessionTreeStorage(session) },
-			{ to, message: content, progress, remote },
-		);
+		const deps = {
+			registry,
+			senderId,
+			sessionFileHint: session.getSessionFile?.(),
+			storage: sessionTreeStorage(session),
+		};
+		const params = { to, message: content, progress, remote };
+		const manager = session.asyncJobManager;
+		const result = manager ? enqueueSend(manager, deps, params) : await executeSend(deps, params);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
 		const message = result.details;
 		return {
