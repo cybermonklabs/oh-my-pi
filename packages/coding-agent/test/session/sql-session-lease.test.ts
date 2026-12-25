@@ -24,6 +24,7 @@ import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 import {
 	type GatedClient,
 	gatedClient,
+	HELD_LEASE,
 	LEASE_BACKENDS,
 	type LeaseDb,
 	LeaseProcess,
@@ -50,6 +51,15 @@ const ID = "01a1f000-0000-7000-8000-000000000001";
 const OTHER_ID = "01a1f000-0000-7000-8000-000000000002";
 /** Short timings so a test sees a heartbeat and an expiry in seconds. */
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
+/**
+ * A heartbeat every half second and an expiry no row's real time reaches: a row aged to {@link JUST_UNDER} stays
+ * unexpired for a whole {@link ROW_GUARD_MS}, so only the holder's heartbeat and the test's aging move it.
+ */
+const BEATING = { expiryMs: HELD_LEASE.expiryMs, heartbeatMs: SHORT.heartbeatMs };
+/** A {@link BEATING} lease's age just under its expiry: one {@link ROW_GUARD_MS} short of it. */
+const JUST_UNDER = BEATING.expiryMs - ROW_GUARD_MS;
+/** A {@link BEATING} lease's age past its expiry. */
+const PAST_EXPIRY = BEATING.expiryMs + 60_000;
 /** How far past its wait a claim behind a stalled lock may answer: the lock bound and a little room. */
 const LOCK_SLACK_MS = 3500;
 
@@ -298,31 +308,66 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			"refuses a claim while the holder lives, and after it is killed only once its lease expired",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				const storage = await db.open({ lease: SHORT });
-				const file = sessionFile(db);
-				const holder = await LeaseProcess.start(processConfig(db, SHORT), db.dir.join("home"));
-				await using _holder = holder;
-				expect((await holder.run({ op: "claim", sessionId: ID, path: file })).held).toBe(true);
-				// Past one expiry, the live holder's heartbeats keep the session its own.
-				await Bun.sleep(SHORT.expiryMs + 500);
-				expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
+				// On MySQL a heartbeat is an autocommit statement: one the holder sent as it died can still run on the
+				// server after the case ages the row. There the holder reaches the database through a proxy that knows
+				// the client port of each of its connections, so the server's own list of connections shows when every
+				// one of them ended. On PostgreSQL a heartbeat runs in a transaction whose COMMIT the holder sends only
+				// once its UPDATE answered: a dead holder's heartbeat commits only if that COMMIT went out, so its UPDATE
+				// came before the aging, which waits for the row and applies on top of it.
+				const proxy = adapter === "mysql" ? TcpProxy.for(url ?? "") : undefined;
+				try {
+					const storage = await db.open({ lease: BEATING });
+					const file = sessionFile(db);
+					const config = processConfig(db, BEATING);
+					const holder = await LeaseProcess.start(
+						proxy ? { ...config, dsn: proxy.urlFor(url ?? "") } : config,
+						db.dir.join("home"),
+					);
+					await using _holder = holder;
+					expect((await holder.run({ op: "claim", sessionId: ID, path: file })).held).toBe(true);
+					if (adapter !== "sqlite") {
+						// The live holder's heartbeat renews its row once the row was aged to just under its expiry.
+						await db.ageLease(ID, JUST_UNDER);
+						await until(async () => ((await db.leases(ID))[0]?.ageMs ?? JUST_UNDER) < JUST_UNDER, ROW_GUARD_MS, {
+							what: "the live holder's heartbeat to renew its lease row",
+						});
+					}
+					expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
+					// The wait for the dead holder's connections means something only where the server lists them by
+					// the proxy's ports: a direct TCP route.
+					if (proxy) expect(await db.connectedPorts(proxy.upstreamPorts())).not.toEqual([]);
 
-				await holder.kill();
-				if (adapter === "sqlite") {
-					// The kernel dropped the dead holder's lock.
+					await holder.kill();
+					if (adapter === "sqlite") {
+						// The kernel dropped the dead holder's lock.
+						const release = await storage.acquireSessionClaim?.(ID, file);
+						expect(release).toBeFunction();
+						release?.();
+						return;
+					}
+					if (proxy) {
+						// Nothing ages the row until the server ended every connection of the dead holder.
+						let connected = proxy.upstreamPorts();
+						await until(async () => (connected = await db.connectedPorts(connected)).length === 0, ROW_GUARD_MS, {
+							what: "the server to end the dead holder's connections",
+						});
+					}
+					// Just under its expiry the dead holder's row still holds the session; past it, it does not.
+					await db.ageLease(ID, JUST_UNDER);
+					const [aged] = await db.leases(ID);
+					expect({ pid: aged?.pid, justUnder: (aged?.ageMs ?? 0) >= JUST_UNDER }).toEqual({
+						pid: holder.pid,
+						justUnder: true,
+					});
+					expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
+					await db.ageLease(ID, PAST_EXPIRY - JUST_UNDER);
 					const release = await storage.acquireSessionClaim?.(ID, file);
 					expect(release).toBeFunction();
+					expect((await db.leases(ID))[0]?.pid).toBe(process.pid);
 					release?.();
-					return;
+				} finally {
+					proxy?.stop();
 				}
-				expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
-				const [refusedAt] = await db.leases(ID);
-				expect(refusedAt?.ageMs).toBeLessThan(SHORT.expiryMs);
-				await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > SHORT.expiryMs + 250, ROW_GUARD_MS);
-				const release = await storage.acquireSessionClaim?.(ID, file);
-				expect(release).toBeFunction();
-				expect((await db.leases(ID))[0]?.pid).toBe(process.pid);
-				release?.();
 			},
 			ROW_GUARD_MS,
 		);
@@ -1131,34 +1176,43 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			expect((await db.leases(ID)).map(lease => lease.pid)).toEqual([process.pid]);
 		}, 30_000);
 
-		it("lets a released row whose delete gave up expire while the store holds another session, so another store claims it", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: SHORT });
-			const file = sessionFile(db);
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			const kept = await storage.acquireSessionClaim?.(OTHER_ID, sessionFile(db, OTHER_ID));
-			await storage.writeText(file, transcript(ID, "owner"));
-			await storage.drain();
-			const unlock = await db.lockLeaseRow(ID);
-			try {
-				release?.();
+		it(
+			"lets a released row whose delete gave up expire while the store holds another session, so another store claims it",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: BEATING });
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				const kept = await storage.acquireSessionClaim?.(OTHER_ID, sessionFile(db, OTHER_ID));
+				await storage.writeText(file, transcript(ID, "owner"));
 				await storage.drain();
-				// The store stops waiting shortly after the database's 2 s bound; hold the lock until that delete surely gave up.
-				await Bun.sleep(1500);
-			} finally {
-				await unlock();
-			}
-			// The store goes on heartbeating the session it kept; the released row is left to expire.
-			await Bun.sleep(SHORT.expiryMs * 2);
-			const next = await db.open({ lease: SHORT });
-			const taken = await next.acquireSessionClaim?.(ID, file);
-			expect({
-				taken: typeof taken,
-				keptStillFresh: (await db.leases(OTHER_ID)).map(lease => lease.ageMs < SHORT.expiryMs),
-			}).toEqual({ taken: "function", keptStillFresh: [true] });
-			taken?.();
-			kept?.();
-		}, 30_000);
+				const unlock = await db.lockLeaseRow(ID);
+				try {
+					release?.();
+					await storage.drain();
+					// The store stops waiting shortly after the database's 2 s bound; hold the lock until that delete
+					// surely gave up.
+					await Bun.sleep(1500);
+				} finally {
+					await unlock();
+				}
+				// The store goes on heartbeating the session it kept; the released row is left to expire. The released
+				// row is aged past its expiry first and the kept one to just under it next: the claim comes after a
+				// heartbeat that renewed the kept row, so a heartbeat that renewed the released row too would have left it
+				// unexpired.
+				await db.ageLease(ID, PAST_EXPIRY);
+				await db.ageLease(OTHER_ID, JUST_UNDER);
+				await until(async () => ((await db.leases(OTHER_ID))[0]?.ageMs ?? JUST_UNDER) < JUST_UNDER, ROW_GUARD_MS, {
+					what: "the store's heartbeat to renew the row of the session it kept",
+				});
+				const next = await db.open({ lease: BEATING });
+				const taken = await next.acquireSessionClaim?.(ID, file);
+				expect(taken).toBeFunction();
+				taken?.();
+				kept?.();
+			},
+			ROW_GUARD_MS,
+		);
 
 		for (const stale of [false, true]) {
 			it(`refuses an acquire behind a holder stalled inside a write (its lease ${stale ? "stale" : "fresh"}) once the wait ends, never later and never as held`, async () => {
