@@ -296,13 +296,8 @@ function cutTarget(run: Run, view: View): { url: string; spans: Span[] | null } 
 
 /** Stands in the shaped text for the saved copy's URL until the copy is written; no tool output holds it. */
 const PENDING_COPY = "\u0000spotlight-copy\u0000";
-/**
- * What the savings gate counts {@link PENDING_COPY} as before the copy is written: the URL of the largest spill id
- * (16 digits, 9 O200k tokens; a spill id is the clock in microseconds, 16 digits until about the year 2255, where a
- * count from 0 cost 4). The gate counts the URL the sink gave before it keeps the text, so this decides only which
- * shapings are tried, never one the agent gets.
- */
-const COUNTED_COPY = spillUrl(Number.MAX_SAFE_INTEGER);
+// The gate checks the real URL again after the spill is saved.
+const COUNTED_COPY = spillUrl("0mjlwa3k2-q7z0x4m1p9b2c");
 
 /**
  * Lines of no file (notes of earlier shaping) can't be named by file lines, so a file-addressed cut keeps them, as

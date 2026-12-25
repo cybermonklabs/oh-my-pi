@@ -4,19 +4,19 @@
  * Creates a .tar.gz archive with session data, logs, system info, and optional profiling data.
  */
 
-import type { Dirent, Stats } from "node:fs";
+import type { BigIntStats, Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
 import {
 	APP_NAME,
+	artifactIdOfFileName,
 	getLogPath,
 	getLogsDir,
 	getReportsDir,
 	isEnoent,
 	localDay,
 	logger,
-	spillIdOfFileName,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
@@ -30,6 +30,7 @@ import {
 	retryRacedRead,
 	type SessionStorage,
 } from "../session/session-storage";
+import { isRecordedSpill, readSpillRecords, spillFileIdentity } from "../session/spill-record";
 import { listTranscriptTree } from "../session/session-transcript-tree";
 import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
@@ -470,7 +471,7 @@ const SPILL_LEFTOVER_SUFFIX = new RegExp(String.raw`(?:\.tmp-${SPILL_UUID}|\.\d+
 
 interface SpillFile {
 	path: string;
-	stat: Stats;
+	stat: BigIntStats;
 }
 
 interface SpillDir {
@@ -488,8 +489,8 @@ interface SpillDir {
  * with that name, in any case, is a spill root: a clone with that id, or a clone folder on a case-insensitive
  * volume, can share the folder with the session's `local://` root.
  * Only roots look for transcripts and descend into children.
- * Select regular legacy spills at roots and regular `<N>.log` spills in local directories,
- * including write leftovers for both. Never follow symlinked spill directories.
+ * The ownership record must identify the current file instance before a tagged spill is eligible.
+ * Keep recognizing both legacy numbered formats, including write leftovers for both.
  */
 async function* sessionSpillDirs(
 	directory: string,
@@ -527,6 +528,7 @@ async function* sessionSpillDirs(
 	}
 
 	let spills: SpillFile[] | undefined;
+	let recorded: Set<string> | undefined;
 	for (const entry of entries) {
 		if (isSpillRoot && entry.isDirectory()) {
 			const name = entry.name;
@@ -545,11 +547,22 @@ async function* sessionSpillDirs(
 			}
 		} else if (entry.isFile()) {
 			const name = entry.name.replace(SPILL_LEFTOVER_SUFFIX, "");
-			if ((isSpillRoot && LEGACY_SPILL_NAME.test(name)) || (isSpillLocal && spillIdOfFileName(name) !== undefined)) {
-				const file = path.join(directory, entry.name);
-				const stat = await fs.lstat(file).catch(() => undefined);
-				if (stat?.isFile() && stat.mtime < cutoff) (spills ??= []).push({ path: file, stat });
+			let taggedId: string | undefined;
+			if (isSpillLocal) {
+				const id = artifactIdOfFileName(name);
+				if (id === undefined) continue;
+				if (id.includes("-")) taggedId = id;
+			} else if (!isSpillRoot || !LEGACY_SPILL_NAME.test(name)) {
+				continue;
 			}
+			const file = path.join(directory, entry.name);
+			const stat = await fs.lstat(file, { bigint: true }).catch(() => undefined);
+			if (!stat?.isFile() || stat.mtime >= cutoff) continue;
+			if (taggedId) {
+				recorded ??= await readSpillRecords(directory);
+				if (!isRecordedSpill(recorded, taggedId, stat)) continue;
+			}
+			(spills ??= []).push({ path: file, stat });
 		}
 	}
 	if (spills) yield { directory, spills, pruneBoundary, expectedPath };
@@ -596,7 +609,7 @@ export async function getArtifactCacheStats(
 		for (const { spills } of spillDirs) {
 			for (const { stat } of spills) {
 				count++;
-				totalSize += stat.size;
+				totalSize += Number(stat.size);
 				if (!oldestDate || stat.mtime < oldestDate) oldestDate = stat.mtime;
 			}
 		}
@@ -623,12 +636,11 @@ export async function clearArtifactCache(sessionsDir: string, daysOld: number): 
 				try {
 					if (!(await fs.lstat(directory)).isDirectory() || (await fs.realpath(directory)) !== expectedPath)
 						continue;
-					const now = await fs.lstat(spill.path);
+					const now = await fs.lstat(spill.path, { bigint: true });
 					if (
 						!now.isFile() ||
-						now.dev !== spill.stat.dev ||
-						now.ino !== spill.stat.ino ||
-						now.mtimeMs !== spill.stat.mtimeMs ||
+						spillFileIdentity(now) !== spillFileIdentity(spill.stat) ||
+						now.mtimeNs !== spill.stat.mtimeNs ||
 						now.mtime >= cutoff
 					)
 						continue;

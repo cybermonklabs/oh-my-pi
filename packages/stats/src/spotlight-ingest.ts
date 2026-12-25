@@ -16,7 +16,11 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+	ARTIFACT_ID_PATTERN,
+	artifactUrlIds,
+	compareArtifactIds,
 	getSessionsDir,
+	isArtifactId,
 	isEnoent,
 	isRecord,
 	parseSpillUrl,
@@ -122,7 +126,7 @@ export interface SpotlightShapeRow {
 	 * Artifact ids the result names (its text's spill URLs, `local://N.log` or legacy `artifact://N`, plus
 	 * `original.url`); null before the result lands.
 	 */
-	artifacts: number[] | null;
+	artifacts: string[] | null;
 	/**
 	 * Spotlight's own usage, from the shape entry; null before it lands. `failureCauses` counts failed calls by cause
 	 * (`no_credential`, `timeout`, …); null when none failed or the entry predates it.
@@ -214,7 +218,7 @@ export interface SpotlightCallResultLink {
 	sessionFile: string;
 	toolCallId: string;
 	resultChars: number;
-	artifacts: number[];
+	artifacts: string[];
 }
 
 /** `spotlight_requests` row: a main-loop assistant message of an experiment session (side requests excluded). */
@@ -256,17 +260,13 @@ function finite(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-/** Legacy `artifact://N`, the spill URL before spills moved to the `local://` root. */
-const LEGACY_ARTIFACT_RE = /artifact:\/\/(\d+)/g;
-const LEGACY_ARTIFACT_URL_RE = /^artifact:\/\/(\d+)$/;
+const LEGACY_ARTIFACT_URL_RE = new RegExp(`^artifact://(${ARTIFACT_ID_PATTERN})$`, "i");
 
-/** Distinct spill ids a text names (`local://N.log`, or `artifact://N` in older transcripts), ascending. */
-export function artifactIds(text: string): number[] {
-	const spills = spillUrlIds(text);
-	if (!text.includes("artifact://")) return spills;
-	const ids = new Set<number>(spills);
-	for (const match of text.matchAll(LEGACY_ARTIFACT_RE)) ids.add(Number(match[1]));
-	return [...ids].sort((a, b) => a - b);
+/** Distinct spill ids named by either the current URL or the older `artifact://` URL. */
+export function artifactIds(text: string): string[] {
+	const legacy = artifactUrlIds(text).map(id => (/^\d+$/.test(id) ? String(Number(id)) : id));
+	const ids = new Set([...spillUrlIds(text).map(String), ...legacy]);
+	return [...ids].sort(compareArtifactIds);
 }
 
 const URL_SCHEME = /^[a-z][\w+.-]*:\/\//i;
@@ -647,7 +647,7 @@ export function shapeFromDetails(
 		holdout,
 		gated,
 		original,
-		artifacts: [...artifacts].sort((a, b) => a - b),
+		artifacts: [...artifacts].sort(compareArtifactIds),
 		spotlight: null,
 		shapeMs: null,
 	};
@@ -691,8 +691,8 @@ async function readArtifactLines(
 		}
 		return null;
 	}
-	const id = LEGACY_ARTIFACT_URL_RE.exec(url)?.[1];
-	if (id === undefined) return null;
+	const id = LEGACY_ARTIFACT_URL_RE.exec(url)?.[1]?.toLowerCase();
+	if (id === undefined || !isArtifactId(id)) return null;
 	for (const dir of artifactDirs(sessionFile)) {
 		let listing = listings.get(dir);
 		if (!listing) {

@@ -1755,7 +1755,7 @@ export class SessionMaintenance {
 			}
 			if (reservedArtifact.path && reservedArtifact.id) {
 				try {
-					await writeArtifact(reservedArtifact.path, this.#shakeArtifactText(regions));
+					await writeArtifact(reservedArtifact.path, this.#shakeArtifactText(regions), reservedArtifact.id);
 					reservationFilled = true;
 				} catch {
 					if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");

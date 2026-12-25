@@ -38,11 +38,12 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { formatOutputNotice, type OutputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { spillUrl, TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import "../src/ui/styles/messages";
 import { printRows } from "../src/ui/print-rows";
 import { AsyncResult } from "../src/ui/transcript/messages/async-cards";
+import { onlySpillId } from "./helpers/spill";
 
 const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 
@@ -510,8 +511,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			expect(manager.isJobResultConsumed(failedId)).toBe(true);
 			expect(manager.isJobResultConsumed(completeId)).toBe(true);
 			expect(manager.getJob(failedId)?.status).toBe("completed");
-			const artifactUrl = text.match(/local:\/\/\d+\.log/)?.[0];
-			if (!artifactUrl) throw new Error("Expected complete job recovery artifact");
+			const artifactUrl = spillUrl(onlySpillId(text));
 			const readTool = new ReadTool(
 				toolSession(temp, settings, {
 					localProtocolOptions: {

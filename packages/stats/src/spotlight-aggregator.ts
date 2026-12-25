@@ -241,7 +241,7 @@ export interface Call {
 	callsInTurn: number;
 	/** Tokens the result added to the context: the trace's `outTokens`, else result characters / 4. */
 	tokens: number;
-	artifacts: Set<number>;
+	artifacts: Set<string>;
 	result: Result | null;
 	recovery: Recovery | null;
 	/** Recoveries this call's result was the source of. */
@@ -287,11 +287,13 @@ export interface SessionAnalysis {
 	edits: EditLog;
 }
 
-function parseIds(json: string | null): number[] {
+/** Stored artifact ids: rows an older build wrote hold numbers, newer rows hold the ids as text. */
+function parseIds(json: string | null): string[] {
 	if (!json) return [];
 	try {
 		const value: unknown = JSON.parse(json);
-		return Array.isArray(value) ? value.filter((id): id is number => typeof id === "number") : [];
+		if (!Array.isArray(value)) return [];
+		return value.flatMap(id => (typeof id === "number" ? [String(id)] : typeof id === "string" ? [id] : []));
 	} catch {
 		return [];
 	}

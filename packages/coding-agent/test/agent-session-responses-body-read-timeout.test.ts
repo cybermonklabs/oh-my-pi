@@ -16,12 +16,12 @@ import {
 	type SessionStorage,
 	type SessionStorageWriter,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { withTimeout } from "@oh-my-pi/pi-utils";
+import { ARTIFACT_ID_PATTERN, withTimeout } from "@oh-my-pi/pi-utils";
 import { assistantMessage, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
 const NATIVE_REPLAY_BULK = "NATIVE_REPLAY_BULK_SENTINEL ".repeat(1000);
 const BODY_READ_TIMEOUT = "Timed out reading request body. Try again, or use a smaller request size.";
-const ARTIFACT_REF = /local:\/\/(\d+)\.log/;
+const ARTIFACT_REF = new RegExp(`local://(${ARTIFACT_ID_PATTERN})\\.log`);
 // Each harness points a copy at its local server; a plain-http base URL derives the same model either way.
 const MODEL = buildModel({
 	api: "openai-responses",

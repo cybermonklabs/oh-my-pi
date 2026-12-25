@@ -39,6 +39,14 @@ import {
 } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
+import {
+	copyRecordedSpill,
+	isRecordedSpill,
+	isSessionSpillRoot,
+	readSpillRecords,
+	recordSpill,
+	SPILL_RECORD,
+} from "./spill-record";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
@@ -64,8 +72,8 @@ export function sessionStagingPath(target: string): string {
 }
 
 /** The spill id a file `prefix + name` of a session directory carries (`local/<id>.log`), if any. */
-function artifactIdOf(name: string, prefix: string): string | undefined {
-	if (prefix !== "local/") return undefined;
+function artifactIdOf(name: string, isSpillDirectory: boolean): string | undefined {
+	if (!isSpillDirectory) return undefined;
 	const id = spillIdOfFileName(name);
 	return id === undefined ? undefined : String(id);
 }
@@ -77,16 +85,23 @@ function artifactIdOf(name: string, prefix: string): string | undefined {
  * unavailable an exclusive copy keeps the same guarantee. A directory rename
  * only ever replaces an empty directory, which is harmless.
  */
-async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: boolean): Promise<void> {
+async function moveEntryWithoutReplacing(
+	from: string,
+	to: string,
+	isDirectory: boolean,
+	spill?: { id: string; stat: fs.BigIntStats },
+): Promise<void> {
 	if (isDirectory) {
 		await fs.promises.rename(from, to);
 		return;
 	}
 	try {
 		await fs.promises.link(from, to);
+		if (spill) await recordSpill(path.dirname(to), spill.id, spill.stat);
 	} catch (err) {
 		if (isEexist(err)) throw err;
-		await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
+		if (spill) await copyRecordedSpill(from, to, spill.id, spill.stat);
+		else await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
 	}
 	try {
 		await fs.promises.unlink(from);
@@ -99,13 +114,13 @@ async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: 
 /** What `destination` currently holds: entries by name, and the spill ids (`local/<id>.log`) already in use. */
 async function destinationOccupancy(
 	destination: string,
-	prefix: string,
+	isSpillDirectory: boolean,
 ): Promise<{ occupants: Map<string, fs.Dirent>; takenIds: Set<string> }> {
 	const present = await fs.promises.readdir(destination, { withFileTypes: true });
 	const occupants = new Map(present.map(entry => [entry.name, entry]));
 	const takenIds = new Set<string>();
 	for (const entry of present) {
-		const id = artifactIdOf(entry.name, prefix);
+		const id = artifactIdOf(entry.name, isSpillDirectory);
 		if (id !== undefined) takenIds.add(id);
 	}
 	return { occupants, takenIds };
@@ -125,21 +140,27 @@ async function mergeDirectoryInto(
 	destination: string,
 	stranded: string[] = [],
 	prefix = "",
+	sourceRoot = source,
+	destinationRoot = destination,
 ): Promise<string[]> {
-	let { occupants, takenIds } = await destinationOccupancy(destination, prefix);
+	const isSpillDirectory =
+		(await isSessionSpillRoot(sourceRoot, source)) || (await isSessionSpillRoot(destinationRoot, destination));
+	let { occupants, takenIds } = await destinationOccupancy(destination, isSpillDirectory);
 	const strandedBefore = stranded.length;
+	const owners = isSpillDirectory ? await readSpillRecords(source) : undefined;
 	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
+		if (isSpillDirectory && entry.name === SPILL_RECORD && entry.isFile()) continue;
 		const from = path.join(source, entry.name);
 		const to = path.join(destination, entry.name);
 		const label = prefix + entry.name;
-		const id = artifactIdOf(entry.name, prefix);
+		const id = artifactIdOf(entry.name, isSpillDirectory);
 		try {
 			// A writer can publish another `<id>.*` file while earlier entries move,
 			// and a different file name slips past link(2)'s EEXIST; list again right
 			// before an id-bearing move so the check is one syscall old, not the
 			// whole merge. Inside the boundary: a failed listing strands this entry
 			// like a failed move would, instead of aborting a merge already under way.
-			if (id !== undefined) ({ occupants, takenIds } = await destinationOccupancy(destination, prefix));
+			if (id !== undefined) ({ occupants, takenIds } = await destinationOccupancy(destination, isSpillDirectory));
 			const occupant = occupants.get(entry.name);
 			if (occupant === undefined && (id === undefined || !takenIds.has(id))) {
 				if (entry.isDirectory()) {
@@ -148,13 +169,16 @@ async function mergeDirectoryInto(
 					} catch (err) {
 						if (!isFsError(err) || err.code !== "EXDEV") throw err;
 						await fs.promises.mkdir(to);
-						await mergeDirectoryInto(from, to, stranded, `${label}/`);
+						await mergeDirectoryInto(from, to, stranded, `${label}/`, sourceRoot, destinationRoot);
 					}
 				} else {
-					await moveEntryWithoutReplacing(from, to, false);
+					const stat =
+						entry.isFile() && id && owners ? await fs.promises.lstat(from, { bigint: true }) : undefined;
+					const spill = id && owners && stat && isRecordedSpill(owners, id, stat) ? { id, stat } : undefined;
+					await moveEntryWithoutReplacing(from, to, false, spill);
 				}
 			} else if (occupant?.isDirectory() && entry.isDirectory()) {
-				await mergeDirectoryInto(from, to, stranded, `${label}/`);
+				await mergeDirectoryInto(from, to, stranded, `${label}/`, sourceRoot, destinationRoot);
 			} else {
 				stranded.push(`${label} (${occupant === undefined ? "id" : "name"} taken)`);
 			}
@@ -164,6 +188,12 @@ async function mergeDirectoryInto(
 		}
 	}
 	try {
+		if (isSpillDirectory) {
+			const remaining = await fs.promises.readdir(source, { withFileTypes: true });
+			if (remaining.length === 1 && remaining[0]?.name === SPILL_RECORD && remaining[0].isFile()) {
+				await fs.promises.unlink(path.join(source, SPILL_RECORD));
+			}
+		}
 		await fs.promises.rmdir(source);
 	} catch (err) {
 		// Still occupied by a collision recorded above, by an entry a writer landed

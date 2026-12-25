@@ -250,7 +250,7 @@ export class RemoteArtifactManager
 
 	async save(content: string): Promise<string> {
 		const { id, path } = await this.allocatePath();
-		await writeArtifact(path, content);
+		await writeArtifact(path, content, id);
 		return id;
 	}
 }

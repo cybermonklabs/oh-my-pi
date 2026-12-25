@@ -10,6 +10,8 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { clearArtifactCache, getArtifactCacheStats } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { copySessionArtifacts } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
@@ -54,6 +56,123 @@ async function exists(file: string): Promise<boolean> {
 		return false;
 	}
 }
+
+test("counts and clears recorded spills without claiming a similarly named local file or a file the copy skipped", async () => {
+	tempDir = TempDir.createSync("@omp-artifact-clear-record-");
+	const sessionsDir = tempDir.join("sessions");
+	const source = path.join(sessionsDir, "--project--", "source");
+	const destination = path.join(sessionsDir, "--project--", "destination");
+	const storage = new FileSessionStorage();
+	setDefaultSessionStorage(storage);
+	const manager = new ArtifactManager(path.join(source, "local"), source);
+	const copied = await manager.save("copied spill");
+	const collision = await manager.save("spill that stays at the source");
+	const unrecorded = "0mjlwa3k2-q7z0x4m1p9b2c";
+	const sourceNotes = path.join(source, "local", `${unrecorded}.log`);
+	const destinationNotes = path.join(destination, "local", `${collision}.log`);
+	await Bun.write(sourceNotes, "source notes");
+	await Bun.write(destinationNotes, "destination notes");
+
+	await copySessionArtifacts(`${source}.jsonl`, `${destination}.jsonl`, storage);
+	const copiedFile = path.join(destination, "local", `${copied}.log`);
+	expect(await Bun.file(copiedFile).text()).toBe("copied spill");
+	expect(await Bun.file(destinationNotes).text()).toBe("destination notes");
+	await age(sessionsDir, 40);
+
+	expect((await getArtifactCacheStats(sessionsDir, 30)).count).toBe(3);
+	expect(await clearArtifactCache(sessionsDir, 30)).toEqual({ removed: 3 });
+	expect(await exists(copiedFile)).toBe(false);
+	expect(await Bun.file(sourceNotes).text()).toBe("source notes");
+	expect(await Bun.file(destinationNotes).text()).toBe("destination notes");
+});
+
+test("copies recorded spills without hard links and clears only the file the copy placed", async () => {
+	using dir = TempDir.createSync("@omp-artifact-copy-no-links-");
+	const sessionsDir = dir.join("sessions");
+	const source = path.join(sessionsDir, "--project--", "source");
+	const destination = path.join(sessionsDir, "--project--", "destination");
+	const storage = new FileSessionStorage();
+	setDefaultSessionStorage(storage);
+	const manager = new ArtifactManager(path.join(source, "local"), source);
+	const copied = await manager.save("copied spill");
+	const collision = await manager.save("source spill");
+	const copiedFile = path.join(destination, "local", `${copied}.log`);
+	const occupiedFile = path.join(destination, "local", `${collision}.log`);
+	await Bun.write(occupiedFile, "destination notes");
+	await Bun.write(path.join(source, "notes.md"), "sibling file");
+
+	const link = vi
+		.spyOn(fs, "link")
+		.mockRejectedValue(Object.assign(new Error("Operation not permitted"), { code: "EPERM" }));
+	try {
+		await copySessionArtifacts(`${source}.jsonl`, `${destination}.jsonl`, storage);
+	} finally {
+		link.mockRestore();
+	}
+
+	expect(await Bun.file(copiedFile).text()).toBe("copied spill");
+	expect(await Bun.file(path.join(destination, "notes.md")).text()).toBe("sibling file");
+	await age(destination, 40);
+	expect(await clearArtifactCache(sessionsDir, 30)).toEqual({ removed: 1 });
+	expect(await exists(copiedFile)).toBe(false);
+	expect(await Bun.file(occupiedFile).text()).toBe("destination notes");
+});
+
+test("keeps an old ordinary file that took a swept spill's name and won a copy collision", async () => {
+	tempDir = TempDir.createSync("@omp-artifact-stale-record-");
+	const sessionsDir = tempDir.join("sessions");
+	const destination = path.join(sessionsDir, "--project--", "destination");
+	const source = path.join(sessionsDir, "--project--", "source");
+	const storage = new FileSessionStorage();
+	setDefaultSessionStorage(storage);
+	const destManager = new ArtifactManager(path.join(destination, "local"), destination);
+	const id = await destManager.save("old spill");
+	const destFile = (await destManager.getPath(id))!;
+	await age(destFile, 40);
+	expect(await clearArtifactCache(sessionsDir, 30)).toEqual({ removed: 1 });
+	await Bun.write(`${destFile}.new`, "ordinary file");
+	await fs.rename(`${destFile}.new`, destFile);
+	const sourceManager = new ArtifactManager(path.join(source, "local"), source, undefined, () => id);
+	await sourceManager.save("source spill");
+	await copySessionArtifacts(`${source}.jsonl`, `${destination}.jsonl`, storage);
+	expect(await Bun.file(destFile).text()).toBe("ordinary file");
+	await age(sessionsDir, 40);
+	expect(await clearArtifactCache(sessionsDir, 30)).toEqual({ removed: 1 });
+	expect(await Bun.file(destFile).text()).toBe("ordinary file");
+});
+
+test.each(["partial", "complete"] as const)(
+	"keeps a spill appended after a %s record with no newline eligible for clearing",
+	async last => {
+		tempDir = TempDir.createSync("@omp-artifact-torn-record-");
+		const sessionsDir = tempDir.join("sessions");
+		const session = path.join(sessionsDir, "--project--", "session");
+		const local = path.join(session, "local");
+		const manager = new ArtifactManager(local, session);
+		setDefaultSessionStorage(new FileSessionStorage());
+		const record = path.join(local, ".spills");
+		if (last === "partial") {
+			await Bun.write(record, "0mjlwa3k2-q7z0x4m1p9b2");
+		} else {
+			await manager.save("first spill");
+			await Bun.write(record, (await Bun.file(record).text()).trimEnd());
+		}
+		const id = await manager.save("next spill");
+		await age(sessionsDir, 40);
+		expect(await clearArtifactCache(sessionsDir, 30)).toEqual({ removed: last === "partial" ? 1 : 2 });
+		expect(await manager.getPath(id)).toBeNull();
+	},
+);
+
+test("copies ordinary .spills notes inside a nested folder named local", async () => {
+	using dir = TempDir.createSync("@omp-artifact-copy-nested-local-");
+	const source = dir.join("source");
+	const destination = dir.join("destination");
+	const notes = path.join("local", "research", "local", ".spills");
+	await Bun.write(path.join(source, notes), "ordinary notes");
+	await copySessionArtifacts(`${source}.jsonl`, `${destination}.jsonl`, new FileSessionStorage());
+	expect(await Bun.file(path.join(destination, notes)).text()).toBe("ordinary notes");
+});
 
 for (const kind of ["file", "sql"] as const) {
 	describe(`clear artifact cache on ${kind} storage`, () => {

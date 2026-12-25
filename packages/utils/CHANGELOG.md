@@ -4,6 +4,7 @@
 
 ### Added
 
+- Spill URL helpers read tagged IDs as well as numbered IDs from older sessions.
 - Added `TOOL_NICE` and `setToolNice(pid?)` to `@oh-my-pi/pi-utils/oom-score`, and the Linux tool processes that `ptree.spawnToolProcess` and `exec`'s `toolOomScore` start now run at nice 10
 - Added `startBackgroundSqliteSteps`, which runs background work on a SQLite store in steps that never wait on another connection's lock: a read with no write lock decides whether work remains, each step takes the write lock without waiting and tries again a second later while another connection holds a lock, and a failure other than a busy store is logged once and stops the work. Known limit: the steps run on the event loop, and their commits can stall it, mostly in WAL checkpoints, about 3 s at worst on a heavily loaded host
 - Added `getPrivateTempDir(prefix, uid)` for an account-specific directory under the OS temp directory.

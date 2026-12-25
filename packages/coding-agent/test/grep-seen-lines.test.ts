@@ -18,7 +18,7 @@ import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { RACY_STAMP_WINDOW_MS } from "@oh-my-pi/pi-coding-agent/tools/racy-stamp";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { ARTIFACT_ID_PATTERN, removeWithRetries, spillUrlIds } from "@oh-my-pi/pi-utils";
 import { applyEditWithTag, createSession, extractHeader, textOutput } from "./helpers/hashline-snapshot";
 
 describe("read tool column truncation vs hashline snapshot", () => {
@@ -509,8 +509,8 @@ describe("read tool column truncation vs hashline snapshot", () => {
 				context,
 			);
 			const artifacts = new Map<string, string | null>();
-			for (const match of textOutput(result).matchAll(/local:\/\/(\d+)\.log/g)) {
-				const id = match[1]!;
+			for (const spillId of spillUrlIds(textOutput(result))) {
+				const id = String(spillId);
 				const artifactPath = await manager.getArtifactPath(id);
 				artifacts.set(id, artifactPath ? await fs.readFile(artifactPath, "utf8") : null);
 			}
@@ -540,7 +540,7 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		const { result, artifactText } = await astGrepInSession(session, { pat: "foo($A)", path: filePath });
 
 		const text = textOutput(result);
-		const artifact = /Read local:\/\/(\d+)\.log for full output/.exec(text);
+		const artifact = new RegExp(`Read local://(${ARTIFACT_ID_PATTERN})\\.log for full output`).exec(text);
 		expect(artifact).not.toBeNull();
 		expect(text).not.toContain("to continue");
 		expect(text).not.toContain('foo("45');

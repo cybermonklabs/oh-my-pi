@@ -1,4 +1,5 @@
 export { once, untilAborted } from "./abortable";
+export * from "./artifact-id";
 export * from "./async";
 export * from "./binary";
 export * from "./bounded-json";

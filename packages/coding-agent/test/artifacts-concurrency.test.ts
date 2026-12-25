@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { ArtifactManager, spillIdSource } from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { spillFileName, TempDir } from "@oh-my-pi/pi-utils";
 
 async function read(manager: ArtifactManager, id: string): Promise<string> {
@@ -22,23 +22,16 @@ it.each([[false], [true]])("first-use races keep spill IDs and content distinct 
 
 it("does not clobber a model-written spill name created after the last spill", async () => {
 	using dir = TempDir.createSync("@omp-artifacts-");
-	// A stopped clock: the store's next id is exactly one past its last.
-	const manager = new ArtifactManager(
-		dir.path(),
-		null,
-		undefined,
-		spillIdSource(
-			() => 1_000,
-			() => 0,
-		),
-	);
-	const first = await manager.save("first");
-	const occupied = String(Number(first) + 1);
+	const occupied = "0mjlwa3k2-q7z0x4m1p9b2c";
+	const next = "0mjlwa3k2-q7z0x4m1p9b2d";
+	const draws = ["0mjlwa3k2-q7z0x4m1p9b2b", occupied, next];
+	const manager = new ArtifactManager(dir.path(), null, undefined, () => draws.shift()!);
+	await manager.save("first");
 	const modelFile = dir.join(spillFileName(occupied));
 	await Bun.write(modelFile, "model notes");
 
 	const second = await manager.save("second");
-	expect(second).toBe(String(Number(first) + 2));
+	expect(second).toBe(next);
 	expect(await Bun.file(modelFile).text()).toBe("model notes");
 	expect(await read(manager, second)).toBe("second");
 });

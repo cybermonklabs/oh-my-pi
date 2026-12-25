@@ -452,14 +452,34 @@ describe("SessionManager.moveTo", () => {
 		expect(fs.existsSync(away)).toBe(false);
 		expect(await session.getArtifactPath(firstId)).toBe(spillPath(home, firstId));
 		expect(await session.getArtifactPath(secondId)).toBe(spillPath(home, secondId));
+		const record = await fsp.readFile(path.join(home, "local", ".spills"), "utf8");
+		expect(
+			new Set(
+				record
+					.trim()
+					.split("\n")
+					.filter(Boolean)
+					.map(line => line.split("\t", 1)[0]),
+			),
+		).toEqual(new Set([firstId, secondId]));
 		expect(await fsp.readFile(path.join(home, "local", "notes.md"), "utf8")).toBe("model notes");
 		expect((await fsp.readdir(path.join(home, "Sub"))).sort()).toEqual(["away.md", "home.md"]);
 		expect(await fsp.readFile(path.join(home, "SubagentA.md"), "utf8")).toBe("stale summary");
 	});
 
+	it("keeps ordinary .spills notes when merging a nested folder named local", async () => {
+		const { session, homeArtifactsDir: home, awayArtifactsDir: away } = await sessionAwayFromHome();
+		const nested = path.join("local", "research", "local");
+		await Bun.write(path.join(away, nested, ".spills"), "ordinary notes");
+		await Bun.write(path.join(home, nested, "home.md"), "already at home");
+
+		await session.moveTo(cwdA);
+
+		expect(await Bun.file(path.join(home, nested, ".spills")).text()).toBe("ordinary notes");
+		expect(await Bun.file(path.join(home, nested, "home.md")).text()).toBe("already at home");
+	});
+
 	it("keeps both copies when a merged spill name collides", async () => {
-		// Spill ids are seeded per directory, so both sides can hold `local/<id>.log`: the
-		// colliding source entry stays put, neither overwriting nor duplicating. Same for nested names.
 		const { session, homeArtifactsDir: home, awayArtifactsDir: away, id } = await sessionAwayFromHome();
 		await Bun.write(spillPath(home, id), "written by a stale writer");
 		await Bun.write(path.join(away, "unique.md"), "moves fine");
@@ -470,6 +490,7 @@ describe("SessionManager.moveTo", () => {
 
 		expect(await session.getArtifactPath(id)).toBe(spillPath(home, id));
 		expect(await fsp.readFile(spillPath(home, id), "utf8")).toBe("written by a stale writer");
+		expect(await Bun.file(path.join(home, "local", ".spills")).exists()).toBe(false);
 		expect((await fsp.readdir(home)).sort()).toEqual(["Sub", "local", "unique.md"]);
 		expect(await fsp.readFile(path.join(home, "Sub", "same.md"), "utf8")).toBe("home copy");
 		expect((await fsp.readdir(away)).sort()).toEqual(["Sub", "local"]);
@@ -564,7 +585,28 @@ describe("SessionManager.moveTo", () => {
 		expect(artifactsOf(session)).toBe(home);
 		expect((await fsp.readdir(home)).sort()).toEqual(["local", "unique.md"]);
 		expect(await fsp.readdir(homeLocal)).toEqual(["stale.md"]);
-		expect(await fsp.readdir(path.join(away, "local"))).toEqual([spillFileName(id)]);
+		expect((await fsp.readdir(path.join(away, "local"))).sort()).toEqual([".spills", spillFileName(id)]);
+	});
+
+	it("moves a recorded spill when hard links are unavailable", async () => {
+		const { session, homeArtifactsDir: home, awayArtifactsDir: away, id } = await sessionAwayFromHome();
+		const homeLocal = path.join(home, "local");
+		await Bun.write(path.join(homeLocal, "notes.md"), "already here");
+		const denied = fsError("EPERM", "EPERM: operation not permitted");
+		const links = [
+			spyOn(fs.promises, "link").mockRejectedValue(denied),
+			spyOn(fsp, "link").mockRejectedValue(denied),
+		];
+
+		await withSpies(links, () => session.moveTo(cwdA));
+
+		const destination = spillPath(home, id);
+		expect(await session.getArtifactPath(id)).toBe(destination);
+		expect(await Bun.file(destination).text()).toBe("written while away");
+		expect(await Bun.file(spillPath(away, id)).exists()).toBe(false);
+		const { dev, ino, birthtimeNs } = await fsp.stat(destination, { bigint: true });
+		const record = await Bun.file(path.join(homeLocal, ".spills")).text();
+		expect(record.split("\n")).toContain(`${id}\t${dev}:${ino}:${birthtimeNs}`);
 	});
 
 	it("keeps the no-replace guarantee when hard links are unavailable", async () => {

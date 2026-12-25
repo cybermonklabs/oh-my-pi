@@ -571,6 +571,34 @@ describe("spotlight shaping", () => {
 		expect(out.stats.reasks).toBeUndefined();
 	});
 
+	it("drops a cut whose saved copy's URL costs more tokens than the cut saves, measured on the URL itself", async () => {
+		const lines = Array.from({ length: 150 }, (_, i) => `row ${String(i).padStart(4, "0")} value=${"x".repeat(40)}`);
+		const input = bash("./dump.sh", lines.join("\n"));
+		// A URL of its own costing more than the whole output: whatever the cut saves, naming this copy costs more.
+		const costly = `local://${Array.from({ length: 4_000 }, (_, i) => i.toString(36)).join("-")}.log`;
+		expect(countTokens(costly)).toBeGreaterThan(countTokens(input.text));
+
+		const kept = await shapeResult(input, context(), scorer(null), newShapeState(), sink());
+		expect(kept.steps).toContain("window");
+		expect(kept.inTokens - kept.outTokens).toBeGreaterThanOrEqual(MIN_SAVED_TOKENS);
+
+		const store = sink();
+		const out = await shapeResult(input, context(), scorer(null), newShapeState(), {
+			async save(text: string, label: ShapedTool) {
+				await store.save(text, label);
+				return costly;
+			},
+		});
+
+		expect(out.text).toBe(input.text);
+		expect(out.steps).toEqual(["none"]);
+		expect(out.stats.reverted).toBe(1);
+		expect(out.outTokens).toBe(out.inTokens);
+		// The copy of a dropped cut stays in the spill cache; nothing in the text the agent gets names it.
+		expect(store.saved.size).toBe(1);
+		expect(out.text).not.toContain("local://");
+	});
+
 	it("drops a reshape that saves fewer than MIN_SAVED_TOKENS: a short run of lines seen before stays whole", async () => {
 		const state = newShapeState();
 		const first = migrations(5);

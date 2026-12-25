@@ -340,6 +340,7 @@ import {
 	restoreTranscripts,
 	type TranscriptPlacement,
 } from "./session-transcript-tree";
+import { isSessionSpillRoot, spillCopyFilter } from "./spill-record";
 import {
 	additionalWorkspaceDirectories,
 	normalizeSessionWorkspace,
@@ -579,6 +580,7 @@ async function copyArtifactsInto(
 				recursive: true,
 				force: false,
 				errorOnExist: false,
+				filter: spillCopyFilter(directory => isSessionSpillRoot(sourceArtifactsDir, directory)),
 			});
 		}
 	} catch (error) {

@@ -539,14 +539,23 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 	it("allocates artifact ids on main so two workers never collide", async () => {
 		const sessionDir = path.join(tmp, "session");
 		const artifacts = new ArtifactManager(path.join(sessionDir, "local"), sessionDir);
+		const allocate = vi.spyOn(artifacts, "allocatePath");
 		const [first, second] = await Promise.all([startWorker(), startWorker()]);
 		const [a, b] = await Promise.all([first("allocate", artifacts, 40), second("allocate", artifacts, 40)]);
 		if (!Array.isArray(a) || !Array.isArray(b)) throw new Error("allocate returned no ids");
-		const all = new Set<unknown>([...a, ...b]);
+		const ids: unknown[] = [...a, ...b];
+		expect(ids).toHaveLength(80);
+		const all = new Set(ids.filter(id => typeof id === "string"));
 		expect(all.size).toBe(80);
-		// One id source on main: its next id follows every id the workers got.
+		expect(allocate).toHaveBeenCalledTimes(80);
 		const next = (await artifacts.allocatePath()).id;
-		expect(Number(next)).toBeGreaterThan(Math.max(...[...all].map(Number)));
+		expect(all.has(next)).toBe(false);
+		const record = await Bun.file(path.join(artifacts.dir, ".spills")).text();
+		const recordedIds = record
+			.split("\n")
+			.filter(Boolean)
+			.map(line => line.split("\t", 1)[0]);
+		expect(new Set(recordedIds)).toEqual(new Set([...all, next]));
 
 		const saved = await first("save", artifacts, "worker content");
 		expect(saved).toMatchObject({ dir: artifacts.dir, sessionDir });

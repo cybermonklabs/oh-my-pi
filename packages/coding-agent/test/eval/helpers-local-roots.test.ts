@@ -65,4 +65,14 @@ describe("eval js helpers internal-url resolution", () => {
 		const session = { cwd: tmp.path(), getArtifactsDir: () => tmp.path() } as unknown as ToolSession;
 		expect(await helpersIn(tmp.path(), resolveEvalUrlRoots(session)).read("local://12.log")).toBe("spill text");
 	});
+
+	it("reads tagged spills through the same local root as numbered spills", async () => {
+		using tmp = TempDir.createSync("@eval-helpers-new-artifact-id-");
+		const root = path.join(tmp.path(), "local");
+		const tagged = "0mjlwa3k2-q7z0x4m1p9b2c.log";
+		await Bun.write(path.join(root, tagged), "new spill text");
+		const helpers = helpersIn(tmp.path(), { local: root });
+		expect(helpers.hasRoot(`local://${tagged}`)).toBe(true);
+		expect(await helpers.read(`local://${tagged}`)).toBe("new spill text");
+	});
 });

@@ -6639,7 +6639,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			const { path: artifactPath, id: artifactId } = await this.sessionManager.allocateArtifactPath();
 			if (artifactPath && artifactId) {
-				await writeArtifact(artifactPath, result);
+				await writeArtifact(artifactPath, result, artifactId);
 				return `${preview}\nFull output: ${spillUrl(artifactId)}`;
 			}
 		} catch (error) {
