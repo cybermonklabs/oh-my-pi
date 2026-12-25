@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `/clear` and `/new` no longer start a run from the old conversation while clearing it. A prompt sent meanwhile is reported as dropped; a `!` or `$` command waits for the reset boundary to commit and can be cancelled before it starts. Earlier commands keep their output in the old conversation. Records received after the reset point are saved in the successor conversation, and displayable records and live command output remain visible after the screen is replaced. `/clear` stays cleared even with full-history display enabled; a later full-history reload still recovers earlier history. A failed `/new` no longer carries queued messages or the old plan's approval into its successor ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@sjawhar](https://github.com/sjawhar)).
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
 - Images published through `images.urls.backends` destinations that store files by name (shared folder, S3, R2, FTP, cloud drives) no longer overwrite each other, so the model no longer gets a newer image in place of an older one ([#24326](https://github.com/can1357/oh-my-pi/issues/24326))
