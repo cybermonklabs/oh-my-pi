@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `writeModelCacheAsync()` resolves to a `ModelCacheWriteResult` (`{ outcome, payload? }`) instead of a bare `ModelCacheWriteOutcome`. A `written`, `refreshed` or `skipped` result may include `payload` when every supplied model became a row: the provider's stored row (`ModelCachePayload`: content identity, the row's own authoritative flag, `updatedAt`) as that write left it, or found it unchanged, when it landed; a later write can replace that row before the caller reads the result. `resolveProviderModels()` results may include `payload`, the provenance of their models: the model-cache row they came from
+
 ### Added
 
 - `productIdentityKey` (`@oh-my-pi/pi-catalog/identity`) gives one key to a model across its providers, spellings and routes, and separate keys to products that share a class, family and revision; `productIdentityKeys` gives a row the keys of both the id its provider is sent and its own catalog id ([#19682](https://github.com/can1357/oh-my-pi/pull/19682) by [@sjawhar](https://github.com/sjawhar))
