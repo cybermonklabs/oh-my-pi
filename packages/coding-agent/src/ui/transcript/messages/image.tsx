@@ -179,7 +179,7 @@ export function ImageNode(props: {
 	const openPath = () => (props.path === undefined ? file : read(props.path));
 	if (!blob) {
 		const name = props.alt ?? props.title ?? "Image";
-		const path = openPath();
+		const path = openPath() ?? file;
 		return path ? <attachment key={props.nodeKey} path={path} name={name} /> : <text text={name} />;
 	}
 	return (

@@ -9,9 +9,11 @@ import {
 	resolveBlobRefsInEntriesSync,
 	resolveSessionRequestImages,
 } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { __saveDirsForTests, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { readPeek } from "../src/ui/transcript/messages/read-gallery";
+import { UserMessage as UserMessageView } from "../src/ui/transcript/messages/user-message";
 
 const MiB = 1024 * 1024;
 type FileTier = SessionBlobTier & { readToFile?: (hash: string, destination: string) => Promise<number> };
@@ -41,6 +43,11 @@ function imageEntry(image: ImageContent): SessionMessageEntry & { message: UserM
 		timestamp: new Date(0).toISOString(),
 		message: { role: "user", content: [image], timestamp: 0 },
 	};
+}
+
+function* descendants(node: UiNode): Iterable<UiNode> {
+	yield node;
+	for (const child of node.children()) yield* descendants(child);
 }
 
 it("reopens a kept 600 MiB image within 160 MiB of idle RSS", async () => {
@@ -79,11 +86,23 @@ it("reopens a kept 600 MiB image within 160 MiB of idle RSS", async () => {
 	}
 	const store = new BlobStore(getBlobsDir(), tier);
 	let previewKind: string | undefined;
+	let userAttachments: unknown[] = [];
 	// Sample actual memory while disk I/O is in flight, without delaying the restore.
 	const timer = setInterval(sample, 5);
 	try {
 		await resolveBlobRefsInEntries([entry], store);
-		if (image.data === ref) previewKind = readPeek({ content: [image] })?.c?.[0]?.k;
+		if (image.data === ref) {
+			previewKind = readPeek({ content: [image] })?.c?.[0]?.k;
+			userAttachments = createRoot(dispose => {
+				try {
+					const node = UserMessageView({ model: { richText: ["see screenshot"], images: [image] } });
+					if (!isUiNode(node)) throw new Error("expected a user message node");
+					return [...descendants(node)].filter(node => node.kind === "attachment").map(node => node.props());
+				} finally {
+					dispose();
+				}
+			});
+		}
 		sample();
 	} finally {
 		clearInterval(timer);
@@ -98,6 +117,7 @@ it("reopens a kept 600 MiB image within 160 MiB of idle RSS", async () => {
 	expect(peak - idle).toBeLessThan(160 * MiB);
 	expect(image.data).toBe(ref);
 	expect(previewKind).toBe("attachment");
+	expect(userAttachments).toEqual([expect.objectContaining({ path: `${store.blobPath(hash)}.png`, name: "#1" })]);
 	expect(getBlob(hash)).toBeUndefined();
 }, 30_000);
 
