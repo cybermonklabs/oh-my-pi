@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { findMostRecentSession, resolveResumableSession } from "../session/session-listing";
+import { findMostRecentSession, newestCopyOfFile, resolveResumableSession } from "../session/session-listing";
 import { SessionManager } from "../session/session-manager";
 import { defaultSessionStorage } from "../session/session-storage";
 import { installConfiguredSessionStorage, SessionStorageConfigError } from "../session/session-storage-config";
@@ -27,7 +27,9 @@ export async function installSessionStorageForCommand(): Promise<boolean> {
  * Resolve a CLI session argument (file path, id prefix, or cwd default) to a
  * session file path, through the configured session storage: under
  * `session.storage: sql` a session is a row, so an existence check on the
- * local filesystem would refuse every stored session by path.
+ * local filesystem would refuse every stored session by path. A path names
+ * one copy and resolves to it; an id, and the cwd's most recent session,
+ * resolve to the newest stored copy of that session.
  */
 export async function resolveSessionFileArg(sessionArg: string | undefined, cwd: string): Promise<string> {
 	const storage = defaultSessionStorage();
@@ -46,5 +48,5 @@ export async function resolveSessionFileArg(sessionArg: string | undefined, cwd:
 		storage,
 	);
 	if (!recent) throw new Error(`No sessions found for ${cwd}. Pass a session file or id.`);
-	return recent;
+	return (await newestCopyOfFile(recent, storage))?.session.path ?? recent;
 }

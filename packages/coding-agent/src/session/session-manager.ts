@@ -195,6 +195,7 @@ import {
 } from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
+	findNewestSessionContinuation,
 	findRecentSessionContinuation,
 	findSessionContinuation,
 	isEmptySession,
@@ -14781,7 +14782,10 @@ export class SessionManager {
 	 * ({@link findSessionContinuation}). Without that record the pick goes by
 	 * file time, and a process writes its exit record or an idle cache refresh
 	 * long after its last turn, so the pick can be any copy
-	 * ({@link findRecentSessionContinuation}).
+	 * ({@link findRecentSessionContinuation}). Either way, a newer stored
+	 * copy of the conversation elsewhere (another machine's or project's path
+	 * in a shared store) opens in place of the copy chosen
+	 * ({@link findNewestSessionContinuation}).
 	 */
 	static async continueRecent(
 		cwd: string,
@@ -14865,7 +14869,8 @@ export class SessionManager {
 					// Anchor at the gone breadcrumb cwd so the moveTo below relocates the
 					// session: open() now falls back to the launch cwd for a missing
 					// recorded cwd, which would no-op moveTo when it equals `cwd`.
-					// The breadcrumb names this session, as a file named to `--resume` is named.
+					// The breadcrumb names this session, as a file named to `--resume` is named. Only this
+					// directory's copies count: the move re-roots a local file, never a copy another machine stored.
 					const continuation = await findSessionContinuation(breadcrumb.sessionFile, storage);
 					const manager = await SessionManager.open(
 						continuation?.session.path ?? breadcrumb.sessionFile,
@@ -14903,7 +14908,7 @@ export class SessionManager {
 		const resumableCopy = async (picked: string): Promise<string | undefined> => {
 			const fromBreadcrumb = !!breadcrumb && path.resolve(picked) === path.resolve(breadcrumb.sessionFile);
 			const continuation = fromBreadcrumb
-				? await findSessionContinuation(picked, storage)
+				? await findNewestSessionContinuation(picked, storage)
 				: picked === recentSelection?.path
 					? recentSelection.continuation
 					: await findRecentSessionContinuation(picked, storage);

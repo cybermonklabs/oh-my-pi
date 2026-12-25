@@ -38,7 +38,7 @@ import {
 	resolveSessionLeafId,
 } from "./session-entries";
 import { CANONICAL_SESSION_ID_RE, WHOLE_SESSION_ID_RE } from "./session-id-format";
-import { findArchivedSessionFiles } from "./session-archive";
+import { findArchivedSessionFiles, isArchivedSessionPath, liveSessionPathForArchive } from "./session-archive";
 import { readAdoptionSlices, readSessionHeaderId, sessionHeaderAdoption, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
@@ -130,6 +130,11 @@ export interface ResolvedSessionMatch {
 	session: SessionInfo;
 	/** `archive`: the match is a `gc --archive` copy and is restored when opened. */
 	scope: "local" | "global" | "archive";
+	/**
+	 * Set when `session` is not the session the key matched but a newer stored copy of its conversation
+	 * ({@link newestSessionCopy}); the caller reports it as it reports {@link findSessionContinuation}'s answer.
+	 */
+	continuation?: SessionContinuation;
 }
 
 /** Lightweight metadata for a recent session, used in welcome/picker UI. */
@@ -1938,15 +1943,19 @@ const CONVERSATION_ENTRY_TYPES: Record<string, true> = {
 /**
  * True for an entry whose type is in {@link CONVERSATION_ENTRY_TYPES}, other than
  * an eval-state snapshot (a `custom_message` at startup, a `message` after a
- * compaction): an entry that marks when the conversation last moved.
+ * compaction), and other than a `message` entry whose `message` is no object
+ * (a malformed record no session replays): an entry that marks when the
+ * conversation last moved.
  */
-export function movesConversation(entry: { type?: unknown; customType?: unknown; message?: object }): boolean {
+export function movesConversation(entry: { type?: unknown; customType?: unknown; message?: unknown }): boolean {
 	if (typeof entry.type !== "string" || !Object.hasOwn(CONVERSATION_ENTRY_TYPES, entry.type)) return false;
+	const message = typeof entry.message === "object" && entry.message !== null ? entry.message : undefined;
+	if (entry.type === "message" && message === undefined) return false;
 	const customType =
 		entry.type === "custom_message"
 			? entry.customType
-			: entry.message && "customType" in entry.message
-				? entry.message.customType
+			: message && "customType" in message
+				? message.customType
 				: undefined;
 	return customType !== EVAL_STATE_CONTEXT_TYPE;
 }
@@ -2025,6 +2034,657 @@ async function holdsEntry(file: string, id: string, storage: SessionStorage): Pr
 		return false;
 	}
 	return found;
+}
+
+/** Longest string field {@link EntryLineScanner} keeps; a longer one counts as missing. */
+const SCANNED_FIELD_MAX = 256;
+/** Longest number or literal token {@link EntryLineScanner} reads; a longer one makes its line invalid. */
+const SCANNED_TOKEN_MAX = 1024;
+const JSON_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+/** The code unit each JSON escape after `\` stands for, by the escape's code unit (`\u` aside). */
+const JSON_ESCAPES: Record<number, number> = { 34: 34, 92: 92, 47: 47, 98: 8, 102: 12, 110: 10, 114: 13, 116: 9 };
+
+/** What {@link EntryLineScanner} keeps of one transcript line. */
+interface ScannedLine {
+	/** The line is one JSON value and nothing more, as `JSON.parse` reads it (whitespace around it allowed). */
+	valid: boolean;
+	type?: string;
+	id?: string;
+	timestamp?: string;
+	customType?: string;
+	/** What the top-level `message` field holds. */
+	message?: "object" | "other";
+	/** The `customType` string of that object. */
+	messageCustomType?: string;
+}
+
+/** The top-level string fields {@link EntryLineScanner} keeps, by key. */
+type ScannedField = "type" | "id" | "timestamp" | "customType";
+const SCANNED_FIELDS: Record<string, ScannedField> = {
+	type: "type",
+	id: "id",
+	timestamp: "timestamp",
+	customType: "customType",
+};
+
+/** What {@link EntryLineScanner} may read next. */
+const EXPECT_VALUE = 0;
+const EXPECT_KEY_OR_CLOSE = 1;
+const EXPECT_KEY = 2;
+const EXPECT_COLON = 3;
+const EXPECT_COMMA_OR_CLOSE = 4;
+const EXPECT_VALUE_OR_CLOSE = 5;
+const EXPECT_NOTHING = 6;
+/** Container kinds on {@link EntryLineScanner}'s stack. */
+const OBJECT = 0;
+const ARRAY = 1;
+
+/** A code unit that can continue a JSON number or literal. */
+function isTokenChar(c: number): boolean {
+	return (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c === 43 || c === 45 || c === 46;
+}
+
+/** The value of a hexadecimal digit, else -1. */
+function hexDigit(c: number): number {
+	if (c >= 48 && c <= 57) return c - 48;
+	if (c >= 97 && c <= 102) return c - 87;
+	if (c >= 65 && c <= 70) return c - 55;
+	return -1;
+}
+
+/**
+ * Reads transcript text a line at a time without keeping any line. It checks that each line is one JSON value as
+ * `JSON.parse` takes it, and keeps only the short fields that rank a copy of a session ({@link ScannedLine}). Text
+ * comes in pieces of any size, split anywhere; memory stays at those fields and the nesting depth, however long a
+ * line runs.
+ */
+class EntryLineScanner {
+	readonly #onLine: (line: ScannedLine) => void;
+	readonly #stack: number[] = [];
+	#line: ScannedLine = { valid: false };
+	#broken = false;
+	#hasText = false;
+	#expect = EXPECT_VALUE;
+	#inString = false;
+	#escape = false;
+	#hexLeft = 0;
+	#hexValue = 0;
+	/** The string being read, when it is kept: a key where kept fields live, or a kept field's value. */
+	#text: string | undefined;
+	#stringIsKey = false;
+	/** Where the string value being read goes. */
+	#target: ScannedField | "messageCustomType" | undefined;
+	#token = "";
+	/** The last key read in the top-level object, and in its `message` object. */
+	#topKey: string | undefined;
+	#messageKey: string | undefined;
+	#inMessage = false;
+	#skipBom: boolean;
+
+	/** `atFileStart`: the text starts the file, so a leading byte order mark is no part of the first line. */
+	constructor(onLine: (line: ScannedLine) => void, atFileStart = false) {
+		this.#onLine = onLine;
+		this.#skipBom = atFileStart;
+	}
+
+	/** Reads `text` from index `from` on. */
+	push(text: string, from = 0): void {
+		for (let i = from; i < text.length; i++) this.#read(text.charCodeAt(i));
+	}
+
+	/** Ends the text: a last line with no newline after it is read too. */
+	end(): void {
+		if (this.#hasText) this.#endLine();
+	}
+
+	#read(c: number): void {
+		if (this.#skipBom) {
+			this.#skipBom = false;
+			if (c === 0xfeff) return;
+		}
+		if (c === 10) {
+			this.#endLine();
+			return;
+		}
+		this.#hasText = true;
+		if (this.#broken) return;
+		if (this.#inString) {
+			this.#readString(c);
+			return;
+		}
+		if (this.#token) {
+			if (isTokenChar(c)) {
+				if (this.#token.length >= SCANNED_TOKEN_MAX) this.#broken = true;
+				else this.#token += String.fromCharCode(c);
+				return;
+			}
+			this.#endToken();
+			if (this.#broken) return;
+		}
+		switch (c) {
+			case 32:
+			case 9:
+			case 13:
+				return;
+			case 123:
+				this.#open(OBJECT);
+				return;
+			case 91:
+				this.#open(ARRAY);
+				return;
+			case 125:
+				this.#close(OBJECT);
+				return;
+			case 93:
+				this.#close(ARRAY);
+				return;
+			case 34:
+				this.#openString();
+				return;
+			case 58:
+				if (this.#expect === EXPECT_COLON) this.#expect = EXPECT_VALUE;
+				else this.#broken = true;
+				return;
+			case 44:
+				if (this.#expect !== EXPECT_COMMA_OR_CLOSE) this.#broken = true;
+				else this.#expect = this.#stack.at(-1) === OBJECT ? EXPECT_KEY : EXPECT_VALUE;
+				return;
+		}
+		// A number, `true`, `false` or `null`.
+		const startsToken = c === 45 || (c >= 48 && c <= 57) || c === 116 || c === 102 || c === 110;
+		if (!startsToken || !this.#startValue("scalar")) {
+			this.#broken = true;
+			return;
+		}
+		this.#token = String.fromCharCode(c);
+	}
+
+	/** A value starts here: false when none may. Notes what the value means for the fields kept. */
+	#startValue(kind: "object" | "array" | "string" | "scalar"): boolean {
+		if (this.#expect !== EXPECT_VALUE && this.#expect !== EXPECT_VALUE_OR_CLOSE) return false;
+		this.#target = undefined;
+		const depth = this.#stack.length;
+		// The last occurrence of a key wins, as with `JSON.parse`.
+		if (depth === 1 && this.#topKey !== undefined) {
+			if (this.#topKey === "message") {
+				this.#line.message = kind === "object" ? "object" : "other";
+				this.#line.messageCustomType = undefined;
+			} else if (Object.hasOwn(SCANNED_FIELDS, this.#topKey)) {
+				const field = SCANNED_FIELDS[this.#topKey];
+				this.#line[field] = undefined;
+				if (kind === "string") this.#target = field;
+			}
+		} else if (depth === 2 && this.#inMessage && this.#messageKey === "customType") {
+			this.#line.messageCustomType = undefined;
+			if (kind === "string") this.#target = "messageCustomType";
+		}
+		return true;
+	}
+
+	#open(kind: number): void {
+		if (!this.#startValue(kind === OBJECT ? "object" : "array")) {
+			this.#broken = true;
+			return;
+		}
+		// The top-level object's `message` object: its own keys are read too.
+		if (kind === OBJECT && this.#stack.length === 1 && this.#topKey === "message") {
+			this.#inMessage = true;
+			this.#messageKey = undefined;
+		}
+		this.#stack.push(kind);
+		this.#expect = kind === OBJECT ? EXPECT_KEY_OR_CLOSE : EXPECT_VALUE_OR_CLOSE;
+	}
+
+	#close(kind: number): void {
+		const empty = kind === OBJECT ? EXPECT_KEY_OR_CLOSE : EXPECT_VALUE_OR_CLOSE;
+		if ((this.#expect !== empty && this.#expect !== EXPECT_COMMA_OR_CLOSE) || this.#stack.at(-1) !== kind) {
+			this.#broken = true;
+			return;
+		}
+		this.#stack.pop();
+		if (this.#stack.length === 1) this.#inMessage = false;
+		this.#endValue();
+	}
+
+	#endValue(): void {
+		this.#expect = this.#stack.length === 0 ? EXPECT_NOTHING : EXPECT_COMMA_OR_CLOSE;
+	}
+
+	#openString(): void {
+		const key = this.#expect === EXPECT_KEY_OR_CLOSE || this.#expect === EXPECT_KEY;
+		if (!key && !this.#startValue("string")) {
+			this.#broken = true;
+			return;
+		}
+		this.#inString = true;
+		this.#stringIsKey = key;
+		const depth = this.#stack.length;
+		const kept = key ? depth === 1 || (depth === 2 && this.#inMessage) : this.#target !== undefined;
+		this.#text = kept ? "" : undefined;
+	}
+
+	#readString(c: number): void {
+		if (this.#hexLeft > 0) {
+			const digit = hexDigit(c);
+			if (digit < 0) {
+				this.#broken = true;
+				return;
+			}
+			this.#hexValue = this.#hexValue * 16 + digit;
+			if (--this.#hexLeft === 0) this.#keep(this.#hexValue);
+			return;
+		}
+		if (this.#escape) {
+			this.#escape = false;
+			if (c === 117) {
+				this.#hexLeft = 4;
+				this.#hexValue = 0;
+			} else if (Object.hasOwn(JSON_ESCAPES, c)) {
+				this.#keep(JSON_ESCAPES[c]);
+			} else {
+				this.#broken = true;
+			}
+			return;
+		}
+		if (c === 92) this.#escape = true;
+		else if (c === 34) this.#closeString();
+		else if (c < 0x20) this.#broken = true;
+		else this.#keep(c);
+	}
+
+	#keep(c: number): void {
+		// One code unit past the limit marks the string as too long; nothing more is kept.
+		if (this.#text !== undefined && this.#text.length <= SCANNED_FIELD_MAX) this.#text += String.fromCharCode(c);
+	}
+
+	#closeString(): void {
+		this.#inString = false;
+		const text = this.#text !== undefined && this.#text.length <= SCANNED_FIELD_MAX ? this.#text : undefined;
+		this.#text = undefined;
+		if (this.#stringIsKey) {
+			if (this.#stack.length === 1) this.#topKey = text;
+			else if (this.#stack.length === 2 && this.#inMessage) this.#messageKey = text;
+			this.#expect = EXPECT_COLON;
+			return;
+		}
+		if (this.#target !== undefined && text !== undefined) this.#line[this.#target] = text;
+		this.#target = undefined;
+		this.#endValue();
+	}
+
+	#endToken(): void {
+		const token = this.#token;
+		this.#token = "";
+		if (token !== "true" && token !== "false" && token !== "null" && !JSON_NUMBER_RE.test(token)) {
+			this.#broken = true;
+			return;
+		}
+		this.#endValue();
+	}
+
+	#endLine(): void {
+		if (this.#inString) this.#broken = true;
+		else if (this.#token && !this.#broken) this.#endToken();
+		const line = this.#line;
+		line.valid = !this.#broken && this.#expect === EXPECT_NOTHING;
+		this.#line = { valid: false };
+		this.#broken = false;
+		this.#hasText = false;
+		this.#expect = EXPECT_VALUE;
+		this.#stack.length = 0;
+		this.#inString = false;
+		this.#escape = false;
+		this.#hexLeft = 0;
+		this.#text = undefined;
+		this.#target = undefined;
+		this.#token = "";
+		this.#topKey = undefined;
+		this.#messageKey = undefined;
+		this.#inMessage = false;
+		this.#onLine(line);
+	}
+}
+
+/** {@link EntryLineScanner}'s reading of `text`, one line with no newline. */
+function scanLine(text: string): ScannedLine {
+	let scanned: ScannedLine = { valid: false };
+	const scanner = new EntryLineScanner(line => {
+		scanned = line;
+	});
+	scanner.push(text);
+	scanner.end();
+	return scanned;
+}
+
+/** True when `line` is the header of session `wanted` (lower case). */
+function isHeaderOf(line: ScannedLine, wanted: string): boolean {
+	return line.valid && line.type === "session" && line.id?.toLowerCase() === wanted;
+}
+
+/** When the entry on `line` moved the conversation ({@link movesConversation}), in epoch milliseconds; else `undefined`. */
+function turnTime(line: ScannedLine): number | undefined {
+	if (!line.valid) return undefined;
+	const message = line.message === "object" ? { customType: line.messageCustomType } : line.message;
+	if (!movesConversation({ type: line.type, customType: line.customType, message })) return undefined;
+	const time = line.timestamp === undefined ? Number.NaN : Date.parse(line.timestamp);
+	return Number.isFinite(time) ? time : undefined;
+}
+
+/** First head window {@link copyLastTurn} reads for a copy's header line; it grows with its tail window. */
+const COPY_HEAD_BYTES = 4096;
+
+/** Largest tail window {@link copyLastTurn} reads in one piece; past it, it reads the copy as a stream. */
+const COPY_WINDOW_MAX_BYTES = 1 << 20;
+
+/** The whole text of `file` as one chunk, for a storage with no chunked read (it holds every file in memory). */
+async function* wholeTextChunk(storage: SessionStorage, file: string): AsyncGenerator<Uint8Array> {
+	yield Buffer.from(await storage.readText(file), "utf-8");
+}
+
+/**
+ * {@link copyLastTurn} by one pass over the stream `chunks()` gives, from the copy's first byte: its header, then
+ * each line in turn, none of them kept. A full rewrite between two chunks of a stored copy fails the pass; it runs
+ * again, up to {@link RACED_READ_RETRIES} times.
+ */
+async function streamLastTurn(wanted: string, chunks: () => AsyncIterable<Uint8Array>): Promise<number | undefined> {
+	for (let pass = 0; ; pass++) {
+		let header: boolean | undefined;
+		let lastTurn = Number.NEGATIVE_INFINITY;
+		const scanner = new EntryLineScanner(line => {
+			if (header === undefined) header = isHeaderOf(line, wanted);
+			else if (header) lastTurn = turnTime(line) ?? lastTurn;
+		}, true);
+		const decoder = new TextDecoder();
+		try {
+			for await (const chunk of chunks()) {
+				scanner.push(decoder.decode(chunk, { stream: true }));
+				if (header === false) return undefined;
+			}
+			scanner.push(decoder.decode());
+			scanner.end();
+		} catch (error) {
+			if (error instanceof SessionReadConflictError && pass < RACED_READ_RETRIES) continue;
+			return undefined;
+		}
+		return header === true ? lastTurn : undefined;
+	}
+}
+
+/**
+ * When the conversation in the stored copy at `file` last moved: the newest entry that {@link movesConversation},
+ * in epoch milliseconds, or `-Infinity` for a copy that holds none (its creation time does not count). `undefined`
+ * when the copy cannot be read or its header names a session other than `id`.
+ *
+ * The header and the entries always come from one read, so a file replaced meanwhile cannot mix two sessions. The
+ * copy's head and tail are read in windows of at most {@link COPY_WINDOW_MAX_BYTES}; when they hold no answer, one
+ * pass streams the copy from its start. A `gc --archive` copy, one gzip member on disk, is always streamed through
+ * gunzip. No read keeps a whole record or a whole file: each line is checked and weighed by
+ * {@link EntryLineScanner}.
+ */
+async function copyLastTurn(file: string, id: string, storage: SessionStorage): Promise<number | undefined> {
+	const wanted = id.toLowerCase();
+	if (isArchivedSessionPath(file)) {
+		return await streamLastTurn(wanted, () => Bun.file(file).stream().pipeThrough(new DecompressionStream("gzip")));
+	}
+	for (let scale = 1; ACTIVITY_TAIL_BYTES * scale <= COPY_WINDOW_MAX_BYTES; scale *= 4) {
+		const head = COPY_HEAD_BYTES * scale;
+		const tail = ACTIVITY_TAIL_BYTES * scale;
+		let prefix: string;
+		let suffix: string;
+		try {
+			[prefix, suffix] = await storage.readTextSlices(file, head, tail);
+		} catch {
+			return undefined;
+		}
+		const end = prefix.indexOf("\n");
+		// The header line runs past the head window: read larger windows.
+		if (end < 0 && Buffer.byteLength(prefix) >= head) continue;
+		if (!isHeaderOf(scanLine(end < 0 ? prefix : prefix.slice(0, end)), wanted)) return undefined;
+		// A tail shorter than its window is the whole file. Otherwise its first line is cut off, and is not read;
+		// a tail that is all one cut line needs a larger window.
+		const whole = Buffer.byteLength(suffix) < tail;
+		const from = whole ? 0 : suffix.indexOf("\n") + 1;
+		if (from === 0 && !whole) continue;
+		let lastTurn = Number.NEGATIVE_INFINITY;
+		const scanner = new EntryLineScanner(line => {
+			lastTurn = turnTime(line) ?? lastTurn;
+		}, whole);
+		scanner.push(suffix, from);
+		scanner.end();
+		if (whole || Number.isFinite(lastTurn)) return lastTurn;
+	}
+	return await streamLastTurn(wanted, () => storage.readChunks?.(file, 0) ?? wholeTextChunk(storage, file));
+}
+
+/**
+ * The stored copies of session `id`: the id table's rows at any path (SQL and Redis storage), from `tableRead` when
+ * the lookup read them just before; on a storage with no id table, the files of `dir` that may hold it
+ * ({@link sameDirectoryCopies}); and on file storage its `gc --archive` copies. Only file storage keeps archives
+ * (`gc --archive` refuses any other) and only it restores one when it is opened, so no other storage counts them.
+ */
+async function storedCopies(
+	id: string,
+	dir: string,
+	storage: SessionStorage,
+	tableRead?: Pick<NonNullable<NewestSessionCopyOptions["tableRead"]>, "files">,
+): Promise<string[]> {
+	const rows = tableRead ? tableRead.files : (await storage.findPathsById?.(id))?.map(row => row.path);
+	const copies = rows ? [...rows] : sameDirectoryCopies(id, dir, storage);
+	if (!(storage instanceof FileSessionStorage)) return copies;
+	// No archive tree, or one omp cannot read, holds no copy a resume could open.
+	const archives = await findArchivedSessionFiles(id, undefined, true).catch((): string[] => []);
+	return [...copies, ...archives];
+}
+
+/**
+ * On a storage with no id table, the files of `dir` that may hold session `id`: those named for the id, and those
+ * whose names hold no id (a session resumed by path keeps writing `current.jsonl`). Each one's header is read when
+ * it is weighed, and a file that holds another session is passed over then.
+ */
+function sameDirectoryCopies(id: string, dir: string, storage: SessionStorage): string[] {
+	const key = sessionIdTableKey(id);
+	try {
+		return storage.listFilesSync(dir, "*.jsonl").filter(file => {
+			const named = parseSessionFileName(file);
+			return named === undefined || sessionIdTableKey(named.id) === key;
+		});
+	} catch {
+		// Unlistable: no copy to weigh.
+		return [];
+	}
+}
+
+/** Options for {@link newestSessionCopy}. */
+export interface NewestSessionCopyOptions {
+	/**
+	 * Also weigh the copies that continue a copy (`continuationOf`, see {@link findSessionContinuation}), and their
+	 * stored copies: a resume by a key, a picker, and `--continue` follow continuations.
+	 */
+	continuations?: boolean;
+	/** `found` was matched by the session id in its file name (see {@link FindSessionContinuationOptions}). */
+	matchedByFileName?: boolean;
+	/**
+	 * With `continuations`: the copy `found`'s own directory resumes, as the caller already found it (`null` for
+	 * `found` itself), in place of {@link findSessionContinuation}'s answer.
+	 */
+	continuation?: SessionContinuation | null;
+	/**
+	 * The id table's answer for session id `id`, which the lookup that found `found` read just before: the copies of
+	 * that id are taken from `files` (`undefined` where the store keeps no id table), and the table is not read again.
+	 */
+	tableRead?: { id: string; files: readonly string[] | undefined };
+}
+
+/** The copy of a session's conversation to open (see {@link newestSessionCopy}). */
+export interface NewestSessionCopy {
+	/** The copy to open. */
+	session: SessionInfo;
+	/**
+	 * Set when `session` is not `found`: the continuation `found`'s own directory resumes, or, with `relation`
+	 * `"other"`, a newer copy stored elsewhere. The caller reports it as it reports {@link findSessionContinuation}'s
+	 * answer.
+	 */
+	continuation?: SessionContinuation;
+}
+
+/** A copy {@link newestSessionCopy} weighs. */
+interface CopyCandidate {
+	path: string;
+	/** The session the copy holds. */
+	id: string;
+}
+
+/**
+ * The copy of `found`'s conversation a resume opens: the copy whose last conversation entry is the newest
+ * ({@link copyLastTurn}). A shared store (`session.storage: sql`) can hold one copy of a session per machine or
+ * project directory, and `gc --archive` keeps compressed copies on disk. Opening an older copy would go on from an
+ * earlier point and leave the newer turns out, as a restart on 2026-12-25 did.
+ *
+ * The copies weighed are `found`, the store's id table rows for its session at any path, the session's archives, and
+ * with `options.continuations` the copy that continues each of those (as {@link findSessionContinuation} finds it)
+ * with that session's own rows and archives. An archive paired with a live copy weighed already is no copy of its
+ * own: opening that live copy restores it. A file found by the id in its name that now holds another session stands
+ * for the session its name records: that session's copies elsewhere, and the copies that continue it, count; the file
+ * itself does not.
+ *
+ * A tie, and every case with no copy elsewhere, keeps the answer a resume gave before copies elsewhere counted:
+ * `found`'s continuation (`options.continuation` when given), else `found`. A copy that cannot be read, or whose
+ * header names another session, is passed over; when `found` itself cannot be read now, the answer stays `found`'s,
+ * and opening it reports what is wrong.
+ */
+export async function newestSessionCopy(
+	found: SessionInfo,
+	storage: SessionStorage = defaultSessionStorage(),
+	options: NewestSessionCopyOptions = {},
+): Promise<NewestSessionCopy> {
+	const matchedByFileName = options.matchedByFileName === true;
+	const named = parseSessionFileName(found.path);
+	const replaced = matchedByFileName && named !== undefined && named.id.toLowerCase() !== found.id.toLowerCase();
+	const ownContinuation = !options.continuations
+		? undefined
+		: options.continuation !== undefined
+			? (options.continuation ?? undefined)
+			: await findSessionContinuation(found.path, storage, { matchedByFileName });
+	const before: NewestSessionCopy = ownContinuation
+		? { session: ownContinuation.session, continuation: ownContinuation }
+		: { session: found };
+	const candidates: CopyCandidate[] = [];
+	const seen = new Set<string>();
+	const add = (file: string, id: string): void => {
+		const key = path.resolve(file);
+		if (seen.has(key)) return;
+		const live = liveSessionPathForArchive(key);
+		if (live !== undefined && seen.has(path.resolve(live))) return;
+		seen.add(key);
+		candidates.push({ path: file, id });
+	};
+	const addWithCopies = async (session: SessionInfo): Promise<void> => {
+		add(session.path, session.id);
+		for (const copy of await storedCopies(session.id, path.dirname(session.path), storage)) add(copy, session.id);
+	};
+	// The answer from before comes first, so it wins a tie: the continuation over `found`, as
+	// findSessionContinuation decides, and both over any copy elsewhere.
+	if (ownContinuation) add(ownContinuation.session.path, ownContinuation.session.id);
+	if (!replaced) add(found.path, found.id);
+	const known = candidates.length;
+	if (ownContinuation) await addWithCopies(ownContinuation.session);
+	const firstCopy = candidates.length;
+	const sessionId = replaced ? named.id : found.id;
+	const tableRead =
+		options.tableRead !== undefined && sessionIdTableKey(options.tableRead.id) === sessionIdTableKey(sessionId)
+			? options.tableRead
+			: undefined;
+	for (const copy of await storedCopies(sessionId, path.dirname(found.path), storage, tableRead)) add(copy, sessionId);
+	// Each copy is read once: its last turn, or `undefined` when it cannot be read or holds another session.
+	const lastTurns = new Map<string, Promise<number | undefined>>();
+	const lastTurnOf = (candidate: CopyCandidate): Promise<number | undefined> => {
+		const key = path.resolve(candidate.path);
+		let lastTurn = lastTurns.get(key);
+		if (!lastTurn) {
+			lastTurn = copyLastTurn(candidate.path, candidate.id, storage);
+			lastTurns.set(key, lastTurn);
+		}
+		return lastTurn;
+	};
+	if (options.continuations) {
+		for (const copy of candidates.slice(firstCopy)) {
+			// An archive's directory holds no continuation.
+			if (isArchivedSessionPath(copy.path)) continue;
+			// A file that holds another session (a row an older build left, a file whose name holds no id) is no copy,
+			// and the files that continue it continue that other session.
+			if ((await lastTurnOf(copy)) === undefined) continue;
+			const continuation = await findSessionContinuation(copy.path, storage);
+			if (continuation) await addWithCopies(continuation.session);
+		}
+	}
+	if (candidates.length === known) return before;
+	let best: CopyCandidate | undefined;
+	let bestTurn = Number.NEGATIVE_INFINITY;
+	for (const candidate of candidates) {
+		const lastTurn = await lastTurnOf(candidate);
+		if (lastTurn === undefined) {
+			if (!replaced && candidate.path === found.path) return before;
+			continue;
+		}
+		if (best === undefined || lastTurn > bestTurn) {
+			best = candidate;
+			bestTurn = lastTurn;
+		}
+	}
+	if (best === undefined || candidates.indexOf(best) < known) return before;
+	const session = await scanSessionFile(best.path, storage, { withStatus: true, fresh: true });
+	if (!session) return before;
+	logger.info("Resuming the newest stored copy of a session", {
+		found: found.path,
+		opened: best.path,
+		copies: candidates.length,
+	});
+	return { session, continuation: { session, from: found.path, copies: 2, relation: "other" } };
+}
+
+/** {@link newestSessionCopy} of the session stored at `file`; `undefined` when `file` does not read as a session now. */
+export async function newestCopyOfFile(
+	file: string,
+	storage: SessionStorage = defaultSessionStorage(),
+	options: NewestSessionCopyOptions = {},
+): Promise<NewestSessionCopy | undefined> {
+	const found = await scanSessionFile(file, storage, { withStatus: true, fresh: true });
+	return found ? await newestSessionCopy(found, storage, options) : undefined;
+}
+
+/**
+ * `continuation`, moved on to the newest stored copy of the conversation it resumes ({@link newestSessionCopy}): when
+ * a copy elsewhere is newer, the answer names that copy as another copy of the conversation in `continuation.from`.
+ */
+export async function newestContinuation(
+	continuation: SessionContinuation,
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<SessionContinuation> {
+	const newest = await newestSessionCopy(continuation.session, storage, { continuations: true });
+	if (newest.session === continuation.session) return continuation;
+	return { session: newest.session, from: continuation.from, copies: 2, relation: "other" };
+}
+
+/**
+ * The copy to open of the conversation in `sessionPath`, when a picker or the terminal's record of its last session
+ * picked that file: {@link findSessionContinuation}'s answer, moved on to the newest stored copy of that conversation
+ * ({@link newestSessionCopy}). `undefined` when `sessionPath` itself is that copy.
+ */
+export async function findNewestSessionContinuation(
+	sessionPath: string,
+	storage: SessionStorage = defaultSessionStorage(),
+	options: FindSessionContinuationOptions = {},
+): Promise<SessionContinuation | undefined> {
+	const local = await findSessionContinuation(sessionPath, storage, options);
+	const found = await scanSessionFile(path.resolve(sessionPath), storage, { withStatus: true, fresh: true });
+	// A file that no longer reads as a session stands for the session its name records, which its continuation found.
+	if (!found) return local ? await newestContinuation(local, storage) : undefined;
+	const newest = await newestSessionCopy(found, storage, {
+		continuations: true,
+		matchedByFileName: options.matchedByFileName,
+		continuation: local ?? null,
+	});
+	return newest.continuation;
 }
 
 /**
@@ -2157,9 +2817,10 @@ export interface ResumeTarget {
 }
 
 /**
- * The session file a resume key (an id or filename prefix) opens:
- * {@link resolveResumableSession}, then the copy of that conversation to
- * resume ({@link findSessionContinuation}). `undefined` when nothing matches.
+ * The session file a resume key (an id or filename prefix) opens: the
+ * session {@link resolveResumableSession} matches, and of every stored copy
+ * of that conversation and of the copies that continue it, the one that
+ * moved last ({@link newestSessionCopy}). `undefined` when nothing matches.
  *
  * A key that matched only a file's name asks for the session that name
  * records, so a file that now holds another session is followed to the copies
@@ -2176,23 +2837,37 @@ export async function resolveResumeTarget(
 	sessionDir?: string,
 	options: ResolveResumableSessionOptions = {},
 ): Promise<ResumeTarget | undefined> {
+	const storage = defaultSessionStorage();
 	// The id table's answer for a prefix key is read once, by the lookup, and the continuation step reuses it.
 	const prefixRead: PrefixRead = {};
-	const match = await resolveResumable(sessionArg, cwd, sessionDir, defaultSessionStorage(), options, prefixRead);
-	const continuation = match
-		? await findSessionContinuation(match.session.path, undefined, {
-				matchedByFileName: !match.session.id.toLowerCase().startsWith(sessionArg.toLowerCase()),
-			})
-		: await findUnlistedContinuation(
-				sessionArg,
-				cwd,
-				sessionDir,
-				{ ...options, refresh: false },
-				defaultSessionStorage(),
-				prefixRead,
-			);
-	const session = continuation?.session ?? match?.session;
-	return session ? { session, continuation } : undefined;
+	// The id table's answer for a whole id, read by the lookup, gives the copies the resolver weighs.
+	const tableRead: SessionIdRead = {};
+	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
+	const match = await findResumableMatch(
+		sessionArg,
+		localSessionDir,
+		sessionDir,
+		storage,
+		options,
+		prefixRead,
+		tableRead,
+	);
+	if (match) {
+		return await newestSessionCopy(match.session, storage, {
+			continuations: true,
+			matchedByFileName: matchedOnlyByFileName(match.session, sessionArg),
+			tableRead: tableRead.read ? { id: sessionArg, files: tableRead.files } : undefined,
+		});
+	}
+	const continuation = await findUnlistedContinuation(
+		sessionArg,
+		cwd,
+		sessionDir,
+		{ ...options, refresh: false },
+		storage,
+		prefixRead,
+	);
+	return continuation ? { session: continuation.session, continuation } : undefined;
 }
 
 /** The id table's answer for a prefix key, once a lookup read it ({@link resolveResumeTarget} shares it between its steps). */
@@ -2278,7 +2953,8 @@ async function findUnlistedContinuation(
 				if (!id?.toLowerCase().startsWith(prefix)) continue;
 			}
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
-			if (continuation) return continuation;
+			// The continuation stands for every stored copy of its own session.
+			if (continuation) return await newestContinuation(continuation, storage);
 		}
 	}
 	return undefined;
@@ -2305,7 +2981,8 @@ async function findUnlistedContinuation(
  * (loaded once more only when nothing loaded it), so a `--continue` loads it
  * once. The copies are found by the heads of the later files, read together
  * ({@link continuationsAfter}), and each ancestor through the id lookup
- * ({@link findSessionInDirectory}).
+ * ({@link findSessionInDirectory}). The copy taken then moves on to the
+ * newest stored copy of its conversation ({@link newestSessionCopy}).
  */
 export async function findRecentSessionContinuation(
 	sessionPath: string,
@@ -2315,8 +2992,21 @@ export async function findRecentSessionContinuation(
 	return picked ? recentSessionContinuation(picked, storage) : undefined;
 }
 
-/** The continuation of a fresh selection; `scanned` belongs only to the operation that made that selection. */
+/**
+ * The continuation of a fresh selection, moved on to the newest stored copy of its conversation; `scanned` belongs
+ * only to the operation that made that selection.
+ */
 async function recentSessionContinuation(
+	picked: SessionInfo,
+	storage: SessionStorage,
+	scanned?: ReadonlyMap<string, SessionInfo>,
+): Promise<SessionContinuation | undefined> {
+	const local = await familyContinuation(picked, storage, scanned);
+	return (await newestSessionCopy(picked, storage, { continuations: true, continuation: local ?? null })).continuation;
+}
+
+/** {@link recentSessionContinuation} among the copies `picked`'s own directory links to it, before copies elsewhere count. */
+async function familyContinuation(
 	picked: SessionInfo,
 	storage: SessionStorage,
 	scanned?: ReadonlyMap<string, SessionInfo>,
@@ -3281,6 +3971,7 @@ async function resolveWholeSessionId(
 	globalToo: boolean,
 	storage: SessionStorage,
 	options: ResolveResumableSessionOptions,
+	tableRead?: SessionIdRead,
 ): Promise<ResolvedSessionMatch | undefined> {
 	const id = sessionIdTableKey(sessionArg);
 	const namedForId = (file: string): boolean => {
@@ -3313,6 +4004,11 @@ async function resolveWholeSessionId(
 			: checked
 				? checked.files
 				: (await storage.findPathsById?.(sessionArg))?.map(row => row.path);
+	}
+	// The resolver takes the copies it weighs from this answer, and reads the table no more.
+	if (!byName && tableRead) {
+		tableRead.read = true;
+		tableRead.files = rows;
 	}
 	if (rows === undefined && globalToo && !wholeFirst && !combined) {
 		// A store that runs without an id table: the global step picks the files by name, from a load of every path.
@@ -3517,6 +4213,9 @@ async function resolveKeyPrefix(
  * storage to read (default {@link defaultSessionStorage}) or, in its place,
  * the options.
  * An explicit key also opens {@link isForeignSession}s, which the listings hide.
+ *
+ * The match then stands for every stored copy of its session: the answer is the copy whose conversation moved last
+ * ({@link newestSessionCopy}), the match itself on a tie. Its scope is that copy's.
  */
 export function resolveResumableSession(
 	sessionArg: string,
@@ -3546,13 +4245,57 @@ async function resolveResumable(
 	prefixRead: PrefixRead,
 ): Promise<ResolvedSessionMatch | undefined> {
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
+	const tableRead: SessionIdRead = {};
+	const match = await findResumableMatch(
+		sessionArg,
+		localSessionDir,
+		sessionDir,
+		storage,
+		resolvedOptions,
+		prefixRead,
+		tableRead,
+	);
+	if (!match) return undefined;
+	const newest = await newestSessionCopy(match.session, storage, {
+		matchedByFileName: matchedOnlyByFileName(match.session, sessionArg),
+		tableRead: tableRead.read ? { id: sessionArg, files: tableRead.files } : undefined,
+	});
+	if (newest.session === match.session) return match;
+	return {
+		session: newest.session,
+		scope: matchScope(newest.session.path, localSessionDir),
+		continuation: newest.continuation,
+	};
+}
+
+/** The session {@link resolveResumable} matches before it weighs the session's other copies. */
+async function findResumableMatch(
+	sessionArg: string,
+	localSessionDir: string,
+	sessionDir: string | undefined,
+	storage: SessionStorage,
+	resolvedOptions: ResolveResumableSessionOptions,
+	prefixRead: PrefixRead,
+	tableRead?: SessionIdRead,
+): Promise<ResolvedSessionMatch | undefined> {
 	const globalToo = !sessionDir || resolvedOptions.allowGlobalFallback === true;
 	const wholeId = resolvedOptions.exactId === true || WHOLE_SESSION_ID_RE.test(sessionArg);
 	const match = wholeId
-		? await resolveWholeSessionId(sessionArg, localSessionDir, globalToo, storage, resolvedOptions)
+		? await resolveWholeSessionId(sessionArg, localSessionDir, globalToo, storage, resolvedOptions, tableRead)
 		: await resolveKeyPrefix(sessionArg, localSessionDir, globalToo, storage, resolvedOptions, prefixRead);
 	if (match || !globalToo) return match;
 	return await resolveArchivedSession(sessionArg, storage, wholeId);
+}
+
+/** True when `session` matched `sessionArg` by its file name alone: its header's id does not start with the key. */
+function matchedOnlyByFileName(session: SessionInfo, sessionArg: string): boolean {
+	return !session.id.toLowerCase().startsWith(sessionArg.toLowerCase());
+}
+
+/** The scope of a match at `file`: an archive, a file in `localSessionDir`, or a file anywhere else. */
+function matchScope(file: string, localSessionDir: string): ResolvedSessionMatch["scope"] {
+	if (isArchivedSessionPath(file)) return "archive";
+	return path.dirname(path.resolve(file)) === path.resolve(localSessionDir) ? "local" : "global";
 }
 
 /**
