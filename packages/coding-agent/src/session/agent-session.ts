@@ -649,6 +649,7 @@ import {
 	type SessionManagerStateSnapshot,
 } from "./session-manager";
 import { movesConversation } from "./session-listing";
+import { type IrcSessionDelivery, mintSessionInstanceId } from "./session-instance";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
@@ -1770,6 +1771,26 @@ function agentLogContext(sessionManager: SessionManager): Readonly<Record<string
 	};
 }
 
+/**
+ * One transition's change of a session's instance id (`AgentSession.#beginInstanceChange`). It ends once: the
+ * first of commit, roll back or disposal decides, and disposal rolls back, so a transition that leaves by an
+ * exception or an early return puts the previous id back.
+ */
+interface InstanceChange extends Disposable {
+	/** The transition committed: its conversation is the one the session runs; stop refusing IRC messages for it. */
+	commit(): void;
+	/** The transition did not commit: the session runs the one it started from; stop refusing for it. */
+	rollBack(): void;
+}
+
+/** What an open {@link InstanceChange} knows. */
+interface InstanceChangeState {
+	/** The id of the conversation the transition started from, which a rollback installs again. */
+	previous: string;
+	/** The id of the conversation the transition starts, which a commit installs. */
+	next: string;
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1777,6 +1798,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * and decode it back to the local object on its home thread.
 	 */
 	readonly instanceKey: string = `${currentThreadId()}:${Snowflake.next()}`;
+	/** See {@link instanceId}. */
+	#instanceId: string = mintSessionInstanceId();
+	/**
+	 * The instance changes of the transitions to another conversation that can still commit or roll back
+	 * ({@link #beginInstanceChange}): while any is open the session admits no IRC message, since it cannot yet
+	 * tell which conversation would receive it.
+	 */
+	readonly #instanceChanges = new Set<InstanceChangeState>();
+	/**
+	 * Session-instance id of the conversation this session runs (`session/session-instance.ts`): the id IRC
+	 * delivery admits by. Set at construction (a revive passes its parked record's), and renewed when the
+	 * session starts another conversation: `/new`, a context reset, a committed switch to another file.
+	 */
+	get instanceId(): string {
+		return this.#instanceId;
+	}
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	/** The session manager's rollbacks when this session was built (see `dispose`'s `onFinalUsage`). */
@@ -4055,6 +4092,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
+		if (config.instanceId !== undefined) this.#instanceId = config.instanceId;
 		this.tokenRate = new TokenRateMeter(text => this.agent.tokenizer.countTokens(text));
 		this.#reseedTokenRate();
 		this.agent.setQueuedMessageGrouping(
@@ -4883,8 +4921,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// session and for subagents inheriting the process manager alike.
 		if (this.#asyncJobManager && this.#agentId) {
 			const manager = this.#asyncJobManager;
-			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(this.#agentId, (jobId, text, job) =>
-				this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
+			// The sink names this session's current conversation: a job result bound to another one (a wake answer
+			// for a conversation this session has left) is not handed to it.
+			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
+				this.#agentId,
+				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
+				{ instanceId: () => this.#instanceId },
 			);
 			if (this.#agentKind === "main") {
 				const checkDeferredEnd = () => this.#inLogContext(() => this.#maybeFinishDeferredAgentEnd());
@@ -12607,6 +12649,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		//   - cancel this agent's async bash/task jobs so their completions can't
 		//     re-deliver stale tool output into the cleared conversation
 		//     (mirrors newSession()).
+		// The cleared context is another conversation: until it replaces this one the session refuses IRC
+		// messages, and from then on admits only those addressed to the new id.
+		using instanceChange = this.#beginInstanceChange();
 		this.#promptGeneration++;
 		await this.#cancelPostPromptTasks(plainTurnAbortReason("stop"));
 		this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
@@ -12622,6 +12667,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// queued records go with the bump and any end held open for a turn one of them promised settles now.
 		this.#sessionGeneration++;
 		this.#discardOutgoingIrcRecords(true);
+		instanceChange.commit();
 		// Nothing a run prepared for the old transcript carries over into the cleared one.
 		this.#preparedRun = undefined;
 		this.#visibleCompactionPreview = undefined;
@@ -20580,6 +20626,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		// The outgoing conversation is being dropped: from here, through the abort and the flushes, until the
+		// transition ends the session refuses IRC messages, and the new conversation gets its own id. One that
+		// does not commit keeps the original (an exception before the commit rolls the change back on disposal).
+		using instanceChange = this.#beginInstanceChange();
 		// Held until the new journal is published or the transition rolls back, on every exit: what the agent emits
 		// meanwhile is kept, not dropped. The jobs and provider states of the session left are retired at the commit.
 		await using eventPause = this.#pauseAgentEvents();
@@ -20655,6 +20705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// outgoing session also drops its record instead of landing in this new one.
 			this.#sessionGeneration++;
 			this.#discardOutgoingIrcRecords(true);
+			instanceChange.commit();
 			// Nothing prepared for the outgoing transcript carries over: a batch of agent messages in the new session
 			// gets a preparation of its own.
 			this.#preparedRun = undefined;
@@ -20716,6 +20767,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await outgoingEventsWritten;
 			return true;
 		} finally {
+			if (sessionTransitioned) instanceChange.commit();
+			else instanceChange.rollBack();
 			// A step before the inner block (the recorder drain) threw: Bash's writer goes back to this session.
 			if (!bashSettled) this.#bash.finishSessionTransition(bashTransition, false);
 			// Rolled back: the events kept meanwhile are in this session's journal before the transition ends.
@@ -22077,15 +22130,64 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.drainInboxMessages(agentId, opts);
 	}
 
-	/** Delivers an IRC message into this recipient session. */
-	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+	/**
+	 * Delivers an IRC message into this recipient session. The session admits it only while it is the
+	 * conversation the send addressed ({@link IrcMessage.toInstance} is its {@link instanceId}) and no
+	 * transition to another conversation is pending, checked here, on its home thread, in the same step that
+	 * queues it; otherwise nothing is delivered (`"refused"`).
+	 */
+	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
+		const transitioning = this.#instanceChanges.size > 0;
+		if (transitioning || (msg.toInstance !== undefined && msg.toInstance !== this.#instanceId)) {
+			logger.debug("IRC message addressed to another session instance refused", {
+				from: msg.from,
+				to: msg.to,
+				id: msg.id,
+				transitioning,
+			});
+			return Promise.resolve("refused");
+		}
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
+	}
+
+	/**
+	 * Give the session the id of the conversation a transition starts, and admit no IRC message until every
+	 * transition that started one has ended: each holds its own change, so a nested transition that ends first
+	 * does not reopen admission while the one around it can still roll back. The change ends once, by
+	 * {@link InstanceChange.commit}, {@link InstanceChange.rollBack}, or on disposal, which rolls back.
+	 *
+	 * Each end installs the id of the conversation state that end leaves, whatever another transition set
+	 * meanwhile: a commit its own new conversation's id, a rollback the id of the state it restores. So a /new
+	 * that commits after a switch around it rolled back keeps its new id, and a switch that rolls back after a
+	 * /new inside it committed restores the original id with the original conversation.
+	 */
+	#beginInstanceChange(): InstanceChange {
+		const change: InstanceChangeState = { previous: this.#instanceId, next: mintSessionInstanceId() };
+		this.#instanceId = change.next;
+		const end = (restore: boolean): void => {
+			if (!this.#instanceChanges.delete(change)) return;
+			this.#instanceId = restore ? change.previous : change.next;
+			this.#announceInstanceChange();
+		};
+		this.#instanceChanges.add(change);
+		this.#announceInstanceChange();
+		return { commit: () => end(false), rollBack: () => end(true), [Symbol.dispose]: () => end(true) };
+	}
+
+	/** A worker's publisher flushes on these: main's mirror (and registry) learns the id at once. */
+	#announceInstanceChange(): void {
+		this.#notifyIrcWakeHolds();
 	}
 
 	/** Recognizes parent IRC steering at message consumption, without promoting queued requests. */
 	isParentIrcSteer(message: AgentMessage): boolean {
 		return this.#irc.isParentSteer(message);
+	}
+
+	/** The session instance of the parent conversation whose message became the steer `message`, when it named one. */
+	parentIrcSteerInstance(message: AgentMessage): string | undefined {
+		return this.#irc.parentSteerInstance(message);
 	}
 
 	/** Waits for any in-flight IRC wake-turn relays. */
@@ -22816,6 +22918,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		// Another file is another conversation: it gets its own id, and from here, through the abort and the
+		// flushes, until the switch commits or rolls back the session refuses IRC messages. A rollback (or an
+		// exception before the switch's own rollback, on disposal) puts the original id back; reloading the same
+		// file keeps it.
+		using instanceChange = switchingToDifferentSession ? this.#beginInstanceChange() : undefined;
 		// Held until the switch publishes or rolls back, on every exit: what the agent emits meanwhile is kept, not
 		// dropped (see #pauseAgentEvents).
 		await using eventPause = this.#pauseAgentEvents();
@@ -22835,6 +22942,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
 			this.#throwIfDisposedDuringTransition();
 		} catch (error) {
+			// First, so no later step of the rollback that throws leaves the session refusing every message.
+			instanceChange?.rollBack();
 			await eventPause.release("current");
 			if (commitReconcileOwed) await this.#runSessionCommitReconciler("rolledBack", sessionPath);
 			throw error;
@@ -23237,6 +23346,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					: eventPause.release("current");
 			});
 		} catch (error) {
+			// First, so no later step of the rollback that throws leaves the session refusing every message.
+			instanceChange?.rollBack();
 			if (this.#isDisposed) {
 				// Disposed while the switch ran: nothing is put back into the session. What the switch set aside closes,
 				// and what it owes others settles.
@@ -23365,6 +23476,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (error === SESSION_CWD_CHANGE_REJECTED) return false;
 			throw error;
 		}
+		// Past the rollback boundary the target is the conversation the session runs: its id stays, also if a step
+		// below throws (nothing below rolls the switch back), and the session admits messages addressed to it again.
+		instanceChange?.commit();
 		this.#bash.finishSessionTransition(bashTransition, true);
 		if (switchingToDifferentSession) this.#recordActivation();
 		// Committed: what the switch set aside or took over for the outgoing session is retired now, and the

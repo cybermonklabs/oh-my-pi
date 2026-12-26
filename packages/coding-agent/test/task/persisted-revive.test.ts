@@ -23,7 +23,11 @@ import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-sub
 import type { RpcSubagentFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentRegistry, qualifyPersistedAgentId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import {
+	AgentRegistry,
+	qualifyPersistedAgentId,
+	refInstanceId,
+} from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -1838,7 +1842,13 @@ describe("persisted subagent revival", () => {
 			customType: "irc:incoming",
 			content: "send me the full table",
 			display: true,
-			details: { id: "irc-42", from, message: "send me the full table" },
+			// A real send records the sender's session instance on the record it delivers; the relay answers it.
+			details: {
+				id: "irc-42",
+				from,
+				message: "send me the full table",
+				fromInstance: refInstanceId(AgentRegistry.global().get(from)),
+			},
 			attribution: "agent",
 			timestamp: Date.now(),
 		});

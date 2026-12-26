@@ -23,6 +23,7 @@ import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcSessionDelivery } from "../session/session-instance";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AsyncJobManagerApi } from "../async";
 import type { Rule } from "../capability/rule";
@@ -80,6 +81,8 @@ export interface SessionMirrorState {
 	servingModel: ServingModel | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	sessionFile: string | undefined;
+	/** Session-instance id of the conversation the session runs (`AgentSessionHandle.instanceId`). */
+	instanceId: string | undefined;
 	sessionId: string;
 	cwd: string;
 	artifactsDir: string | null;
@@ -291,7 +294,7 @@ export type SessionHostProtocol = {
 	 * instead, which reaches the caller with the dispose it awaited rather than in a later call of its own.
 	 */
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], SessionFinalUsage | undefined>;
-	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
+	deliverIrcMessage: RpcMethod<[msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcReplies: RpcMethod<[], void>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
@@ -390,7 +393,7 @@ export type SessionBridgeProtocol = {
 	>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
-	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
+	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
@@ -416,6 +419,7 @@ export const SESSION_STATE_READERS: {
 	servingModel: session => toWireData(session.servingModel),
 	thinkingLevel: session => session.thinkingLevel,
 	sessionFile: session => session.sessionFile,
+	instanceId: session => session.instanceId,
 	sessionId: session => session.sessionManager.getSessionId(),
 	cwd: session => session.sessionManager.getCwd(),
 	artifactsDir: session => session.sessionManager.getArtifactsDir(),
