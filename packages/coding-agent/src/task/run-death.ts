@@ -205,6 +205,19 @@ export function newSubagentLaunchToken(): string {
 const READ_BACK_BYTES = 256 * 1024;
 
 /**
+ * `O_NONBLOCK` where the platform has it, and nothing where it does not (Windows defines no such
+ * flag). The read below carries it because opening a FIFO for reading BLOCKS until a writer
+ * arrives, and a same-user sibling can put a FIFO under the active log name — this module's
+ * whole subject is that name being re-pointed. On a regular file the flag has no effect on
+ * Linux, so the descriptor the type check accepts is the one the read then uses, with no second
+ * open for the name to move between.
+ */
+// `@types/node` declares every POSIX flag unconditionally; Windows's `fs.constants` has no
+// `O_NONBLOCK` at runtime, so it is read through a type that lets it be absent.
+const platformFlags: { O_NONBLOCK?: number } = fs.constants;
+const O_NONBLOCK: number = platformFlags.O_NONBLOCK ?? 0;
+
+/**
  * Whether the log file a reader opens holds a death line for `token` NOW. Read, never assumed: a
  * `LogFileWrite` of `"written"` says the record was appended to the descriptor the active
  * pathname named around the write, and that is not the same fact — another process can re-point
@@ -229,8 +242,12 @@ function launchIsInTheLog(token: string, subagent: string): boolean {
 	if (file === undefined) return false;
 	let handle: number | undefined;
 	try {
-		handle = fs.openSync(file, "r");
+		handle = fs.openSync(file, fs.constants.O_RDONLY | O_NONBLOCK);
 		const opened = fs.fstatSync(handle);
+		// What the name holds is a question about the descriptor in hand, never about the name:
+		// a `stat` of the name before the open carries the very race this module exists for. A
+		// log a reader opens is a regular file, so anything else holds no line of this launch.
+		if (!opened.isFile()) return false;
 		// A tail usually starts inside a record, and that record's own tail can be valid JSON of
 		// its own. One byte before the window says whether it does: the read takes it too, so the
 		// fragment can be dropped and only whole physical lines are parsed.
@@ -346,8 +363,9 @@ function isDeathRecordOf(parsed: unknown, token: string, subagent: string): bool
  * WHEN THE READ FINDS NOTHING THOUGH THE RECORD LANDED, which is a duplicate and never a
  * silence: no file transport is configured, so there is no log to read; no record has been
  * written yet, so the transport has chosen no name; the read itself failed (an unreadable log,
- * a name that moved); or the record has scrolled past the tail this reads ({@link
- * READ_BACK_BYTES}). Each costs one more line for a launch a reader groups anyway.
+ * a name that moved, or a pathname that is not a regular file); or the record has scrolled past
+ * the tail this reads ({@link READ_BACK_BYTES}). Each costs one more line for a launch a reader
+ * groups anyway.
  *
  * Not among them: a thread that forwards its records, where `logger.activeLogPath()` is
  * `undefined` because main owns the file. Both call sites of this function are main's — a

@@ -105,9 +105,13 @@ test("a size that cannot be read sets the mark", () => {
 	let refused = false;
 	const fstatSpy = spyOn(fs, "fstatSync").mockImplementation(((...args: unknown[]): fs.Stats => {
 		calls++;
-		// Call 1 is the mismatch reading that sends the flush to `#reopenOnPath`; call 2 is the
-		// size it takes there.
-		if (calls === 2) {
+		// WHICH `fstat` THIS ROW IS ABOUT: the size `#reopenOnPath` takes, and no other. On this
+		// write, 1 is `#holdsPath`'s reading of the held descriptor, the mismatch that sends the
+		// flush to the reopen; 2 is `#openFd`'s check that the descriptor it just opened is a
+		// regular file; 3 is the size. Injecting into 2 would test the open's refusal instead,
+		// and this row would then pass with the size path broken — which is what it exists to
+		// catch, and what a mutation of the size path showed it doing.
+		if (calls === 3) {
 			refused = true;
 			throw Object.assign(new Error("EIO: i/o error, fstat"), { code: "EIO" });
 		}

@@ -30,6 +30,17 @@ function localDayKey(): string {
 	return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 }
 
+/**
+ * Whether an `openSync` call is the mark's own READ open of `active`. The sink carries
+ * `O_NONBLOCK` on both of its opens, so the flags arrive as a number rather than as `"r"`; a
+ * read open is the one with neither write bit set.
+ */
+function isMarkReadOpen(target: unknown, flags: unknown, active: string): boolean {
+	if (target !== active) return false;
+	if (flags === "r") return true;
+	return typeof flags === "number" && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0;
+}
+
 const UNFINISHED = "an-earlier-process-unfinished-line";
 
 test("a name taken away between the append open and the mark's open does not read as an empty file", () => {
@@ -51,7 +62,7 @@ test("a name taken away between the append open and the mark's open does not rea
 	const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((...args: unknown[]): number => {
 		// The mark's own read open, after the append descriptor exists: the name goes away
 		// here, exactly as another process renaming the log would take it away.
-		if (args[0] === active && args[1] === "r" && !taken) {
+		if (isMarkReadOpen(args[0], args[1], active) && !taken) {
 			taken = true;
 			fs.renameSync(active, moved);
 		}

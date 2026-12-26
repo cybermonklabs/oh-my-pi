@@ -18,6 +18,31 @@ const inLoadContext = AsyncLocalStorage.snapshot();
 const EOL_LAST_BYTE = os.EOL.charCodeAt(os.EOL.length - 1);
 
 /**
+ * `O_NONBLOCK` where the platform has it, and nothing where it does not (Windows defines no such
+ * flag). Every open below carries it, because an open of a FIFO blocks until the other end is
+ * there — the write open until a reader arrives, the read open until a writer does — and this
+ * sink's whole subject is a pathname another process can re-point at one.
+ *
+ * It costs nothing where it is not needed: on a regular file the flag has no effect on Linux, so
+ * the descriptor that the type check below accepts is the very descriptor this sink then uses.
+ * That matters more than the flag does: a check that opened a second time to get a blocking
+ * descriptor would put the name's window back where this file spends its whole length closing it.
+ */
+// `@types/node` declares every POSIX flag unconditionally; Windows's `fs.constants` has no
+// `O_NONBLOCK` at runtime, so it is read through a type that lets it be absent.
+const platformFlags: { O_NONBLOCK?: number } = fs.constants;
+const O_NONBLOCK: number = platformFlags.O_NONBLOCK ?? 0;
+
+/** Drop a descriptor this module opened and nothing else holds; a failed close decides nothing. */
+function closeBestEffort(fd: number): void {
+	try {
+		fs.closeSync(fd);
+	} catch {
+		// The descriptor is this module's own, and it is being given up either way.
+	}
+}
+
+/**
  * Where a record got on its way into the log file:
  *
  * - `"written"`: the whole record was appended to the descriptor this sink holds, and the active
@@ -125,9 +150,46 @@ export class RotatingFileSink {
 		this.#onRotate = options.onRotate;
 	}
 
+	/**
+	 * Open the append descriptor on `filePath`, and REFUSE A DESCRIPTOR THAT IS NOT A REGULAR
+	 * FILE. A sibling can put a FIFO under the active name, and both of its readings are losses
+	 * this sink cannot otherwise see. With nothing reading the FIFO, the blocking open never
+	 * returns and the process stops inside a log call. With something reading it, the open
+	 * SUCCEEDS: every record then goes into that pipe, no file holds any of them, and
+	 * {@link flush} answers `"written"` — the name and the descriptor are the same FIFO inode,
+	 * which is all {@link #holdsPath} can compare. So `O_NONBLOCK` is not the guard; it only
+	 * keeps the open from blocking. The guard is the `fstat` of the descriptor just opened, and
+	 * it must be of the descriptor: a `stat` of the name before the open answers about whatever
+	 * the name held then.
+	 *
+	 * A refused open throws, which is what an active pathname that cannot be opened has always
+	 * done here (a directory that cannot be written, a name with no permission), and the caller
+	 * reports the record as `"failed"` rather than as written somewhere. AN `fstat` THAT COULD
+	 * NOT BE TAKEN REFUSES TOO: "I could not read what this is" is not "it is a file", and a
+	 * descriptor kept on that reading is the unverified descriptor this check exists to refuse.
+	 * It is the discipline {@link #markFromFileEnd} keeps one method down — every uncertainty is
+	 * the mark — asked of this method's own question. No retry: a failed `fstat` of a descriptor
+	 * just opened IS the uncertainty, and reopening to ask again would put back the window that
+	 * one open closes.
+	 */
 	#openFd(filePath: string): void {
 		this.#closeFd();
-		this.#fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND);
+		const fd = fs.openSync(
+			filePath,
+			fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | O_NONBLOCK,
+		);
+		let opened: fs.Stats;
+		try {
+			opened = fs.fstatSync(fd);
+		} catch (err) {
+			closeBestEffort(fd);
+			throw err;
+		}
+		if (!opened.isFile()) {
+			closeBestEffort(fd);
+			throw new Error(`log file ${filePath} is not a regular file`);
+		}
+		this.#fd = fd;
 		try {
 			this.#onRotate?.(filePath);
 		} catch {
@@ -251,19 +313,26 @@ export class RotatingFileSink {
 	 * between that open and this one.
 	 *
 	 * EVERY UNCERTAINTY IS THE MARK. A file that cannot be opened or measured, a last byte that
-	 * cannot be read, a read that returns nothing, a reader the write descriptor does not match:
-	 * none says the file ends whole, and taking them as that glues this sink's record onto a
-	 * line a reader then parses as neither. A name that holds no file is the one reading that is
-	 * not the mark — it ends nowhere, and this sink starts it — and only with nothing bound to
-	 * that name. Both call sites pass the append descriptor, so for them an `ENOENT` here means
-	 * the name was taken away between the two opens, and is the mark like the rest. The mark
-	 * costs one blank line when it was not owed.
+	 * cannot be read, a read that returns nothing, a reader the write descriptor does not match,
+	 * a name that is not a regular file at all: none says the file ends whole, and taking them
+	 * as that glues this sink's record onto a line a reader then parses as neither. A name that
+	 * holds no file is the one reading that is not the mark — it ends nowhere, and this sink
+	 * starts it — and only with nothing bound to that name. Both call sites pass the append
+	 * descriptor, so for them an `ENOENT` here means the name was taken away between the two
+	 * opens, and is the mark like the rest. The mark costs one blank line when it was not owed.
 	 */
 	#markFromFileEnd(filePath: string, boundTo?: number): void {
 		let reader: number | undefined;
 		try {
-			reader = fs.openSync(filePath, "r");
+			reader = fs.openSync(filePath, fs.constants.O_RDONLY | O_NONBLOCK);
 			const seen = fs.fstatSync(reader);
+			if (!seen.isFile()) {
+				// A FIFO a sibling put under the name in the window this doc names above. It ends
+				// nowhere a record can be appended to, and the blocking open this once used never
+				// came back from one that nothing writes.
+				this.#endsMidRecord = true;
+				return;
+			}
 			if (boundTo !== undefined) {
 				const held = fs.fstatSync(boundTo);
 				if (seen.dev !== held.dev || seen.ino !== held.ino) {

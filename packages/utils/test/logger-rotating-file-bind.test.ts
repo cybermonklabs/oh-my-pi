@@ -24,6 +24,17 @@ afterEach(() => {
 	fs.rmSync(elsewhere, { recursive: true, force: true });
 });
 
+/**
+ * Whether an `openSync` call is the mark's own READ open of `active`. The sink carries
+ * `O_NONBLOCK` on both of its opens, so the flags arrive as a number rather than as `"r"`; a
+ * read open is the one with neither write bit set.
+ */
+function isMarkReadOpen(target: unknown, flags: unknown, active: string): boolean {
+	if (target !== active) return false;
+	if (flags === "r") return true;
+	return typeof flags === "number" && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0;
+}
+
 const UNFINISHED = "b-unfinished";
 
 test("the name re-pointed between the size and the last byte sets the mark", () => {
@@ -54,7 +65,7 @@ test("the name re-pointed between the size and the last byte sets the mark", () 
 	let swapped = false;
 	const realOpenSync = fs.openSync as unknown as (...args: never[]) => number;
 	const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((...args: unknown[]): number => {
-		if (args[0] === active && args[1] === "r" && !swapped) {
+		if (isMarkReadOpen(args[0], args[1], active) && !swapped) {
 			swapped = true;
 			fs.renameSync(active, held);
 			fs.writeFileSync(active, whole);
