@@ -11,7 +11,7 @@ import {
 	tryAcquireFileLock,
 	withFileLockSync,
 } from "@oh-my-pi/pi-utils/file-lock";
-import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { type FsError, hasFsCode, isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
@@ -28,6 +28,16 @@ import type {
 import type { SessionTitleSlotEntry } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
+import {
+	encodeSpendSidecar,
+	type SessionSpend,
+	SPEND_SIDECAR_BYTES,
+	type SpendFileIdentity,
+	sameJournalLength,
+	sameJournalState,
+	spendFromSidecar,
+	spendSidecarPath,
+} from "./session-spend";
 import {
 	overlayTitleSlotContent,
 	parseTitleSlotFromContent,
@@ -102,16 +112,22 @@ export interface SessionStorageWriter {
 	 * the local index immediately and queue the remote publish in call order.
 	 *
 	 * `line` MUST include the trailing newline.
+	 *
+	 * With `spend`, the writer's own spend summary goes with the line ({@link SessionSpend}: its direct cost through
+	 * the entries the line ends with, and the journal's byte length after it): in the same transaction or script on
+	 * SQL and Redis storage, in the journal's sidecar right after the line on file storage. See
+	 * {@link SessionStorage.readSpend}.
 	 */
-	append(line: string): Promise<void>;
+	append(line: string, spend?: SessionSpend): Promise<void>;
 	/**
 	 * Synchronous append when the backend can apply the line before return.
 	 * File and memory implement this so {@link SessionManager} can latch the
 	 * first write failure before the appending call returns (surfaced by a later
 	 * flushSync/close/next append — the turn loop does not throw from append).
 	 * Indexed backends update the local index immediately and queue remote I/O.
+	 * `spend` as {@link append} takes it.
 	 */
-	appendSync?(line: string): void;
+	appendSync?(line: string, spend?: SessionSpend): void;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -126,6 +142,12 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/**
+	 * The writer's direct spend over the whole content this write publishes ({@link SessionSpend.cost}): the
+	 * storage publishes it with the write, bound to the byte length it writes. Omitted: no summary, and one the path
+	 * held no longer matches it.
+	 */
+	spendCost?: number;
 }
 
 /**
@@ -1024,6 +1046,15 @@ export interface SessionStorage {
 	 * memory. Storage that never makes turns wait omits it.
 	 */
 	waitForAppendAdmission?(signal?: AbortSignal): Promise<void> | undefined;
+	/**
+	 * The spend each of `paths` publishes (`session-spend.ts`): the cost of the summary its writer published with its
+	 * last write, when that summary still matches the journal stored now; `undefined` when none does (no summary, a
+	 * torn one, or a write since by another writer or an older build). A path the store does not hold is left out.
+	 * Reads no journal byte: file storage reads each journal's `fstat` and its sidecar, SQL and Redis storage the
+	 * summaries they keep beside the bytes, one statement or script for all of `paths` (callers pass at most a page of
+	 * them). Optional: without it every spend is unknown.
+	 */
+	readSpend?(paths: readonly string[]): Promise<Map<string, number | undefined>>;
 }
 
 /** The stored text and its display title from one read; a storage without title metadata reads its text as stored. */
@@ -1084,6 +1115,687 @@ function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
 	}
 }
 
+/**
+ * Write `text`, a whole spend sidecar ({@link encodeSpendSidecar}), over the sidecar file `sidecar` in one positioned
+ * write, making it when missing. Every sidecar has the same length, so the write replaces all of it; a reader that
+ * meets it half written finds its crc failing.
+ */
+function writeSpendSidecar(sidecar: string, text: string): void {
+	const fd = fs.openSync(sidecar, fs.constants.O_WRONLY | fs.constants.O_CREAT);
+	try {
+		const bytes = Buffer.from(text, "latin1");
+		if (fs.writeSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) throw new Error(`Short write of ${sidecar}`);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * The cost the sidecar of file journal `journal` publishes for the journal state `state` (its `fstat` with
+ * `bigint`): undefined for a missing sidecar or one that names another state.
+ */
+function sidecarSpend(journal: string, state: SpendFileIdentity): number | undefined {
+	let text: string;
+	try {
+		text = fs.readFileSync(spendSidecarPath(journal), "latin1");
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+	return text.length === SPEND_SIDECAR_BYTES ? spendFromSidecar(text, state) : undefined;
+}
+
+/** A journal's valid summary as read: its cost, and the journal's state it names. */
+export interface HeldSpend {
+	readonly cost: number;
+	readonly state: fs.BigIntStats;
+}
+
+/** The cost a valid sidecar publishes for the file `fd` holds at `journal`, and that file's state now. */
+function heldSpend(journal: string, fd: number): HeldSpend | undefined {
+	try {
+		const state = fs.fstatSync(fd, { bigint: true });
+		const cost = sidecarSpend(journal, state);
+		return cost === undefined ? undefined : { cost, state };
+	} catch {
+		return undefined;
+	}
+}
+
+/** {@link heldSpend} of the file at `journal` (a `.jsonl` path), by its path. */
+export function heldJournalSpend(journal: string): HeldSpend | undefined {
+	if (!journal.endsWith(".jsonl")) return undefined;
+	try {
+		const state = fs.statSync(journal, { bigint: true });
+		const cost = sidecarSpend(journal, state);
+		return cost === undefined ? undefined : { cost, state };
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The change time (`ctime`, ns) each journal had after the last write this process made to it (an append, a title,
+ * a whole write, a rename or a link it bound its summary across), by resolved path: a writer that finds another change
+ * time before its next append met a write by another writer, and publishes no summary after it.
+ */
+const ownJournalChanges = new Map<string, bigint>();
+
+function noteOwnChange(journal: string, state: SpendFileIdentity): void {
+	ownJournalChanges.set(path.resolve(journal), state.ctimeNs);
+}
+
+/**
+ * Bind `held`'s cost to the file at `journal` as it is now (`state`, its `stat`), after this process wrote bytes of
+ * it that change no spend (a title in place), or moved or linked it (which moves its change time): only while it is
+ * the file and the length `held` names, so no other writer's append since is counted with it. Else the sidecar of
+ * `journal` goes.
+ */
+function bindHeldSpend(journal: string, held: HeldSpend, state: fs.BigIntStats): void {
+	try {
+		const text = sameJournalLength(held.state, state) ? encodeSpendSidecar(held.cost, state) : undefined;
+		if (text === undefined) {
+			removeSpendSidecar(journal);
+			return;
+		}
+		writeSpendSidecar(spendSidecarPath(journal), text);
+		noteOwnChange(journal, state);
+	} catch (err) {
+		logger.debug("Session spend summary not bound again", { journal, error: toError(err).message });
+	}
+}
+
+/** {@link bindHeldSpend} for the file `fd` holds at `journal`. */
+function restampSpendSidecar(journal: string, fd: number, held: HeldSpend): void {
+	try {
+		bindHeldSpend(journal, held, fs.fstatSync(fd, { bigint: true }));
+	} catch (err) {
+		logger.debug("Session spend summary not bound again", { journal, error: toError(err).message });
+	}
+}
+
+/**
+ * After a whole write renamed the staged file (`staged`, its `stat`) over `target`: publish `cost` in the sidecar
+ * of `journal` (the path the caller wrote), bound to that file, when `target` is still that file at that length.
+ * A failure leaves the sidecar naming another file: the journal's spend reads as unknown, and the write stands.
+ */
+function stampWholeSpend(target: string, journal: string, cost: number, staged: fs.BigIntStats): void {
+	try {
+		const now = fs.statSync(target, { bigint: true });
+		if (!sameJournalLength(now, staged)) return;
+		const text = encodeSpendSidecar(cost, now);
+		if (text === undefined) return;
+		writeSpendSidecar(spendSidecarPath(journal), text);
+		noteOwnChange(journal, now);
+	} catch (err) {
+		logger.debug("Session spend summary not published", { journal, error: toError(err).message });
+	}
+}
+
+/**
+ * After this process renamed or linked the journal `journal` to `nextJournal` (one file, so the same bytes), with
+ * `held` its valid summary read just before: the summary binds `nextJournal` as it is now (the rename moved the
+ * file's change time), and `journal`'s sidecar goes; with none held, `nextJournal`'s goes too (a replaced
+ * destination's). Only for `.jsonl` paths; best effort: a sidecar left naming another state reads as unknown.
+ */
+export function moveSpendSidecar(journal: string, nextJournal: string, held: HeldSpend | undefined): void {
+	if (!journal.endsWith(".jsonl") || !nextJournal.endsWith(".jsonl")) return;
+	removeSpendSidecar(journal);
+	if (!held) {
+		removeSpendSidecar(nextJournal);
+		return;
+	}
+	try {
+		bindHeldSpend(nextJournal, held, fs.statSync(nextJournal, { bigint: true }));
+	} catch (err) {
+		removeSpendSidecar(nextJournal);
+		logger.debug("Session spend sidecar not moved", { journal, nextJournal, error: toError(err).message });
+	}
+}
+
+/** Remove the spend sidecar of `journal` (a `.jsonl` path), if it has one. Best effort, as {@link moveSpendSidecar}. */
+export function removeSpendSidecar(journal: string): void {
+	if (!journal.endsWith(".jsonl")) return;
+	try {
+		fs.unlinkSync(spendSidecarPath(journal));
+	} catch (err) {
+		if (!isEnoent(err)) {
+			logger.debug("Session spend sidecar not removed", { journal, error: toError(err).message });
+		}
+	}
+}
+
+/**
+ * Bytes the spend sidecar of `journal` (a `.jsonl` path) holds on disk, 0 for a path with none: what a caller that
+ * removes a journal reclaims beside it, so what it reports reclaimed counts the sidecar it deleted.
+ */
+export function spendSidecarBytes(journal: string): number {
+	if (!journal.endsWith(".jsonl")) return 0;
+	const stat = fs.statSync(spendSidecarPath(journal), { throwIfNoEntry: false });
+	return stat?.isFile() ? stat.size : 0;
+}
+
+/**
+ * After the file journal `from` was copied byte for byte to `to` (a fork's artifact copy, a move across devices, an
+ * archive restore): bind to `to` the spend `held` publishes for `from`, read with {@link heldJournalSpend} **before**
+ * the copy, and only while `from` is still in the very state `held` names ({@link sameJournalState}) and `to` has
+ * that state's length. A write to `from` moves its change time, so an equal reading after the copy proves the bytes
+ * copied are the bytes `held` names — a reading taken only after the copy cannot, and binds a cost to bytes that
+ * never held it when the source was rewritten at the same length in between. Else `to` gets no valid summary (a
+ * sidecar copied with it names `from`'s file and is removed). Only for `.jsonl` paths; best effort.
+ */
+export function carrySpendSidecar(from: string, to: string, held: HeldSpend | undefined): void {
+	if (!from.endsWith(".jsonl") || !to.endsWith(".jsonl")) return;
+	try {
+		const copied = fs.statSync(to, { bigint: true });
+		const text = held === undefined ? undefined : carriedSidecar(from, to, held, copied);
+		if (text === undefined) removeSpendSidecar(to);
+		else writeSpendSidecar(spendSidecarPath(to), text);
+	} catch (err) {
+		if (!isEnoent(err)) logger.debug("Session spend summary not carried", { from, to, error: toError(err).message });
+	}
+}
+
+/**
+ * The sidecar text `to` may take for `held`, the summary read of `from` before the copy: none unless `from` is still
+ * in the state `held` names and `copied` (the destination now) has that length.
+ */
+function carriedSidecar(from: string, to: string, held: HeldSpend, copied: fs.BigIntStats): string | undefined {
+	let source: fs.BigIntStats | undefined;
+	try {
+		source = fs.statSync(from, { bigint: true });
+	} catch (err) {
+		if (!isEnoent(err)) throw err;
+		return undefined;
+	}
+	if (!sameJournalState(held.state, source)) {
+		logger.debug("Session spend summary not carried: the source changed while it was copied", { from, to });
+		return undefined;
+	}
+	return copied.size === held.state.size ? encodeSpendSidecar(held.cost, copied) : undefined;
+}
+
+/**
+ * How a journal of `storage` is named, so that one journal is one entry wherever it is counted. File storage
+ * resolves every path it is given, so two spellings of one path are one journal and the resolved path is the
+ * identity. A key-indexed store keeps a key exactly as it was given, so its key **is** the identity: two keys a
+ * filesystem would resolve to one path are two rows holding two journals, and naming them by the resolved path
+ * would drop one and read the other's spend for both.
+ *
+ * Every counter takes its identity from here rather than being told one, so no caller can supply the wrong rule.
+ *
+ * A storage this does not know takes the key-as-given branch, and that is a decision rather than an oversight:
+ * the two mistakes are not equal. Splitting one journal into two leaves the spend labelled `partial`, which is
+ * the label saying the amount is not to be trusted; merging two into one shows a wrong number as exact. The
+ * unknown case takes the side that keeps the label. Do not make it refuse or resolve without a storage that
+ * needs it: a refusal here fails a start-up over a shape no production store has.
+ */
+export function journalIdentity(storage: SessionStorage | undefined): (file: string) => string {
+	return storage instanceof FileSessionStorage ? file => path.resolve(file) : file => file;
+}
+
+/** Whether `name` is a spend sidecar's ({@link spendSidecarPath}): no transcript, whatever lists it. */
+export function isSpendSidecarName(name: string): boolean {
+	return name.endsWith(".jsonl.spend");
+}
+
+/**
+ * Whether `a` and `b` hold the same `size` bytes, read a chunk at a time so neither is held whole. Used only where
+ * a copy meets a journal already at its destination: everywhere else the copy knows what it wrote.
+ */
+async function sameFileBytes(a: string, b: string, size: number, slice: CopySlice): Promise<boolean> {
+	const left = Buffer.allocUnsafe(SAME_BYTES_CHUNK);
+	const right = Buffer.allocUnsafe(SAME_BYTES_CHUNK);
+	let first: number | undefined;
+	let second: number | undefined;
+	try {
+		first = fs.openSync(a, "r");
+		second = fs.openSync(b, "r");
+		for (let at = 0; at < size; at += SAME_BYTES_CHUNK) {
+			const want = Math.min(SAME_BYTES_CHUNK, size - at);
+			if (fs.readSync(first, left, 0, want, at) !== want) return false;
+			if (fs.readSync(second, right, 0, want, at) !== want) return false;
+			if (left.compare(right, 0, want, 0, want) !== 0) return false;
+			// Paired reads of a multi-gigabyte tree would otherwise hold the loop long enough to lapse a SQL
+			// session claim, which a retry over an unpublished tree reaches a journal at a time.
+			await yieldSlice(slice);
+		}
+		return true;
+	} catch {
+		return false;
+	} finally {
+		if (first !== undefined) fs.closeSync(first);
+		if (second !== undefined) fs.closeSync(second);
+	}
+}
+
+const SAME_BYTES_CHUNK = 256 * 1024;
+
+/**
+ * Publish `source`'s spend for the copy of it this process just wrote at `target`, bound to `written` — the state of
+ * the file **this copy's own descriptor** held, not a reading taken again by path. Between the create and the
+ * binding another writer can put a different file at that path; a reading by path would then bind the source's
+ * amount to that file's inode and publish a number for bytes it never held, while a binding to the descriptor's
+ * state simply stops matching whatever is at the path and reads as unknown.
+ *
+ * The summary is `held`, read of `source` before its bytes were copied, and it is published only while `source` is
+ * still in the very state `held` names ({@link sameJournalState}) and the file written has that state's length: a
+ * write to `source` moves its change time, so an equal reading after the copy proves the bytes copied are the bytes
+ * `held` names. Only the caller that wrote `target` may call this: it removes `target`'s sidecar when it cannot
+ * publish, which is its own write to undo.
+ */
+function publishCopiedSpend(
+	source: string,
+	target: string,
+	held: HeldSpend | undefined,
+	written: fs.BigIntStats,
+): void {
+	try {
+		const after = fs.statSync(source, { bigint: true, throwIfNoEntry: false });
+		const text =
+			held && after && sameJournalState(held.state, after) && written.size === held.state.size
+				? encodeSpendSidecar(held.cost, written)
+				: undefined;
+		if (text === undefined) removeSpendSidecar(target);
+		else writeSpendSidecar(spendSidecarPath(target), text);
+	} catch (err) {
+		logger.debug("Session spend summary not published for a copy", {
+			source,
+			target,
+			error: toError(err).message,
+		});
+	}
+}
+
+/** A tree copy's yield clock: when its slice began, and how many times it has yielded. */
+interface CopySlice {
+	since: number;
+	yields: number;
+}
+
+/** Yield the event loop when `slice` has run for {@link COPY_SLICE_MS}, and start the slice again. */
+async function yieldSlice(slice: CopySlice): Promise<void> {
+	if (performance.now() - slice.since < COPY_SLICE_MS) return;
+	await Bun.sleep(0);
+	slice.yields++;
+	slice.since = performance.now();
+}
+
+/** Longest a tree copy holds the event loop before it yields: one frame of a 60 Hz render. */
+const COPY_SLICE_MS = 8;
+const COPY_CHUNK = 1024 * 1024;
+
+/**
+ * Copy `source`'s bytes into a file this call creates at `target` and return the state of the file it wrote, read
+ * through its own descriptor. `replace` truncates a file already there (a move owns its destination); without it the
+ * create is exclusive and throws `EEXIST` where anything already holds the name.
+ *
+ * The copy runs a chunk at a time and yields the event loop every {@link COPY_SLICE_MS}, so neither a tree of many
+ * journals nor one journal of many megabytes holds the loop: a fork awaits this, and a startup that stalls is the
+ * complaint this whole member exists to answer.
+ */
+async function writeJournalCopy(
+	source: string,
+	target: string,
+	replace: boolean,
+	slice: CopySlice,
+	publishStart?: (create: () => number) => number,
+): Promise<fs.BigIntStats> {
+	const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (replace ? fs.constants.O_TRUNC : fs.constants.O_EXCL);
+	const from = fs.openSync(source, "r");
+	let to: number | undefined;
+	try {
+		const mode = fs.fstatSync(from).mode & 0o7777;
+		const buffer = Buffer.allocUnsafe(COPY_CHUNK);
+		let at = 0;
+		let read = 0;
+		const writeChunk = (fd: number): void => {
+			let written = 0;
+			while (written < read) written += fs.writeSync(fd, buffer, written, read - written, at + written);
+			at += read;
+		};
+		// A retry must not see a newly opened destination as an empty marker while its first bytes are pending.
+		const create = (): number => {
+			const fd = fs.openSync(target, flags, mode);
+			try {
+				read = fs.readSync(from, buffer, 0, buffer.length, at);
+				writeChunk(fd);
+				return fd;
+			} catch (err) {
+				fs.closeSync(fd);
+				throw err;
+			}
+		};
+		to = publishStart ? publishStart(create) : create();
+		while (read > 0) {
+			await yieldSlice(slice);
+			read = fs.readSync(from, buffer, 0, buffer.length, at);
+			writeChunk(to);
+		}
+		// The mode the open could not set (an existing file a move truncates, or a umask narrower than the source).
+		fs.fchmodSync(to, mode);
+		return fs.fstatSync(to, { bigint: true });
+	} finally {
+		fs.closeSync(from);
+		if (to !== undefined) fs.closeSync(to);
+	}
+}
+
+/**
+ * Publish `source`'s spend for a journal already at `target` that this copy did **not** write, when the two hold the
+ * same bytes. A journal's published spend is a fold of its own entries' recorded costs ({@link directSpendOf} over
+ * `session-usage.ts`, which reads each entry's `usage.cost.total` from the stored line and no price table), so equal
+ * bytes are equal spend and the summary is `target`'s own, not `source`'s borrowed. Nothing is removed here: the
+ * sidecar of a file this process did not write is not its to delete, so a destination that cannot be matched keeps
+ * whatever it published for itself.
+ *
+ * This is what repairs a genuine copy that an earlier attempt left without a summary: a retry meets its own bytes
+ * at the destination and publishes for them, where a skip alone would leave the journal unknown for good.
+ */
+async function repairMatchingCopy(source: string, target: string, slice: CopySlice): Promise<void> {
+	try {
+		const held = heldJournalSpend(source);
+		if (!held) return;
+		const copied = fs.statSync(target, { bigint: true, throwIfNoEntry: false });
+		if (!copied?.isFile() || copied.size !== held.state.size) return;
+		if (sidecarSpend(target, copied) === held.cost) return;
+		if (!(await sameFileBytes(source, target, Number(held.state.size), slice))) return;
+		const after = fs.statSync(source, { bigint: true, throwIfNoEntry: false });
+		if (!after || !sameJournalState(held.state, after)) return;
+		const now = fs.statSync(target, { bigint: true, throwIfNoEntry: false });
+		if (!now || !sameJournalState(copied, now)) return;
+		const text = encodeSpendSidecar(held.cost, now);
+		if (text !== undefined) writeSpendSidecar(spendSidecarPath(target), text);
+	} catch (err) {
+		logger.debug("Session spend summary not repaired for a copy", {
+			source,
+			target,
+			error: toError(err).message,
+		});
+	}
+}
+
+/**
+ * Copy every journal (`*.jsonl`, at any depth) of the artifacts tree `from` into `to`, publishing each copy's spend
+ * summary as it is made. The caller copies everything else (`fs.cp` with {@link notJournalOrSidecar} as its filter):
+ * this owns the journals so that **whether this copy wrote a file is known rather than inferred**. A destination
+ * journal's state cannot answer it — a journal that did not exist when the tree was read is in no reading of it, so
+ * "not as it was read" says nothing about who wrote it.
+ *
+ * A fork creates new journals exclusively and can replace an empty placeholder through the publish lock.
+ * {@link repairMatchingCopy} can publish spend for an occupied destination whose bytes match. A move owns its
+ * destination and can truncate it.
+ *
+ * A symlinked journal is left to the caller's copy and no summary is published for it: the link's target is not
+ * this tree's to bind.
+ *
+ * Each journal is its own best effort, so one failure costs that journal, not the rest, and every failure is
+ * returned: a caller that goes on to delete the source (`gc`'s cross-device move) must be able to tell "copied
+ * everything" from "copied what it could", and a directory the walk could not read is reported the same way. What
+ * a partial run leaves is consistent for spend: **no journal that is there carries a summary that is not its own
+ * bytes'**. It is not a promise that a journal there is whole — on Bun a create that fails part way (EFBIG) leaves
+ * the partial file behind where Node unlinks it, which `fs.cp` does too — but such a file gets no summary at all
+ * (`heldJournalSpend` reads none for it), so it reads as unknown rather than as a number. No summary claims
+ * anything about the tree around it: a short tree reads as a short tree, which
+ * `SessionManager.artifactsCopyPending` already holds the tracker off from reading as complete.
+ */
+export async function copyTreeJournals(
+	from: string,
+	to: string,
+	options: { replace: boolean },
+): Promise<{ failed: string[] }> {
+	const journals: Array<{ rel: string; file: string }> = [];
+	const failed: string[] = [];
+	// One clock for the whole tree: a per-journal clock never reaches the slice, because a small journal's copy,
+	// its summary read and its sidecar write are each far under it while five hundred of them are not.
+	const slice: CopySlice = { since: performance.now(), yields: 0 };
+	const storage = new FileSessionStorage();
+	await walkTreeJournals(from, "", (rel, file) => journals.push({ rel, file }), failed);
+	for (const { rel, file } of journals) {
+		const target = path.join(to, rel);
+		const yieldsBefore = slice.yields;
+		try {
+			if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === true) {
+				// Read the summary before the bytes are copied: it may only be published for the bytes it names.
+				const held = heldJournalSpend(file);
+				fs.mkdirSync(path.dirname(target), { recursive: true });
+				let written: fs.BigIntStats | undefined;
+				try {
+					written = await storage.copyJournal(file, target, options.replace, slice);
+				} catch (err) {
+					if (options.replace || !isEexist(err) || !fs.statSync(target, { throwIfNoEntry: false })?.isFile())
+						throw err;
+					const repaired = await storage.copyIntoEmptyJournal(file, target, held, slice);
+					if (!repaired) await repairMatchingCopy(file, target, slice);
+				}
+				if (written) publishCopiedSpend(file, target, held, written);
+			}
+		} catch (err) {
+			logger.debug("Session journal not copied", { source: file, target, error: toError(err).message });
+			failed.push(`${file}: ${toError(err).message}`);
+		}
+		// A turn that yielded nowhere inside reaches this: a collision the comparison left early, a symlink the
+		// caller's copy owns, a failure. A run of those holds the loop exactly as a run of copies would — on a
+		// tree whose destinations all collide it is the whole of the pause — while a turn that copied bytes has
+		// already yielded on the same clock, and asking twice only lengthens the gaps it was meant to shorten.
+		if (slice.yields === yieldsBefore) await yieldSlice(slice);
+	}
+	return { failed };
+}
+
+/**
+ * What {@link copyTreeJournals} and {@link notJournalOrSidecar} each take to be a journal, so the two are exact
+ * complements: the walk and the filter decide by the same question, and no journal goes down neither path. A path
+ * is a journal only where it is a regular file — a symlinked journal is the caller's copy to make, and a directory
+ * named like a journal or a sidecar is a directory.
+ */
+function journalKind(file: string): "journal" | "sidecar" | "other" {
+	if (!file.endsWith(".jsonl") && !isSpendSidecarName(file)) return "other";
+	if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() !== true) return "other";
+	return isSpendSidecarName(file) ? "sidecar" : "journal";
+}
+
+interface UncopiedJournalMark {
+	type: "uncopied-journal";
+	copyId: string;
+	cause: "missing-journal" | "unreadable-directory";
+	source: string;
+}
+
+/**
+ * Leave an empty journal where a named source journal could not be copied. An unlisted source directory gets a
+ * separate journal, since the names of the missing journals are unknown. Neither publishes a spend summary.
+ */
+export async function markUncopiedJournals(
+	storage: SessionStorage,
+	from: string,
+	to: string,
+): Promise<{ unmarked: string[] }> {
+	const copyId = crypto.randomUUID();
+	const keys: string[] = [];
+	const unread: string[] = [];
+	const unmarked: string[] = [];
+	try {
+		await storage.refresh?.(artifactsTreeScope(from, to));
+	} catch (err) {
+		logger.debug("Session journal tree not refreshed before marking", { from, error: toError(err).message });
+	}
+	listStoredJournals(storage, from, from, keys, unread);
+	// The key as the store gave it, with the source tree's prefix replaced by the destination's: a key-indexed
+	// store keeps a key exactly as written, so `src/./W.jsonl` and `src/W.jsonl` are two journals, and joining
+	// their parts through `path` would make them one and mark only one of the two.
+	for (const key of keys) {
+		const target = `${to}${key.startsWith(from) ? key.slice(from.length) : path.sep + path.basename(key)}`;
+		const mark: UncopiedJournalMark = { type: "uncopied-journal", copyId, cause: "missing-journal", source: key };
+		try {
+			if (await storage.exists(target)) continue;
+			// Reserving the identity first lets readers find it as soon as the empty journal appears.
+			const sidecar = `${target}.uncopied`;
+			const content = `${JSON.stringify(mark)}\n`;
+			const identity = await createUncopiedMark(storage, sidecar, content);
+			if (identity === "failed" || (identity === "taken" && !(await holdsUncopiedMark(storage, sidecar, mark)))) {
+				unmarked.push(target);
+				continue;
+			}
+			if ((await createUncopiedMark(storage, target, "")) === "failed") {
+				unmarked.push(target);
+			}
+		} catch (err) {
+			logger.debug("Uncopied session journal not marked", { target, error: toError(err).message });
+			unmarked.push(target);
+		}
+	}
+	for (const directory of unread) {
+		const target = await markUnreadDirectory(storage, to, directory, from, copyId);
+		if (target !== undefined) unmarked.push(target);
+	}
+	return { unmarked };
+}
+
+/** The absence precondition protects the journal of a writer that reached this name first. */
+async function createUncopiedMark(
+	storage: SessionStorage,
+	target: string,
+	content: string,
+): Promise<"made" | "taken" | "failed"> {
+	try {
+		await storage.writeTextAtomic(target, content, { expectedSize: null });
+		return "made";
+	} catch (err) {
+		if (err instanceof SessionWriteConflictError || isEexist(err)) return "taken";
+		logger.debug("Uncopied session journal not marked", { target, error: toError(err).message });
+		return "failed";
+	}
+}
+
+async function holdsUncopiedMark(storage: SessionStorage, target: string, mark: UncopiedJournalMark): Promise<boolean> {
+	const byteLength = Buffer.byteLength(JSON.stringify(mark)) + 1;
+	try {
+		const [body] = await storage.readTextSlices(target, byteLength + 1, 0);
+		if (Buffer.byteLength(body) !== byteLength) return false;
+		const existing = JSON.parse(body) as Partial<UncopiedJournalMark> | null;
+		return (
+			existing?.type === mark.type &&
+			existing.cause === mark.cause &&
+			existing.source === mark.source &&
+			typeof existing.copyId === "string" &&
+			existing.copyId.length === mark.copyId.length
+		);
+	} catch (err) {
+		if (isEnoent(err) || err instanceof SyntaxError) return false;
+		throw err;
+	}
+}
+
+/** Reuse a marker for the same source directory and leave other journals where they are. */
+async function markUnreadDirectory(
+	storage: SessionStorage,
+	to: string,
+	directory: string,
+	from: string,
+	copyId: string,
+): Promise<string | undefined> {
+	const stem = `uncopied-${(Bun.hash.crc32(directory) >>> 0).toString(16).padStart(8, "0")}`;
+	const mark: UncopiedJournalMark = {
+		type: "uncopied-journal",
+		copyId,
+		cause: "unreadable-directory",
+		source: directory,
+	};
+	const content = `${JSON.stringify(mark)}\n`;
+	let last = path.join(to, `${stem}.jsonl`);
+	for (let n = 0; n < UNREAD_MARK_TRIES; n++) {
+		const target = path.join(to, `${n === 0 ? stem : `${stem}-${n}`}.jsonl`);
+		last = target;
+		const made = await createUncopiedMark(storage, target, content);
+		if (made === "made") return undefined;
+		if (made === "failed") return target;
+		try {
+			if (await holdsUncopiedMark(storage, target, mark)) return undefined;
+		} catch (err) {
+			logger.debug("Uncopied mark candidate not read", { target, error: toError(err).message });
+			return target;
+		}
+	}
+	// Every name this directory's mark could take is held by a journal of its own. Say so: a loss nothing marks is
+	// the outcome this exists to prevent, and the reader of the log is the only one left to tell.
+	logger.warn("A session journal tree lost journals that could not be marked", { from, to, directory });
+	return last;
+}
+
+/**
+ * Each journal `storage` holds under `root`, at any depth, as the store spells it, into `keys`; each directory it
+ * could not list into `unread`. The same listing the status line reads, so what it cannot see here it cannot see
+ * there either.
+ */
+function listStoredJournals(
+	storage: SessionStorage,
+	root: string,
+	directory: string,
+	keys: string[],
+	unread: string[],
+): void {
+	let files: string[];
+	let dirs: string[];
+	try {
+		files = storage.listFilesSync(directory, "*.jsonl");
+		dirs = storage.listDirsSync(directory);
+	} catch (err) {
+		unread.push(directory);
+		logger.debug("Session journal directory not listed while marking", { directory, error: toError(err).message });
+		return;
+	}
+	keys.push(...files);
+	for (const name of dirs) listStoredJournals(storage, root, `${directory}${path.sep}${name}`, keys, unread);
+}
+
+/** How many derived names a mark tries before it reports that it cannot be made. */
+const UNREAD_MARK_TRIES = 64;
+
+/**
+ * `fs.cp`'s filter for a tree whose journals {@link copyTreeJournals} copies: everything but a journal file and a
+ * journal's sidecar. A sidecar copied verbatim names the source's file, so it is worth nothing at the destination,
+ * and beside a journal the copy skipped it would be a stray file nothing ever removes; every sidecar the
+ * destination gets is written by the journal copy, for the bytes it put there.
+ */
+export function notJournalOrSidecar(source: string): boolean {
+	const name = path.basename(source);
+	// A lockfile copied from a live source would make the destination wait for the source's process.
+	if (name.startsWith(".") && (name.endsWith(".jsonl.lock") || name.endsWith(".jsonl.lock.os"))) {
+		return !fs.lstatSync(source, { throwIfNoEntry: false })?.isFile();
+	}
+	return journalKind(source) === "other";
+}
+
+/** Call `visit` with each `.jsonl` file under `root`, at any depth, with its path relative to `root`. */
+async function walkTreeJournals(
+	root: string,
+	prefix: string,
+	visit: (rel: string, file: string) => void,
+	unread?: string[],
+): Promise<void> {
+	let entries: fs.Dirent[];
+	try {
+		entries = await fsp.readdir(path.join(root, prefix), { withFileTypes: true });
+	} catch (err) {
+		// A directory this walk could not read holds journals it will not copy: the caller is told rather than
+		// left to infer a complete tree from a silent walk.
+		unread?.push(`${path.join(root, prefix)}: ${toError(err).message}`);
+		return;
+	}
+	for (const entry of entries) {
+		const rel = prefix ? path.join(prefix, entry.name) : entry.name;
+		const file = path.join(root, rel);
+		// The same question the filter asks, so the two stay complements even where a directory entry carries no
+		// type (`DT_UNKNOWN`): a journal is a regular file whose name ends in `.jsonl`, and anything else is the
+		// caller's copy to make.
+		if (journalKind(file) === "journal") visit(rel, file);
+		else if (entry.isDirectory() || fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory() === true) {
+			await walkTreeJournals(root, rel, visit, unread);
+		}
+	}
+}
+
 class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
 	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
@@ -1093,6 +1805,12 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
+	/**
+	 * Whether this writer reopened the session path onto a file that replaced the one it opened, or met a write to its
+	 * file by another writer (a change time this process did not leave, {@link noteOwnChange}): the entries a spend
+	 * summary counts are then not known to be the file's, so it publishes none.
+	 */
+	#reopened = false;
 
 	constructor(
 		fpath: string,
@@ -1106,11 +1824,6 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#publishLock = options?.publishLock;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
-		// Ensure parent directory exists
-		const dir = path.dirname(fpath);
-		if (!fs.existsSync(dir)) {
-			fs.mkdirSync(dir, { recursive: true });
-		}
 		// Open file once, keep fd for lifetime
 		this.#fd = fs.openSync(
 			fpath,
@@ -1118,6 +1831,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		);
 		// Register for cleanup if abandoned without close()
 		writerRegistry.register(this, this.#fd, this);
+		// The file as this writer found it: a write by another writer after this moves its change time.
+		noteOwnChange(fpath, fs.fstatSync(this.#fd, { bigint: true }));
 	}
 
 	#heldFile(): { ino: bigint; dev: bigint } {
@@ -1152,6 +1867,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		}
 		this.#fd = nextFd;
 		this.#heldIdentity = undefined;
+		this.#reopened = true;
 		writerRegistry.register(this, nextFd, this);
 		const next = fs.fstatSync(nextFd, { bigint: true });
 		this.#heldIdentity = { ino: next.ino, dev: next.dev };
@@ -1220,7 +1936,28 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		}
 	}
 
-	appendSync(line: string): void {
+	/**
+	 * Publish `spend` in the journal's sidecar ({@link spendSidecarPath}), right after the line it goes with: bound to
+	 * the state of the file this writer's descriptor holds ({@link SpendFileIdentity}, its `fstat` now), and only where
+	 * that file's length before the line plus the line (`landed`) and its length now are the length the writer counted,
+	 * and this writer never reopened onto a replacement. One positioned write of the whole fixed-length sidecar: a
+	 * reader of a torn one finds its crc failing. A failure leaves a sidecar that names another state, so the journal's
+	 * spend reads as unknown; the append stands.
+	 */
+	#publishSpend(spend: SessionSpend, landed: number): void {
+		if (this.#reopened || landed !== spend.size) return;
+		const sidecar = spendSidecarPath(this.#fpath);
+		try {
+			const state = fs.fstatSync(this.#fd, { bigint: true });
+			if (state.size !== BigInt(spend.size)) return;
+			const text = encodeSpendSidecar(spend.cost, state);
+			if (text !== undefined) writeSpendSidecar(sidecar, text);
+		} catch (err) {
+			logger.debug("Session spend summary not published", { sidecar, error: toError(err).message });
+		}
+	}
+
+	appendSync(line: string, spend?: SessionSpend): void {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		// Write in-body so software crash after the call still sees the entry.
@@ -1228,23 +1965,32 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// memory until the next event-loop turn; process crash then lost every
 		// post-checkpoint event. flush/flushSync remain no-op drains (no fsync).
 		// The publish lock serializes the append against a concurrent rewrite's
-		// check-then-rename, which would otherwise erase the appended turn.
+		// check-then-rename, which would otherwise erase the appended turn; the
+		// spend summary is published under the same lock.
+		const append = (before: number): void => {
+			// A change time this process did not leave: another writer wrote the file since this process last did.
+			const own = ownJournalChanges.get(path.resolve(this.#fpath));
+			if (own === undefined || fs.fstatSync(this.#fd, { bigint: true }).ctimeNs !== own) this.#reopened = true;
+			this.#writeNow(line, before);
+			if (spend) this.#publishSpend(spend, before + Buffer.byteLength(line, "utf-8"));
+			noteOwnChange(this.#fpath, fs.fstatSync(this.#fd, { bigint: true }));
+		};
 		try {
 			if (this.#publishLock) {
 				this.#publishLock(
-					() => this.#writeNow(line, this.#reopenIfReplaced()),
+					() => append(this.#reopenIfReplaced()),
 					() => this.#holdsLivePath(),
 				);
 			} else {
-				this.#writeNow(line, fs.fstatSync(this.#fd).size);
+				append(fs.fstatSync(this.#fd).size);
 			}
 		} catch (err) {
 			throw this.#recordError(err);
 		}
 	}
 
-	async append(line: string): Promise<void> {
-		this.appendSync(line);
+	async append(line: string, spend?: SessionSpend): Promise<void> {
+		this.appendSync(line, spend);
 	}
 
 	async flush(): Promise<void> {
@@ -2002,18 +2748,13 @@ export class FileSessionStorage implements SessionStorage {
 	 * first and released last, so the lockfile claim below only ever runs
 	 * while this process provably owns the name.
 	 */
-	#withPublishLock(fpath: string, task: () => void): void {
+	#withPublishLock<T>(fpath: string, task: () => T): T {
 		const lockPath = this.#publishLockPath(fpath);
-		// The lock lives beside the session file: the directory may not exist
-		// yet when the first publish creates it (writeTextSync creates it for
-		// the temp file, but the lock claim runs first). Match that behavior
-		// so a first publish to a new directory does not fail with ENOENT.
-		this.ensureDirSync(path.dirname(lockPath));
 		const osGate = this.#acquireOsPublishLock(fpath, this.#osGatePath(lockPath));
 		try {
 			this.#acquirePublishLock(fpath, lockPath);
 			try {
-				task();
+				return task();
 			} finally {
 				this.#releasePublishLock(fpath, lockPath);
 			}
@@ -2290,28 +3031,27 @@ export class FileSessionStorage implements SessionStorage {
 		// A symlinked transcript is rewritten through its referent: the rename
 		// below would otherwise replace the link and strand the transcript it
 		// points at.
-		const target = sessionPublishTarget(fpath);
+		const target = options?.expectedSize === null ? fpath : sessionPublishTarget(fpath);
 		const dir = path.dirname(target);
 		this.ensureDirSync(dir);
 		const tempPath = sessionStagingPath(target);
+		// The staged file, renamed in below, is the file a spend summary of the write names.
+		let staged: fs.BigIntStats | undefined;
 		try {
 			stage(tempPath);
+			if (options?.spendCost !== undefined) staged = fs.statSync(tempPath, { bigint: true });
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
 		// The freshness check through the final rename runs under the
 		// cross-process publish lock: no cooperating writer can slip an
-		// append between the size check and the rename.
+		// append between the size check and the rename, or between the
+		// rename and the spend summary that names what it renamed in.
 		try {
 			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
-				try {
-					this.renameSync(tempPath, target);
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
-				}
+				this.#publishStaged(tempPath, target, options);
+				if (staged && options?.spendCost !== undefined) stampWholeSpend(target, fpath, options.spendCost, staged);
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
@@ -2319,23 +3059,31 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
+	/**
+	 * Rewrite the title slot in place. It moves the file's time, so a spend sidecar valid before is bound again to the
+	 * file as the write leaves it ({@link restampSpendSidecar}): a title changes no spend.
+	 */
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
-		const fd = fs.openSync(fpath, "r+");
-		try {
-			const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
-			let offset = 0;
-			while (offset < buf.length) {
-				const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-				if (written === 0) {
-					throw new Error("Short write");
+		const target = sessionPublishTarget(fpath);
+		this.#withPublishLock(target, () => {
+			const fd = fs.openSync(target, "r+");
+			try {
+				const held = heldSpend(fpath, fd);
+				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
+				let offset = 0;
+				while (offset < buf.length) {
+					const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+					if (written === 0) throw new Error("Short write");
+					offset += written;
 				}
-				offset += written;
+				noteOwnChange(fpath, fs.fstatSync(fd, { bigint: true }));
+				if (held) restampSpendSidecar(fpath, fd, held);
+			} catch (err) {
+				throw toError(err);
+			} finally {
+				fs.closeSync(fd);
 			}
-		} catch (err) {
-			throw toError(err);
-		} finally {
-			fs.closeSync(fd);
-		}
+		});
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -2512,6 +3260,7 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async writeText(path: string, content: string): Promise<void> {
+		if (path.endsWith(".jsonl")) return this.writeTextAtomic(path, content);
 		await Bun.write(path, content, { createPath: true });
 	}
 
@@ -2531,57 +3280,113 @@ export class FileSessionStorage implements SessionStorage {
 		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
 	}
 
+	copyJournal(source: string, target: string, replace: boolean, slice: CopySlice): Promise<fs.BigIntStats> {
+		const lockTarget = replace ? sessionPublishTarget(target) : target;
+		return writeJournalCopy(source, target, replace, slice, create => this.#withPublishLock(lockTarget, create));
+	}
+
+	/** Recover a zero-byte journal without replacing a writer's publication at the same path. */
+	async copyIntoEmptyJournal(
+		source: string,
+		target: string,
+		held = heldJournalSpend(source),
+		slice: CopySlice = { since: performance.now(), yields: 0 },
+	): Promise<boolean> {
+		const placeholder = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+		if (!placeholder?.isFile() || placeholder.size !== 0n) return false;
+		let copiedBytes = 0n;
+		const options: WriteTextAtomicOptions = {
+			expectedSize: 0,
+			commitGuard: () => {
+				const current = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+				return copiedBytes > 0n && current !== undefined && sameJournalState(placeholder, current);
+			},
+		};
+		return this.#publishAtomic(
+			target,
+			async staged => {
+				const written = await writeJournalCopy(source, staged, false, slice);
+				copiedBytes = written.size;
+				if (held?.state.size === copiedBytes) {
+					const after = fs.statSync(source, { bigint: true, throwIfNoEntry: false });
+					if (after && sameJournalState(held.state, after)) options.spendCost = held.cost;
+				}
+			},
+			options,
+			true,
+		);
+	}
+
 	/** Async {@link #publishSync}: stages via `stage`, then guard-checks and publishes without yielding. */
 	async #publishAtomic(
 		fpath: string,
 		stage: (tempPath: string) => Promise<void>,
 		options: WriteTextAtomicOptions | undefined,
-	): Promise<void> {
-		// As {@link #publishSync}: a symlinked transcript is rewritten through
-		// its referent, so the rename does not replace the link.
-		const target = sessionPublishTarget(fpath);
+		replaceEmpty = false,
+	): Promise<boolean> {
+		let published = false;
+		const target = replaceEmpty || options?.expectedSize === null ? fpath : sessionPublishTarget(fpath);
 		const dir = path.resolve(target, "..");
 		const tempPath = sessionStagingPath(target);
 		await fs.promises.mkdir(dir, { recursive: true });
+		let staged: fs.BigIntStats | undefined;
 		try {
 			await stage(tempPath);
+			if (options?.spendCost !== undefined) staged = fs.statSync(tempPath, { bigint: true });
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
-		// Guard-check + rename MUST NOT be separated by an await. A concurrent
-		// synchronous rewrite (flushSync -> #rewriteSynchronously) can otherwise
-		// publish a fresh body between the check and the rename, and this stale
-		// staged body would overwrite it. Sync rename closes that window.
-		if (options?.commitGuard && !options.commitGuard()) {
-			this.#discardTemp(tempPath, target);
-			return;
-		}
 		try {
-			// The publish lock spans the freshness check through the rename (and
-			// its EPERM fallback): a cooperating appender or rewrite cannot
-			// interleave, and appenders re-open a replaced path before writing.
+			if (options?.commitGuard && !options.commitGuard()) {
+				this.#discardTemp(tempPath, target);
+				return false;
+			}
+			// A replacement must hold the lock from the last check through publication.
 			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
-				try {
-					this.renameSync(tempPath, target);
+				if (options?.commitGuard && !options.commitGuard()) {
+					this.#discardTemp(tempPath, target);
 					return;
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
 				}
+				this.#publishStaged(tempPath, target, options, replaceEmpty);
+				if (staged && options?.spendCost !== undefined) stampWholeSpend(target, fpath, options.spendCost, staged);
+				published = true;
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
+		return published;
 	}
 
-	/**
-	 * Sync rename hook. Split from `rename` so `writeTextAtomic` can perform its
-	 * guard-then-publish step without a yield, and so tests can inject
-	 * Windows-style EPERM at the sync layer used by the atomic path.
-	 */
+	#publishStaged(
+		tempPath: string,
+		target: string,
+		options: WriteTextAtomicOptions | undefined,
+		replaceEmpty = false,
+	): void {
+		if (options?.expectedSize === null) {
+			// Even a writer outside this lock can take a free name. The kernel must test absence at publication.
+			try {
+				fs.linkSync(tempPath, target);
+			} catch (err) {
+				if (!isEexist(err)) throw err;
+				const actualSize = fs.lstatSync(target, { throwIfNoEntry: false })?.size ?? null;
+				throw new SessionWriteConflictError(target, null, actualSize);
+			}
+			this.#discardTemp(tempPath, target);
+			return;
+		}
+		this.#assertExpectedSize(target, options?.expectedSize);
+		try {
+			this.renameSync(tempPath, target);
+		} catch (err) {
+			// Moving the empty file aside before replacing it would hide the marker from readers.
+			if (replaceEmpty || !hasFsCode(err, "EPERM")) throw err;
+			this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+		}
+	}
+
 	renameSync(source: string, target: string): void {
 		fs.renameSync(source, target);
 	}
@@ -2667,16 +3472,51 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
+	/**
+	 * Rename `path`; a journal's spend summary follows it, bound again to the renamed file ({@link moveSpendSidecar}:
+	 * a rename moves the file's change time).
+	 */
 	async rename(path: string, nextPath: string): Promise<void> {
-		try {
-			await fs.promises.rename(path, nextPath);
-		} catch (err) {
-			throw toError(err);
-		}
+		this.#withPublishLock(nextPath, () => {
+			const held = heldJournalSpend(path);
+			this.renameSync(path, nextPath);
+			moveSpendSidecar(path, nextPath, held);
+		});
 	}
 
-	unlink(path: string): Promise<void> {
-		return fs.promises.unlink(path);
+	/** Remove `path`; a journal's spend sidecar goes with it. */
+	async unlink(path: string): Promise<void> {
+		if (!path.endsWith(".jsonl")) return fs.promises.unlink(path);
+		this.#withPublishLock(path, () => {
+			fs.unlinkSync(path);
+			removeSpendSidecar(path);
+		});
+	}
+
+	/**
+	 * {@link SessionStorage.readSpend}: per journal its `stat` and its sidecar ({@link spendSidecarPath}), never a
+	 * byte of the journal. A path that is no file is left out; a sidecar that cannot be read reads as unknown.
+	 */
+	async readSpend(paths: readonly string[]): Promise<Map<string, number | undefined>> {
+		const found = new Map<string, number | undefined>();
+		for (const file of paths) {
+			let state: fs.BigIntStats | undefined;
+			try {
+				state = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+			} catch (err) {
+				if (isMissingDirectory(err)) continue;
+				throw err;
+			}
+			if (!state?.isFile()) continue;
+			let cost: number | undefined;
+			try {
+				cost = sidecarSpend(file, state);
+			} catch (err) {
+				logger.debug("Session spend sidecar unreadable", { journal: file, error: toError(err).message });
+			}
+			found.set(file, cost);
+		}
+		return found;
 	}
 
 	drain(): Promise<void> {
@@ -2686,12 +3526,18 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	openWriter(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
-		const lockPath = this.#publishLockPath(fpath);
+		const target = sessionPublishTarget(fpath);
+		const lockPath = this.#publishLockPath(target);
 		const gatePath = this.#osGatePath(lockPath);
-		return new FileSessionStorageWriter(fpath, {
-			...options,
-			publishLock: (append, landed) => this.#withAppendLock(fpath, lockPath, gatePath, append, landed),
-		});
+		this.ensureDirSync(path.dirname(fpath));
+		return this.#withPublishLock(
+			target,
+			() =>
+				new FileSessionStorageWriter(fpath, {
+					...options,
+					publishLock: (append, landed) => this.#withAppendLock(fpath, lockPath, gatePath, append, landed),
+				}),
+		);
 	}
 
 	/** Run a synchronous session mutation under its cross-process lock. */
@@ -2706,6 +3552,7 @@ export class FileSessionStorage implements SessionStorage {
 	 * Throws {@link SessionLockError} while another writer holds the lock.
 	 */
 	replaceSessionFileSync(fpath: string, replacement: string, unchanged: () => boolean): boolean {
+		this.ensureDirSync(path.dirname(fpath));
 		let replaced = false;
 		this.#withPublishLock(fpath, () => {
 			if (!unchanged()) return;
@@ -2815,6 +3662,7 @@ export class FileSessionStorage implements SessionStorage {
 			if (!shouldDelete(content)) return false;
 
 			fs.unlinkSync(sessionPath);
+			removeSpendSidecar(sessionPath);
 			const artifactsDir = sessionPath.slice(0, -6);
 			try {
 				fs.rmSync(artifactsDir, { recursive: true, force: true });
@@ -3226,19 +4074,19 @@ class MemorySessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	appendSync(line: string): void {
+	appendSync(line: string, spend?: SessionSpend): void {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		try {
 			// O(1) append — push onto the path's indexed in-memory entry.
-			this.#storage.appendSync(this.#path, line);
+			this.#storage.appendSync(this.#path, line, spend);
 		} catch (err) {
 			throw this.#recordError(err);
 		}
 	}
 
-	async append(line: string): Promise<void> {
-		this.appendSync(line);
+	async append(line: string, spend?: SessionSpend): Promise<void> {
+		this.appendSync(line, spend);
 	}
 
 	async flush(): Promise<void> {
@@ -3397,6 +4245,8 @@ export class MemorySessionStorage implements SessionStorage {
 	// after that materialized chunk. Prefix/suffix reads binary-search byte
 	// offsets and join only the requested window.
 	#files = new Map<string, MemoryFileEntry>();
+	/** The spend summary each entry's last write published ({@link readSpend}); a rename keeps the entry and it. */
+	#spend = new WeakMap<MemoryFileEntry, SessionSpend>();
 
 	#requireEntry(path: string): MemoryFileEntry {
 		const entry = this.#files.get(path);
@@ -3417,23 +4267,27 @@ export class MemorySessionStorage implements SessionStorage {
 		if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
 			throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
 		}
-		this.#files.set(path, createMemoryFileEntry(content, Date.now()));
+		const entry = createMemoryFileEntry(content, Date.now());
+		this.#files.set(path, entry);
+		if (options?.spendCost !== undefined) this.#spend.set(entry, { cost: options.spendCost, size: entry.size });
 	}
 
 	async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
 		const entry = this.#requireEntry(path);
-		this.#files.set(
-			path,
-			createMemoryFileEntry(overlayTitleSlotContent(materializeMemoryEntry(entry), update), Date.now()),
-		);
+		const next = createMemoryFileEntry(overlayTitleSlotContent(materializeMemoryEntry(entry), update), Date.now());
+		this.#files.set(path, next);
+		// A title changes no spend: a summary valid before stays valid.
+		const spend = this.#spend.get(entry);
+		if (spend && spend.size === entry.size && next.size === entry.size) this.#spend.set(next, spend);
 	}
 
 	/**
 	 * Internal O(1) append used by {@link MemorySessionStorageWriter}. Lazily
 	 * creates the entry. External callers should go through `openWriter()`
-	 * rather than touching the mirror directly.
+	 * rather than touching the mirror directly. With `spend`, its summary is kept for the entry, valid while the
+	 * entry's length is `spend.size`.
 	 */
-	appendSync(path: string, chunk: string): void {
+	appendSync(path: string, chunk: string, spend?: SessionSpend): void {
 		const mtimeMs = Date.now();
 		let entry = this.#files.get(path);
 		if (!entry) {
@@ -3442,6 +4296,19 @@ export class MemorySessionStorage implements SessionStorage {
 		}
 		appendMemoryChunk(entry, chunk);
 		entry.mtimeMs = mtimeMs;
+		if (spend) this.#spend.set(entry, spend);
+	}
+
+	/** {@link SessionStorage.readSpend}: each held path's summary, valid while its entry has the length it names. */
+	async readSpend(paths: readonly string[]): Promise<Map<string, number | undefined>> {
+		const found = new Map<string, number | undefined>();
+		for (const file of paths) {
+			const entry = this.#files.get(file);
+			if (!entry) continue;
+			const spend = this.#spend.get(entry);
+			found.set(file, spend && spend.size === entry.size ? spend.cost : undefined);
+		}
+		return found;
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -3539,7 +4406,7 @@ export class MemorySessionStorage implements SessionStorage {
 
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
 		if (options?.commitGuard && !options.commitGuard()) return Promise.resolve();
-		this.writeTextSync(path, content, { expectedSize: options?.expectedSize });
+		this.writeTextSync(path, content, { expectedSize: options?.expectedSize, spendCost: options?.spendCost });
 		return Promise.resolve();
 	}
 

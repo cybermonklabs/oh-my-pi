@@ -1663,9 +1663,9 @@ describe("SqlSessionStorage start-up on tables another login made", () => {
 				sent.filter(sql => !NON_OWNER_OPENINGS.has(sql) && !NON_OWNER_STARTUP.some(allowed => allowed.test(sql))),
 			).toEqual([]);
 			// PostgreSQL looks first and makes nothing that is there; MySQL runs its no-op creates: the five tables, as
-			// before, and the id table.
+			// before, the spend table and the id table.
 			expect(sent.filter(sql => sql.startsWith("CREATE TABLE IF NOT EXISTS "))).toHaveLength(
-				adapter === "postgres" ? 0 : 6,
+				adapter === "postgres" ? 0 : 7,
 			);
 		});
 	}

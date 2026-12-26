@@ -19,6 +19,7 @@ import {
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
+import type { SessionSpend } from "./session-spend";
 import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
 import {
 	overlayTitleSlotContent,
@@ -239,7 +240,11 @@ export interface SessionStorageBackend {
 	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
-	 * UTF-8 byte length differs from `expectedSize`.
+	 * UTF-8 byte length differs from `expectedSize`. With `spend`, the writer's
+	 * spend summary over that content (`spend.size` its byte length), kept
+	 * beside the bytes in the same transaction or script, bound to this write
+	 * (see {@link readSpend}); without one, no summary the path held reads as
+	 * valid after the write.
 	 */
 	writeFull(
 		path: string,
@@ -247,6 +252,7 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		spend?: SessionSpend,
 	): Promise<void>;
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
@@ -256,7 +262,8 @@ export interface SessionStorageBackend {
 	 * rewrite's commit guard again at that end, and fails the stream when the
 	 * guard no longer passes. A stream that fails or yields a different byte
 	 * count replaces nothing. Optional: without it the storage passes one
-	 * string to {@link writeFull} and keeps no spool for a rewrite.
+	 * string to {@link writeFull} and keeps no spool for a rewrite. `spend` as
+	 * {@link writeFull} takes it.
 	 */
 	writeFullStream?(
 		path: string,
@@ -265,44 +272,64 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		spend?: SessionSpend,
 	): Promise<void>;
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
 	 * `path` before the append, which a backend that guards appends (SQL
 	 * storage that claims sessions) checks the shared backend's size against,
 	 * rejecting with `SessionWriteConflictError` when another writer changed
-	 * the file since; others ignore it.
+	 * the file since; others ignore it. With `spend` (`spend.size` the byte
+	 * length the writer expects after the line), the writer's spend summary,
+	 * kept in the same transaction or script as the line (see {@link readSpend}).
 	 */
-	append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void>;
+	append(path: string, line: string, mtimeMs: number, expectedSize?: number, spend?: SessionSpend): Promise<void>;
 	/**
 	 * Append `lines`, in order, as one write that stores all of them or none.
 	 * `expectedSize` is the size this store's index held for `path` before the
 	 * first line, checked once as {@link append} checks it; `mtimeMs` is the
-	 * last line's. Throw {@link SessionAppendBatchRolledBackError} only when
+	 * last line's, and `spend` the summary that goes with the last line, kept
+	 * as {@link append} keeps it. Throw {@link SessionAppendBatchRolledBackError} only when
 	 * the write is known to have stored none of them (its transaction rolled
 	 * back before COMMIT): the storage then appends them again, one
-	 * {@link append} each, each line taking its own outcome. Any other error
+	 * {@link append} each, each line taking its own outcome and its own summary. Any other error
 	 * fails every line, and none is appended again. Optional: without it the
 	 * storage appends a path's queued lines one {@link append} each.
 	 */
-	appendBatch?(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void>;
+	appendBatch?(
+		path: string,
+		lines: readonly string[],
+		mtimeMs: number,
+		expectedSize?: number,
+		spend?: SessionSpend,
+	): Promise<void>;
 	/**
 	 * Set the session's title metadata and time; its stored bytes and size stay as they are. Rejects with
-	 * `ENOENT`, writing nothing, when the store holds no session at `path`.
+	 * `ENOENT`, writing nothing, when the store holds no session at `path`. A spend summary valid before stays valid.
 	 */
 	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
+	/**
+	 * The spend summaries of `paths` ({@link SessionStorage.readSpend}): for each path the store holds, the cost of
+	 * the summary kept with its last write when that summary is bound to the stored state now (the length and the
+	 * write identity the backend binds), else `undefined`. One statement or script for all of `paths`; no stored
+	 * transcript byte read. Optional: without it every spend is unknown.
+	 */
+	readSpend?(paths: readonly string[]): Promise<Map<string, number | undefined>>;
 	/**
 	 * Remove `paths`. With `dir` (a key prefix ending in `/`), SQL backends
 	 * and Redis with a done path index also remove rows found under it when
 	 * the removal takes its locks. Redis without a done index removes only
 	 * `paths`. A later row is kept whole, with its parts, id row and references.
+	 * Spend summaries of what is removed go with it.
 	 */
 	remove(paths: string[], dir?: string): Promise<void>;
 	/**
 	 * Move `src` to `dst`, replacing `dst`. With `noReplace` a `dst` the shared
 	 * store holds, including one another client commits while the move runs,
-	 * makes it reject with `EEXIST` naming `dst` and change neither path.
+	 * makes it reject with `EEXIST` naming `dst` and change neither path. A spend
+	 * summary valid for `src` before the move is valid for `dst` after it; a
+	 * replaced `dst`'s goes.
 	 */
 	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
 	/**
@@ -413,6 +440,8 @@ interface QueuedLine {
 	readonly frame: IndexAppend;
 	readonly getError: (() => Error | undefined) | undefined;
 	readonly settled: PromiseWithResolvers<void>;
+	/** The writer's spend summary that goes with the line ({@link SessionStorageBackend.append}). */
+	readonly spend: SessionSpend | undefined;
 }
 
 /**
@@ -1462,7 +1491,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize, options?.spendCost);
 	}
 
 	/**
@@ -1476,16 +1505,23 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize, options?.spendCost);
 	}
 
 	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
-	#queueFullWrite(path: string, body: FullBody, expectedSize: number | null | undefined): void {
+	#queueFullWrite(
+		path: string,
+		body: FullBody,
+		expectedSize: number | null | undefined,
+		spendCost: number | undefined,
+	): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
-		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
+		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize, undefined, spendCost), {
+			trackDrain: true,
+		});
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
 	}
@@ -1662,6 +1698,18 @@ export class IndexedSessionStorage implements SessionStorage {
 	listAllSync(): string[] {
 		if (!this.#loadedAll) throw new SessionIndexScopeError(undefined);
 		return [...this.#index.keys()];
+	}
+
+	/**
+	 * {@link SessionStorage.readSpend}: the backend's summaries of `paths`, read from the store as it holds them now
+	 * (a write of this storage still queued is not there yet). A backend that keeps none reads every path it holds as
+	 * unknown.
+	 */
+	async readSpend(paths: readonly string[]): Promise<Map<string, number | undefined>> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		if (this.#backend.readSpend) return this.#backend.readSpend(paths);
+		await this.#loadPaths(paths);
+		return new Map(paths.filter(file => this.#index.has(file)).map(file => [file, undefined]));
 	}
 
 	/**
@@ -2181,7 +2229,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				await this.#enqueuePath(
 					path,
 					async () => {
-						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
+						await ready.publish(mtimeMs, options?.expectedSize, mayPublish, options?.spendCost);
 						if (refused) return false;
 					},
 					{ trackDrain: false },
@@ -2376,11 +2424,17 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * line's own outcome; its index frame and its bytes of this store's
 	 * queued appends ({@link #appendAdmission}) settle with it.
 	 */
-	_queueAppend(path: string, line: string, append: IndexAppend, getError?: () => Error | undefined): Promise<void> {
+	_queueAppend(
+		path: string,
+		line: string,
+		append: IndexAppend,
+		getError?: () => Error | undefined,
+		spend?: SessionSpend,
+	): Promise<void> {
 		const { mtimeMs } = append;
 		const bytes = byteLength(line);
 		this.#pushFrame(path, append);
-		const queued: QueuedLine = { line, bytes, frame: append, getError, settled: Promise.withResolvers() };
+		const queued: QueuedLine = { line, bytes, frame: append, getError, settled: Promise.withResolvers(), spend };
 		const gathering = this.#gathering.get(path);
 		if (gathering) gathering.push(queued);
 		else this.#queueBatch(path, [queued]);
@@ -2448,6 +2502,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					lines.map(queued => queued.line),
 					lines[lines.length - 1].frame.mtimeMs,
 					lines[0].frame.previous?.size ?? 0,
+					lines[lines.length - 1].spend,
 				);
 				for (const queued of lines) queued.settled.resolve();
 				return;
@@ -2458,7 +2513,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		for (const queued of lines) {
 			const error = queued.getError?.();
 			if (error) throw error;
-			await this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0);
+			await this.#backend.append(
+				path,
+				queued.line,
+				queued.frame.mtimeMs,
+				queued.frame.previous?.size ?? 0,
+				queued.spend,
+			);
 			queued.line = "";
 			queued.settled.resolve();
 		}
@@ -2757,20 +2818,20 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		return next;
 	}
 
-	appendSync(line: string): void {
+	appendSync(line: string, spend?: SessionSpend): void {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		// Local index is updated immediately; remote publish stays ordered on the
 		// path queue. Callers that need remote durability still await append()/flush().
 		const append = this.#storage._appendForWriter(this.#path, line);
-		void this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
+		void this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error, spend));
 	}
 
-	async append(line: string): Promise<void> {
+	async append(line: string, spend?: SessionSpend): Promise<void> {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		const append = this.#storage._appendForWriter(this.#path, line);
-		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
+		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error, spend));
 	}
 
 	async flush(): Promise<void> {

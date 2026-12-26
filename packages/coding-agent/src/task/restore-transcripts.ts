@@ -1,5 +1,12 @@
+import { applyEntryPatches as applyWindowEntryPatches } from "@oh-my-pi/pi-utils/entry-patches";
 import { isEnoent, isRecord, logger, tryParseJson } from "@oh-my-pi/pi-utils";
-import { hasRestorableTurn, readSessionExit } from "../session/exit-diagnostics";
+import { WINDOW_ENTRY_PATCH_HOOKS } from "../session/entry-patches";
+import {
+	hasRestorableTurn,
+	isInterruptedToolResult,
+	isInterruptedTurnAbort,
+	readSessionExit,
+} from "../session/exit-diagnostics";
 import {
 	activeBranch,
 	branchPath,
@@ -9,6 +16,7 @@ import {
 	sessionEntryLeafId,
 } from "../session/session-entries";
 import { parseSessionContent, visitSessionFile } from "../session/session-loader";
+import { applyToolResultPrunes } from "../session/tool-result-prunes";
 import {
 	readStoredSlices,
 	retryRacedRead,
@@ -32,45 +40,99 @@ function unreadable(key: string): void {
 	logger.warn("Subagent transcript unreadable; not restored", { key });
 }
 
+/** What a transcript's tail proves, read once ({@link finishedTail}). */
+interface TailRead {
+	/** The selected branch has no open turn: restore needs nothing more of this transcript. */
+	spawnCall?: SpawnCall;
+	/**
+	 * The time restore judges this transcript by ({@link lastMessageTime}), when the window holds the branch's
+	 * last message and so decides it: the same reading the full load gives. Undefined when the window cannot
+	 * decide it — the last message lies before the window, no record parsed, or no clock could read its time —
+	 * and then only the full load can answer.
+	 */
+	lastMessageAt?: number;
+	/**
+	 * What this read learned about the transcript's header: `"valid"` when it validated one, `"invalid"` when it
+	 * read the whole transcript and found none, and undefined when it could not tell — it read a window rather
+	 * than the file, the prefix it read holds no header it can validate, or the tail was torn mid-record. A
+	 * caller that records a known header for a transcript it leaves unread must have `"valid"`; one that reports
+	 * a transcript as unreadable must have `"invalid"`, since silence and a false alarm are both worse.
+	 */
+	header?: "valid" | "invalid";
+}
+
+/**
+ * When the last message of `branch` was written, in epoch ms; undefined with none or an unreadable time. A later
+ * process that only opens a subagent (to show it, say) runs exit recovery on a turn an earlier process cut off: it
+ * writes interrupted results for the pending calls ({@link isInterruptedToolResult}), which are passed over, then the
+ * interrupted-turn record ({@link isInterruptedTurnAbort}), which counts at the time it gives for the cut, not when it
+ * was written. Either can be the last that process wrote.
+ *
+ * Restore decides a subagent's eligibility by this time (`activeInLastRun`), and the bounded discovery below leaves
+ * a transcript unread by the same one, so the two cannot part ways: a record's own timestamp is not it.
+ */
+export function lastMessageTime(branch: readonly SessionEntry[]): number | undefined {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index]!;
+		if (entry.type !== "message" || isInterruptedToolResult(entry.message)) continue;
+		const at = isInterruptedTurnAbort(entry.message) ? entry.message.timestamp : Date.parse(entry.timestamp);
+		return Number.isFinite(at) ? at : undefined;
+	}
+	return undefined;
+}
+
 /**
  * A suffix can rule out recovery only when it proves the selected branch has no open turn.
  * A reset cuts off the prefix. A normal exit after the last message settles it unless that
  * message is a credential error. Neither proof depends on the message content: a patch outside
  * the window can change the content of even an apparently terminal assistant reply.
+ *
+ * A tail that proves neither still gives {@link TailRead.lastMessageAt} when the window holds the branch's last
+ * message, which can leave the transcript unread for another reason: the run restore goes on with did not write it.
  */
 async function finishedTail(
 	file: SubSessionFile,
 	storage: SessionStorage,
 	windowBytes = FIRST_TAIL_BYTES,
-): Promise<{ spawnCall: SpawnCall } | undefined> {
+): Promise<TailRead> {
 	let tail: string;
 	let head: string;
 	try {
 		[head, tail] = await readStoredSlices(storage, file.file, HEADER_BYTES, windowBytes);
 	} catch (error) {
-		if (isEnoent(error)) return undefined;
+		if (isEnoent(error)) return {};
 		throw error;
 	}
-	if (!tail.endsWith("\n")) return undefined;
+	if (!tail.endsWith("\n")) return {};
 	const whole = Buffer.byteLength(tail) < windowBytes;
 	const records: SessionEntry[] = [];
+	// What this read learns about the header. Nothing claims a header it did not read, and nothing calls a
+	// transcript unreadable on a window that simply could not show it one.
+	let header: "valid" | undefined;
 	if (whole) {
 		const loaded = parseSessionContent(tail);
-		if (loaded.invalidHeader || loaded.malformedRecords !== 0) return undefined;
+		if (loaded.invalidHeader) return { header: "invalid" };
+		// A file of no records has nothing a header could be invalid in, so the loader calls none invalid: that
+		// is no header read, it is a file with none, which a worker whose session wrote nothing yet also has.
+		// Only a header record that is really there is known good.
+		if (!loaded.entries.some(entry => isRecord(entry) && entry.type === "session")) return {};
+		header = "valid";
+		if (loaded.malformedRecords !== 0) return { header };
 		for (const entry of loaded.entries) {
-			if (!isRecord(entry) || !validBranchEntry(entry)) return undefined;
+			if (!isRecord(entry) || !validBranchEntry(entry)) return { header };
 			if (entry.type !== "session") records.push(entry);
 		}
 	} else {
 		// A settled tail cannot hide a missing or invalid header. If the bounded
 		// prefix cannot validate it, the ordinary loader decides and warns.
-		if (sessionHeaderIdInPrefix(head) === undefined) return undefined;
+		if (sessionHeaderIdInPrefix(head) === undefined) return {};
+		header = "valid";
 		const firstNewline = tail.indexOf("\n");
 		let objects = 0;
 		for (const line of tail.slice(firstNewline + 1).split("\n")) {
 			if (!line.trim()) continue;
 			const entry = tryParseJson<FileEntry>(line);
-			if (!isRecord(entry) || !validBranchEntry(entry)) return undefined;
+			if (!isRecord(entry) || !validBranchEntry(entry)) return { header };
 			objects++;
 			if (entry.type !== "session") records.push(entry);
 		}
@@ -86,32 +148,43 @@ async function finishedTail(
 			) {
 				return finishedTail(file, storage, windowBytes === FIRST_TAIL_BYTES ? SECOND_TAIL_BYTES : MAX_TAIL_BYTES);
 			}
-			return undefined;
+			return { header };
 		}
 	}
+	// The window's records as the full load would hold them: a prune or a patch of a record in the window was
+	// written after it, so it is in the window too. A patch of a record BEFORE the window has no target here and
+	// is no fault of the transcript, so this applies them under the hooks for a window, not for a whole file.
+	applyToolResultPrunes(records);
+	applyWindowEntryPatches(records, WINDOW_ENTRY_PATCH_HOOKS);
 	const init = records.findLast(entry => entry.type === "session_init");
 	const spawnCall = init || whole ? { spawnCallId: init?.spawnCallId } : {};
 	const entries = new Map(records.map(entry => [entry.id, entry]));
 	const last = records.at(-1);
-	if (!last) return undefined;
+	if (!last) return { header };
 	const leafId = whole ? resolveSessionLeafId(records) : sessionEntryLeafId(last);
-	if (leafId === null) return { spawnCall };
+	if (leafId === null) return { spawnCall, header };
 	const leaf = entries.get(leafId);
-	if (!leaf) return undefined;
+	if (!leaf) return { header };
+	// The window's branch is the selected branch from its leaf back to where the window starts, so the last
+	// message on it, when the window holds one, is the one the full load reads too; with none, the time restore
+	// judges by lies before the window and only that load can give it.
 	const branch = branchPath(leaf, entries);
+	const lastMessageAt = lastMessageTime(branch);
 	let normalExit = false;
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const entry = branch[i]!;
-		if (entry.type === "reset_boundary") return { spawnCall };
+		if (entry.type === "reset_boundary") return { spawnCall, lastMessageAt, header };
 		if (entry.type === "message") {
-			return normalExit && !hasRestorableTurn(branch) ? { spawnCall } : undefined;
+			return normalExit && !hasRestorableTurn(branch)
+				? { spawnCall, lastMessageAt, header }
+				: { lastMessageAt, header };
 		}
 		if (readSessionExit(entry)?.kind === "normal") normalExit = true;
 	}
 	if (normalExit && !whole && windowBytes < MAX_TAIL_BYTES) {
 		return finishedTail(file, storage, windowBytes === FIRST_TAIL_BYTES ? SECOND_TAIL_BYTES : MAX_TAIL_BYTES);
 	}
-	return undefined;
+	return { lastMessageAt, header };
 }
 
 function validBranchEntry(entry: FileEntry): boolean {
@@ -125,9 +198,27 @@ function validBranchEntry(entry: FileEntry): boolean {
 }
 
 /**
+ * The subagents a restore may still go on with: those active in the session's last run, as `restore.ts`
+ * judges them (`activeInLastRun`). Restore passes it so a transcript no rule can reach is left at its tail.
+ */
+export interface RestoreActivity {
+	/**
+	 * When the session's last run began, in epoch ms; undefined when the session records no run, where restore
+	 * goes on with nothing at all.
+	 */
+	lastRunStartedAt: number | undefined;
+	/** The ids a restore in that run relaunched: their transcripts are read whatever their tail says. */
+	relaunched: ReadonlySet<string>;
+}
+
+/**
  * Discover candidates first, in reverse tree order so a child can keep the full transcript of any
  * ancestor it needs before that ancestor is examined alone. Ambiguous tails use the same full
  * loader as export, but their entries are dropped immediately if no rule needs them.
+ *
+ * With `goesOnWith`, an ambiguous tail that proves the transcript was last written before that run
+ * began ends the reading of it: nothing restore can do reaches such a subagent, so the file is left
+ * unread rather than loaded whole. Without it every ambiguous tail is still followed by the full load.
  */
 export async function readRestoreTranscripts<T extends object>(
 	sessionFile: string,
@@ -139,6 +230,7 @@ export async function readRestoreTranscripts<T extends object>(
 		hasChildren: boolean,
 		transcript: string,
 	) => T,
+	goesOnWith?: RestoreActivity,
 ) {
 	const files = await listSubSessionFiles(sessionFile, storage);
 	const byKey = new Map(files.map(file => [file.key, file]));
@@ -165,10 +257,28 @@ export async function readRestoreTranscripts<T extends object>(
 			else await load(file, false);
 			continue;
 		}
-		const finished = await finishedTail(file, storage);
-		if (finished) {
-			spawnCalls.set(file.key, finished.spawnCall);
+		const tail = await finishedTail(file, storage);
+		if (tail.spawnCall) {
+			spawnCalls.set(file.key, tail.spawnCall);
 			continue;
+		}
+		// Restore goes on only with a subagent of the session's last run, judged by the time of its branch's last
+		// message ({@link lastMessageTime}, `activeInLastRun`). The tail gives that same time when it holds that
+		// message; when it is not past the run's start, and that run relaunched no agent of this id, no rule of
+		// restore's reaches this transcript, so it is left here. An ancestor of a transcript that is reached is
+		// still loaded, by the walk below.
+		if (goesOnWith && !goesOnWith.relaunched.has(file.agentId)) {
+			const since = goesOnWith.lastRunStartedAt;
+			// A session that records no run goes on with nothing at all, whatever any transcript says.
+			if (since === undefined || (tail.lastMessageAt !== undefined && tail.lastMessageAt <= since)) {
+				// Only a header this read proved is recorded as known; with none, the reader of the spawn call
+				// checks the header itself and warns when it cannot, as a full load of the transcript would. A
+				// read that already saw the whole transcript and found no header says so here, at no further
+				// read: an operator hears of a corrupt transcript whether or not anything goes on to use it.
+				if (tail.header === "valid") spawnCalls.set(file.key, {});
+				else if (tail.header === "invalid") unreadable(file.key);
+				continue;
+			}
 		}
 		const sub = await load(file, false);
 		if (!sub) continue;

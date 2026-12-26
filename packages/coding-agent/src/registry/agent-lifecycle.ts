@@ -26,7 +26,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
+import type { AgentSessionDisposeOptions, OwnedJobsEnd, SessionFinalUsage } from "../session/agent-session-types";
 import { isSameJournalFile, sessionJournalLiveness } from "../session/session-storage";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
@@ -661,13 +661,24 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				this.#registry.detachSession(id, ref);
 				this.#registry.setStatus(id, "parked", ref);
 
+				// The run's final spend, as the dispose hands it off once the run drained (never on a drain deadline). A
+				// session bridged from another thread carries it back in its dispose's reply.
+				let finalCost: number | undefined;
+				const onFinalUsage = (usage: SessionFinalUsage) => {
+					finalCost = usage.cost - usage.subagentCost;
+				};
 				try {
 					// A park happens while the process runs: it stops the agent's own jobs, so
 					// their subagents end stopped and stay revivable, and `omp --restore` leaves
 					// them. Only the process teardown cuts them off.
-					await session.dispose({ ownedJobsEnd: "stop" }, this.#teardown.signal);
+					await session.dispose({ ownedJobsEnd: "stop", onFinalUsage }, this.#teardown.signal);
 				} catch (error) {
 					logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: String(error) });
+					finalCost = undefined;
+				}
+				// The registry settles the run (settleRunCost) only with that spend.
+				if (finalCost !== undefined && Number.isFinite(finalCost) && finalCost >= 0) {
+					this.#registry.settleRunCost(id, finalCost, ref);
 				}
 			} finally {
 				// Only clear if we are still the in-flight entry: a later park replaces

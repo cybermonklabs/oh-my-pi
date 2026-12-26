@@ -21,7 +21,13 @@ import {
 	writeLinesToDescriptor,
 	writeLinesToDescriptorSync,
 } from "./session-storage";
+import type { SessionSpend } from "./session-spend";
 import { parseTitleSlotFromContent, type SessionTitleUpdate, titleUpdateFromSlot } from "./session-title-slot";
+
+/** The spend a whole write of `byteLength` bytes publishes for a writer's `cost`; none without one. */
+function spendOver(cost: number | undefined, byteLength: number): SessionSpend | undefined {
+	return cost === undefined ? undefined : { cost, size: byteLength };
+}
 
 /**
  * The prefix of the private temporary directory the spool files live in,
@@ -40,8 +46,15 @@ export interface FullBody {
 	/**
 	 * Store the body, unless `mayPublish` (the commit guard) answers false
 	 * before the write starts or, for a streamed write, at the stream's end.
+	 * With `spendCost`, the writer's spend over the body goes with the write
+	 * (`SessionStorageBackend.writeFull`), bound to the body's byte length.
 	 */
-	publish(mtimeMs: number, expectedSize: number | null | undefined, mayPublish?: () => boolean): Promise<void>;
+	publish(
+		mtimeMs: number,
+		expectedSize: number | null | undefined,
+		mayPublish?: () => boolean,
+		spendCost?: number,
+	): Promise<void>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
 	/** Free what the body holds, once its publish (and any read-back) has settled. */
@@ -469,9 +482,10 @@ export class FullBodies {
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
 			title,
-			publish: async (mtimeMs, expectedSize, mayPublish) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, spendCost) => {
 				if (mayPublish?.() === false) return;
-				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize);
+				const spend = spendOver(spendCost, Buffer.byteLength(content, "utf-8"));
+				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize, spend);
 			},
 			// The stored text as it is: the title metadata the read returns beside it is not the body's.
 			isStored: async () => (await this.#backend.readFull(path))?.text === content,
@@ -554,10 +568,19 @@ export class FullBodies {
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
-			publish: (mtimeMs, expectedSize, mayPublish) =>
+			publish: (mtimeMs, expectedSize, mayPublish, spendCost) =>
 				publishStream(
 					chunks =>
-						writeFullStream.call(this.#backend, path, chunks, kept.byteLength, mtimeMs, kept.title, expectedSize),
+						writeFullStream.call(
+							this.#backend,
+							path,
+							chunks,
+							kept.byteLength,
+							mtimeMs,
+							kept.title,
+							expectedSize,
+							spendOver(spendCost, kept.byteLength),
+						),
 					kept.chunks(),
 					mayPublish,
 				),
@@ -629,7 +652,7 @@ export class FullBodies {
 		return {
 			byteLength: measured.bytes,
 			title: measured.title,
-			publish: async (mtimeMs, expectedSize, mayPublish) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, spendCost) => {
 				try {
 					await publishStream(
 						chunks =>
@@ -641,6 +664,7 @@ export class FullBodies {
 								mtimeMs,
 								measured.title,
 								expectedSize,
+								spendOver(spendCost, measured.bytes),
 							),
 						streamLines(lines, measured),
 						mayPublish,
