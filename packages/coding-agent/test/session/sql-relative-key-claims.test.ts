@@ -19,7 +19,7 @@ import { SessionLeaseLostError, type SessionStorage } from "@oh-my-pi/pi-coding-
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb, STILL } from "./sql-session-lease-fixture";
-import { configs, header, transcript, turn, X, Y } from "./sol8-fixture";
+import { configs, header, transcript, turn, X, Y } from "./session-storage-identity-fixture";
 
 /** The relative key session X is stored under. */
 const REL = "target.jsonl";

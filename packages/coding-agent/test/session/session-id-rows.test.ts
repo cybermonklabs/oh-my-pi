@@ -141,7 +141,7 @@ const HEADER_BODIES: Record<string, { body: string; id: string | undefined }> = 
 	"a header with +1": { body: `${rawHeader(ID_A, '"n":+1')}${turn("t")}`, id: undefined },
 	"a header with a raw tab in a string": { body: `${rawHeader(ID_A, '"note":"a\tb"')}${turn("t")}`, id: undefined },
 	// Bytes outside a string that JSON's grammar has no place for (a NUL among them, which PostgreSQL's text cannot
-	// hold, is in the Redis cases of rv3-sol.test.ts).
+	// hold, is in the Redis cases of redis-session-id-index-consistency.test.ts).
 	"a vertical tab before the header": { body: `\v${rawHeader(ID_A, '"n":1')}${turn("t")}`, id: undefined },
 	"a form feed after the header": { body: `${rawHeader(ID_A, '"n":1').slice(0, -1)}\f\n${turn("t")}`, id: undefined },
 	"a no-break space before the header": { body: `\u00a0${rawHeader(ID_A, '"n":1')}${turn("t")}`, id: undefined },

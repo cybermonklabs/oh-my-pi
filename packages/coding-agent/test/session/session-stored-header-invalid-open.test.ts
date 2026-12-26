@@ -1,0 +1,28 @@
+import * as path from "node:path";
+import { type BunPlugin, plugin } from "bun";
+
+// Load the `.source` test and fixture files unchanged and register their tests in this bun:test module.
+const testSource = path.join(import.meta.dir, "session-stored-header-invalid-open.test.ts.source");
+const fixtureSource = path.join(import.meta.dir, "session-storage-identity-fixture.ts.source");
+const sourcePaths = [testSource, fixtureSource];
+const sourceFilter = new RegExp(
+	`^(?:${sourcePaths.map(file => file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})$`,
+);
+const originalInputs: BunPlugin = {
+	name: "invalid-open-original-inputs",
+	target: "bun",
+	setup(build) {
+		build.onResolve({ filter: /^\.\/session-storage-identity-fixture$/ }, args => {
+			if (args.importer === testSource) return { path: fixtureSource };
+			return undefined;
+		});
+		build.onLoad({ filter: sourceFilter }, async args => ({
+			contents: await Bun.file(args.path).text(),
+			loader: "ts",
+			resolveDir: import.meta.dir,
+		}));
+	},
+};
+plugin(originalInputs);
+// A static import would run before the exact-path TypeScript loader is registered.
+await import(testSource);

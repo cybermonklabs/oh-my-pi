@@ -61,7 +61,7 @@ const describeError = (err: unknown): string =>
  */
 async function world(c: Config, claims = false) {
 	await using setup = new AsyncDisposableStack();
-	const temp = TempDir.createSync("@rv3-opus-");
+	const temp = TempDir.createSync("@scoped-concur-");
 	setup.defer(() => temp.removeSync());
 	useAgentDir(setup, temp.join("agent"));
 	const cwd = temp.join("role");
@@ -70,7 +70,7 @@ async function world(c: Config, claims = false) {
 	const db = adapter === "redis" ? undefined : await openLeaseDb(adapter, c.url!);
 	if (db) setup.use(db);
 	const redis = adapter === "redis" ? new RedisClient(c.url!) : undefined;
-	const prefix = `rv3-opus:${crypto.randomUUID()}:`;
+	const prefix = `session-scoped-store-concurrency:${crypto.randomUUID()}:`;
 	if (redis)
 		setup.defer(async () => {
 			try {
@@ -219,9 +219,14 @@ for (const c of configs) {
 				await m.close();
 				const loaded = w.reader.isLoaded?.(file);
 				let syncAnswer: unknown;
+				// `describeError` bounds the logged line; the assertion below reads the error itself, since a
+				// display cap must not decide whether the error names the file (a long temp root pushed the path
+				// past the cap and failed the check for a reason the case does not test).
+				let syncThrew: Error | undefined;
 				try {
 					syncAnswer = w.reader.existsSync(file);
 				} catch (err) {
+					syncThrew = err as Error;
 					syncAnswer = describeError(err);
 				}
 				const asyncAnswer = await w.reader.exists(file);
@@ -234,7 +239,15 @@ for (const c of configs) {
 				const result = { loaded, syncAnswer, asyncAnswer, statAfterReload };
 				console.log("RELEASED_SYNC", c.kind, JSON.stringify(result));
 				expect(result.syncAnswer === false).toBe(false);
-				if (result.loaded === false) expect(String(result.syncAnswer)).toContain(file);
+				// The throw names the file: read it from the error, whose `path` the storage sets, or its whole
+				// message; never from the truncated display string.
+				if (result.loaded === false) {
+					expect(syncThrew).toBeDefined();
+					const names =
+						(syncThrew as { path?: string } | undefined)?.path === file ||
+						String(syncThrew?.message ?? "").includes(file);
+					expect(names).toBe(true);
+				}
 				expect(result.asyncAnswer).toBe(true);
 				expect(typeof result.statAfterReload).toBe("number");
 			} finally {

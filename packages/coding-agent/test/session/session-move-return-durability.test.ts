@@ -12,7 +12,7 @@ import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-age
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { useAgentDir } from "../helpers/settings-test-state";
-import { configs, transcript, X, Y } from "./sol8-fixture";
+import { configs, transcript, X, Y } from "./session-storage-identity-fixture";
 import { openLeaseDb, STILL } from "./sql-session-lease-fixture";
 
 /** Two stores on the same disposable backend, and an independent read of its stored bytes. */

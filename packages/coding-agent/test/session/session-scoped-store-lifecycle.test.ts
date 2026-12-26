@@ -63,7 +63,7 @@ const turn = (m: SessionManager, s: string) => {
  */
 async function world(c: (typeof configs)[number]) {
 	await using setup = new AsyncDisposableStack();
-	const temp = TempDir.createSync("@r3-sol-");
+	const temp = TempDir.createSync("@scoped-life-");
 	setup.defer(() => temp.removeSync());
 	useAgentDir(setup, temp.join("agent"));
 	const oldStore = defaultSessionStorage();
@@ -76,7 +76,7 @@ async function world(c: (typeof configs)[number]) {
 	const db = adapter === "redis" ? undefined : await openLeaseDb(adapter, c.url!);
 	if (db) setup.use(db);
 	const redis = adapter === "redis" ? new RedisClient(c.url!) : undefined;
-	const prefix = `r3-sol:${crypto.randomUUID()}:`;
+	const prefix = `scoped-store-lifecycle:${crypto.randomUUID()}:`;
 	if (redis)
 		setup.defer(async () => {
 			try {

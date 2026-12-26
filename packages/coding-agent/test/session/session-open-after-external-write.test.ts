@@ -28,14 +28,14 @@ const configs = [
  */
 async function world(c: (typeof configs)[number]) {
 	await using setup = new AsyncDisposableStack();
-	const temp = TempDir.createSync("@r3-stale-");
+	const temp = TempDir.createSync("@ext-stale-");
 	setup.defer(() => temp.removeSync());
 	useAgentDir(setup, temp.join("agent"));
 	const adapter = c.kind.startsWith("postgres") ? "postgres" : (c.kind as "sqlite" | "mysql" | "redis");
 	const db = adapter === "redis" ? undefined : await openLeaseDb(adapter, c.url!);
 	if (db) setup.use(db);
 	const redis = adapter === "redis" ? new RedisClient(c.url!) : undefined;
-	const prefix = `r3-stale:${crypto.randomUUID()}:`;
+	const prefix = `external-write-stale:${crypto.randomUUID()}:`;
 	if (redis)
 		setup.defer(async () => {
 			try {

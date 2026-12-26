@@ -21,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot, type SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
-import { configs, fixture, header, turn, X, Y } from "./sol8-fixture";
+import { configs, fixture, header, turn, X, Y } from "./session-storage-identity-fixture";
 
 /** At least the size from which `SessionManager` streams a stored transcript instead of reading it whole. */
 const STREAMED_BYTES = 8 * 1024 * 1024;

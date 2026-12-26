@@ -7,7 +7,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
-import { configs, fixture, header, turn, X } from "./sol8-fixture";
+import { configs, fixture, header, turn, X } from "./session-storage-identity-fixture";
 
 const prompt = "first user prompt";
 const shortSummary = "compaction recap";
