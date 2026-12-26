@@ -593,10 +593,7 @@ describe("RPC session settlement over RpcClient", () => {
 		}
 	}, 30_000);
 
-	// A follow-up sent to an idle session starts the queued-message drain: a continuation that streams before
-	// agent_start while its usage preflight runs. When the host takes the follow-up back, the
-	// preflight is cancelled with its only queued input: the continuation ends with no run, and
-	// no agent_end follows.
+	// Removing the only queued input cancels its preflight without starting a run.
 	test("waitForSettled resolves after remove_queued_message ends a queued-message drain held in the usage preflight", async () => {
 		await client.start();
 		const followUp = "hold-preflight: take me back";
@@ -604,18 +601,22 @@ describe("RPC session settlement over RpcClient", () => {
 		let removalSent = false;
 		let agentStartedAfterFollowUp = false;
 		let settledBeforeRemoval = false;
-		let settledAfterRemoval = false;
+		let settledAfterRemoval = 0;
+		const runEventsAfterFollowUp: string[] = [];
 		const firstRunSettled = Promise.withResolvers<void>();
 		const preflightHeld = Promise.withResolvers<void>();
 
 		const unsubEvent = client.onEvent(event => {
 			if (event.type === "agent_start" && followUpSent) agentStartedAfterFollowUp = true;
+			if (followUpSent && (event.type === "agent_start" || event.type === "agent_end")) {
+				runEventsAfterFollowUp.push(event.type);
+			}
 		});
 		const unsubSession = client.onSessionEvent(event => {
 			if (event.type === "notice" && event.message === "preflight held") preflightHeld.resolve();
 		});
 		const unsubSettled = client.onSessionSettled(() => {
-			if (removalSent) settledAfterRemoval = true;
+			if (removalSent) settledAfterRemoval++;
 			else if (followUpSent) settledBeforeRemoval = true;
 			else firstRunSettled.resolve();
 		});
@@ -648,9 +649,69 @@ describe("RPC session settlement over RpcClient", () => {
 			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: true });
 			await settled;
 			expect(settledBeforeRemoval).toBe(false);
-			expect(settledAfterRemoval).toBe(true);
+			expect(settledAfterRemoval).toBe(1);
 			expect(agentStartedAfterFollowUp).toBe(false);
 			expect(await client.getState()).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
+			await client.abort();
+			// A get_state round trip also drains frames queued before its reply.
+			expect(await client.getState()).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
+			expect(settledAfterRemoval).toBe(1);
+			expect(agentStartedAfterFollowUp).toBe(false);
+			expect(runEventsAfterFollowUp).toEqual([]);
+		} finally {
+			unsubEvent();
+			unsubSession();
+			unsubSettled();
+		}
+	}, 30_000);
+
+	test("abort stops a queued-message drain held before agent_start without a phantom run", async () => {
+		await client.start();
+		const followUp = "hold-preflight: abort before dispatch";
+		const preflightHeld = Promise.withResolvers<void>();
+		const firstRunSettled = Promise.withResolvers<void>();
+		const runEvents: string[] = [];
+		let followUpSent = false;
+		let settledAfterFollowUp = 0;
+		const unsubEvent = client.onEvent(event => {
+			if (followUpSent && (event.type === "agent_start" || event.type === "agent_end")) runEvents.push(event.type);
+		});
+		const unsubSession = client.onSessionEvent(event => {
+			if (event.type === "notice" && event.message === "preflight held") preflightHeld.resolve();
+		});
+		const unsubSettled = client.onSessionSettled(() => {
+			if (followUpSent) settledAfterFollowUp++;
+			else firstRunSettled.resolve();
+		});
+		try {
+			await client.prompt("say hello");
+			await withTimeout(firstRunSettled.promise, 10_000, "the first run never settled");
+			followUpSent = true;
+			await client.followUp(followUp);
+			await withTimeout(preflightHeld.promise, 10_000, "the drain never reached the usage preflight");
+			expect(await client.getState()).toMatchObject({
+				isSettled: false,
+				isStreaming: true,
+				queuedMessageCount: 1,
+			});
+			expect(runEvents).toEqual([]);
+
+			await client.abort();
+			expect(await client.getState()).toMatchObject({
+				isSettled: false,
+				isStreaming: false,
+				queuedMessageCount: 1,
+			});
+			expect(runEvents).toEqual([]);
+			expect(settledAfterFollowUp).toBe(0);
+
+			const settled = client.waitForSettled(3000);
+			void settled.catch(() => {});
+			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: true });
+			await settled;
+			expect(await client.getState()).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
+			expect(runEvents).toEqual([]);
+			expect(settledAfterFollowUp).toBe(1);
 		} finally {
 			unsubEvent();
 			unsubSession();
