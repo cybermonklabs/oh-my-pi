@@ -32,7 +32,13 @@ import type { Skill } from "../extensibility/skills";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
-import type { DroppedPrompt, InputOrigin } from "../session/agent-session-types";
+import type {
+	DroppedPrompt,
+	InputOrigin,
+	ManualPass,
+	ManualPassInitiator,
+	ManualPassReleaseContext,
+} from "../session/agent-session-types";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -85,6 +91,14 @@ export type YieldCompaction = ConversationPosition & {
 	instructions?: string;
 	mode?: CompactMode;
 };
+
+/**
+ * A queued `/compact` or `/handoff` that a release walk reached: the walk handed the rest of its batch, and the
+ * session's maintenance barrier, to `pass` (the successor record), and the terminal runs the command on it next.
+ */
+export type QueuedMaintenance =
+	| { kind: "compact"; pass: ManualPass; instructions?: string; mode?: CompactMode }
+	| { kind: "handoff"; pass: ManualPass; instructions?: string };
 
 export type SubmittedUserInput = {
 	text: string;
@@ -304,8 +318,9 @@ export interface InteractiveModeContext {
 	/** Point the inline hover band at a click-candidate id (or clear it). */
 	setClickHoverId(id: string | undefined): void;
 	/** Clear loader, transient HUD/pending containers, streaming state, and pending tools. `viewOnly`
-	 *  (focus switch, main session unchanged) keeps the main session's compaction queues. */
-	clearTransientSessionUi(options?: { viewOnly?: boolean }): void;
+	 *  (focus switch, main session unchanged) keeps the main session's compaction queues; `preserveQueue`
+	 *  (a handoff's own transcript replay) keeps the input queued during the handoff for its release. */
+	clearTransientSessionUi(options?: { viewOnly?: boolean; preserveQueue?: boolean }): void;
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: AgentSession["agent"];
@@ -369,11 +384,13 @@ export interface InteractiveModeContext {
 	noteDisplayableThinkingContent(message: AgentMessage): boolean;
 	proseOnlyThinking: boolean;
 	expandThinkingBlocks: boolean;
+	/** Input typed while a maintenance record holds the session (or behind a yield compaction); the
+	 *  record's release walk admits it from the head, one item at a time. */
 	compactionQueuedMessages: CompactionQueuedMessage[];
 	/** Compaction queued for the next yield; follow-ups sent after it wait in `compactionQueuedMessages`. */
 	yieldCompaction: YieldCompaction | undefined;
 	/** While a queued compaction runs, the conversation the input it held in `compactionQueuedMessages`
-	 *  belongs to; checked when that input is flushed. */
+	 *  belongs to; checked when that input is released. */
 	compactionQueueOrigin: ConversationPosition | undefined;
 	/** Settled user/assistant components reusable across post-compaction transcript rebuilds. */
 	transcriptMessageComponents: WeakMap<AgentMessage, Component>;
@@ -489,11 +506,25 @@ export interface InteractiveModeContext {
 		images?: ImageContent[],
 		options?: { preserveDraft?: boolean },
 	): void;
+	/** Send `compactionQueuedMessages` once an automatic pass has ended and no maintenance record owns them. */
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
+	/**
+	 * The release walk of a terminal-owned maintenance record (`pass.release`): admit the input queued during
+	 * the pass from the head of `compactionQueuedMessages`, each item before the next. `returnToEditor` hands
+	 * the batch back instead (the pass's replay or pre-release hook failed). Resolves with the queued
+	 * `/compact` or `/handoff` the walk handed a successor record to, if it reached one.
+	 */
+	releaseCompactionQueue(
+		pass: ManualPass,
+		context: ManualPassReleaseContext,
+		options?: { returnToEditor?: boolean },
+	): Promise<QueuedMaintenance | undefined>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
 	runYieldCompaction(): void;
 	/** Hand a queued `/compact` and the input in the compaction queue back to the editor, saying why. */
 	restoreCompactionQueueToEditor(status?: string): void;
+	/** Hand undelivered queued input back to the editor, oldest first and ahead of the current draft, saying why. */
+	returnQueuedInputToEditor(entries: readonly { text: string; images?: ImageContent[] }[], status: string): void;
 	/** Resolves once submissions reached the session (admission or pending-submission hand-off) or finished locally. */
 	waitForSubmissionDispatches(): Promise<void>;
 	/** True while a foreground submission is accepted but not yet handed to the session. */
@@ -622,13 +653,15 @@ export interface InteractiveModeContext {
 	handlePythonCommand(code: string, excludeFromContext?: boolean): Promise<void>;
 	handleMCPCommand(text: string): Promise<void>;
 	handleSSHCommand(text: string): Promise<void>;
+	/** `pass`: the maintenance record the caller already took for this compaction (it acquires none then). */
 	handleCompactCommand(
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin"> & { pass?: ManualPass },
 	): Promise<CompactionOutcome>;
-	handleHandoffCommand(customInstructions?: string): Promise<void>;
+	/** `pass`: the maintenance record a release walk handed this queued `/handoff` (it acquires none then). */
+	handleHandoffCommand(customInstructions?: string, options?: { pass?: ManualPass }): Promise<void>;
 	handleShakeCommand(mode: ShakeMode): Promise<void>;
 	handleMoveCommand(targetPath?: string): Promise<void>;
 	/** `/wt`: fork the checkout into a new worktree (keeping changes unless `keepChanges` is false) and move there. */
@@ -646,9 +679,11 @@ export interface InteractiveModeContext {
 	startRemoteLive(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
 	/** Start a `/record` screen capture, or stop the running one. */
 	toggleRecording(): Promise<void>;
+	/** `initiator`: who asked for the pass ("terminal" unless an extension's `ctx.compact()` did). */
 	executeCompaction(
 		customInstructionsOrOptions?: string | CompactOptions,
 		isAuto?: boolean,
+		initiator?: ManualPassInitiator,
 	): Promise<CompactionOutcome>;
 	openInBrowser(urlOrPath: string): void;
 	refreshSlashCommandState(cwd?: string): Promise<void>;

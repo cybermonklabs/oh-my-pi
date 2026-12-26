@@ -28,6 +28,7 @@ import {
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager, type SessionReducerBranchSnapshot } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
@@ -1940,6 +1941,103 @@ it("file: a stored-prompt I/O failure prevents startup hooks, then retry deliver
 		expect(manager.isHistoryLoaded()).toBe(false);
 	} finally {
 		if (hookManager) startupPromptHooks.delete(hookManager);
+		try {
+			await opened?.close();
+		} finally {
+			reset();
+		}
+	}
+}, 120_000);
+
+it("file: a prompt sent while /handoff restores a resumed session's stored prompt waits for the handoff", async () => {
+	using dir = TempDir.createSync("@omp-handoff-restore-window-");
+	const reset = deterministic();
+	let opened: OpenedSession | undefined;
+	const held = Promise.withResolvers<void>();
+	try {
+		const fixture = await seedPrompt(dir, false);
+		const storage = new FileSessionStorage();
+		opened = await openAgentSession(
+			fixture.file,
+			dir.path(),
+			storage,
+			{
+				...options(dir, "Build with ninja."),
+				// The fixture keeps a short tail after its compaction's cut: keep less of it, or nothing is left to hand off.
+				settings: Settings.isolated({
+					"providers.cacheRetention": "long",
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"compaction.keepRecentTokens": 1,
+				}),
+			},
+			answerFrom(16000),
+		);
+		const { manager, session } = opened;
+		expect(opened.path).toBe("partial");
+		expect(manager.isHistoryLoaded()).toBe(false);
+		const line = manager.readReducer(promptRecordsReducer, { record: fixture.digest }).storedPromptRecord?.line;
+		if (!line) throw new Error("Expected the stored prompt's physical range");
+		// The restore's exact-range read of the stored prompt, held while a prompt is sent.
+		const reading = Promise.withResolvers<void>();
+		const readRange = storage.readBytesRange.bind(storage);
+		const ranges = vi.spyOn(storage, "readBytesRange").mockImplementation(async (path, start, bytes) => {
+			reading.resolve();
+			await held.promise;
+			return readRange(path, start, bytes);
+		});
+		const enteredAdmission = Promise.withResolvers<void>();
+		let admissionSettled = false;
+		const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(
+			function (this: SessionMaintenance) {
+				const waiting = waitForCleanup.call(this);
+				enteredAdmission.resolve();
+				void waiting.then(() => {
+					admissionSettled = true;
+				});
+				return waiting;
+			},
+		);
+
+		const handoff = session.handoff();
+		const compacting = session.isCompacting;
+		let parked = false;
+		let prompt = Promise.resolve(false);
+		try {
+			await Promise.race([
+				reading.promise,
+				handoff.then(() => {
+					throw new Error("The handoff settled without reading the stored prompt");
+				}),
+			]);
+			prompt = session.prompt("the next task");
+			await enteredAdmission.promise;
+			await Promise.resolve();
+			await Promise.resolve();
+			parked = !admissionSettled;
+		} finally {
+			held.resolve();
+		}
+		const result = await handoff;
+		await prompt;
+
+		expect({ compacting, parked }).toEqual({ compacting: true, parked: true });
+		expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toContainEqual(line);
+		if (!result) throw new Error("Expected the handoff document");
+		const handoffRequest = opened.requests.findIndex(request =>
+			JSON.stringify(request.messages).includes("Write a handoff document"),
+		);
+		const promptRequest = opened.requests.findLastIndex(request =>
+			JSON.stringify(request.messages).includes("the next task"),
+		);
+		expect(handoffRequest).toBeGreaterThanOrEqual(0);
+		expect(promptRequest).toBeGreaterThan(handoffRequest);
+		expect(JSON.stringify(opened.requests[promptRequest]?.messages)).toContain(
+			JSON.stringify(result.document).slice(1, -1),
+		);
+	} finally {
+		held.resolve();
 		try {
 			await opened?.close();
 		} finally {

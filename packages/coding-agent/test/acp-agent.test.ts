@@ -57,6 +57,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { type BeginFakeManualPass, fakeManualPasses } from "./helpers/fake-manual-pass";
 import { rejectionOf } from "./helpers/rejection";
 
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -488,6 +489,16 @@ class FakeAgentSession {
 
 	async compact(instructions?: string, options?: unknown): Promise<void> {
 		this.compactCalls.push([instructions, options]);
+	}
+
+	/** The maintenance records `/compact` and `/handoff` took. */
+	manualPasses = fakeManualPasses();
+
+	beginManualPass: BeginFakeManualPass = (kind, initiator, options) =>
+		this.manualPasses.beginManualPass(kind, initiator, options);
+
+	get currentManualPass() {
+		return this.manualPasses.current;
 	}
 
 	async fork(): Promise<boolean> {
@@ -3113,6 +3124,33 @@ describe("ACP agent", () => {
 		await Bun.sleep(0);
 	});
 
+	it("cancels a compaction or handoff the SDK started while no turn runs, and stops nothing when none is held", async () => {
+		const harness = await createHarness();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.findSession(created.sessionId)!;
+		const abortReasons: Array<string | undefined> = [];
+		session.abort = async (options?: { reason?: string }) => {
+			abortReasons.push(options?.reason);
+			session.manualPasses.current?.abandonIfUnclaimed();
+		};
+		session.isStreaming = false;
+
+		// Control: nothing streams and no pass is held, so the client's stop has nothing to stop.
+		await harness.agent.cancel({ sessionId: created.sessionId });
+		expect(abortReasons).toEqual([]);
+
+		// An SDK `session.compact()` holds the session's record; no prompt turn owns it and nothing streams.
+		const pass = session.beginManualPass("compact", "sdk");
+		await harness.agent.cancel({ sessionId: created.sessionId });
+		expect({ abortReasons, outcome: pass.outcome }).toEqual({
+			abortReasons: [USER_INTERRUPT_LABEL],
+			outcome: "cancelled",
+		});
+
+		harness.abortController.abort();
+		await Bun.sleep(0);
+	});
+
 	it("closes the session when a cancelled pre-start prompt's cleanup times out", async () => {
 		const harness = await createHarness();
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
@@ -3853,8 +3891,9 @@ describe("ACP agent", () => {
 	});
 
 	// An ACP client's built-in command is input from outside the session: the runtime the ACP agent builds for
-	// it carries `origin: "outside"`, as a person's `/compact` does.
-	it("runs an ACP client's /compact with the origin of input from outside", async () => {
+	// it carries `origin: "outside"`, as a person's `/compact` does, and records its pass as the ACP client's,
+	// cancelled by the prompt turn's cancel.
+	it("runs an ACP client's /compact with the origin of input from outside, as the ACP client's pass", async () => {
 		const harness = await createHarness();
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 		const session = harness.findSession(created.sessionId)!;
@@ -3865,7 +3904,13 @@ describe("ACP agent", () => {
 			prompt: [{ type: "text", text: "/compact" }],
 		} as PromptRequest);
 
-		expect(session.compactCalls).toEqual([[undefined, { origin: "outside" }]]);
+		const [pass] = session.manualPasses.passes;
+		expect(session.compactCalls).toEqual([[undefined, { origin: "outside", pass }]]);
+		expect({ kind: pass?.kind, initiator: pass?.initiator, signal: pass?.callerSignal !== undefined }).toEqual({
+			kind: "compact",
+			initiator: "acp-slash",
+			signal: true,
+		});
 
 		harness.abortController.abort();
 		await Bun.sleep(0);

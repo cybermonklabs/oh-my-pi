@@ -53,6 +53,7 @@ import {
 	onToolExecutionEnd,
 	type PreparedInputContext,
 	type PreparedInputThinking,
+	type QueuedDeliveryHold,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -389,6 +390,9 @@ import type {
 	FreshSessionResult,
 	HandoffResult,
 	InputOrigin,
+	ManualPass,
+	ManualPassInitiator,
+	ManualPassKind,
 	ModelCycleResult,
 	OwnedJobsEnd,
 	Prewalk,
@@ -632,6 +636,7 @@ import {
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
+	type StagedReleaseMessage,
 } from "./session-maintenance";
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
@@ -1472,6 +1477,8 @@ type CustomPromptOptions = Pick<
 	| "throwOnDrop"
 	| "inputAdmission"
 	| "origin"
+	| "releasedBy"
+	| "dropKey"
 > & { queueChipText?: string; queueOnly?: boolean };
 
 interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
@@ -2431,6 +2438,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * for it.
 	 */
 	#postPromptTasks = new Map<Promise<unknown>, number | undefined>();
+	/** Resolved at the next model request, or once nothing is in flight: a released run passed its run-start poll. */
+	#releasedRunStartWaiters: Array<() => void> = [];
+	/**
+	 * A run in flight made its first model request since the in-flight count last rose from zero: latched, so a
+	 * release whose walk ends after that request (its prompt admitted, its first response still out) does not wait.
+	 */
+	#modelRequestSinceIdle = false;
+	/**
+	 * A turn a maintenance release admitted is among the runs in flight (cleared when nothing is in flight): a prompt
+	 * that waited on the record and wakes into it is queued behind it (R9.5); one that wakes into any other busy
+	 * state is refused as before.
+	 */
+	#releaseTurnInFlight = false;
+	/** The maintenance record whose release walk runs the current async context ({@link runReleasedBy}). */
+	readonly #releasedByContext = new AsyncLocalStorage<ManualPass>();
+	/** {@link onManualPassReturnedInput} listeners: a release's staged input its runs left queued goes back to them. */
+	readonly #manualPassReturnedInputListeners = new Set<(pass: ManualPass, messages: AgentMessage[]) => void>();
 	#postPromptTasksPromise: Promise<void> | undefined = undefined;
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
 	/**
@@ -2749,6 +2773,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
 			this.#beginComputerTurn();
+			// A new stretch of runs: none has made a model request yet.
+			this.#modelRequestSinceIdle = false;
 		}
 		return this.#inFlightEpoch;
 	}
@@ -2760,6 +2786,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// finishing has its bracket reset by it and ends here.
 		if (epoch === this.#inFlightEpoch) this.#promptInFlightCount = Math.max(0, this.#promptInFlightCount - 1);
 		if (this.#promptInFlightCount !== 0) return;
+		this.#releaseTurnInFlight = false;
+		this.#wakeReleasedRunStartWaiters();
 		// No run is in flight, whichever path started it: the hook prompt a preparation set for that run (one a queued
 		// batch it took set too) no longer governs what a rebuild sends.
 		this.#tools.clearTurnSystemPromptOverride();
@@ -3737,6 +3765,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#resetInFlight(stop?: StopUnwind): void {
 		this.#inFlightEpoch++;
 		this.#promptInFlightCount = 0;
+		this.#releaseTurnInFlight = false;
+		this.#wakeReleasedRunStartWaiters();
 		for (const [id, generation] of this.#clientPrompts) {
 			if (stop === undefined || generation <= stop.generation) this.#clientPrompts.delete(id);
 		}
@@ -4305,8 +4335,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#tools.syncAfterModelChange(previousEditMode, previousModel, options),
 			resetCurrentResponsesProviderSession: reason => this.#resetCurrentResponsesProviderSession(reason),
 			maybeAutoRedeemReset: activeBlockUnblockAtMs => this.#maybeAutoRedeemReset(activeBlockUnblockAtMs),
+			// A turn a maintenance release walk awaits (started inside `runReleasedBy`) carries that release to its
+			// end-of-turn recovery, which must not wait for the walk that awaits it.
 			runAutoCompaction: (reason, willRetry, options) =>
-				this.#maintenance.runAutoCompaction(reason, willRetry, options),
+				this.#maintenance.runAutoCompaction(reason, willRetry, {
+					...options,
+					walkAwaits: this.#releasedByContext.getStore(),
+				}),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
 			trackRecoveryTask: task => this.#trackPostPromptTask(task),
@@ -5030,6 +5065,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// its effort. Exact for `off` and every effort; no level reads as the compaction's default, as it did.
 			thinkingLevel: () => (this.agent.state.disableReasoning ? ThinkingLevel.Off : this.agent.state.thinkingLevel),
 			isDisposed: () => this.#isDisposed,
+			disposeSignal: () => this.#disposeAbortController.signal,
 			// A session held to its own chain never promotes to a model outside it.
 			modelFallbackDisabled: () => this.#disableModelFallback || this.#exclusiveRetryFallbackRole !== undefined,
 			isStreaming: () => this.isStreaming,
@@ -5079,6 +5115,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			disconnectFromAgent: () => this.#disconnectFromAgent(),
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
+			whenReleasedRunStarted: () => this.#whenRunPassedStart(),
+			continueReleasedBatch: (pass, hold, staged) => {
+				void this.#continueReleasedBatch(pass, hold, staged).catch(error =>
+					logger.warn("Delivering a maintenance release's staged input failed", {
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+			},
 			requiresVisibleCompaction: () => {
 				const model = this.model;
 				return (
@@ -5178,6 +5222,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
+			applyPendingPrompt: label => this.applyPendingPrompt(label),
 			generateHandoffDocument: (customInstructions, options) =>
 				this.#handoff.generateDocument(customInstructions, options),
 			removeAssistantMessageFromActiveContext: message =>
@@ -5195,13 +5240,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#models.setModelTemporary(model, thinkingLevel, options, "automatic"),
 			continueInNewRun: source => this.#continueInNewRun(source),
 			abort: options => this.abort(options),
-			abortHandoff: () => this.abortHandoff(),
+			abortHandoff: reason => this.#handoff.abortHandoff(reason),
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
 			),
+		);
+		// A model request comes after its run's run-start steering poll: a maintenance release's hold may end now.
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook(() => {
+				this.#modelRequestSinceIdle = true;
+				this.#wakeReleasedRunStartWaiters();
+			}),
 		);
 		// A request waits for a model switch in progress, so the first request on the new model carries its prompt.
 		this.addDisposer(
@@ -6356,7 +6408,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * to fit `to` when it does not, before the run's first request. When no compaction can fit it, the run
 	 * ends before any request with `context_overflow`. The requested model stays as it was.
 	 */
-	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<AgentRouteStop | undefined> {
+	async #installRoute({
+		from,
+		to,
+		signal,
+	}: {
+		from: Model;
+		to: Model;
+		signal: AbortSignal;
+	}): Promise<AgentRouteStop | undefined> {
 		const previousEditMode = this.#routeFromEditMode ?? this.#tools.resolveActiveEditMode();
 		this.#routeFromEditMode = undefined;
 		const passedOver = this.#routePassReason;
@@ -6386,7 +6446,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		};
 		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept, passedOver);
-		if (await this.#maintenance.fitContextToRoute(to)) {
+		// A run started inside a release walk's own step (`runReleasedBy`) does not wait for that walk to complete.
+		if (await this.#maintenance.fitContextToRoute(to, signal, this.#releasedByContext.getStore())) {
 			// The hook's choice read `to`'s usage health (`TurnRecovery.routeRequest`): the run's first call reads it
 			// no second time.
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
@@ -11921,6 +11982,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// that already holds records keeps that end until its own end supersedes it.
 		this.#settleCancelledContinuation();
 		this.#disposeAbortController.abort(new Error("Session disposed"));
+		// A compaction or handoff in flight ends here, not after the teardown that follows (a draft save, the
+		// shutdown hook): a summary that lands meanwhile must not commit into a session that is going away. Its
+		// record's queued-delivery hold ends with it, and so does a completed release's that still holds staged input.
+		void this.#maintenance.abortCompaction();
+		this.#maintenance.releaseQueuedDeliveryHolds();
 		// Its runs are over from here, not from whenever the teardown that follows
 		// finishes: a wrapper that awaits other cleanup between the two leaves a
 		// window in which this session still claims to be running a call, and a
@@ -12518,6 +12584,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// calls, and error state. agent.reset() keeps the model and system prompt.
 		this.#releaseQueuedInputReservations();
 		this.agent.reset();
+		// A completed maintenance release's hold has nothing left to put first.
+		this.#maintenance.releaseQueuedDeliveryHolds();
 		// The cached conversation went with it: the next user turn on `auto` classifies its level again.
 		this.#models.releaseAutoThinkingLevel();
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
@@ -13719,12 +13787,84 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
 	}
 
-	/** Compact the active session history. */
-	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
-		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt compact");
-			return this.#maintenance.compact(customInstructions, options);
-		});
+	/**
+	 * Compact the active session history. The stored prompt settles inside the pass, behind its prompt barrier.
+	 * `options.pass` is the record the caller took at dispatch ({@link beginManualPass}): it must be the session's,
+	 * a compaction's and unclaimed, else "Stale maintenance pass". Without it the call takes one ("sdk", with
+	 * `options.signal` linked to its cancel) before anything else.
+	 */
+	async compact(
+		customInstructions?: string,
+		options?: CompactOptions & { pass?: ManualPass },
+	): Promise<CompactionResult> {
+		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
+	}
+
+	/**
+	 * Take the session's record for a manual compaction or handoff, synchronously, at dispatch. Refused before any
+	 * side effect (no live-turn abort, no speculation cancel, no event): a disposed session
+	 * (`MaintenanceRefusedError`), an already aborted `signal` (the kind's cancellation), a held record or, for a
+	 * handoff, an automatic pass that installed its controller (`MaintenanceBusyError` naming it). From here
+	 * `isCompacting` is true, prompts park on the record, queued input is held back, and every cancel (Esc, abort,
+	 * `signal`, disposal) goes through it. Pass it to `compact`/`handoff` as `options.pass`, and call
+	 * `abandonIfUnclaimed()` in a `finally` for every path that may not reach that call.
+	 */
+	beginManualPass(
+		kind: ManualPassKind,
+		initiator: ManualPassInitiator,
+		options?: { signal?: AbortSignal; releaseOwner?: "terminal" | "record" },
+	): ManualPass {
+		return this.#maintenance.beginManualPass(kind, initiator, options);
+	}
+
+	/** The record of the manual compaction or handoff that holds the session, if any. */
+	get currentManualPass(): ManualPass | undefined {
+		return this.#maintenance.currentManualPass;
+	}
+
+	/** Called once per record, synchronously at its settle (id, kind, initiator and outcome on the record). */
+	onManualPassSettled(listener: (pass: ManualPass) => void): () => void {
+		return this.#maintenance.onManualPassSettled(listener);
+	}
+
+	/** Called when a terminal-owned record's body reaches "awaiting-release", before its `compact`/`handoff` returns. */
+	onManualPassAwaitingRelease(listener: (pass: ManualPass) => void): () => void {
+		return this.#maintenance.onManualPassAwaitingRelease(listener);
+	}
+
+	/**
+	 * Run `fn` as part of `pass`'s release walk: every prompt, steer, follow-up, custom prompt or `sendUserMessage`
+	 * admitted inside its async context carries `releasedBy: pass` unless it names a token itself (an extension
+	 * command's handler that sends a message, for one, so it neither parks on the record nor waits for it). The
+	 * token is checked as an explicit one is (by id, while that release runs). Once a cancel revoked that release,
+	 * input from the context is dropped as an explicit stale token's is; after a release that completed, it carries
+	 * no token and is admitted as ordinary input.
+	 */
+	runReleasedBy<T>(pass: ManualPass, fn: () => Promise<T>): Promise<T> {
+		return this.#releasedByContext.run(pass, fn);
+	}
+
+	/**
+	 * `explicit`, else the release token of the current async context: while that release runs, and after a cancel
+	 * revoked it (so the revoked-token guard drops what the walk's step sends after the cancel). After a release that
+	 * completed, input from its context is ordinary input.
+	 */
+	#releasedBy(explicit: ManualPass | undefined): ManualPass | undefined {
+		if (explicit) return explicit;
+		const implicit = this.#releasedByContext.getStore();
+		if (!implicit) return undefined;
+		const current = this.#maintenance.releaseStager(implicit) !== undefined;
+		return current || this.#maintenance.releaseRevoked(implicit) ? implicit : undefined;
+	}
+
+	/**
+	 * Called with the messages a terminal release staged that its run and its one continuation (or a retry) both
+	 * left queued (R8.4): they are already out of the queues, in staging order, for the terminal to put back in its
+	 * editor ahead of newer drafts. Input queued meanwhile by other surfaces is then delivered as usual.
+	 */
+	onManualPassReturnedInput(listener: (pass: ManualPass, messages: AgentMessage[]) => void): () => void {
+		this.#manualPassReturnedInputListeners.add(listener);
+		return () => this.#manualPassReturnedInputListeners.delete(listener);
 	}
 
 	/** Cancel active manual, automatic, and handoff maintenance, preserving an optional source reason. */
@@ -14828,6 +14968,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `holdUntilNextRun` holds it, and resolves `true`.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
+		const releasedBy = this.#releasedBy(options?.releasedBy);
+		if (releasedBy !== options?.releasedBy) options = { ...options, releasedBy };
 		const idleSteer = options?.streamingBehavior === "steer" && !this.isStreaming ? options.idleSteer : undefined;
 		if (idleSteer) {
 			await this.steer(text, options?.images, {
@@ -15015,11 +15157,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// reconnects the agent after preserving queues; `/handoff` commits a new
 			// history. Prompt setup waits for all three, and a prompt parked by a manual
 			// pass supersedes its interrupted-turn resume only if it claims the session.
-			// Locally handled commands and failed dispatches release that claim.
-			const release = await this.#maintenance.waitForMaintenanceCleanup();
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+			// Locally handled commands and failed dispatches release that claim. A prompt the record's own release
+			// admits (`releasedBy`) skips that record's barrier.
+			const parkedOnRecord = this.#maintenance.manualPassBarrier(options?.releasedBy) !== undefined;
+			const release = await this.#maintenance.waitForMaintenanceCleanup(options?.releasedBy);
+			if (!release) {
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, parkedOnRecord);
+			}
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, parkedOnRecord);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -15048,9 +15194,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		/**
+		 * The prompt waited on a maintenance record. Admitted in order, not refused: when it wakes while a turn (the
+		 * one the record's release started) is in flight, it is queued as a follow-up behind the staged batch.
+		 */
+		parkedOnRecord = false,
 	): Promise<boolean> {
 		let admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
+		// A prompt a maintenance release admits is dropped once that release no longer runs (Esc, /new).
+		const revoked = this.#maintenance.releasedByCancellation(options?.releasedBy);
+		if (revoked) throw revoked;
 		if (!admission && this.isStreaming) admission = options?.prepareInput?.(true);
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
@@ -15136,7 +15290,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const heldSteer = options?.streamingBehavior === "steer" && !this.isStreaming ? options.idleSteer : undefined;
 		if (this.isStreaming || heldSteer) {
 			this.#pendingRunSetups.delete(outcome);
-			const streamingBehavior = options?.streamingBehavior;
+			const streamingBehavior =
+				options?.streamingBehavior ?? (parkedOnRecord && this.#releaseTurnInFlight ? "followUp" : undefined);
 			if (!streamingBehavior) {
 				// Busy because the agent owns a turn: that turn supersedes the interrupted
 				// one (after compaction it is the queued-message drain). Busy only from
@@ -15168,6 +15323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nextRun: heldSteer !== undefined,
 				queueId: heldSteer?.queueId,
 				onTaken: heldSteer?.onTaken,
+				releasedBy: options?.releasedBy,
 			});
 			if (admission?.withdrawn) return false;
 			// A held steer starts no turn, so it claims nothing.
@@ -15237,6 +15393,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
+		// The release that admitted this prompt may have been revoked while it was prepared: it starts no turn and
+		// joins no queue. No await sits between this check and the turn start or the queue push below.
+		const revokedAfterPreparation = this.#maintenance.releasedByCancellation(options?.releasedBy);
+		if (revokedAfterPreparation) {
+			admission?.finish();
+			this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
+			outcome.sessionClaimed = false;
+			throw revokedAfterPreparation;
+		}
 
 		// A concurrent prompt() can start a turn during the awaits above: image
 		// normalization and the vision-description call suspend after the
@@ -15249,7 +15414,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `idleSteer` never gets here: the early branch queued or held it.)
 		if (this.isStreaming) {
 			this.#pendingRunSetups.delete(outcome);
-			const streamingBehavior = options?.streamingBehavior;
+			const streamingBehavior =
+				options?.streamingBehavior ?? (parkedOnRecord && this.#releaseTurnInFlight ? "followUp" : undefined);
 			if (!streamingBehavior) {
 				this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
 				outcome.sessionClaimed = this.agent.state.isStreaming;
@@ -15270,6 +15436,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				releasedBy: options?.releasedBy,
 			});
 			if (admission?.withdrawn) return false;
 			outcome.sessionClaimed = queued;
@@ -15330,6 +15497,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let dispatchResult: boolean | CostCapRefusal;
 		try {
 			this.#pendingRunSetups.delete(outcome);
+			// A prompt the maintenance record's release admitted starts this turn: the record's resume yields to it.
+			if (this.#maintenance.noteReleasedTurn(options?.releasedBy)) this.#releaseTurnInFlight = true;
 			dispatchResult = await this.#promptWithMessage(message, expandedText, {
 				...options,
 				followUpBatch: followUps,
@@ -15394,6 +15563,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "tag">,
 		options?: CustomPromptOptions,
 	): Promise<boolean> {
+		const releasedBy = this.#releasedBy(options?.releasedBy);
+		if (releasedBy !== options?.releasedBy) options = { ...options, releasedBy };
 		if (options?.inputAdmission?.withdrawn) return false;
 		// Disposal rejects new work at once ({@link beginDispose}): a custom prompt made after it is dropped here, as
 		// prompt() drops one. One admitted before disposal still runs to a settled turn.
@@ -15418,11 +15589,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			// Same barrier/claim protocol as prompt(): skill invocations, collab peer
 			// prompts and the CLI initial message must not start during idle/manual
-			// compaction or before a handoff commits its history.
-			const release = await this.#maintenance.waitForMaintenanceCleanup();
-			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
+			// compaction or before a handoff commits its history. A skill the record's own release admits
+			// (`releasedBy`) skips that record's barrier.
+			const parkedOnRecord = this.#maintenance.manualPassBarrier(options?.releasedBy) !== undefined;
+			const release = await this.#maintenance.waitForMaintenanceCleanup(options?.releasedBy);
+			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps, parkedOnRecord);
 			try {
-				return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
+				return await this.#dispatchCustomPrompt(message, options, outcome, followUps, parkedOnRecord);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -15439,7 +15612,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedCustomPrompt(
 		message: Pick<CustomMessage, "content">,
-		options: Pick<CustomPromptOptions, "inputAdmission" | "queueChipText"> | undefined,
+		options: Pick<CustomPromptOptions, "inputAdmission" | "queueChipText" | "dropKey"> | undefined,
 		followUps: PromptFollowUps | undefined,
 	): void {
 		if (!followUps?.held) return;
@@ -15449,7 +15622,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: message.content.filter((part): part is ImageContent => part.type === "image");
 		this.#reportDroppedPrompt(
 			options?.queueChipText ?? this.#getCustomMessageTextContent(message),
-			{ images: images.length > 0 ? images : undefined, inputAdmission: options?.inputAdmission },
+			{
+				images: images.length > 0 ? images : undefined,
+				inputAdmission: options?.inputAdmission,
+				dropKey: options?.dropKey,
+			},
 			followUps,
 		);
 	}
@@ -15459,9 +15636,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options: CustomPromptOptions | undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		/** As {@link #dispatchPrompt}'s: a custom prompt that waited on a maintenance record is queued, not refused. */
+		parkedOnRecord = false,
 	): Promise<boolean> {
 		const admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
+		// A skill a maintenance release admits is dropped once that release no longer runs (Esc, /new).
+		const revoked = this.#maintenance.releasedByCancellation(options?.releasedBy);
+		if (revoked) throw revoked;
 		const onPromptQueuedAdmitted = this.#onQueuedPromptAdmitted(followUps, options?.onPromptAdmitted);
 		const textContent =
 			typeof message.content === "string"
@@ -15489,7 +15671,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (options?.queueOnly || this.isStreaming) {
 			this.#pendingRunSetups.delete(outcome);
-			const streamingBehavior = options?.streamingBehavior;
+			const streamingBehavior =
+				options?.streamingBehavior ??
+				(parkedOnRecord && this.isStreaming && this.#releaseTurnInFlight ? "followUp" : undefined);
 			if (!streamingBehavior) {
 				// Mirrors #dispatchPrompt: busy because the agent owns a turn claims the
 				// session; busy only from queueOnly or another prompt's setup claims
@@ -15506,6 +15690,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
 				inputEffects,
+				releasedBy: options?.releasedBy,
 			});
 			if (admission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
@@ -15556,6 +15741,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
+		// The release that admitted this skill may have been revoked while it was prepared: no turn, no queue.
+		const revokedAfterPreparation = this.#maintenance.releasedByCancellation(options?.releasedBy);
+		if (revokedAfterPreparation) {
+			admission?.finish();
+			this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
+			outcome.sessionClaimed = false;
+			throw revokedAfterPreparation;
+		}
 
 		// Image normalization and the vision-description call suspend after the
 		// isStreaming check above, so a concurrent submission can start a turn in
@@ -15564,7 +15757,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// #promptWithMessage's in-flight increment.
 		if (this.isStreaming) {
 			this.#pendingRunSetups.delete(outcome);
-			const streamingBehavior = options?.streamingBehavior;
+			const streamingBehavior =
+				options?.streamingBehavior ?? (parkedOnRecord && this.#releaseTurnInFlight ? "followUp" : undefined);
 			if (!streamingBehavior) {
 				this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
 				outcome.sessionClaimed = this.agent.state.isStreaming;
@@ -15579,6 +15773,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
 				inputEffects,
+				releasedBy: options?.releasedBy,
 			});
 			if (admission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
@@ -15594,6 +15789,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
 		const openingImageNotice = this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
 		this.#pendingRunSetups.delete(outcome);
+		// A skill the maintenance record's release admitted starts this turn: the record's resume yields to it.
+		if (this.#maintenance.noteReleasedTurn(options?.releasedBy)) this.#releaseTurnInFlight = true;
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -17007,6 +17204,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			nextRun: options?.holdUntilNextRun,
 			queueId: options?.queueId,
 			onTaken: options?.onTaken,
+			releasedBy: this.#releasedBy(options?.releasedBy),
 		});
 	}
 
@@ -17033,6 +17231,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
+				releasedBy: this.#releasedBy(options?.releasedBy),
 			});
 			return;
 		}
@@ -17229,6 +17428,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			/** {@link PromptOptions.releasedBy}: staged on the record's hold while its release runs. */
+			releasedBy?: ManualPass;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -17332,6 +17533,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resumeStrandedIrcAsides();
 			return true;
 		}
+		// Input a maintenance release admits is dropped once that release no longer runs (Esc, /new during its
+		// preparation): nothing is queued.
+		const revoked = this.#maintenance.releasedByCancellation(options?.releasedBy);
+		if (revoked) {
+			options?.inputAdmission?.finish();
+			this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
+			throw revoked;
+		}
 		// The session-agent notice rides via prependMessages (from prompt()),
 		// so it arrives alongside the user message in the same turn (#14093).
 		const queued = this.#pushQueuedUserMessage(
@@ -17344,6 +17553,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			tagField,
 			options?.inputAdmission,
 			inputEffects ? { ...inputEffects, resumeAtInterrupt } : undefined,
+			options?.releasedBy,
 		);
 		if (!queued) return false;
 		if (options?.nextRun) {
@@ -17379,6 +17589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		tagField?: { tag: string },
 		inputAdmission?: QueuedInputAdmission,
 		inputEffects?: TaggedInputEffects,
+		releasedBy?: ManualPass,
 	): AgentMessage[] | undefined {
 		this.#allowQueuedMessageDrainRetry();
 		// Explicit user input lifts the route-stop latch so an idle steer or follow-up starts a run and lets
@@ -17392,7 +17603,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (inputEffects) this.#taggedInputEffects.set(userMessage, inputEffects);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
-		if (!this.#publishQueuedInputGroup(mode, group, inputAdmission)) return undefined;
+		if (!this.#publishQueuedInputGroup(mode, group, inputAdmission, releasedBy)) return undefined;
 		if (mode === "followUp") return group;
 		// Wake any listener parked on steering arrival (the ACP permission
 		// gate): the message is on the queue now, so its wait ends even
@@ -17408,6 +17619,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		mode: "steer" | "followUp",
 		group: readonly AgentMessage[],
 		admission: QueuedInputAdmission | undefined,
+		/** The record whose release admits this group: while that release runs, the group is staged on its hold. */
+		releasedBy?: ManualPass,
 	): boolean {
 		const message = group.at(-1)!;
 		const publication =
@@ -17416,8 +17629,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: { withdrawn: false, admission: admission as ActiveQueuedInputAdmission | undefined };
 		admission?.finish(true);
 		if (publication) this.#publishingQueuedInputs.set(message, publication);
+		// Read at the push, after every await of the admission: a release revoked meanwhile stages nothing.
+		const stage = this.#maintenance.releaseStager(releasedBy);
 		try {
-			if (mode === "steer") this.agent.steer(group);
+			if (stage) {
+				// Ahead of input other surfaces queued during the pass, in staging order (R7.1).
+				for (const queued of group) stage(mode === "steer" ? "steering" : "followUp", queued);
+			} else if (mode === "steer") this.agent.steer(group);
 			else this.agent.followUp(group);
 		} finally {
 			if (publication) this.#publishingQueuedInputs.delete(message);
@@ -17455,7 +17673,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "synthetic" | "inputAdmission"> | undefined,
+		options: Pick<PromptOptions, "images" | "synthetic" | "inputAdmission" | "dropKey"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
@@ -17466,6 +17684,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			images: options?.images,
 			reason,
 			followUps: unsent.length > 0 ? unsent : undefined,
+			...(options?.dropKey ? { dropKey: options.dropKey } : {}),
 		});
 	}
 
@@ -17620,6 +17839,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			this.#queuedMessageDrainScheduled ||
 			this.#modeExitDrainSuppressionDepth > 0 ||
+			// Held input waits for its release: a manual maintenance record's (it drains once when it settles) or a
+			// release's staged messages (their one continuation, then the hold's end drains the rest). Every drain of
+			// queued input (the stranded-queue drain after an abort, a settle or a compaction's cleanup) reaches it
+			// through here.
+			this.#maintenance.currentManualPass !== undefined ||
+			this.agent.isQueuedDeliveryHeld ||
 			this.#queuedMessageDrainBlocked ||
 			!this.#canAutoContinueForFollowUp()
 		) {
@@ -17736,11 +17961,140 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * or frame-rescue continuation starts a turn for it alone.
 	 */
 	#hasDrainableQueuedMessages(): boolean {
+		// Held input starts no continuation (a compaction's, a rewrite's, a frame rescue's); its release delivers it.
+		if (this.#maintenance.currentManualPass !== undefined || this.agent.isQueuedDeliveryHeld) return false;
 		return (
 			this.agent.peekFollowUpQueue().length > 0 ||
 			this.agent.hasHandedOffQueuedMessages("followUp") ||
 			this.#hasDrainableSteer()
 		);
+	}
+
+	/**
+	 * A terminal release's walk completed with staged messages still queued on `hold`. The run the release started
+	 * takes them at its own polls; once it has ended with some still queued, one continuation takes them first, under
+	 * the hold, when the queued-message drain's gate admits the next staged message ({@link #canContinueReleasedBatch}).
+	 * A retry counts as that continuation. A refused gate starts no run: the staged messages keep their priority for
+	 * the next run the person or the host starts, and unstaged input waits behind them. When a continuation ran (or a
+	 * retry did) and still left them, they are taken out of the queues and handed to the
+	 * {@link onManualPassReturnedInput} listeners in staging order (the terminal puts them back in its editor), and
+	 * the hold ends; with no listener they stay at the front of their queues as ordinary input.
+	 */
+	async #continueReleasedBatch(
+		pass: ManualPass,
+		hold: QueuedDeliveryHold,
+		staged: readonly StagedReleaseMessage[],
+	): Promise<void> {
+		const pending = (): boolean => !hold.ended && hold.stagedPending > 0 && !this.#isDisposed;
+		// A retry counts once its run started: one the release's run announced during the walk and still pending, or
+		// one announced later. A retry announced but never started (an abort took it) is no continuation.
+		let retryAnnouncedAtRun = this.isRetrying ? this.#runEpoch : undefined;
+		const retryRan = (): boolean => retryAnnouncedAtRun !== undefined && this.#runEpoch > retryAnnouncedAtRun;
+		const stopWatchingRetries = this.subscribe(event => {
+			if (event.type === "auto_retry_start" && pending()) retryAnnouncedAtRun ??= this.#runEpoch;
+		});
+		try {
+			// The run the release started, and a retry of it, end first.
+			await this.#waitForRunsToEnd();
+			if (!pending()) return;
+			if (!retryRan()) {
+				if (!this.#canContinueReleasedBatch(staged)) return;
+				let skipped = false;
+				this.#scheduleAgentContinue({
+					source: "maintenance-release",
+					hasQueuedInput: pending,
+					shouldContinue: () => pending() && this.#canContinueReleasedBatch(staged),
+					onSkip: () => {
+						skipped = true;
+					},
+				});
+				await this.#waitForRunsToEnd();
+				if (!pending()) return;
+				// The gate refused the attempt when it came to run (it started nothing): no continuation ran, so the
+				// staged messages keep their priority for the next run (R9.4).
+				if (skipped) return;
+			}
+			this.#returnReleasedInput(pass, staged);
+			hold.release();
+		} finally {
+			stopWatchingRetries();
+		}
+	}
+
+	/**
+	 * Resolves once the run in flight (one a maintenance release started) has made its first model request, so its
+	 * run-start steering poll is behind it, or once nothing is in flight (it ended before any request).
+	 */
+	#whenRunPassedStart(): Promise<void> {
+		if (!this.isStreaming || this.#modelRequestSinceIdle) return Promise.resolve();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#releasedRunStartWaiters.push(resolve);
+		return promise;
+	}
+
+	#wakeReleasedRunStartWaiters(): void {
+		if (this.#releasedRunStartWaiters.length === 0) return;
+		const waiters = this.#releasedRunStartWaiters;
+		this.#releasedRunStartWaiters = [];
+		for (const wake of waiters) wake();
+	}
+
+	/**
+	 * Until no run, retry or prompt is in flight: {@link waitForIdle}, and also a prompt still in its setup before its
+	 * run goes live (the release's first admission returns at the start of that setup) or in its settle after it.
+	 */
+	async #waitForRunsToEnd(): Promise<void> {
+		for (;;) {
+			await this.waitForIdle();
+			if (!this.isStreaming && !this.isRetrying) return;
+			if (this.#hasLiveClientPrompt()) await this.#waitForPromptDispatchLive();
+			else await scheduler.wait(10);
+		}
+	}
+
+	/**
+	 * Take a release's staged messages still queued out of the queues and hand them, in staging order, to the
+	 * {@link onManualPassReturnedInput} listeners. Without a listener nothing is taken: no surface could put them back.
+	 */
+	#returnReleasedInput(pass: ManualPass, staged: readonly StagedReleaseMessage[]): void {
+		if (this.#manualPassReturnedInputListeners.size === 0) return;
+		// Live membership in either queue, in staging order (a staged follow-up may have been promoted to steering).
+		const steering = this.agent.peekSteeringQueue();
+		const followUp = this.agent.peekFollowUpQueue();
+		const returned = staged
+			.filter(entry => steering.includes(entry.message) || followUp.includes(entry.message))
+			.map(entry => entry.message);
+		if (returned.length === 0) return;
+		this.dropQueuedMessages(returned);
+		for (const listener of Array.from(this.#manualPassReturnedInputListeners)) {
+			try {
+				listener(pass, [...returned]);
+			} catch (error) {
+				logger.warn("Maintenance release input listener failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
+	/**
+	 * The queued-message drain's gate ({@link #canAutoContinueForFollowUp}) for the next staged message of a release,
+	 * the one a continuation under its hold takes first: a steer resumes from any tail; a follow-up needs a valid
+	 * tail, and after a user interrupt it stays dormant unless it was submitted after that interrupt.
+	 */
+	#canContinueReleasedBatch(staged: readonly StagedReleaseMessage[]): boolean {
+		if (this.isRetrying || this.#routeStopped || this.#acpDefersAgentInitiatedTurns() || this.isStreaming) {
+			return false;
+		}
+		// Live membership, in staging order: a staged follow-up promoted to steering is a steer now.
+		const steering = this.agent.peekSteeringQueue();
+		const followUp = this.agent.peekFollowUpQueue();
+		const next = staged.find(entry => steering.includes(entry.message) || followUp.includes(entry.message));
+		if (!next) return false;
+		if (steering.includes(next.message)) return true;
+		if (this.#advisors.autoResumeSuppressed) return this.#canWakeForTaggedFollowUp([next.message]);
+		const last = this.agent.state.messages.at(-1);
+		return last?.role === "assistant" || last?.role === "toolResult";
 	}
 
 	queueDeferredMessage(message: CustomMessage): void {
@@ -18152,6 +18506,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 			inputAdmission?: QueuedInputAdmission;
 			inputEffects?: TaggedInputEffects;
+			/** {@link PromptOptions.releasedBy}: staged on the record's hold while its release runs. */
+			releasedBy?: ManualPass;
 		},
 	): Promise<boolean> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
@@ -18223,9 +18579,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resumeStrandedIrcAsides();
 			return true;
 		}
+		// A skill a maintenance release admits is dropped once that release no longer runs: nothing is queued.
+		const revoked = this.#maintenance.releasedByCancellation(options?.releasedBy);
+		if (revoked) {
+			options?.inputAdmission?.finish();
+			this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
+			throw revoked;
+		}
 		this.#allowQueuedMessageDrainRetry();
 		const group = [...prependMessages, ...(descriptionNotice ? [descriptionNotice] : []), normalizedAppMessage];
-		if (!this.#publishQueuedInputGroup(deliverAs, group, options?.inputAdmission)) return false;
+		if (!this.#publishQueuedInputGroup(deliverAs, group, options?.inputAdmission, options?.releasedBy)) return false;
 		onPromptQueued?.(group);
 		onPromptAdmitted?.();
 		this.#scheduleIdleQueueDrain();
@@ -18635,14 +18998,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// deliverAs) — there is no live run to inject an aside into.
 			deliveredAsAside = true;
 		} else if (options?.deliverAs === "followUp") {
-			if (!(await this.#queueUserMessage(text, images, "followUp", { attribution: options.attribution }))) {
-				throw new PromptDroppedError();
-			}
+			const queued = await this.#queueUserMessage(text, images, "followUp", {
+				attribution: options.attribution,
+				releasedBy: this.#releasedBy(undefined),
+			});
+			if (!queued) throw new PromptDroppedError();
 			return;
 		} else if (options?.deliverAs === "steer") {
-			if (!(await this.#queueUserMessage(text, images, "steer", { attribution: options.attribution }))) {
-				throw new PromptDroppedError();
-			}
+			const queued = await this.#queueUserMessage(text, images, "steer", {
+				attribution: options.attribution,
+				releasedBy: this.#releasedBy(undefined),
+			});
+			if (!queued) throw new PromptDroppedError();
 			return;
 		}
 
@@ -20332,20 +20699,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
 			for (const controller of this.#turnSetupAbortControllers) controller.abort(options?.reason);
 			this.#scheduledHiddenNextTurnGeneration = undefined;
-			// Abort the handoff first so generic compaction cancellation cannot replace
-			// the harness reason with an unreasoned "Handoff cancelled".
-			this.#handoff.abortHandoff(new Error(options?.reason ?? "Handoff aborted by session"));
 			let manualCompactionCleanup: Promise<void> | undefined;
 			if (options?.preserveCompaction) {
-				// Manual `/compact` installed its own #compactionAbortController before
-				// this internal abort and must keep it alive (that marker is what makes
-				// isCompacting report true during startup). Any in-flight
+				// Manual `/compact`'s own unwind of the live turn: it cancels no record (the
+				// record is what makes isCompacting report true during startup). Any in-flight
 				// auto-compaction MUST still be cancelled, though: otherwise a
 				// background maintenance pass races the manual run and both
 				// appendCompaction/replaceMessages, double-rewriting session history.
 				this.#maintenance.abortAutomaticCompaction();
 			} else {
-				manualCompactionCleanup = this.#maintenance.abortCompaction(options?.reason);
+				// The held record ends with this abort's reason: a handoff's error carries the harness reason
+				// ("Handoff aborted by session" without one), a compaction's cancellation carries it as its cause.
+				manualCompactionCleanup = this.#maintenance.abortForSessionAbort(options?.reason);
 			}
 			// Without a reason of the caller's, the reason still says whether this stops the turn or cuts it off,
 			// to the turn and to a continuation already running, which aborts first (`AbortSignal.any` keeps it).
@@ -21177,10 +21542,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Cancel in-progress handoff generation.
+	 * Cancel a manual handoff's record: its generation, or the steps before it ("Handoff cancelled"). A compaction's
+	 * record is not touched.
 	 */
 	abortHandoff(): void {
-		this.#handoff.abortHandoff();
+		this.#maintenance.abortHandoff();
 	}
 
 	/**
@@ -21188,6 +21554,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get isGeneratingHandoff(): boolean {
 		return this.#handoff.isGeneratingHandoff;
+	}
+
+	/**
+	 * Whether a manual handoff runs, from its call to its commit or failure: before it generates it settles the
+	 * stored prompt and reads the older entries, when `isGeneratingHandoff` is still false.
+	 */
+	get isHandingOff(): boolean {
+		return this.#maintenance.isHandingOff;
 	}
 
 	/**
@@ -21199,11 +21573,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options Handoff execution options
 	 * @returns The handoff document text, or undefined if cancelled/failed
 	 */
-	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
-		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt handoff");
-			return this.#maintenance.handoff(customInstructions, options);
-		});
+	async handoff(
+		customInstructions?: string,
+		options?: SessionHandoffOptions & { pass?: ManualPass },
+	): Promise<HandoffResult | undefined> {
+		// The stored prompt settles inside the handoff, behind the barrier of its record (`options.pass`, taken at
+		// dispatch, or one this call takes first, as `compact` does).
+		return this.#inLogContext(() => this.#maintenance.handoff(customInstructions, options));
 	}
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {

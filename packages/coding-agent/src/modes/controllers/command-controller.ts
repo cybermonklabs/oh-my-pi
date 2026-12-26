@@ -52,7 +52,7 @@ import { messageBlock, PresentedBlock } from "@oh-my-pi/pi-tui/chat/transcript-p
 import { MoveOverlay, type MoveOverlayResult } from "@oh-my-pi/pi-tui/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import { getMarkdownTheme, getSymbolTheme, theme, type Theme } from "@oh-my-pi/pi-tui/theme";
-import type { InteractiveModeContext } from "../../modes/types";
+import type { InteractiveModeContext, QueuedMaintenance } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
 import { ContextViewer } from "@oh-my-pi/pi-tui/overlays/context-viewer";
 import type { OverlayHandle } from "@oh-my-pi/pi-tui";
@@ -65,8 +65,16 @@ import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { buildToolsMarkdown } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "@oh-my-pi/pi-tui/overlays/job-tree";
+import {
+	MaintenanceBusyError,
+	MaintenanceRefusedError,
+	type ManualPass,
+	type ManualPassInitiator,
+	type ManualPassKind,
+	ManualPassNoOpError,
+} from "../../session/agent-session-types";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
-import type { CompactMode } from "../../session/compact-modes";
+import { type CompactMode, findCompactMode } from "../../session/compact-modes";
 import {
 	currentRuntimeIdentity,
 	formatRuntimeIdentity,
@@ -1381,12 +1389,7 @@ export class CommandController {
 	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
 		this.ctx.clearTransientSessionUi();
 
-		if (this.ctx.session.isCompacting) {
-			this.ctx.session.abortCompaction();
-			while (this.ctx.session.isCompacting) {
-				await Bun.sleep(10);
-			}
-		}
+		await this.#cancelMaintenance();
 		if (!(await this.ctx.session.newSession(options))) return;
 		// A focused subagent view keeps its own history: return to the main session
 		// first so the transcript below cannot rebuild from the subagent's surviving
@@ -1425,12 +1428,7 @@ export class CommandController {
 	}
 
 	async handleResetContextCommand(): Promise<void> {
-		if (this.ctx.session.isCompacting) {
-			this.ctx.session.abortCompaction();
-			while (this.ctx.session.isCompacting) {
-				await Bun.sleep(10);
-			}
-		}
+		await this.#cancelMaintenance();
 		const result = await this.ctx.session.resetSessionContext();
 		if (!result) {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before resetting the context.");
@@ -2125,37 +2123,49 @@ export class CommandController {
 	}
 
 	/**
-	 * The session's `message` entries, as `/compact` and `/handoff` count them before they refuse a session with fewer
-	 * than two. A session read from its newest compaction on reads the entries before the cut first
-	 * (`SessionManager.loadHistory`): a promise of the count then, undefined, with the error shown, when that read fails.
+	 * Take a terminal-owned maintenance record for a `kind` pass, or show why the session refused one. The session
+	 * refuses before any side effect (no live-turn abort, no event), and so does this: a refusal leaves the loader, the
+	 * status row and the queued input to the pass that holds the session. `busyNotice` words the refusal by a pass that
+	 * holds the session (its message names that pass).
 	 */
-	#messageCountForCommand(): number | Promise<number | undefined> {
-		const sessionManager = this.ctx.sessionManager;
-		const countMessages = () => sessionManager.getEntries().filter(entry => entry.type === "message").length;
-		if (sessionManager.isHistoryLoaded()) return countMessages();
-		return sessionManager.loadHistory().then(countMessages, (error: unknown) => {
-			this.ctx.showError(
-				`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
-			);
-			return undefined;
-		});
+	acquireTerminalPass(
+		kind: ManualPassKind,
+		options?: { initiator?: ManualPassInitiator; signal?: AbortSignal; busyNotice?: (busy: string) => string },
+	): ManualPass | CompactionOutcome {
+		try {
+			return this.ctx.session.beginManualPass(kind, options?.initiator ?? "terminal", {
+				signal: options?.signal,
+				releaseOwner: "terminal",
+			});
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (error instanceof MaintenanceBusyError) {
+				this.ctx.showWarning(options?.busyNotice?.(message) ?? `${message}; try /${kind} again when it ends.`);
+				return "failed";
+			}
+			if (error instanceof MaintenanceRefusedError) {
+				this.ctx.showWarning(message);
+				return "failed";
+			}
+			// The caller's signal was already aborted.
+			if (error instanceof CompactionCancelledError || message === "Handoff cancelled") {
+				this.ctx.showError(kind === "compact" ? "Compaction cancelled" : "Handoff cancelled");
+				return "cancelled";
+			}
+			this.ctx.showError(`${kind === "compact" ? "Compaction" : "Handoff"} failed: ${message}`);
+			return "failed";
+		}
 	}
 
 	async handleCompactCommand(
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin"> & { pass?: ManualPass },
 	): Promise<CompactionOutcome> {
-		const counted = this.#messageCountForCommand();
-		const messageCount = typeof counted === "number" ? counted : await counted;
-		if (messageCount === undefined) return "failed";
-
-		if (messageCount < 2) {
-			this.ctx.showWarning("Nothing to compact (no messages yet)");
-			return "ok";
-		}
-
+		// No message count here: the session's pass counts after it applied the stored prompt and read the history,
+		// and reports a session with nothing to compact as a no-op.
+		const maintenance = { pass: options?.pass };
 		// `internalGuidance` is a private summarizer directive (plan-mode
 		// "Approve and compact context") that MUST stay off the public
 		// `customInstructions` channel of the `session_before_compact` extension
@@ -2172,6 +2182,7 @@ export class CommandController {
 				mode,
 				options.readerModel,
 				options.origin,
+				maintenance,
 			);
 		}
 		return this.executeCompaction(
@@ -2181,6 +2192,7 @@ export class CommandController {
 			mode,
 			options?.readerModel,
 			options?.origin,
+			maintenance,
 		);
 	}
 
@@ -2188,7 +2200,8 @@ export class CommandController {
 	 * Run the `/compact` queued for the next yield once the session goes quiet. One watcher serves the
 	 * request from the moment it is queued, so no single event (an `agent_end` that a stale-settle guard
 	 * skips, a setup that bails without one) can strand it; later calls join the running watcher.
-	 * Follow-ups queued behind the request wait in `compactionQueuedMessages` and flush once it ends.
+	 * Follow-ups queued behind the request wait in `compactionQueuedMessages`; the release of the request's own
+	 * pass sends them, or the release of the pass that refused it because it already held the session.
 	 */
 	runYieldCompaction(): Promise<void> {
 		this.#yieldCompactionWatcher ??= this.#watchYieldCompaction().finally(() => {
@@ -2241,31 +2254,16 @@ export class CommandController {
 			return;
 		}
 		this.ctx.yieldCompaction = undefined;
-		// The request leaves; its position stays with the follow-ups it held until they flush.
+		// The request leaves; its position stays with the follow-ups it held until they are released.
 		this.ctx.compactionQueueOrigin = { sessionId: request.sessionId, leafId: request.leafId };
 		this.ctx.updatePendingMessagesDisplay();
-		if (session.isCompacting) {
-			// Another pass (auto, or an extension's `ctx.compact()`) already compacts.
-			this.ctx.showStatus("Skipped queued compaction: context is already compacting");
-			while (session.isCompacting) {
-				await Bun.sleep(10);
-			}
-			await this.ctx.flushCompactionQueue({ willRetry: false });
-			return;
-		}
-		// `executeCompaction` calls the hook right before it flushes the queue; "Nothing to compact"
-		// returns before both, so the held follow-ups are released here instead.
-		let compactionFlushes = false;
-		// A person's `/compact`, queued for the next yield: input from outside the session.
-		await this.handleCompactCommand(
-			request.instructions,
-			request.mode,
-			() => {
-				compactionFlushes = true;
-			},
-			{ origin: "outside" },
-		);
-		if (!compactionFlushes) await this.ctx.flushCompactionQueue({ willRetry: false });
+		// A pass that holds the session (a handoff still replaying, an extension's `ctx.compact()`) refuses this one;
+		// the follow-ups stay queued, and that pass's release sends them in order.
+		const pass = this.acquireTerminalPass("compact", { busyNotice: busy => `Skipped queued compaction: ${busy}` });
+		if (typeof pass === "string") return;
+		// A person's `/compact`, queued for the next yield: input from outside the session. Its release sends the
+		// follow-ups, also when there was nothing to compact.
+		await this.handleCompactCommand(request.instructions, request.mode, undefined, { origin: "outside", pass });
 	}
 
 	/**
@@ -2312,167 +2310,292 @@ export class CommandController {
 		 * its own `CompactOptions.origin`. The session's compaction gets it.
 		 */
 		origin?: CompactOptions["origin"],
+		/**
+		 * The pass's maintenance record: `pass` when the caller took it (plan approval, the successor a release walk
+		 * handed a queued `/compact`); otherwise this call takes one for `initiator` ("terminal" by default; an
+		 * extension's `ctx.compact()` passes "extension", and its `CompactOptions.signal` cancels the record).
+		 */
+		maintenance?: { pass?: ManualPass; initiator?: ManualPassInitiator },
 	): Promise<CompactionOutcome> {
-		if (this.ctx.loadingAnimation) {
-			this.ctx.loadingAnimation.stop();
-			this.ctx.loadingAnimation = undefined;
+		const baseOptions =
+			customInstructionsOrOptions && typeof customInstructionsOrOptions === "object"
+				? customInstructionsOrOptions
+				: undefined;
+		// A mode that writes no summary (snapcompact) takes no focus: refused before the record is taken, so nothing
+		// (an idle pass reading, speculation) is stopped for it. The session's compaction refuses the same input.
+		const modeName = mode ?? baseOptions?.mode;
+		const compactMode = modeName ? findCompactMode(modeName) : undefined;
+		const focus = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
+		if (compactMode?.rejectsFocus && (focus || baseOptions?.internalGuidance)) {
+			// A record the caller already took settles unused.
+			maintenance?.pass?.abandonIfUnclaimed();
+			this.ctx.showError(`Compaction failed: /compact ${compactMode.name} does not take focus instructions.`);
+			return "failed";
 		}
-		this.ctx.statusContainer.disposeChildren();
-
-		const cancelHint = `(${appKey(this.ctx.keybindings, "app.interrupt")} to cancel)`;
-		const label = isAuto ? `Auto-compacting context... ${cancelHint}` : `Compacting context... ${cancelHint}`;
-		const compactingLoader = new Loader(
-			this.ctx.ui,
-			spinner => theme.fg("accent", spinner),
-			text => theme.fg("muted", text),
-			label,
-			getSymbolTheme().spinnerFrames,
-		);
-		const compactionStartMs = Date.now();
-		compactingLoader.setWorkingRow(
-			() => ({
-				label: isAuto ? "Auto-compacting context…" : "Compacting context…",
-				startedAt: compactionStartMs,
-				variant: { kind: "compaction" },
-				interruptKey: this.ctx.maintenanceInterruptKey(),
-			}),
-			() => this.ctx.interruptFromPointer(),
-		);
-		this.ctx.statusContainer.addChild(compactingLoader);
-		this.ctx.ui.requestRender();
-
-		let outcome: CompactionOutcome = "ok";
-		try {
-			const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
-			const baseOptions =
-				customInstructionsOrOptions && typeof customInstructionsOrOptions === "object"
-					? customInstructionsOrOptions
-					: undefined;
-			// The slash path passes `mode` positionally; the extension path carries
-			// it inside the options object. Either source wins over no mode.
-			const effectiveMode = mode ?? baseOptions?.mode;
-			const options = {
-				...baseOptions,
-				...(effectiveMode ? { mode: effectiveMode } : {}),
-				...(readerModel ? { readerModel } : {}),
-				...(origin ? { origin } : {}),
-			};
-			await this.ctx.session.compact(instructions, options);
-
-			compactingLoader.stop();
-			this.ctx.statusContainer.disposeChildren();
-			this.ctx.rebuildChatFromMessages({ reuseSettledComponents: true });
-
-			this.ctx.statusLine.invalidate();
-			// Same pairing as the auto-compaction arm in event-controller: the
-			// rebuild clears the container's emission ledger, so every block
-			// re-emits on this frame while the previous copy is still in native
-			// scrollback — without a clear the collapse-disabled path appends a
-			// duplicate transcript, exactly as `/compact` reproduced (#12140).
-			this.ctx.ui.requestRender(true, { clearScrollback: true });
-		} catch (error) {
-			if (error instanceof CompactionCancelledError) {
-				outcome = "cancelled";
-				this.ctx.showError("Compaction cancelled");
-			} else {
-				outcome = "failed";
-				const message = error instanceof Error ? error.message : String(error);
-				this.ctx.showError(`Compaction failed: ${message}`);
-			}
-		} finally {
-			compactingLoader.stop();
-			this.ctx.statusContainer.disposeChildren();
-		}
-		// Run the caller's pre-flush hook (e.g. the plan-approval model transition)
-		// before queued user input is dispatched, so any turn queued during
-		// compaction executes on the post-compaction model rather than the model
-		// compaction itself ran on.
-		if (beforeFlush) await beforeFlush(outcome);
-		await this.ctx.flushCompactionQueue({ willRetry: false });
-		return outcome;
+		// The record comes first. A pass that holds the session (a handoff, or a compaction of this terminal or of an
+		// extension) refuses this one before it touches the status row or the queued input; the caller's pre-release
+		// hook does not run. An automatic compaction is not one: a manual compaction stops it.
+		const pass =
+			maintenance?.pass ??
+			this.acquireTerminalPass("compact", { initiator: maintenance?.initiator, signal: baseOptions?.signal });
+		if (typeof pass === "string") return pass;
+		return this.#runCompaction(pass, customInstructionsOrOptions, isAuto, beforeFlush, mode, readerModel, origin);
 	}
 
-	async handleHandoffCommand(customInstructions?: string): Promise<void> {
+	async #runCompaction(
+		pass: ManualPass,
+		customInstructionsOrOptions: string | CompactOptions | undefined,
+		isAuto: boolean,
+		beforeFlush: ((outcome: CompactionOutcome) => void | Promise<void>) | undefined,
+		mode: CompactMode | undefined,
+		readerModel: Model | undefined,
+		origin: CompactOptions["origin"] | undefined,
+	): Promise<CompactionOutcome> {
+		let outcome: CompactionOutcome = "ok";
+		// The pass committed but its transcript replay or the caller's hook failed: the input queued during the pass
+		// goes back to the editor instead of being sent.
+		let releaseFailed = false;
+		// From here every exit releases the record (its queued input with it), also when the loader throws.
+		try {
+			// Cancelled before it started (Esc while plan approval left plan mode): nothing ran.
+			if (pass.signal.aborted) {
+				this.ctx.showError("Compaction cancelled");
+				return "cancelled";
+			}
+			if (this.ctx.loadingAnimation) {
+				this.ctx.loadingAnimation.stop();
+				this.ctx.loadingAnimation = undefined;
+			}
+			this.ctx.statusContainer.disposeChildren();
+
+			const cancelHint = `(${appKey(this.ctx.keybindings, "app.interrupt")} to cancel)`;
+			const label = isAuto ? `Auto-compacting context... ${cancelHint}` : `Compacting context... ${cancelHint}`;
+			const compactingLoader = new Loader(
+				this.ctx.ui,
+				spinner => theme.fg("accent", spinner),
+				text => theme.fg("muted", text),
+				label,
+				getSymbolTheme().spinnerFrames,
+			);
+			const compactionStartMs = Date.now();
+			compactingLoader.setWorkingRow(
+				() => ({
+					label: isAuto ? "Auto-compacting context…" : "Compacting context…",
+					startedAt: compactionStartMs,
+					variant: { kind: "compaction" },
+					interruptKey: this.ctx.maintenanceInterruptKey(),
+				}),
+				() => this.ctx.interruptFromPointer(),
+			);
+			this.ctx.statusContainer.addChild(compactingLoader);
+			this.ctx.ui.requestRender();
+
+			let compacted = false;
+			try {
+				const instructions =
+					typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
+				const baseOptions =
+					customInstructionsOrOptions && typeof customInstructionsOrOptions === "object"
+						? customInstructionsOrOptions
+						: undefined;
+				// The slash path passes `mode` positionally; the extension path carries
+				// it inside the options object. Either source wins over no mode.
+				const effectiveMode = mode ?? baseOptions?.mode;
+				const options = {
+					...baseOptions,
+					...(effectiveMode ? { mode: effectiveMode } : {}),
+					...(readerModel ? { readerModel } : {}),
+					...(origin ? { origin } : {}),
+					pass,
+				};
+				await this.ctx.session.compact(instructions, options);
+				compacted = true;
+
+				compactingLoader.stop();
+				this.ctx.statusContainer.disposeChildren();
+				this.ctx.rebuildChatFromMessages({ reuseSettledComponents: true });
+
+				this.ctx.statusLine.invalidate();
+				// Same pairing as the auto-compaction arm in event-controller: the
+				// rebuild clears the container's emission ledger, so every block
+				// re-emits on this frame while the previous copy is still in native
+				// scrollback — without a clear the collapse-disabled path appends a
+				// duplicate transcript, exactly as `/compact` reproduced (#12140).
+				this.ctx.ui.requestRender(true, { clearScrollback: true });
+			} catch (error) {
+				if (compacted) releaseFailed = true;
+				if (error instanceof CompactionCancelledError) {
+					outcome = "cancelled";
+					this.ctx.showError("Compaction cancelled");
+				} else if (error instanceof ManualPassNoOpError) {
+					// Nothing to compact: not a failure, and the pass's release still sends the queued input.
+					this.ctx.showWarning(error.message);
+				} else {
+					outcome = "failed";
+					const message = error instanceof Error ? error.message : String(error);
+					this.ctx.showError(`Compaction failed: ${message}`);
+				}
+			} finally {
+				compactingLoader.stop();
+				this.ctx.statusContainer.disposeChildren();
+			}
+			// Run the caller's pre-release hook (e.g. the plan-approval model transition)
+			// before queued user input is released, so any turn queued during
+			// compaction executes on the post-compaction model rather than the model
+			// compaction itself ran on.
+			if (beforeFlush) {
+				try {
+					await beforeFlush(outcome);
+				} catch (error) {
+					releaseFailed = true;
+					throw error;
+				}
+			}
+			return outcome;
+		} finally {
+			await this.#releasePass(pass, { returnToEditor: releaseFailed });
+		}
+	}
+
+	async handleHandoffCommand(customInstructions?: string, options?: { pass?: ManualPass }): Promise<void> {
 		if (this.ctx.session.isStreaming) {
+			// A successor record a release walk handed this command settles unused; its batch goes back to the editor.
+			options?.pass?.abandonIfUnclaimed();
 			this.ctx.showWarning("Wait for the current response to finish or abort it before handing off.");
 			return;
 		}
-		if (this.ctx.session.isCompacting) {
-			this.ctx.showWarning("Wait for context compaction to finish or cancel it before handing off.");
-			return;
-		}
+		// The record comes first. A pass that holds the session (a handoff, a compaction of this terminal or of an
+		// extension, an automatic compaction that installed its controller) refuses this one before it touches the
+		// status row or the queued input. No message count: the session's pass reports a session with nothing to hand
+		// off as a no-op once it has read the history.
+		const pass = options?.pass ?? this.acquireTerminalPass("handoff");
+		if (typeof pass === "string") return;
 
-		const counted = this.#messageCountForCommand();
-		const messageCount = typeof counted === "number" ? counted : await counted;
-		if (messageCount === undefined) return;
-
-		if (messageCount < 2) {
-			this.ctx.showWarning("Nothing to hand off (no messages yet)");
-			return;
-		}
-
-		if (this.ctx.loadingAnimation) {
-			this.ctx.loadingAnimation.stop();
-			this.ctx.loadingAnimation = undefined;
-		}
-		this.ctx.statusContainer.disposeChildren();
-
-		const handoffLoader = new Loader(
-			this.ctx.ui,
-			spinner => theme.fg("accent", spinner),
-			text => theme.fg("muted", text),
-			`Generating handoff… (${appKey(this.ctx.keybindings, "app.interrupt")} to cancel)`,
-			getSymbolTheme().spinnerFrames,
-		);
-		this.ctx.statusContainer.addChild(handoffLoader);
-		this.ctx.ui.requestRender();
-
+		// The handoff committed but its transcript replay failed: the input queued during the handoff goes back to
+		// the editor instead of being sent.
+		let releaseFailed = false;
+		// From here every exit releases the record (its queued input with it), also when the loader throws.
 		try {
-			// Handoff generation runs as a oneshot request; the document is then
-			// committed as a compaction entry on this session.
-			const result = await this.ctx.session.handoff(customInstructions, { origin: "outside" });
-
-			if (!result) {
-				this.ctx.showError("Handoff cancelled");
-				return;
+			if (this.ctx.loadingAnimation) {
+				this.ctx.loadingAnimation.stop();
+				this.ctx.loadingAnimation = undefined;
 			}
+			this.ctx.statusContainer.disposeChildren();
 
-			// Rebuild chat from the session, which now shows the handoff compaction divider.
-			this.ctx.clearTransientSessionUi();
-			await this.ctx.renderInitialMessages();
-			this.ctx.statusLine.invalidate();
-			this.ctx.updateEditorBorderColor();
-			await this.ctx.reloadTodos();
+			const handoffLoader = new Loader(
+				this.ctx.ui,
+				spinner => theme.fg("accent", spinner),
+				text => theme.fg("muted", text),
+				`Generating handoff… (${appKey(this.ctx.keybindings, "app.interrupt")} to cancel)`,
+				getSymbolTheme().spinnerFrames,
+			);
+			this.ctx.statusContainer.addChild(handoffLoader);
+			this.ctx.ui.requestRender();
 
-			this.ctx.present([
-				new Spacer(1),
-				new Text(
-					`${theme.fg("accent", `${theme.status.success} Context handed off and compacted in place`)}`,
-					1,
-					1,
-				),
-			]);
-			if (result.savedPath) {
-				this.ctx.showStatus(`Handoff document saved to: ${result.savedPath}`);
-			}
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			// `session.handoff()` normalizes genuine cancellations to this exact message; a
-			// provider error (even one named AbortError) is re-thrown verbatim so it surfaces
-			// as a real failure instead of a false "cancelled".
-			if (message === "Handoff cancelled") {
-				this.ctx.showError("Handoff cancelled");
-			} else {
-				// Persist the real failure so it is debuggable after the transient
-				// TUI error clears (#7993).
-				logger.error("Handoff failed", { error: message });
-				this.ctx.showError(`Handoff failed: ${message}`);
+			let committed = false;
+			try {
+				// Handoff generation runs as a oneshot request; the document is then
+				// committed as a compaction entry on this session.
+				const result = await this.ctx.session.handoff(customInstructions, { origin: "outside", pass });
+
+				if (!result) {
+					this.ctx.showError("Handoff cancelled");
+					return;
+				}
+				committed = true;
+
+				// Rebuild chat from the session, which now shows the handoff compaction divider. The input queued
+				// during the handoff stays queued through this replay: the record's release sends it afterwards.
+				this.ctx.clearTransientSessionUi({ preserveQueue: true });
+				await this.ctx.renderInitialMessages();
+				this.ctx.statusLine.invalidate();
+				this.ctx.updateEditorBorderColor();
+				await this.ctx.reloadTodos();
+
+				this.ctx.present([
+					new Spacer(1),
+					new Text(
+						`${theme.fg("accent", `${theme.status.success} Context handed off and compacted in place`)}`,
+						1,
+						1,
+					),
+				]);
+				if (result.savedPath) {
+					this.ctx.showStatus(`Handoff document saved to: ${result.savedPath}`);
+				}
+			} catch (error) {
+				if (committed) releaseFailed = true;
+				const message = error instanceof Error ? error.message : String(error);
+				// `session.handoff()` normalizes genuine cancellations to this exact message; a
+				// provider error (even one named AbortError) is re-thrown verbatim so it surfaces
+				// as a real failure instead of a false "cancelled".
+				if (message === "Handoff cancelled") {
+					this.ctx.showError("Handoff cancelled");
+				} else if (error instanceof ManualPassNoOpError) {
+					// Nothing to hand off: not a failure, and the pass's release still sends the queued input.
+					this.ctx.showWarning(message);
+				} else {
+					// Persist the real failure so it is debuggable after the transient
+					// TUI error clears (#7993).
+					logger.error("Handoff failed", { error: message });
+					this.ctx.showError(`Handoff failed: ${message}`);
+				}
+			} finally {
+				this.#finishHandoffUi(handoffLoader);
 			}
 		} finally {
-			this.#finishHandoffUi(handoffLoader);
-			await this.ctx.flushCompactionQueue({ willRetry: false });
+			await this.#releasePass(pass, { returnToEditor: releaseFailed });
 		}
 		this.ctx.ui.requestRender(true, { clearScrollback: true });
+	}
+
+	/**
+	 * End a terminal-owned record on every exit of the pass that took it. A record the session never claimed (the pass
+	 * failed before its session call, or the session refused the call) settles here, and its queued input goes back to
+	 * the editor. A claimed one is released through the walk of the input queued during the pass (`returnToEditor`:
+	 * hand that input back instead of sending it). A queued `/compact` or `/handoff` the walk reached runs next, on the
+	 * successor record the walk handed the rest of the batch to.
+	 */
+	async #releasePass(pass: ManualPass, options?: { returnToEditor?: boolean }): Promise<void> {
+		pass.abandonIfUnclaimed();
+		const handed: { next?: QueuedMaintenance } = {};
+		try {
+			await pass.release(async context => {
+				handed.next = await this.ctx.releaseCompactionQueue(pass, context, options);
+			});
+		} catch (error) {
+			logger.error("Releasing input queued during maintenance failed", { error: String(error) });
+		}
+		const next = handed.next;
+		if (!next) return;
+		if (next.kind === "compact") {
+			// A person's `/compact`, queued while the pass ran: input from outside the session.
+			await this.handleCompactCommand(next.instructions, next.mode, undefined, {
+				origin: "outside",
+				pass: next.pass,
+			});
+		} else {
+			await this.handleHandoffCommand(next.instructions, { pass: next.pass });
+		}
+	}
+
+	/**
+	 * Cancel the maintenance that holds the session and wait until it has ended. A manual record is cancelled through
+	 * the record: a held replay's release is revoked and sends nothing, and the input queued during the pass goes back
+	 * to the editor first. An automatic or idle pass stops on its own controller.
+	 */
+	async #cancelMaintenance(): Promise<void> {
+		const session = this.ctx.session;
+		if (!session.isCompacting) return;
+		if (session.currentManualPass) {
+			this.ctx.restoreCompactionQueueToEditor("Maintenance cancelled: queued input returned to the editor");
+		}
+		while (session.isCompacting) {
+			session.abortCompaction();
+			const pass = session.currentManualPass;
+			if (pass) await pass.settled;
+			else await Bun.sleep(10);
+		}
 	}
 
 	#finishHandoffUi(handoffLoader: Loader): void {

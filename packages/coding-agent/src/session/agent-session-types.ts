@@ -658,6 +658,17 @@ export interface PromptOptions {
 	 * prompt before anything is sent.
 	 */
 	followUps?: readonly string[];
+	/**
+	 * The maintenance record whose release admits this prompt (the terminal's release walk, R5.3): while that release
+	 * runs, the prompt skips the record's barrier, and a prompt that lands on a queue is staged ahead of input queued
+	 * during the pass. Any other record (a stale token) gets no exception: the prompt waits for the barrier as usual.
+	 */
+	releasedBy?: ManualPass;
+	/**
+	 * An opaque caller value copied, by identity, into {@link DroppedPrompt.dropKey} when this prompt is handed back
+	 * as dropped, so the caller can tell its own drop from another prompt with the same text. Never persisted.
+	 */
+	dropKey?: object;
 }
 
 /** {@link PromptOptions.idleSteer}: how a steer that finds its session idle waits for the next run. */
@@ -684,6 +695,8 @@ export interface DroppedPrompt {
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
 	followUps?: string[];
+	/** The dropped prompt's {@link PromptOptions.dropKey}, the same object, when it gave one. */
+	dropKey?: object;
 }
 
 /** Options for AgentSession.followUp(). */
@@ -698,6 +711,8 @@ export interface FollowUpOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.releasedBy}: the follow-up is staged on the record's hold while its release runs. */
+	releasedBy?: ManualPass;
 }
 
 /** Options for AgentSession.steer(). */
@@ -708,6 +723,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.releasedBy}: the steer is staged on the record's hold while its release runs. */
+	releasedBy?: ManualPass;
 	/**
 	 * Queue the message as a next-run steer: it starts no run of its own and waits on
 	 * the steering queue until a run's steering poll takes it. An idle session's next
@@ -761,6 +778,82 @@ export interface SessionHandoffOptions {
 	signal?: AbortSignal;
 	/** `"outside"` when a person or an RPC client asked for this handoff; see {@link InputOrigin}. */
 	origin?: InputOrigin;
+}
+
+/** What a manual maintenance record is for. */
+export type ManualPassKind = "compact" | "handoff";
+
+/**
+ * The surface that took a manual maintenance record. Plan approval, a model switch and a yield `/compact` are
+ * "terminal"; `session.compact`/`session.handoff` called without a record take one as "sdk".
+ */
+export type ManualPassInitiator = "terminal" | "extension" | "rpc" | "rpc-slash" | "acp-slash" | "print" | "sdk";
+
+/**
+ * How a manual pass ended: its entry was appended, it was cancelled (a release revoked by a cancel included), it
+ * failed, or it found nothing to do.
+ */
+export type ManualPassOutcome = "committed" | "cancelled" | "failed" | "no-op";
+
+/** A manual pass refused because another maintenance pass holds the session; the message names the pass. */
+export class MaintenanceBusyError extends Error {
+	override readonly name = "MaintenanceBusyError";
+}
+
+/** A manual pass refused because the session no longer takes one: "Session disposed". */
+export class MaintenanceRefusedError extends Error {
+	override readonly name = "MaintenanceRefusedError";
+}
+
+/**
+ * A manual compaction or handoff that found nothing to do ("Nothing to hand off ...", "Nothing to compact ...",
+ * "Already compacted"); its record settles "no-op".
+ */
+export class ManualPassNoOpError extends Error {
+	override readonly name: string = "ManualPassNoOpError";
+}
+
+/** What a terminal-owned record's release walk is given (see {@link ManualPass.release}). */
+export interface ManualPassReleaseContext {
+	/** Aborted when the release is revoked (cancel, Esc, /new, dispose): stop walking, admit nothing more. */
+	readonly signal: AbortSignal;
+	/** Stage an agent message ahead of input queued during the pass (A.stage on the record's hold). */
+	stage(queue: "steering" | "followUp", message: AgentMessage): void;
+	/**
+	 * A queued /compact or /handoff: settle this record and install the successor in one synchronous span; the
+	 * successor takes over the hold, the barrier and the rest of the batch (R6.3).
+	 */
+	transferTo(kind: ManualPassKind, initiator: ManualPassInitiator): ManualPass;
+}
+
+/**
+ * The session's record of one manual compaction or handoff, taken synchronously when the pass is dispatched
+ * (`AgentSession.beginManualPass`). While it is held (any phase before "settled") it is the session's prompt barrier,
+ * `isCompacting` is true, automatic maintenance does not start, and queued input is held back from the agent. Every
+ * cancel of the pass goes through it; its queued input is released once, in order, by its release owner.
+ */
+export interface ManualPass {
+	readonly id: number;
+	readonly kind: ManualPassKind;
+	readonly initiator: ManualPassInitiator;
+	/**
+	 * "terminal": the body stops at "awaiting-release" and the terminal calls {@link release}; "record": it settles
+	 * itself.
+	 */
+	readonly releaseOwner: "terminal" | "record";
+	/** The record's cancel signal. */
+	readonly signal: AbortSignal;
+	readonly phase: "reserved" | "writing" | "awaiting-release" | "settled";
+	readonly settled: Promise<ManualPassOutcome>;
+	readonly outcome: ManualPassOutcome | undefined;
+	/** Caller's safety net: settle a record the session body never claimed (removes the caller-signal link). */
+	abandonIfUnclaimed(outcome?: "cancelled" | "no-op"): void;
+	/**
+	 * Terminal-owned only, once: run `walk` (the terminal's batch walk); prompts it admits pass `{ releasedBy: pass }`
+	 * to skip this record's barrier (checked by id, R5.3). When `walk` returns or throws, staging completes and the
+	 * record settles (R9.1); a revoked release settles without delivering. No-op after settle or revoke.
+	 */
+	release(walk: (context: ManualPassReleaseContext) => Promise<void>): Promise<void>;
 }
 
 /** Result from cycleModel(). */

@@ -273,6 +273,9 @@ async function runPrintModeCore(
 		output: writeStderrLine,
 		// The CLI's command: input from outside the session.
 		origin: "outside",
+		// A `/compact` or `/handoff` is recorded as the CLI's; another pass holding the session refuses it as a
+		// notice, not a failure, so the run still exits 0.
+		maintenanceInitiator: "print",
 		refreshCommands: () => {},
 		reloadPlugins: () => Promise.resolve(),
 		mcpManager,
