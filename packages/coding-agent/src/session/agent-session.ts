@@ -7013,6 +7013,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (!this.#settledAgentEnds.has(event)) {
+				// A superseded end cannot read live history: a newer loop may already have appended its reply.
 				const messages = this.#ownsLiveHistory(stopState, endSnapshot.promptSequence)
 					? [...this.agent.state.messages]
 					: endSnapshot.messages;
@@ -9397,6 +9398,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		end: DeferredAgentEnd,
 		route: StopRoute,
 		continuation: StopContinuation = STOP_CONTINUATION[route],
+		diagnosticRoute: StopRoute | "async-wait-ended" | "continuation-dropped" = route,
 	): Promise<void> {
 		if (this.#abortInProgress) {
 			if (continuation === "allowed" || this.#promptSequence === end.promptSequence) {
@@ -9416,7 +9418,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#settleContinuingAgentEnd(stopState, { ...end, stopAfterAsyncWork: { route, continuation } });
 			return;
 		}
-		const willContinue = await this.#emitSessionStopEvent(stopState, end, route, continuation);
+		const willContinue = await this.#emitSessionStopEvent(stopState, end, diagnosticRoute, continuation);
 		return this.#endLoop(end, willContinue ? { continuing: true } : undefined);
 	}
 
@@ -9428,7 +9430,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		void this.#endLoop(end, end.stopAfterAsyncWork ? undefined : { continuing: true });
 	}
 
-	/** Live history belongs to this loop until another prompt or core loop takes it. */
+	/**
+	 * A newer prompt or core loop takes live history, except this loop's own next-sequence
+	 * compaction continuation: its admission still belongs to the end that scheduled it.
+	 */
 	#ownsLiveHistory(stopState: AgentRunStopState, promptSequence: number): boolean {
 		if (stopState !== this.#agentRunStopState) return false;
 		if (promptSequence === this.#promptSequence) return true;
@@ -9479,9 +9484,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#wakeSources()) return false;
 		stopState.deferredEnd = undefined;
 		const route = end.stopAfterAsyncWork?.route ?? "normal";
+		const diagnosticRoute =
+			end.stopAfterAsyncWork?.route === "normal"
+				? "async-wait-ended"
+				: (end.stopAfterAsyncWork?.route ?? "continuation-dropped");
 		const continuation = end.stopAfterAsyncWork?.continuation ?? stopState.droppedContinuation ?? "allowed";
 		this.#trackPostPromptTask(
-			this.#stopAgentEndSerial.run(() => this.#runStoppedAgentEnd(stopState, end, route, continuation)),
+			this.#stopAgentEndSerial.run(() =>
+				this.#runStoppedAgentEnd(stopState, end, route, continuation, diagnosticRoute),
+			),
 		);
 		return true;
 	}
@@ -9692,6 +9703,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#isRewritingHistory ||
 			stopState !== this.#agentRunStopState ||
 			this.#promptSequence !== promptSequence;
+		// The owning stop needs compaction's rewritten history; a superseded stop needs its end snapshot,
+		// not messages that a newer loop appended to live history while maintenance waited.
 		const result = await this.#extensionRunner.emitSessionStop(
 			{
 				messages: this.#ownsLiveHistory(stopState, promptSequence) ? this.agent.state.messages : messages,
