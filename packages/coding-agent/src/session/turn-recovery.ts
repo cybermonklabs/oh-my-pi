@@ -6071,7 +6071,15 @@ export class TurnRecovery {
 		this.#continuingCommittedText = false;
 
 		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
+		// Named generation: this continuation carries on the work `retry()` has already rewritten
+		// (`replaceMessages`, `#appendRetryReplacedEntry` above), so a skip decided against whatever
+		// run happens to be live leaves the failed turn stripped from context with no re-attempt
+		// while `retry()` still returns true.
+		this.#host.scheduleAgentContinue({
+			source: "manual-retry",
+			delayMs: 1,
+			generation: this.#host.promptGeneration(),
+		});
 
 		return true;
 	}

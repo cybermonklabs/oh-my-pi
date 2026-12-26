@@ -2461,15 +2461,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Whether a stop that is still unwinding ended the work this continuation would carry on. A
 	 * continuation names the generation of the work it carries on — a retry schedules under the
-	 * generation of the run whose failure it retries — and only that generation is asked about. A
-	 * continuation that names none carries on no particular run's work: a committed `/tree` `ask`
-	 * re-answer is the case, and asking about whatever run happens to be live consults the run the
-	 * stop ended and drops the re-answer, so it is not asked at all. A retry armed by a run admitted
-	 * while an older stop unwinds carries a newer generation than that stop and is not its work.
+	 * generation of the run whose failure it retries — and that generation is what is asked about. A
+	 * continuation that names none falls back to the live run, which is load-bearing: deleting that
+	 * fallback leaves every unnamed continuation un-stoppable, and two advisor-suppression wakes
+	 * ("wakes a delivered tagged follow-up from an eligible tail while suppressed" and "does not wake
+	 * an unrelated follow-up when the tagged wake loses its batch") then time out. The repair for a
+	 * continuation the fallback answered wrongly is for that continuation to carry its own
+	 * generation, as the committed `/tree` `ask` re-answer now does, not to remove the fallback. A
+	 * retry armed by a run admitted while an older stop unwinds carries a newer generation than that
+	 * stop and is not its work.
 	 */
 	#stopEndedContinue(request: ScheduledAgentContinueRequest): boolean {
-		const generation = request.options.generation;
-		return generation !== undefined && this.#stopEnded(generation);
+		return this.#stopEnded(request.options.generation ?? this.#activeAgentPromptGeneration);
 	}
 
 	#beginInFlight(): number {
@@ -2730,7 +2733,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.#scheduleQueuedMessageDrain();
-		this.#resumeStrandedIrcAsides();
+		// The aside resume is the stop's work whether or not the stop withdrew any queued input. A
+		// stop that stranded nothing still leaves the guard above open, and resuming a stranded aside
+		// from inside the unwind makes the stopped turn publish its `agent_end` as terminal even
+		// though that aside gets a successor turn. The stop's own `finally` reaches this function
+		// again once its entry is gone, which is when the resume belongs.
+		if (this.#stopUnwinds.size === 0) this.#resumeStrandedIrcAsides();
 	}
 
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
@@ -3206,7 +3214,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dispatched();
 			// The agent emits a turn's `agent_end`, which registers its maintenance, before the
 			// prompt settles, so this holds this turn's maintenance and no successor's.
-			const ownAgentEndMaintenance = prompted ? [...this.#inFlightAgentEndMaintenance] : [];
+			// Annotated on purpose. The field keys its promises by the generation of the run whose end
+			// they are, and spreading a `Map` without taking the promise out of each entry yields
+			// `[Promise, number][]`, which `Promise.allSettled` resolves on the next microtask: when
+			// this field changed from a `Set`, this await went inert and deleted the ordering
+			// guarantee the comment above spells out, for every IRC wake turn. `check:types` passed
+			// over it, because `Promise.allSettled` accepts `Iterable<T | PromiseLike<T>>` and this
+			// local carried no annotation; no mutation could find it either, because no mutation
+			// changes a line that is already inert. The annotation is what makes the next such
+			// conversion a type error rather than another silent no-op.
+			const ownAgentEndMaintenance: Promise<void>[] = prompted
+				? [...this.#inFlightAgentEndMaintenance].map(([promise]) => promise)
+				: [];
 			try {
 				await this.#waitForPostPromptRecovery(generation);
 			} catch (error) {
@@ -3376,9 +3395,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  triggering a turn. When the agent is idle (the normal post-interrupt case,
 	 *  including the post-prompt unwind window where the core loop has ended), emit
 	 *  message_start/message_end like #flushPendingIrcAsides so #handleAgentEvent
-	 *  renders it live (TUI/ACP) and persists it as a CustomMessageEntry. Only while
-	 *  an abort is still tearing a live turn down do we park it hidden, so abort's
-	 *  settle step replays it once idle — never appended into a live streamMessage. */
+	 *  renders it live (TUI/ACP) and persists it as a CustomMessageEntry. Only while a stop still
+	 *  unwinding ended the live run do we park it hidden, so that stop's settle step replays it once
+	 *  idle — never appended into a live streamMessage.
+	 *
+	 *  KNOWN GAP, with the measurements that bound it, so the next reader does not re-derive them.
+	 *  This test is wrong for the stop's own replay of the cards it withdrew: a turn another source
+	 *  started during the stop's awaits has already moved `#activeAgentPromptGeneration` past the
+	 *  stop, so the test says no, the card is recorded into that unrelated run, and
+	 *  `emitExternalEvent` makes it that run's live `streamMessage` and appends it — clobbering its
+	 *  partial assistant message. Neither obvious repair is correct. Parking on `isStreaming` alone
+	 *  fails three existing cases that expect a visible card. Having the stop's replay declare itself
+	 *  type-checks and keeps all 54 existing cases green, but an overlap probe shows it trades one
+	 *  fault for another: the clean path emits an external `message_end`, which clears the live
+	 *  partial and persists the card, while the declaring variant keeps the partial and leaves the
+	 *  card in the hidden next-prompt queue, still absent when the newer turn goes idle. A correct
+	 *  schedule has to preserve the partial AND record the card once without waiting for another
+	 *  prompt; until one exists this stays as it shipped, and the fix belongs in its own change.
+	 */
 	#preserveAdvisorCard(card: CustomMessage): void {
 		if (this.#stopEnded(this.#activeAgentPromptGeneration) && this.isStreaming) {
 			this.#pushPendingNextTurnMessage(card);
@@ -8617,7 +8651,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return undefined;
 		}
 		const delayMs = options?.delayMs ?? 0;
-		const signal = this.#postPromptTaskSignal(options?.generation ?? this.#activeAgentPromptGeneration);
+		const taskGeneration = options?.generation ?? this.#activeAgentPromptGeneration;
+		const signal = this.#postPromptTaskSignal(taskGeneration);
 		// Follow-up work of the end routine (or resume) whose scope schedules it: an attempt that end leaves to its
 		// follow-up work waits for this task's end.
 		const receipt = this.#recovery.registerSuccessor(scope);
@@ -8654,7 +8689,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 		})();
-		this.#trackPostPromptTask(scheduled);
+		// Registered against the same generation its signal came from: a promise registered without
+		// one is waited for by every stop, which would make the scoped wait above say nothing.
+		this.#trackPostPromptTask(scheduled, taskGeneration);
 		return scheduled;
 	}
 
@@ -13552,7 +13589,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#noteUserTurn();
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
-			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
+			// Named generation: this continuation carries on the resume prepared just above, so a stop
+			// that ended an older run decides nothing about it.
+			this.#scheduleAgentContinue({
+				source: "manual-continue",
+				generation: this.#promptGeneration,
+				turnRecords: [prompt],
+				refusalEndsRun: true,
+			});
 			onScheduled?.();
 			await this.#waitForPostPromptRecovery();
 		}
@@ -15350,11 +15394,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						// live keeps none.
 						this.#models.commitAutoThinkingLevel();
 					},
-					// Every prompt's claim boundary is its own setup signal, which `abort()` aborts for the
-					// work it stops. The busy loop re-reads it before each claim, so a prompt parked behind
-					// another run while a stop revoked it claims nothing and sends nothing. A caller that
-					// passes its own boundary (follow-up work cancelled with its retry) is asked as well.
-					() => !setupAbort.signal.aborted && (options?.mayClaim?.() ?? true),
+					// Every prompt's claim boundary asks whether a stop that is STILL unwinding ended this
+					// prompt's own work. The setup signal cannot answer it: `abort()` raises every
+					// in-flight setup signal and a raised signal never falls again, so a prompt parked
+					// behind a busy run was refused for good by an abort that had already finished and
+					// that had ended nothing of its — which is how a queue-filter abort stopped the busy
+					// retry that follows it from ever claiming. A stop record is transient and names the
+					// generation it closed, so a prompt the stop revoked claims nothing while that stop
+					// unwinds, and one it did not end claims as soon as the unwind is over. A caller
+					// that passes its own boundary is asked as well.
+					() => !this.#stopEnded(generation) && (options?.mayClaim?.() ?? true),
 				);
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
