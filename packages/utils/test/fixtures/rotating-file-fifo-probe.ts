@@ -1,15 +1,16 @@
 /**
- * Child-process probe for the sink's two opens, run where the active pathname holds a FIFO.
+ * Child-process probe for the sink's opens, and `appendLogRecord`'s, run where the pathname
+ * being opened holds a FIFO.
  *
- * IT MUST BE A CHILD. Both opens are synchronous, so a blocking one stops the whole process: a
+ * IT MUST BE A CHILD. Every open here is synchronous, so a blocking one stops the whole process: a
  * test runner's per-case timeout cannot fire, because nothing of the runner gets to run. The
  * caller ({@link ../logger-rotating-file-fifo.test.ts}) bounds this process from outside, and a
  * scenario that blocks comes back killed instead of hanging the file.
  *
  * Each scenario prints one JSON line on stdout and exits 0. The re-pointing is done by a separate
- * `sh`, as a same-user sibling would do it; the read descriptor of `with-reader` is opened here
- * instead, because the kernel counts readers and not processes, and a sibling's reader cannot be
- * waited for without a rendezvous of its own.
+ * `sh`, as a same-user sibling would do it; the read descriptors of `with-reader` and
+ * `closing-with-reader` are opened here instead, because the kernel counts readers and not
+ * processes, and a sibling's reader cannot be waited for without a rendezvous of its own.
  */
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -50,6 +51,32 @@ function sinkIn(onRotate?: (filePath: string) => void): RotatingFileSink {
 		maxBytes: 1_000_000,
 		maxFiles: 5,
 		onRotate,
+	});
+}
+
+/** The day every write of a rotation scenario is filed under, so no run crosses midnight. */
+const DAY = "2000-01-01";
+
+/**
+ * A sink whose first record already passes `maxBytes`, so its second write rotates, and whose
+ * rotation writes the records that tie the two parts together. `onRotate` sees the second open
+ * — the new part's — after the part being left is closed and BEFORE `appendLogRecord` opens
+ * that part again by name for the closing record, so a sibling re-pointing there is exact
+ * rather than raced.
+ */
+function rotatingSinkIn(onRotate: (filePath: string, opens: number) => void): RotatingFileSink {
+	let opens = 0;
+	return new RotatingFileSink({
+		directory: logs,
+		filenamePrefix: "omp",
+		filenameSuffix: "1",
+		maxBytes: 16,
+		maxFiles: 5,
+		onRotate: filePath => {
+			opens += 1;
+			onRotate(filePath, opens);
+		},
+		continuationRecord: c => `${c.kind} ${c.previous} ${c.next}`,
 	});
 }
 
@@ -115,6 +142,87 @@ if (scenario === "control") {
 	repointToFile(active, path.join(away, "first.log"), "another-writers-whole-line\n");
 	const second = attempt(() => sink.write("second", true));
 	report({ first, second, opens, swappedText: fs.readFileSync(swapped, "utf8") });
+} else if (scenario === "closing-control") {
+	// The instrument for the other `closing-*` scenarios, shown reaching `appendLogRecord`: the
+	// finished part is replaced with a REGULAR file at the second open, and the closing record
+	// lands in that replacement. So the re-pointing happens before the closing record's open,
+	// and a `closing-*` scenario that comes back killed is that open blocking.
+	let finished = "";
+	let opens = 0;
+	const sink = rotatingSinkIn((_filePath, n) => {
+		opens = n;
+		if (n === 2) repointToFile(finished, path.join(away, "finished.log"), `another-writers-whole-line${os.EOL}`);
+	});
+	const first = sink.write("first-record-past-the-limit", true, DAY);
+	finished = sink.activePath ?? "";
+	const second = attempt(() => sink.write("second", true, DAY));
+	const next = sink.activePath ?? "";
+	report({
+		first,
+		second,
+		opens,
+		rotated: next !== finished,
+		replacementText: fs.readFileSync(finished, "utf8"),
+		nextText: fs.readFileSync(next, "utf8"),
+	});
+} else if (scenario === "closing-no-reader") {
+	// `appendLogRecord`'s open of the finished part, where a sibling put a FIFO nothing reads
+	// under that part's name. The open runs inside the write that rotates, so a blocking one
+	// stops the process inside a log call.
+	let finished = "";
+	let opens = 0;
+	const sink = rotatingSinkIn((_filePath, n) => {
+		opens = n;
+		if (n === 2) repointToFifo(finished, path.join(away, "finished.log"));
+	});
+	const first = sink.write("first-record-past-the-limit", true, DAY);
+	finished = sink.activePath ?? "";
+	const second = attempt(() => sink.write("second", true, DAY));
+	const next = sink.activePath ?? "";
+	report({
+		first,
+		second,
+		opens,
+		rotated: next !== finished,
+		finishedIsFifo: fs.lstatSync(finished).isFIFO(),
+		nextText: fs.readFileSync(next, "utf8"),
+	});
+} else if (scenario === "closing-with-reader") {
+	// The same open with a reader attached, where a nonblocking open SUCCEEDS. Without a check
+	// on the descriptor, the closing record goes into the pipe. The reader is opened in this
+	// process at the moment the FIFO appears, for the reason the header gives.
+	let finished = "";
+	let opens = 0;
+	let reader: number | undefined;
+	const sink = rotatingSinkIn((_filePath, n) => {
+		opens = n;
+		if (n !== 2) return;
+		repointToFifo(finished, path.join(away, "finished.log"));
+		reader = fs.openSync(finished, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+	});
+	const first = sink.write("first-record-past-the-limit", true, DAY);
+	finished = sink.activePath ?? "";
+	const second = attempt(() => sink.write("second", true, DAY));
+	const next = sink.activePath ?? "";
+	let piped = "";
+	if (reader !== undefined) {
+		const buf = Buffer.allocUnsafe(4096);
+		try {
+			piped = buf.subarray(0, fs.readSync(reader, buf, 0, buf.length, null)).toString("utf8");
+		} catch {
+			// EAGAIN: the pipe holds nothing, which is the answer this scenario is asking for.
+		}
+		fs.closeSync(reader);
+	}
+	report({
+		first,
+		second,
+		opens,
+		rotated: next !== finished,
+		readerOpened: reader !== undefined,
+		piped,
+		nextText: fs.readFileSync(next, "utf8"),
+	});
 } else {
 	process.stderr.write(`unknown scenario: ${scenario}\n`);
 	process.exit(2);
