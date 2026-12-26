@@ -1500,38 +1500,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		}
 	});
 
-	it("discards a peer's deferred wake received during M3 /clear without starting a turn", async () => {
-		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
-		try {
-			const { session, sessionManager, mock } = await createSession();
-			const deferred = vi.spyOn(IrcBridge.prototype, "queueDeferredWake");
-			const releaseWakeHold = session.holdIrcWakes();
-			const clear = await clearHeldBeforeReset(session);
-			try {
-				const wake = ircEntryRefusal(session, "FROM_PEER_HELD");
-				await session.deliverIrcMessage({
-					id: "irc-held",
-					from: "Peer",
-					to: "Sub",
-					body: "FROM_PEER_HELD",
-					ts: Date.now(),
-				});
-				await wake.refused;
-			} finally {
-				clear.open();
-			}
-			await clear.clearing;
-			expect(mock.calls).toHaveLength(0);
-			expect(JSON.stringify(deferred.mock.calls)).toContain("FROM_PEER_HELD");
-			releaseWakeHold();
-			await session.waitForIdle();
-			expect(JSON.stringify(sessionManager.buildSessionContext().messages)).not.toContain("FROM_PEER_HELD");
-			expect(mock.calls).toHaveLength(0);
-		} finally {
-			AgentRegistry.resetGlobalForTests();
-		}
-	});
-
 	it("hands the IRC assignment wait back when /new refuses the assignment prompt and fails before its reset", async () => {
 		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
 		try {

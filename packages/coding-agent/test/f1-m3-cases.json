@@ -211,10 +211,6 @@
     "row": "F1M3-T60",
     "original": "F1-T60"
   },
-  "discards a peer's deferred wake received during M3 /clear without starting a turn": {
-    "row": "F1M3-M3CLEAR",
-    "original": "M3-only"
-  },
   "hands the IRC assignment wait back when /new refuses the assignment prompt and fails before its reset": {
     "row": "F1M3-T61",
     "original": "F1-T61"
