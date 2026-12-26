@@ -620,6 +620,8 @@ export interface QueuedInputAdmission {
 	readonly signal: AbortSignal;
 	/** Make this input withdrawable once it is preparing for a queue. */
 	track(): void;
+	/** Report this input as taken until the model-bound message can be withdrawn from its queue. */
+	markTaken(): void;
 	/** Allow withdrawal during an idle skill's read only behind a competing run. The returned function ends the read. */
 	trackSkillRead(): () => void;
 	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
@@ -632,6 +634,8 @@ export interface PromptOptions {
 	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
+	/** Original slash invocation when the host rewrote it to the prompt. Queue edits match this text. */
+	typedText?: string;
 	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -679,6 +683,8 @@ export interface PromptOptions {
 	inputAdmission?: QueuedInputAdmission;
 	/** Prepare a tagged input's effects and track it immediately if it is queue-bound. */
 	prepareInput?: (queueBound: boolean) => QueuedInputAdmission;
+	/** Reject when the receiving host scope ended during admission waits, input preparation, or queue preparation. */
+	assertCurrent?: () => void;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */

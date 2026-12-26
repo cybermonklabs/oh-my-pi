@@ -2502,6 +2502,16 @@ describe("pi.sendUserInput", () => {
 		expect(session.sessionId).toBe(sessionId);
 	});
 
+	it("refuses typed /goal on a host without a goal controller", async () => {
+		const { api, session, started } = await start();
+		await expect(api.sendUserInput("/goal Sort the fixture colors")).rejects.toThrow(
+			"Goal mode is not available in this mode.",
+		);
+		await session.waitForIdle();
+		expect(session.getGoalModeState()).toBeUndefined();
+		expect(userTurns(started)).toHaveLength(0);
+	});
+
 	it("answers /live as not available on a host with no live call, and starts nothing", async () => {
 		const { api, session, started } = await start();
 
