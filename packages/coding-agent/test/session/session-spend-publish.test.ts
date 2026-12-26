@@ -8,10 +8,12 @@
  * Runs on memory, file and SQLite storage always, and on PostgreSQL, MySQL and Redis when
  * `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway servers.
  */
+import { RedisClient, SQL } from "bun";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import {
 	artifactsCopyPending,
 	copySessionArtifacts,
@@ -33,9 +35,12 @@ import {
 	copyTranscriptTree,
 	type TranscriptPlacement,
 } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { MEMORY_STORES, memoryWindowStore } from "../helpers/memory-window-store";
+import { MEMORY_STORES, type MemoryStoreKind, memoryWindowStore } from "../helpers/memory-window-store";
+import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { assistant, toolResult, usage, user } from "./resume-tail-fixture";
+import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 
 const TIMEOUT = 120_000;
 const MiB = 1024 * 1024;
@@ -138,6 +143,33 @@ async function openStore(kind: string, url: string | undefined): Promise<Store> 
 	const store = await memoryWindowStore(kind as (typeof MEMORY_STORES)[number]["kind"], url);
 	cleanup.push(() => store.close());
 	return { kind, storage: store.storage, dir: path.dirname(store.target) };
+}
+
+async function openIndexedPair(
+	kind: Exclude<MemoryStoreKind, "file">,
+	url: string,
+): Promise<{ storage: SessionStorage; peer: SessionStorage; dir: string }> {
+	const namespace = `omp_copy_${crypto.randomUUID().replaceAll("-", "")}`;
+	const dir = `/sessions/${namespace}`;
+	if (kind === "redis") {
+		const client = new RedisClient(url);
+		const options = { client, prefix: `${namespace}:` };
+		cleanup.push(() => cleanupRedisPrefix(client, options.prefix));
+		const storage = await RedisSessionStorage.create(options);
+		const peer = await RedisSessionStorage.create(options);
+		return { storage, peer, dir };
+	}
+	const temp = kind === "sqlite" ? TempDir.createSync("@omp-indexed-copy-race-") : undefined;
+	const client = new SQL(temp ? `sqlite:${temp.join("sessions.sqlite")}` : url);
+	const options = { client, adapter: kind, table: namespace, leaseTable: `${namespace}_leases` };
+	if (temp) cleanup.push(() => temp.remove());
+	cleanup.push(
+		() => client.end(),
+		() => dropSessionStoreTables(client, options.table, options.leaseTable),
+	);
+	const storage = await SqlSessionStorage.create(options);
+	const peer = await SqlSessionStorage.create(options);
+	return { storage, peer, dir };
 }
 
 /** A journal through `SessionManager`, with copies of its rows, side calls and task results, flushed. */
@@ -777,7 +809,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			const mode = kind === "file" ? fs.statSync(sourceLost).mode : undefined;
 			if (mode !== undefined) fs.chmodSync(sourceLost, 0);
 			const write = store.storage.writeTextAtomic.bind(store.storage);
-			const open = store.storage.openWriter.bind(store.storage);
+			const writeLines = store.storage.writeLinesAtomic!.bind(store.storage);
 			const spyWrite = spyOn(store.storage, "writeTextAtomic").mockImplementation((async (
 				file: string,
 				text: string,
@@ -786,16 +818,15 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				if (file === target) throw full();
 				return write(file, text, options as never);
 			}) as typeof store.storage.writeTextAtomic);
-			// Both copiers and the mark write this journal's path, and one full disk fails all three.
-			const spyOpen = spyOn(store.storage, "openWriter").mockImplementation(((file: string, options?: unknown) => {
+			const spyLines = spyOn(store.storage, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
 				if (file === target) throw full();
-				return open(file, options as never);
-			}) as typeof store.storage.openWriter);
+				await writeLines(file, lines, options);
+			});
 			try {
 				await copySessionArtifacts(sourceSession, destSession, store.storage);
 			} finally {
 				spyWrite.mockRestore();
-				spyOpen.mockRestore();
+				spyLines.mockRestore();
 				if (mode !== undefined) fs.chmodSync(sourceLost, mode);
 			}
 			// Nothing in the tree records the loss, so the destination must not read as a settled, complete one.
@@ -896,10 +927,13 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 		TIMEOUT,
 	);
 
-	it.each(MEMORY_STORES.filter(store => store.kind === "file" || store.kind === "sqlite").map(s => [s.kind, s.url]))(
+	it.each(
+		MEMORY_STORES.filter(store => store.kind === "file" || store.url).map(s => [s.kind, s.url ?? "file"] as const),
+	)(
 		"keeps a real journal published after retry found an empty marker, on %s storage",
 		async (kind, url) => {
-			const { storage, dir } = await openStore(kind, url);
+			const { storage, dir, peer } =
+				kind === "file" ? { ...(await openStore(kind, url)), peer: undefined } : await openIndexedPair(kind, url);
 			const sourceSession = path.join(dir, "src.jsonl");
 			const destSession = path.join(dir, "dst.jsonl");
 			const target = path.join(dir, "dst", "Lost.jsonl");
@@ -911,7 +945,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			});
 			await storage.writeTextAtomic(target, "");
 			let raced = false;
-			if (kind === "file") {
+			if (!peer) {
 				const open = fs.openSync;
 				const openStage = spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
 					const candidate = String(file);
@@ -935,7 +969,9 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				const publish = spyOn(storage, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
 					if (file === target) {
 						raced = true;
-						await storage.writeTextAtomic(target, winner, { spendCost: 3 });
+						await peer.writeTextAtomic(target, winner, { spendCost: 3 });
+						expect(await peer.readText(target)).toBe(winner);
+						expect(storage.statSync(target).size).toBe(0);
 					}
 					await write(file, lines, options);
 				});
@@ -946,6 +982,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				}
 			}
 			expect(raced).toBe(true);
+			await storage.refresh?.({ paths: [target] });
 			expect(await storage.readText(target)).toBe(winner);
 			expect(await spendOf(storage, target)).toBe(3);
 		},
@@ -1242,6 +1279,43 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 		TIMEOUT,
 	);
 
+	it.each(MEMORY_STORES.flatMap(({ kind, url }) => (kind !== "file" && url ? [[kind, url] as const] : [])))(
+		"preserves a real journal published just after the absent-destination check on %s storage",
+		async (kind, url) => {
+			const { storage, peer, dir } = await openIndexedPair(kind, url);
+			const sourceSession = path.join(dir, "src.jsonl");
+			const destSession = path.join(dir, "dst.jsonl");
+			const target = path.join(dir, "dst", "Lost.jsonl");
+			const winner = journalLine("dstwwwww", 3);
+			await storage.writeTextAtomic(sourceSession, "");
+			await storage.writeTextAtomic(destSession, "");
+			await storage.writeTextAtomic(path.join(dir, "src", "Lost.jsonl"), journalLine("lostlost", 1.5));
+			const exists = storage.exists.bind(storage);
+			let injected = false;
+			const observer = spyOn(storage, "exists").mockImplementation(async file => {
+				const answer = await exists(file);
+				if (file === target && !answer && !injected) {
+					injected = true;
+					await peer.writeTextAtomic(target, winner, { expectedSize: null, spendCost: 3 });
+					expect(await peer.readText(target)).toBe(winner);
+					expect(storage.existsSync(target)).toBe(false);
+				}
+				return answer;
+			});
+			try {
+				await copySessionArtifacts(sourceSession, destSession, storage);
+			} finally {
+				observer.mockRestore();
+			}
+			expect(injected).toBe(true);
+			await storage.refresh?.({ paths: [target] });
+			expect(await storage.readText(target)).toBe(winner);
+			expect(await spendOf(storage, target)).toBe(3);
+			expect(artifactsCopyPending(destSession)).toBe(false);
+		},
+		TIMEOUT,
+	);
+
 	it.each(MEMORY_STORES.filter(store => store.kind !== "file" && store.url).map(store => [store.kind, store.url!]))(
 		"marks a journal a copy lost on %s storage, where the listing reads keys and not files",
 		async (kind, url) => {
@@ -1257,11 +1331,11 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			// The copy of this journal fails. A mark written to disk would be invisible here: this store's listing
 			// reads its own keys, so only a mark written through it is something the status line can see.
 			const target = path.join(store.dir, "dst", "Lost.jsonl");
-			const openWriter = store.storage.openWriter.bind(store.storage);
-			const spy = spyOn(store.storage, "openWriter").mockImplementation(((file: string, options?: unknown) => {
+			const write = store.storage.writeLinesAtomic!.bind(store.storage);
+			const spy = spyOn(store.storage, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
 				if (file === target) throw Object.assign(new Error("EIO: injected write failure"), { code: "EIO" });
-				return openWriter(file, options as never);
-			}) as typeof store.storage.openWriter);
+				await write(file, lines, options);
+			});
 			try {
 				await copySessionArtifacts(sourceSession, destSession, store.storage);
 			} finally {

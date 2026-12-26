@@ -116,9 +116,7 @@ export async function copyTranscriptTree(
 	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
 		const placed = (await storage.exists(to))
 			? to.endsWith(".jsonl") && (await copyTranscriptIfSize(storage, from, to, 0))
-			: storage instanceof FileSessionStorage
-				? await copyTranscriptIfSize(storage, from, to, null)
-				: await copyTranscript(storage, from, to);
+			: await copyTranscriptIfSize(storage, from, to, null);
 		if (!placed) continue;
 		copied.push({ from, to });
 	}
@@ -133,14 +131,19 @@ async function copyTranscriptIfSize(
 ): Promise<boolean> {
 	try {
 		if (expectedSize === 0) {
-			if (storage instanceof FileSessionStorage) return await storage.copyIntoEmptyJournal(from, to);
-			if (storage.statSync(to).size !== 0) return false;
+			try {
+				if (storage instanceof FileSessionStorage) return await storage.copyIntoEmptyJournal(from, to);
+				if (storage.statSync(to).size !== 0) return false;
+			} catch (err) {
+				if (isEnoent(err)) return false;
+				throw err;
+			}
 		}
 		// A failed source read must leave the destination untouched.
 		await using temp = await TempDir.create();
 		const staged = temp.join("journal");
 		const before = (await storage.readSpend?.([from]))?.get(from);
-		await retryRacedRead(() => pipeline(transcriptByteChunks(from, storage), fs.createWriteStream(staged)));
+		await retryRacedRead(() => pipeline(copySourceChunks(from, storage), fs.createWriteStream(staged)));
 		const file = Bun.file(staged);
 		if (expectedSize === 0 && file.size === 0) return false;
 		const after = before === undefined ? undefined : (await storage.readSpend?.([from]))?.get(from);
@@ -153,7 +156,18 @@ async function copyTranscriptIfSize(
 		}
 		return true;
 	} catch (err) {
-		if (err instanceof SessionWriteConflictError || isEnoent(err)) return false;
+		if (err instanceof SessionWriteConflictError || err instanceof MissingTranscriptSource) return false;
+		throw err;
+	}
+}
+
+class MissingTranscriptSource extends Error {}
+
+async function* copySourceChunks(from: string, storage: SessionStorage): AsyncGenerator<Uint8Array> {
+	try {
+		yield* transcriptByteChunks(from, storage);
+	} catch (err) {
+		if (isEnoent(err)) throw new MissingTranscriptSource(`Source transcript disappeared: ${from}`, { cause: err });
 		throw err;
 	}
 }
