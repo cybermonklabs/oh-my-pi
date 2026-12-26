@@ -383,9 +383,8 @@ export class RotatingFileSink {
 	 * already refused every such descriptor: `#fd` is assigned in one place, and a descriptor is
 	 * bound to the inode it was opened on, so re-pointing the name afterwards cannot change what
 	 * this writes to. That forecloses THE FIFO AND DEVICE CLASS a sibling can put under the log
-	 * name, and nothing wider: a `writeSync` to a regular file can still block on a hung network
-	 * mount, which is another class, is not settable from the log directory, and is addressed
-	 * nowhere in this file.
+	 * name, and nothing wider: a `writeSync` to a regular file can still block — on a hung
+	 * network mount, say — and nothing in this file addresses that.
 	 */
 	#appendAll(buf: Buffer): number {
 		let off = 0;
