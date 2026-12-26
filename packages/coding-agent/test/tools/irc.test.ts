@@ -1319,6 +1319,55 @@ describe("IRC", () => {
 			expect(promptSpy).toHaveBeenCalled();
 		});
 
+		it("parks a peer's wake while a driven run holds wakes, and wakes it once the hold is released", async () => {
+			// The task executor holds wakes while it drives a run: its monitor would take a peer's wake
+			// turn's answer as the run's result. The hold's effect is already covered through the
+			// result it protects, in test/task/peer-message-after-report.test.ts and by the held aside
+			// at agent-session-aside-trigger-turn.test.ts:392. This row measures the hold itself: what
+			// the peer's record does while the hold lasts, and that releasing it gives the record a
+			// turn. `ircWakesPending` is true whenever a hold exists, so the deferral is read from the
+			// records the bridge parked, not from that field.
+			const { session } = createRealSession();
+			sessions.push(session);
+			registry.register({ id: "0-Me", displayName: "task", kind: "sub", parentId: "0-Main", session });
+			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+			const queueDeferredWake = vi.spyOn(IrcBridge.prototype, "queueDeferredWake");
+			queueDeferredWake.mockClear();
+			const deferred = () => queueDeferredWake.mock.calls.flatMap(([records]) => records).length;
+			/** Runs the event loop until `done`, or for a bounded number of turns when it never is. */
+			const until = async (done: () => boolean) => {
+				for (let turn = 0; turn < 50 && !done(); turn++) {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					setImmediate(resolve);
+					await promise;
+				}
+			};
+
+			const release = session.holdIrcWakes();
+			await session.deliverIrcMessage({
+				id: "msg-held",
+				from: "0-Peer",
+				to: "0-Me",
+				body: "status?",
+				ts: Date.now(),
+			});
+			await until(() => deferred() > 0);
+			// The park is synchronous: `#wakeForIrc` runs to the hold check with nothing awaited, so the
+			// wait above returns on its first read and would leave the prompt count below read after no
+			// turn of the event loop at all - a number that cannot fail. Wait for a prompt as well, so
+			// the count is taken only once a wake that escaped the hold would have reached the agent.
+			await until(() => promptSpy.mock.calls.length > 0);
+			const whileHeld = { deferred: deferred(), prompts: promptSpy.mock.calls.length };
+
+			release();
+			await until(() => promptSpy.mock.calls.length > 0);
+
+			expect({ whileHeld, promptsAfterRelease: promptSpy.mock.calls.length }).toEqual({
+				whileHeld: { deferred: 1, prompts: 0 },
+				promptsAfterRelease: 1,
+			});
+		});
+
 		it("queues peer IRC as an interrupt while a turn is streaming", async () => {
 			const { session } = createRealSession();
 			sessions.push(session);

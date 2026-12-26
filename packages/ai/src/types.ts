@@ -551,8 +551,8 @@ export interface DispatchHold {
 	 * called once for each request put on the wire, so again for each attempt a provider's retry loop sends.
 	 *
 	 * Each site that sends a request through {@link beforeDispatch} reports it: the transport fetch for each POST,
-	 * as it hands the request to the fetch (a fetch answers asynchronously, so what it runs before it returns is the
-	 * provider's time, after the send), and right after the frame or stream goes out on the Responses and Codex
+	 * once the fetch accepted the request (returned without throwing; one that throws before it submits sent
+	 * nothing), and right after the frame or stream goes out on the Responses and Codex
 	 * websockets, Cursor's HTTP/2 stream and the GitLab Duo workflow socket, whose sends can throw. A throw from it
 	 * is logged and does not fail the request.
 	 */

@@ -12,6 +12,7 @@ import {
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
 	createToolScopedAbortReason,
+	eventOrderOf,
 } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Judge, ToolCall } from "@oh-my-pi/pi-ai";
 import { logger, prompt, relativePathWithinRoot, withTimeout } from "@oh-my-pi/pi-utils";
@@ -53,6 +54,30 @@ interface TtsrContinueOptions {
 	shouldContinue?: () => boolean;
 	onSkip?: (reason: TtsrContinueSkipReason) => void;
 	onError?: () => void;
+	/** The continuation's claim ran to its end: with `onSkip` and `onError`, exactly one of the three is called. */
+	onCompleted?: () => void;
+	/** The child's claim boundary: false claims nothing, as a skip (its follow-up work was cancelled). */
+	mayClaim?: () => boolean;
+}
+
+/**
+ * A TTSR interruption's follow-up work: the delayed task that drops the interrupted turn and schedules the child
+ * continuation, and that child. Each is registered as it is created, and held as follow-up work of the interrupted
+ * run's end once the interruption is bound to it ({@link TtsrCoordinator.bindToEnd}).
+ */
+interface TtsrInterruption {
+	/** The run the interruption stopped ({@link eventOrderOf}); only that run's end binds it. */
+	readonly run: number | undefined;
+	/** The delayed task, as {@link TtsrCoordinatorHost.schedulePostPromptTask} returned it. */
+	delayed?: Promise<void>;
+	/** Settles when the child continuation reported its one terminal callback. */
+	child?: Promise<void>;
+	/** The end token of the interrupted run this interruption follows, once bound. */
+	boundTo?: number;
+	/** The delayed task's follow-up work receipt once bound ({@link TtsrCoordinatorHost.holdEnd}). */
+	delayedReceipt?: number;
+	/** The child's follow-up work receipt once bound. */
+	childReceipt?: number;
 }
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
@@ -61,7 +86,11 @@ export interface TtsrCoordinatorHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
+	/** Schedules a post-prompt task; the session's returns the task's promise. */
+	schedulePostPromptTask(
+		task: (signal: AbortSignal) => Promise<void>,
+		options?: { delayMs?: number },
+	): Promise<void> | void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
@@ -74,6 +103,10 @@ export interface TtsrCoordinatorHost {
 	persistAppendedMessage(message: AgentMessage): void;
 	/** Records that the live context dropped a stored failed turn, so a rebuild drops it too. */
 	recordDroppedTurn(message: AssistantMessage): void;
+	/** Holds `work` as follow-up work of end `token`, the interrupted run's end, until it settles: its receipt. */
+	holdEnd?(token: number, work: Promise<unknown>): number | undefined;
+	/** Whether follow-up work with `receipt` was cancelled with the retry it carries on: it starts nothing. */
+	isSuccessorCancelled?(receipt: number): boolean;
 }
 
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
@@ -95,6 +128,10 @@ export class TtsrCoordinator {
 	#emittedTriggerRules = new Map<string, Set<string>>();
 	/** In-flight judged-rule checks, each already guarded against rejection. */
 	#pendingJudgments = new Set<Promise<void>>();
+	/** The newest interruption's follow-up work, until its child ends ({@link bindToEnd}). */
+	#interruption: TtsrInterruption | undefined;
+	/** The run whose stream the coordinator checks now: the run an interruption it makes stops. */
+	#streamRun: number | undefined;
 
 	constructor(host: TtsrCoordinatorHost, manager: TtsrManager | undefined) {
 		this.#host = host;
@@ -108,6 +145,23 @@ export class TtsrCoordinator {
 	/** Configured TTSR manager, when stream rules are enabled. */
 	get manager(): TtsrManager | undefined {
 		return this.#manager;
+	}
+
+	/**
+	 * Binds the pending interruption to end `token` of run `run` as that end begins, when `run` is the run it
+	 * interrupted: its delayed task and its child continuation (one already registered included) become follow-up work
+	 * of that end, so the end's retry attempt waits for them. Idempotent: an interruption already bound, none, another
+	 * run's end and an end of no run (external) bind nothing. Returns whether this end is the interrupted run's: its
+	 * abort is the TTSR self-repair, also once the delayed task cleared `abortPending`.
+	 */
+	bindToEnd(token: number, run: number | undefined): boolean {
+		const interruption = this.#interruption;
+		if (!interruption || interruption.boundTo !== undefined) return false;
+		if (run === undefined || interruption.run !== run) return false;
+		interruption.boundTo = token;
+		if (interruption.delayed) interruption.delayedReceipt = this.#host.holdEnd?.(token, interruption.delayed);
+		if (interruption.child) interruption.childReceipt = this.#host.holdEnd?.(token, interruption.child);
+		return true;
 	}
 
 	/** Whether a TTSR-triggered stream abort is awaiting its continuation. */
@@ -144,6 +198,8 @@ export class TtsrCoordinator {
 	/** Checks one streamed message update and reports whether TTSR consumed it by aborting. */
 	async checkMessageUpdate(event: AgentEvent): Promise<boolean> {
 		if (event.type !== "message_update" || !this.#manager?.hasRules()) return false;
+		const order = eventOrderOf(event);
+		this.#streamRun = order && !order.external ? order.run : undefined;
 		const assistantEvent = event.assistantMessageEvent;
 		// A later `start` inside one response restarts its partial; the buffers
 		// describe the discarded attempt and must not survive it.
@@ -696,6 +752,12 @@ export class TtsrCoordinator {
 
 		this.#abortPending = true;
 		this.#ensureResumePromise();
+		// This interruption's follow-up work, held by the interrupted run's end once that end begins.
+		const interruption: TtsrInterruption = { run: this.#streamRun };
+		this.#interruption = interruption;
+		const forget = () => {
+			if (this.#interruption === interruption) this.#interruption = undefined;
+		};
 		const abortReason = this.#formatAbortReason(matches);
 		this.#host.agent.abort(
 			matchedToolId
@@ -709,93 +771,152 @@ export class TtsrCoordinator {
 		this.#emitTriggerOnce(matchContext, matches);
 		const retryToken = ++this.#retryToken;
 		const generation = this.#host.promptGeneration();
-		this.#host.schedulePostPromptTask(
+		const delayed = this.#host.schedulePostPromptTask(
 			async () => {
-				if (this.#retryToken !== retryToken) {
+				try {
+					if (this.#retryToken !== retryToken) {
+						this.resolveResume();
+						return;
+					}
+					// The handoff this task carries on was cancelled (a public abortRetry): it drops nothing, injects
+					// nothing and schedules no child; its no-child path opens the gate and clears the interruption.
+					if (this.#receiptCancelled(interruption.delayedReceipt)) return;
+					const targetAssistantIndex = this.#findAssistantIndex(targetTimestamp);
+					if (!this.#abortPending || this.#host.promptGeneration() !== generation || targetAssistantIndex === -1) {
+						this.#abortPending = false;
+						this.#pendingInjections = [];
+						this.#pendingExcerpts = {};
+						this.#perToolInjections.clear();
+						this.resolveResume();
+						return;
+					}
+					this.#abortPending = false;
+					this.#perToolInjections.clear();
+					if (this.#manager?.getSettings().contextMode === "discard") {
+						// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
+						// provider 400), the hook context the loop appends right after them, and the empty aborted
+						// assistant the unwinding run may append. Messages admitted meanwhile (queued follow-ups,
+						// notices) belong to no discarded turn. Any empty aborted assistant qualifies: it carries
+						// nothing to lose.
+						const messages = this.#host.agent.state.messages;
+						const target = messages[targetAssistantIndex];
+						const toolCallIds = new Set<string>();
+						if (target.role === "assistant") {
+							for (const block of target.content) if (block.type === "toolCall") toolCallIds.add(block.id);
+						}
+						let followsDroppedResult = false;
+						const droppedTurns: AgentMessage[] = [];
+						this.#host.agent.replaceMessages(
+							messages.filter((message, index) => {
+								if (index === targetAssistantIndex) {
+									droppedTurns.push(message);
+									return false;
+								}
+								if (message.role === "toolResult") {
+									followsDroppedResult = toolCallIds.has(message.toolCallId);
+									return !followsDroppedResult;
+								}
+								const hookContext =
+									followsDroppedResult && message.role === "developer" && message.attribution === "agent";
+								followsDroppedResult = false;
+								if (hookContext) return false;
+								const emptyAborted =
+									index > targetAssistantIndex &&
+									message.role === "assistant" &&
+									message.stopReason === "aborted" &&
+									message.content.length === 0;
+								if (emptyAborted) droppedTurns.push(message);
+								return !emptyAborted;
+							}),
+						);
+						// No later live request holds a dropped turn and no retry answers it, whatever row the session
+						// stores after it: record the drop, so a rebuild drops the turn too.
+						for (const turn of droppedTurns) {
+							if (turn.role === "assistant") this.#host.recordDroppedTurn(turn);
+						}
+					}
+					const injection = this.#getInjectionContent();
+					if (injection) {
+						const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };
+						const injected: CustomMessage = {
+							role: "custom",
+							customType: "ttsr-injection",
+							content: injection.content,
+							display: false,
+							details,
+							attribution: "agent",
+							timestamp: Date.now(),
+						};
+						this.#host.agent.appendMessage(injected);
+						// The session stores it as it stores every input a run takes, with `startedTurn`, and records the
+						// injected rules then.
+						this.#host.persistAppendedMessage(injected);
+						this.#manager?.markInjectedByNames(details.rules);
+					}
+					// The child continuation resumes the run; its one terminal callback (a skip, a failure, or a claim run
+					// to its end, a run with no reply included) opens the resume gate.
+					const child = Promise.withResolvers<void>();
+					interruption.child = child.promise;
+					if (interruption.boundTo !== undefined) {
+						interruption.childReceipt = this.#host.holdEnd?.(interruption.boundTo, child.promise);
+					}
+					const childEnded = () => {
+						this.resolveResume();
+						child.resolve();
+						forget();
+					};
+					try {
+						this.#host.scheduleAgentContinue({
+							source: "ttsr-interrupt",
+							generation,
+							// Its follow-up work cancelled with the handoff (a receipt bound later included) claims nothing.
+							mayClaim: () => !this.#receiptCancelled(interruption.childReceipt),
+							onSkip: childEnded,
+							onError: childEnded,
+							onCompleted: childEnded,
+						});
+					} catch (error) {
+						// Scheduling threw: no terminal callback will come, so the child's receipt ends here.
+						childEnded();
+						throw error;
+					}
+				} catch (error) {
+					// The task failed before its child was scheduled: nothing resumes the run, so the gate opens.
 					this.resolveResume();
-					return;
+					throw error;
+				} finally {
+					if (!interruption.child) forget();
 				}
-				const targetAssistantIndex = this.#findAssistantIndex(targetTimestamp);
-				if (!this.#abortPending || this.#host.promptGeneration() !== generation || targetAssistantIndex === -1) {
+			},
+			{ delayMs: 50 },
+		);
+		if (delayed) {
+			interruption.delayed = delayed;
+			if (interruption.boundTo !== undefined) {
+				interruption.delayedReceipt = this.#host.holdEnd?.(interruption.boundTo, delayed);
+			}
+			// A delayed task skipped before its body ran (an aborted or rejected delay) schedules no child: while it still
+			// owns the interruption, the self-repair is over (a later abort is no TTSR's), its pending injections go, the
+			// gate opens and the record goes.
+			const settled = () => {
+				if (interruption.child) return;
+				// Each interruption takes a new token: a matching one means no newer interruption owns the state.
+				if (this.#retryToken === retryToken) {
 					this.#abortPending = false;
 					this.#pendingInjections = [];
 					this.#pendingExcerpts = {};
 					this.#perToolInjections.clear();
 					this.resolveResume();
-					return;
 				}
-				this.#abortPending = false;
-				this.#perToolInjections.clear();
-				if (this.#manager?.getSettings().contextMode === "discard") {
-					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
-					// provider 400), the hook context the loop appends right after them, and the empty aborted
-					// assistant the unwinding run may append. Messages admitted meanwhile (queued follow-ups,
-					// notices) belong to no discarded turn. Any empty aborted assistant qualifies: it carries
-					// nothing to lose.
-					const messages = this.#host.agent.state.messages;
-					const target = messages[targetAssistantIndex];
-					const toolCallIds = new Set<string>();
-					if (target.role === "assistant") {
-						for (const block of target.content) if (block.type === "toolCall") toolCallIds.add(block.id);
-					}
-					let followsDroppedResult = false;
-					const droppedTurns: AgentMessage[] = [];
-					this.#host.agent.replaceMessages(
-						messages.filter((message, index) => {
-							if (index === targetAssistantIndex) {
-								droppedTurns.push(message);
-								return false;
-							}
-							if (message.role === "toolResult") {
-								followsDroppedResult = toolCallIds.has(message.toolCallId);
-								return !followsDroppedResult;
-							}
-							const hookContext =
-								followsDroppedResult && message.role === "developer" && message.attribution === "agent";
-							followsDroppedResult = false;
-							if (hookContext) return false;
-							const emptyAborted =
-								index > targetAssistantIndex &&
-								message.role === "assistant" &&
-								message.stopReason === "aborted" &&
-								message.content.length === 0;
-							if (emptyAborted) droppedTurns.push(message);
-							return !emptyAborted;
-						}),
-					);
-					// No later live request holds a dropped turn and no retry answers it, whatever row the session
-					// stores after it: record the drop, so a rebuild drops the turn too.
-					for (const turn of droppedTurns) {
-						if (turn.role === "assistant") this.#host.recordDroppedTurn(turn);
-					}
-				}
-				const injection = this.#getInjectionContent();
-				if (injection) {
-					const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };
-					const injected: CustomMessage = {
-						role: "custom",
-						customType: "ttsr-injection",
-						content: injection.content,
-						display: false,
-						details,
-						attribution: "agent",
-						timestamp: Date.now(),
-					};
-					this.#host.agent.appendMessage(injected);
-					// The session stores it as it stores every input a run takes, with `startedTurn`, and records the
-					// injected rules then.
-					this.#host.persistAppendedMessage(injected);
-					this.#manager?.markInjectedByNames(details.rules);
-				}
-				this.#host.scheduleAgentContinue({
-					source: "ttsr-interrupt",
-					generation,
-					onSkip: () => this.resolveResume(),
-					onError: () => this.resolveResume(),
-				});
-			},
-			{ delayMs: 50 },
-		);
+				forget();
+			};
+			void delayed.then(settled, settled);
+		}
 		return true;
+	}
+
+	/** Whether the follow-up work with `receipt` (none: not yet held by an end) was cancelled with its retry. */
+	#receiptCancelled(receipt: number | undefined): boolean {
+		return receipt !== undefined && this.#host.isSuccessorCancelled?.(receipt) === true;
 	}
 }

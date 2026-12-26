@@ -109,7 +109,7 @@ export type RouteAnswer<T extends RouteCandidate> =
 	| { kind: "model"; candidate: T; apiKey: string | undefined; passedOver?: string }
 	| { kind: "wait"; cooling: CoolingRoute }
 	| { kind: "blocked"; cooling: CoolingRoute }
-	| { kind: "none"; keyless?: readonly T[] }
+	| { kind: "none"; keyless?: readonly T[]; passedOver?: string }
 	| { kind: "aborted" };
 
 /** What a run asks the router: see the module's doc comment. */
@@ -301,9 +301,19 @@ export class ModelRouter {
 		return request.ceiling === undefined || modelSupportsEffortCeiling(candidate.model, request.ceiling);
 	}
 
-	/** The wait or block for `soonest`, by the wait bound; `none` without one, naming the `keyless` candidates. */
-	#waitOrBlock<T extends RouteCandidate>(soonest: CoolingRoute | undefined, keyless?: readonly T[]): RouteAnswer<T> {
-		if (!soonest) return keyless?.length ? { kind: "none", keyless } : NONE;
+	/**
+	 * The wait or block for `soonest`, by the wait bound; `none` without one, naming the `keyless` candidates and why
+	 * the first candidate passed over did not serve (`passedOver`).
+	 */
+	#waitOrBlock<T extends RouteCandidate>(
+		soonest: CoolingRoute | undefined,
+		keyless?: readonly T[],
+		passedOver?: string,
+	): RouteAnswer<T> {
+		if (!soonest) {
+			if (!keyless?.length && passedOver === undefined) return NONE;
+			return { kind: "none", ...(keyless?.length ? { keyless } : {}), ...(passedOver ? { passedOver } : {}) };
+		}
 		return soonest.untilMs - Date.now() <= this.waitBoundMs()
 			? { kind: "wait", cooling: soonest }
 			: { kind: "blocked", cooling: soonest };
@@ -376,7 +386,7 @@ export class ModelRouter {
 			const answer = await serve(candidate);
 			if (answer) return answer;
 		}
-		return this.#waitOrBlock(soonest, keyless);
+		return this.#waitOrBlock(soonest, keyless, passedOver);
 	}
 
 	/**

@@ -211,7 +211,7 @@ A subagent's row in the parent's `task` card shows the same state as `retrying a
 
 `prompt()` ultimately waits on `#waitForPostPromptRecovery()` after `agent.prompt(...)` returns; that loop awaits the retry lifecycle promise alongside TTSR resume and deferred post-prompt tasks.
 
-The retry lifecycle promise belongs to the logical prompt execution, but its resolution is not a persistence or event-delivery barrier. Core event subscribers run asynchronously: successful retry recovery can still be rewriting persisted error annotations before it emits `auto_retry_end`, even after the retry promise resolves.
+The retry lifecycle promise belongs to the logical prompt execution, but its resolution is not a persistence or event-delivery barrier. Core event subscribers run asynchronously. A closing retry computes its error annotations, starts writing them, emits `auto_retry_end` with those annotations in its `retryErrors`, and resolves the retry promise only after the write finishes; so a subscriber can see `auto_retry_end` while the annotations are still being written, and a newer retry's `auto_retry_start` does not wait for an older retry's write.
 
 Headless callers that detach listeners or dispose the session after a prompt should wait for session settlement first:
 

@@ -21,6 +21,7 @@ import {
 	type StreamingPartialJsonCarrier,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { dispatchWhenOpen, reportDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { notifyProviderResponse } from "@oh-my-pi/pi-ai/utils/provider-response";
 import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { parseStreamingJsonThrottled, readSseJson } from "@oh-my-pi/pi-utils";
@@ -140,9 +141,10 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 		}
 
 		try {
-			// As a transport does: the dispatch hook runs as the request goes out, and a refusal it throws sends nothing.
-			await options.beforeDispatch?.();
-			response = await (options.fetch ?? fetch)(`${options.proxyUrl}/api/stream`, {
+			// As a transport does: the request is built first, then every hold is awaited and probed with the abort read
+			// last, in the same synchronous step that sends it; a refusal sends nothing. The holds hear of the request only
+			// once the fetch accepted it (returned without throwing), in that step too.
+			const init: RequestInit = {
 				method: "POST",
 				headers: {
 					Authorization: `Bearer ${options.authToken}`,
@@ -163,6 +165,12 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 					},
 				}),
 				signal: options.signal,
+			};
+			const hold = options.beforeDispatch;
+			response = await dispatchWhenOpen(hold, options.signal, () => {
+				const sent = (options.fetch ?? fetch)(`${options.proxyUrl}/api/stream`, init);
+				reportDispatch(hold);
+				return sent;
 			});
 
 			if (!response.ok) {
