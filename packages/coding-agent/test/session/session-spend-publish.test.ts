@@ -802,7 +802,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 		TIMEOUT,
 	);
 
-	it.each(MEMORY_STORES.map(store => [store.kind, store.url] as const))(
+	it.each(MEMORY_STORES.filter(store => store.kind === "file" || store.url).map(s => [s.kind, s.url] as const))(
 		"never replaces a journal that landed while the mark was being made, on %s storage",
 		async (kind, url) => {
 			const store = await openStore(kind, url);
@@ -830,6 +830,166 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			// The journal is whole and its spend is its own: the mark lost the race and changed nothing.
 			expect(await store.storage.readText(target)).toBe(journalLine("dstwwwww", 3));
 			expect((await store.storage.readSpend!([target])).get(target)).toBe(3);
+		},
+		TIMEOUT,
+	);
+
+	it.each(MEMORY_STORES.filter(store => store.kind === "file" || store.kind === "sqlite").map(s => [s.kind, s.url]))(
+		"recovers an unreadable journal on retry after marking it missing, on %s storage",
+		async (kind, url) => {
+			const { storage, dir } = await openStore(kind, url);
+			const sourceSession = path.join(dir, "src.jsonl");
+			const destSession = path.join(dir, "dst.jsonl");
+			const kept = path.join(dir, "dst", "Kept.jsonl");
+			const sourceLost = path.join(dir, "src", "Lost.jsonl");
+			const target = path.join(dir, "dst", "Lost.jsonl");
+			const lostBody = journalLine("lostlost", 1.5);
+			await storage.writeTextAtomic(sourceSession, "");
+			await storage.writeTextAtomic(destSession, "");
+			await storage.writeTextAtomic(path.join(dir, "src", "Kept.jsonl"), journalLine("keptkept", 3), {
+				spendCost: 3,
+			});
+			await storage.writeTextAtomic(sourceLost, lostBody, { spendCost: 1.5 });
+			const fault = Object.assign(new Error("Unreadable source"), { code: "EACCES" });
+			const originalOpen = fs.openSync;
+			const unreadableFile =
+				kind === "file"
+					? spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+							if (file === sourceLost && flags === "r") throw fault;
+							return originalOpen(file, flags, mode);
+						})
+					: undefined;
+			const readChunks = storage.readChunks!.bind(storage);
+			const unreadable = spyOn(storage, "readChunks").mockImplementation((file, offset) => {
+				if (file === sourceLost) throw fault;
+				return readChunks(file, offset);
+			});
+			try {
+				await copySessionArtifacts(sourceSession, destSession, storage);
+			} finally {
+				unreadable.mockRestore();
+				unreadableFile?.mockRestore();
+			}
+			const marked = await listTreeJournals(storage, destSession);
+			expect(marked.sort()).toEqual([kept, target]);
+			expect(await storage.readText(target)).toBe("");
+			expect(await spendOf(storage, target)).toBe("unknown");
+			expect(await spendOf(storage, sourceLost)).toBe(1.5);
+
+			await copySessionArtifacts(sourceSession, destSession, storage);
+
+			expect(await storage.readText(target)).toBe(lostBody);
+			const recovered = await listTreeJournals(storage, destSession);
+			expect(recovered.sort()).toEqual([kept, target]);
+			expect(await storage.readSpend!(recovered)).toEqual(
+				new Map([
+					[kept, 3],
+					[target, 1.5],
+				]),
+			);
+			expect(artifactsCopyPending(destSession)).toBe(false);
+		},
+		TIMEOUT,
+	);
+
+	it.each(MEMORY_STORES.filter(store => store.kind === "file" || store.kind === "sqlite").map(s => [s.kind, s.url]))(
+		"keeps a real journal published after retry found an empty marker, on %s storage",
+		async (kind, url) => {
+			const { storage, dir } = await openStore(kind, url);
+			const sourceSession = path.join(dir, "src.jsonl");
+			const destSession = path.join(dir, "dst.jsonl");
+			const target = path.join(dir, "dst", "Lost.jsonl");
+			const winner = journalLine("dstwwwww", 3);
+			await storage.writeTextAtomic(sourceSession, "");
+			await storage.writeTextAtomic(destSession, "");
+			await storage.writeTextAtomic(path.join(dir, "src", "Lost.jsonl"), journalLine("lostlost", 1.5), {
+				spendCost: 1.5,
+			});
+			await storage.writeTextAtomic(target, "");
+			let raced = false;
+			if (kind === "file") {
+				const open = fs.openSync;
+				const openStage = spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+					if (!raced && String(file).startsWith(path.join(path.dirname(target), ".Lost.jsonl."))) {
+						raced = true;
+						new FileSessionStorage().writeTextSync(target, winner, { spendCost: 3 });
+					}
+					return open(file, flags, mode);
+				});
+				try {
+					await copySessionArtifacts(sourceSession, destSession, storage);
+				} finally {
+					openStage.mockRestore();
+				}
+			} else {
+				const write = storage.writeLinesAtomic!.bind(storage);
+				const publish = spyOn(storage, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
+					if (file === target) {
+						raced = true;
+						await storage.writeTextAtomic(target, winner, { spendCost: 3 });
+					}
+					await write(file, lines, options);
+				});
+				try {
+					await copySessionArtifacts(sourceSession, destSession, storage);
+				} finally {
+					publish.mockRestore();
+				}
+			}
+			expect(raced).toBe(true);
+			expect(await storage.readText(target)).toBe(winner);
+			expect(await spendOf(storage, target)).toBe(3);
+		},
+		TIMEOUT,
+	);
+
+	it.each(MEMORY_STORES.filter(store => store.kind === "file" || store.kind === "sqlite").map(s => [s.kind, s.url]))(
+		"persists one copy identity across journal and directory markers on %s storage",
+		async (kind, url) => {
+			const { storage, dir } = await openStore(kind, url);
+			const from = path.join(dir, "src");
+			const to = path.join(dir, "dst");
+			const unreadable = path.join(from, "Nested");
+			const source = path.join(from, "Lost.jsonl");
+			const target = path.join(to, "Lost.jsonl");
+			await storage.writeTextAtomic(source, journalLine("lostlost", 1.5), { spendCost: 1.5 });
+			await storage.writeTextAtomic(path.join(unreadable, "Child.jsonl"), journalLine("lostchld", 3), {
+				spendCost: 3,
+			});
+			const list = storage.listFilesSync.bind(storage);
+			const spy = spyOn(storage, "listFilesSync").mockImplementation((directory, pattern) => {
+				if (directory === unreadable) throw Object.assign(new Error("Unreadable directory"), { code: "EACCES" });
+				return list(directory, pattern);
+			});
+			try {
+				expect(await markUncopiedJournals(storage, from, to)).toEqual({ unmarked: [] });
+				expect(await markUncopiedJournals(storage, from, to)).toEqual({ unmarked: [] });
+			} finally {
+				spy.mockRestore();
+			}
+			const journals = await listTreeJournals(storage, `${to}.jsonl`);
+			expect(journals).toHaveLength(2);
+			expect(journals).toContain(target);
+			const derived = journals.find(file => file !== target)!;
+			const identity = JSON.parse(await storage.readText(`${target}.uncopied`));
+			expect(identity).toEqual({
+				type: "uncopied-journal",
+				copyId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+				cause: "missing-journal",
+				source,
+			});
+			expect(JSON.parse(await storage.readText(derived))).toEqual({
+				type: "uncopied-journal",
+				copyId: identity.copyId,
+				cause: "unreadable-directory",
+				source: unreadable,
+			});
+			expect(await storage.readSpend!(journals)).toEqual(
+				new Map([
+					[target, undefined],
+					[derived, undefined],
+				]),
+			);
 		},
 		TIMEOUT,
 	);

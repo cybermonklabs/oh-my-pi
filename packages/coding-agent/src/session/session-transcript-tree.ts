@@ -16,8 +16,10 @@
  * key under any other spelling of the directory stays where it is. A listing
  * ({@link listTranscriptTree}) walks the directory, as it always has.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { pipeline } from "node:stream/promises";
+import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { transcriptByteChunks } from "./session-loader";
 import {
@@ -25,10 +27,12 @@ import {
 	artifactsTreeKeys,
 	artifactsTreeScope,
 	artifactsTreeStems,
+	FileSessionStorage,
 	LINE_STREAM_CHUNK,
 	retryRacedRead,
 	type SessionStorage,
 	type SessionStorageWriter,
+	SessionWriteConflictError,
 } from "./session-storage";
 import { parseTitleSlotFromContent, titleUpdateFromSlot } from "./session-title-slot";
 
@@ -94,10 +98,9 @@ function treePlacements(
  * Copy every file the storage holds under `fromDir` whose name matches
  * `pattern` (default: transcripts) to the same relative path under `toDir`:
  * what {@link treePlacements} selects. A key-indexed storage passes `*` so
- * the session's draft row goes too. Never replaces: a file already at the
- * destination (one the filesystem copy of the artifacts directory already
- * placed, one written there since, or one an earlier placement of this copy
- * took) wins. Returns the files it copied.
+ * the session's draft row goes too. A file already at the destination wins
+ * unless it is an empty journal that the copy can fill with a guarded write.
+ * Returns the files it copied.
  */
 export async function copyTranscriptTree(
 	storage: SessionStorage,
@@ -111,12 +114,54 @@ export async function copyTranscriptTree(
 	// reads every tree the copy selects from and the destination's.
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-		if (await storage.exists(to)) continue;
-		// Removed since the listing: nothing left to copy.
-		if (!(await copyTranscript(storage, from, to))) continue;
+		const placed = (await storage.exists(to))
+			? to.endsWith(".jsonl") && (await copyIntoEmptyTranscript(storage, from, to))
+			: await copyTranscript(storage, from, to);
+		if (!placed) continue;
 		copied.push({ from, to });
 	}
 	return copied;
+}
+
+async function copyIntoEmptyTranscript(storage: SessionStorage, from: string, to: string): Promise<boolean> {
+	try {
+		if (storage instanceof FileSessionStorage) return await storage.copyIntoEmptyJournal(from, to);
+		if (storage.statSync(to).size !== 0) return false;
+		// Stage the source before publishing, so a failed read leaves the marker in place. The
+		// atomic write checks the size on the shared store after the staged body is ready.
+		await using temp = await TempDir.create();
+		const staged = temp.join("journal");
+		const before = (await storage.readSpend?.([from]))?.get(from);
+		await retryRacedRead(() => pipeline(transcriptByteChunks(from, storage), fs.createWriteStream(staged)));
+		const file = Bun.file(staged);
+		if (file.size === 0) return false;
+		const after = before === undefined ? undefined : (await storage.readSpend?.([from]))?.get(from);
+		const spendCost = after === before ? after : undefined;
+		const options = { expectedSize: 0, spendCost };
+		if (storage.writeLinesAtomic) {
+			await storage.writeLinesAtomic(to, stagedTranscriptText(staged), options);
+		} else {
+			await storage.writeTextAtomic(to, await file.text(), options);
+		}
+		return true;
+	} catch (err) {
+		if (err instanceof SessionWriteConflictError || isEnoent(err)) return false;
+		throw err;
+	}
+}
+
+function* stagedTranscriptText(staged: string): Iterable<string> {
+	const fd = fs.openSync(staged, "r");
+	try {
+		const bytes = Buffer.allocUnsafe(LINE_STREAM_CHUNK);
+		const decoder = new TextDecoder();
+		for (let read = fs.readSync(fd, bytes); read > 0; read = fs.readSync(fd, bytes)) {
+			yield decoder.decode(bytes.subarray(0, read), { stream: true });
+		}
+		yield decoder.decode();
+	} finally {
+		fs.closeSync(fd);
+	}
 }
 
 /**

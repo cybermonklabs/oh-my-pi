@@ -1505,9 +1505,9 @@ async function repairMatchingCopy(source: string, target: string, slice: CopySli
  * journal's state cannot answer it — a journal that did not exist when the tree was read is in no reading of it, so
  * "not as it was read" says nothing about who wrote it.
  *
- * `replace` false (a fork's merge into a tree that may already hold journals): the create is exclusive, so a journal
- * already at its destination is not written, and {@link repairMatchingCopy} publishes for it only when its bytes are
- * the source's. `replace` true (a move, which owns its destination): it is truncated and published for.
+ * A fork creates new journals exclusively and can replace an empty placeholder through the publish lock.
+ * {@link repairMatchingCopy} can publish spend for an occupied destination whose bytes match. A move owns its
+ * destination and can truncate it.
  *
  * A symlinked journal is left to the caller's copy and no summary is published for it: the link's target is not
  * this tree's to bind.
@@ -1546,9 +1546,8 @@ export async function copyTreeJournals(
 					written = await writeJournalCopy(file, target, options.replace, slice);
 				} catch (err) {
 					if (options.replace || !isEexist(err)) throw err;
-					// Another journal holds the name: this copy wrote nothing, so it changes nothing of that
-					// journal's.
-					await repairMatchingCopy(file, target, slice);
+					const repaired = await new FileSessionStorage().copyIntoEmptyJournal(file, target, held, slice);
+					if (!repaired) await repairMatchingCopy(file, target, slice);
 				}
 				if (written) publishCopiedSpend(file, target, held, written);
 			}
@@ -1577,32 +1576,23 @@ function journalKind(file: string): "journal" | "sidecar" | "other" {
 	return isSpendSidecarName(file) ? "sidecar" : "journal";
 }
 
+interface UncopiedJournalMark {
+	type: "uncopied-journal";
+	copyId: string;
+	cause: "missing-journal" | "unreadable-directory";
+	source: string;
+}
+
 /**
- * Leave an empty journal, with no summary, for every journal of the source tree `from` that the destination tree
- * `to` does not hold: the mark that a copy of this tree did not fill it. A journal present without a summary reads
- * as unknown rather than as a number, so a reader lists it, fails to hold it exactly, and keeps the `partial`
- * label over a total missing what the copy could not write.
- *
- * It is written **through `storage`**, the same interface the copy used and the same one the status line's listing
- * reads. A mark on disk is invisible to a store that lists keys: an indexed store's listing never sees a file, so
- * a marker written with `fs` covers file storage alone and leaves every other store reading a short tree as the
- * whole of it. One function, and the form the mark takes is whatever that storage holds — a file here, a row
- * there.
- *
- * The mark lives in the tree rather than in this process, which is what a copy's loss needs: it survives the
- * session being renamed, forked again or moved (a placeholder is a journal, so the next copy carries it), it
- * survives this process ending, and there is no key to keep in step with a path the session leaves. Nothing is
- * overwritten: a journal already at the destination is one the copy did not lose.
- *
- * It lists `from` itself, so it answers on the path where the tree copy threw before it listed anything. Where a
- * directory of `from` cannot be listed, the journals under it cannot be named and one mark stands for them
- * ({@link unreadMarkName}).
+ * Leave an empty journal where a named source journal could not be copied. An unlisted source directory gets a
+ * separate journal, since the names of the missing journals are unknown. Neither publishes a spend summary.
  */
 export async function markUncopiedJournals(
 	storage: SessionStorage,
 	from: string,
 	to: string,
 ): Promise<{ unmarked: string[] }> {
+	const copyId = crypto.randomUUID();
 	const keys: string[] = [];
 	const unread: string[] = [];
 	const unmarked: string[] = [];
@@ -1617,70 +1607,95 @@ export async function markUncopiedJournals(
 	// their parts through `path` would make them one and mark only one of the two.
 	for (const key of keys) {
 		const target = `${to}${key.startsWith(from) ? key.slice(from.length) : path.sep + path.basename(key)}`;
-		if ((await markOneJournal(storage, target)) === "failed") unmarked.push(target);
+		const mark: UncopiedJournalMark = { type: "uncopied-journal", copyId, cause: "missing-journal", source: key };
+		try {
+			if (await storage.exists(target)) continue;
+			// Reserving the identity first lets readers find it as soon as the empty journal appears.
+			const sidecar = `${target}.uncopied`;
+			const content = `${JSON.stringify(mark)}\n`;
+			const identity = await createUncopiedMark(storage, sidecar, content);
+			if (identity === "failed" || (identity === "taken" && !(await holdsUncopiedMark(storage, sidecar, mark)))) {
+				unmarked.push(target);
+				continue;
+			}
+			if ((await createUncopiedMark(storage, target, "")) === "failed") {
+				unmarked.push(target);
+			}
+		} catch (err) {
+			logger.debug("Uncopied session journal not marked", { target, error: toError(err).message });
+			unmarked.push(target);
+		}
 	}
 	for (const directory of unread) {
-		const target = await markUnreadDirectory(storage, to, directory, from);
+		const target = await markUnreadDirectory(storage, to, directory, from, copyId);
 		if (target !== undefined) unmarked.push(target);
 	}
 	return { unmarked };
 }
 
-/**
- * Leave an empty journal at `target` unless something already holds it. The create carries an **absence
- * precondition** rather than following a separate existence check: a check and then an unconditional write is not
- * a guard, and a journal another writer published in between would be replaced by this zero-byte value — the
- * marker destroying the very thing it exists to report.
- */
-async function markOneJournal(storage: SessionStorage, target: string): Promise<"made" | "taken" | "failed"> {
+/** The absence precondition protects the journal of a writer that reached this name first. */
+async function createUncopiedMark(
+	storage: SessionStorage,
+	target: string,
+	content: string,
+): Promise<"made" | "taken" | "failed"> {
 	try {
-		await storage.writeTextAtomic(target, "", { expectedSize: null });
+		await storage.writeTextAtomic(target, content, { expectedSize: null });
 		return "made";
 	} catch (err) {
-		// Something already holds the name: the mark's work is done or its name must move on. Anything else is a
-		// mark that was **not** made, and the caller is told so rather than left to read a debug line: the one
-		// condition that guarantees a mark is needed — a full disk, an unreachable store — is the condition that
-		// stops it being written, and a mark nothing records is a tree that reads complete while it is short.
 		if (err instanceof SessionWriteConflictError || isEexist(err)) return "taken";
 		logger.debug("Uncopied session journal not marked", { target, error: toError(err).message });
 		return "failed";
 	}
 }
 
-/**
- * Mark the directory `directory` of the source tree, which could not be listed: the journals under it cannot be
- * named, so one empty journal under `to` stands for them.
- *
- * The name is derived from the directory rather than fixed, and each candidate is **created**, not inspected and
- * then written: a create that loses to something already there steps to the next derived name, unless what is
- * there is itself empty, which is a mark this copy or an earlier one already made and is reused rather than added
- * to. A fixed name was a protection that failed whenever a worker happened to hold it, and the loss went unmarked
- * in exactly the case the mark exists for.
- */
+async function holdsUncopiedMark(storage: SessionStorage, target: string, mark: UncopiedJournalMark): Promise<boolean> {
+	const byteLength = Buffer.byteLength(JSON.stringify(mark)) + 1;
+	try {
+		const [body] = await storage.readTextSlices(target, byteLength + 1, 0);
+		if (Buffer.byteLength(body) !== byteLength) return false;
+		const existing = JSON.parse(body) as Partial<UncopiedJournalMark> | null;
+		return (
+			existing?.type === mark.type &&
+			existing.cause === mark.cause &&
+			existing.source === mark.source &&
+			typeof existing.copyId === "string" &&
+			existing.copyId.length === mark.copyId.length
+		);
+	} catch (err) {
+		if (isEnoent(err) || err instanceof SyntaxError) return false;
+		throw err;
+	}
+}
+
+/** Reuse a marker for the same source directory and leave other journals where they are. */
 async function markUnreadDirectory(
 	storage: SessionStorage,
 	to: string,
 	directory: string,
 	from: string,
+	copyId: string,
 ): Promise<string | undefined> {
 	const stem = `uncopied-${(Bun.hash.crc32(directory) >>> 0).toString(16).padStart(8, "0")}`;
+	const mark: UncopiedJournalMark = {
+		type: "uncopied-journal",
+		copyId,
+		cause: "unreadable-directory",
+		source: directory,
+	};
+	const content = `${JSON.stringify(mark)}\n`;
 	let last = path.join(to, `${stem}.jsonl`);
 	for (let n = 0; n < UNREAD_MARK_TRIES; n++) {
 		const target = path.join(to, `${n === 0 ? stem : `${stem}-${n}`}.jsonl`);
 		last = target;
-		const made = await markOneJournal(storage, target);
+		const made = await createUncopiedMark(storage, target, content);
 		if (made === "made") return undefined;
 		if (made === "failed") return target;
-		// Lost the create: a mark already made is this one, and anything else is a journal of the session's own.
-		// A reading that fails for any reason but absence tells neither, and a guard that cannot see is not a
-		// guard: the name is stepped past, and the caller is told, rather than the collision passing in silence.
 		try {
-			if (storage.statSync(target).size === 0) return undefined;
+			if (await holdsUncopiedMark(storage, target, mark)) return undefined;
 		} catch (err) {
-			if (!isEnoent(err)) {
-				logger.debug("Uncopied mark candidate not read", { target, error: toError(err).message });
-				return target;
-			}
+			logger.debug("Uncopied mark candidate not read", { target, error: toError(err).message });
+			return target;
 		}
 	}
 	// Every name this directory's mark could take is held by a journal of its own. Say so: a loss nothing marks is
@@ -3256,15 +3271,47 @@ export class FileSessionStorage implements SessionStorage {
 		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
 	}
 
+	/** Recover a zero-byte journal without replacing a writer's publication at the same path. */
+	async copyIntoEmptyJournal(
+		source: string,
+		target: string,
+		held = heldJournalSpend(source),
+		slice: CopySlice = { since: performance.now(), yields: 0 },
+	): Promise<boolean> {
+		const placeholder = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+		if (!placeholder?.isFile() || placeholder.size !== 0n) return false;
+		let copiedBytes = 0n;
+		const options: WriteTextAtomicOptions = {
+			expectedSize: 0,
+			commitGuard: () => {
+				const current = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+				return copiedBytes > 0n && current !== undefined && sameJournalState(placeholder, current);
+			},
+		};
+		return this.#publishAtomic(
+			target,
+			async staged => {
+				const written = await writeJournalCopy(source, staged, false, slice);
+				copiedBytes = written.size;
+				if (held?.state.size === copiedBytes) {
+					const after = fs.statSync(source, { bigint: true, throwIfNoEntry: false });
+					if (after && sameJournalState(held.state, after)) options.spendCost = held.cost;
+				}
+			},
+			options,
+			true,
+		);
+	}
+
 	/** Async {@link #publishSync}: stages via `stage`, then guard-checks and publishes without yielding. */
 	async #publishAtomic(
 		fpath: string,
 		stage: (tempPath: string) => Promise<void>,
 		options: WriteTextAtomicOptions | undefined,
-	): Promise<void> {
-		// As {@link #publishSync}: a symlinked transcript is rewritten through
-		// its referent, so the rename does not replace the link.
-		const target = sessionPublishTarget(fpath);
+		replaceEmpty = false,
+	): Promise<boolean> {
+		let published = false;
+		const target = replaceEmpty ? fpath : sessionPublishTarget(fpath);
 		const dir = path.resolve(target, "..");
 		const tempPath = sessionStagingPath(target);
 		await fs.promises.mkdir(dir, { recursive: true });
@@ -3276,32 +3323,33 @@ export class FileSessionStorage implements SessionStorage {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
-		// Guard-check + rename MUST NOT be separated by an await. A concurrent
-		// synchronous rewrite (flushSync -> #rewriteSynchronously) can otherwise
-		// publish a fresh body between the check and the rename, and this stale
-		// staged body would overwrite it. Sync rename closes that window.
-		if (options?.commitGuard && !options.commitGuard()) {
-			this.#discardTemp(tempPath, target);
-			return;
-		}
 		try {
-			// The publish lock spans the freshness check through the rename (and
-			// its EPERM fallback) and the spend summary: a cooperating appender or
-			// rewrite cannot interleave, and appenders re-open a replaced path before writing.
+			if (options?.commitGuard && !options.commitGuard()) {
+				this.#discardTemp(tempPath, target);
+				return false;
+			}
+			// Appenders and rewrites share the lock across the guard and the publication.
 			this.#withPublishLock(target, () => {
+				if (options?.commitGuard && !options.commitGuard()) {
+					this.#discardTemp(tempPath, target);
+					return;
+				}
 				this.#assertExpectedSize(target, options?.expectedSize);
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
+					// Moving the empty file aside before replacing it would hide the marker from readers.
+					if (replaceEmpty || !hasFsCode(err, "EPERM")) throw toError(err);
 					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
 				}
 				if (staged && options?.spendCost !== undefined) stampWholeSpend(target, fpath, options.spendCost, staged);
+				published = true;
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
+		return published;
 	}
 
 	/**
