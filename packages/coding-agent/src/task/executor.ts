@@ -2738,14 +2738,21 @@ async function driveSessionToResult(
 		const failure = taskRetryFailure();
 		return failure && session.retryFailureOutranks(failure) ? failure : undefined;
 	};
-	// The transcript's last reply, unless the newest reply that arrived is part of a kept failure from after this drive
-	// delivered (that failure's own reply, or the reply its retry's own run ended with before sending anything; the
-	// session's record of it, which a transcript rebuild does not replace): such a reply is not the task's, and decides
-	// no reminder, barrier or result. Every reader of the task's last reply reads it through this.
+	// The reply the transcript already ended with when this drive began. A drive whose runs send no
+	// request of their own - a kept-alive follow-up whose route is blocked - adds no reply, and the one
+	// already there answered the drive before it: it is that drive's outcome, not this one's, exactly as
+	// a route stop or a kept failure recorded before this drive is not this drive's.
+	const replyAtStart = session.getLastAssistantMessage({ runsOnly: true });
+	// The transcript's last reply, unless it is the reply this drive began with, or the newest reply that
+	// arrived is part of a kept failure from after this drive delivered (that failure's own reply, or the
+	// reply its retry's own run ended with before sending anything; the session's record of it, which a
+	// transcript rebuild does not replace): such a reply is not the task's, and decides no reminder,
+	// barrier or result. Every reader of the task's last reply reads it through this.
 	const lastTaskReply = () => {
 		// The task's runs' reply: one from outside them (an external event's) is never its outcome.
 		const last = session.getLastAssistantMessage({ runsOnly: true });
-		if (!last || !driveDelivered()) return last;
+		if (!last || last === replyAtStart) return undefined;
+		if (!driveDelivered()) return last;
 		const failure = taskRetryFailure();
 		return failure && session.isNewestReplyOf(failure) ? undefined : last;
 	};

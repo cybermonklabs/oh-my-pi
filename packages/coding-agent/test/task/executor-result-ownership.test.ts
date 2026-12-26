@@ -1,9 +1,9 @@
 /**
  * Result ownership of a subagent drive. The executor decides a task's result from session-wide
- * state, so each of its reads is bounded to the work this drive started: the route stop and the
- * kept retry failure are compared with what the session already carried when the drive began
- * (`routeStopAtStart`, `retryFailureAtStart`), and the transcript's last reply is read with
- * `runsOnly`, so a reply from outside the agent's runs is never the task's outcome.
+ * state, so each of its reads is bounded to the work this drive started: the route stop, the kept
+ * retry failure and the transcript's last reply are each compared with what the session already
+ * carried when the drive began (`routeStopAtStart`, `retryFailureAtStart`, `replyAtStart`), and
+ * the reply is read with `runsOnly`, so one from outside the agent's runs is never the outcome.
  *
  * Each bound gets a pair: the drive must return its OWN result when the session carries an earlier
  * task's state, and it must still report a stop or a failure its own run recorded. The negative
@@ -17,18 +17,21 @@
  * refactored onto `routeStop.reason` or `failure.error` reads this drive's own state as the state
  * it started with and reports nothing.
  *
- * What `runsOnly` has three readers, and this file bounds two of them: the outcome read
- * (`task/executor.ts:2747`) through the drive rows, and the session's own filter
- * (`session/agent-session.ts:9679`) through the last row, so a filter that stopped filtering cannot
- * leave every caller of the option looking right and reading the wrong reply. The salvage read
- * (`task/executor.ts:2458`) is reached only by an aborted drive and no row here bounds it; the wake
- * turn's read (`:3728`) is covered through its result in `test/task/peer-message-after-report.test.ts`.
+ * `runsOnly` has three readers, and this file bounds two of them: the outcome read
+ * (`task/executor.ts:2753`) through the drive rows, and the session's own filter
+ * (`session/agent-session.ts:9679`) through the row before last, so a filter that stopped filtering
+ * cannot leave every caller of the option looking right and reading the wrong reply. The salvage
+ * read (`task/executor.ts:2458`) is reached only by an aborted drive and no row here bounds it; the
+ * wake turn's read (`:3735`) is covered through its result in
+ * `test/task/peer-message-after-report.test.ts`.
  *
- * These rows report no defect: every bound holds here. They exist because a mutation diagonal over
- * the drive's result reads — dropping each bound in turn — survived every row of
- * `agent-session-retry-task-result`, `agent-session-retry-recovery`, `executor-result-acceptance`
- * and `tools/irc`, with sabotage controls proving those files reach the mutated code and can fail
- * on it.
+ * Three of these bounds hold at this commit and had no row of their own, which is why the rows for
+ * them exist: a mutation diagonal over the drive's result reads — dropping each bound in turn —
+ * survived every row of `agent-session-retry-task-result`, `agent-session-retry-recovery`,
+ * `executor-result-acceptance` and `tools/irc`, with sabotage controls proving those files reach
+ * the mutated code and can fail on it. The fourth, the reply the drive began with, did not hold:
+ * the last row of this file was red before the commit that adds it, where a drive whose runs sent
+ * no request answered with the reply the drive before it ended on.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -63,6 +66,9 @@ const OWN_REPLY_TEXT = "TEXT of this drive's own run's reply";
 /** Text an earlier task's state and this drive's own both carry: only identity tells them apart. */
 const SAME_ROUTE_STOP = "ROUTE STOP whose wording says nothing about whose it is";
 const SAME_RETRY_FAILURE = "RETRY FAILURE whose reply is the one the earlier task kept";
+/** Text the reply an earlier drive ended with carries: a drive that sends nothing must not report it. */
+const PREVIOUS_DRIVE_FAILURE = "FAILURE the drive before this one ended with";
+const PREVIOUS_DRIVE_TEXT = "TEXT of the reply the drive before this one ended with";
 
 const baseAgent: AgentDefinition = {
 	name: "task",
@@ -121,6 +127,10 @@ interface HarnessOptions {
 	ownReply?: AssistantMessage;
 	/** A reply from outside the agent's runs, newer in the transcript than every run reply. */
 	externalReply?: AssistantMessage;
+	/** The replies the transcript already held when this drive began: an earlier drive's answers. */
+	began?: AssistantMessage[];
+	/** This drive's runs send no request, so they end the drive leaving no reply of their own. */
+	silentRuns?: boolean;
 }
 
 /**
@@ -130,7 +140,7 @@ interface HarnessOptions {
  */
 function createHarness(options: HarnessOptions): AgentSession {
 	const listeners: Array<(event: AgentSessionEvent) => void> = [];
-	const runReplies: AssistantMessage[] = [];
+	const runReplies: AssistantMessage[] = [...(options.began ?? [])];
 	const disposers: Array<() => void> = [];
 	let liveRouteStop = options.carried?.routeStop;
 	let liveRetryFailure = options.carried?.retryFailure;
@@ -166,6 +176,7 @@ function createHarness(options: HarnessOptions): AgentSession {
 				if (options.records.routeStop) liveRouteStop = options.records.routeStop;
 				if (options.records.retryFailure) liveRetryFailure = options.records.retryFailure;
 			}
+			if (options.silentRuns) return true;
 			const message = options.ownReply ?? assistantMessage({ stopReason: "stop" });
 			runReplies.push(message);
 			emit({ type: "message_end", message } as AgentSessionEvent);
@@ -426,5 +437,33 @@ describe("subagent drive result ownership", () => {
 		} finally {
 			await live.dispose();
 		}
+	}, 30_000);
+
+	it("does not report the reply this drive began with when its own runs send no request", async () => {
+		// A kept-alive follow-up whose route is blocked sends nothing, so the transcript still ends with
+		// the reply the drive before it produced. Every other row here gives the drive a reply of its
+		// own and so asks which reply wins; this one asks whether a drive with no reply of its own
+		// answers with somebody else's. The failure it guards is a follow-up returning the previous
+		// drive's provider error as though a run of its own had produced it.
+		const result = await drive(
+			createHarness({
+				began: [
+					assistantMessage({
+						stopReason: "error",
+						errorMessage: PREVIOUS_DRIVE_FAILURE,
+						content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+					}),
+				],
+				silentRuns: true,
+			}),
+		);
+
+		const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+		expect({ exitCode: result.exitCode, stderr: result.stderr }).toEqual({
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_MISSING_YIELD,
+		});
+		expect(everything).not.toContain(PREVIOUS_DRIVE_FAILURE);
+		expect(everything).not.toContain(PREVIOUS_DRIVE_TEXT);
 	}, 30_000);
 });
