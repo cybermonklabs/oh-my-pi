@@ -50,7 +50,6 @@ import {
 	createInterruptedTurnAbortMessage,
 	endsOnCredentialUnavailableTurn,
 	hasRestorableTurn,
-	isInterruptedToolResult,
 	isInterruptedTurnAbort,
 	isRestoreSkippedCallResult,
 	type RestoreSkippedCalls,
@@ -75,7 +74,7 @@ import { yieldEndsRun } from "../tools/yield";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName, tighterLimit } from "./persisted-revive";
 import { formatTaskResultSummary } from "./result-summary";
-import { readRestoreSpawnCall, readRestoreTranscripts } from "./restore-transcripts";
+import { lastMessageTime, readRestoreSpawnCall, readRestoreTranscripts } from "./restore-transcripts";
 import { cfgTaskMaxRuntimeMs } from "./settings";
 import { readSpawnSpec } from "./spawn-spec";
 import { readDiscardedLaunch } from "./speculative-launch";
@@ -213,23 +212,6 @@ function activeInLastRun(sub: RestoreSubject, lastRun: LastRun | undefined): boo
 }
 
 /**
- * When the last message of `branch` was written, in epoch ms; undefined with none or an unreadable time. A later
- * process that only opens a subagent (to show it, say) runs exit recovery on a turn an earlier process cut off: it
- * writes interrupted results for the pending calls ({@link isInterruptedToolResult}), which are passed over, then the
- * interrupted-turn record ({@link isInterruptedTurnAbort}), which counts at the time it gives for the cut, not when it
- * was written. Either can be the last that process wrote.
- */
-function lastMessageTime(branch: readonly SessionEntry[]): number | undefined {
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index]!;
-		if (entry.type !== "message" || isInterruptedToolResult(entry.message)) continue;
-		const at = isInterruptedTurnAbort(entry.message) ? entry.message.timestamp : Date.parse(entry.timestamp);
-		return Number.isFinite(at) ? at : undefined;
-	}
-	return undefined;
-}
-
-/**
  * Has every subagent of `session` that its last process left mid-turn go on with that
  * turn (see the module docs). Nothing is restored for a session without a file, or
  * without background jobs (the `async.enabled` setting off), which could not deliver
@@ -249,10 +231,13 @@ async function restoreSubagents(
 	const lastRun = readLastRun(session.sessionManager.getEntries());
 	const storage = options.storage ?? defaultSessionStorage();
 	const registry = AgentRegistry.global();
+	// Only a subagent of the last run goes on ({@link activeInLastRun}), so the discovery below stops at the tail
+	// of any transcript that run did not write: a restart that goes on with nothing reads no transcript whole.
 	const { files, subSessions, spawnCalls } = await readRestoreTranscripts(
 		sessionFile,
 		storage,
 		summarizeRestoreSubject,
+		{ lastRunStartedAt: lastRun?.startedAt, relaunched: lastRun?.reactivated ?? new Set() },
 	);
 	const byKey = new Map(files.map(file => [file.key, file]));
 	// Parents first: a child's result is delivered to its parent's session.

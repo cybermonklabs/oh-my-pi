@@ -219,6 +219,32 @@ function isPackedOrigins(origins: unknown): origins is PackedOrigins {
 	);
 }
 
+/**
+ * The origins a stored {@link usageReducer} state counted (a resume record's state, decoded), unpacked; undefined
+ * when `state` holds none in a form this build reads.
+ */
+export function storedUsageOrigins(state: unknown): Record<string, true> | undefined {
+	if (!isRecord(state)) return undefined;
+	const { origins } = state;
+	if (isPackedOrigins(origins)) return unpackOrigins(origins);
+	return isRecord(origins) ? (origins as Record<string, true>) : undefined;
+}
+
+/**
+ * The direct spend a stored {@link usageReducer} state holds (a resume record's, decoded): its own totals' `cost`
+ * less `subagentCost`, which is the spend of everything before the cut the record was written at. Undefined when
+ * the state holds no totals this build reads.
+ */
+export function storedUsageDirectSpend(state: unknown): number | undefined {
+	if (!isRecord(state)) return undefined;
+	const { totals } = state;
+	if (!isRecord(totals)) return undefined;
+	const { cost, subagentCost } = totals;
+	if (typeof cost !== "number" || typeof subagentCost !== "number") return undefined;
+	if (!Number.isFinite(cost) || !Number.isFinite(subagentCost)) return undefined;
+	return Math.max(0, cost - subagentCost);
+}
+
 /** Packed origins a validation decoded, kept for the fold that steps the same stored state. */
 const decodedOrigins = new WeakMap<PackedOrigins, Record<string, true>>();
 

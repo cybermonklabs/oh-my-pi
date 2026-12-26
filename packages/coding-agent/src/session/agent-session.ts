@@ -1446,6 +1446,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly instanceKey: string = `${currentThreadId()}:${Snowflake.next()}`;
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
+	/** The session manager's rollbacks when this session was built (see `dispose`'s `onFinalUsage`). */
+	readonly #rollbacksAtStart: number;
 	readonly settings: Settings;
 	/** Session-start policy, independent of the selected project memory backend. */
 	readonly memoryEnabled: boolean;
@@ -3520,6 +3522,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
+		this.#rollbacksAtStart = config.sessionManager.rollbackCount();
 		// Only a recorded approval may turn a draft file into an execution reference, and a reference the loaded branch
 		// carries goes out no second time.
 		this.#syncPlanReferenceToBranch();
@@ -10291,6 +10294,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			drained = true;
 		} catch (error) {
 			logger.warn("Active agent run still settling at dispose deadline", { error: String(error) });
+		}
+		// The run and its handlers drained: its spend is final, and the entries it folds are still held. A rollback in
+		// this session's life (restoreState) may have dropped entries that billed: then its spend is not known.
+		if (drained && options.onFinalUsage && this.sessionManager.rollbackCount() === this.#rollbacksAtStart) {
+			try {
+				const usage = this.sessionManager.getUsageStatistics();
+				options.onFinalUsage({ cost: usage.cost, subagentCost: usage.subagentCost });
+			} catch (error) {
+				logger.warn("Final usage hand-off failed during dispose", { error: String(error) });
+			}
 		}
 		// The agent turn can finish before the native shell's delayed KILL wave.
 		// Keep that wave alive through this session's process teardown, including

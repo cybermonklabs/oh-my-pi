@@ -203,6 +203,7 @@ const DECLARED: Record<string, Record<string, "text" | "bigint" | "bytea">> = {
 	},
 	omp_session_files_refs: { path: "text", sha256: "text" },
 	omp_session_files_ids: { path: "text", session_id: "text" },
+	omp_session_files_spend: { path: "text", summary: "text", mtime: "bigint" },
 	omp_session_leases: {
 		session_id: "text",
 		holder: "text",
@@ -214,11 +215,12 @@ const DECLARED: Record<string, Record<string, "text" | "bigint" | "bytea">> = {
 };
 /** The OID PostgreSQL gives each declared type. */
 const TYPE_OIDS = { text: "25", bigint: "20", bytea: "17" } as const;
-/** The primary key of the blob, reference and id tables. */
+/** The primary key of the blob, reference, id and spend tables. */
 const KEYS: Record<string, readonly string[]> = {
 	omp_session_files_blobs: ["sha256"],
 	omp_session_files_refs: ["path", "sha256"],
 	omp_session_files_ids: ["path"],
+	omp_session_files_spend: ["path"],
 };
 
 /** A message a reserved connection received. */
@@ -260,6 +262,8 @@ interface FakeServer {
 	holderIndex: boolean;
 	/** Whether the id table exists, with its index on `session_id`; the store, which may not make it here, keeps it then. */
 	ids: boolean;
+	/** Whether the spend table exists, usable by the store's login; the store keeps spend summaries there then. */
+	spend: boolean;
 	/** A session table from before the added columns, with rows that lack `byte_len`. */
 	legacy: boolean;
 	/** `setting` and `reset_val` of `default_transaction_read_only`. */
@@ -393,6 +397,7 @@ function answer(
 				blobs: there,
 				refs: there,
 				ids: server.ids,
+				spend: server.spend,
 				read_only_setting: server.readOnly.setting,
 				read_only_reset_val: server.readOnly.reset_val,
 				in_recovery: false,
@@ -403,7 +408,9 @@ function answer(
 	if (sql.startsWith("CREATE INDEX IF NOT EXISTS omp_session_leases_holder ")) server.holderIndex = true;
 	if (sql.startsWith("SELECT attname AS column_name ")) {
 		const columns =
-			(server.legacy && table === "omp_session_files") || (table === "omp_session_files_ids" && !server.ids)
+			(server.legacy && table === "omp_session_files") ||
+			(table === "omp_session_files_ids" && !server.ids) ||
+			(table === "omp_session_files_spend" && !server.spend)
 				? {}
 				: (DECLARED[table] ?? {});
 		return reply(Object.keys(columns).map(column_name => ({ column_name })));
@@ -420,8 +427,9 @@ function answer(
 		);
 	}
 	if (sql.startsWith("SELECT a.attname AS name, ")) {
+		const declared = table === "omp_session_files_spend" && !server.spend ? undefined : DECLARED[table];
 		return reply(
-			Object.entries(DECLARED[table] ?? {}).map(([name, type]) => ({
+			Object.entries(declared ?? {}).map(([name, type]) => ({
 				name,
 				type_oid: TYPE_OIDS[type],
 				type_mod: -1,
@@ -740,6 +748,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		tables: true,
 		holderIndex: true,
 		ids: false,
+		spend: false,
 		legacy: false,
 		readOnly: { setting: "off", reset_val: "off" },
 		sessions: new Map(),
@@ -2385,6 +2394,22 @@ const OPERATIONS = {
 		sites: [
 			[/^SELECT f\.path AS path, .* WHERE i\.session_id >= \$1 AND i\.session_id < \$2 AND /, "read"],
 			[/^SELECT f\.path AS path, .* WHERE i\.session_id >= \$1 AND substr\(/, "read"],
+		],
+	},
+	readSpend: {
+		async drive(fake) {
+			// Without the spend table: the session rows of the paths, each unknown.
+			expect(await (await claiming(fake)).readSpend([FILE])).toEqual(new Map([[FILE, undefined]]));
+			// With it: the session rows beside their spend rows.
+			fake.server.spend = true;
+			await (await claiming(fake)).readSpend([FILE, OTHER_FILE]);
+		},
+		sites: [
+			[/^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_files WHERE path IN \(/, "read"],
+			[
+				/^SELECT f\.path AS path, f\.byte_len AS byte_len, .* LEFT JOIN "public"\.omp_session_files_spend AS s /,
+				"read",
+			],
 		],
 	},
 	sweepExpiredLeases: {

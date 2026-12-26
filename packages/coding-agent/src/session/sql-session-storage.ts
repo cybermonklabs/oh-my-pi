@@ -28,6 +28,7 @@ import {
 } from "./indexed-session-storage";
 import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
+import { decodeSpendSummary, encodeSpendSummary, type SessionSpend } from "./session-spend";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
@@ -160,7 +161,9 @@ export interface SqlSessionStorageOptions {
 	/**
 	 * Session table name. Default: `omp_session_files`; appended parts live in
 	 * `<table>_parts`, blobs a session cannot draw again in `<table>_blobs`,
-	 * and the session id each stored file's header names in `<table>_ids`.
+	 * the session id each stored file's header names in `<table>_ids`, and
+	 * the spend summary each session's writer published with its last write
+	 * in `<table>_spend`.
 	 * Must match `[A-Za-z_][A-Za-z0-9_]{0,56}`: at most 57 characters, so
 	 * `<table>_parts`, `<table>_blobs` and the other derived names, whose
 	 * suffixes are at most 6 characters, fit the 63-character identifier limit.
@@ -174,10 +177,13 @@ export interface SqlSessionStorageOptions {
 	 * table during `create()`; the id table, `<table>_ids`, and its index go
 	 * in statements of their own, and a login that may not make them leaves
 	 * the store without them (no-ids mode, see `SqlSessionStorageBackend`).
+	 * The spend table, `<table>_spend`, is made with the others where this
+	 * login may make tables; a store without it, or whose login may not read
+	 * and write it, keeps no spend summaries and reads every one as unknown.
 	 * Default: true. With false, `create()` runs no DDL and refuses to start
 	 * unless the schema docs/session.md ("SQL session storage") describes is
-	 * in place, the id table aside: a store that finds none runs in no-ids
-	 * mode. Use it when the tables are owned by an external migration.
+	 * in place, the id and spend tables aside: a store that finds none runs
+	 * without it. Use it when the tables are owned by an external migration.
 	 */
 	createTable?: boolean;
 	/**
@@ -364,6 +370,10 @@ interface DialectQueries {
 	 *   database whose encoding is not UTF8, it answers `undecided`. Either
 	 *   way it sets no row for those bytes, and the store applies the rule in
 	 *   statements of its own, after it, under the row's lock;
+	 * - with `spendRow`, `spend_set`: the spend row of `@path` set to
+	 *   `@summary`, bound to `@mtime` ({@link SpendQueries}), where the
+	 *   session row grew (it reads `grown`), so its lock follows the session
+	 *   row's, as every writer of a spend row takes them;
 	 * - `locked`: the rows of the blobs `@hashes` names that the table holds,
 	 *   share-locked in `sha256` order (as {@link lockBlobs} locks them), and
 	 *   `referenced`: the references of `@path` to those blobs.
@@ -383,7 +393,7 @@ interface DialectQueries {
 	 * hashes it locked, null for none) and, with `idRows`, `stale` and
 	 * `undecided` (null for bytes outside the header window).
 	 */
-	pgAppend: ((rung: number, idRows: boolean) => Statement) | undefined;
+	pgAppend: ((rung: number, idRows: boolean, spendRow: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
 	/** Insert or replace the session row of a full write. */
@@ -648,6 +658,8 @@ interface DialectQueries {
 	lease: LeaseQueries | undefined;
 	/** The id table's statements. */
 	ids: IdQueries;
+	/** The spend table's statements. */
+	spend: SpendQueries;
 }
 
 /**
@@ -756,6 +768,70 @@ interface IdQueries {
 	sidIndexes: Statement | undefined;
 	/** MySQL: statements that change no row and need, each, one privilege the id row rule needs on the table. */
 	privilegeProbes: Array<{ table: string; privilege: string; probe: Statement }>;
+}
+
+/**
+ * Statements on the spend table, `<table>_spend`: one row per session path
+ * whose writer published a spend summary with its last write, the `summary`
+ * text {@link encodeSpendSummary} makes (the writer's cost and the byte length
+ * it expected after the write) and `mtime`, the `mtime_ms` that write gave the
+ * session row. A summary is valid only while its size is the session row's
+ * `byte_len` and its `mtime` the row's `mtime_ms`: a write since by a writer
+ * that publishes none (another build, a write without one) changes one of
+ * them. Every statement that changes a spend row runs in the transaction that
+ * changes the session row, after that row's lock: an append, a batch or a
+ * whole write sets it, a whole write without a summary deletes it, this
+ * build's title update and move carry a valid one to the new `mtime_ms`, and a
+ * delete takes the rows of the session rows it locked. No foreign key ties it
+ * to the session table, as for the id table.
+ */
+interface SpendQueries {
+	/** The table; on MySQL `path` is `VARCHAR(512)`, as in the other tables. */
+	createTable: string;
+	/** Set the row of `@path` to `@summary` and `@mtime`. */
+	upsert: Statement;
+	/** Set the `mtime` of the row of `@path` to `@mtime`. */
+	setMtime: Statement;
+	/** Move the row of `@src` to `@dst`, with `mtime` `@mtime`. */
+	move: Statement;
+	/**
+	 * The rows of `count` paths (`path`, `summary`, `mtime`), bound as `@p0`
+	 * to `@p<count - 1>`, read without a lock, each beside its session row's
+	 * `byte_len` and `mtime_ms` (null where the path has no session row).
+	 * Read after the caller locked those session rows, which every writer of a
+	 * spend row takes first, so the read sees the last committed row.
+	 */
+	rowsOf(count: number): Statement;
+	/** Delete the rows of `count` paths, bound as `@p0` to `@p<count - 1>`. */
+	deleteOf(count: number): Statement;
+	/**
+	 * `readSpend` of `count` paths, bound as `@p0` to `@p<count - 1>`: each
+	 * session row's `path`, `byte_len` and `mtime_ms`, beside its spend row's
+	 * `summary` and `mtime` (`spend_mtime`), null where it has none. Reads no
+	 * part and no content.
+	 */
+	read(count: number): Statement;
+	/**
+	 * {@link DialectQueries.updateTitle} only while the row's `mtime_ms` is
+	 * `@old_mtime` and its `byte_len` `@old_len`, as a read before the title
+	 * update's transaction found them: the row it updated (MySQL:
+	 * `affectedRows`) proves no write changed the row in between, so a spend
+	 * summary bound to those values was bound to the row the update changed.
+	 * Its WHERE reads the row's latest version under the update's own lock, so
+	 * the update takes no lock of the row before it.
+	 */
+	updateTitleIf: Statement;
+	/**
+	 * PostgreSQL: {@link DialectQueries.updateTitle} of `@path` that answers
+	 * the row's `byte_len` and `mtime_ms` from before it, read under the
+	 * row's lock (a subquery's `FOR UPDATE`, which reads the latest committed
+	 * version after any wait); no row when the table holds none. One
+	 * `UPDATE ... RETURNING`, so it adds no statement to the title update, and
+	 * the server logs it as it runs even when it is refused.
+	 */
+	updateTitleReturning: Statement | undefined;
+	/** MySQL: statements that change no row and need, each, a privilege the spend statements need on the table. */
+	privilegeProbes: Array<{ privilege: string; probe: Statement }>;
 }
 
 /**
@@ -936,6 +1012,37 @@ interface IndexRow {
 	mtime_ms: number | bigint | string;
 }
 
+/** `SpendQueries.read` row: a session row's size and time, beside its spend row's summary and time (null for none). */
+interface SpendReadRow extends IndexRow {
+	summary: string | null;
+	spend_mtime: number | bigint | string | null;
+}
+
+/** `SpendQueries.rowsOf` row: a spend row, beside its session row's size and time (null where the path has none). */
+interface SpendRow {
+	path: string;
+	summary: string;
+	mtime: number | bigint | string;
+	byte_len: number | bigint | string | null;
+	mtime_ms: number | bigint | string | null;
+}
+
+/**
+ * The cost a spend row's `summary`, kept with time `mtime`, publishes for a session row of `byteLen` bytes and time
+ * `mtimeMs`: defined only when the summary decodes ({@link decodeSpendSummary}), its size is that byte length and
+ * its time the row's. Anything else is a write since by a writer that publishes no summary: unknown.
+ */
+function boundSpend(
+	summary: unknown,
+	mtime: number | bigint | string | null,
+	byteLen: number | bigint | string | null,
+	mtimeMs: number | bigint | string | null,
+): number | undefined {
+	const spend = decodeSpendSummary(summary);
+	if (spend === undefined || mtime === null || byteLen === null || mtimeMs === null) return undefined;
+	return spend.size === rowNumber(byteLen) && rowNumber(mtime) === rowNumber(mtimeMs) ? spend.cost : undefined;
+}
+
 /**
  * The title metadata columns of the session row a read takes them from, in
  * the statement that reads its bytes; null on a part's row.
@@ -963,6 +1070,8 @@ interface PgAppend {
 	readonly len: number;
 	readonly mtimeMs: number;
 	readonly expectedSize: number | undefined;
+	/** The spend summary that goes with the bytes ({@link SpendQueries}), set where the session row grows; none to leave the row. */
+	readonly summary: string | undefined;
 	/** The blobs the bytes name. */
 	readonly named: ReadonlySet<string>;
 	readonly allowGone: boolean;
@@ -1482,6 +1591,8 @@ const HASHED_STAGING = "#omp-staging/";
 const BLOB_READ_BATCH = 100;
 /** Paths one {@link SqlSessionStorageBackend.readHeads} statement reads the heads of. */
 const HEAD_READ_BATCH = 100;
+/** Paths one {@link SqlSessionStorageBackend.readSpend} statement reads: callers pass at most this many a call. */
+const SPEND_READ_BATCH = 100;
 /** Bytes one blob read asks for (a larger blob is read alone), so a read holds at most about this much at a time. */
 const BLOB_READ_BYTES = 16 * 1024 * 1024;
 /**
@@ -1711,6 +1822,7 @@ type PgOperation =
 	| "readFull"
 	| "readSlices"
 	| "readHeads"
+	| "readSpend"
 	| "readFrom"
 	| "readRange"
 	| "readChunks"
@@ -2275,7 +2387,7 @@ const PG_TABLES_PRESENT = statement(
 	"SELECT pg_catalog.to_regclass(@session) IS NOT NULL AS session, " +
 		"pg_catalog.to_regclass(@parts) IS NOT NULL AS parts, pg_catalog.to_regclass(@lease) IS NOT NULL AS lease, " +
 		"pg_catalog.to_regclass(@blobs) IS NOT NULL AS blobs, pg_catalog.to_regclass(@refs) IS NOT NULL AS refs, " +
-		"pg_catalog.to_regclass(@ids) IS NOT NULL AS ids, " +
+		"pg_catalog.to_regclass(@ids) IS NOT NULL AS ids, pg_catalog.to_regclass(@spend) IS NOT NULL AS spend, " +
 		"s.setting AS read_only_setting, s.reset_val AS read_only_reset_val, " +
 		"pg_catalog.pg_is_in_recovery() AS in_recovery " +
 		"FROM pg_catalog.pg_settings s WHERE s.name = 'default_transaction_read_only'",
@@ -2289,6 +2401,7 @@ interface TablesPresentRow {
 	blobs: boolean;
 	refs: boolean;
 	ids: boolean;
+	spend: boolean;
 	read_only_setting: string;
 	read_only_reset_val: string;
 	in_recovery: boolean;
@@ -2407,6 +2520,11 @@ const BLOB_TABLE_NEEDS = {
  * row rule `INSERT`, `UPDATE` and `DELETE`, a move `UPDATE`).
  */
 const ID_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] } as const;
+/**
+ * What the spend statements need of the spend table: the key their `ON CONFLICT` names, and the privileges they use
+ * (the reads `SELECT`, the writes `INSERT`, `UPDATE` and `DELETE`). A store whose login lacks any keeps no summaries.
+ */
+const SPEND_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] } as const;
 
 /** What is wrong with a table's primary key `found`, compared as a set with `wanted`; undefined when nothing. */
 function primaryKeyProblem(found: readonly string[], wanted: readonly string[]): string | undefined {
@@ -2433,6 +2551,7 @@ const PG_DECLARED_COLUMNS = {
 	blobs: { sha256: "text", content: "bytea", byte_len: "bigint", mime_type: "text", created_ms: "bigint" },
 	refs: { path: "text", sha256: "text" },
 	ids: { path: "text", session_id: "text" },
+	spend: { path: "text", summary: "text", mtime: "bigint" },
 	lease: {
 		session_id: "text",
 		holder: "text",
@@ -2483,6 +2602,7 @@ function buildQueries(
 	const blobs = relation(`${name}_blobs`);
 	const refs = relation(`${name}_refs`);
 	const ids = relation(`${name}_ids`);
+	const spends = relation(`${name}_spend`);
 	const sql = (template: string): Statement => statement(adapter, template);
 	const blobByteLength = adapter === "postgres" ? "octet_length(content)" : "length(content)";
 	const mysql = adapter === "mysql";
@@ -2612,11 +2732,11 @@ function buildQueries(
 		`coalesce((SELECT ${newlineCount("r.content")} FROM ${table} AS r WHERE r.path = @path), 0) + ` +
 		`coalesce((SELECT sum(${newlineCount("p.content")}) FROM ${parts} AS p ` +
 		`WHERE p.path = @path AND p.start_offset < ${start}), 0)`;
-	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule (see
-	// DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
+	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule and the spend row
+	// (see DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
 	const pgAppends = new Map<string, Statement>();
-	const pgAppend = (rung: number, idRows: boolean): Statement => {
-		const key = `${rung}:${idRows}`;
+	const pgAppend = (rung: number, idRows: boolean, spendRow: boolean): Statement => {
+		const key = `${rung}:${idRows}:${spendRow}`;
 		const built = pgAppends.get(key);
 		if (built) return built;
 		const len = bigint("@len");
@@ -2672,6 +2792,13 @@ function buildQueries(
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
 				`appended AS (INSERT INTO ${parts} (path, start_offset, content) ` +
 				`SELECT CAST(@path AS text), ${start} + v.o, v.c FROM grown, v WHERE v.c IS NOT NULL), ` +
+				// The spend row, where the session row grew: no other step reads it, so it runs after the row the
+				// statement returns, as the id row's and the parts' steps do.
+				(spendRow
+					? `spend_set AS (INSERT INTO ${spends} (path, summary, mtime) ` +
+						`SELECT CAST(@path AS text), CAST(@summary AS text), ${bigint("@mtime")} FROM grown ` +
+						"ON CONFLICT (path) DO UPDATE SET summary = excluded.summary, mtime = excluded.mtime), "
+					: "") +
 				(idRows ? idRule : "") +
 				`locked AS (SELECT sha256 FROM ${blobs} WHERE sha256 = ANY (CAST(@hashes AS text[])) ` +
 				"AND EXISTS (SELECT 1 FROM grown) ORDER BY sha256 FOR SHARE), " +
@@ -3206,6 +3333,65 @@ function buildQueries(
 							probe: sql(`UPDATE ${ids} SET path = path WHERE 1 = 0`),
 						},
 						{ table: `${name}_ids`, privilege: "DELETE", probe: sql(`DELETE FROM ${ids} WHERE 1 = 0`) },
+					]
+				: [],
+		},
+		spend: {
+			createTable: mysql
+				? `CREATE TABLE IF NOT EXISTS ${spends} (` +
+					"path VARCHAR(512) NOT NULL PRIMARY KEY, summary TEXT NOT NULL, mtime BIGINT NOT NULL" +
+					mysqlTable
+				: `CREATE TABLE IF NOT EXISTS ${spends} (path TEXT PRIMARY KEY, summary TEXT NOT NULL, mtime ${integer} NOT NULL)`,
+			upsert: sql(
+				`INSERT INTO ${spends} (path, summary, mtime) VALUES (@path, @summary, @mtime) ` +
+					(mysql
+						? "ON DUPLICATE KEY UPDATE summary = @summary, mtime = @mtime"
+						: "ON CONFLICT (path) DO UPDATE SET summary = excluded.summary, mtime = excluded.mtime"),
+			),
+			setMtime: sql(`UPDATE ${spends} SET mtime = @mtime WHERE path = @path`),
+			move: sql(`UPDATE ${spends} SET path = @dst, mtime = @mtime WHERE path = @src`),
+			rowsOf: count =>
+				sql(
+					`SELECT s.path AS path, s.summary AS summary, s.mtime AS mtime, f.byte_len AS byte_len, ` +
+						`f.mtime_ms AS mtime_ms FROM ${spends} AS s LEFT JOIN ${table} AS f ON f.path = s.path ` +
+						`WHERE s.path IN (${inList("p", count)})`,
+				),
+			deleteOf: count => sql(`DELETE FROM ${spends} WHERE path IN (${inList("p", count)})`),
+			read: count =>
+				sql(
+					"SELECT f.path AS path, f.byte_len AS byte_len, f.mtime_ms AS mtime_ms, s.summary AS summary, " +
+						`s.mtime AS spend_mtime FROM ${table} AS f LEFT JOIN ${spends} AS s ON s.path = f.path ` +
+						`WHERE f.path IN (${inList("p", count)})`,
+				),
+			updateTitleIf: sql(
+				`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +
+					`mtime_ms = @mtime WHERE path = @path AND mtime_ms = @old_mtime AND byte_len = @old_len` +
+					(mysql ? "" : " RETURNING path"),
+			),
+			// The target keeps the plain `UPDATE <table> SET title = ` shape of every title update, unaliased and
+			// unqualified in its WHERE (the subquery's columns have names of their own).
+			updateTitleReturning:
+				adapter === "postgres"
+					? sql(
+							`UPDATE ${table} SET title = @title, title_source = @title_source, ` +
+								"title_updated_at = @title_updated_at, mtime_ms = @mtime FROM (SELECT path AS old_path, " +
+								`byte_len AS old_len, mtime_ms AS old_mtime FROM ${table} WHERE path = @path FOR UPDATE) AS o ` +
+								"WHERE path = o.old_path RETURNING o.old_path AS path, o.old_len AS byte_len, " +
+								"o.old_mtime AS mtime_ms",
+						)
+					: undefined,
+			// The insert reads the table too, so it needs SELECT as well; a WHERE that is never true changes no row
+			// and locks none.
+			privilegeProbes: mysql
+				? [
+						{
+							privilege: "INSERT and SELECT",
+							probe: sql(
+								`INSERT INTO ${spends} (path, summary, mtime) SELECT path, summary, mtime FROM ${spends} WHERE 1 = 0`,
+							),
+						},
+						{ privilege: "UPDATE", probe: sql(`UPDATE ${spends} SET path = path WHERE 1 = 0`) },
+						{ privilege: "DELETE", probe: sql(`DELETE FROM ${spends} WHERE 1 = 0`) },
 					]
 				: [],
 		},
@@ -4268,6 +4454,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * answer `undefined`; every other answer is as with the table.
 	 */
 	#ids = false;
+	/**
+	 * Whether this store keeps spend summaries in the spend table,
+	 * `<table>_spend` ({@link SpendQueries}): set at start-up, once the table
+	 * is found or made and found usable by the table check ({@link #checkTables}:
+	 * its columns and key as the store makes them, on PostgreSQL nothing on it
+	 * that runs code on its writes, and this login may read and write it). Unset, no write
+	 * touches the table and {@link readSpend} answers every path the store
+	 * holds as unknown; every other answer is as with it.
+	 */
+	#spend = false;
 	/**
 	 * How a scoped `loadIndex` reads a directory ({@link scopeReads}): by a key
 	 * range, or, on PostgreSQL where the session table has no index on
@@ -5511,13 +5707,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * look (init's,
 	 * `look`) also reads the connection's read-only default, and refuses to
 	 * start on one the session keeps, as a write would (see
-	 * {@link #postgres}), though it makes nothing. On MySQL and SQLite each
-	 * table is made on its own, as before, the id table and its index last: a
-	 * refusal of those for want of a privilege (MySQL errors 1044, 1142, 1227;
-	 * SQLite `SQLITE_READONLY`, `SQLITE_AUTH`) leaves the store without the id
-	 * table, unless the table is there with its index (MySQL refuses
+	 * {@link #postgres}), though it makes nothing. The spend table goes in
+	 * that one round trip too, where this login may make a table in the
+	 * schema; a login that may not leaves the store without summaries (see
+	 * {@link #spend}). On MySQL and SQLite each
+	 * table is made on its own, as before, the spend table next, and the id
+	 * table and its index last: a refusal of the spend table or the id table
+	 * for want of a privilege (MySQL errors 1044, 1142, 1227;
+	 * SQLite `SQLITE_READONLY`, `SQLITE_AUTH`) leaves the store without it,
+	 * unless the table is there (with its index, for the id table; MySQL refuses
 	 * `CREATE TABLE IF NOT EXISTS` without its privilege even for a table that
-	 * exists).
+	 * exists): the table check decides whether the store uses the spend table.
 	 */
 	async #createTables(look: TablesPresentRow | undefined): Promise<{ indexMade: boolean; ids: boolean }> {
 		const lease = this.#q.lease;
@@ -5530,6 +5730,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#setup(this.#q.createRefsTable);
 			if (this.#q.createRefsIndex) await this.#setup(this.#q.createRefsIndex);
 			if (lease) await this.#setup(lease.createTable);
+			try {
+				await this.#setup(this.#q.spend.createTable);
+			} catch (err) {
+				if (!isPrivilegeRefusal(err)) throw err;
+				logger.debug("SqlSessionStorage could not make the spend table", {
+					table: `${this.#table}_spend`,
+					reason: toError(err).message,
+				});
+			}
 			try {
 				await this.#setup(ids.createTable);
 				if (ids.createIndex) await this.#setup(ids.createIndex);
@@ -5547,9 +5756,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw readOnlyRefusal();
-		const idStatements = await this.#pgIdStatements(look);
-		// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
-		if (look?.session && look.parts && look.lease && look.blobs && look.refs && !idStatements?.length) {
+		const { statements: idStatements, canCreate } = await this.#pgIdStatements(look);
+		// A missing spend table is made where this login may make one; elsewhere the store keeps no summaries.
+		const spendToMake = look?.spend !== true && canCreate;
+		// Every table there and nothing of the id or spend table to make, or nothing this login may make: no start-up lock.
+		if (
+			look?.session &&
+			look.parts &&
+			look.lease &&
+			look.blobs &&
+			look.refs &&
+			!idStatements?.length &&
+			!spendToMake
+		) {
 			return { indexMade: false, ids: idStatements !== undefined };
 		}
 		let indexMade = false;
@@ -5582,6 +5801,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					indexMade = true;
 				}
 			}
+			if (canCreate && !now?.spend) missing.push(this.#q.spend.createTable);
 			if (missing.length > 0) await transaction.unsafe(missing.join("; "));
 			if (!idStatements?.length) return;
 			// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
@@ -5610,9 +5830,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * The index on `path COLLATE "C"` ({@link IdQueries.createPathIndex}) goes
 	 * only with a new id table: on one that was there, an index build would
 	 * hold every writer of the table for its length, so a store without one
-	 * takes the id rows of a directory delete by their keys.
+	 * takes the id rows of a directory delete by their keys. Also whether this
+	 * login may make a table in the store's schema (`canCreate`), which a
+	 * missing spend table needs.
 	 */
-	async #pgIdStatements(look: TablesPresentRow | undefined): Promise<string[] | undefined> {
+	async #pgIdStatements(
+		look: TablesPresentRow | undefined,
+	): Promise<{ statements: string[] | undefined; canCreate: boolean }> {
 		const ids = this.#q.ids;
 		const name = `${this.#table}_ids`;
 		const index = ids.createIndex === undefined ? [] : [ids.createIndex];
@@ -5620,21 +5844,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			schema: this.#schema ?? PG_SCHEMA,
 			table: this.#relation(name),
 		})) as IdTableRightsRow[];
+		const canCreate = rights?.can_create === true;
 		let reason: string;
 		if (!(look?.ids ?? (await this.#hasTable(name)))) {
-			if (rights?.can_create === true) {
-				return [ids.createTable, ...index, ...(ids.createPathIndex === undefined ? [] : [ids.createPathIndex])];
+			if (canCreate) {
+				return {
+					statements: [
+						ids.createTable,
+						...index,
+						...(ids.createPathIndex === undefined ? [] : [ids.createPathIndex]),
+					],
+					canCreate,
+				};
 			}
 			reason = "this login may not create a table in the schema";
 		} else if (rights?.indexed === true) {
-			return [];
+			return { statements: [], canCreate };
 		} else if (rights?.owns === true) {
-			return index;
+			return { statements: index, canCreate };
 		} else {
 			reason = "the table has no index led by session_id, which only its owner may make";
 		}
 		logger.debug("SqlSessionStorage keeps no id table", { table: name, why: reason });
-		return undefined;
+		return { statements: undefined, canCreate };
 	}
 
 	/** Whether `name`, one of the store's tables, exists: it has columns. */
@@ -5642,7 +5874,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return (await this.#columns(name)).size > 0;
 	}
 
-	/** The names {@link PG_TABLES_PRESENT} looks up: the session, parts, lease, blob, reference and id tables (the session table without a lease table). */
+	/** The names {@link PG_TABLES_PRESENT} looks up: the session, parts, lease, blob, reference, id and spend tables (the session table without a lease table). */
 	#pgTableNames(): StatementValues {
 		return {
 			session: this.#relation(this.#table),
@@ -5651,6 +5883,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			blobs: this.#relation(`${this.#table}_blobs`),
 			refs: this.#relation(`${this.#table}_refs`),
 			ids: this.#relation(`${this.#table}_ids`),
+			spend: this.#relation(`${this.#table}_spend`),
 		};
 	}
 
@@ -6189,7 +6422,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `#assertSchema`'s to report, or one this store never reads. It also reads
 	 * whether the session table has an index on `path COLLATE "C"`
 	 * ({@link PG_CPATH_INDEXES}), which sets {@link scopeReads}; without one the
-	 * store says so here, once.
+	 * store says so here, once. The spend table, when there, is checked the
+	 * same way, with the `path` key and the privileges its statements use; a
+	 * problem with it refuses no start, it leaves the store without summaries
+	 * ({@link #spend}), whose writes then never touch the table.
 	 */
 	async #checkTables(): Promise<void> {
 		if (this.#adapter !== "postgres") {
@@ -6204,7 +6440,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		];
 		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
 		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
+		tables.push([`${this.#table}_spend`, PG_DECLARED_COLUMNS.spend]);
 		const problems: string[] = [];
+		const spendProblems: string[] = [];
+		let spendFound = false;
 		let pathIndexed = true;
 		await this.#read("open", async executor => {
 			// Each attempt reads afresh: a transaction the server ended for idleness runs again (see #postgres).
@@ -6218,6 +6457,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const relation = this.#relation(name);
 				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
 				if (columns.length === 0) continue;
+				const spendTable = declared === PG_DECLARED_COLUMNS.spend;
+				if (spendTable) spendFound = true;
+				// What is wrong with the spend table only turns summaries off.
+				const sink = spendTable ? spendProblems : problems;
 				const found: string[] = [];
 				for (const [column, type] of Object.entries(declared)) {
 					const row = columns.find(candidate => candidate.name === column);
@@ -6236,7 +6479,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// A parent is not on the table: say what the table is, as its own problem.
 					if (object.kind === "partition of" || object.kind === "inherits from") {
 						const is = object.kind === "partition of" ? "is a partition of" : "inherits from";
-						problems.push(`table ${relation} ${is} ${object.name}`);
+						sink.push(`table ${relation} ${is} ${object.name}`);
 						continue;
 					}
 					found.push(
@@ -6260,7 +6503,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							? BLOB_TABLE_NEEDS.refs
 							: declared === PG_DECLARED_COLUMNS.ids
 								? ID_TABLE_NEEDS
-								: undefined;
+								: spendTable
+									? SPEND_TABLE_NEEDS
+									: undefined;
 				if (needs) {
 					const key = ((await run(executor, PG_PRIMARY_KEY, { table: relation })) as TableObjectRow[]).map(
 						row => row.name,
@@ -6298,9 +6543,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						);
 					} else if (!indexed) found.push("no index on column holder");
 				}
-				if (found.length > 0) problems.push(`table ${relation} has ${found.join(", ")}`);
+				if (found.length > 0) sink.push(`table ${relation} has ${found.join(", ")}`);
 			}
 		});
+		this.#spend = this.#keepsSpend(spendFound, spendProblems);
 		this.#scopeReads = pathIndexed ? "range" : "scan";
 		if (!pathIndexed) {
 			logger.warn(
@@ -6327,7 +6573,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * every insert (`ON CONFLICT` names the key); a missing grant would fail
 	 * every write that names an image, or every session delete. The id table,
 	 * when the store keeps it ({@link #ids}), the same way, with its columns
-	 * and an index led by `session_id`.
+	 * and an index led by `session_id`. Then whether the store keeps spend
+	 * summaries ({@link #spendTableProblems}), once it found nothing to refuse.
 	 */
 	async #checkKeysAndGrants(): Promise<void> {
 		const problems: string[] = [];
@@ -6375,15 +6622,70 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				problems.push(`the store's login cannot ${privilege} on table ${table}`);
 			}
 		}
-		if (problems.length === 0) return;
-		throw new StoreError(
-			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
-				`${SCHEMA_DOCS} gives them, which this login can write.`,
-			undefined,
-			// The first probe's own error: an outage and a missing right read alike above, and this is what
-			// tells them apart. `storeErrorFields` reads its codes through the chain.
-			refusals.length > 0 ? { cause: refusals[0] } : undefined,
-		);
+		if (problems.length > 0) {
+			throw new StoreError(
+				`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
+					`${SCHEMA_DOCS} gives them, which this login can write.`,
+				undefined,
+				// The first probe's own error: an outage and a missing right read alike above, and this is what
+				// tells them apart. `storeErrorFields` reads its codes through the chain.
+				refusals.length > 0 ? { cause: refusals[0] } : undefined,
+			);
+		}
+		const spend = await this.#spendTableProblems();
+		this.#spend = this.#keepsSpend(spend.found, spend.problems);
+	}
+
+	/**
+	 * MySQL and SQLite: whether the spend table is there (`found`: it has columns
+	 * this login can see), and what keeps the store from using it: a column it
+	 * does not declare or one missing, a primary key other than `path`, and on
+	 * MySQL a privilege its statements need, each proved by a statement that
+	 * changes no row ({@link SpendQueries.privilegeProbes}).
+	 */
+	async #spendTableProblems(): Promise<{ found: boolean; problems: string[] }> {
+		const table = `${this.#table}_spend`;
+		const columns = await this.#columns(table);
+		if (columns.size === 0) return { found: false, problems: [] };
+		const declared = PG_DECLARED_COLUMNS.spend;
+		const problems = [
+			...Object.keys(declared)
+				.filter(column => !columns.has(column))
+				.map(column => `no column ${column}`),
+			...[...columns]
+				.filter(column => !(column in declared))
+				.map(column => `column ${column}, which the store does not declare`),
+		];
+		const keyQuery = this.#q.primaryKey;
+		if (keyQuery) {
+			const rows = (await this.#read("open", executor => run(executor, keyQuery, { table }))) as Array<{
+				name: unknown;
+			}>;
+			const keyProblem = primaryKeyProblem(
+				rows.map(row => String(row.name).toLowerCase()),
+				SPEND_TABLE_NEEDS.key,
+			);
+			if (keyProblem) problems.push(keyProblem);
+		}
+		// A table already refused needs no probe: each is a transaction of its own.
+		for (const { privilege, probe } of problems.length > 0 ? [] : this.#q.spend.privilegeProbes) {
+			try {
+				await this.#fencedTransaction("open", [], transaction => run(transaction, probe, {}).then(() => undefined));
+			} catch (err) {
+				problems.push(`no ${privilege} privilege for the store's login (${toError(err).message})`);
+			}
+		}
+		return { found: true, problems };
+	}
+
+	/** Whether the store keeps spend summaries, from what its table check found of the spend table; says why not. */
+	#keepsSpend(found: boolean, problems: readonly string[]): boolean {
+		if (found && problems.length === 0) return true;
+		logger.debug("SqlSessionStorage keeps no spend summaries", {
+			table: this.#relation(`${this.#table}_spend`),
+			reason: found ? problems.join("; ") : "the database has no spend table this login can see",
+		});
+		return false;
 	}
 
 	/**
@@ -6440,6 +6742,38 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return high === undefined
 			? this.#indexRows("findPathsByIdPrefix", ids.byPrefixFrom, { low: prefix, len: prefix.length })
 			: this.#indexRows("findPathsByIdPrefix", ids.byPrefix, { low: prefix, high, len: prefix.length });
+	}
+
+	/**
+	 * {@link SessionStorageBackend.readSpend}: the spend summary of each of
+	 * `paths` the store holds (a path with no session row is left out), from
+	 * one statement per {@link SPEND_READ_BATCH} paths (callers pass at most
+	 * that many) that reads each session row's `byte_len` and `mtime_ms` beside
+	 * its spend row ({@link SpendQueries.read}), and no part or content. A
+	 * path's cost is defined only where its summary is bound to the row as it is
+	 * now ({@link boundSpend}). Without the spend table ({@link #spend}) every
+	 * path the store holds is unknown, as the index's read of those paths finds
+	 * them.
+	 */
+	async readSpend(paths: readonly string[]): Promise<Map<string, number | undefined>> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const spends = new Map<string, number | undefined>();
+		for (const batch of batches([...new Set(paths)], SPEND_READ_BATCH)) {
+			const values = listValues("p", batch);
+			if (!this.#spend) {
+				const query = this.#q.loadPaths(batch.length);
+				const rows = (await this.#exclusive(() => this.#readOne("readSpend", query, values))) as IndexRow[];
+				for (const row of rows) spends.set(row.path, undefined);
+				continue;
+			}
+			const query = this.#q.spend.read(batch.length);
+			const rows = (await this.#exclusive(() => this.#readOne("readSpend", query, values))) as SpendReadRow[];
+			for (const row of rows) {
+				spends.set(row.path, boundSpend(row.summary, row.spend_mtime, row.byte_len, row.mtime_ms));
+			}
+		}
+		return spends;
 	}
 
 	/** The rows `query` reads (path, `mtime_ms`, `byte_len`) as index entries; a row with no `byte_len` is refused. */
@@ -7086,6 +7420,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		spend?: SessionSpend,
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
@@ -7102,6 +7437,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// A created session also drops parts orphaned under its path.
 				await this.#replaceParts(transaction, path, bytes);
 				await this.#setIdRow(transaction, path, sid);
+				await this.#setSpendRow(transaction, path, mtimeMs, spend);
 				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
 				await this.#addRefs(transaction, path, named, allowGone, true);
 			}),
@@ -7128,6 +7464,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		spend?: SessionSpend,
 	): Promise<void> {
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
@@ -7190,6 +7527,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// that finds no row still locks a gap.
 					if (stagedParts.length > 0) await run(transaction, this.#q.renameParts, { src: staging, dst: path });
 					await this.#setIdRow(transaction, path, sid);
+					await this.#setSpendRow(transaction, path, mtimeMs, spend);
 					// As in writeFull, the content is replaced whole, and so are its references: dropped only after
 					// the blob rows' locks.
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
@@ -7279,7 +7617,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Rejects with `ENOENT`, writing nothing, when the table holds no row at
 	 * `path` as the update runs; on MySQL also when the update changes no row
-	 * and the row read after it does not hold every value the update set.
+	 * and the row read after it does not hold every value the update set. A
+	 * spend summary valid for the row before the update is valid after it,
+	 * judged by the row's size and time from before the update as the update
+	 * proved them. On PostgreSQL the update answers them itself
+	 * ({@link SpendQueries.updateTitleReturning}). On SQLite they are read as
+	 * the transaction's first statement, and on MySQL before the transaction
+	 * (so that no consistent read fixes its REPEATABLE READ snapshot before the
+	 * update, see the read after it); the update then runs only while the row
+	 * still holds them ({@link SpendQueries.updateTitleIf}), and unconditionally
+	 * when it does not, carrying no summary. A summary bound to them takes the
+	 * new time ({@link #carrySpend}).
 	 */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
 		const fences = this.#fencesOf([path]);
@@ -7291,33 +7639,63 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title.updatedAt,
 			mtime: mtimeMs,
 		};
+		const stateIn = async (executor: SqlSessionStorageTransaction): Promise<IndexRow | undefined> =>
+			((await run(executor, this.#q.loadPaths(1), listValues("p", [path]))) as IndexRow[])[0];
+		const before =
+			this.#spend && this.#adapter === "mysql" ? await this.#read("updateSessionTitle", stateIn) : undefined;
 		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
-			const result = await run(transaction, this.#q.updateTitle, values);
-			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
-			// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
-			// same title, source, time and `mtime_ms`), so only a read tells them apart. A row the read finds may be
-			// one another client created after the update matched none (no gap lock holds that insert back at READ
-			// COMMITTED): only a row that holds every value the update set counts as stored. The fences read with
-			// locks, so at REPEATABLE READ this read is the transaction's first consistent read, taken after the
-			// update: it sees the row the update matched as committed, and the check holds at either level.
-			if (this.#adapter === "mysql") {
-				const [row] = (await run(transaction, this.#q.titleRow, { path })) as TitleRow[];
-				if (
-					row &&
+			const updated = (result: SqlSessionStorageResult): boolean =>
+				this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
+			const returning = this.#spend ? this.#q.spend.updateTitleReturning : undefined;
+			let state: IndexRow | undefined;
+			let unchanged = false;
+			if (returning) {
+				// PostgreSQL: the update itself answers the row's size and time from before it, under its lock.
+				[state] = (await run(transaction, returning, values)) as IndexRow[];
+				if (!state) throw enoent(path);
+				unchanged = true;
+			} else {
+				if (this.#spend) state = this.#adapter === "mysql" ? before : await stateIn(transaction);
+				unchanged =
+					state !== undefined &&
+					updated(
+						await run(transaction, this.#q.spend.updateTitleIf, {
+							...values,
+							old_mtime: rowNumber(state.mtime_ms),
+							old_len: state.byte_len,
+						}),
+					);
+			}
+			if (!unchanged && !updated(await run(transaction, this.#q.updateTitle, values))) {
+				// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
+				// same title, source, time and `mtime_ms`), so only a read tells them apart. A row the read finds may be
+				// one another client created after the update matched none (no gap lock holds that insert back at READ
+				// COMMITTED): only a row that holds every value the update set counts as stored. The fences read with
+				// locks, so at REPEATABLE READ this read is the transaction's first consistent read, taken after the
+				// update: it sees the row the update matched as committed, and the check holds at either level.
+				const [row] =
+					this.#adapter === "mysql" ? ((await run(transaction, this.#q.titleRow, { path })) as TitleRow[]) : [];
+				const stored =
+					row !== undefined &&
 					row.title === values.title &&
 					row.title_source === values.title_source &&
 					row.title_updated_at === values.title_updated_at &&
-					rowNumber(row.mtime_ms) === mtimeMs
-				) {
-					return;
-				}
+					rowNumber(row.mtime_ms) === mtimeMs;
+				// The throw rolls the transaction back.
+				if (!stored) throw enoent(path);
 			}
-			// The throw rolls the transaction back.
-			throw enoent(path);
+			if (state) await this.#carrySpend(transaction, path, unchanged ? state : undefined, mtimeMs);
 		});
 	}
 
-	async append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
+	async append(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		expectedSize?: number,
+		spend?: SessionSpend,
+	): Promise<void> {
+		const summary = this.#spendSummary(spend);
 		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -7336,6 +7714,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						len: values.len,
 						mtimeMs,
 						expectedSize,
+						summary,
 						named,
 						allowGone,
 						head: () => line,
@@ -7353,6 +7732,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
 					if (landed !== undefined) await this.#idRowOfAppend(transaction, path, landed, line);
 				}
+				// The spend summary, after the row grew: an append without one leaves the row, its time now another.
+				if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
 				await this.#addRefs(transaction, path, named, allowGone);
 			}),
 		);
@@ -7391,6 +7772,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			expected: this.#gate !== undefined && expectedSize !== undefined ? expectedSize : null,
 			hashes: [...named],
 		};
+		if (append.summary !== undefined) values.summary = append.summary;
 		if (this.#ids) {
 			values.sid_read = len > 0 && expectedSize === 0;
 			values.sid = values.sid_read ? (storedSessionId(append.head()) ?? null) : null;
@@ -7411,7 +7793,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values[`o${n}`] = part?.offset ?? null;
 			values[`c${n}`] = part?.content ?? null;
 		}
-		const [row] = (await run(transaction, build(rung, this.#ids), values)) as PgAppendRow[];
+		const [row] = (await run(
+			transaction,
+			build(rung, this.#ids, append.summary !== undefined),
+			values,
+		)) as PgAppendRow[];
 		if (!row) throw new StoreError(`SqlSessionStorage: the append statement of ${path} returned no row`);
 		if (row.byte_len === null) {
 			throw new SessionWriteConflictError(
@@ -7537,6 +7923,120 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		return there;
+	}
+
+	/** The text a write keeps in `spend`'s row ({@link encodeSpendSummary}); none without the spend table or a summary it can hold. */
+	#spendSummary(spend: SessionSpend | undefined): string | undefined {
+		return this.#spend && spend !== undefined ? encodeSpendSummary(spend) : undefined;
+	}
+
+	/**
+	 * Set `path`'s spend row to `summary`, bound to `mtimeMs`, the time the
+	 * write gave the session row, in the write's transaction after the session
+	 * row's lock or growth: every writer of a spend row holds its session row
+	 * first (docs/session.md, "Races"), so no two contend for it.
+	 */
+	async #upsertSpend(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		mtimeMs: number,
+		summary: string,
+	): Promise<void> {
+		await run(transaction, this.#q.spend.upsert, { path, summary, mtime: mtimeMs });
+	}
+
+	/**
+	 * The spend row of a whole write of `path` at `mtimeMs`: `spend`'s summary,
+	 * or, with none, no row, so no summary from before reads as valid. In the
+	 * write's transaction, after the session row's lock and its parts.
+	 */
+	async #setSpendRow(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		mtimeMs: number,
+		spend: SessionSpend | undefined,
+	): Promise<void> {
+		if (!this.#spend) return;
+		const summary = this.#spendSummary(spend);
+		if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
+		else await this.#deleteSpendRows(transaction, [path]);
+	}
+
+	/**
+	 * The spend rows of `paths` ({@link SpendQueries.rowsOf}), each beside its
+	 * session row's size and time, read without a lock after the caller locked
+	 * those session rows.
+	 */
+	async #spendRows(transaction: SqlSessionStorageTransaction, paths: readonly string[]): Promise<SpendRow[]> {
+		const rows: SpendRow[] = [];
+		for (const batch of batches(paths, BLOB_READ_BATCH)) {
+			rows.push(
+				...((await run(transaction, this.#q.spend.rowsOf(batch.length), listValues("p", batch))) as SpendRow[]),
+			);
+		}
+		return rows;
+	}
+
+	/**
+	 * Delete the spend rows of `paths`, whose session rows the caller locked
+	 * (or, on SQLite, which runs one writer at a time, holds), each by its
+	 * key. On MySQL and MariaDB only the rows there are, read first
+	 * ({@link #spendRows}): a delete that finds no row still locks a gap.
+	 */
+	async #deleteSpendRows(transaction: SqlSessionStorageTransaction, paths: readonly string[]): Promise<void> {
+		let gone = [...new Set(paths)].sort();
+		if (this.#adapter === "mysql") gone = (await this.#spendRows(transaction, gone)).map(row => row.path).sort();
+		for (const batch of batches(gone, BLOB_READ_BATCH)) {
+			await run(transaction, this.#q.spend.deleteOf(batch.length), listValues("p", batch));
+		}
+	}
+
+	/**
+	 * A title update's carry of `path`'s spend row: valid for the session row
+	 * as it was before the update (`before`, the row's size and time, which the
+	 * update proved the row held when it changed it, see
+	 * {@link SpendQueries.updateTitleIf}), it takes the row's new time
+	 * `mtimeMs`. A row that was not valid goes, and so does any row where the
+	 * update could not prove what it changed (no `before`). Read after the
+	 * update, without a lock: every writer of the row holds the session row
+	 * first, as this update does.
+	 */
+	async #carrySpend(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		before: IndexRow | undefined,
+		mtimeMs: number,
+	): Promise<void> {
+		const [row] = await this.#spendRows(transaction, [path]);
+		if (!row) return;
+		if (!before || boundSpend(row.summary, row.mtime, before.byte_len, before.mtime_ms) === undefined) {
+			await run(transaction, this.#q.spend.deleteOf(1), listValues("p", [path]));
+			return;
+		}
+		await run(transaction, this.#q.spend.setMtime, { path, mtime: mtimeMs });
+	}
+
+	/**
+	 * A move's carry of the spend rows: `dst`'s goes (a replaced file's, or one
+	 * left where no file is), then `src`'s, when it was valid for `src`'s
+	 * session row before the move (`rows`, read under both rows' locks before
+	 * the rename), moves to `dst` with its new time `mtimeMs`; one that was not
+	 * valid goes. Only rows there are change.
+	 */
+	async #moveSpend(
+		transaction: SqlSessionStorageTransaction,
+		src: string,
+		dst: string,
+		rows: readonly SpendRow[],
+		mtimeMs: number,
+	): Promise<void> {
+		const moving = rows.find(row => row.path === src);
+		const gone = rows.filter(row => row.path === dst).map(row => row.path);
+		if (moving && boundSpend(moving.summary, moving.mtime, moving.byte_len, moving.mtime_ms) === undefined) {
+			gone.push(src);
+		}
+		for (const path of gone.sort()) await run(transaction, this.#q.spend.deleteOf(1), listValues("p", [path]));
+		if (moving && !gone.includes(src)) await run(transaction, this.#q.spend.move, { src, dst, mtime: mtimeMs });
 	}
 
 	/**
@@ -7948,7 +8448,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * failure (the COMMIT's own, which may have landed; the fence's or the
 	 * claim's, which have their own errors) is thrown as it is.
 	 */
-	async appendBatch(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void> {
+	async appendBatch(
+		path: string,
+		lines: readonly string[],
+		mtimeMs: number,
+		expectedSize?: number,
+		spend?: SessionSpend,
+	): Promise<void> {
+		const summary = this.#spendSummary(spend);
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
@@ -7981,6 +8488,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								len,
 								mtimeMs,
 								expectedSize,
+								summary,
 								named,
 								allowGone,
 								head: () => appendedHead(lines),
@@ -8017,6 +8525,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						if (inWindow) {
 							await this.#idRowOfAppend(transaction, path, size - len, head);
 						}
+						// The spend summary of the last line, after the row grew.
+						if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
 						await this.#addRefs(transaction, path, named, allowGone);
 					} catch (err) {
 						statementFailure = { error: err };
@@ -8112,6 +8622,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			// The id rows of the deleted paths, after their session rows and parts (see #deleteGoneIdRows).
 			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present);
+			// The spend rows of the paths whose session rows this delete took, by their keys.
+			if (this.#spend) await this.#deleteSpendRows(transaction, [...owned, ...lockedUnder]);
 			// Then the blobs only the deleted sessions named: their rows are locked before their references go. The
 			// references read are those of the paths whose rows this delete took, and no other path's.
 			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
@@ -8293,6 +8805,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
 			const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
 			if (present && !present.has(src)) throw enoent(src);
+			// Both spend rows as they are before anything changes, beside their session rows' size and time.
+			const spendRows = this.#spend ? await this.#spendRows(transaction, [src, dst]) : [];
 			if (!noReplace && (!present || present.has(dst))) await run(transaction, this.#q.deleteRow, { path: dst });
 			// One statement renames the row, so the primary key refuses a `dst`
 			// row that exists, or that another client inserts concurrently (the
@@ -8321,6 +8835,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (idRows.has(dst)) await run(transaction, this.#q.ids.delete, { path: dst });
 				if (idRows.has(src)) await run(transaction, this.#q.ids.move, { src, dst });
 			}
+			// The spend rows, after both session rows and their parts (see #moveSpend).
+			if (this.#spend) await this.#moveSpend(transaction, src, dst, spendRows, mtimeMs);
 			// The references change last, the rows of every blob they name locked first: the replaced session's
 			// (exclusive, since its blobs may go with it) and `src`'s, which move to `dst` (shared). Each moves by
 			// its key: an UPDATE of `src`'s range would lock, on MySQL, next-key ranges over it and the gap after,

@@ -145,6 +145,14 @@ function readSessionDirectCost(session: NonNullable<AgentRecordLike["session"]>)
 }
 
 /**
+ * The spend of a live session as the cost total counts it: its lifetime direct cost, else the cost its stats
+ * report. Undefined when neither can be read.
+ */
+export function readLiveSessionCost(session: NonNullable<AgentRecordLike["session"]>): number | undefined {
+	return readSessionDirectCost(session) ?? readSessionMetrics(session, undefined)?.cost;
+}
+
+/**
  * Read direct assistant usage from a live session. SessionStats also includes
  * usage embedded in completed `task` tool results, so using it for a parent
  * row would double-count child rows in the aggregate.
@@ -265,13 +273,15 @@ export function aggregateCost<TRecord extends AgentRecordLike>(args: {
 			}
 			if (cached?.cost !== undefined) args.sessionCosts.set(ref, cached);
 		}
-		const cost = projectRowMetrics(
-			ref,
-			observed,
-			cached?.cost !== undefined ? cached : undefined,
-			args.sessionCosts.get(ref),
-			session !== undefined,
-		)?.cost;
+		// A row with no metrics yet (parked before any sample of its live session) still bills what its park kept.
+		const cost =
+			projectRowMetrics(
+				ref,
+				observed,
+				cached?.cost !== undefined ? cached : undefined,
+				args.sessionCosts.get(ref),
+				session !== undefined,
+			)?.cost ?? (session ? undefined : ref.history?.directCost);
 		if (cost === undefined || (session && countedSessions.has(session))) continue;
 		if (session) countedSessions.add(session);
 		total += finiteMetric(cost);

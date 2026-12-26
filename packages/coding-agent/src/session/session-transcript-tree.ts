@@ -148,18 +148,27 @@ export async function copyTranscript(storage: SessionStorage, from: string, to: 
 	return true;
 }
 
-/** One pass of {@link copyTranscript}: the head of `from` it copied; on any failure it removes the partial copy and throws. */
+/**
+ * One pass of {@link copyTranscript}: the head of `from` it copied; on any failure it removes the partial copy and
+ * throws. The copy publishes `from`'s spend summary with its last append when the summary read before the copy and
+ * the one read after its last byte are the same valid cost: `from` grows only by appends, so every state it passed
+ * through in between holds that cost, and the bytes copied are one of them.
+ */
 async function copyTranscriptPass(storage: SessionStorage, from: string, to: string): Promise<string> {
 	const decoder = new TextDecoder();
+	const sourceSpend = async (): Promise<number | undefined> => (await storage.readSpend?.([from]))?.get(from);
+	const before = await sourceSpend();
 	let writer: SessionStorageWriter | undefined;
 	let head = "";
 	let batch = "";
+	let copied = 0;
 	// Just past the batch's last newline, 0 while it holds none. Only each new chunk is searched for it, so a line
 	// longer than a batch is not scanned again as each of its chunks arrives.
 	let cut = 0;
 	try {
 		for await (const chunk of transcriptByteChunks(from, storage)) {
 			writer ??= storage.openWriter(to, { flags: "w" });
+			copied += chunk.byteLength;
 			const text = decoder.decode(chunk, { stream: true });
 			if (head.length < SESSION_TITLE_SLOT_BYTES) head += text.slice(0, SESSION_TITLE_SLOT_BYTES - head.length);
 			const newline = text.lastIndexOf("\n");
@@ -175,7 +184,9 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 		}
 		writer ??= storage.openWriter(to, { flags: "w" });
 		batch += decoder.decode();
-		if (batch) await writer.append(batch);
+		const after = before === undefined ? undefined : await sourceSpend();
+		const spend = after !== undefined && after === before ? { cost: after, size: copied } : undefined;
+		if (batch || spend) await writer.append(batch, spend);
 		await writer.close();
 		return head;
 	} catch (err) {

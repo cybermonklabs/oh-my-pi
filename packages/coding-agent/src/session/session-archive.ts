@@ -23,7 +23,7 @@ import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { getAgentDir, getSessionsDir, isEnoent } from "@oh-my-pi/pi-utils";
 import { withGcLock } from "./gc-lock";
-import { sessionStagingPath } from "./session-storage";
+import { carrySpendSidecar, heldJournalSpend, sessionStagingPath } from "./session-storage";
 
 /** Suffix `gc --archive` gives a transcript it has compressed. */
 export const ARCHIVED_SESSION_SUFFIX = ".jsonl.gz";
@@ -232,9 +232,13 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 	// Named so `omp gc` reclaims it: a killed copy leaves it behind, and the
 	// staging sweep already clears a writer's abandoned temps.
 	const tempPath = sessionStagingPath(destination);
+	// Read the archived journal's summary before its bytes are copied: it may only be carried to those bytes.
+	const held = heldJournalSpend(source);
 	try {
 		await fs.copyFile(source, tempPath);
 		await fs.rename(tempPath, destination);
+		// The restored journal is a new file: it takes the archived one's spend summary while that still holds.
+		carrySpendSidecar(source, destination, held);
 	} catch (error) {
 		await fs.rm(tempPath, { force: true });
 		throw error;
