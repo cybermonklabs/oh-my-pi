@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { resolveEvalUrlRoots } from "../../src/eval/backend";
@@ -69,6 +70,25 @@ describe("eval js helpers internal-url resolution", () => {
 		expect(await helpers.read("artifact://12", { offset: 2, limit: 1 })).toBe("second");
 		// Not in this session's dir: the prelude falls back to the read tool.
 		expect(await helpers.read("artifact://7")).toBeUndefined();
+	});
+
+	it("reads the tool log when a child archive is listed first", async () => {
+		using artifacts = TempDir.createSync("@eval-js-artifact-collision-");
+		await Bun.write(artifacts.join("7.Alpha.jsonl.gz"), Bun.gzipSync("child transcript"));
+		await Bun.write(artifacts.join("7.json"), '{"kind":"metadata"}');
+		await Bun.write(artifacts.join("7.zzz.log"), "tool output");
+		await Bun.write(artifacts.join("8.Alpha.jsonl.gz"), Bun.gzipSync("another child transcript"));
+		await Bun.write(artifacts.join("8.json"), '{"kind":"fallback"}');
+		const helpers = createHelpers(makeCtx(artifacts.path(), { artifact: artifacts.path() }));
+		const readdir = fs.readdir.bind(fs);
+		const listing = async (directory: Parameters<typeof fs.readdir>[0]) => (await readdir(directory)).sort();
+		const spy = spyOn(fs, "readdir").mockImplementation(listing as typeof fs.readdir);
+		try {
+			expect(await helpers.read("artifact://7")).toBe("tool output");
+			expect(await helpers.read("artifact://8")).toBe('{"kind":"fallback"}');
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	it("leaves artifact selectors to the read tool and refuses artifact writes", async () => {
