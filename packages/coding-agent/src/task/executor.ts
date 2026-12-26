@@ -2380,7 +2380,29 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		}
 	};
 
+	/**
+	 * What the session's reader answered with when this monitor took the session over, and whether a
+	 * terminal failure was retained in front of it then: the work of a drive or a wake turn that had
+	 * already ended, never of this one. {@link captureSalvage} refuses it, so a cancelled run that
+	 * produced nothing of its own salvages nothing.
+	 */
+	let replyAtStart: AssistantMessage | undefined;
+	let retainedAtStart: AssistantMessage | undefined;
+	let replyAtStartTaken = false;
+	/** Record the boundary once, the first time this monitor is given its session. */
+	const takeReplyBoundary = (session: AgentSession): void => {
+		if (replyAtStartTaken) return;
+		replyAtStartTaken = true;
+		try {
+			replyAtStart = session.getLastAssistantMessage({ runsOnly: true });
+			retainedAtStart = session.retainedTerminalFailure;
+		} catch {
+			// A partial session may not implement the readers; the salvage read below fails the same way.
+		}
+	};
+
 	const attach = (session: AgentSession): (() => void) => {
+		takeReplyBoundary(session);
 		// The session owns attribution: it knows which model produced its output
 		// and withholds an armed-but-unproven fallback. Re-deriving that here from
 		// the event stream got it wrong twice over — the stream also carries
@@ -2461,11 +2483,28 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 
 	const captureSalvage = (session: AgentSession): void => {
 		// Best-effort salvage: capture the last assistant text so cancelled/aborted children can
-		// surface "last activity" instead of "(no output)". This one reads the session rather than the
-		// monitor's own replies on purpose: it runs where the monitor saw no reply at all, so it has
-		// none of its own to read, and reading the monitor here leaves a woken child's relay empty.
+		// surface "last activity" instead of "(no output)". It reads the session rather than the
+		// monitor's own replies, and has to: it runs exactly where the monitor saw no reply of its
+		// own, and the text it is after — a woken child's turn, the half-written answer an abort cut
+		// off before its `message_end` — reaches a reader through the session and through nothing
+		// else. Reading the monitor here instead leaves a woken child's relay empty.
+		//
+		// What the session's reader must not hand over is work from before this monitor took the
+		// session: a cancelled drive whose runs send no request adds no reply, so the transcript
+		// still ends with the one the drive before it produced, and that is the earlier drive's last
+		// activity, not this drive's. The two bounds below are what tells them apart.
 		try {
-			const lastContent = session.getLastAssistantMessage({ runsOnly: true })?.content;
+			const last = session.getLastAssistantMessage({ runsOnly: true });
+			// The reply the monitor began with, by identity: an earlier drive's reply reads exactly
+			// like one of this drive's, so only the object tells them apart.
+			if (!last || last === replyAtStart) return;
+			// A terminal failure the session had retained when the boundary was taken stands in
+			// front of the transcript's own last reply, so the boundary never saw the reply it is
+			// meant to refuse here. A run's start clears that retention, and the reader then falls
+			// back to a reply from before this monitor, which nothing here tells from this run's own
+			// work: salvage nothing rather than the drive before this one.
+			if (retainedAtStart !== undefined) return;
+			const lastContent = last.content;
 			if (Array.isArray(lastContent)) {
 				const text = lastContent
 					.map(block => (block.type === "text" && typeof block.text === "string" ? block.text : ""))
@@ -2540,6 +2579,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		resolveAbortReasonText,
 		setActiveSession: session => {
 			activeSession = session;
+			if (session) takeReplyBoundary(session);
 			publishAdvisorState(session);
 			if (session && completionProbe && !completionProbeStarted) {
 				completionProbeStarted = true;

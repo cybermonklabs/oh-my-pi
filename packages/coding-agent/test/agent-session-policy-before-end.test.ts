@@ -112,6 +112,9 @@ describe("AgentSession Stop scope", () => {
 
 	async function stopJustBeforeEndRegistration(stop: boolean) {
 		const sawFailureEnd = Promise.withResolvers<void>();
+		// The subscriber installed below closes over this before `createSession` returns the session
+		// it is assigned, so there is nothing to initialise it with at its declaration.
+		// oxlint-disable-next-line prefer-const
 		let sessionForStop: AgentSession | undefined;
 		let stopped: Promise<void> | undefined;
 		const retryEvents: string[] = [];

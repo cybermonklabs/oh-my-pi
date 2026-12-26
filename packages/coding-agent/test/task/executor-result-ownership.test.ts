@@ -75,6 +75,8 @@ const PREVIOUS_DRIVE_TEXT = "TEXT of the reply the drive before this one ended w
 const PRUNED_REFUSAL = "REFUSAL the session pruned and retained for post-settle readers";
 /** The outcome maintenance synthesises when it gives up on a turn, retained with no reply of its own. */
 const RECOVERY_GAVE_UP = "OUTCOME the session synthesised when recovery gave up on this drive's turn";
+/** Text a run of this drive left half-written before it was cancelled: its own, and its to salvage. */
+const OWN_PARTIAL_TEXT = "TEXT this drive's own run left unfinished when it was cancelled";
 
 const baseAgent: AgentDefinition = {
 	name: "task",
@@ -138,6 +140,14 @@ interface HarnessOptions {
 	/** This drive's runs send no request, so they end the drive leaving no reply of their own. */
 	silentRuns?: boolean;
 	/**
+	 * A reply this drive's own first run leaves in the transcript that the monitor never sees: the
+	 * half-written answer an abort cuts off before its `message_end`, which reaches a reader through
+	 * the session and through nothing else. The runs send no request otherwise, as `silentRuns` does.
+	 */
+	partialReply?: AssistantMessage;
+	/** Cancelled from inside this drive's first run, as a caller's cancel cuts a drive off mid-work. */
+	cancelOnFirstRun?: AbortController;
+	/**
 	 * A reply the session's reader keeps returning until this drive's first run starts, and stops
 	 * returning after it: a terminal refusal pruned from the transcript and retained for post-settle
 	 * readers, which the next run's start clears. Its going changes the reader's answer mid-drive.
@@ -193,7 +203,10 @@ function createHarness(options: HarnessOptions): AgentSession {
 				if (options.records.routeStop) liveRouteStop = options.records.routeStop;
 				if (options.records.retryFailure) liveRetryFailure = options.records.retryFailure;
 			}
-			if (options.silentRuns) return true;
+			// A reply the monitor never receives: appended to the transcript with no `message_end`.
+			if (prompts === 1 && options.partialReply) runReplies.push(options.partialReply);
+			if (prompts === 1) options.cancelOnFirstRun?.abort();
+			if (options.silentRuns || options.partialReply) return true;
 			const message = options.ownReply ?? assistantMessage({ stopReason: "stop" });
 			runReplies.push(message);
 			emit({ type: "message_end", message } as AgentSessionEvent);
@@ -283,7 +296,7 @@ describe("subagent drive result ownership", () => {
 		tempDir.removeSync();
 	});
 
-	const drive = (session: AgentSession) => {
+	const drive = (session: AgentSession, signal?: AbortSignal) => {
 		useRegisteredSession(session, tempDir.path());
 		return runSubprocess({
 			cwd: tempDir.path(),
@@ -292,6 +305,7 @@ describe("subagent drive result ownership", () => {
 			task: "do the work",
 			index: 0,
 			id: AGENT_ID,
+			...(signal ? { signal } : {}),
 		});
 	};
 
@@ -595,5 +609,94 @@ describe("subagent drive result ownership", () => {
 			exitCode: 1,
 			reports: true,
 		});
+	}, 30_000);
+	it("salvages the partial text its own cancelled run left behind", async () => {
+		// Salvage is why a cancelled child reports its last activity instead of "(no output)". The
+		// text it recovers is one the monitor never saw: an abort cuts the turn off before its
+		// `message_end`, so the half-written reply reaches a reader through the session alone. This is
+		// the half that a repair reading the monitor here loses, and the reason the site cannot simply
+		// stop reading the session.
+		const cancel = new AbortController();
+		const result = await drive(
+			createHarness({
+				began: [
+					assistantMessage({
+						stopReason: "error",
+						errorMessage: PREVIOUS_DRIVE_FAILURE,
+						content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+					}),
+				],
+				partialReply: assistantMessage({
+					stopReason: "aborted",
+					content: [{ type: "text", text: OWN_PARTIAL_TEXT }],
+				}),
+				cancelOnFirstRun: cancel,
+			}),
+			cancel.signal,
+		);
+
+		const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+		expect({ exitCode: result.exitCode, salvaged: String(result.output ?? "").includes(OWN_PARTIAL_TEXT) }).toEqual({
+			exitCode: 1,
+			salvaged: true,
+		});
+		expect(everything).not.toContain(PREVIOUS_DRIVE_TEXT);
+	}, 30_000);
+
+	it("salvages nothing from the drive before it when a cancelled drive's runs send no request", async () => {
+		// The other half, and the defect: a kept-alive follow-up whose route is blocked adds no reply,
+		// so the transcript still ends with the reply the drive before it produced. Cancelled, the
+		// drive takes its last activity from the session, and that reply is not its activity. The row
+		// above keeps the salvage this one refuses, so neither emptying the salvage nor leaving it
+		// unbounded passes both.
+		const cancel = new AbortController();
+		const result = await drive(
+			createHarness({
+				began: [
+					assistantMessage({
+						stopReason: "error",
+						errorMessage: PREVIOUS_DRIVE_FAILURE,
+						content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+					}),
+				],
+				silentRuns: true,
+				cancelOnFirstRun: cancel,
+			}),
+			cancel.signal,
+		);
+
+		const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+		expect(result.exitCode).toBe(1);
+		expect(everything).not.toContain(PREVIOUS_DRIVE_FAILURE);
+		expect(everything).not.toContain(PREVIOUS_DRIVE_TEXT);
+	}, 30_000);
+
+	it("salvages nothing when a retained failure hid the reply the drive began with", async () => {
+		// The reply a drive begins with is not always the one its reader answers: while the session
+		// holds a terminal failure it pruned, that failure stands in front of the transcript's own
+		// last reply, and the first run clears it. A cancelled silent drive then reads a reply the
+		// boundary never saw, which identity alone cannot refuse — the retained record can, and it is
+		// the session's own, as the route stop and the kept failure beside it are.
+		const cancel = new AbortController();
+		const result = await drive(
+			createHarness({
+				began: [
+					assistantMessage({
+						stopReason: "error",
+						errorMessage: PREVIOUS_DRIVE_FAILURE,
+						content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+					}),
+				],
+				retainedUntilFirstPrompt: assistantMessage({ stopReason: "error", errorMessage: PRUNED_REFUSAL }),
+				silentRuns: true,
+				cancelOnFirstRun: cancel,
+			}),
+			cancel.signal,
+		);
+
+		const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+		expect(result.exitCode).toBe(1);
+		expect(everything).not.toContain(PREVIOUS_DRIVE_FAILURE);
+		expect(everything).not.toContain(PREVIOUS_DRIVE_TEXT);
 	}, 30_000);
 });
