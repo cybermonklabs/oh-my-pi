@@ -247,6 +247,16 @@ function launchIsInTheLog(token: string, subagent: string): boolean {
 		// What the name holds is a question about the descriptor in hand, never about the name:
 		// a `stat` of the name before the open carries the very race this module exists for. A
 		// log a reader opens is a regular file, so anything else holds no line of this launch.
+		//
+		// NO ROW HERE CAN FAIL ON THIS LINE, and it is kept anyway. `fstat().size` is 0 for every
+		// non-regular type a name can hold — FIFOs, character and block devices, `/proc` files —
+		// so the tail arithmetic below computes a window of nothing and the read returns nothing:
+		// the ANSWER is `false` with this line or without it. One observable does differ, and no
+		// row asserts it: a directory reports a size, so without this line the read goes on to
+		// `readSync` and takes an `EISDIR` into the outer catch — one content read where this
+		// line makes zero. A row counting reads could defend the line; none does today. It is
+		// kept as the statement of what the descriptor may be, and it becomes load-bearing the
+		// moment the tail arithmetic or the read strategy changes.
 		if (!opened.isFile()) return false;
 		// A tail usually starts inside a record, and that record's own tail can be valid JSON of
 		// its own. One byte before the window says whether it does: the read takes it too, so the

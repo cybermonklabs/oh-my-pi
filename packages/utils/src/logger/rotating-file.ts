@@ -375,7 +375,18 @@ export class RotatingFileSink {
 		this.#markFromFileEnd(filePath, this.#fd);
 	}
 
-	/** Append `buf` from `off` while the descriptor keeps taking bytes; returns how far it got. */
+	/**
+	 * Append `buf` from `off` while the descriptor keeps taking bytes; returns how far it got.
+	 *
+	 * A write can block on a descriptor that is not a regular file — a pipe whose buffer is full
+	 * waits for a reader — and nothing here guards against it, because {@link #openFd} has
+	 * already refused every such descriptor: `#fd` is assigned in one place, and a descriptor is
+	 * bound to the inode it was opened on, so re-pointing the name afterwards cannot change what
+	 * this writes to. That forecloses THE FIFO AND DEVICE CLASS a sibling can put under the log
+	 * name, and nothing wider: a `writeSync` to a regular file can still block on a hung network
+	 * mount, which is another class, is not settable from the log directory, and is addressed
+	 * nowhere in this file.
+	 */
 	#appendAll(buf: Buffer): number {
 		let off = 0;
 		while (off < buf.length) {
