@@ -3129,6 +3129,8 @@ const streamAnthropicOnce = (
 							}
 							sawMessageStart = true;
 							const startMessage = event.message;
+							// Opening content bypasses the block loop, including its cache evidence checks.
+							if (startMessage?.content?.length) markUnusableEnvelope();
 							if (startMessage?.id) output.responseId = startMessage.id;
 							reportInputTransformations(startMessage?.input_transformations);
 							const startUsage = startMessage?.usage;

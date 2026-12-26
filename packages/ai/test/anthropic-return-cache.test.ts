@@ -285,16 +285,17 @@ describe("Anthropic cache breakpoints on return", () => {
 		type: "message_delta",
 		usage: { iterations: [{ type: "compaction", cache_creation_input_tokens: 7_000 }] },
 	});
+	const serverToolBlock = {
+		type: "server_tool_use",
+		id: "srvtoolu_fixture",
+		name: "bash_code_execution",
+		input: { command: "printf fixture" },
+	};
 	const serverStart = (index: number) =>
 		JSON.stringify({
 			type: "content_block_start",
 			index,
-			content_block: {
-				type: "server_tool_use",
-				id: "srvtoolu_fixture",
-				name: "bash_code_execution",
-				input: { command: "printf fixture" },
-			},
+			content_block: serverToolBlock,
 		});
 	const envelopeCases: {
 		name: string;
@@ -417,6 +418,46 @@ describe("Anthropic cache breakpoints on return", () => {
 			const { body } = await fixture.sendMessages([...history, user(returnText)]);
 			expect(fixture.requests).toHaveLength(12);
 			expectBreakpoints(body, !transformed || coherent ? [3, 25] : [24, 25]);
+		},
+	);
+
+	it.each([{ transformed: true }, { transformed: false }])(
+		"preserves admission boundaries for discarded opening content (transformed=$transformed)",
+		async ({ transformed }) => {
+			const openingContent = `"content":${JSON.stringify([serverToolBlock])}`;
+			let sawOpeningContent = false;
+			const fixture = startFixture("write", {
+				seedReports: transformed ? dropReports : {},
+				seedStreamOptions: {
+					onSseEvent(frame) {
+						if (frame.event === "message_start" && frame.data.includes(openingContent)) {
+							sawOpeningContent = true;
+						}
+					},
+				},
+				seedWire(wire, headers) {
+					const firstFrameEnd = wire.indexOf("\n\n");
+					expect(firstFrameEnd).toBeGreaterThan(0);
+					const opening = wire.slice(0, firstFrameEnd);
+					expect(opening).toContain('"content":[]');
+					return new Response(opening.replace('"content":[]', openingContent) + wire.slice(firstFrameEnd), {
+						headers,
+					});
+				},
+			});
+			const history = replayThinkingHistory();
+			const { body: initial, reply } = await fixture.sendMessages(history);
+			expect(sawOpeningContent).toBe(true);
+			expectBreakpoints(initial, [2, 3]);
+			expect(reply.content).toMatchObject([{ type: "text", text: replyText }]);
+			expect(reply.content).toHaveLength(1);
+			expect(reply.usage.cacheWrite).toBe(writtenTokens);
+			expect(reply.inputTransformations).toEqual(transformed ? [thinkingDrop] : undefined);
+			history.push(reply);
+			await fixture.detour(history, 10);
+			const { body } = await fixture.sendMessages([...history, user(returnText)]);
+			expect(fixture.requests).toHaveLength(12);
+			expectBreakpoints(body, transformed ? [24, 25] : [3, 25]);
 		},
 	);
 
