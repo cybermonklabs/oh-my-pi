@@ -285,26 +285,23 @@ describe("the request after a model switch across a compaction boundary", () => 
 		expect(steerAt).toBeGreaterThan(turnWith(next, "function_call_output"));
 	}, 60_000);
 
-	// The session refits its model when the registry refreshes that model's row (`#refreshActiveModelDescription`), and a
-	// refit that keeps the provider and id keeps the run on the refitted row, its API included: here the run's next
-	// request goes out on chat completions.
-	it("a refit that moves a gpt-5.4 run to another API: the run's next request sends its reply once", async () => {
+	// The session refits its model when the registry refreshes that model's row (`#refreshActiveModelDescription`): a
+	// refit of the same route keeps the run on the refitted row, and the run's next request goes out on it. A row on
+	// another API is another route, which a refit refuses (model-refit-api-route.test.ts).
+	it("a refit of a gpt-5.4 run's route: the run's next request sends its reply once", async () => {
 		const requests = await runWithSwitch("gpt", async session => {
 			const current = session.model;
 			if (!current) throw new Error("Expected the session's model");
-			const refitted = { ...current, api: "openai-completions", contextWindow: 300_000 } as typeof current;
-			expect(session.agent.refitModel(refitted)).toBe(true);
+			expect(session.agent.refitModel({ ...current, contextWindow: 300_000 })).toBe(true);
 		});
 		expect(requests).toHaveLength(2);
 		const [first, next] = requests as [SentRequest, SentRequest];
-		// Preconditions: the run's first request went to gpt-5.4 on Responses, its next one on chat completions.
+		// Preconditions: both of the run's requests went to gpt-5.4 on Responses.
 		expect(first.url).toBe(`${GATEWAY}/responses`);
-		expect(next.url).toBe(`${GATEWAY}/chat/completions`);
-		const turns = turnsOf(next);
-		const calls = turns.filter(turn => turn.role === "assistant" && Array.isArray(turn.tool_calls));
-		expect(calls).toHaveLength(1);
-		expect(turns.filter(turn => turn.role === "tool")).toHaveLength(1);
-		expect(turns.at(-1)?.role).toBe("tool");
+		expect(next.url).toBe(`${GATEWAY}/responses`);
+		expect(blocksOfType(turnsOf(next), "function_call")).toHaveLength(1);
+		expect(blocksOfType(turnsOf(next), "function_call_output")).toHaveLength(1);
+		expect(turnWith(next, "function_call_output")).toBe(turnsOf(next).length - 1);
 		expect(copiesOf(next, PROMPT)).toBe(1);
 	}, 60_000);
 });

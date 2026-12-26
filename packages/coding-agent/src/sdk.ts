@@ -90,6 +90,7 @@ import {
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
+	servingRouteKey,
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
@@ -5365,7 +5366,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// toggles; per-turn coordinator close never touches it.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
 		/** The main request in flight: the provider it went to, the model it went out as, and whether its transport sent it. */
-		let mainRequest: { provider: string; cacheModelKey: string; dispatched: boolean } | undefined;
+		let mainRequest: { provider: string; cacheModelKey: string; routeKey: string; dispatched: boolean } | undefined;
 		let requestCaptureTurn: ProviderRequestCaptureTurn | undefined;
 		// The image policy of the main loop's latest conversion, and of the request in flight: the
 		// setting can change before that request's reply is saved, so the reply carries its own.
@@ -5449,6 +5450,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const request = {
 					provider: streamModel.provider,
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
+					routeKey: servingRouteKey(streamModel),
 					dispatched: false,
 				};
 				mainRequest = request;
@@ -5581,6 +5583,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					event.message.content.some(block => block.type !== "text" || block.text.length > 0)
 				) {
 					event.message.promptCacheModelKey = mainRequest.cacheModelKey;
+					event.message.servingRouteKey = mainRequest.routeKey;
 				}
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequest = undefined;

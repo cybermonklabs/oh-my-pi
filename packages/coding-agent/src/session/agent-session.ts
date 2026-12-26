@@ -161,10 +161,12 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	hasSameUpstreamRouting,
+	isSameServingRoute,
 	type RequestedModelRouting,
 	type ResolvedModelRoleValue,
 	resolveCliModel,
 	resolveSessionModelSelector,
+	servingRouteKey,
 	sessionModelDiscoveryProviders,
 } from "../config/model-resolver";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./retired-session-model";
@@ -684,6 +686,7 @@ import {
 	type TurnRecoveryHost,
 	type UnresolvedRetryFailure,
 } from "./turn-recovery";
+import { isTurnOnRoute } from "./turn-route";
 import { YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -1671,9 +1674,13 @@ export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system
 	};
 }
 
-/** Whether `refreshed` describes the same selector differently: limits, input, reasoning or thinking controls. */
+/**
+ * Whether `refreshed` describes the same selector differently: limits, input, reasoning or thinking controls, or the
+ * API, which makes it another route ({@link isSameServingRoute}).
+ */
 function describesDifferently(current: Model, refreshed: Model): boolean {
 	return (
+		refreshed.api !== current.api ||
 		refreshed.contextWindow !== current.contextWindow ||
 		refreshed.maxTokens !== current.maxTokens ||
 		refreshed.reasoning !== current.reasoning ||
@@ -1794,6 +1801,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run's hook ({@link #chooseRoute}) and the re-route after the requested model changes ({@link #serveRequestedModel}).
 	 */
 	#requestedModel: Model | undefined;
+	/**
+	 * Whether the requested model's API is its chooser's own: a person or a host chose the model on an API the catalog
+	 * does not give for its selector, or on a selector the catalog did not list ({@link #setRequestedModel}; a session
+	 * switch's rollback restores it with the model). A catalog re-description leaves such an API as it is
+	 * ({@link #refreshRequestedModel}); an API the catalog gave follows the catalog.
+	 */
+	#requestedApiChosen = false;
 	/** An explicit selection made during a run that no between-run view or run boundary has followed yet. */
 	#requestedRoutePending = false;
 	/** The stop the last run of this session's agent ended with when its route hook let no request go out. */
@@ -2273,7 +2287,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** OAuth account pools enforced on this session's key lookups; lifted on dispose. */
 	#accountPoolScope: SessionAccountPoolScope | undefined;
 	#inheritedProviderPromptCacheKey: string | undefined;
-	#pendingPrewalkCacheRestore: { model: Model; key: string; revision: number; session: number } | undefined;
+	/**
+	 * A prewalk withdrawal's inherited prompt cache key, waiting for its route: `route` served when the key was taken
+	 * (the key names that route's cache), `model` is the requested model the withdrawal restored (a newer selection drops
+	 * the restore).
+	 */
+	#pendingPrewalkCacheRestore:
+		| { model: Model; route: Model; key: string; revision: number; session: number }
+		| undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
@@ -4052,7 +4073,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
-		this.#requestedModel = this.agent.state.model;
+		this.#setRequestedModel(this.agent.state.model);
 		this.#router = new ModelRouter({
 			registry: this.#modelRegistry,
 			settings: this.settings,
@@ -4116,8 +4137,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			model: () => this.#requestedModel ?? this.model,
+			servingModel: () => this.model,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			restoreThinkingLevel: level => this.#models.restoreThinkingLevel(level),
+			requestedApiChosen: () => this.#requestedApiChosen,
 			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
 			resolveAutoPrewalkTarget: warn => this.#resolveAutoPrewalkTarget(warn),
 			classifyAutoPrewalk: (request, signal) =>
@@ -4133,8 +4156,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					},
 				),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			setModelTemporary: (model, thinkingLevel) =>
-				this.#models.setModelTemporary(model, thinkingLevel, { prewalk: true }, "automatic"),
+			setModelTemporary: (model, thinkingLevel, apiChosen) =>
+				this.#selectPrewalkModel(model, thinkingLevel, apiChosen),
 			setActiveToolsByName: names => this.setActiveToolsByName(names),
 			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames) =>
 				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames),
@@ -4323,8 +4346,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#drainPendingWithdrawnBatchRestore();
 			if (
 				!cfgRetryUsageAwareFallback.get(this.settings) ||
-				// A run that `agent.continue()` starts is checked at step 4, on the model its first request's preparation
-				// leaves, unless nothing can switch that model: then its batch is checked here, before the dequeue.
+				// A run that `agent.continue()` starts is checked by the usage admission of `#admitModelCall`, on the
+				// model its first request's preparation leaves, unless nothing can switch that model: then its batch is
+				// checked here, before the dequeue.
 				(this.#continueNeedsWakePreparation && !this.#continuationKeepsModel()) ||
 				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
 			) {
@@ -6205,7 +6229,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const routes = new Set<string>();
 		for (const request of requests) {
 			for (const candidate of request.candidates) {
-				const route = formatModelStringWithRouting(candidate.model);
+				const route = servingRouteKey(candidate.model);
 				if (routes.has(route)) continue;
 				routes.add(route);
 				listedBy.set(candidate, request);
@@ -6215,8 +6239,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			candidates: [...listedBy.keys()],
 			ceiling: this.#models.thinkingLevelCeiling,
 			excludes: candidate =>
-				tried.has(formatModelStringWithRouting(candidate.model)) ||
-				listedBy.get(candidate)?.excludes?.(candidate) === true,
+				tried.has(servingRouteKey(candidate.model)) || listedBy.get(candidate)?.excludes?.(candidate) === true,
 			admits: requests.some(request => request.admits)
 				? (candidate, signal) => listedBy.get(candidate)?.admits?.(candidate, signal) ?? true
 				: undefined,
@@ -6328,15 +6351,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The hook's answer for `candidate`, at the effort {@link #candidateLevel} gives it: for the same route, the
-	 * agent's own object, with that effort when the agent holds another; else the candidate's model at that effort.
+	 * The hook's answer for `candidate`, at the effort {@link #candidateLevel} gives it: when a run of the candidate
+	 * would send to the route serving now — the model the agent adopts for it (`Agent.resolveModel`) against `serving`
+	 * by {@link isSameServingRoute}, the same API too — the agent's own object, with that effort when the agent holds
+	 * another; else that adopted model at that effort, which the run installs with the history built for it. A
+	 * resolver set while the run went on moves the candidate's route, so its catalog row matching `serving` keeps
+	 * nothing.
 	 * A kept route was installed without this run's hook (a choice between runs, a resume, startup): the run's
 	 * fallback attribution follows it here, as {@link #installRoute} has an installed route's follow it.
 	 */
 	async #routeChoice(candidate: RouteCandidate, serving: Model): Promise<AgentRouteChoice> {
 		const level = this.#candidateLevel(candidate);
 		const effort = { thinkingLevel: toReasoningEffort(level), disableReasoning: shouldDisableReasoning(level) };
-		if (formatModelStringWithRouting(candidate.model) === formatModelStringWithRouting(serving)) {
+		// One adoption answers both questions here: whether the candidate would send where the run sends now, and,
+		// when the candidate is the agent's own object, which model to install.
+		const adopted = this.agent.resolveModel(candidate.model);
+		if (isSameServingRoute(adopted, serving)) {
 			const passedOver = this.#routePassReason;
 			this.#routePassReason = undefined;
 			await this.#recovery.onRouteKept(serving, this.#requestedModel, passedOver);
@@ -6345,7 +6375,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return kept ? { model: serving } : { model: serving, ...effort };
 		}
 		this.#routeFromEditMode = this.#tools.resolveActiveEditMode();
-		return { model: candidate.model, ...effort };
+		// One resolver application per install, and the route installed is the route this answer compared: the
+		// adoption read above goes over with `adopted` set, so the agent installs it as it is
+		// (`Agent.#chooseRunRoute`, `Agent.setModel`). Asking the resolver a second time would install another route
+		// than the one compared whenever its answer for a model can change between two calls. The agent installs
+		// nothing for the object it already holds (`choice.model === from`), which only the kept branch above answers:
+		// an adoption that is that object is the same route, so it never reaches here.
+		return { model: adopted, adopted: true, ...effort };
 	}
 
 	/**
@@ -6362,8 +6398,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const passedOver = this.#routePassReason;
 		this.#routePassReason = undefined;
 		const toRoute = formatModelStringWithRouting(to);
-		const toRequested =
-			this.#requestedModel !== undefined && toRoute === formatModelStringWithRouting(this.#requestedModel);
+		// `to` is the requested model's route when a run of the requested model would send to it: the model the agent
+		// adopts for it (`Agent.resolveModel`), its API included ({@link isSameServingRoute}). The requested model's own
+		// row is no answer here — a resolver that moves it makes that row another route — and the attribution of this
+		// install reads the same question (`TurnRecovery.#announceRouteInstalled`), so the prompt the hop rebuilds and
+		// the `retry_fallback_applied` it announces agree.
+		const requested = this.#requestedModel;
+		const toRequested = requested !== undefined && isSameServingRoute(to, this.agent.resolveModel(requested));
 		// The agent wrote `to` just before this call. A hop records the Model line it keeps here, before any await, so a
 		// rebuild still in flight in the tool-registry queue renders the line of the route the requests left (`from`)
 		// whether it finishes before or after this switch's sync; a hop across the append-only layout keeps no line, and
@@ -6434,15 +6475,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `onModelSelected` before any `model_changed` subscriber, and between runs points the agent at the route the next
 	 * run will most likely take ({@link #serveRequestedRoute}). Returns the selection's revision, which a later
 	 * selection moves, and that route, whose model-dependent view the caller rebuilds before the next request
-	 * (undefined while a run is in flight: that run keeps its route).
+	 * (undefined while a run is in flight: that run keeps its route). A restore passes the `apiChosen` the model
+	 * carried when it was put aside ({@link #setRequestedModel}).
 	 */
 	#selectModelWithProviderSessionReset(
 		model: Model,
 		onModelSelected?: () => void,
+		apiChosen?: boolean,
 	): { revision: number; route: Model | undefined } {
 		const previous = this.#requestedModel;
 		const revision = ++this.#modelSelectionRevision;
-		this.#requestedModel = model;
+		this.#setRequestedModel(model, apiChosen);
 		this.#requestedRoutePending = true;
 		this.#noteStateWrite("model");
 		// A chosen model is no fallback: the walk's state and any move it still owed a notice for end here. A run in
@@ -6451,13 +6494,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#noteStateWrite("retryFallback");
 		onModelSelected?.();
 		const served = this.#serveRequestedRoute(() => revision === this.#modelSelectionRevision);
-		if (
-			!served?.changed &&
-			(!previous || formatModelStringWithRouting(previous) !== formatModelStringWithRouting(model))
-		) {
+		if (!served?.changed && (!previous || !isSameServingRoute(previous, model))) {
 			this.#emit({ type: "model_changed" });
 		}
 		return { revision, route: served?.model };
+	}
+
+	/**
+	 * The prewalk coordinator's temporary selection ({@link PrewalkCoordinatorHost.setModelTemporary}): the same
+	 * selection {@link ModelControls.setModelTemporary} makes, which returns the route it installs — the model as
+	 * prepared (a lazy backend describes it only once it is up) and as the agent adopts it (a resolver may put that
+	 * on another API) — so the coordinator saves the route a hand-off got instead of predicting it from the row.
+	 *
+	 * A hand-off's restore passes `apiChosen`, the provenance the model carried when it was put aside: the hook
+	 * runs after the requested model is written and before any `model_changed` subscriber reads it, so a discovery
+	 * landing one of those subscribers starts re-describes a model that already carries its chooser's API
+	 * ({@link #setRequestedModel}), not the catalog row that happens to match it right now.
+	 */
+	async #selectPrewalkModel(
+		model: Model,
+		thinkingLevel: ConfiguredThinkingLevel | undefined,
+		apiChosen: boolean | undefined,
+	): Promise<Model> {
+		const previousEditMode = this.#tools.resolveActiveEditMode();
+		const prepared = await this.#models.prepareTemporaryModel(model);
+		const restoreApiChoice =
+			apiChosen === undefined
+				? undefined
+				: () => {
+						this.#requestedApiChosen = apiChosen;
+					};
+		await this.#models.setPreparedTemporaryModel(
+			prepared,
+			thinkingLevel,
+			restoreApiChoice ? { prewalk: true, onModelSelected: restoreApiChoice } : { prewalk: true },
+			"automatic",
+			previousEditMode,
+		);
+		return this.agent.resolveModel(prepared);
 	}
 
 	/**
@@ -6491,10 +6565,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousEditMode = this.#tools.resolveActiveEditMode();
 		const served = this.#serveRequestedRoute();
 		if (!served) return false;
+		// A hop serves a route a run of the requested model would not send to: the model the agent adopts for it
+		// (`Agent.resolveModel`), its API included ({@link isSameServingRoute}). The requested model's own row is no
+		// answer here — a resolver that moves it makes that row another route — and {@link #installRoute} reads the
+		// same question for a run's hop, so both prompts rebuild alike.
+		const requested = this.#requestedModel;
 		const hop =
 			served.changed &&
-			(this.#requestedModel === undefined ||
-				formatModelStringWithRouting(served.model) !== formatModelStringWithRouting(this.#requestedModel));
+			(requested === undefined || !isSameServingRoute(served.model, this.agent.resolveModel(requested)));
 		// As at a run's hop ({@link #installRoute}), the kept Model line is recorded with the model write.
 		if (hop) this.#tools.keepModelLineForHop(previousModel);
 		await this.#reconcileModelDependentState(served.model);
@@ -6507,8 +6585,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The synchronous part of {@link #serveRequestedModel}: the switch to the likely route and its publication
-	 * ({@link #publishModelSwitch}), without the view rebuild. A run in flight or a model-return handoff leaves the
-	 * route for the next run's hook; undefined also when the session requests no model.
+	 * ({@link #publishModelSwitch}), without the view rebuild. The route served is the model the agent adopts for the
+	 * candidate (its resolver may put it on another route, another API among them), as a run's hook installs it. A
+	 * run in flight or a model-return handoff leaves the route for the next run's hook; undefined also when the session
+	 * requests no model.
 	 */
 	#serveRequestedRoute(isCurrent?: () => boolean): { model: Model; changed: boolean } | undefined {
 		if (this.agent.state.isStreaming || this.#hasPendingModelReturn()) return undefined;
@@ -6517,8 +6597,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const currentModel = this.model;
 		this.#requestedRoutePending = false;
 		this.agent.setModel(candidate.model);
+		const served = this.model ?? candidate.model;
 		this.#applyRouteLevel(this.#candidateLevel(candidate));
-		return { model: candidate.model, changed: this.#publishModelSwitch(currentModel, candidate.model, isCurrent) };
+		return { model: served, changed: this.#publishModelSwitch(currentModel, served, isCurrent) };
 	}
 
 	#hasPendingModelReturn(): boolean {
@@ -6537,7 +6618,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingPrewalkCacheRestore = undefined;
 			return;
 		}
-		if (formatModelStringWithRouting(model) !== formatModelStringWithRouting(pending.model)) return;
+		// The key names the cache of the route that served when it was taken: another route (another API too) holds none.
+		if (!isSameServingRoute(model, pending.route)) return;
 		this.#pendingPrewalkCacheRestore = undefined;
 		if (this.agent.promptCacheKey === undefined) {
 			this.agent.promptCacheKey = this.#inheritedProviderPromptCacheKey = pending.key;
@@ -6553,21 +6635,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Applies the session's effort `level` (its model controls' choice, for the requested model) to the agent at the
 	 * effort the serving route runs at under it ({@link #candidateLevel}): on the requested model's route, `level`;
-	 * on another route of its chain, the effort that route's entry names, else `level` fitted to it. A run in flight on
-	 * another route than the requested model's keeps the effort it was admitted at: the next run's hook applies it.
+	 * on another route of its chain (routes compare by {@link isSameServingRoute}), the effort that route's entry names,
+	 * else `level` fitted to it. A run in flight on another route than the requested model's keeps the effort it was
+	 * admitted at: the next run's hook applies it.
 	 */
 	#applyThinkingLevel(level: ThinkingLevel | undefined): void {
 		const serving = this.model;
 		const requested = this.#requestedModel;
-		const servingRoute = serving && formatModelStringWithRouting(serving);
-		if (!serving || !requested || servingRoute === formatModelStringWithRouting(requested)) {
+		if (!serving || !requested || isSameServingRoute(serving, requested)) {
 			this.#applyRouteLevel(level);
 			return;
 		}
 		if (this.agent.state.isStreaming) return;
 		const candidate = this.#recovery
 			.routeCandidates(requested)
-			.find(entry => formatModelStringWithRouting(entry.model) === servingRoute);
+			.find(entry => isSameServingRoute(entry.model, serving));
 		this.#applyRouteLevel(this.#candidateLevel(candidate ?? { model: serving }, level));
 	}
 
@@ -6575,6 +6657,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordCooldownEntry(cooldown: RecordedCooldown): void {
 		const data: ModelCooldownEntryData = { route: cooldown.route, untilMs: cooldown.untilMs, cause: cooldown.cause };
 		if (cooldown.walkOnly) data.walkOnly = true;
+		// The route the record holds, when it holds one row of the name alone: a resume that dropped it would hold
+		// every API of the model on a failure only one endpoint made.
+		if (cooldown.routeKey !== undefined) data.routeKey = cooldown.routeKey;
 		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
 	}
 
@@ -6585,7 +6670,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#restoreRecordedCooldowns(): void {
 		for (const { data } of this.sessionManager.readReducer(sessionFactsReducer).cooldowns) {
 			if (data.route) {
-				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause, data.walkOnly);
+				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause, data.walkOnly, data.routeKey);
 			}
 		}
 	}
@@ -8545,8 +8630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const model = this.model;
 				const requiresSpeculativeRecovery =
 					model !== undefined &&
-					msg.provider === model.provider &&
-					msg.model === model.id &&
+					isTurnOnRoute(msg, model, resolveKimiApiFormat(this.settings)) &&
 					(msg.stopReason === "length" ||
 						(msg.stopReason === "error" && AIError.isContextOverflow(msg, model.contextWindow ?? 0)));
 				if (requiresSpeculativeRecovery) {
@@ -9272,7 +9356,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a `before_agent_start` handler that may switch the model (registered without an internal keeps-model mark, or
 	 * loaded by a pending deferred load) in a wake's or a taken batch's preparation; and the prewalk in a taken
 	 * follow-up task's (the return from an auto handoff).
-	 * Later requests are checked at step 4 of {@link #admitModelCall}.
+	 * Later requests are checked by the usage admission of {@link #admitModelCall}.
 	 */
 	#continuationKeepsModel(): boolean {
 		if (this.#pendingWithdrawnBatchRestore || this.#hasPendingModelReturn()) return false;
@@ -9455,8 +9539,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Where nothing can switch the model of the run's first request, the check before dispatch refuses as it
 			// does without the run-start rule, so a refusal leaves no turn. Where the run's preparation can switch it, a
 			// queued drain's check still holds before the dequeue (a removal during the hold ends the drain with no run),
-			// but its answer neither refuses nor admits: step 4 of `#admitModelCall` checks the first request's route
-			// after that preparation, afresh.
+			// but its answer neither refuses nor admits: the usage admission of `#admitModelCall` checks the first
+			// request's route after that preparation, afresh.
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
 				const keepsModel = this.#continuationKeepsModel();
 				if (keepsModel || hasQueuedInput) {
@@ -9580,7 +9664,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The handoff to the requested model at a turn boundary (the session's `Agent.addBeforeModelCall` gate). A run that
-	 * serves a route other than the requested model, including one selected during the run, ends before the request
+	 * serves a route other than the requested model, as it is or as the agent adopts it through its resolver
+	 * (`Agent.resolveModel`; routes compare by {@link isSameServingRoute}, so the requested model's row on another API
+	 * is another route), including one selected during the run, ends before the request
 	 * that opens its next turn ({@link AgentModelCall.turnBoundary}) once the router would choose that route:
 	 * `ModelRouter.choose` over `TurnRecovery.routeRequest`, the request the next run's hook asks ({@link #chooseRoute}),
 	 * so the requested model is not cooling (a walk-only record holds a return too), not held back by the turn's walk
@@ -9598,7 +9684,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const requested = this.#requestedModel;
 		if (!call.turnBoundary || !requested) return undefined;
 		const requestedRoute = formatModelStringWithRouting(requested);
-		if (formatModelStringWithRouting(call.model) === requestedRoute) return undefined;
+		// A run on the requested model, as it is or as the agent adopts it, has nothing to hand off: the next run's hook
+		// keeps that route or installs it again. A resolver the host changed during the run moves no route until the
+		// agent adopts a model again (`Agent.setModelResolver`).
+		if (
+			isSameServingRoute(call.model, requested) ||
+			isSameServingRoute(call.model, this.agent.resolveModel(requested))
+		) {
+			return undefined;
+		}
 		// A capped session stops at the cost cap's gate, whichever gate runs first, and starts nothing.
 		const mayStart = () =>
 			!signal?.aborted &&
@@ -9615,7 +9709,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const answer = await this.#router.choose({ ...request, candidates, signal });
 		if (
 			answer.kind !== "model" ||
-			formatModelStringWithRouting(answer.candidate.model) !== requestedRoute ||
+			// The router's key read awaited: a resolver the host set meanwhile can put the requested model on this run's
+			// route, which the next run's hook would install again.
+			isSameServingRoute(call.model, this.agent.resolveModel(requested)) ||
+			!isSameServingRoute(answer.candidate.model, requested) ||
 			this.#requestedModel !== requested ||
 			this.#modelSelectionRevision !== revision ||
 			this.#promptGeneration !== generation ||
@@ -12636,9 +12733,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				this.#requestedModel &&
 				formatModelStringWithRouting(this.#requestedModel) === refreshedRoute &&
-				refreshed.contextWindow !== this.#requestedModel.contextWindow
+				(refreshed.contextWindow !== this.#requestedModel.contextWindow ||
+					refreshed.api !== this.#requestedModel.api)
 			) {
-				this.#requestedModel = refreshed;
+				this.#refreshRequestedModel(refreshed);
 			}
 			const current = this.model;
 			// Skip if the route moved mid-stream, or the runtime window matches what the session already holds.
@@ -12701,7 +12799,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The usage check before a continuation's dispatch, ended as `no-queued-input` once `hasInput` reports no queued
 	 * input left. With `holdOnly`, it only holds: its answer (a refusal included) neither refuses the run nor marks
-	 * the model checked, and no flag of an earlier check survives it, so step 4 of `#admitModelCall` checks afresh.
+	 * the model checked, and no flag of an earlier check survives it, so the usage admission of `#admitModelCall` checks
+	 * afresh.
 	 * Its probe's side effects are those of every usage check (`#runUsageAwarePreflight`): a spent route cooled for
 	 * its fallback, a reserve approval kept or ended, an unhealthy account's session lease released.
 	 * With `refusalEndsRun` (a resume's continuation), the refusal of a check that does not only hold is the run's: its
@@ -15979,6 +16078,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#startTaggedPrewalkSwitch(start: AutoPrewalkStart, signal: AbortSignal): TaggedPrewalkSwitch | undefined {
 		const restore = start.restore;
 		const previousModel = this.#requestedModel ?? this.model;
+		const previousApiChosen = this.#requestedApiChosen;
 		const previousRoute = this.model;
 		if (!restore || !previousModel) return undefined;
 		const generation = this.#sessionGeneration;
@@ -15992,6 +16092,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let withdrawn = false;
 		let rollback: Promise<void> | undefined;
 		let inheritedCacheKey: string | undefined;
+		let inheritedCacheRoute: Model | undefined;
 		const ownsSelection = () =>
 			revision === this.#modelSelectionRevision &&
 			this.#requestedModel === selected &&
@@ -16003,6 +16104,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (withdrawn || signal.aborted || generation !== this.#sessionGeneration || !start.isCurrent()) return;
 				if (this.agent.promptCacheKey === this.#inheritedProviderPromptCacheKey) {
 					inheritedCacheKey = this.#inheritedProviderPromptCacheKey;
+					inheritedCacheRoute = this.model;
 				}
 				await this.#models.setPreparedTemporaryModel(
 					planningModel,
@@ -16014,6 +16116,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						onModelSelected: () => {
 							revision = this.#modelSelectionRevision;
 							selected = this.#requestedModel;
+							// The planning model goes back with the API provenance the hand-off saved for it, in the
+							// write itself: a delivered (committed) return must not re-read it from the catalog.
+							this.#requestedApiChosen = restore.apiChosen;
 						},
 						onModelRecorded: () => {
 							journaled = true;
@@ -16044,10 +16149,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						const routeBeforeRestore = this.model;
 						const effortChanged = this.thinkingLevel !== level || this.configuredThinkingLevel() !== configured;
 						const { revision: restoredRevision, route: restoredRoute } =
-							this.#selectModelWithProviderSessionReset(previousModel, () => {
-								// Restore effort before synchronous model_changed subscribers see the model.
-								this.#models.restoreThinkingSnapshot(thinking);
-							});
+							this.#selectModelWithProviderSessionReset(
+								previousModel,
+								() => {
+									// Restore effort before synchronous model_changed subscribers see the model.
+									this.#models.restoreThinkingSnapshot(thinking);
+								},
+								previousApiChosen,
+							);
 						const stillRestoring = () =>
 							this.#modelSelectionRevision === restoredRevision &&
 							this.#sessionGeneration === generation &&
@@ -16069,23 +16178,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (restoredRoute) await this.#reconcileModelDependentState(restoredRoute, stillRestoring);
 						if (!stillRestoring()) return;
 						await this.#tools.syncAfterModelChange(editMode, routeBeforeRestore, { isCurrent: stillRestoring });
-						if (inheritedCacheKey !== undefined && restoredRoute === undefined) {
+						if (inheritedCacheKey !== undefined && inheritedCacheRoute !== undefined) {
 							this.#pendingPrewalkCacheRestore = {
 								model: previousModel,
+								route: inheritedCacheRoute,
 								key: inheritedCacheKey,
 								revision: restoredRevision,
 								session: generation,
 							};
-						}
-						// A change to the base prompt clears inherited affinity. Restore it only
-						// after the rebuild, and only if no newer selection or key took over.
-						if (
-							stillRestoring() &&
-							this.#requestedModel === previousModel &&
-							inheritedCacheKey !== undefined &&
-							this.agent.promptCacheKey === undefined
-						) {
-							this.agent.promptCacheKey = this.#inheritedProviderPromptCacheKey = inheritedCacheKey;
+							// A change to the base prompt clears inherited affinity. Restore it only after the rebuild,
+							// only if no newer selection or key took over, and only on the route the key names
+							// ({@link #restorePendingPrewalkCache}): the route the session serves now, else the one the
+							// next run installs.
+							const served = restoredRoute ?? this.model;
+							if (served && stillRestoring()) this.#restorePendingPrewalkCache(served);
 						}
 					})
 					.catch(error => {
@@ -16343,7 +16449,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		preparedDisposing: boolean,
 	): boolean {
 		return (
-			(this.model !== preparedModel && !modelsAreEqual(this.model, preparedModel)) ||
+			(this.model !== preparedModel &&
+				!(
+					this.model !== undefined &&
+					preparedModel !== undefined &&
+					isSameServingRoute(this.model, preparedModel)
+				)) ||
 			!sameItems(preparedBase, this.#tools.baseSystemPrompt) ||
 			(this.#isDisposed && !preparedDisposing)
 		);
@@ -16466,7 +16577,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (setupAbort.signal.aborted) return false;
 				if (keyRefusal) throw keyRefusal;
 				throw new PromptPreflightError(
-					`No API key found for ${model.provider}.\n\n` +
+					`No API key found for ${model.provider}, and no other route of this run's chain can serve: ` +
+						`${formatModelStringWithRouting(model)} on ${model.api} has no usable credential, and every ` +
+						`candidate the router was asked for either shares that route or has no key of its own.\n\n` +
 						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
 				);
 			}
@@ -19458,10 +19571,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!candidate) continue;
 			// Only this input's first request may apply it. The latest valid input wins the batch.
 			pending.delete(owner);
-			sameModel ??= modelsAreEqual(this.model, model);
+			// The agent's effort and prompt cache key belong to its route: another API of the request's model holds neither.
+			sameModel ??= this.model !== undefined && isSameServingRoute(this.model, model);
 			applied ||= sameModel && this.#models.applyInputThinking(candidate, model);
 		}
-		if (!sameModel || (applied && !modelsAreEqual(this.model, model))) return undefined;
+		if (!sameModel || (applied && !(this.model !== undefined && isSameServingRoute(this.model, model)))) {
+			return undefined;
+		}
 		const { thinkingLevel, disableReasoning } = this.agent.state;
 		return {
 			reasoning: thinkingLevel,
@@ -21487,9 +21603,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Writes `refreshed`, the registry's newer row of the requested model. A row on another API is another route
+	 * ({@link isSameServingRoute}), which `Agent.refitModel` refuses for the serving model: the session takes it as it
+	 * takes a selection made during a run (`#requestedRoutePending`), between runs before the next prompt's preparation
+	 * ({@link #serveRequestedModel}) and in a run at its next turn boundary ({@link #returnToRequestedModel}), so the
+	 * route that serves it reads the history built for its API. A requested model whose API its chooser picked
+	 * (`#requestedApiChosen`) keeps it: a row on another API leaves that model as it is.
+	 */
+	#refreshRequestedModel(refreshed: Model): void {
+		const requested = this.#requestedModel;
+		const apiChanges = requested !== undefined && requested.api !== refreshed.api;
+		if (apiChanges && this.#requestedApiChosen) return;
+		this.#requestedModel = refreshed;
+		if (apiChanges) this.#requestedRoutePending = true;
+	}
+
+	/**
+	 * Writes `model` as the requested model a person, a host or startup chose (construction, a selection, a session
+	 * switch), and records whether its API is the chooser's own: one the catalog does not give for its selector, as a
+	 * host's model on another API or on a selector the catalog does not list yet ({@link #requestedApiChosen}). A
+	 * restore gives `apiChosen` the value the model carried when it was put aside: the catalog may agree with a chosen
+	 * API meanwhile and move again afterwards.
+	 */
+	#setRequestedModel(model: Model | undefined, apiChosen?: boolean): void {
+		this.#requestedModel = model;
+		if (apiChosen !== undefined) {
+			this.#requestedApiChosen = apiChosen;
+			return;
+		}
+		const row = model ? this.#modelRegistry.find(model.provider, model.id) : undefined;
+		this.#requestedApiChosen = model !== undefined && row?.api !== model.api;
+	}
+
+	/**
 	 * Rebuild the model catalog after an `extendedContext` toggle or a `compaction.modelThresholds` edit and refit the
-	 * serving route's metadata and the requested model's metadata separately, never changing either field's route or
-	 * writing the serving route into the requested model.
+	 * serving route's metadata and the requested model's metadata separately, never changing the serving route or
+	 * writing it into the requested model; a requested model's row on another API is the route change
+	 * {@link #refreshRequestedModel} makes.
 	 */
 	async #reapplyContextWindowPolicy(): Promise<void> {
 		// Refit the bound rows right away (fitContextWindow applies this session's settings to known tiers), so a
@@ -21504,8 +21654,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#isDisposed) return;
 			if (this.#requestedModel) {
 				const updatedRequested = this.#refitModelMetadata(this.#requestedModel);
-				if (updatedRequested.contextWindow !== this.#requestedModel.contextWindow) {
-					this.#requestedModel = updatedRequested;
+				if (
+					updatedRequested.contextWindow !== this.#requestedModel.contextWindow ||
+					updatedRequested.api !== this.#requestedModel.api
+				) {
+					this.#refreshRequestedModel(updatedRequested);
 				}
 			}
 			const currentModel = this.model;
@@ -21514,9 +21667,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Compare against the window bound before the refit so dependent state
 			// still reconciles once even though the refit already moved the row.
 			const baseline =
-				previousModel && formatModelStringWithRouting(previousModel) === formatModelStringWithRouting(currentModel)
-					? previousModel
-					: currentModel;
+				previousModel && isSameServingRoute(previousModel, currentModel) ? previousModel : currentModel;
 			if (updated.contextWindow !== baseline.contextWindow && this.agent.refitModel(updated)) {
 				await this.#reconcileModelDependentState(updated);
 			}
@@ -21526,9 +21677,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Makes the session's own state follow the agent's switch from `currentModel` to `model` (routes compare as
-	 * strings) and rebuilds the view that depends on the model before the next request. Returns whether the route
-	 * changed (`model_changed` went out).
+	 * Makes the session's own state follow the agent's switch from `currentModel` to `model` (routes compare by
+	 * {@link isSameServingRoute}) and rebuilds the view that depends on the model before the next request. Returns
+	 * whether the route changed (`model_changed` went out).
 	 */
 	async #followModelSwitch(currentModel: Model | undefined, model: Model): Promise<boolean> {
 		if (!this.sessionManager.isHistoryLoaded()) {
@@ -21545,8 +21696,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * later selection superseded the one that made the switch) leaves the context to that selection.
 	 */
 	#publishModelSwitch(currentModel: Model | undefined, model: Model, isCurrent?: () => boolean): boolean {
-		const isChanging =
-			!currentModel || formatModelStringWithRouting(currentModel) !== formatModelStringWithRouting(model);
+		const isChanging = !currentModel || !isSameServingRoute(currentModel, model);
 		if (currentModel) {
 			this.#closeProviderSessionsForModelSwitch(currentModel, model);
 			// A state the switch closed drops the fallback it kept, as the session's record does now.
@@ -22136,11 +22286,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = choice.route;
 		const assertChosenTurnReady = () => assertEphemeralTurnReady(requested);
 		assertChosenTurnReady();
-		// A caller that judged the serving route's prompt cache sends nothing to another route, which holds none of it.
-		const route = formatModelStringWithRouting(model);
-		if (args.servingRouteOnly && route !== formatModelStringWithRouting(serving)) {
+		// A caller that judged the serving route's prompt cache sends nothing to another route, which holds none of it:
+		// a row of the serving model on another API is one ({@link isSameServingRoute}).
+		if (args.servingRouteOnly && !isSameServingRoute(model, serving)) {
 			throw new Error(
-				`The side turn's route ${route} is not the serving route ${formatModelStringWithRouting(serving)}, whose prompt cache the caller judged, so nothing is sent.`,
+				`The side turn's route ${formatModelStringWithRouting(model)} (${model.api}) is not the serving route ${formatModelStringWithRouting(serving)} (${serving.api}), whose prompt cache the caller judged, so nothing is sent.`,
 			);
 		}
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
@@ -22715,6 +22865,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The serving route, the requested model and the routing inputs of this transcript go back together on a rollback.
 		const previousModel = this.model;
 		const previousRequestedModel = this.#requestedModel;
+		const previousRequestedApiChosen = this.#requestedApiChosen;
 		const previousRequestedRoutePending = this.#requestedRoutePending;
 		const previousCandidates = this.#recovery.modelCandidates;
 		const previousThinkingSnapshot = this.#models.captureThinkingSnapshot();
@@ -22955,7 +23106,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					// A reload of this transcript on the route that serves it writes the requested model only: the
 					// router's route stays (its provider state too) until the next run's hook chooses again.
-					this.#requestedModel = targetModel;
+					this.#setRequestedModel(targetModel);
 					this.#requestedRoutePending = false;
 					if (!currentModel) await this.#serveRequestedModel();
 				}
@@ -23162,13 +23313,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// previous route, not a new choice: a new one would run the switch's provider-state steps this rollback
 			// unwinds, and the next run's hook chooses anyway.
 			this.#requestedModel = previousRequestedModel;
+			this.#requestedApiChosen = previousRequestedApiChosen;
 			this.#requestedRoutePending = previousRequestedRoutePending;
 			this.#recovery.modelCandidates = previousCandidates;
 			let modelRolledBack = false;
 			if (previousModel) {
 				const rolledBackModel = this.model;
 				this.agent.setModel(previousModel);
-				modelRolledBack = !modelsAreEqual(rolledBackModel, previousModel);
+				// The switch it undoes was taken on an API alone too ({@link #publishModelSwitch}).
+				modelRolledBack = rolledBackModel === undefined || !isSameServingRoute(rolledBackModel, previousModel);
 			}
 			this.#models.restoreThinkingSnapshot(previousThinkingSnapshot);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
@@ -25270,8 +25423,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			formatModelStringWithRouting(this.#requestedModel) === formatModelStringWithRouting(requestedAtStartup)
 		) {
 			const refreshedRequested = this.#refitModelMetadata(this.#requestedModel);
-			if (refreshedRequested.contextWindow !== this.#requestedModel.contextWindow) {
-				this.#requestedModel = refreshedRequested;
+			if (
+				refreshedRequested.contextWindow !== this.#requestedModel.contextWindow ||
+				refreshedRequested.api !== this.#requestedModel.api
+			) {
+				this.#refreshRequestedModel(refreshedRequested);
 			}
 		}
 		const current = this.model;
@@ -25288,10 +25444,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Fold the registry's current description of the active selector into the
 	 * live model when it changed (context window, output cap, input, reasoning,
-	 * effort ladder). Same selector, so no provider-session reset; reconcile
+	 * effort ladder). Same route, so no provider-session reset; reconcile
 	 * model-dependent state before `model_changed` notifies the status line and
 	 * RPC subscribers. The requested model takes its own row's description too:
-	 * the next run's route hook installs it.
+	 * the next run's route hook installs it. A row on another API is another
+	 * route, which the agent refuses as a refit: the requested model takes it,
+	 * unless its API was its chooser's own, and the session switches routes
+	 * ({@link #refreshRequestedModel}).
 	 */
 	async #refreshActiveModelDescription(): Promise<void> {
 		const current = this.model;
@@ -25299,7 +25458,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const requested = this.#requestedModel;
 		if (requested) {
 			const refreshedRequested = this.#refitModelMetadata(requested);
-			if (describesDifferently(requested, refreshedRequested)) this.#requestedModel = refreshedRequested;
+			if (describesDifferently(requested, refreshedRequested)) this.#refreshRequestedModel(refreshedRequested);
 		}
 		const refreshed = this.#refitModelMetadata(current);
 		if (!describesDifferently(current, refreshed) || !this.agent.refitModel(refreshed)) return;

@@ -45,8 +45,10 @@ import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
+	isSameServingRoute,
 	resolveModelOverride,
 	resolveSpawnModelIdentity,
+	servingRouteKey,
 } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
@@ -121,6 +123,7 @@ import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./sess
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
+import { resolveKimiApiFormat } from "./settings-stream-fn";
 import {
 	type LastMessage,
 	lastMessageOf,
@@ -128,6 +131,7 @@ import {
 	sameMessageContent,
 	sessionMessagePersistenceKey,
 } from "./turn-persistence";
+import { isTurnOnRoute } from "./turn-route";
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 import {
@@ -698,6 +702,20 @@ export interface RouteHolds {
 	heldRoutes: string[];
 }
 
+/** A refusal's Anthropic fallback credit, queued by the walk for the route it chose. */
+interface ActiveFallbackCreditRedemption {
+	/** The route the credit redeems on: a request on another API of its model reads no handle. */
+	target: Model;
+	handle: AnthropicFallbackCreditHandle;
+	/**
+	 * What a request may redeem the credit on, read when the walk queued it (`canRedeem`): the refused model's
+	 * provider, the model ids the refused model's catalog policy permits (`fallbackCreditTargets`), and the endpoint
+	 * the queued target reaches. The redemption reads them again on the route a request goes out on
+	 * (`TurnRecovery.#creditRedeemableOn`), which a host resolver may have moved off them.
+	 */
+	eligible: { provider: string; ids: readonly string[]; baseUrl: string | undefined };
+}
+
 type PendingRetryError = {
 	entryId: string;
 	persistenceKey: string;
@@ -1008,7 +1026,8 @@ export class TurnRecovery {
 	/**
 	 * Fallback routes (`formatModelStringWithRouting`) whose key a walk of the
 	 * current saga resolved to nothing: {@link hasRateLimitFallback} skips them
-	 * while the saga lasts. Cleared when a saga starts.
+	 * while the saga lasts. Cleared when a saga starts. By name, without the API:
+	 * the key read takes no API (`ModelRegistry.getApiKey`).
 	 */
 	#retryWalkKeyless = new Set<string>();
 	#genericAbortStreak = 0;
@@ -1077,12 +1096,14 @@ export class TurnRecovery {
 	 */
 	#routedFallback: { role: string; served: boolean } | undefined;
 	/**
-	 * Routes the saga's walk held back (`#routeAfterFailure`): each route it walked away from (the requested
-	 * model only until the next walk, which may go back to it once its cooldown ends), and each route it held
-	 * for a signer retry or a refusal credit. Every run of the saga passes over them (`routeRequest`). Cleared
-	 * when the saga ends, with the refusal walk.
+	 * Routes the saga's walk held back (`#routeAfterFailure`), by {@link servingRouteKey} of the route a run serves on
+	 * (the agent's adopted model, `#adopted`; the same model on another API is another route), each with its route
+	 * string for {@link routeHolds}: each route it
+	 * walked away from (the requested model only until the next walk, which may go back to it once its cooldown ends),
+	 * and each route it held for a signer retry or a refusal credit. Every run of the saga passes over them
+	 * (`routeRequest`). Cleared when the saga ends, with the refusal walk.
 	 */
-	readonly #heldRoutes = new Set<string>();
+	readonly #heldRoutes = new Map<string, string>();
 	/** Why the session last left a route: the failure the record site recorded, for the move's notice and event. */
 	#lastFailureReason: string | undefined;
 	/**
@@ -1090,10 +1111,7 @@ export class TurnRecovery {
 	 * for the model asked for then: its usage limit is the old provider's, not one the new requested model shares.
 	 */
 	#requestedChangedAt: number | undefined;
-	#activeFallbackCreditRedemption?: {
-		targetSelector: string;
-		handle: AnthropicFallbackCreditHandle;
-	};
+	#activeFallbackCreditRedemption?: ActiveFallbackCreditRedemption;
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
 	#pendingRetryErrors: PendingRetryError[] = [];
 	/**
@@ -1332,11 +1350,24 @@ export class TurnRecovery {
 		this.#acceptTerminalEmptyStopForPrompt = accept;
 	}
 
-	/** Consumes any queued Anthropic fallback credit handle for the retry turn. */
+	/**
+	 * Consumes any queued Anthropic fallback credit handle for the retry turn: only for a request whose route the credit
+	 * redeems on. `targetModel` is the model the request goes out as: the caller hands this method the model the agent
+	 * already adopted for the run and dispatches that same object (`Agent.#chooseRunRoute` writes `run.model` through
+	 * `setModel`, `agent-loop.ts` reads it as `config.getModel()`, and `sdk.ts`'s `streamFn` passes it here and to the
+	 * transport). So the credit's eligibility is read on `targetModel` itself ({@link #creditRedeemableOn}: the
+	 * permitted API, provider, model id and endpoint), never on a second resolver pass, which may answer for another
+	 * route than the one the frozen request body and token would reach. The queued target is a catalog candidate the
+	 * resolver never adopted, so the route question keeps the resolver ({@link #servesOn}). A target the resolver moved
+	 * off the eligible route reads no handle, and the queued credit stays for a later eligible request.
+	 */
 	consumeActiveFallbackCreditRedemption(targetModel?: Model): AnthropicFallbackCreditHandle | undefined {
 		const active = this.#activeFallbackCreditRedemption;
 		if (!active) return undefined;
-		if (targetModel && `${targetModel.provider}/${targetModel.id}` !== active.targetSelector) {
+		if (
+			targetModel &&
+			(!this.#servesOn(active.target, targetModel) || !this.#creditRedeemableOn(targetModel, active))
+		) {
 			return undefined;
 		}
 		this.#activeFallbackCreditRedemption = undefined;
@@ -1768,6 +1799,25 @@ export class TurnRecovery {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
+	}
+
+	/**
+	 * Whether a request on `serving` may redeem the credit: the route the refused model's catalog policy permits, read
+	 * against the model the request goes out as. The Anthropic transport sends the frozen body and the token to
+	 * `serving`'s endpoint (`providers/anthropic.ts`), so this holds the redemption to the same API, provider and the
+	 * endpoint the walk queued it for, whatever route a host resolver adopted.
+	 *
+	 * The body names a model id of its own: `options.requestModelId ?? model.requestModelId ?? model.id`
+	 * (`providers/anthropic.ts`), and the option is the wire id of a collapsed effort-tier variant
+	 * (`resolveWireModelId` in `stream.ts`: `thinking.effortRouting[effort] ?? requestModelId ?? id`). The catalog id
+	 * alone would let an override send an id the policy never permitted, so every id this model could serialize — its
+	 * own, its wire override and each effort's routed id — must be a permitted target.
+	 */
+	#creditRedeemableOn(serving: Model, credit: ActiveFallbackCreditRedemption): boolean {
+		if (serving.api !== "anthropic-messages" || serving.provider !== credit.eligible.provider) return false;
+		if (serving.baseUrl !== credit.eligible.baseUrl) return false;
+		const wireIds = [serving.id, serving.requestModelId, ...Object.values(serving.thinking?.effortRouting ?? {})];
+		return wireIds.every(id => id === undefined || credit.eligible.ids.includes(id));
 	}
 
 	/**
@@ -2322,9 +2372,15 @@ export class TurnRecovery {
 		for (const key of productIdentityKeys(model)) this.#refusedIdentities.add(key);
 	}
 
-	/** The turn's walk holds every route choice reads (`routeRequest`): the refused models and the held routes, sorted. */
+	/**
+	 * The turn's walk holds every route choice reads (`routeRequest`): the refused models and the held routes, sorted. A
+	 * held route is reported by its route string (`formatModelStringWithRouting`), once for all its APIs.
+	 */
 	routeHolds(): RouteHolds {
-		return { refusedModels: [...this.#refusedModels].sort(), heldRoutes: [...this.#heldRoutes].sort() };
+		return {
+			refusedModels: [...this.#refusedModels].sort(),
+			heldRoutes: [...new Set(this.#heldRoutes.values())].sort(),
+		};
 	}
 
 	/**
@@ -3752,7 +3808,8 @@ export class TurnRecovery {
 	 * held to its own chain); then the models of `requested`'s fallback chain that resolve and have
 	 * configured auth, each with the spelling that named it and the effort that spelling names, and after
 	 * them the models of each named model's own chain, so a chain is reachable from the end of another.
-	 * A route appears once (routes compare as strings, `@upstream` included). With model fallback off (or
+	 * A route appears once ({@link servingRouteKey}: the route string with its API, `@upstream` included, so the same
+	 * model on another API is another candidate). With model fallback off (or
 	 * disabled for the session), `requested` and its Standard model alone. While the session serves on a
 	 * fallback of `requested`, its requested model, that candidate is a return (`returning`): a walk-only
 	 * cooldown holds it.
@@ -3760,6 +3817,7 @@ export class TurnRecovery {
 	routeCandidates(requested: Model): RouteCandidate[] {
 		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.thinkingLevel());
 		const first: RouteCandidate = { model: requested, spelling: requestedSelector, requested: true };
+		this.#markServingRoute(first);
 		const sessionRequested = this.#host.requestedModel();
 		if (
 			this.#fallbackRouted &&
@@ -3769,11 +3827,12 @@ export class TurnRecovery {
 			first.returning = true;
 		}
 		const candidates: RouteCandidate[] = [first];
-		const routes = new Set([formatModelStringWithRouting(requested)]);
+		const routes = new Set([servingRouteKey(requested)]);
 		const add = (candidate: RouteCandidate): boolean => {
-			const route = formatModelStringWithRouting(candidate.model);
+			const route = servingRouteKey(candidate.model);
 			if (routes.has(route)) return false;
 			routes.add(route);
+			this.#markServingRoute(candidate);
 			candidates.push(candidate);
 			return true;
 		};
@@ -3836,6 +3895,45 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * `model` as a run of it serves: through the agent's model resolver (`Agent.resolveModel`), which may put it on
+	 * another route. The router's candidates and the requested model are catalog models; the serving model, the key a
+	 * turn is stamped with and a held route are the adopted ones. A host whose agent has no resolver serves `model` as
+	 * it is.
+	 */
+	#adopted(model: Model): Model {
+		return this.#host.agent?.resolveModel?.(model) ?? model;
+	}
+
+	/**
+	 * Records on `candidate` the route a run of it would send to ({@link RouteCandidate.serving}), when a resolver
+	 * moves it off its catalog row ({@link #adopted}): a choice reads a route-scoped cooldown against the route the
+	 * request would leave from (`ModelRouter.cooldownOf`), not the row that named the candidate.
+	 */
+	#markServingRoute(candidate: RouteCandidate): void {
+		const adopted = this.#adopted(candidate.model);
+		if (!isSameServingRoute(adopted, candidate.model)) candidate.serving = adopted;
+	}
+
+	/**
+	 * Whether a run of `model` would send its requests to `route`: the model the agent adopts for it
+	 * ({@link #adopted}) and `route` are one serving route ({@link isSameServingRoute}: the API too). Every question
+	 * about where a request goes reads this, not the catalog row: a resolver that moves `model` elsewhere makes its
+	 * row's own route another route.
+	 */
+	#dispatchesOn(model: Model, route: Model): boolean {
+		return isSameServingRoute(this.#adopted(model), route);
+	}
+
+	/**
+	 * Whether `route` is a route `model` is served on: its own, or the one the agent adopts for it
+	 * ({@link #dispatchesOn}). Only a reader of a stored catalog candidate asks this, where a request on the row's own
+	 * route is the candidate as much as one on the route the resolver gives it.
+	 */
+	#servesOn(model: Model, route: Model): boolean {
+		return isSameServingRoute(model, route) || this.#dispatchesOn(model, route);
+	}
+
+	/**
 	 * What the router is asked for a run whose requested model is `requested`: its candidates
 	 * ({@link routeCandidates}), the session's effort cap, and the turn's own tests of a candidate. A
 	 * candidate the turn passes over (`excludes`): a model that made a classifier refusal in the turn
@@ -3862,31 +3960,35 @@ export class TurnRecovery {
 		const turnExcludes = (model: Model): boolean =>
 			this.#refusedInTurn(model) ||
 			this.#walkExcludedProvider === model.provider ||
-			this.#heldRoutes.has(formatModelStringWithRouting(model)) ||
+			this.#heldRoutes.has(servingRouteKey(this.#adopted(model))) ||
 			// OpenAI refused this request with `cyber_policy`: its OpenAI and unknown-family routes are skipped.
 			refusal.skips(model);
+		// Measured on the route the next run would send to, the agent's adopted model ({@link #adopted}), and keyed by
+		// it: two candidates of one selector on different APIs can have different windows.
 		const fitting = new Map<string, boolean>();
 		const fits = (model: Model): boolean => {
-			const route = formatModelStringWithRouting(model);
+			const serving = this.#adopted(model);
+			const route = servingRouteKey(serving);
 			let fit = fitting.get(route);
 			if (fit === undefined) {
 				// Measured as the next run sends it: without the failed reply the record site drops (`failed`).
-				fit = this.#host.contextFitsModel(model, failed);
+				fit = this.#host.contextFitsModel(serving, failed);
 				fitting.set(route, fit);
 			}
 			return fit;
 		};
 		let anotherFits: boolean | undefined;
+		const kimiApiFormat = resolveKimiApiFormat(this.#host.settings);
 		const unfit = (model: Model): boolean => {
 			if (fits(model)) return false;
 			const router = this.#host.modelRouter();
 			anotherFits ??= candidates.some(
 				candidate =>
 					!turnExcludes(candidate.model) &&
-					// The route the failure came from serves no retry the record site walks away from.
-					(failed === undefined ||
-						candidate.model.provider !== failed.provider ||
-						candidate.model.id !== failed.model) &&
+					// The route the failure came from serves no retry the record site walks away from. A turn records its
+					// wire API, so its route is read from the key the host stamped on it (`isTurnOnRoute`), against the
+					// route the candidate would send to (the agent's adopted model).
+					(failed === undefined || !isTurnOnRoute(failed, this.#adopted(candidate.model), kimiApiFormat)) &&
 					router.cooldownOf(candidate) === undefined &&
 					fits(candidate.model),
 			);
@@ -4017,10 +4119,11 @@ export class TurnRecovery {
 
 	/**
 	 * Follows a route the run's hook installed in place of the one before (`from`): while the session
-	 * serves on a route other than its requested model, its turns are fallback-routed; the move is noted
+	 * serves on a route other than its requested model (as it is or as the agent adopts it, the API included:
+	 * `#servesOn`), its turns are fallback-routed; the move is noted
 	 * for `retry.fallbackNotice` and announced as `retry_fallback_applied`, with the failure the record site
 	 * recorded as its reason, else why the router passed over the routes before `to` (`passedOver`). A run
-	 * back on the requested model ends the fallback. A refusal credit the walk queued for `to` stays only
+	 * back on the requested model's route ends the fallback. A refusal credit the walk queued for `to` stays only
 	 * while the run sends the request surface (system prompt, tools) it was refused with (`surfaceKept`,
 	 * read after the event's listeners ran: one may rebuild the prompt).
 	 */
@@ -4036,8 +4139,14 @@ export class TurnRecovery {
 		try {
 			await this.#announceRouteInstalled(from, to, requested, passedOver);
 		} finally {
+			// `to` is the route the run installed, the model it dispatches from here: a credit its route no longer
+			// serves, or that its catalog policy does not permit on it ({@link #creditRedeemableOn}), is forgotten
+			// rather than left queued for a request that could not redeem it.
 			const credit = this.#activeFallbackCreditRedemption;
-			if (credit && (credit.targetSelector !== `${to.provider}/${to.id}` || !surfaceKept())) {
+			if (
+				credit &&
+				(!this.#servesOn(credit.target, to) || !this.#creditRedeemableOn(to, credit) || !surfaceKept())
+			) {
 				this.#activeFallbackCreditRedemption = undefined;
 			}
 		}
@@ -4051,7 +4160,7 @@ export class TurnRecovery {
 	): Promise<void> {
 		const fromSelector = formatRetryFallbackSelector(from, this.#host.thinkingLevel());
 		const toRoute = formatModelStringWithRouting(to);
-		if (!requested || toRoute === formatModelStringWithRouting(requested)) {
+		if (!requested || this.#dispatchesOn(requested, to)) {
 			// A return is a move only from a fallback this transcript served on (a new session starts fresh).
 			const returning = this.#fallbackRouted;
 			this.#fallbackRoutedFor = undefined;
@@ -4076,13 +4185,13 @@ export class TurnRecovery {
 	/**
 	 * Follows the route a run's hook kept (`route`, the agent's model already): one that a choice between runs, a
 	 * resume or startup installed without a hook. The run's attribution then matches its route, as an installed
-	 * route's does ({@link onRouteInstalled}): a route other than the requested model is a fallback of it, the move
-	 * announced from the requested model as `retry_fallback_applied`, and a route that is the requested model ends
-	 * any fallback.
+	 * route's does ({@link onRouteInstalled}): a route a run of the requested model does not serve on (`#servesOn`) is a
+	 * fallback of it, the move announced from the requested model as `retry_fallback_applied`, and the requested model's
+	 * route ends any fallback.
 	 */
 	async onRouteKept(route: Model, requested: Model | undefined, passedOver?: string): Promise<void> {
 		this.#runFallback = undefined;
-		if (requested && formatModelStringWithRouting(route) !== formatModelStringWithRouting(requested)) {
+		if (requested && !this.#dispatchesOn(requested, route)) {
 			if (!this.#fallbackRouted) await this.#announceRouteInstalled(requested, route, requested, passedOver);
 			return;
 		}
@@ -4253,7 +4362,7 @@ export class TurnRecovery {
 	 * the rate limit walks the chain at once (`retry.rateLimitWalksChain`, and a
 	 * context within `retry.rateLimitFallbackMaxContextTokens`: otherwise the turn
 	 * holds the model, see `rateLimitHoldsModel`), and the router would now move a
-	 * run of the requested model off `model` to a
+	 * run of the requested model off `model`'s route (the same model on another API is another route, `#servesOn`) to a
 	 * route whose key a walk of this saga did not find missing: the walk's
 	 * synchronous checks ({@link routeRequest}, `ModelRouter.chooseNow`). The
 	 * session then asks the provider not to resend a 429 itself, so the refusal
@@ -4266,18 +4375,15 @@ export class TurnRecovery {
 		// A rate limit the turn holds the model on keeps the provider's own resends as its retries.
 		if (!retrySettings.rateLimitWalksChain) return false;
 		if ((this.#host.getContextUsage()?.tokens ?? 0) > retrySettings.rateLimitFallbackMaxContextTokens) return false;
-		const route = formatModelStringWithRouting(model);
 		const request = this.routeRequest(this.#host.requestedModel() ?? model);
 		const answer = this.#host.modelRouter().chooseNow({
 			...request,
-			excludes: candidate => {
-				const candidateRoute = formatModelStringWithRouting(candidate.model);
-				return (
-					candidateRoute === route ||
-					(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(candidateRoute)) ||
-					request.excludes?.(candidate) === true
-				);
-			},
+			// The route `model` serves on is no other route: the same model on another API is ({@link #servesOn}). A key
+			// a walk of this saga found missing is read by name: the key read takes no API.
+			excludes: candidate =>
+				this.#dispatchesOn(candidate.model, model) ||
+				(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(formatModelStringWithRouting(candidate.model))) ||
+				request.excludes?.(candidate) === true,
 		});
 		return answer.kind === "model";
 	}
@@ -4420,17 +4526,20 @@ export class TurnRecovery {
 	/**
 	 * Whether the next run can be served though `keyless`, the route prompt setup read a key for (the one
 	 * serving the session), has no usable credential: the router's answer for the run, its requested model
-	 * first, passing over `keyless` alone, finds a candidate with a key, or one that is cooling (the run then
-	 * waits for it, or ends with the retryable stop). A requested model that serves again after a fallback
-	 * served it counts. Prompt setup reports the missing key only when no candidate can serve.
+	 * first, passing over the keyless serving route alone, finds a candidate with a key, or one that is cooling
+	 * (the run then waits for it, or ends with the retryable stop). A missing credential is a route's, not a
+	 * name's — the same model on another API has its own key — so only the serving route `keyless` names is passed
+	 * over, and a sibling row with a key still serves. A requested model that serves again after a fallback served
+	 * it counts. Prompt setup reports the missing key only when no candidate can serve.
 	 */
 	async hasRouteWithoutKeyOf(keyless: Model, signal: AbortSignal): Promise<boolean> {
 		const request = this.routeRequest(this.#host.requestedModel() ?? keyless);
-		const keylessRoute = formatModelStringWithRouting(keyless);
+		const keylessRoute = servingRouteKey(keyless);
 		const answer = await this.#host.modelRouter().choose({
 			...request,
 			excludes: candidate =>
-				formatModelStringWithRouting(candidate.model) === keylessRoute || request.excludes?.(candidate) === true,
+				servingRouteKey(candidate.serving ?? candidate.model) === keylessRoute ||
+				request.excludes?.(candidate) === true,
 			signal,
 		});
 		return answer.kind === "model" || answer.kind === "wait" || answer.kind === "blocked";
@@ -4559,8 +4668,12 @@ export class TurnRecovery {
 	 *   saved reset or a top-up, and the session's next request on that model is sami's same-model recovery
 	 *   from it, which the record does not hold; other sessions' walks pass the model over until the record ends;
 	 * - `cancelled`: an abort stopped the key reads.
-	 * The failed route is the serving model's `provider/id` with its `@upstream`; a classifier refusal
-	 * cools it too (`cause: "refusal"`, the fixed 5 minutes), and keeps the refused model out of the rest
+	 * The failed route is the serving model's `provider/id` with its `@upstream` and its API (`#servesOn`: a candidate
+	 * as it is or as the agent adopts it): the requested model on another API of the same model, which discovery moved
+	 * while the failed run went on, is another route the walk may go to. The failure cools the failed route's name,
+	 * which every API of the model shares, so a
+	 * switch to the model on another API records no cooldown. A classifier refusal cools the failed route too
+	 * (`cause: "refusal"`, the fixed 5 minutes), and keeps the refused model out of the rest
 	 * of the saga besides. The route the walk leaves is held back (`#heldRoutes`), so the run the walk
 	 * chose takes the turn: a fallback for the rest of the saga, so a turn whose fallbacks keep failing
 	 * ends; the requested model only until the next walk, which goes back to it once its cooldown ends
@@ -4578,26 +4691,37 @@ export class TurnRecovery {
 			/** Whether the policy will send to the failed route again ({@link TurnRecovery} `policySendsAgain`). */
 			retriesFailedRoute: boolean;
 			failure: RouteFailure;
+			/**
+			 * What the failure says holds for every row of the model, not for the failed route alone: a usage limit the
+			 * account spent, an account-policy denial, and a classifier refusal of this content. Such a failure cools
+			 * the model's name, so every row of it waits; a failure of the route alone cools the serving route it came
+			 * from (`ModelRouter.recordFailure`), as the advisor's walk records it
+			 * (`SessionAdvisors.#recoverAdvisorTurn`, `modelWideFailure`).
+			 */
+			modelWideFailure: boolean;
 			refusalWalk: boolean;
 			preserveFailedTurn: boolean;
 			/** The policy that walks: one that lost its attempt while the router answered writes nothing. */
 			attempt: number;
 		},
 	): Promise<RouteAfterFailure> {
-		const failedRoute = formatModelStringWithRouting(serving);
 		const requested = this.#host.requestedModel() ?? serving;
 		// The requested model the last walk left is held back only until this walk: the run that walk chose has
 		// taken the turn, and this one may go back to it.
-		this.#heldRoutes.delete(formatModelStringWithRouting(requested));
+		this.#heldRoutes.delete(servingRouteKey(this.#adopted(requested)));
 		const request = this.routeRequest(requested, options.preserveFailedTurn ? undefined : failed);
 		const candidates = [...request.candidates];
-		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
+		if (!candidates.some(candidate => !this.#dispatchesOn(candidate.model, serving))) {
 			if (options.retriesFailedRoute) return "same";
 			const { failure } = options;
 			if (!AIError.isCyberPolicyRefusal(failed)) {
-				this.#host
-					.modelRouter()
-					.recordFailure(serving, failure.cause === "usage" ? { ...failure, walkOnly: true } : failure);
+				// A usage limit of a model with no other route holds only walks; a failure the rows share holds every
+				// row (`modelWide`); an endpoint's own error holds the serving route alone (`recordFailure`).
+				this.#host.modelRouter().recordFailure(serving, {
+					...failure,
+					...(options.modelWideFailure ? { modelWide: true } : {}),
+					...(failure.cause === "usage" ? { walkOnly: true } : {}),
+				});
 			}
 			return "end";
 		}
@@ -4621,16 +4745,17 @@ export class TurnRecovery {
 			creditHandle !== undefined &&
 			creditTargets.length > 0 &&
 			Date.now() < creditHandle.expiresAt;
+		// The retry replays the signer's thinking only on the route that signed it: a turn records its wire API, so the
+		// route is read from the key the host stamped on it (`isTurnOnRoute`).
 		const signerRetryRemains =
 			options.sameModelRetry &&
 			latestAssistant !== undefined &&
-			serving.provider === latestAssistant.provider &&
-			serving.id === latestAssistant.model;
+			isTurnOnRoute(latestAssistant, serving, resolveKimiApiFormat(this.#host.settings));
 		const controller = new AbortController();
 		this.#retryAbortController?.abort();
 		this.#retryAbortController = controller;
 		const otherwiseExcluded = (candidate: RouteCandidate): boolean =>
-			formatModelStringWithRouting(candidate.model) === failedRoute || request.excludes?.(candidate) === true;
+			this.#dispatchesOn(candidate.model, serving) || request.excludes?.(candidate) === true;
 		let held: (model: Model) => boolean = () => false;
 		let answer: RouteAnswer<RouteCandidate>;
 		try {
@@ -4714,11 +4839,23 @@ export class TurnRecovery {
 						: options.retriesFailedRoute
 							? "same"
 							: "end";
-		// sami's same-model retry comes first: a route it retries next takes no cooldown, which the guard would hold it
-		// by. Every other walk cools the failed route, also one that found no route to go to, except after a
+		// sami's same-model retry comes first: a route it retries next takes no cooldown, which the guard would hold
+		// it by. Every other walk cools the failed route, also one that found no route to go to, except after a
 		// `cyber_policy` refusal: its own walk skips the OpenAI routes (`refusal-walk.ts`), and nothing outlives it.
+		// What the failure says decides the record's scope (`ModelRouter.recordFailure`): a model-wide failure
+		// (`modelWideFailure`: a usage limit, an account-policy denial, a classifier refusal) cools every row of the
+		// name; a failure of the route alone (a provider error, a timed rate limit) cools the serving route it came
+		// from, so the record never holds the route the walk just chose, which is another serving route, and the
+		// failed route is recorded whatever the walk went to.
 		if (outcome === "same") return outcome;
-		if (!AIError.isCyberPolicyRefusal(failed)) this.#host.modelRouter().recordFailure(serving, options.failure);
+		if (!AIError.isCyberPolicyRefusal(failed)) {
+			this.#host
+				.modelRouter()
+				.recordFailure(
+					serving,
+					options.modelWideFailure ? { ...options.failure, modelWide: true } : options.failure,
+				);
+		}
 		if (outcome === "end") {
 			// The walk ended the retry before any run: the task's kept error goes with why no route could take it.
 			const unresolved = this.#unresolvedFailure;
@@ -4730,14 +4867,24 @@ export class TurnRecovery {
 		this.#lastFailureReason = `Request failed: ${failed.errorMessage ?? "provider returned an error without details"}`;
 		// The saga does not go back to a fallback it walked away from, even once that route's cooldown ends: a turn
 		// whose fallbacks keep failing ends. The requested model is held until the next walk (above).
-		this.#heldRoutes.add(failedRoute);
+		this.#heldRoutes.set(servingRouteKey(serving), formatModelStringWithRouting(serving));
 		for (const candidate of candidates) {
-			if (held(candidate.model)) this.#heldRoutes.add(formatModelStringWithRouting(candidate.model));
+			if (held(candidate.model)) {
+				this.#heldRoutes.set(
+					servingRouteKey(this.#adopted(candidate.model)),
+					formatModelStringWithRouting(candidate.model),
+				);
+			}
 		}
 		if (answer.kind === "model" && creditHandle && canRedeem(answer.candidate.model)) {
 			this.#activeFallbackCreditRedemption = {
-				targetSelector: `${answer.candidate.model.provider}/${answer.candidate.model.id}`,
+				target: answer.candidate.model,
 				handle: creditHandle,
+				eligible: {
+					provider: failed.provider,
+					ids: creditTargets,
+					baseUrl: answer.candidate.model.baseUrl,
+				},
 			};
 		}
 		return outcome;
@@ -5491,6 +5638,9 @@ export class TurnRecovery {
 								retryAfterMs: usageCooldownMs ?? parsedRetryAfterMs,
 								errorMessage,
 							},
+					// What holds for every row of the model, so the walk records it whatever row it chose: the account's
+					// usage limit, an account-policy denial, and a classifier refusal of this content.
+					modelWideFailure: AIError.is(id, AIError.Flag.UsageLimit) || accountPolicyDenial || classifierRefusal,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
 					attempt: attemptId,

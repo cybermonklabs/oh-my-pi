@@ -19,6 +19,15 @@
  * longer hint set. A cooldown ends at its deadline and only then: no prompt, message,
  * daemon prompt, compaction, person's choice or other input ends one.
  *
+ * What a record holds follows what the failure says. A failure of the endpoint alone (`cause: "error"`: a
+ * provider error, a timed rate limit) cools the serving route it came from, the API included
+ * (`servingRouteKey`), because the same model on another API is another route with its own endpoint, which a
+ * resolver may serve the next request on. A failure the rows share — a usage limit or an account-policy denial
+ * of the account (`modelWide`), a credential failure, a content refusal of the model — cools the name, so every
+ * row of it waits. Every reader that decides where a request goes reads the record against the route the request
+ * would leave from: the send guard (`model-cooldown-guard.ts`) against the model it is handed, a choice against
+ * each candidate's own route ({@link ModelRouter.cooldownOf}).
+ *
  * One record is walk-only (`RouteFailure.walkOnly`): a usage limit of a model that has no other candidate.
  * Nothing walks from that failure, and the account is the credential store's to hold until its reset, a saved
  * reset or a top-up, so the record holds no request of the session that asks for that model and serves on it:
@@ -57,7 +66,7 @@ import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import { calculateRateLimitBackoffMs, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
-import { formatModelStringWithRouting } from "../config/model-resolver";
+import { formatModelStringWithRouting, servingRouteKey } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { cfgRetry } from "./settings";
 
@@ -79,6 +88,13 @@ export interface RouteFailure {
 	errorMessage?: string;
 	/** Only walks read the cooldown: see the module's doc comment. */
 	walkOnly?: true;
+	/**
+	 * The failure holds for every row of the model's name, not only the route it came from: a usage limit or an
+	 * account-policy denial the rows share an account for, a content refusal the model makes of the request. The
+	 * record then cools the name; without it an `error` cools the serving route alone
+	 * ({@link ModelRouter.recordFailure}).
+	 */
+	modelWide?: true;
 }
 
 /** A model a run may go to, the spelling (a chain entry) that named it, and the effort that spelling names. */
@@ -95,6 +111,13 @@ export interface RouteCandidate {
 	 * cooldown holds a return as it holds a walk.
 	 */
 	returning?: true;
+	/**
+	 * The route a run of this candidate would send to: the model the agent adopts for it (`Agent.resolveModel`),
+	 * which a resolver may put on another API than its catalog row names. A cooldown that holds one route of a
+	 * name holds this candidate only when it is the route the request would leave from, so a choice reads it here
+	 * ({@link ModelRouter.cooldownOf}). Absent when the row is the route.
+	 */
+	serving?: Model;
 }
 
 /** A running cooldown: its route, its end (epoch ms) and its cause. */
@@ -140,22 +163,29 @@ export interface RecordedCooldown {
 	cause?: string;
 	/** Only walks read it ({@link RouteFailure.walkOnly}). */
 	walkOnly?: true;
+	/**
+	 * The serving route the record holds, when it holds that one row of the name alone
+	 * ({@link SelectorCooldown.routeKey}): a session writes it to its transcript, so a resume records the same
+	 * cooldown rather than one that holds every API of the model.
+	 */
+	routeKey?: string;
 }
 
 /**
  * The candidate a `none` answer of the router serves (no candidate can serve and none is cooling): a model of
  * `requested` the router passed over for its key alone, else the first candidate it passed over for its key alone,
- * in the candidates' order; its own key resolution then fails the request, as any request without a key does.
- * Undefined when the router passed over every candidate for the effort cap or the host's own tests: none of those is
- * permission to send.
+ * in the candidates' order; its own key resolution then fails the request, as any request without a key does. A
+ * model of `requested` is its route with its API ({@link servingRouteKey}): the same model on another API is another
+ * candidate. Undefined when the router passed over every candidate for the effort cap or the host's own tests: none of
+ * those is permission to send.
  */
 export function keylessServing<T extends RouteCandidate>(
 	keyless: readonly T[] | undefined,
 	requested: readonly Model[],
 ): T | undefined {
 	if (!keyless?.length) return undefined;
-	const routes = new Set(requested.map(model => formatModelStringWithRouting(model)));
-	return keyless.find(candidate => routes.has(formatModelStringWithRouting(candidate.model))) ?? keyless[0];
+	const routes = new Set(requested.map(model => servingRouteKey(model)));
+	return keyless.find(candidate => routes.has(servingRouteKey(candidate.model))) ?? keyless[0];
 }
 
 /** The text a run that cannot wait for `cooling` ends with: it names that cooldown and its end. */
@@ -231,11 +261,31 @@ export class ModelRouter {
 	 * holds the route, the one the registry keeps (`ModelRegistry.suppressSelector`), an earlier record's when
 	 * that one stands (another session's, another thread's, a provider's longer hint): the transcript of the
 	 * session that records keeps the route cooling as long, resumed alone in a new process too.
+	 *
+	 * What the record holds follows what the failure says, not the name it failed under: a failure of the route
+	 * alone (a provider error, a timed rate limit) cools that serving route (`servingRouteKey`: the API too), so
+	 * the same model on another API, which is another route with its own endpoint, serves on; a `modelWide`
+	 * failure (a usage limit, an account-policy denial, a content refusal) cools every row of the name, which
+	 * shares the account and the judgement. A spelling names no API, so a failure recorded under one is
+	 * model-wide.
 	 */
 	recordFailure(route: Model | string, failure: RouteFailure): number {
 		const key = typeof route === "string" ? route : formatModelStringWithRouting(route);
 		const untilMs = failure.untilMs ?? Date.now() + this.#cooldownMs(failure);
-		const kept = this.#registry.suppressSelector(key, untilMs, this.#describeCause(failure), failure.walkOnly);
+		// A cause other than `error` holds for every row of the name whatever the caller says: a usage limit and a
+		// credential failure are the account's, a refusal is the model's judgement of the request, and an extension
+		// records a model, not an endpoint. A spelling (a string `route`) names no API either.
+		const routeKey =
+			typeof route === "string" || failure.modelWide === true || failure.cause !== "error"
+				? undefined
+				: servingRouteKey(route);
+		const kept = this.#registry.suppressSelector(
+			key,
+			untilMs,
+			this.#describeCause(failure),
+			failure.walkOnly,
+			routeKey,
+		);
 		this.#onRecord?.({ route: key, ...kept });
 		return kept.untilMs;
 	}
@@ -254,14 +304,24 @@ export class ModelRouter {
 
 	/**
 	 * The running cooldown of `model` (and of `spelling`, a chain entry that names it) that holds every request to
-	 * it: the later of the registry's deadline for either key. With `walk`, a walk-only record of either key
-	 * counts too: what a choice reads for a candidate it walks to ({@link cooldownOf}). Undefined while none runs.
+	 * it: the later of the registry's deadline for any of its keys. With `walk`, a walk-only record of a key
+	 * counts too: what a choice reads for a candidate it walks to ({@link cooldownOf}). A record of a transient
+	 * failure holds only the serving route it came from, so each key is read against the route a request would
+	 * leave from — `serving` when a resolver moves the model off its own row, else the model's own route
+	 * (`servingRouteKey`: the API too) — and holds no request of the same name on another API. `serving`'s own
+	 * selector is read too: a resolver may adopt the candidate as another model, whose record the send guard
+	 * reads before the request leaves, so a choice that skipped it would select a route that cannot send.
+	 * Undefined while none runs.
 	 */
-	cooldown(model: Model, spelling?: string, walk = false): CoolingRoute | undefined {
+	cooldown(model: Model, spelling?: string, walk = false, serving?: Model): CoolingRoute | undefined {
 		const route = formatModelStringWithRouting(model);
+		const servingKey = servingRouteKey(serving ?? model);
+		const keys = new Set([route]);
+		if (spelling !== undefined) keys.add(spelling);
+		if (serving !== undefined) keys.add(formatModelStringWithRouting(serving));
 		let cooling: CoolingRoute | undefined;
-		for (const key of spelling !== undefined && spelling !== route ? [route, spelling] : [route]) {
-			const suppression = this.#registry.selectorSuppression(key);
+		for (const key of keys) {
+			const suppression = this.#registry.selectorSuppression(key, servingKey);
 			if (!suppression || (suppression.walkOnly && !walk)) continue;
 			if (!cooling || suppression.untilMs > cooling.untilMs) {
 				cooling = { route, untilMs: suppression.untilMs, cause: suppression.cause };
@@ -272,12 +332,13 @@ export class ModelRouter {
 
 	/**
 	 * The running cooldown that passes `candidate` over in a choice: {@link cooldown} of its model and spelling,
-	 * a walk-only record included unless the candidate is the asker's requested model and the asker does not
-	 * serve on a fallback of it (`requested` without `returning`).
+	 * read against the route a run of it would send to ({@link RouteCandidate.serving}), a walk-only record
+	 * included unless the candidate is the asker's requested model and the asker does not serve on a fallback of
+	 * it (`requested` without `returning`).
 	 */
 	cooldownOf(candidate: RouteCandidate): CoolingRoute | undefined {
 		const own = candidate.requested === true && candidate.returning !== true;
-		return this.cooldown(candidate.model, candidate.spelling, !own);
+		return this.cooldown(candidate.model, candidate.spelling, !own, candidate.serving);
 	}
 
 	/** When the cooldown of `model` that holds every request to it ends (epoch ms), or undefined while none runs. */
@@ -345,9 +406,13 @@ export class ModelRouter {
 				return { kind: "model", candidate, apiKey: undefined, passedOver };
 			}
 			// A key read that rejects or throws (a pooled key lookup refused) passes the candidate over like no key.
+			// The credential belongs to the route the request leaves from, not to the catalog name that reached it:
+			// a resolver may serve this candidate on another API, under another endpoint or another model's name,
+			// whose own key is the one the send will use ({@link RouteCandidate.serving}).
+			const serving = candidate.serving ?? candidate.model;
 			const apiKey = await abortable(
 				(async () =>
-					probeModelApiKey(this.#registry, candidate.model, request.keySessionId ?? this.#sessionId(), {
+					probeModelApiKey(this.#registry, serving, request.keySessionId ?? this.#sessionId(), {
 						signal,
 					}))(),
 				signal,
@@ -356,7 +421,7 @@ export class ModelRouter {
 			// A cooldown recorded while the key was read (a sibling's failure) passes the candidate over.
 			if (cooling(candidate)) return undefined;
 			if (!apiKey) {
-				passOver(`no credential for ${candidate.model.provider}`);
+				passOver(`no credential for ${serving.provider}`);
 				keyless.push(candidate);
 				return undefined;
 			}
