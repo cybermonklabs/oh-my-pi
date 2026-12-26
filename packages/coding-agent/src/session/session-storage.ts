@@ -1618,7 +1618,8 @@ export async function markUncopiedJournals(
 	try {
 		await storage.refresh?.(artifactsTreeScope(from, to));
 	} catch (err) {
-		logger.debug("Session journal tree not refreshed before marking", { from, error: toError(err).message });
+		logger.warn("Session journal tree not refreshed before marking", { from, to, error: toError(err).message });
+		return { unmarked: [to] };
 	}
 	listStoredJournals(storage, from, from, keys, unread);
 	// The key as the store gave it, with the source tree's prefix replaced by the destination's: a key-indexed
@@ -1628,7 +1629,12 @@ export async function markUncopiedJournals(
 		const target = `${to}${key.startsWith(from) ? key.slice(from.length) : path.sep + path.basename(key)}`;
 		const mark: UncopiedJournalMark = { type: "uncopied-journal", copyId, cause: "missing-journal", source: key };
 		try {
-			if (await storage.exists(target)) continue;
+			if (await storage.exists(target)) {
+				if (storage instanceof FileSessionStorage && !(await fs.promises.stat(target)).isFile()) {
+					unmarked.push(target);
+				}
+				continue;
+			}
 			// Reserving the identity first lets readers find it as soon as the empty journal appears.
 			const sidecar = `${target}.uncopied`;
 			const content = `${JSON.stringify(mark)}\n`;
@@ -1662,7 +1668,20 @@ async function createUncopiedMark(
 		await storage.writeTextAtomic(target, content, { expectedSize: null });
 		return "made";
 	} catch (err) {
-		if (err instanceof SessionWriteConflictError || isEexist(err)) return "taken";
+		if (err instanceof SessionWriteConflictError || isEexist(err)) {
+			if (storage instanceof FileSessionStorage) {
+				// A filesystem collision can be in a parent or at a non-file leaf.
+				try {
+					if ((await fs.promises.stat(target)).isFile()) return "taken";
+				} catch (error) {
+					if (!isMissingDirectory(error)) {
+						logger.debug("Uncopied journal collision not inspected", { target, error: toError(error).message });
+					}
+				}
+			} else if (err instanceof SessionWriteConflictError) {
+				return "taken";
+			}
+		}
 		logger.debug("Uncopied session journal not marked", { target, error: toError(err).message });
 		return "failed";
 	}
@@ -1713,8 +1732,7 @@ async function markUnreadDirectory(
 		try {
 			if (await holdsUncopiedMark(storage, target, mark)) return undefined;
 		} catch (err) {
-			logger.debug("Uncopied mark candidate not read", { target, error: toError(err).message });
-			return target;
+			logger.warn("Uncopied mark candidate not read", { target, error: toError(err).message });
 		}
 	}
 	// Every name this directory's mark could take is held by a journal of its own. Say so: a loss nothing marks is

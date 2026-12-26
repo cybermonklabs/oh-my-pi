@@ -19,7 +19,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, TempDir, toError } from "@oh-my-pi/pi-utils";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { transcriptByteChunks } from "./session-loader";
 import {
@@ -200,28 +200,20 @@ function* stagedTranscriptText(staged: string): Iterable<string> {
  * as {@link retryRacedRead} allows.
  */
 export async function copyTranscript(storage: SessionStorage, from: string, to: string): Promise<boolean> {
-	let head: string;
 	// A key-indexed store opens a writer only on a path it loaded: the destination is loaded by its key first.
 	await storage.load?.({ paths: [to] });
-	try {
-		// Each pass removes its partial copy when it fails, so a rerun after a race starts from nothing at `to`.
-		head = await retryRacedRead(() => copyTranscriptPass(storage, from, to));
-	} catch (err) {
-		if (isEnoent(err)) return false;
-		throw err;
-	}
+	const head = await retryRacedRead(() => copyTranscriptPass(storage, from, to));
+	if (head === undefined) return false;
 	const title = titleUpdateFromSlot(parseTitleSlotFromContent(head));
 	if (title) await storage.updateSessionTitle(to, title);
 	return true;
 }
 
 /**
- * One pass of {@link copyTranscript}: the head of `from` it copied; on any failure it removes the partial copy and
- * throws. The copy publishes `from`'s spend summary with its last append when the summary read before the copy and
- * the one read after its last byte are the same valid cost: `from` grows only by appends, so every state it passed
- * through in between holds that cost, and the bytes copied are one of them.
+ * Copy one pass and return the transcript's head, or `undefined` after a missing source is cleaned up. Publish
+ * the spend summary with the last append only when the reads before and after copying agree on a valid cost.
  */
-async function copyTranscriptPass(storage: SessionStorage, from: string, to: string): Promise<string> {
+async function copyTranscriptPass(storage: SessionStorage, from: string, to: string): Promise<string | undefined> {
 	const decoder = new TextDecoder();
 	const sourceSpend = async (): Promise<number | undefined> => (await storage.readSpend?.([from]))?.get(from);
 	const before = await sourceSpend();
@@ -233,7 +225,7 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 	// longer than a batch is not scanned again as each of its chunks arrives.
 	let cut = 0;
 	try {
-		for await (const chunk of transcriptByteChunks(from, storage)) {
+		for await (const chunk of copySourceChunks(from, storage)) {
 			writer ??= storage.openWriter(to, { flags: "w" });
 			copied += chunk.byteLength;
 			const text = decoder.decode(chunk, { stream: true });
@@ -258,9 +250,21 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 		return head;
 	} catch (err) {
 		if (writer) {
-			await writer.close().catch(() => {});
-			await storage.unlink(to).catch(() => {});
+			try {
+				await writer.close();
+			} catch (error) {
+				logger.warn("Failed to close partial transcript copy", { from, to, error: toError(error).message });
+			}
+			try {
+				await storage.unlink(to);
+			} catch (error) {
+				if (!isEnoent(error)) {
+					logger.warn("Failed to remove partial transcript copy", { from, to, error: toError(error).message });
+					throw err;
+				}
+			}
 		}
+		if (err instanceof MissingTranscriptSource) return undefined;
 		throw err;
 	}
 }
