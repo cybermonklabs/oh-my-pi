@@ -387,6 +387,14 @@ async function measureLinesAsync(lines: Iterable<string>): Promise<MeasuredLines
 }
 
 /**
+ * What {@link streamLines} throws at the end of a stream whose bytes are not the ones its measuring pass holds:
+ * the lines changed between the store's two reads of them, so the backend replaced nothing. Nothing of the write
+ * landed, and the lines as they stand now are what a caller writes next; a caller that keeps those lines for a
+ * later write (the session manager's held transcript) keeps them.
+ */
+export class SessionBodyLinesChangedError extends Error {}
+
+/**
  * The UTF-8 bytes of `lines` ({@link encodeLines}) for a backend's streamed
  * write, read from the lines again, letting the event loop run before each
  * chunk after the first, so a backend that takes them without waiting on I/O
@@ -406,7 +414,9 @@ async function* streamLines(lines: Iterable<string>, measured: MeasuredLines): A
 		yield chunk;
 	}
 	if (bytes !== measured.bytes || hasher.digest("hex") !== measured.hash) {
-		throw new Error(`The lines of a session rewrite changed after they were measured (${measured.bytes} bytes)`);
+		throw new SessionBodyLinesChangedError(
+			`The lines of a session rewrite changed after they were measured (${measured.bytes} bytes)`,
+		);
 	}
 }
 
