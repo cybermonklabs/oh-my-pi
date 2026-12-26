@@ -161,6 +161,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	hasSameUpstreamRouting,
+	type RequestedModelRouting,
 	type ResolvedModelRoleValue,
 	resolveCliModel,
 	resolveSessionModelSelector,
@@ -2335,6 +2336,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Creation-time permission for switchSession to keep the current model when a target's saved model is unrestorable. */
 	readonly #allowSessionModelFallback: boolean;
 	readonly #disableModelFallback: boolean;
+	readonly #disableServerSideFallback: boolean;
+	readonly #exclusiveRetryFallbackRole: string | undefined;
 	/** Creation-time: false when the extension UI context cannot reach a human (ACP without form elicitation). */
 	readonly #interactivePrompts: boolean;
 	/** Newest usage reports, cached by fetchUsageReports. */
@@ -4058,6 +4061,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
+		this.#disableServerSideFallback = config.disableServerSideFallback === true;
+		this.#exclusiveRetryFallbackRole = config.exclusiveRetryFallbackRole;
 		this.#interactivePrompts = config.interactivePrompts !== false;
 		this.#extensionRoots =
 			config.extensionRoots ??
@@ -4309,7 +4314,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
-			exclusiveRetryFallbackRole: config.exclusiveRetryFallbackRole,
+			exclusiveRetryFallbackRole: this.#exclusiveRetryFallbackRole,
 			modelCandidates: config.modelCandidates,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
@@ -5026,7 +5031,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevel: () => (this.agent.state.disableReasoning ? ThinkingLevel.Off : this.agent.state.thinkingLevel),
 			isDisposed: () => this.#isDisposed,
 			// A session held to its own chain never promotes to a model outside it.
-			modelFallbackDisabled: () => this.#disableModelFallback || config.exclusiveRetryFallbackRole !== undefined,
+			modelFallbackDisabled: () => this.#disableModelFallback || this.#exclusiveRetryFallbackRole !== undefined,
 			isStreaming: () => this.isStreaming,
 			isGeneratingHandoff: () => this.isGeneratingHandoff,
 			promptGeneration: () => this.#promptGeneration,
@@ -6074,6 +6079,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			patterns.push(...candidates.chain, ...candidates.tail);
 		}
 		return patterns;
+	}
+
+	/** The router's ordered candidates and the policy that bounds them. */
+	get requestedModelRouting(): RequestedModelRouting | undefined {
+		const requested = this.requestedModel ?? this.model;
+		if (!requested) return undefined;
+		const routes = this.#recovery.routeCandidates(requested);
+		return {
+			routes: (this.#disableModelFallback ? routes.slice(0, 1) : routes).map(({ model, spelling }) => {
+				const identity = formatModelStringWithRouting(model);
+				return { identity, selector: spelling ?? identity, provider: model.provider, modelId: model.id };
+			}),
+			exclusive: this.#exclusiveRetryFallbackRole !== undefined,
+			disableModelFallback: this.#disableModelFallback,
+			disableServerSideFallback: this.#disableServerSideFallback,
+		};
 	}
 
 	/**

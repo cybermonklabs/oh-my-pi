@@ -35,6 +35,7 @@ import type { ArtifactManagerApi } from "../session/artifacts";
 import type { ClientBridge } from "../session/client-bridge";
 import type { CostGateApi } from "../session/cost-gate";
 import type { CustomMessage } from "../session/messages";
+import type { RequestedModelRouting } from "../config/model-resolver";
 import type { UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
@@ -499,6 +500,8 @@ export interface ToolSession {
 	 * the candidates its list gave it. The child's own first run chooses its route among them.
 	 */
 	getRequestedModelPatterns?: () => string[] | undefined;
+	/** The parent's requested model routes in order, with their routing policy. */
+	getRequestedModelRouting?: () => RequestedModelRouting | undefined;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */

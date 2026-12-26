@@ -227,6 +227,7 @@ export interface EffectiveSubagentPolicy {
 	modelRole?: string;
 	/** No request, override or agent definition named the model: {@link modelOverride} is the parent session's. */
 	modelInherited?: true;
+	inheritedModelRouting?: ExecutorOptions["inheritedModelRouting"];
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
 	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
@@ -701,6 +702,7 @@ export async function resolveEffectiveSubagentPolicy(
 		preparedSession: preparedSeance?.session,
 		modelRole,
 		modelInherited,
+		inheritedModelRouting: modelInherited ? request.session.getRequestedModelRouting?.() : undefined,
 		serviceTierOverride,
 		compactionThresholdOverride,
 		oauthAccountPools,
@@ -932,6 +934,7 @@ function buildExecutorOptions(
 		modelOverride: policy.modelOverride,
 		modelRole: policy.modelRole,
 		modelInherited: policy.modelInherited,
+		inheritedModelRouting: policy.modelInherited ? policy.inheritedModelRouting : undefined,
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,

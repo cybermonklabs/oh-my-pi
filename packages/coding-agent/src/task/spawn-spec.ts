@@ -158,9 +158,13 @@ export interface SubagentSpawnSpec {
 	thinkingLevelCeiling?: Effort;
 	/** The model came from a per-call `model`. */
 	perCallModel: boolean;
+	/** The parent session suppressed model fallback and the child inherited its model. */
+	disableModelFallback?: true;
+	/** The parent's provider fallback policy. Absent when the spawn derives it from its own model contract. */
+	disableServerSideFallback?: boolean;
 	/**
-	 * The `subagent:<id>` role a model a selector named is held to (`task.namedModelFallback` off): the session's
-	 * own model walks that chain and no other, with server-side fallback and context promotion off. Absent otherwise.
+	 * When a spawn holds its model to a `subagent:<id>` role, it walks only that chain and skips context promotion.
+	 * `disableServerSideFallback` controls the provider's fallback separately.
 	 */
 	exclusiveRetryFallbackRole?: string;
 	/** Absent when the spawn armed no prewalk. */
@@ -251,9 +255,10 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	taskEffort: "R",
 	// The per-call approval closure: the spawn's at a warm revive, one over the live grants at a cold revive.
 	assertDispatchModel: "L",
-	disableModelFallback: "D",
-	// Derived from `perCallModel` and from `exclusiveRetryFallbackRole`.
-	disableServerSideFallback: "D",
+	// A per-call model derives the flag. A child that inherits it stores the flag.
+	disableModelFallback: "S",
+	// Inherited at spawn or derived from the per-call or named model contract.
+	disableServerSideFallback: "S",
 	exclusiveRetryFallbackRole: "S",
 	thinkingLevel: "S",
 	thinkingLevelCeiling: "S",
@@ -462,6 +467,8 @@ export interface SpawnSpecInputs {
 	/** The prewalk hand-off the spawn armed, its target as an identity. */
 	prewalk: SpawnSpecPrewalk | undefined;
 	perCallModel: boolean;
+	disableModelFallback?: true;
+	disableServerSideFallback?: boolean;
 	/** The role the spawn held its named model to; undefined where it held none. */
 	exclusiveRetryFallbackRole: string | undefined;
 	keepTodo: boolean;
@@ -525,6 +532,8 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): SubagentSpawnSpec {
 		thinkingLevel: options.thinkingLevel ?? null,
 		thinkingLevelCeiling: options.thinkingLevelCeiling,
 		perCallModel: spawn.perCallModel,
+		disableModelFallback: spawn.disableModelFallback,
+		disableServerSideFallback: spawn.disableServerSideFallback,
 		exclusiveRetryFallbackRole: spawn.exclusiveRetryFallbackRole,
 		prewalk: prewalk ? definedMembers({ ...prewalk }) : undefined,
 		settings: spawnSpecSettings(spawn.settings),
@@ -616,7 +625,13 @@ export interface SpawnSpecWakeOptions extends Omit<SpawnSpecWake, "agent"> {
 export interface SpawnSpecParts {
 	/** The record holds a spec of {@link SPAWN_SPEC_VERSION}; a spec of another version reads as none. */
 	stored: boolean;
-	model?: { model: string | null; perCallModel: boolean; exclusiveRetryFallbackRole?: string };
+	model?: {
+		model: string | null;
+		perCallModel: boolean;
+		disableModelFallback?: true;
+		disableServerSideFallback?: boolean;
+		exclusiveRetryFallbackRole?: string;
+	};
 	thinking?: { thinkingLevel: ConfiguredThinkingLevel | null; thinkingLevelCeiling?: Effort };
 	/** Absent where the spawn armed no prewalk, as where the part is malformed. */
 	prewalk?: SpawnSpecPrewalk;
@@ -838,6 +853,8 @@ export function readSpawnSpec(init: PersistedSessionInit): SpawnSpecParts {
 	const {
 		model,
 		perCallModel,
+		disableModelFallback,
+		disableServerSideFallback,
 		exclusiveRetryFallbackRole,
 		thinkingLevel,
 		thinkingLevelCeiling,
@@ -852,8 +869,16 @@ export function readSpawnSpec(init: PersistedSessionInit): SpawnSpecParts {
 		model:
 			(model === null || isString(model)) &&
 			isBoolean(perCallModel) &&
+			(disableModelFallback === undefined || disableModelFallback === true) &&
+			(disableServerSideFallback === undefined || isBoolean(disableServerSideFallback)) &&
 			(exclusiveRetryFallbackRole === undefined || isString(exclusiveRetryFallbackRole))
-				? definedMembers({ model, perCallModel, exclusiveRetryFallbackRole })
+				? definedMembers<NonNullable<SpawnSpecParts["model"]>>({
+						model,
+						perCallModel,
+						disableModelFallback,
+						disableServerSideFallback,
+						exclusiveRetryFallbackRole,
+					})
 				: undefined,
 		thinking:
 			(thinkingLevel === null || isThinkingLevel(thinkingLevel)) &&

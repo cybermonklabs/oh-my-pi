@@ -6329,6 +6329,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			// the primary fallback in resolveAgentModelPatterns, so the `good` worker's
 			// pi/task inheritance tracks the reopened session's model.
 			getRequestedModelPatterns: () => this.session.requestedModelPatterns,
+			getRequestedModelRouting: () => this.session.requestedModelRouting,
 		};
 	}
 

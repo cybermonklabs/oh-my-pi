@@ -10,16 +10,23 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type AgentSessionHandle, isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { RetryFallbackRole, ServingModel } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import { readSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
@@ -1104,6 +1111,710 @@ describe("subagent runtime fallback on a real provider error", () => {
 		expect(result.exitCode).toBe(0);
 		expect(result.resolvedModel).toBe(OTHER);
 		expect(result.resolvedModelIsFallback).toBe(true);
+	});
+
+	it.each(["parent", "inherited", "named", "empty", "hook", "moved", "deferred"] as const)(
+		"honors the routing role across a provider refusal (%s)",
+		async kind => {
+			const calls: string[] = [];
+			const primary = createMockModel({
+				provider: "anthropic",
+				id: "claude-opus-4",
+				handler: () => {
+					calls.push(NAMED);
+					if (kind === "empty") return { content: [] };
+					return {
+						throw: "rate_limit_error: HTTP 429 Too Many Requests",
+						responseStatus: 429,
+						responseHeaders: { "retry-after": "1" },
+					};
+				},
+			});
+			const second = createMockModel({
+				provider: "anthropic",
+				id: "claude-sonnet-4",
+				handler: () => {
+					calls.push(LISTED);
+					return {
+						throw: "rate_limit_error: HTTP 429 Too Many Requests",
+						responseStatus: 429,
+						responseHeaders: { "retry-after": "1" },
+					};
+				},
+			});
+			const third = createMockModel({
+				provider: "google",
+				id: "gemini-2.5-pro",
+				handler: () => {
+					calls.push(OTHER);
+					if (kind === "moved") return { throw: "rate_limit_error: HTTP 429 Too Many Requests" };
+					return { content: ["recovered on the parent's last route"] };
+				},
+			});
+			const cwd = path.join(root, "home", "work");
+			const exactFallback = createMockModel({
+				provider: "openai",
+				id: "gpt-4o",
+				handler: () => {
+					calls.push("openai/gpt-4o");
+					return { content: ["recovered on the exact model's route"] };
+				},
+			});
+			const { authStorage, modelRegistry } = namedWorkerRegistry(
+				[primary, second, third, exactFallback],
+				kind === "deferred" ? ["google", "openai"] : undefined,
+			);
+			const settings = namedWorkerSettings({
+				"task.namedModelFallback": false,
+				"retry.rateLimitWalksChain": true,
+				"retry.maxDelayMs": 100,
+				modelRoles: { default: NAMED, "parent-role": NAMED },
+				"retry.fallbackChains":
+					kind === "deferred"
+						? { default: [], "parent-role": [OTHER], [NAMED]: ["openai/gpt-4o"] }
+						: { default: [], "parent-role": [LISTED, OTHER] },
+			});
+			let parent: AgentSession | undefined;
+			try {
+				({ session: parent } = await sdkModule.createAgentSession({
+					cwd,
+					model: primary,
+					modelRole: "parent-role",
+					modelRegistry,
+					settings,
+					sessionManager: SessionManager.inMemory(cwd),
+					disableExtensionDiscovery: true,
+					enableMCP: false,
+					enableLsp: false,
+					enableIrc: false,
+					skipPythonPreflight: true,
+					toolNames: [],
+					cacheWarming: false,
+				}));
+				if (kind === "parent") {
+					await parent.prompt("work");
+					await parent.waitForIdle();
+					expect(calls).toEqual([NAMED, LISTED, OTHER]);
+					expect(parent.servingModel?.selector).toBe(OTHER);
+					return;
+				}
+				if (kind === "moved") await parent.setModel(third, "parent-role");
+				const agent: AgentDefinition = {
+					name: "role-worker",
+					description: "test",
+					systemPrompt: "test",
+					tools: ["read"],
+					source: "bundled",
+					model: kind === "named" ? [NAMED] : undefined,
+				};
+				vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+				const toolSession = parent.evalToolSession;
+				if (!toolSession) throw new Error("Expected the parent's SDK tool session");
+				const hookRoles: Array<string | undefined> = [];
+				if (kind === "hook") {
+					toolSession.emitBeforeSubagentSpawn = async event => {
+						hookRoles.push(event.modelRole);
+						return { model: LISTED };
+					};
+				}
+				const { result } = await runStructuredSubagent({
+					session: toolSession,
+					invocationKind: "task",
+					assignment: "work",
+					agent: agent.name,
+					identity: { id: `RoleChain-${kind}` },
+					structured: false,
+				});
+				const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+				if (kind === "empty") {
+					expect([...new Set(calls)]).toEqual([NAMED]);
+					expect(result.exitCode).toBe(1);
+					expect(summary).toContain("Subagent ended without a final message");
+					return;
+				}
+				if (kind === "named" || kind === "hook") {
+					expect([...new Set(calls)]).toEqual([kind === "hook" ? LISTED : NAMED]);
+					if (kind === "hook") expect(hookRoles).toEqual([undefined]);
+					expect(result.exitCode).toBe(1);
+					expect(summary).toContain("rate_limit_error");
+					expect(summary).not.toContain("Subagent ended without a final message");
+					return;
+				}
+				if (kind === "moved") {
+					expect([...new Set(calls)]).toEqual([OTHER]);
+					expect(result.exitCode).toBe(1);
+					return;
+				}
+				if (kind === "deferred") {
+					expect(calls).toEqual([OTHER]);
+					expect(result.exitCode).toBe(0);
+					expect(result.resolvedModel).toBe(OTHER);
+					return;
+				}
+				expect(calls).toEqual([NAMED, LISTED, OTHER]);
+				expect(result.exitCode).toBe(0);
+				expect(result.output).toBe("recovered on the parent's last route");
+				expect(result.resolvedModel).toBe(OTHER);
+				expect(result.resolvedModelIsFallback).toBe(true);
+				expect(summary).toContain(`<model served="${OTHER}" requested="${NAMED}" fallback="true" />`);
+			} finally {
+				await parent?.dispose();
+				authStorage.close();
+			}
+		},
+	);
+
+	it.each([
+		"empty exact chain",
+		"empty exact chain with effort",
+		"nonempty exact chain",
+		"nonempty exact chain with effort",
+		"fallback disabled",
+		"same route twice",
+		"qualified route",
+		"inferred role",
+	] as const)("follows the parent's effective routing for %s", async kind => {
+		const effortOverride = kind === "empty exact chain with effort" || kind === "nonempty exact chain with effort";
+		const emptyExact = kind === "empty exact chain" || kind === "empty exact chain with effort";
+		const exact = effortOverride || emptyExact || kind === "nonempty exact chain";
+		const calls: string[] = [];
+		const selected =
+			kind === "qualified route"
+				? "openrouter/anthropic/claude-opus-4"
+				: (exact && !effortOverride) || kind === "fallback disabled"
+					? "review-cheap/selected"
+					: NAMED;
+		const split = selected.indexOf("/");
+		const primary = createMockModel({
+			provider: selected.slice(0, split),
+			id: selected.slice(split + 1),
+			reasoning: true,
+			...(kind === "qualified route" ? { baseUrl: "https://openrouter.ai/api/v1" } : {}),
+			handler: () => {
+				calls.push(selected);
+				return {
+					throw: "rate_limit_error: HTTP 429 Too Many Requests",
+					responseStatus: 429,
+					responseHeaders: { "retry-after": "1" },
+				};
+			},
+		});
+		if (effortOverride) {
+			Object.assign(primary, { thinking: { mode: "budget", efforts: [ThinkingLevel.Low, ThinkingLevel.High] } });
+		}
+		const wanted = createMockModel({
+			provider: "google",
+			id: "gemini-2.5-pro",
+			handler: () => {
+				calls.push(OTHER);
+				return { content: ["completed on the expected route"] };
+			},
+		});
+		const unrelated = "review-premium/operator-default";
+		const premium = createMockModel({
+			provider: "review-premium",
+			id: "operator-default",
+			handler: () => {
+				calls.push(unrelated);
+				return { content: ["wrong route"] };
+			},
+		});
+		const earlier = workerModel(LISTED, kind === "nonempty exact chain with effort");
+		const models = [primary, wanted, premium, earlier];
+		const { authStorage, modelRegistry } = namedWorkerRegistry(models);
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => models);
+		const cwd = path.join(root, "home", "work");
+		const pinned = kind === "qualified route" ? `${selected}@anthropic` : selected;
+		const role = exact || kind === "inferred role" ? undefined : "parent-role";
+		const chains: Record<string, string[]> = {
+			default: exact ? [OTHER] : [],
+			"parent-role": kind === "qualified route" ? [LISTED, selected, OTHER] : [OTHER],
+		};
+		if (effortOverride) {
+			chains[`${selected}:low`] = emptyExact ? [] : [LISTED];
+			chains[`${selected}:high`] = [OTHER];
+		} else if (exact) chains[selected] = emptyExact ? [] : [OTHER];
+		if (kind === "inferred role" || effortOverride) chains[LISTED] = [];
+		const settings = namedWorkerSettings({
+			"task.namedModelFallback": false,
+			...(effortOverride ? { "task.maxEffort": "high" } : {}),
+			"retry.modelFallback": kind !== "fallback disabled",
+			"retry.rateLimitWalksChain": true,
+			"retry.maxDelayMs": 100,
+			modelRoles: {
+				default: kind === "inferred role" ? LISTED : unrelated,
+				"parent-role": kind === "qualified route" ? unrelated : pinned,
+			},
+			"retry.fallbackChains": chains,
+		});
+		let parent: AgentSession | undefined;
+		try {
+			({ session: parent } = await sdkModule.createAgentSession({
+				cwd,
+				model: primary,
+				modelRole: role,
+				thinkingLevel: effortOverride ? ThinkingLevel.Low : undefined,
+				modelRegistry,
+				settings,
+				sessionManager: SessionManager.inMemory(cwd),
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				enableIrc: false,
+				skipPythonPreflight: true,
+				toolNames: [],
+				cacheWarming: false,
+			}));
+			if (exact) {
+				await parent.prompt("work in the parent");
+				await parent.waitForIdle();
+				if (effortOverride) expect(primary.calls.at(-1)?.options?.reasoning).toBe(ThinkingLevel.Low);
+				if (kind === "nonempty exact chain with effort") {
+					expect(calls.splice(0)).not.toContain(OTHER);
+					expect(earlier.calls.length).toBeGreaterThan(0);
+					earlier.calls.length = 0;
+				} else {
+					expect(calls.splice(0)).toEqual(emptyExact ? [selected, selected, selected] : [selected, OTHER]);
+				}
+				// Compare fresh turns. The parent and child otherwise share the provider cooldown.
+				modelRegistry.clearSuppressedSelectors();
+			}
+			const toolSession = parent.evalToolSession;
+			if (!toolSession) throw new Error("Expected the parent's SDK tool session");
+			if (kind === "fallback disabled") models.shift();
+			if (kind === "same route twice") toolSession.getRequestedModelPatterns = () => [selected, `${selected}:high`];
+			if (kind === "qualified route") {
+				Object.assign(primary, { compat: { openRouterRouting: { only: ["anthropic"] } } });
+				toolSession.getRequestedModelPatterns = () => [pinned];
+			}
+			const agent: AgentDefinition = {
+				name: "review-worker",
+				description: "test",
+				systemPrompt: "test",
+				tools: ["read"],
+				source: "bundled",
+			};
+			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+			const { result } = await runStructuredSubagent({
+				session: toolSession,
+				invocationKind: "task",
+				assignment: "work",
+				agent: agent.name,
+				identity: { id: `Review-${kind.replaceAll(" ", "-")}` },
+				structured: false,
+				effort: effortOverride ? "hi" : undefined,
+			});
+			if (kind === "fallback disabled") {
+				expect(calls).toEqual([]);
+				expect(result.exitCode).toBe(1);
+				return;
+			}
+			if (effortOverride) expect(primary.calls.at(-1)?.options?.reasoning).toBe(ThinkingLevel.High);
+			if (kind === "nonempty exact chain with effort") {
+				expect(earlier.calls.length).toBeGreaterThan(0);
+				expect(calls).not.toContain(OTHER);
+				expect(result.exitCode).toBe(1);
+				return;
+			}
+			if (emptyExact) {
+				expect(calls).toEqual([selected, selected, selected]);
+				expect(result.exitCode).toBe(1);
+				expect(result.error).toContain("rate_limit_error");
+				return;
+			}
+			expect(earlier.calls).toHaveLength(0);
+			// The mock can serve the bare OpenRouter model, but cannot stream a routed clone.
+			// This case checks which fallback was used after passing the qualified route.
+			if (kind === "qualified route") expect(calls.at(-1)).toBe(OTHER);
+			else expect(calls).toEqual([selected, OTHER]);
+			expect(result.exitCode).toBe(0);
+			expect(result.output).toBe("completed on the expected route");
+		} finally {
+			await parent?.dispose();
+			authStorage.close();
+		}
+	});
+
+	it.each([
+		"fallback enabled",
+		"fallback disabled",
+		"primary missing on revival",
+		"credentials added after dispatch",
+	] as const)("keeps /tan on the parent's routes with %s", async policy => {
+		const disableModelFallback = policy === "fallback disabled";
+		const credentialsAdded = policy === "credentials added after dispatch";
+		const primaryMissing = policy === "primary missing on revival";
+		const outside = "openai/gpt-4o";
+		const calls: string[] = [];
+		const primary = createMockModel({
+			provider: "anthropic",
+			id: "claude-opus-4",
+			handler: () => {
+				calls.push(NAMED);
+				return { throw: "rate_limit_error: HTTP 429 Too Many Requests", responseStatus: 429 };
+			},
+		});
+		const gemini = createMockModel({
+			provider: "google",
+			id: "gemini-2.5-pro",
+			handler: () => {
+				calls.push(OTHER);
+				if (credentialsAdded) return { throw: "rate_limit_error: HTTP 429 Too Many Requests", responseStatus: 429 };
+				return { content: ["completed on Gemini"] };
+			},
+		});
+		const unexpected = createMockModel({
+			provider: "openai",
+			id: "gpt-4o",
+			handler: () => {
+				calls.push(outside);
+				return { content: ["wrong route"] };
+			},
+		});
+		const models = credentialsAdded ? [primary, gemini, unexpected] : [primary, gemini];
+		const { authStorage, modelRegistry } = namedWorkerRegistry(models, ["anthropic", "google"]);
+		// The catalog returns a new list when its models change.
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [...models]);
+		if (primaryMissing) {
+			vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
+				models.find(model => model.provider === provider && model.id === id),
+			);
+			vi.spyOn(modelRegistry, "refreshInBackground").mockImplementation(() => {});
+		}
+		const cwd = path.join(root, "home", "work");
+		const settings = namedWorkerSettings({
+			"async.enabled": true,
+			"task.enableLsp": false,
+			"retry.rateLimitWalksChain": true,
+			"retry.maxDelayMs": 100,
+			"retry.fallbackChains": { [NAMED]: credentialsAdded ? [OTHER, outside] : [OTHER] },
+		});
+		let parent: AgentSession | undefined;
+		let revived: AgentSessionHandle | undefined;
+		try {
+			({ session: parent } = await sdkModule.createAgentSession({
+				cwd,
+				model: primary,
+				modelRegistry,
+				settings,
+				disableModelFallback,
+				sessionManager: SessionManager.create(cwd, path.join(root, "sessions")),
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				enableIrc: false,
+				skipPythonPreflight: true,
+				toolNames: [],
+				cacheWarming: false,
+			}));
+			const expected = disableModelFallback ? [NAMED, NAMED, NAMED] : [NAMED, OTHER];
+			if (!credentialsAdded) {
+				await parent.prompt("work in the parent");
+				await parent.waitForIdle();
+				expect(calls.splice(0)).toEqual(expected);
+				modelRegistry.clearSuppressedSelectors();
+			}
+
+			const manager = parent.asyncJobManager;
+			if (!manager) throw new Error("Missing async job manager");
+			let runJob: (() => Promise<unknown>) | undefined;
+			let cloneId: string | undefined;
+			vi.spyOn(manager, "register").mockImplementation((_type, _label, run, options) => {
+				cloneId = options?.agentId;
+				runJob = () =>
+					run({
+						jobId: "tan-routing-test",
+						signal: new AbortController().signal,
+						reportProgress: async () => {},
+						markRunning: () => {},
+					});
+				return "tan-routing-test";
+			});
+			const controller = new TanCommandController({
+				session: parent,
+				sessionManager: parent.sessionManager,
+				settings,
+				showError: (message: string) => {
+					throw new Error(message);
+				},
+				showStatus: () => {},
+				rebuildChatFromMessages: () => {},
+			} as unknown as InteractiveModeContext);
+			expect(await controller.start("work in the clone")).toBe(true);
+			if (!runJob) throw new Error("Tan did not register its job");
+			if (credentialsAdded) authStorage.keys.setRuntime("openai", "test-key");
+			const output = await runJob();
+			const cloneCalls = calls.splice(0);
+			if (credentialsAdded) {
+				expect([...new Set(cloneCalls)]).toEqual([NAMED, OTHER]);
+				return;
+			}
+			if (disableModelFallback) expect(cloneCalls).toEqual(expected);
+			else {
+				expect(cloneCalls.at(-1)).toBe(OTHER);
+				expect(output).toBe("completed on Gemini");
+			}
+
+			modelRegistry.clearSuppressedSelectors();
+			if (primaryMissing) models.shift();
+			const ref = cloneId && AgentRegistry.global().get(cloneId);
+			if (!ref) throw new Error("Tan did not leave a parked clone");
+			const revive = await createPersistedSubagentReviverFactory({
+				session: parent,
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+			})(ref);
+			if (!revive) throw new Error("Tan did not leave a revivable session");
+			revived = await revive(ref);
+			if (!isLocalAgentSession(revived)) throw new Error("Expected the revived clone on the test thread");
+			if (primaryMissing) expect(revived.requestedModel?.id).toBe(gemini.id);
+			await revived.prompt("work after cold revival");
+			await revived.waitForIdle();
+			if (disableModelFallback) expect(calls).toEqual(expected);
+			else expect(calls.at(-1)).toBe(OTHER);
+		} finally {
+			await revived?.dispose();
+			await parent?.dispose();
+			authStorage.close();
+		}
+	});
+
+	it.each([
+		{ policy: "exclusive list", child: false },
+		{ policy: "exclusive list", child: true },
+		{ policy: "open list", child: false },
+		{ policy: "open list", child: true },
+		{ policy: "suppressed", child: false },
+		{ policy: "suppressed", child: true },
+		{ policy: "open model", child: false },
+		{ policy: "open model", child: true },
+		{ policy: "provider suppressed", child: false },
+		{ policy: "provider suppressed", child: true },
+		{ policy: "client suppressed", child: false },
+		{ policy: "client suppressed", child: true },
+	])("inherits the parent's routing policy ($policy, child $child)", async ({ policy, child }) => {
+		const exclusive = policy === "exclusive list";
+		const suppressed = policy === "suppressed" || policy === "client suppressed";
+		const providerFallbackDisabled = exclusive || policy === "suppressed" || policy === "provider suppressed";
+		const hasList = exclusive || policy === "open list";
+		const terminal = exclusive || suppressed;
+		const calls: string[] = [];
+		const providerFlags = new Set<boolean>();
+		const refused = (selector: string) => {
+			const [provider, id] = selector.split("/");
+			return createMockModel({
+				provider,
+				id,
+				handler: (_context, options) => {
+					providerFlags.add(options?.disableServerSideFallback === true);
+					calls.push(selector);
+					return {
+						throw: "rate_limit_error: HTTP 429 Too Many Requests",
+						responseStatus: 429,
+						responseHeaders: { "retry-after": "1" },
+					};
+				},
+			});
+		};
+		const available = createMockModel({
+			provider: "google",
+			id: "gemini-2.5-pro",
+			handler: (_context, options) => {
+				providerFlags.add(options?.disableServerSideFallback === true);
+				calls.push(OTHER);
+				return { content: ["recovered on Gemini"] };
+			},
+		});
+		const cwd = path.join(root, "home", "work");
+		const primary = refused(NAMED);
+		const { authStorage, modelRegistry } = namedWorkerRegistry([primary, refused(LISTED), available]);
+		const role = "subagent:parent-with-model-list";
+		let parent: AgentSession | undefined;
+		const expected = [NAMED, ...(hasList ? [LISTED] : []), ...(terminal ? [] : [OTHER])];
+		const persist = (suppressed || providerFallbackDisabled) && child;
+		const sessionManager = persist
+			? SessionManager.create(cwd, path.join(root, "sessions"))
+			: SessionManager.inMemory(cwd);
+		try {
+			({ session: parent } = await sdkModule.createAgentSession({
+				cwd,
+				modelRegistry,
+				model: primary,
+				modelRole: hasList ? role : undefined,
+				exclusiveRetryFallbackRole: exclusive ? role : undefined,
+				disableModelFallback: suppressed,
+				disableServerSideFallback: providerFallbackDisabled,
+				settings: namedWorkerSettings({
+					"task.namedModelFallback": false,
+					"retry.rateLimitWalksChain": true,
+					"retry.maxDelayMs": 100,
+					modelRoles: { default: NAMED, [role]: NAMED },
+					"retry.fallbackChains": hasList
+						? { default: [], [role]: [LISTED], [LISTED]: [OTHER] }
+						: { [NAMED]: [OTHER] },
+				}),
+				sessionManager,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				enableIrc: false,
+				skipPythonPreflight: true,
+				toolNames: [],
+				cacheWarming: false,
+			}));
+			if (!child) {
+				const prompted = await parent.prompt("work").catch((error: unknown) => error);
+				await parent.waitForIdle();
+				expect([...new Set(calls)]).toEqual(expected);
+				expect([...providerFlags]).toEqual([providerFallbackDisabled]);
+				if (terminal) expect(parent.servingModel?.selector).not.toBe(OTHER);
+				else {
+					expect(prompted).toBe(true);
+					expect(parent.servingModel?.selector).toBe(OTHER);
+				}
+				return;
+			}
+			if (persist) await sessionManager.ensureOnDisk();
+			const agent: AgentDefinition = {
+				name: "list-inheriting-worker",
+				description: "test",
+				systemPrompt: "test",
+				tools: ["read"],
+				source: "bundled",
+			};
+			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+			const session = parent.evalToolSession;
+			if (!session) throw new Error("Expected a real SDK tool session");
+			const { result } = await runStructuredSubagent({
+				session,
+				invocationKind: "task",
+				assignment: "work",
+				agent: agent.name,
+				identity: { id: `${policy.replaceAll(" ", "-")}-child` },
+				structured: false,
+			});
+			expect([...new Set(calls)]).toEqual(expected);
+			expect([...providerFlags]).toEqual([providerFallbackDisabled]);
+			expect(result.exitCode).toBe(terminal ? 1 : 0);
+			if (!terminal) {
+				expect(result.resolvedModel).toBe(OTHER);
+				expect(result.output).toBe("recovered on Gemini");
+			}
+			if (persist) {
+				const parentFile = sessionManager.getSessionFile();
+				if (!parentFile) throw new Error("Expected a persisted parent");
+				const childFile = path.join(parentFile.slice(0, -6), `${result.id}.jsonl`);
+				const init = (await SessionManager.peekSessionInit(childFile))?.init;
+				if (!init) throw new Error("Expected a saved child spawn spec");
+				const stored = readSpawnSpec(init).model;
+				expect(stored).toMatchObject({ model: NAMED, disableServerSideFallback: providerFallbackDisabled });
+				expect(stored?.disableModelFallback).toBe(suppressed ? true : undefined);
+			}
+		} finally {
+			await parent?.dispose();
+			authStorage.close();
+		}
+	});
+
+	describe("explicit model lists and role-based fallbacks", () => {
+		const specialists: readonly string[] = ["fresh-reader", "spec-reviewer", "plan-reviewer", "reviewer"];
+		const named = [
+			"anthropic/claude-opus-5-6",
+			"anthropic/claude-fable-5-2",
+			"anthropic/claude-sonnet-5-6",
+			"anthropic/claude-opus-5",
+		];
+		const crossProvider = "openai/gpt-6.1-sol-flex";
+		const aliasFallback = "google/gemini-2.5-pro";
+		const parentChain = [named[1], crossProvider];
+		const taskChain = [named[2], aliasFallback];
+		const workers = [...specialists, "task", "default-worker"];
+		const cases = workers.flatMap(name => [true, false].map(enabled => ({ name, enabled })));
+
+		it.each(cases)("routes $name with fallback enabled=$enabled", async ({ name, enabled }) => {
+			const calls: string[] = [];
+			const models = [...named, crossProvider, aliasFallback].map(selector => {
+				const [provider, id] = selector.split("/");
+				return createMockModel({
+					provider,
+					id,
+					handler: () => {
+						calls.push(selector);
+						if (selector === crossProvider || selector === aliasFallback) {
+							return { content: ["cross-provider reply"] };
+						}
+						return {
+							throw: "rate_limit_error: HTTP 429 Too Many Requests",
+							responseStatus: 429,
+							responseHeaders: { "retry-after": "1" },
+						};
+					},
+				});
+			});
+			const cwd = path.join(root, "home", "work");
+			const { authStorage, modelRegistry } = namedWorkerRegistry(models);
+			const held = specialists.includes(name);
+			let parent: AgentSession | undefined;
+			try {
+				({ session: parent } = await sdkModule.createAgentSession({
+					cwd,
+					model: models[0],
+					modelRole: "parent-role",
+					modelRegistry,
+					settings: namedWorkerSettings({
+						"task.namedModelFallback": false,
+						"task.perCallModel": "off",
+						"task.agentModelOverrides": Object.fromEntries(specialists.map(agent => [agent, named])),
+						"retry.modelFallback": enabled,
+						"retry.rateLimitWalksChain": true,
+						"retry.maxDelayMs": 100,
+						modelRoles: { default: named[0], "parent-role": named[0], task: named[0] },
+						"retry.fallbackChains": {
+							default: [],
+							"parent-role": parentChain,
+							task: taskChain,
+							[named[3]]: [crossProvider],
+						},
+					}),
+					sessionManager: SessionManager.inMemory(cwd),
+					disableExtensionDiscovery: true,
+					enableMCP: false,
+					enableLsp: false,
+					enableIrc: false,
+					skipPythonPreflight: true,
+					toolNames: [],
+					cacheWarming: false,
+				}));
+				const agent: AgentDefinition = {
+					name,
+					description: "test",
+					systemPrompt: "test",
+					tools: ["read"],
+					source: "bundled",
+					model: name === "task" ? ["@task"] : undefined,
+				};
+				vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+				const session = parent.evalToolSession;
+				if (!session) throw new Error("Expected a real SDK tool session");
+				const { result } = await runStructuredSubagent({
+					session,
+					invocationKind: "task",
+					assignment: "work",
+					agent: name,
+					identity: { id: `RoleList-${name}-${enabled}` },
+					structured: false,
+				});
+				const openRoutes = [named[0], ...(name === "task" ? taskChain : parentChain)];
+				expect([...new Set(calls)]).toEqual(enabled ? (held ? named : openRoutes) : [named[0]]);
+				expect(result.exitCode).toBe(enabled && !held ? 0 : 1);
+				if (enabled && !held) expect(result.output).toBe("cross-provider reply");
+			} finally {
+				await parent?.dispose();
+				authStorage.close();
+			}
+		});
 	});
 
 	it("keeps the parent session's own model-keyed chain while a named child runs held to its list", async () => {

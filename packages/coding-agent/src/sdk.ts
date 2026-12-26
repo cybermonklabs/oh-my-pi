@@ -3055,6 +3055,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getModelString: () => (hasExplicitModel && model ? formatModelString(model) : undefined),
 			getActiveModelString,
 			getRequestedModelPatterns,
+			getRequestedModelRouting: () => session?.requestedModelRouting,
 			getActiveModel: () => agent?.state.model ?? model,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
@@ -5750,6 +5751,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			disableModelFallback: options.disableModelFallback,
+			disableServerSideFallback: options.disableServerSideFallback,
 			exclusiveRetryFallbackRole: options.exclusiveRetryFallbackRole,
 			modelCandidates: listCandidates,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
@@ -6293,6 +6295,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							asyncJobManager: scopedAsyncJobManager,
 							settings,
 							getRequestedModelPatterns,
+							getRequestedModelRouting: () => session.requestedModelRouting,
 						};
 						// The teardown stops the workers' turns and their own jobs: a vibe turn the
 						// parent's teardown interrupts is not resumed (`docs/vibe-mode.md`).

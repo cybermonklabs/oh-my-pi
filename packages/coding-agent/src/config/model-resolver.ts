@@ -1447,6 +1447,24 @@ export function resolveAgentModelPatterns(options: AgentModelPatternResolutionOp
 	return resolveEffectiveAgentModelSelection(options).patterns;
 }
 
+/** A routed candidate's selector and identity, without the parent's live model object. */
+export interface RequestedModelRoute {
+	identity: string;
+	selector: string;
+	provider: string;
+	modelId: string;
+}
+
+/** The parent router's requested route, ordered alternatives and restriction on expanding them. */
+export interface RequestedModelRouting {
+	routes: readonly RequestedModelRoute[];
+	exclusive: boolean;
+	/** The session retries only its requested model, even within a named list. */
+	disableModelFallback: boolean;
+	/** The provider cannot substitute its own fallback model. */
+	disableServerSideFallback: boolean;
+}
+
 /** Default prewalk hand-off target when no explicit target is configured. */
 export const DEFAULT_PREWALK_TARGET = "@smol";
 

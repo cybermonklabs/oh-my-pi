@@ -114,6 +114,7 @@ export interface VibeParentSession {
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
 	getRequestedModelPatterns?: () => string[] | undefined;
+	getRequestedModelRouting?: ToolSession["getRequestedModelRouting"];
 	getModelString?: () => string | undefined;
 }
 
@@ -132,6 +133,7 @@ interface ResolvedVibeWorker {
 	modelRole?: string;
 	/** {@link modelOverride} is the parent session's model: no override or agent definition named one. */
 	modelInherited?: true;
+	inheritedModelRouting?: ExecutorOptions["inheritedModelRouting"];
 }
 
 interface VibeTurn {
@@ -144,7 +146,7 @@ interface VibeTurn {
 	toolCount: number;
 }
 
-interface VibeRecord {
+interface VibeRecord extends ResolvedVibeWorker {
 	id: string;
 	cli: VibeCli;
 	ownerId: string;
@@ -153,12 +155,6 @@ interface VibeRecord {
 	childSessionFile?: string;
 	/** Storage {@link childSessionFile} lives in: the parent session's (see {@link sessionTreeStorage}). */
 	childStorage: SessionStorage;
-	agent: AgentDefinition;
-	modelOverride?: string | string[];
-	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
-	modelRole?: string;
-	/** {@link modelOverride} is the parent session's model: no override or agent definition named one. */
-	modelInherited?: true;
 	state: VibeSessionState;
 	createdAt: number;
 	lastActivityAt: number;
@@ -394,7 +390,13 @@ export class VibeSessionRegistry {
 			activeModelPattern: session.getRequestedModelPatterns?.(),
 			fallbackModelPattern: session.getModelString?.(),
 		});
-		return { agent, modelOverride: patterns, modelRole: role, modelInherited: inherited };
+		return {
+			agent,
+			modelOverride: patterns,
+			modelRole: role,
+			modelInherited: inherited,
+			inheritedModelRouting: inherited ? session.getRequestedModelRouting?.() : undefined,
+		};
 	}
 
 	/**
@@ -845,7 +847,7 @@ export class VibeSessionRegistry {
 				existing.sessionFile === childSessionFile &&
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
-			const { agent, modelOverride, modelRole, modelInherited } = this.#resolveWorker(session, spawn.cli);
+			const worker = this.#resolveWorker(session, spawn.cli);
 			if (!existing) {
 				AgentRegistry.global().register({
 					id: spawn.id,
@@ -867,10 +869,7 @@ export class VibeSessionRegistry {
 				parentSessionFile: scope.parentSessionFile,
 				childSessionFile,
 				childStorage,
-				agent,
-				modelOverride,
-				modelRole,
-				modelInherited,
+				...worker,
 				state: "idle",
 				createdAt: spawn.createdAt,
 				lastActivityAt: candidate.lastActivityAt,
@@ -905,7 +904,7 @@ export class VibeSessionRegistry {
 			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
 		}
 		const manager = this.#manager(session);
-		const { agent, modelOverride, modelRole, modelInherited } = this.#resolveWorker(session, args.cli);
+		const worker = this.#resolveWorker(session, args.cli);
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				storage: sessionTreeStorage(session),
@@ -929,10 +928,7 @@ export class VibeSessionRegistry {
 			parentSessionFile,
 			childSessionFile,
 			childStorage: sessionTreeStorage(session),
-			agent,
-			modelOverride,
-			modelRole,
-			modelInherited,
+			...worker,
 			state: "starting",
 			createdAt,
 			lastActivityAt: createdAt,
@@ -953,7 +949,7 @@ export class VibeSessionRegistry {
 						...this.#eventBase(record),
 						action: "spawn",
 						cli: args.cli,
-						agent: agent.name,
+						agent: record.agent.name,
 						childSessionFile: childSessionName,
 						createdAt,
 					},
@@ -1408,6 +1404,7 @@ export class VibeSessionRegistry {
 			modelOverride: record.modelOverride,
 			modelRole: record.modelRole,
 			modelInherited: record.modelInherited,
+			inheritedModelRouting: record.inheritedModelRouting,
 			parentActiveModelPattern: session.getRequestedModelPatterns?.()?.[0],
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
