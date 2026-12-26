@@ -176,6 +176,11 @@ describe("Anthropic cache breakpoints on return", () => {
 			marks: [3, 25],
 		},
 		{
+			name: "restores a singleton first reported in the terminal frame after an empty opening report",
+			reports: { start: [], ...dropReports },
+			marks: [3, 25],
+		},
+		{
 			name: "does not seed a checkpoint after a conflicting empty terminal report",
 			reports: { start: [thinkingDrop], delta: [] },
 			reportCount: 0,
@@ -280,6 +285,184 @@ describe("Anthropic cache breakpoints on return", () => {
 		]);
 		expectBreakpoints(body, [...marks]);
 	});
+
+	const fourDrops = Array.from({ length: 4 }, (_, block) => ({
+		...thinkingDrop,
+		path: `messages.1.content.${block}`,
+	}));
+	const sevenDrops = [
+		...fourDrops,
+		...Array.from({ length: 3 }, (_, block) => ({ ...thinkingDrop, path: `messages.3.content.${block}` })),
+	];
+	it.each([
+		{ name: "restores after four drops in one message", reports: { delta: fourDrops }, restore: true },
+		{
+			name: "restores after seven drops across messages",
+			reports: { start: sevenDrops },
+			across: true,
+			restore: true,
+		},
+		{
+			name: "agrees on reordered complete drop reports",
+			reports: { start: fourDrops, delta: fourDrops.toReversed() },
+			restore: true,
+		},
+		{ name: "rejects a duplicate drop coordinate", reports: { delta: [...fourDrops, thinkingDrop] } },
+		{
+			name: "rejects two spellings of the same drop coordinate",
+			reports: { delta: [...fourDrops, { ...thinkingDrop, path: "messages.01.content.00" }] },
+		},
+		{
+			name: "rejects a list with a malformed drop entry",
+			reports: { delta: [...fourDrops, { reason: thinkingDrop.reason }] },
+		},
+		{
+			name: "rejects a list with an unknown drop type",
+			reports: { delta: [{ ...thinkingDrop, type: "unknown" }, ...fourDrops.slice(1)] },
+		},
+		{
+			name: "rejects a list with an unknown drop reason",
+			reports: { delta: [{ ...thinkingDrop, reason: "unknown" }, ...fourDrops.slice(1)] },
+		},
+		{
+			name: "rejects a list with an extra field in a drop report",
+			reports: { delta: [{ ...thinkingDrop, extra: true }, ...fourDrops.slice(1)] },
+		},
+		{
+			name: "rejects a report naming earlier assistant text",
+			reports: { delta: [{ ...thinkingDrop, path: "messages.1.content.4" }, ...sevenDrops.slice(1)] },
+			across: true,
+		},
+		{
+			name: "rejects a list with an invalid drop coordinate",
+			reports: { delta: [{ ...thinkingDrop, path: "messages.1.content.99" }, ...sevenDrops.slice(1)] },
+			across: true,
+		},
+		{
+			name: "rejects a list with a drop beyond the first marker",
+			reports: { delta: sevenDrops },
+			across: true,
+			markerBeforeDrops: true,
+		},
+		{
+			name: "rejects a changed drop set of the same size",
+			reports: { start: sevenDrops.slice(0, 4), delta: sevenDrops.slice(3) },
+			across: true,
+		},
+		{ name: "rejects a partial terminal drop report", reports: { start: fourDrops, delta: fourDrops.slice(0, 3) } },
+		{ name: "rejects split drop reports", reports: { start: fourDrops.slice(0, 2), delta: fourDrops.slice(2) } },
+		{ name: "rejects an empty replacement drop report", reports: { start: fourDrops, delta: [] } },
+		{
+			name: "restores multi-drop reports first populated on the terminal frame",
+			reports: { start: [], delta: fourDrops },
+			restore: true,
+		},
+		{ name: "rejects a later null report", reports: { start: fourDrops, delta: null } },
+		{ name: "rejects an incomplete multi-drop response", reports: { delta: fourDrops }, incomplete: true },
+		{ name: "rejects changed history after a multi-drop write", reports: { delta: fourDrops }, edit: true },
+	])("$name", async ({ reports, across, markerBeforeDrops, restore, incomplete, edit }) => {
+		const fixture = startFixture(incomplete ? "incomplete" : "write", {
+			seedReports: reports,
+			onPayload(payload, model) {
+				const body = payload as MessageCreateParams;
+				if (markerBeforeDrops && model?.api === "anthropic-messages" && body.messages.length === 5) {
+					const earlier = body.messages[1]?.content;
+					const later = body.messages[3]?.content;
+					if (!Array.isArray(earlier) || !Array.isArray(later)) throw new Error("Expected thinking blocks");
+					const first = earlier[4];
+					const second = later[3];
+					if (first?.type !== "text" || second?.type !== "text") throw new Error("Expected text after thinking");
+					first.cache_control = cacheControl;
+					delete second.cache_control;
+				}
+				return body;
+			},
+		});
+		const history = replayThinkingHistory(4);
+		if (across) history.push(replayThinkingHistory(3, 4)[1]!, user("Final synthetic seed."));
+		const { body: initial, reply } = await fixture.sendMessages(history);
+		expectBreakpoints(initial, markerBeforeDrops ? [5, 11] : across ? [10, 11] : [5, 6]);
+		expect(reply.usage.cacheWrite).toBe(writtenTokens);
+		history.push(reply);
+		await fixture.detour(history, 10);
+		if (edit) history[0] = user("Edited earlier question.");
+		const { body } = await fixture.sendMessages([...history, user(returnText)]);
+		expect(fixture.requests).toHaveLength(12);
+		for (const index of across ? [1, 3] : [1]) {
+			const replayed = body.messages[index]?.content;
+			const sent = initial.messages[index]?.content;
+			expect(Array.isArray(replayed) && Array.isArray(sent)).toBe(true);
+			if (!Array.isArray(replayed) || !Array.isArray(sent)) throw new Error("Expected replayed thinking blocks");
+			expect(replayed.filter(block => block.type === "thinking")).toEqual(
+				sent.filter(block => block.type === "thinking"),
+			);
+			expect(sent.filter(block => block.type === "thinking")).toHaveLength(index === 1 ? 4 : 3);
+		}
+		expectBreakpoints(body, across ? [restore ? 11 : 32, 33] : [restore ? 6 : 27, 28]);
+	});
+
+	it.each([
+		{ name: "accepts the empty opening placeholder", openingEmpty: true, replaces: true },
+		{ name: "preserves the older write after an empty intermediate delta", deltaEmpty: true },
+		{
+			name: "keeps ordinary writes with empty delta reports eligible",
+			deltaEmpty: true,
+			ordinary: true,
+			replaces: true,
+		},
+		{ name: "rejects a boolean opening count", openingCount: true },
+		{ name: "rejects a string opening count", openingCount: "7000" },
+		{ name: "rejects a boolean terminal count", terminalCount: true },
+		{ name: "rejects a string terminal count", terminalCount: "7000" },
+		{ name: "rejects a fractional terminal count", terminalCount: 7.5 },
+		{ name: "rejects an unsafe terminal count", terminalCount: Number.MAX_SAFE_INTEGER + 1 },
+		{
+			name: "accepts the numeric count supplied by the terminal frame",
+			openingCount: "7000",
+			terminalCount: 7000,
+			replaces: true,
+		},
+		{ name: "leaves ordinary write-count handling unchanged", terminalCount: "7000", ordinary: true, replaces: true },
+	])(
+		"checks transformed write evidence: $name",
+		async ({ openingEmpty, deltaEmpty, openingCount, terminalCount, ordinary, replaces }) => {
+			const fixture = startFixture("write", {
+				seedReports: {},
+				repeatWire(wire, headers) {
+					const opening = wire.replace(/event: message_start\ndata: (.+)\n\n/, (_, data: string) => {
+						const event = JSON.parse(data);
+						if (openingEmpty) event.message.input_transformations = [];
+						if (openingCount !== undefined) event.message.usage.cache_creation_input_tokens = openingCount;
+						return `event: message_start\ndata: ${JSON.stringify(event)}\n\n`;
+					});
+					const terminal = opening.replace(/event: message_delta\ndata: (.+)\n\n/, (_, data: string) => {
+						const event = JSON.parse(data);
+						event.input_transformations = ordinary ? [] : fourDrops;
+						if (terminalCount !== undefined) event.usage.cache_creation_input_tokens = terminalCount;
+						const intermediate = deltaEmpty
+							? 'event: message_delta\ndata: {"type":"message_delta","input_transformations":[]}\n\n'
+							: "";
+						return `${intermediate}event: message_delta\ndata: ${JSON.stringify(event)}\n\n`;
+					});
+					return new Response(terminal, { headers });
+				},
+			});
+			const history = replayThinkingHistory(4);
+			const older = await fixture.sendMessages(history);
+			expect(older.reply.usage.cacheWrite).toBe(writtenTokens);
+			expectBreakpoints(older.body, [5, 6]);
+			history.push(older.reply, user("A newer cache boundary."));
+			const newer = await fixture.sendMessages(history);
+			expectBreakpoints(newer.body, [7, 8]);
+			expect(newer.reply.inputTransformations).toEqual(ordinary ? [] : fourDrops);
+			expect<unknown>(newer.reply.usage.cacheWrite).toBe(terminalCount ?? openingCount ?? writtenTokens);
+			history.push(newer.reply);
+			await fixture.detour(history, 10);
+			const { body } = await fixture.sendMessages([...history, user(returnText)]);
+			expect(fixture.requests).toHaveLength(13);
+			expectBreakpoints(body, [replaces ? 8 : 6, 30]);
+		},
+	);
 
 	const lateUsage = JSON.stringify({
 		type: "message_delta",
@@ -791,13 +974,16 @@ function savedReply(text: string): AssistantMessage {
 	};
 }
 
-function replayThinkingHistory(): Message[] {
+function replayThinkingHistory(count = 1, offset = 0): Message[] {
 	const assistant = savedReply(replyText);
-	assistant.content.unshift({
-		type: "thinking",
-		thinking: "Synthetic earlier thinking.",
-		thinkingSignature: "synthetic-bound-thinking",
-	});
+	for (let index = count - 1; index >= 0; index--) {
+		const ordinal = index + offset;
+		assistant.content.unshift({
+			type: "thinking",
+			thinking: ordinal ? `Synthetic earlier thinking ${ordinal}.` : "Synthetic earlier thinking.",
+			thinkingSignature: ordinal ? `synthetic-bound-thinking-${ordinal}` : "synthetic-bound-thinking",
+		});
+	}
 	return [user("An earlier question."), assistant, user(prefix)];
 }
 
@@ -956,6 +1142,7 @@ function startFixture(
 		seedReports?: FixtureTransformations;
 		seedStreamOptions?: Pick<AnthropicOptions, "onSseEvent" | "waitForTerminalDrain">;
 		seedWire?: (wire: string, headers: Record<string, string>) => Response;
+		repeatWire?: (wire: string, headers: Record<string, string>) => Response;
 	} & Pick<StreamOptions, "cacheRetention" | "onPayload">,
 ) {
 	const requests: { path: string; model: string }[] = [];
@@ -999,7 +1186,7 @@ function startFixture(
 					? fixtureOptions?.seedOmittedTool === true
 					: id === 2 && fixtureOptions?.repeatOmittedTool === true,
 				id === 1 ? fixtureOptions?.seedReports : undefined,
-				id === 1 ? fixtureOptions?.seedWire : undefined,
+				id === 1 ? fixtureOptions?.seedWire : id === 2 ? fixtureOptions?.repeatWire : undefined,
 			);
 		},
 	});
