@@ -6975,18 +6975,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
 		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
 		tables.push([`${this.#table}_spend`, PG_DECLARED_COLUMNS.spend]);
-		const problems: string[] = [];
-		const spendProblems: string[] = [];
-		let spendFound = false;
-		let pathIndexed = true;
-		await this.#read("open", async executor => {
-			// Each attempt reads afresh: a transaction the server ended for idleness runs again (see #postgres).
-			problems.length = 0;
-			pathIndexed = true;
+		const audit = await this.#read("open", async executor => {
+			// Each attempt reads afresh and starts from nothing: a transaction the server ended for idleness runs
+			// again (see #postgres), and what the ended attempt found must neither be counted twice nor outlive it.
+			// So everything an attempt gathers is declared here, inside it, and answered by it: state held outside
+			// would need a reset at the top, which the next thing gathered could forget.
+			const problems: string[] = [];
+			const spendProblems: string[] = [];
+			let spendFound = false;
+			let idsPathIndexed = false;
 			const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: this.#relation(this.#table) })) as Array<{
 				indexed: boolean;
 			}>;
-			pathIndexed = cpath?.indexed === true;
+			const pathIndexed = cpath?.indexed === true;
 			for (const [name, declared] of tables) {
 				const relation = this.#relation(name);
 				const { columns, found, parents } = await this.#pgTableShape(executor, relation, declared);
@@ -7031,7 +7032,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: relation })) as Array<{
 						indexed: boolean;
 					}>;
-					this.#idsPathIndexed = cpath?.indexed === true;
+					idsPathIndexed = cpath?.indexed === true;
 				}
 				// The lease entry by its role, not its name: a lease table that names another of the store's is one table.
 				if (declared === PG_DECLARED_COLUMNS.lease) {
@@ -7045,8 +7046,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				if (found.length > 0) sink.push(`table ${relation} has ${found.join(", ")}`);
 			}
+			return { problems, spendProblems, spendFound, pathIndexed, idsPathIndexed };
 		});
-		this.#spend = this.#keepsSpend(spendFound, spendProblems);
+		const { problems, pathIndexed } = audit;
+		this.#idsPathIndexed = audit.idsPathIndexed;
+		this.#spend = this.#keepsSpend(audit.spendFound, audit.spendProblems);
 		this.#scopeReads = pathIndexed ? "range" : "scan";
 		if (!pathIndexed) {
 			logger.warn(

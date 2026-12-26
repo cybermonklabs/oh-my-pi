@@ -7,8 +7,12 @@
  * cap honours), and the event loop blocks for longer than that once the answer to a write transaction's opening
  * arrives, so the server ends that transaction before the store's next statement. PostgreSQL only, when
  * `OMP_TEST_SQL_POSTGRES_URL` names a database.
+ *
+ * A start-up's table check is one such transaction: what the ended attempt found of the tables goes with it, so
+ * the store refuses the start-up, or keeps spend summaries, by what the attempt that ran again read alone, and
+ * names each problem once.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import type {
 	SqlSessionStorageClient,
@@ -16,6 +20,7 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { isSessionStoreOutage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { logger } from "@oh-my-pi/pi-utils";
 import { openLeaseDb, rejection, reserveWrapped, transcript } from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -25,6 +30,8 @@ const SERVER_IDLE_MS = 300;
 const STALL_MS = 800;
 const WRITE_OPENING = /^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE\b/;
 const ID = "01a2a555-9126-7000-8000-0000000000c1";
+/** The session whose spend summary the spend table's case reads back. */
+const SPEND_ID = "01a2a555-9126-7000-8000-0000000000c2";
 
 function block(ms: number): void {
 	const end = performance.now() + ms;
@@ -180,36 +187,99 @@ describe.skipIf(!URL_ENV)("an append that ran again after an idle end, whose fen
 	}, 60_000);
 });
 
+/** The lease timings every store of the table-check cases opens with: no heartbeat runs while one is checked. */
+const CHECK_LEASE = { expiryMs: 120_000, heartbeatMs: 40_000 };
+/** The table check's first statement: whether the session table's path is indexed. */
+const CHECK_FIRST = "a.attname = 'path' AND m.amname = 'btree'";
+
+/**
+ * A `wrap` whose store has its table check ended for idleness once: the check's first statement arms it,
+ * `between` runs once that attempt has read every table, and the attempt's `COMMIT` is answered with the
+ * server's end, so the whole check runs again on a new connection.
+ */
+function endsTableCheck(
+	plan: { inCheck: boolean; ended: boolean },
+	between: () => Promise<unknown>,
+): (client: SqlSessionStorageClient) => SqlSessionStorageClient {
+	return client => ({
+		options: client.options,
+		unsafe: (query, values) => client.unsafe(query, values),
+		transaction: callback => client.transaction(callback),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, connection => ({
+			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+				if (query.includes(CHECK_FIRST)) plan.inCheck = true;
+				if (plan.inCheck && !plan.ended && /^COMMIT$/.test(query.trim())) {
+					plan.ended = true;
+					await between();
+					throw idleEnd();
+				}
+				return connection.unsafe(query, values);
+			},
+		})),
+	});
+}
+
 describe.skipIf(!URL_ENV)("start-up whose table check the server ended for idleness", () => {
 	it("judges the tables by the attempt that ran again, not by the ended one", async () => {
 		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
-		const first = await db.open({ lease: { expiryMs: 120_000, heartbeatMs: 40_000 } });
+		const first = await db.open({ lease: CHECK_LEASE });
 		await first.drain();
 		// A column the store does not declare: start-up refuses the table while it is there.
 		await db.sql(`ALTER TABLE ${db.table} ADD COLUMN extra_col text`);
 		const plan = { inCheck: false, ended: false };
+		// The first attempt read the extra column; the operator drops it; the server ends the attempt.
 		await db.open({
-			lease: { expiryMs: 120_000, heartbeatMs: 40_000 },
-			wrap: client => ({
-				options: client.options,
-				unsafe: (query, values) => client.unsafe(query, values),
-				transaction: callback => client.transaction(callback),
-				end: () => client.end?.() ?? Promise.resolve(),
-				...reserveWrapped(client, connection => ({
-					async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
-						// The table check's first statement: whether the session table's path is indexed.
-						if (query.includes("a.attname = 'path' AND m.amname = 'btree'")) plan.inCheck = true;
-						if (plan.inCheck && !plan.ended && /^COMMIT$/.test(query.trim())) {
-							// The first attempt read the extra column; the operator drops it; the server ends the attempt.
-							plan.ended = true;
-							await db.sql(`ALTER TABLE ${db.table} DROP COLUMN extra_col`);
-							throw idleEnd();
-						}
-						return connection.unsafe(query, values);
-					},
-				})),
-			}),
+			lease: CHECK_LEASE,
+			wrap: endsTableCheck(plan, () => db.sql(`ALTER TABLE ${db.table} DROP COLUMN extra_col`)),
 		});
 		expect(plan).toEqual({ inCheck: true, ended: true });
+	}, 60_000);
+
+	it("keeps spend summaries the attempt that ran again found nothing against", async () => {
+		// If this regresses, what the ended attempt found of the spend table outlives it, and the store keeps
+		// no summaries on a table the attempt that decided read as the store's own.
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const first = await db.open({ lease: CHECK_LEASE });
+		const file = path.join(db.dir.path(), "sessions", `2026-12-25T00-00-00-000Z_${SPEND_ID}.jsonl`);
+		await first.writeTextAtomic(file, transcript(SPEND_ID, "spend"), { spendCost: 0.25 });
+		await first.drain();
+		// A column the store does not declare, on the spend table alone: it refuses no start-up, it leaves the
+		// store without summaries while it is there.
+		await db.sql(`ALTER TABLE ${db.table}_spend ADD COLUMN extra_col text`);
+		const plan = { inCheck: false, ended: false };
+		const second = await db.open({
+			lease: CHECK_LEASE,
+			wrap: endsTableCheck(plan, () => db.sql(`ALTER TABLE ${db.table}_spend DROP COLUMN extra_col`)),
+		});
+		const read = await second.readSpend?.([file]);
+		expect({ ...plan, spend: read?.get(file) }).toEqual({ inCheck: true, ended: true, spend: 0.25 });
+	}, 60_000);
+
+	it("names what both attempts found of the spend table once, not once an attempt", async () => {
+		// If this regresses, the reason the store gives for keeping no summaries holds every problem the
+		// ended attempt found, once an attempt.
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const first = await db.open({ lease: CHECK_LEASE });
+		await first.drain();
+		await db.sql(`ALTER TABLE ${db.table}_spend ADD COLUMN extra_col text`);
+		const plan = { inCheck: false, ended: false };
+		const reasons: string[] = [];
+		const debug = spyOn(logger, "debug").mockImplementation((message, context) => {
+			if (message === "SqlSessionStorage keeps no spend summaries") reasons.push(String(context?.reason));
+		});
+		try {
+			// Nothing changes between the attempts: both read the extra column, and the store names it once.
+			await db.open({ lease: CHECK_LEASE, wrap: endsTableCheck(plan, () => Promise.resolve()) });
+		} finally {
+			debug.mockRestore();
+		}
+		const named = (reasons[0] ?? "").split("extra_col").length - 1;
+		expect({ ...plan, reasons: reasons.length, named }).toEqual({
+			inCheck: true,
+			ended: true,
+			reasons: 1,
+			named: 1,
+		});
 	}, 60_000);
 });
