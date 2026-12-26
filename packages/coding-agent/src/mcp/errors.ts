@@ -92,6 +92,22 @@ export class MCPTransportError extends Error {
 	}
 }
 
+/** A deadline raised by one local link, not reconstructed from a host or server response. */
+export class MCPLocalTimeoutError extends MCPTransportError {
+	constructor(
+		options: MCPTransportErrorOptions,
+		readonly origin: symbol,
+	) {
+		super(options);
+	}
+}
+
+function cloneMCPTransportError(error: MCPTransportError, options: MCPTransportErrorOptions): MCPTransportError {
+	return error instanceof MCPLocalTimeoutError
+		? new MCPLocalTimeoutError(options, error.origin)
+		: new MCPTransportError(options);
+}
+
 /** Prevent replay once a request may have reached the server. */
 export function nonRetryableMCPTransportError(error: MCPTransportError): MCPTransportError {
 	if (!error.retryable) return error;
@@ -113,7 +129,7 @@ export function nonRetryableMCPTransportError(error: MCPTransportError): MCPTran
 /** Record that the request failed before it was handed to the server, so it may be sent again. */
 export function unsentMCPTransportError(error: MCPTransportError): MCPTransportError {
 	if (!error.requestSent) return error;
-	return new MCPTransportError({
+	return cloneMCPTransportError(error, {
 		transport: error.transport,
 		stage: error.stage,
 		failure: error.failure,
