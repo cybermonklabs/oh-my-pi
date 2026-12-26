@@ -149,7 +149,8 @@ const HELD = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id 
 const HELD_LITERAL =
 	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR SHARE$/;
 const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
-const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
+const FOREIGN =
+	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND NOT substr\(holder, 1, 16\) = \$2 AND NOT /;
 const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
 const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2$/;
 /** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
