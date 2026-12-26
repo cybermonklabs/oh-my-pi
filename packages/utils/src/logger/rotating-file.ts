@@ -661,6 +661,16 @@ function writeAll(fd: number, buf: Buffer): number {
  *
  * - the file is never created (no `O_CREAT`), because a part a reader, an
  *   operator or a peer sweep removed must stay removed;
+ * - a descriptor that is not a REGULAR FILE is refused, as {@link RotatingFileSink}'s
+ *   own append open refuses one, and for the same two reasons: the part is opened
+ *   by NAME, and a sibling can put a FIFO under it. With nothing reading it, an
+ *   open without `O_NONBLOCK` never returns, and this runs inside a log call (the
+ *   record that closes a rotated part) and inside the logger's retention sweep.
+ *   With something reading it, the open succeeds and the record goes into that
+ *   pipe. The check is of the descriptor just opened, and an `fstat` that cannot
+ *   be taken refuses too. A refusal writes nothing and says nothing, as any part
+ *   that cannot be reopened already does: the record annotates a part the caller
+ *   has finished with, so no caller has a write to report it on;
  * - the whole record is written, which one `writeSync` does not promise, since
  *   half a record is a line no reader can parse;
  * - the times are read and restored THROUGH THE SAME DESCRIPTOR, so a note
@@ -671,8 +681,9 @@ function writeAll(fd: number, buf: Buffer): number {
 export function appendLogRecord(filePath: string, line: string): void {
 	let fd: number | undefined;
 	try {
-		fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+		fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_APPEND | O_NONBLOCK);
 		const before = fs.fstatSync(fd);
+		if (!before.isFile()) return;
 		writeAll(fd, Buffer.from(`${line}${os.EOL}`, "utf8"));
 		fs.futimesSync(fd, before.atime, before.mtime);
 	} catch {
