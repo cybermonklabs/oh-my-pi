@@ -11182,10 +11182,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance.clearPrefixToolCalls();
 		this.#prunedTerminalFailure = undefined;
 		// The cleared context is a new transcript: pending IRC and asides belong to the old one,
-		// just like records still awaiting normalization or a wake.
+		// just like records still awaiting normalization or a wake. A peer's deferred wake stays
+		// queued: it waits on a wake hold or on a turn of its own, not on the cleared transcript.
 		this.#models.releaseAutoThinkingLevel();
 		this.#sessionGeneration++;
-		this.#discardOutgoingIrcRecords(true);
+		this.#settleDiscardedIrcRecords(this.#irc.clearPendingForContextReset());
 		this.#preparedRun = undefined;
 		this.#visibleCompactionPreview = undefined;
 		this.#clearPendingNextTurnMessages();

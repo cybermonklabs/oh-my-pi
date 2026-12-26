@@ -184,6 +184,8 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- `/clear` in a subagent no longer drops a peer IRC message (one from an agent other than its parent or its own subagents, or a broadcast leg) that waits for a turn of its own while the task executor drives the run, while a pooled task owns the worker, or until the assignment is prompted: the message reaches the cleared conversation in that turn. `/clear` still discards the subagent's other queued IRC records and asides.
+
 - Detached image requests and read-only session views preserve native tool-result values and streaming tool-call state without changing retained history.
 
 - Subagents now start and report persistence failures when their first SQL transcript write fails, retaining pending entries for a later write. PostgreSQL transactions ended by the idle-in-transaction timeout (SQLSTATE 25P03) retry once on a new connection.
