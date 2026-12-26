@@ -2266,8 +2266,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the same `finally` that ends the unwind, and bumps `#promptGeneration` past that number in the
 	 * same synchronous step, so work admitted while a stop unwinds carries a newer generation and
 	 * belongs to no stop. Every read asks about work it is holding — a generation through
-	 * {@link #stopEnded}, or the queued input a stop stranded. Nothing asks "is a stop in progress"
-	 * of the session as a whole: a stop that ended an older run decides nothing about a newer one.
+	 * {@link #stopEnded}, or the queued input a stop stranded — so a stop that ended an older run
+	 * decides nothing about a newer one. One read asks "is a stop in progress" of the session as a
+	 * whole: {@link #preserveAdvisorCard}, which asks where a record may be written rather than
+	 * who owns it, and says there why.
 	 */
 	readonly #stopUnwinds = new Set<StopUnwind>();
 	/** Forced sends still unwinding, including while their pending agent_end is flushed. */
@@ -3395,26 +3397,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  triggering a turn. When the agent is idle (the normal post-interrupt case,
 	 *  including the post-prompt unwind window where the core loop has ended), emit
 	 *  message_start/message_end like #flushPendingIrcAsides so #handleAgentEvent
-	 *  renders it live (TUI/ACP) and persists it as a CustomMessageEntry. Only while a stop still
-	 *  unwinding ended the live run do we park it hidden, so that stop's settle step replays it once
-	 *  idle — never appended into a live streamMessage.
+	 *  renders it live (TUI/ACP) and persists it as a CustomMessageEntry. While a stop is still
+	 *  unwinding and anything is streaming we park it hidden instead, so that stop's settle step
+	 *  replays it once idle — never appended into a live streamMessage.
 	 *
-	 *  KNOWN GAP, with the measurements that bound it, so the next reader does not re-derive them.
-	 *  This test is wrong for the stop's own replay of the cards it withdrew: a turn another source
-	 *  started during the stop's awaits has already moved `#activeAgentPromptGeneration` past the
-	 *  stop, so the test says no, the card is recorded into that unrelated run, and
-	 *  `emitExternalEvent` makes it that run's live `streamMessage` and appends it — clobbering its
-	 *  partial assistant message. Neither obvious repair is correct. Parking on `isStreaming` alone
-	 *  fails three existing cases that expect a visible card. Having the stop's replay declare itself
-	 *  type-checks and keeps all 54 existing cases green, but an overlap probe shows it trades one
-	 *  fault for another: the clean path emits an external `message_end`, which clears the live
-	 *  partial and persists the card, while the declaring variant keeps the partial and leaves the
-	 *  card in the hidden next-prompt queue, still absent when the newer turn goes idle. A correct
-	 *  schedule has to preserve the partial AND record the card once without waiting for another
-	 *  prompt; until one exists this stays as it shipped, and the fix belongs in its own change.
+	 *  This is the one read that asks about the session as a whole rather than about work it holds
+	 *  ({@link #stopUnwinds}), and the reason is the record's destination, not its ownership: the
+	 *  fallthrough emits through `agent.emitExternalEvent`, whose `message_start` makes the card the
+	 *  agent's live `streamMessage` and whose `message_end` clears it and appends the card. Asking
+	 *  `#stopEnded(#activeAgentPromptGeneration)` instead reads a run that another source started
+	 *  during the stop's awaits — the generation has moved past the stop — so the card goes into
+	 *  that unrelated run, dropping its partial assistant message and splicing the card in ahead of
+	 *  its own reply (test/agent-session-advisor-card-overlap.test.ts covers that overlap).
+	 *  `isStreaming` alone is not the test either: it fails three cases that expect a visible card.
+	 *
+	 *  Bound: a card parked because an unrelated run was streaming rides the next prompt rather
+	 *  than appearing the moment that run goes idle. Keeping the partial costs that delay; writing
+	 *  into the live run costs the transcript.
 	 */
 	#preserveAdvisorCard(card: CustomMessage): void {
-		if (this.#stopEnded(this.#activeAgentPromptGeneration) && this.isStreaming) {
+		if (this.#stopUnwinds.size > 0 && this.isStreaming) {
 			this.#pushPendingNextTurnMessage(card);
 			return;
 		}
