@@ -23,7 +23,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
-import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
+import {
+	dropSessionStoreTables,
+	type MySqlTestIsolation,
+	mysqlTestClient,
+	openTestSqlClient,
+} from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -130,6 +135,7 @@ export interface LeaseDb extends AsyncDisposable {
 	readonly dir: TempDir;
 	/** Whether its clients keep SQLite's default (FULL), as `openLeaseDb`'s `durable` asked; a process config passes it on. */
 	readonly durable: boolean;
+	readonly isolation: MySqlTestIsolation | undefined;
 	/**
 	 * A new store on its own client. `dsn` overrides the URL (a proxy's);
 	 * `wrap` wraps the client the store sends its statements through;
@@ -180,7 +186,7 @@ export interface LeaseDb extends AsyncDisposable {
 export async function openLeaseDb(
 	adapter: SqlSessionStorageAdapter,
 	url: string,
-	{ durable = false }: { durable?: boolean } = {},
+	{ durable = false, isolation }: { durable?: boolean; isolation?: MySqlTestIsolation } = {},
 ): Promise<LeaseDb> {
 	await using acquired = new AsyncDisposableStack();
 	const dir = acquired.adopt(TempDir.createSync(`@omp-sql-lease-${adapter}-`), created => created.remove());
@@ -210,14 +216,16 @@ export async function openLeaseDb(
 		leaseTable,
 		dir,
 		durable,
+		isolation,
 		sql,
 		async open(options = {}) {
 			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
 			const client = leaseClient(storeDsn ?? dsn, durable);
 			let storage: SqlSessionStorage;
 			try {
+				const configured = mysqlTestClient(client, isolation);
 				storage = await SqlSessionStorage.create({
-					client: wrap ? wrap(client) : client,
+					client: wrap ? wrap(configured) : configured,
 					table,
 					leaseTable,
 					claims: true,
@@ -273,7 +281,7 @@ export async function openLeaseDb(
 			const locker = leaseClient(dsn, durable);
 			const locked = Promise.withResolvers<void>();
 			const unlock = Promise.withResolvers<void>();
-			const held = locker.transaction(async transaction => {
+			const held = mysqlTestClient(locker, isolation).transaction(async transaction => {
 				await transaction.unsafe(
 					`SELECT holder FROM ${leaseTable} WHERE session_id = ${placeholder(1)} FOR UPDATE`,
 					[sessionId],

@@ -28,6 +28,96 @@ export function openTestSqlClient(target: string | { adapter: "sqlite"; filename
 	return client;
 }
 
+export type MySqlTestIsolation = "READ COMMITTED" | "REPEATABLE READ";
+
+// MySQL applies an unscoped SET TRANSACTION only to the next transaction on that connection.
+// Reserve before setting it; leave raw reserve() callers free to select their own snapshot level.
+export function mysqlTestClient(
+	client: SqlSessionStorageClient,
+	isolation: MySqlTestIsolation | undefined,
+): SqlSessionStorageClient {
+	if (!isolation || client.options.adapter !== "mysql") return client;
+	const reserve = client.reserve?.bind(client);
+	if (!reserve) throw new Error("MySQL isolation tests require reserve()");
+	return {
+		options: client.options,
+		unsafe: (query, values) => client.unsafe(query, values),
+		reserve,
+		end: () => client.end?.() ?? Promise.resolve(),
+		async transaction(callback) {
+			const connection = await reserve();
+			let reusable = false;
+			let failed = false;
+			let cleanupError: unknown;
+			let hasCleanupError = false;
+			try {
+				await connection.unsafe(`SET TRANSACTION ISOLATION LEVEL ${isolation}`);
+				await connection.unsafe("START TRANSACTION");
+				try {
+					await callback(connection);
+				} catch (error) {
+					try {
+						await connection.unsafe("ROLLBACK");
+						reusable = true;
+					} catch {}
+					throw error;
+				}
+				await connection.unsafe("COMMIT");
+				reusable = true;
+			} catch (error) {
+				failed = true;
+				throw error;
+			} finally {
+				try {
+					if (reusable) await connection.release();
+					else await connection.close();
+				} catch (error) {
+					if (reusable) await connection.close().catch(() => undefined);
+					if (!failed) {
+						cleanupError = error;
+						hasCleanupError = true;
+					}
+				}
+			}
+			if (hasCleanupError) throw cleanupError;
+		},
+	};
+}
+
+// A committed update on another connection distinguishes RC from RR without reading session defaults.
+export async function mysqlIsolationReads(client: SqlSessionStorageClient, table: string): Promise<string[]> {
+	const path = `/isolation/${crypto.randomUUID()}`;
+	const reads: string[] = [];
+	let failed = false;
+	let cleanupError: unknown;
+	let hasCleanupError = false;
+	await client.unsafe(`INSERT INTO ${table}_ids (path, session_id) VALUES (?, ?)`, [path, "before"]);
+	try {
+		await client.transaction(async transaction => {
+			const query = `SELECT session_id FROM ${table}_ids WHERE path = ?`;
+			const [first] = (await transaction.unsafe(query, [path])) as Array<{ session_id: string }>;
+			reads.push(first.session_id);
+			await client.unsafe(`UPDATE ${table}_ids SET session_id = ? WHERE path = ?`, ["after", path]);
+			const [second] = (await transaction.unsafe(query, [path])) as Array<{ session_id: string }>;
+			reads.push(second.session_id);
+		});
+	} catch (error) {
+		failed = true;
+		throw error;
+	} finally {
+		try {
+			await client.unsafe(`DELETE FROM ${table}_ids WHERE path = ?`, [path]);
+		} catch (error) {
+			if (!failed) {
+				cleanupError = error;
+				hasCleanupError = true;
+			}
+		}
+	}
+	if (hasCleanupError) throw cleanupError;
+	return reads;
+}
+
 /**
  * The parts stored for `path` in `<table>_parts`, in `start_offset` order —
  * the documented layout an external reader or the rollback statement consumes.
