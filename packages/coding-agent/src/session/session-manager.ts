@@ -59,6 +59,7 @@ import {
 } from "../secrets/session-store-mask";
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
+import { PARENT_MOVE_WAIT_MS, reserveArtifactCopy, trackArtifactCopy } from "./artifact-copies";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
@@ -404,9 +405,6 @@ export function isSessionExclusive(): boolean {
  */
 const sessionMoveOffs = new Map<string, { to: string; copied: Promise<void> }>();
 
-/** How long a subagent transcript whose parent's lease is lost waits for the parent to go on in a sibling. */
-const PARENT_MOVE_WAIT_MS = 1000;
-
 /** How long an `OMP_SESSION_EXCLUSIVE=1` stop waits to learn who holds the session before it ends the process without naming them. */
 const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
 
@@ -477,12 +475,24 @@ function sameJournal(storage: SessionStorage, a: string, b: string): boolean {
  * in it are copied through `storage`, which holds them as rows under
  * `session.storage: sql` (under file storage the directory copy already
  * placed them, and the storage pass finds nothing left to do). Failures are
- * logged, never thrown.
+ * logged, never thrown. A reader of the destination's artifacts waits for the
+ * copy while it runs (`awaitSessionArtifactsCopied` in `./artifact-copies`).
  */
-export async function copySessionArtifacts(
+export function copySessionArtifacts(
 	sourceSessionFile: string,
 	destinationSessionFile: string,
 	storage: SessionStorage = defaultSessionStorage(),
+): Promise<void> {
+	return trackArtifactCopy(
+		destinationSessionFile,
+		copyArtifactsInto(sourceSessionFile, destinationSessionFile, storage),
+	);
+}
+
+async function copyArtifactsInto(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	storage: SessionStorage,
 ): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
@@ -8818,11 +8828,14 @@ export class SessionManager {
 	 * session's subagent tree, the fork records what the copy already holds as its {@link SessionHeader.forkBaseline}.
 	 * Entries that wait for a key-indexed store to load the current file are written to it first; when that load
 	 * fails, the fork rejects with the failure and changes nothing.
-	 * @returns the old and new session file paths, or undefined when not persisting.
+	 * With `copyArtifacts`, the old session's artifacts are copied into the new one's once its file is written; a
+	 * reader of them waits from before the write until the copy ends.
+	 * @returns the old and new session file paths, and that copy (`artifactsCopied`), or undefined when not persisting.
 	 */
 	async fork(
 		subagentTree?: SubagentTreeSpend,
-	): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
+		options?: { copyArtifacts?: boolean },
+	): Promise<{ oldSessionFile: string; newSessionFile: string; artifactsCopied?: Promise<void> } | undefined> {
 		if (!this.#persist || !this.#sessionFile) return undefined;
 		// The fork's file holds every entry: those before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
@@ -8882,9 +8895,25 @@ export class SessionManager {
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#resetJournalProvenance();
 
-		await this.#rewriteAtomically();
+		const reservedCopy = options?.copyArtifacts ? reserveArtifactCopy(this.#sessionFile) : undefined;
+		if (reservedCopy) this.#pendingArtifactCopy = reservedCopy;
+		try {
+			await this.#rewriteAtomically();
+		} catch (error) {
+			reservedCopy?.settle();
+			if (reservedCopy && this.#pendingArtifactCopy === reservedCopy) {
+				this.#pendingArtifactCopy = undefined;
+				this.#artifactManager = null;
+				this.#artifactManagerLocalRoot = null;
+			}
+			throw error;
+		}
+		if (reservedCopy) {
+			reservedCopy.settle(copySessionArtifacts(oldSessionFile, this.#sessionFile, this.#storage));
+		}
+		const artifactsCopied = reservedCopy?.done;
 		this.#notifySessionFileChanged(oldSessionFile);
-		return { oldSessionFile, newSessionFile: this.#sessionFile };
+		return { oldSessionFile, newSessionFile: this.#sessionFile, artifactsCopied };
 	}
 
 	/**
@@ -13111,12 +13140,17 @@ export class SessionManager {
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
 			for (const entry of history.slice(repairedFrom)) manager.#index.insert(entry);
 		}
+		// A reader of the fork's artifacts waits from before its file is written until they are copied in.
+		const reservedCopy = options?.copyArtifacts !== false ? reserveArtifactCopy(manager.#sessionFile!) : undefined;
 		try {
 			await manager.#writeNewSessionFile();
-			if (options?.copyArtifacts !== false) {
-				await copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
+			if (reservedCopy) {
+				const copied = copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
+				reservedCopy.settle(copied);
+				await copied;
 			}
 		} catch (error) {
+			reservedCopy?.settle();
 			// No caller gets the fork to close, so the store its load opened closes now, not at a collection.
 			manager.#releaseColdStore();
 			throw error;

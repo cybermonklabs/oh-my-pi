@@ -759,8 +759,8 @@ describe("AgentSession advisor toggle", () => {
 		appendAdvisorCost(advisor, 0.5, 1);
 		const previousSessionFile = sessionManager.getSessionFile();
 		const fork = sessionManager.fork.bind(sessionManager);
-		vi.spyOn(sessionManager, "fork").mockImplementation(async () => {
-			const result = await fork();
+		vi.spyOn(sessionManager, "fork").mockImplementation(async (subagentTree, options) => {
+			const result = await fork(subagentTree, options);
 			// The outgoing advisor finalizing after the fork selected its file.
 			appendAdvisorCost(advisor, 9, 2);
 			return result;

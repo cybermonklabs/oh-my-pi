@@ -711,7 +711,6 @@ import {
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
 	cleanupEmptyMoveSession,
-	copySessionArtifacts,
 	extractSessionInit,
 	newestCopiedEntryId,
 	type SessionClaimHandle,
@@ -19343,12 +19342,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const bashTransition = this.#bash.beginSessionTransition();
 
 			// Fork the session (creates new session file with same entries)
-			let forkResult: { oldSessionFile: string; newSessionFile: string } | undefined;
+			let forkResult:
+				| { oldSessionFile: string; newSessionFile: string; artifactsCopied?: Promise<void> }
+				| undefined;
 			try {
 				// No file means fork() is a no-op. Otherwise invalidate admitted
 				// prompt setup before the asynchronous identity rewrite begins.
 				if (previousSessionFile) this.#promptGeneration++;
-				forkResult = await this.sessionManager.fork(this.getSubagentTreeSpend());
+				forkResult = await this.sessionManager.fork(this.getSubagentTreeSpend(), { copyArtifacts: true });
 			} catch (error) {
 				this.#bash.finishSessionTransition(bashTransition, false);
 				throw error;
@@ -19365,11 +19366,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#carrySubagentTree(previousSessionId);
 			this.#followSessionCopy(previousSessionId);
 
-			await copySessionArtifacts(
-				forkResult.oldSessionFile,
-				forkResult.newSessionFile,
-				this.sessionManager.getStorage(),
-			);
+			await forkResult.artifactsCopied;
 
 			// Update agent session ID
 			this.#freshProviderSessionId = undefined;
@@ -23012,13 +23009,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Register the subagent and advisor transcripts persisted under this session's file (with their usage
 	 * history) as parked registry refs, so a resumed tree's spend counts before anything opens the Agent
 	 * Hub. Scans once per stay on a root: switching away and back scans again (another root's scan may have
-	 * re-targeted shared ids), and a scan cut short by the switch is not kept as done. Never rejects.
+	 * re-targeted shared ids), and a scan cut short by the switch, or one that failed (a moved session whose
+	 * artifacts are still being copied in), is not kept as done, so the next call scans again. Never rejects.
 	 */
 	hydratePersistedSubagents(): Promise<void> {
 		const root = this.sessionFile;
 		if (!root) return Promise.resolve();
 		if (this.#subagentHydration?.root === root) return this.#subagentHydration.promise;
 		let scanned = false;
+		let failed = false;
 		const promise: Promise<void> = this.sessionManager
 			.isSessionOnDisk()
 			.then(async onDisk => {
@@ -23030,11 +23029,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			})
 			.catch(error => {
+				failed = true;
 				logger.warn("Persisted subagent cost hydration failed", { rootSessionFile: root, error: String(error) });
 			})
 			.then(() => {
-				// A file not yet on disk, or a scan the switch cut short, is scanned again by a later call.
-				if ((!scanned || this.sessionFile !== root) && this.#subagentHydration?.promise === promise) {
+				if ((failed || !scanned || this.sessionFile !== root) && this.#subagentHydration?.promise === promise) {
 					this.#subagentHydration = undefined;
 				}
 			});

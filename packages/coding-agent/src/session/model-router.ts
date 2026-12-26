@@ -144,12 +144,20 @@ export interface RouteRequest<T extends RouteCandidate> {
 	recoverExcludes?(error: unknown): Promise<boolean>;
 	/**
 	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
-	 * `"reserve"` keeps it for when no candidate after it can serve (a coding plan at its usage reserve).
+	 * `"spent"` passes it over as a candidate whose usage is spent, `"reserve"` keeps it for when no candidate after it
+	 * can serve (a coding plan at its usage reserve).
 	 */
-	admits?(candidate: T, signal: AbortSignal | undefined): boolean | "reserve" | Promise<boolean | "reserve">;
+	admits?(
+		candidate: T,
+		signal: AbortSignal | undefined,
+	): boolean | "reserve" | "spent" | Promise<boolean | "reserve" | "spent">;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
-	/** Rethrow unexpected key-read failures during an actual failure walk; availability probes pass them over. */
+	/**
+	 * Rethrow unexpected key-read failures during an actual failure walk; availability probes pass them over. Past a
+	 * candidate `admits` passes over as spent, the walk takes what the check before that model's call would pick
+	 * from it, which passes a failed key read over too.
+	 */
 	throwOnKeyError?: boolean;
 	/** The provider session keys resolve for, when not the session's own (an advisor's). */
 	keySessionId?: string;
@@ -379,6 +387,8 @@ export class ModelRouter {
 		};
 		// The candidates passed over for their key alone (`none` names them).
 		const keyless: T[] = [];
+		// Whether a key read that fails surfaces: only until the walk passes over a spent candidate.
+		let throwOnKeyError = request.throwOnKeyError === true;
 		// The candidate's key, read under the run's signal: its answer, `undefined` to pass it over, or aborted.
 		const serve = async (candidate: T): Promise<RouteAnswer<T> | undefined> => {
 			if (request.key === false) {
@@ -393,7 +403,7 @@ export class ModelRouter {
 						signal,
 					}))(),
 				signal,
-				request.throwOnKeyError,
+				throwOnKeyError,
 			);
 			if (signal?.aborted) return ABORTED;
 			// A cooldown recorded while the key was read (a sibling's failure) passes the candidate over.
@@ -428,8 +438,9 @@ export class ModelRouter {
 			if (cooling(candidate)) continue;
 			const admitted = request.admits ? await request.admits(candidate, signal) : true;
 			if (signal?.aborted) return ABORTED;
-			if (admitted === false) {
+			if (admitted === false || admitted === "spent") {
 				passOver(`usage spent for ${formatModelStringWithRouting(candidate.model)}`);
+				if (admitted === "spent") throwOnKeyError = false;
 				continue;
 			}
 			if (admitted === "reserve") {

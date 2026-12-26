@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import { awaitSessionArtifactsCopied, pendingArtifactCopyInto } from "../session/artifact-copies";
 import { readSessionHeaderIdSync } from "../session/session-header-id";
 import {
 	defaultSessionStorage,
@@ -388,26 +389,33 @@ export async function ensurePersistedRoster(
 	// Chain the scan body behind any other root's in-flight scan (same-root
 	// calls never reach here: they joined the latch above). The tail always
 	// stores a settled wrapper, so a failed scan settles it and the next root
-	// still proceeds.
+	// still proceeds. An artifact copy still running into this root is awaited
+	// before the scan takes its place in the tail, so other roots' scans never
+	// queue behind that copy. Past that wait the scan fails, as
+	// `scanPersistedSubagents` does past its own, so the root stays retryable.
 	const latch: PersistedRosterLatch = {
 		pending: undefined!,
 		settled: false,
 		owned: new Map(),
 		suppressed: new Map(),
 	};
-	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
-	const scan = tail.then(() =>
-		registerPersistedSubagents(registry, root, {
-			hydrateHistory: false,
-			owned: latch.owned,
-			suppressed: latch.suppressed,
-			storage,
-		}),
-	);
-	taggedRegistry[kPersistedRosterScanTail] = scan.then(
-		() => {},
-		() => {},
-	);
+	const chainScan = (): Promise<void> => {
+		const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
+		const scan = tail.then(() =>
+			registerPersistedSubagents(registry, root, {
+				hydrateHistory: false,
+				owned: latch.owned,
+				suppressed: latch.suppressed,
+				storage,
+			}),
+		);
+		taggedRegistry[kPersistedRosterScanTail] = scan.then(
+			() => {},
+			() => {},
+		);
+		return scan;
+	};
+	const scan = pendingArtifactCopyInto(root) ? awaitSessionArtifactsCopied(root).then(chainScan) : chainScan();
 	latch.pending = scan.then(
 		() => {
 			const current = latches.get(root);

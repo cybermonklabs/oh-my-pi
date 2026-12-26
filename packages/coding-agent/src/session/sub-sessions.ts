@@ -15,6 +15,7 @@ import { resolveSessionLeafId, type SessionEntry, type SessionHeader } from "./s
 import { loadEntriesFromFileStream, loadSessionFile, type SessionLoadResult } from "./session-loader";
 import { applyEntryPatches } from "./entry-patches";
 import { applyToolResultPrunes } from "./tool-result-prunes";
+import { awaitSessionArtifactsCopied } from "./artifact-copies";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 
 /** Persisted child transcript (subagent or opted-in advisor), keyed by slash-joined path. */
@@ -110,7 +111,9 @@ export async function collectSubSessions(
 /**
  * Child transcript files stored next to a session file, each before its own
  * children, siblings by name. Reads directories only. Advisors and compressed
- * transcripts are opt-in, as in {@link collectSubSessions}.
+ * transcripts are opt-in, as in {@link collectSubSessions}. A session this
+ * process just moved onto `sessionFile` is listed once its artifacts are copied
+ * in; past the wait it throws `SessionArtifactsPendingError` rather than list part.
  */
 export async function listSubSessionFiles(sessionFile: string, scope: SubSessionScope = {}): Promise<SubSessionFile[]> {
 	const found: SubSessionFile[] = [];
@@ -118,6 +121,7 @@ export async function listSubSessionFiles(sessionFile: string, scope: SubSession
 		scope.includeCompressed && sessionFile.endsWith(".jsonl.gz") ? sessionFile.slice(0, -3) : sessionFile;
 	if (!transcriptName.endsWith(".jsonl")) return found;
 	const storage = scope.storage ?? defaultSessionStorage();
+	await awaitSessionArtifactsCopied(transcriptName);
 	const subdirectory = transcriptName.slice(0, -6);
 	// A key-indexed store lists only directories it loaded: the session's own subdirectory, with every level under it,
 	// read again so the listing holds what other processes wrote there.
