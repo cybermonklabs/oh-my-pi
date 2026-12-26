@@ -474,13 +474,18 @@ Bun.spawn = ((...args: Parameters<typeof Bun.spawn>) => {
 	] as const)(
 		"never runs the command when %s",
 		async (_name, start) => {
-			// The hold makes cancellation happen before launch. Its `passed` marker distinguishes an exited
-			// supervisor from one that progressed beyond the gate before cancellation took effect.
+			// The subreaper is held before its own code runs until the stop has been
+			// requested, so the stop comes before the launch however slowly this
+			// process runs. It is released at once: the stop must end it before it
+			// launches the cancelled command, not wait out a grace period during
+			// which the command starts.
 			await withTempDir(async dir => {
 				const marker = path.join(dir, "ran");
 				const hold = await holdBeforeLaunch(dir);
 				const child = start(["/bin/sh", "-c", `echo ran > '${marker}'; sleep 5`], hold.env);
 				await hold.release();
+				// wait() settles once the subreaper has exited, and a subreaper writes
+				// `passed` before it can launch anything, so both checks are final.
 				expect(await rejection(child.wait())).toBeInstanceOf(AbortError);
 				expect(await fs.exists(hold.passed)).toBe(false);
 				expect(await fs.exists(marker)).toBe(false);
