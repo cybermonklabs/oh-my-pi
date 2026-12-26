@@ -7,6 +7,8 @@
  * waits are wall-clock bounds, since no fake clock drives PostgreSQL's idle timeout, a statement timeout or a
  * socket's close.
  */
+import path from "node:path";
+import { SQL } from "bun";
 import { expect, spyOn, test } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type {
@@ -38,6 +40,22 @@ const FINAL = "terminal reply";
 const FINAL_EDITED = "terminal REPLY";
 const LATER = "next user turn";
 const APPLIED = "SqlSessionStorage found a write already applied";
+/**
+ * The `ALTER TABLE` statements `docs/session.md` gives for a write id table an earlier build left, read from the
+ * document itself: an operator on that very table is who runs them, so what they say is what such a table gets.
+ */
+async function documentedWriteIdColumns(): Promise<string[]> {
+	const doc = path.resolve(import.meta.dir, "..", "..", "..", "..", "docs", "session.md");
+	const text = await Bun.file(doc).text();
+	const statements = [...text.matchAll(/^ALTER TABLE .*omp_session_files_write_ids[^;]*;/gm)].map(match => match[0]);
+	if (statements.length !== 2) throw new Error(`${doc} gives ${statements.length} ALTER statements, not 2`);
+	return statements;
+}
+
+/** The start of every log line the store writes when it stamps no write id at all. */
+const STAMPS_NONE = "SqlSessionStorage stamps no write id";
+/** The bound the write id table's migration puts on its own `ACCESS EXCLUSIVE` wait (`sql-session-storage.ts`). */
+const WRITE_ID_MIGRATION_LOCK_BOUND_MS = 2000;
 const KEPT = "Session write kept to send again: its commit's outcome is unknown";
 const BACKEND_PID = "SELECT pg_catalog.pg_backend_pid() AS pid";
 const STOPPED = "SqlSessionStorage stopped waiting to release a session lease; it expires on its own";
@@ -111,6 +129,27 @@ async function writeIdOf(db: LeaseDb, file: string): Promise<unknown> {
 async function rowXmin(db: LeaseDb, file: string): Promise<unknown> {
 	const [row] = await db.sql(`SELECT xmin::text AS x FROM ${db.table} WHERE path = @1`, [file]);
 	return row?.x;
+}
+
+/** The row version (`xmin`) the write id table recorded for `file`'s stamping write, `undefined` for none. */
+async function writeVersionOf(db: LeaseDb, file: string): Promise<unknown> {
+	const [row] = await db.sql(`SELECT write_version FROM ${db.table}_write_ids WHERE path = @1`, [file]);
+	return row?.write_version;
+}
+
+/**
+ * The `CREATE TABLE` statement `docs/session.md` gives for the write id table, read from the document itself: a
+ * deployment whose login may not create the table runs that statement by hand, so what it says is what such a
+ * deployment gets.
+ */
+async function documentedWriteIdTable(): Promise<string> {
+	const doc = path.resolve(import.meta.dir, "..", "..", "..", "..", "docs", "session.md");
+	const text = await Bun.file(doc).text();
+	const start = text.indexOf("CREATE TABLE IF NOT EXISTS public.omp_session_files_write_ids");
+	if (start < 0) throw new Error(`${doc} gives no CREATE TABLE statement for the write id table`);
+	const end = text.indexOf(";", start);
+	if (end < 0) throw new Error(`${doc} leaves the write id table's CREATE TABLE statement unterminated`);
+	return text.slice(start, end + 1);
 }
 
 /** The `already applied` answers `debug` (a spy on `logger.debug`) saw for `operation`. */
@@ -825,6 +864,990 @@ for (const { name, sameMs, stampsId } of [
 }
 
 /**
+ * An APPEND is held to the revision it was written from, the row version included. The length, the millisecond
+ * and the write id are each a writer's to leave exactly as this store's own append left them — a writer whose
+ * login can write the transcript but cannot reach the write id table leaves all three — so without the version
+ * the append went on top of that writer's committed bytes. Each case runs beside its control, where nothing else
+ * wrote and the append lands.
+ */
+for (const foreign of [true, false] as const) {
+	postgresTest(
+		foreign
+			? "an append over this store's own revision is refused when another writer left equal-length bytes in the same millisecond under the same id"
+			: "an append over this store's own revision lands when nothing else wrote",
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES!);
+			const storage = await db.open({ lease: STILL });
+			using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+			using _error = spyOn(logger, "error").mockImplementation(() => {});
+			const file = db.dir.join("append-revision.jsonl");
+			const first = "0123456789abcdef0123456789abcd01";
+			await storage.writeText(file, "");
+			const writer = storage.openWriter(file);
+			await writer.append(`${FINAL}\n`, first);
+			expect(await writeIdOf(db, file)).toBe(first);
+			const left = await rowXmin(db, file);
+			expect(await writeVersionOf(db, file)).toBe(left);
+			if (foreign) {
+				// A different body of the same length, in the same millisecond: the row keeps this store's write id
+				// and recorded version, which that login cannot reach, and only the row's own version moves.
+				await db.sql(`UPDATE ${db.table}_parts SET content = @1 WHERE path = @2`, [`${LATER}\n`, file]);
+				await db.sql(`UPDATE ${db.table} SET mtime_ms = mtime_ms WHERE path = @1`, [file]);
+				expect((await db.row(file))?.content).toBe(`${LATER}\n`);
+				expect(await writeIdOf(db, file)).toBe(first);
+				expect(await rowXmin(db, file)).not.toBe(left);
+			}
+			const next = writer.append(`${SEED}\n`, "0123456789abcdef0123456789abcd02");
+			if (foreign) await expect(next).rejects.toThrow();
+			else await next;
+			await writer.close().catch(() => undefined);
+			// The other writer's bytes are kept exactly; with no other writer the append is there.
+			expect((await db.row(file))?.content).toBe(foreign ? `${LATER}\n` : `${FINAL}\n${SEED}\n`);
+		},
+		SLOW,
+	);
+}
+
+/**
+ * The same through the product: a real `SessionManager` whose turn goes to the store as an append. Its second
+ * turn must not land on top of another writer's equal-length, same-millisecond bytes; the session goes on in a
+ * sibling instead, as it does for every other revision the store refuses.
+ */
+postgresTest(
+	"a session's next turn does not append over another writer's equal-length bytes left in the same millisecond",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const fault = faults(db);
+		const { manager, file } = await seededManager(db, fault.wrap);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		manager.appendMessage(assistant(FINAL));
+		await manager.flush();
+		const stored = await db.row(file);
+		if (!stored) throw new Error("Expected the stored transcript");
+		const edited = stored.content.replace(FINAL, FINAL_EDITED);
+		expect(Buffer.byteLength(edited)).toBe(stored.byteLen);
+		// As a writer that cannot reach the write id table does: the bytes change, the length, the millisecond and
+		// the write id stay, and the row's own version moves.
+		await db.sql(`UPDATE ${db.table}_parts SET content = replace(content, @1, @2) WHERE path = @3`, [
+			FINAL,
+			FINAL_EDITED,
+			file,
+		]);
+		await db.sql(`UPDATE ${db.table} SET mtime_ms = mtime_ms WHERE path = @1`, [file]);
+		expect((await db.row(file))?.content).toBe(edited);
+		manager.appendMessage(userTurn(LATER));
+		await manager.flush().catch(() => undefined);
+		// The other writer's bytes are kept exactly; this session went on in a sibling.
+		expect((await db.row(file))?.content).toBe(edited);
+		const sibling = manager.getSessionFile();
+		expect(sibling).not.toBe(file);
+		expect((await messages(db, sibling!)).slice(0, 2)).toEqual([SEED, FINAL]);
+		await manager.close();
+	},
+	SLOW,
+);
+
+/**
+ * A resend is answered "already applied" for the row ITS OWN write left. A write that landed and lost its COMMIT
+ * answer leaves its id, its digest, its length and its millisecond on the row; a writer that cannot reach the
+ * write id table then commits another body of the same length in the same millisecond, and every one of those
+ * four is still the resend's. Only the version the write recorded with its id parts them. Answering the resend
+ * there also made the next checked write adopt the other writer's row as its own base, which put the resend's
+ * bytes back over it.
+ */
+for (const write of ["full write", "append"] as const) {
+	postgresTest(
+		`a resend of a ${write} whose answer was lost is refused when another writer left equal-length bytes in the same millisecond`,
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES!);
+			const fault = faults(db);
+			const storage = await db.open({ lease: STILL, wrap: fault.wrap });
+			using debug = spyOn(logger, "debug").mockImplementation(() => {});
+			using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+			using _error = spyOn(logger, "error").mockImplementation(() => {});
+			const file = db.dir.join("resend-revision.jsonl");
+			const seeded = `${SEED}\n`;
+			await storage.writeText(file, seeded);
+			const before = (await db.row(file))?.byteLen;
+			// This store's write lands; its COMMIT answer never comes back, so the write is kept to send again.
+			const leg = write === "append" ? "append-commit" : "swap-commit";
+			fault.set({ legs: [leg], kind: "lost-reply" });
+			if (write === "append") {
+				const writer = storage.openWriter(file);
+				await expect(writer.append(`${FINAL}\n`, "0123456789abcdef0123456789abcd03")).rejects.toThrow();
+				await writer.close().catch(() => undefined);
+			} else {
+				await expect(storage.writeTextAtomic(file, `${FINAL}\n`, { expectedSize: before })).rejects.toThrow();
+			}
+			expect(fault.observed.map(({ leg: met, kind }) => `${met} ${kind}`)).toEqual([`${leg} lost-reply`]);
+			const landed = write === "append" ? `${SEED}\n${FINAL}\n` : `${FINAL}\n`;
+			expect((await db.row(file))?.content).toBe(landed);
+			const id = await writeIdOf(db, file);
+			const version = await rowXmin(db, file);
+			expect(await writeVersionOf(db, file)).toBe(version);
+			// Another writer's body of the same length, in the same millisecond, under this write's own id and
+			// digest: its login cannot reach the write id table, so only the row's own version moves.
+			const other = landed.replace(FINAL, FINAL_EDITED);
+			expect(Buffer.byteLength(other)).toBe(Buffer.byteLength(landed));
+			await db.sql(`UPDATE ${db.table}_parts SET content = '' WHERE path = @1`, [file]);
+			await db.sql(`UPDATE ${db.table} SET content = @1, mtime_ms = mtime_ms WHERE path = @2`, [other, file]);
+			expect((await db.row(file))?.content).toBe(other);
+			expect(await writeIdOf(db, file)).toBe(id);
+			expect(await writeVersionOf(db, file)).toBe(version);
+			expect(await rowXmin(db, file)).not.toBe(version);
+			// The resend is a conflict, not an answer for a row the store no longer holds.
+			await expect(storage.resolveWrites!(file)).rejects.toThrow();
+			expect(appliedAnswers(debug, write === "append" ? "append" : "writeFullStream")).toEqual([]);
+			expect((await db.row(file))?.content).toBe(other);
+			// And the checked write after it is held to the other writer's row, not to the resend's answer.
+			await expect(
+				storage.writeTextAtomic(file, seeded, { expectedSize: Buffer.byteLength(other) }),
+			).rejects.toThrow();
+			expect((await db.row(file))?.content).toBe(other);
+		},
+		SLOW,
+	);
+}
+
+/**
+ * A move carries a session's bytes to another path under this store's write id, so it is held to the revision it
+ * was made over by the same rule: another writer's equal-length, same-millisecond body, left under the id this
+ * store's own write put there, is not this session's to move.
+ */
+postgresTest(
+	"a move of a row another writer left equal-length bytes on, in the same millisecond, is refused",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const storage = await db.open({ lease: STILL });
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		const file = db.dir.join("moved-revision.jsonl");
+		const target = db.dir.join("moved-target.jsonl");
+		await storage.writeText(file, `${FINAL}\n`);
+		const id = await writeIdOf(db, file);
+		const left = await rowXmin(db, file);
+		// Another writer's body of the same length, in the same millisecond, with the write id left as it found it.
+		await db.sql(`UPDATE ${db.table}_parts SET content = '' WHERE path = @1`, [file]);
+		await db.sql(`UPDATE ${db.table} SET content = @1, mtime_ms = mtime_ms WHERE path = @2`, [`${LATER}\n`, file]);
+		expect(await writeIdOf(db, file)).toBe(id);
+		expect(await rowXmin(db, file)).not.toBe(left);
+		await expect(storage.rename(file, target)).rejects.toThrow();
+		// Nothing moved: the other writer's bytes are still where they were, and the destination has no row.
+		expect((await db.row(file))?.content).toBe(`${LATER}\n`);
+		expect(await db.row(target)).toBeUndefined();
+	},
+	SLOW,
+);
+
+/**
+ * A move's REPLAY is answered by the destination's write id, which no writer that cannot reach the write id
+ * table puts there: the move landed, and a committed move must not be reported as failed. What the id does not
+ * say is that the destination still holds the bytes the move put there, and the row's version does not say it
+ * either — it moves for another writer's body and for a bare touch alike. So the destination is recorded at the
+ * version the move COMMITTED, and the write that would go over whatever is there now is the one refused. This
+ * case drives the touch, which needs no other writer at all: an operator's no-op `UPDATE`, or a column type
+ * change that rewrites the table. The case where the bytes really did change is the `edited: true` row below,
+ * which is the same code path — nothing here can tell the two apart, by this member's own thesis.
+ * `docs/session.md` states the behaviour under "Maintenance on the session table".
+ */
+postgresTest(
+	"a move replay is answered after an operator's no-op UPDATE moved the destination's version, and the write after it is refused",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const fault = faults(db);
+		const storage = await db.open({ lease: STILL, wrap: fault.wrap });
+		using debug = spyOn(logger, "debug").mockImplementation(() => {});
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		const src = db.dir.join("move-touch-src.jsonl");
+		const dst = db.dir.join("move-touch-dst.jsonl");
+		await storage.writeText(src, `${FINAL}\n`);
+		fault.set({ legs: ["move-commit"], kind: "lost-reply" });
+		await expect(storage.rename(src, dst)).rejects.toThrow();
+		expect((await db.row(dst))?.content).toBe(`${FINAL}\n`);
+		const landed = await rowXmin(db, dst);
+		// Another client touches the row and changes nothing the store checks but its version.
+		await db.sql(`UPDATE ${db.table} SET title = title WHERE path = @1`, [dst]);
+		expect(await rowXmin(db, dst)).not.toBe(landed);
+		expect(await writeVersionOf(db, dst)).toBe(landed);
+		expect((await db.row(dst))?.content).toBe(`${FINAL}\n`);
+		// The move landed, so it is answered: a committed move is never reported as failed here.
+		await storage.resolveWrites!(dst);
+		expect(appliedAnswers(debug, "move")).toHaveLength(1);
+		// The store cannot tell that touch from another writer's body, so the write after it is refused.
+		await expect(
+			storage.writeTextAtomic(dst, `${SEED}\n`, { expectedSize: Buffer.byteLength(`${FINAL}\n`) }),
+		).rejects.toThrow();
+		expect((await db.row(dst))?.content).toBe(`${FINAL}\n`);
+		// A direct client gets out of it by reading again: the refresh marks the entry foreign, and a foreign
+		// revision carries no write id of this store's, so the write after it is held to what the read gave and
+		// lands. `SessionManager` never takes this path for this error (see the fork case below).
+		await storage.refresh?.();
+		await storage.writeTextAtomic(dst, `${SEED}\n`, { expectedSize: Buffer.byteLength(`${FINAL}\n`) });
+		expect((await db.row(dst))?.content).toBe(`${SEED}\n`);
+	},
+	SLOW,
+);
+
+/**
+ * The deployment this change exists for already HAS a write id table: an earlier build of this change made it,
+ * or its operator ran an earlier form of the statement by hand. `CREATE TABLE IF NOT EXISTS` does nothing for
+ * such a table, and a store that finds it short of a column it declares stamps nothing at all — the remedy would
+ * miss the deployment that motivated it. Start-up adds the missing columns, as it does for the session table's
+ * own later columns. Each case starts from a table of this change's earlier shapes.
+ */
+for (const earlier of [
+	"path TEXT PRIMARY KEY, write_id TEXT NOT NULL",
+	"path TEXT PRIMARY KEY, write_id TEXT NOT NULL, write_digest TEXT",
+] as const) {
+	postgresTest(
+		`a write id table of (${earlier.replace(/ TEXT[^,]*/g, "")}) is given the columns it lacks, and the store stamps writes on it`,
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES!);
+			await db.sql(`CREATE TABLE public.${db.table}_write_ids (${earlier})`);
+			using warn = spyOn(logger, "warn").mockImplementation(() => {});
+			using _error = spyOn(logger, "error").mockImplementation(() => {});
+			const storage = await db.open({ lease: STILL });
+			expect(storage.stampsWrites?.()).toBe(true);
+			expect(warn.mock.calls.filter(([message]) => String(message).startsWith(STAMPS_NONE))).toEqual([]);
+			const file = db.dir.join("migrated.jsonl");
+			await storage.writeText(file, `${SEED}\n`);
+			expect(await writeIdOf(db, file)).toMatch(/^[0-9a-f]{32}$/);
+			expect(await writeVersionOf(db, file)).toBe(await rowXmin(db, file));
+		},
+		SLOW,
+	);
+}
+
+/**
+ * The write id table is the one OPTIONAL thing start-up makes, so nothing its migration meets may fail the open:
+ * a store that cannot add the columns must run without write ids, never without a session store. These cases
+ * drive the two shapes that are not a privilege refusal — a server error raised by an event trigger, and a
+ * relation of that name which is no ordinary table — and each asserts the open SURVIVES and the session is
+ * stored. Before this, the migration's error went out to the start-up transaction and rolled back the session,
+ * parts, blob, reference and lease tables with it.
+ */
+postgresTest(
+	"an event trigger that refuses the write id table's ALTER leaves the store open, without write ids",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const guard = `${db.table}_guard`;
+		await db.sql(`CREATE TABLE public.${db.table}_write_ids (path TEXT PRIMARY KEY, write_id TEXT NOT NULL)`);
+		await db.sql(
+			`CREATE FUNCTION public.${guard}() RETURNS event_trigger LANGUAGE plpgsql AS ` +
+				"$$ BEGIN RAISE EXCEPTION 'this database refuses ALTER TABLE'; END $$",
+		);
+		await db.sql(
+			`CREATE EVENT TRIGGER ${guard} ON ddl_command_start WHEN TAG IN ('ALTER TABLE') ` +
+				`EXECUTE FUNCTION public.${guard}()`,
+		);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		try {
+			const storage = await db.open({ lease: STILL });
+			// The open stands: the session is stored, and only the write ids are gone.
+			expect(storage.stampsWrites?.()).toBe(false);
+			const file = db.dir.join("guarded.jsonl");
+			await storage.writeText(file, `${SEED}\n`);
+			expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+		} finally {
+			await db.sql(`DROP EVENT TRIGGER IF EXISTS ${guard}`);
+			await db.sql(`DROP FUNCTION IF EXISTS public.${guard}()`);
+		}
+	},
+	SLOW,
+);
+
+postgresTest(
+	"a relation of the write id table's name that is no ordinary table is left alone, and the store opens without write ids",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		// A view of that name: `ALTER TABLE … ADD COLUMN` on it is `42809`, which must not reach the open.
+		await db.sql(`CREATE VIEW public.${db.table}_write_ids AS SELECT 'x'::text AS path, 'y'::text AS write_id`);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		try {
+			const storage = await db.open({ lease: STILL });
+			expect(storage.stampsWrites?.()).toBe(false);
+			const file = db.dir.join("viewed.jsonl");
+			await storage.writeText(file, `${SEED}\n`);
+			expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+		} finally {
+			await db.sql(`DROP VIEW IF EXISTS public.${db.table}_write_ids`);
+		}
+	},
+	SLOW,
+);
+
+/**
+ * What the relation IS can change after the plan is made and before the `ALTER TABLE` runs: another connection
+ * can make it a child of some other table. The look happens under the relation's own ACCESS EXCLUSIVE lock, the
+ * one the `ALTER` itself takes, so nothing can slip between them. The store is stopped here at the statement
+ * that sets the lock bound, which is before the lock and the look and after the plan the start-up transaction
+ * was entered with.
+ */
+postgresTest(
+	"a write id table made a child of another table before the ALTER is left alone",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const writeIds = `public.${db.table}_write_ids`;
+		const base = `public.${db.table}_base`;
+		await db.sql(`CREATE TABLE ${base} (path TEXT NOT NULL, write_id TEXT NOT NULL)`);
+		await db.sql(`CREATE TABLE ${writeIds} (path TEXT PRIMARY KEY, write_id TEXT NOT NULL)`);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		const atBound = Promise.withResolvers<void>();
+		const goOn = Promise.withResolvers<void>();
+		let stopped = false;
+		const holdBeforeAlter = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			transaction: callback => client.transaction(callback),
+			end: () => client.end?.() ?? Promise.resolve(),
+			async reserve() {
+				const connection = await client.reserve!();
+				return {
+					close: () => connection.close(),
+					release: () => connection.release(),
+					async unsafe(query, values) {
+						if (!stopped && query.startsWith("SET LOCAL lock_timeout = ")) {
+							stopped = true;
+							atBound.resolve();
+							await goOn.promise;
+						}
+						return connection.unsafe(query, values);
+					},
+				};
+			},
+		});
+		try {
+			const held = db.open({ lease: STILL, wrap: holdBeforeAlter });
+			await within(atBound.promise, 20_000, "the store to reach its migration's lock bound");
+			await db.sql(`ALTER TABLE ${writeIds} INHERIT ${base}`);
+			goOn.resolve();
+			const storage = await held;
+			expect(storage.stampsWrites?.()).toBe(false);
+			// The relation it looked at is not the one it planned for, so it added nothing to it.
+			const columns = await db.sql(
+				"SELECT a.attname::text AS column FROM pg_catalog.pg_attribute AS a " +
+					"WHERE a.attrelid = pg_catalog.to_regclass(@1) AND a.attnum > 0 AND NOT a.attisdropped " +
+					"ORDER BY a.attnum",
+				[writeIds],
+			);
+			expect(columns.map(row => String(row.column))).toEqual(["path", "write_id"]);
+			const file = db.dir.join("attached.jsonl");
+			await storage.writeText(file, `${SEED}\n`);
+			expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+		} finally {
+			await db.sql(`ALTER TABLE IF EXISTS ${writeIds} NO INHERIT ${base}`).catch(() => undefined);
+			await db.sql(`DROP TABLE IF EXISTS ${base} CASCADE`);
+		}
+	},
+	SLOW,
+);
+
+/**
+ * The statements `docs/session.md` gives an operator are run by an operator whose table is the legacy one this
+ * change is about — which is the table most likely to have a child. Run as the document gives them, against a
+ * parent with a child, they must leave that child alone. `ALTER TABLE` without `ONLY` adds the column to every
+ * child as well; with `ONLY` PostgreSQL refuses the statement on a parent (`42P16`, "column must be added to
+ * child tables too"), which tells the operator rather than changing a table they did not name.
+ */
+postgresTest(
+	"the ALTER statements in docs/session.md are refused on a table with children, and change neither it nor them",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const parent = `public.${db.table}_write_ids`;
+		const child = `${parent}_child`;
+		await db.sql(`CREATE TABLE ${parent} (path TEXT PRIMARY KEY, write_id TEXT NOT NULL)`);
+		await db.sql(`CREATE TABLE ${child} (note TEXT) INHERITS (${parent})`);
+		try {
+			for (const statement of await documentedWriteIdColumns()) {
+				await expect(db.sql(statement.replaceAll("public.omp_session_files_write_ids", parent))).rejects.toThrow(
+					/column must be added to child tables too/,
+				);
+			}
+			const columns = await db.sql(
+				"SELECT c.relname::text AS relation, a.attname::text AS column FROM pg_catalog.pg_attribute AS a " +
+					"JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid WHERE a.attnum > 0 AND NOT a.attisdropped " +
+					"AND c.oid IN (pg_catalog.to_regclass(@1), pg_catalog.to_regclass(@2)) ORDER BY c.relname, a.attnum",
+				[parent, child],
+			);
+			expect(columns.map(row => `${String(row.relation)}.${String(row.column)}`)).toEqual([
+				`${db.table}_write_ids.path`,
+				`${db.table}_write_ids.write_id`,
+				`${db.table}_write_ids_child.path`,
+				`${db.table}_write_ids_child.write_id`,
+				`${db.table}_write_ids_child.note`,
+			]);
+		} finally {
+			await db.sql(`DROP TABLE IF EXISTS ${parent} CASCADE`);
+		}
+	},
+	SLOW,
+);
+
+/**
+ * A store whose plan was made before another store migrated the table has nothing left to run, and must not ask
+ * for the table's `ACCESS EXCLUSIVE` lock to find that out: a reader holding `ACCESS SHARE` would make it wait
+ * out its whole bound and hold every later reader behind its queued request, all for a migration it then does
+ * not issue. It looks first, and takes the lock only with something to run.
+ */
+postgresTest(
+	"a store whose migration was already done opens behind a reader's lock, and stamps",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const writeIds = `public.${db.table}_write_ids`;
+		await db.sql(`CREATE TABLE ${writeIds} (path TEXT PRIMARY KEY, write_id TEXT NOT NULL)`);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		const atLock = Promise.withResolvers<void>();
+		const goOn = Promise.withResolvers<void>();
+		let stopped = false;
+		const holdAtLock = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			transaction: callback => client.transaction(callback),
+			end: () => client.end?.() ?? Promise.resolve(),
+			async reserve() {
+				const connection = await client.reserve!();
+				return {
+					close: () => connection.close(),
+					release: () => connection.release(),
+					async unsafe(query, values) {
+						if (!stopped && query.startsWith("SELECT pg_advisory_xact_lock(")) {
+							stopped = true;
+							atLock.resolve();
+							await goOn.promise;
+						}
+						return connection.unsafe(query, values);
+					},
+				};
+			},
+		});
+		const held = db.open({ lease: STILL, wrap: holdAtLock });
+		await within(atLock.promise, 20_000, "the store to reach the start-up lock");
+		// Another store migrates the table while the first waits with its stale plan.
+		expect((await db.open({ lease: STILL })).stampsWrites?.()).toBe(true);
+		// A reader takes ACCESS SHARE and keeps it: an ACCESS EXCLUSIVE request would wait out its whole bound.
+		const reader = new SQL(POSTGRES!);
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const holdingRead = reader.transaction(async transaction => {
+			await transaction.unsafe(`LOCK TABLE ${writeIds} IN ACCESS SHARE MODE`);
+			reading.resolve();
+			await release.promise;
+		});
+		try {
+			await within(reading.promise, 20_000, "the reader to take its lock");
+			const at = performance.now();
+			goOn.resolve();
+			// It finds nothing to run, so it never asks for the lock the reader holds: asking would wait out the
+			// whole 2 s bound of the migration's `lock_timeout` and queue every later reader behind the request.
+			const first = await within(held, 20_000, "the store to open behind the reader's lock");
+			expect(performance.now() - at).toBeLessThan(WRITE_ID_MIGRATION_LOCK_BOUND_MS * 0.75);
+			expect(first.stampsWrites?.()).toBe(true);
+			const file = db.dir.join("stale.jsonl");
+			await first.writeText(file, `${SEED}\n`);
+			expect(await writeIdOf(db, file)).toMatch(/^[0-9a-f]{32}$/);
+		} finally {
+			release.resolve();
+			await holdingRead.catch(() => undefined);
+			await reader.end().catch(() => undefined);
+		}
+	},
+	SLOW,
+);
+
+/**
+ * The relation the catalogue guard alone stops. Measured on 16.16 and 18.7, with the statement this store ships:
+ * a partitioned parent and a legacy inheritance parent refuse `ALTER TABLE ONLY … ADD COLUMN` with `42P16`, a
+ * partition child and a view refuse it with `42809` — but a LEGACY INHERITANCE CHILD takes it and gains the
+ * column. `ONLY` does not stop that one and the savepoint never sees an error to catch; only `inherits` does.
+ */
+postgresTest(
+	"a write id table that is a legacy inheritance child keeps its columns, and the store opens without write ids",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const base = `public.${db.table}_base`;
+		const writeIds = `public.${db.table}_write_ids`;
+		// Exactly the columns the store declares, so nothing but `inherits` stands between this relation and the
+		// `ALTER`: an extra column of its own would be refused by the shape check before the guard was reached.
+		await db.sql(`CREATE TABLE ${base} (path TEXT NOT NULL, write_id TEXT NOT NULL)`);
+		await db.sql(`CREATE TABLE ${writeIds} () INHERITS (${base})`);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		try {
+			const storage = await db.open({ lease: STILL });
+			expect(storage.stampsWrites?.()).toBe(false);
+			const columns = await db.sql(
+				"SELECT a.attname::text AS column FROM pg_catalog.pg_attribute AS a " +
+					"WHERE a.attrelid = pg_catalog.to_regclass(@1) AND a.attnum > 0 AND NOT a.attisdropped " +
+					"ORDER BY a.attnum",
+				[writeIds],
+			);
+			expect(columns.map(row => String(row.column))).toEqual(["path", "write_id"]);
+			const file = db.dir.join("child.jsonl");
+			await storage.writeText(file, `${SEED}\n`);
+			expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+		} finally {
+			await db.sql(`DROP TABLE IF EXISTS ${writeIds}`);
+			await db.sql(`DROP TABLE IF EXISTS ${base} CASCADE`);
+		}
+	},
+	SLOW,
+);
+
+/**
+ * The same rule as the wrong type, for every other shape the start-up check refuses a table for that its columns
+ * already say: a default, a generated or identity column, a column the store does not declare. No column this
+ * migration could add makes such a table one the store writes to, so it takes no lock on it and adds none.
+ */
+for (const shape of [
+	{ name: "a column with a default", ddl: "write_digest TEXT NOT NULL DEFAULT ''" },
+	{ name: "a generated column", ddl: "write_digest TEXT GENERATED ALWAYS AS (path) STORED" },
+	{ name: "a column the store does not declare", ddl: "write_digest TEXT, note TEXT" },
+] as const) {
+	postgresTest(
+		`a write id table with ${shape.name} is left as it is`,
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES!);
+			const writeIds = `public.${db.table}_write_ids`;
+			await db.sql(`CREATE TABLE ${writeIds} (path TEXT PRIMARY KEY, write_id TEXT NOT NULL, ${shape.ddl})`);
+			using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+			using _error = spyOn(logger, "error").mockImplementation(() => {});
+			const storage = await db.open({ lease: STILL });
+			expect(storage.stampsWrites?.()).toBe(false);
+			const columns = await db.sql(
+				"SELECT a.attname::text AS column FROM pg_catalog.pg_attribute AS a " +
+					"WHERE a.attrelid = pg_catalog.to_regclass(@1) AND a.attnum > 0 AND NOT a.attisdropped " +
+					"ORDER BY a.attnum",
+				[writeIds],
+			);
+			// `write_version` is not there: the table was refused before any statement ran.
+			expect(columns.map(row => String(row.column))).not.toContain("write_version");
+			const file = db.dir.join("refused.jsonl");
+			await storage.writeText(file, `${SEED}\n`);
+			expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+		},
+		SLOW,
+	);
+}
+
+/**
+ * `relhassubclass` stays set after `NO INHERIT` detaches the last child, so a table left standing alone that way
+ * reads as a parent to anything that trusts that flag. What is true now is in `pg_inherits`, and such a table is
+ * one the migration may add to: an `ALTER TABLE ONLY` on it succeeds.
+ */
+postgresTest(
+	"a write id table whose last child was detached is migrated, and the store stamps on it",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const parent = `public.${db.table}_write_ids`;
+		const child = `${parent}_child`;
+		await db.sql(`CREATE TABLE ${parent} (path TEXT PRIMARY KEY, write_id TEXT NOT NULL)`);
+		await db.sql(`CREATE TABLE ${child} (note TEXT) INHERITS (${parent})`);
+		await db.sql(`ALTER TABLE ${child} NO INHERIT ${parent}`);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		try {
+			const storage = await db.open({ lease: STILL });
+			expect(storage.stampsWrites?.()).toBe(true);
+			const file = db.dir.join("detached.jsonl");
+			await storage.writeText(file, `${SEED}\n`);
+			expect(await writeIdOf(db, file)).toMatch(/^[0-9a-f]{32}$/);
+			// The table that was its child keeps its own columns: the statements say ONLY.
+			const columns = await db.sql(
+				"SELECT a.attname::text AS column FROM pg_catalog.pg_attribute AS a " +
+					"WHERE a.attrelid = pg_catalog.to_regclass(@1) AND a.attnum > 0 AND NOT a.attisdropped " +
+					"ORDER BY a.attnum",
+				[child],
+			);
+			expect(columns.map(row => String(row.column))).toEqual(["path", "write_id", "note"]);
+		} finally {
+			await db.sql(`DROP TABLE IF EXISTS ${child}`);
+		}
+	},
+	SLOW,
+);
+
+/**
+ * The type check holds every column the store declares, not only the two this migration adds: a `write_id` of
+ * another type fails the start-up check as surely as a `write_digest` of one, so a table holding it gets nothing
+ * added to it either.
+ */
+postgresTest(
+	"a write id table whose write_id is of another type is left as it is",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const writeIds = `public.${db.table}_write_ids`;
+		await db.sql(`CREATE TABLE ${writeIds} (path TEXT PRIMARY KEY, write_id INTEGER NOT NULL)`);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		const storage = await db.open({ lease: STILL });
+		expect(storage.stampsWrites?.()).toBe(false);
+		const columns = await db.sql(
+			"SELECT a.attname::text AS column FROM pg_catalog.pg_attribute AS a " +
+				"WHERE a.attrelid = pg_catalog.to_regclass(@1) AND a.attnum > 0 AND NOT a.attisdropped " +
+				"ORDER BY a.attnum",
+			[writeIds],
+		);
+		expect(columns.map(row => String(row.column))).toEqual(["path", "write_id"]);
+		const file = db.dir.join("typed.jsonl");
+		await storage.writeText(file, `${SEED}\n`);
+		expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+	},
+	SLOW,
+);
+
+/**
+ * The other relation that is no ordinary table takes the `ALTER` and spreads it: a column added to a
+ * partitioned parent is added to every child. The store does not stamp on such a relation anyway, so altering
+ * one changes a stranger's table for nothing.
+ */
+postgresTest(
+	"a partitioned relation of the write id table's name keeps its columns, parent and child alike",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const parent = `public.${db.table}_write_ids`;
+		await db.sql(`CREATE TABLE ${parent} (path TEXT NOT NULL, write_id TEXT NOT NULL) PARTITION BY LIST (path)`);
+		await db.sql(`CREATE TABLE ${parent}_one PARTITION OF ${parent} FOR VALUES IN ('one')`);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		try {
+			const storage = await db.open({ lease: STILL });
+			expect(storage.stampsWrites?.()).toBe(false);
+			const columns = await db.sql(
+				"SELECT c.relname::text AS relation, a.attname::text AS column FROM pg_catalog.pg_attribute AS a " +
+					"JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid WHERE a.attnum > 0 AND NOT a.attisdropped " +
+					`AND c.oid IN (pg_catalog.to_regclass(@1), pg_catalog.to_regclass(@2)) ORDER BY c.relname, a.attnum`,
+				[parent, `${parent}_one`],
+			);
+			// Neither the parent nor its child gained a column of this store's.
+			expect(columns.map(row => `${String(row.relation)}.${String(row.column)}`)).toEqual([
+				`${db.table}_write_ids.path`,
+				`${db.table}_write_ids.write_id`,
+				`${db.table}_write_ids_one.path`,
+				`${db.table}_write_ids_one.write_id`,
+			]);
+			const file = db.dir.join("partitioned.jsonl");
+			await storage.writeText(file, `${SEED}\n`);
+			expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+		} finally {
+			await db.sql(`DROP TABLE IF EXISTS ${parent} CASCADE`);
+		}
+	},
+	SLOW,
+);
+
+/**
+ * The shape `relkind` alone does not catch: a LEGACY inheritance parent is an ordinary table (`relkind` `r`), and
+ * an `ADD COLUMN` without `ONLY` recurses into its children, so start-up changed a table of someone else's and
+ * then refused the relation for stamping anyway. Two guards hold now, and either alone would: the statements say
+ * `ONLY`, which PostgreSQL refuses on a parent ("column must be added to child tables too") rather than
+ * recursing, and the migration skips a relation standing in an inheritance tree before it comes to that. The
+ * standalone legacy table two cases above is this one's control: it is the same two-column table without the
+ * child, and it migrates and stamps.
+ */
+postgresTest(
+	"a legacy inheritance parent of the write id table's name keeps its columns, and so does its child",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const parent = `public.${db.table}_write_ids`;
+		const child = `${parent}_child`;
+		await db.sql(`CREATE TABLE ${parent} (path TEXT PRIMARY KEY, write_id TEXT NOT NULL)`);
+		await db.sql(`CREATE TABLE ${child} (note TEXT) INHERITS (${parent})`);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		try {
+			const storage = await db.open({ lease: STILL });
+			expect(storage.stampsWrites?.()).toBe(false);
+			const columns = await db.sql(
+				"SELECT c.relname::text AS relation, a.attname::text AS column FROM pg_catalog.pg_attribute AS a " +
+					"JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid WHERE a.attnum > 0 AND NOT a.attisdropped " +
+					"AND c.oid IN (pg_catalog.to_regclass(@1), pg_catalog.to_regclass(@2)) ORDER BY c.relname, a.attnum",
+				[parent, child],
+			);
+			// Neither the parent nor the child this store never reads gained a column of its.
+			expect(columns.map(row => `${String(row.relation)}.${String(row.column)}`)).toEqual([
+				`${db.table}_write_ids.path`,
+				`${db.table}_write_ids.write_id`,
+				`${db.table}_write_ids_child.path`,
+				`${db.table}_write_ids_child.write_id`,
+				`${db.table}_write_ids_child.note`,
+			]);
+			const file = db.dir.join("inherited.jsonl");
+			await storage.writeText(file, `${SEED}\n`);
+			expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+		} finally {
+			await db.sql(`DROP TABLE IF EXISTS ${parent} CASCADE`);
+		}
+	},
+	SLOW,
+);
+
+/**
+ * A store plans its `ADD COLUMN`s BEFORE the start-up lock exists, and makes the plan again under that lock, so
+ * what another store or an operator did meanwhile is what it works from. The interleaving is held rather than
+ * raced: the store is stopped on its own connection at the statement that takes the start-up lock, after its
+ * catalog reads, and let go only once the other change has landed. The two arms are the two shapes that stale
+ * plan meets. **Another store added both columns**: without the re-planning this store ran its stale pair and
+ * met `42701`, `column … already exists`, which failed its open before the migration's savepoint took every
+ * server error. **An operator added only the first**: the stale pair stops at that same `42701`, the savepoint
+ * rolls the whole migration back, and `write_version` is never added — the table stays half migrated and the
+ * store stamps nothing, silently. `docs/session.md` gives those two `ADD COLUMN` statements separately, so a
+ * half-migrated table is what an operator who runs one of them leaves.
+ */
+for (const by of [
+	"another store that opens under the lock",
+	"an operator that adds only the first column",
+	"an operator that adds the first column with another type",
+] as const) {
+	postgresTest(
+		`a store stopped before the start-up lock re-plans under it, after ${by}`,
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES!);
+			const writeIds = `public.${db.table}_write_ids`;
+			await db.sql(`CREATE TABLE ${writeIds} (path TEXT PRIMARY KEY, write_id TEXT NOT NULL)`);
+			using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+			using _error = spyOn(logger, "error").mockImplementation(() => {});
+			const atLock = Promise.withResolvers<void>();
+			const goOn = Promise.withResolvers<void>();
+			let stopped = false;
+			// Every statement this store's start-up transaction sends, for the order its migration takes them in.
+			const sent: string[] = [];
+			// Stops this store's start-up transaction at `SELECT pg_advisory_xact_lock(…)`: its catalog reads are
+			// done, its plan is made, and it holds no lock yet, so the other change may land.
+			const holdAtLock = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+				options: client.options,
+				unsafe: (query, values) => client.unsafe(query, values),
+				transaction: callback => client.transaction(callback),
+				end: () => client.end?.() ?? Promise.resolve(),
+				async reserve() {
+					const connection = await client.reserve!();
+					return {
+						close: () => connection.close(),
+						release: () => connection.release(),
+						async unsafe(query, values) {
+							sent.push(query);
+							if (!stopped && query.startsWith("SELECT pg_advisory_xact_lock(")) {
+								stopped = true;
+								atLock.resolve();
+								await goOn.promise;
+							}
+							return connection.unsafe(query, values);
+						},
+					};
+				},
+			});
+			const held = db.open({ lease: STILL, wrap: holdAtLock });
+			await within(atLock.promise, 20_000, "the store to reach the start-up lock");
+			const typed = by === "an operator that adds the first column with another type";
+			if (by === "another store that opens under the lock") {
+				const other = await db.open({ lease: STILL });
+				expect(other.stampsWrites?.()).toBe(true);
+			} else {
+				await db.sql(`ALTER TABLE ${writeIds} ADD COLUMN write_digest ${typed ? "INTEGER" : "TEXT"}`);
+			}
+			goOn.resolve();
+			const first = await held;
+			// Whatever was left for it, the store ends up on a whole table and stamps — or, where no column it could
+			// add would make the table one it writes to, it adds none and stamps nothing.
+			expect(first.stampsWrites?.()).toBe(!typed);
+			const columns = await db.sql(
+				"SELECT a.attname::text AS column FROM pg_catalog.pg_attribute AS a " +
+					"WHERE a.attrelid = pg_catalog.to_regclass(@1) AND a.attnum > 0 AND NOT a.attisdropped " +
+					"ORDER BY a.attnum",
+				[writeIds],
+			);
+			expect(columns.map(row => String(row.column))).toEqual(
+				typed ? ["path", "write_id", "write_digest"] : ["path", "write_id", "write_digest", "write_version"],
+			);
+			const file = db.dir.join("raced.jsonl");
+			await first.writeText(file, `${SEED}\n`);
+			if (typed) {
+				// The session is stored all the same; only the write ids are gone.
+				expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+				return;
+			}
+			// No `ALTER TABLE` of this store's goes out before it holds the relation's own lock: between a look and
+			// an `ADD COLUMN` another connection can make the relation a child of some other table, and the look
+			// would then have decided about a relation that is no longer the one being altered.
+			const locked = sent.findIndex(query => query.startsWith("LOCK TABLE ONLY "));
+			const altered = sent.findIndex(query => query.startsWith("ALTER TABLE ONLY "));
+			if (altered < 0) {
+				// Nothing was left to run, so the table's lock was never asked for either.
+				expect(locked).toBe(-1);
+			} else {
+				expect(locked).toBeGreaterThanOrEqual(0);
+				expect(locked).toBeLessThan(altered);
+			}
+			expect(await writeIdOf(db, file)).toMatch(/^[0-9a-f]{32}$/);
+			expect(await writeVersionOf(db, file)).toBe(await rowXmin(db, file));
+		},
+		SLOW,
+	);
+}
+
+/**
+ * What an operator's statement does to an ordinary session, with no move and no other writer: a touch that
+ * changes nothing but the row's version refuses the session's next checked write, and `SessionManager` reads
+ * that refusal as bytes it must not go over — it leaves the stored transcript exactly as it is and goes on under
+ * a NEW session id, whose header names the old one as its parent. These two cases are what `docs/session.md`
+ * states under "Maintenance on the session table"; they are also why narrowing the refusal on one path alone
+ * would change nothing an operator sees, since this is the path every turn takes.
+ */
+postgresTest(
+	"an operator's no-op UPDATE refuses a direct client's next checked write, which lands after a refresh",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const storage = await db.open({ lease: STILL });
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		const file = db.dir.join("touched.jsonl");
+		await storage.writeText(file, `${FINAL}\n`);
+		const left = await rowXmin(db, file);
+		// Changes nothing this store reads but the row's version.
+		await db.sql(`UPDATE ${db.table} SET title = title WHERE path = @1`, [file]);
+		expect(await rowXmin(db, file)).not.toBe(left);
+		expect(await writeVersionOf(db, file)).toBe(left);
+		expect((await db.row(file))?.content).toBe(`${FINAL}\n`);
+		await expect(
+			storage.writeTextAtomic(file, `${SEED}\n`, { expectedSize: Buffer.byteLength(`${FINAL}\n`) }),
+		).rejects.toThrow();
+		expect((await db.row(file))?.content).toBe(`${FINAL}\n`);
+		// One refusal: the refresh reads the row at the version it is at, and the write after it lands.
+		await storage.refresh?.();
+		await storage.writeTextAtomic(file, `${SEED}\n`, { expectedSize: Buffer.byteLength(`${FINAL}\n`) });
+		expect((await db.row(file))?.content).toBe(`${SEED}\n`);
+	},
+	SLOW,
+);
+
+postgresTest(
+	"an operator's no-op UPDATE forks the session: the stored transcript is left as it is and the turn goes to a new id",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const fault = faults(db);
+		const { manager, file } = await seededManager(db, fault.wrap);
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		manager.appendMessage(assistant(FINAL));
+		await manager.flush();
+		const stored = await db.row(file);
+		if (!stored) throw new Error("Expected the stored transcript");
+		const left = await rowXmin(db, file);
+		await db.sql(`UPDATE ${db.table} SET title = title WHERE path = @1`, [file]);
+		expect(await rowXmin(db, file)).not.toBe(left);
+		manager.appendMessage(userTurn(LATER));
+		await manager.flush().catch(() => undefined);
+		// The transcript the operator's statement touched is byte for byte as it was; the turn went elsewhere.
+		expect((await db.row(file))?.content).toBe(stored.content);
+		const sibling = manager.getSessionFile();
+		expect(sibling).not.toBe(file);
+		expect((await messages(db, sibling!)).slice(0, 2)).toEqual([SEED, FINAL]);
+		await manager.close();
+	},
+	SLOW,
+);
+
+for (const edited of [true, false] as const) {
+	postgresTest(
+		edited
+			? "a move replay that is answered records the destination's version, so an equal-length edit after it is kept"
+			: "a move replay that is answered leaves the destination writable when nothing else wrote",
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES!);
+			const fault = faults(db);
+			const storage = await db.open({ lease: STILL, wrap: fault.wrap });
+			using debug = spyOn(logger, "debug").mockImplementation(() => {});
+			using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+			using _error = spyOn(logger, "error").mockImplementation(() => {});
+			const src = db.dir.join("move-record-src.jsonl");
+			const dst = db.dir.join("move-record-dst.jsonl");
+			await storage.writeText(src, `${FINAL}\n`);
+			fault.set({ legs: ["move-commit"], kind: "lost-reply" });
+			await expect(storage.rename(src, dst)).rejects.toThrow();
+			expect((await db.row(dst))?.content).toBe(`${FINAL}\n`);
+			// The replay is answered: nothing else has written, so the destination is still the row the move left.
+			await storage.resolveWrites!(dst);
+			expect(appliedAnswers(debug, "move")).toHaveLength(1);
+			if (edited) {
+				// Only now does another writer leave a different body of the same length, in the same millisecond.
+				await db.sql(`UPDATE ${db.table}_parts SET content = '' WHERE path = @1`, [dst]);
+				await db.sql(`UPDATE ${db.table} SET content = @1, mtime_ms = mtime_ms WHERE path = @2`, [
+					`${LATER}\n`,
+					dst,
+				]);
+			}
+			const held = (await db.row(dst))?.content;
+			const next = storage.writeTextAtomic(dst, `${SEED}\n`, { expectedSize: Buffer.byteLength(`${FINAL}\n`) });
+			if (edited) await expect(next).rejects.toThrow();
+			else await next;
+			// The other writer's bytes are kept exactly; with no other writer the session's own write lands.
+			expect((await db.row(dst))?.content).toBe(edited ? held : `${SEED}\n`);
+		},
+		SLOW,
+	);
+}
+
+/**
+ * The statement `docs/session.md` gives for the write id table is what a deployment whose login may not create
+ * tables runs by hand — the exact case the store's own `CREATE TABLE` exists for. A store that finds a table made
+ * from that statement must stamp writes: a column the store declares and the statement omits leaves that
+ * deployment with no write ids, no resend protection, and every resend refused.
+ */
+postgresTest(
+	"the write id table the statement in docs/session.md makes is one the store stamps writes on",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const documented = await documentedWriteIdTable();
+		expect(documented).toContain("public.omp_session_files_write_ids");
+		await db.sql(documented.replaceAll("public.omp_session_files_write_ids", `public.${db.table}_write_ids`));
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		const storage = await db.open({ lease: STILL });
+		expect(storage.stampsWrites?.()).toBe(true);
+		expect(warn.mock.calls.filter(([message]) => String(message).startsWith(STAMPS_NONE))).toEqual([]);
+		// And a write stamps its id into that very table.
+		const file = db.dir.join("documented.jsonl");
+		await storage.writeText(file, `${SEED}\n`);
+		expect(await writeIdOf(db, file)).toMatch(/^[0-9a-f]{32}$/);
+		expect(await writeVersionOf(db, file)).toBe(await rowXmin(db, file));
+	},
+	SLOW,
+);
+
+/**
+ * A truncate writes the whole row, as a full write does, and says so: its refusals and its answers name
+ * `truncate`, not the method it shares. A reader of the logs cannot tell which write a session lost otherwise.
+ */
+postgresTest(
+	"a truncate whose COMMIT answer was lost is resent and answered under its own name",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const fault = faults(db);
+		const storage = await db.open({ lease: STILL, wrap: fault.wrap });
+		using debug = spyOn(logger, "debug").mockImplementation(() => {});
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using _error = spyOn(logger, "error").mockImplementation(() => {});
+		const file = db.dir.join("truncated.jsonl");
+		await storage.writeText(file, `${SEED}\n`);
+		fault.set({ legs: ["swap-commit"], kind: "lost-reply" });
+		const writer = storage.openWriter(file, { flags: "w" });
+		await expect(writer.flush()).rejects.toThrow();
+		expect((await db.row(file))?.content).toBe("");
+		await storage.resolveWrites!(file);
+		expect(appliedAnswers(debug, "truncate")).toHaveLength(1);
+		expect(appliedAnswers(debug, "writeFull")).toEqual([]);
+		expect((await db.row(file))?.content).toBe("");
+		await writer.close().catch(() => undefined);
+	},
+	SLOW,
+);
+
+/**
  * The already-applied answer belongs to a resend, which carries the bytes of the write whose id it names. An
  * append that is not a resend and happens to carry the row's write id is applied like any other: the store takes
  * its bytes, and the size this storage reports is the one the store holds.
@@ -1302,14 +2325,20 @@ postgresTest(
 		expect(fault.observed.map(({ leg, kind }) => `${leg} ${kind}`)).toEqual(["swap-commit lost-reply"]);
 		expect((await db.row(file))?.content).toBe(wanted);
 		// Another writer commits a DIFFERENT body of the same length, in the same millisecond, under the kept
-		// write's id, and — as a stamping writer does — leaves its OWN digest on the row.
+		// write's id, and — as a stamping writer does — leaves its OWN digest and its own row version on the row.
+		// So every other field of the revision reads as the resend's, and the digest alone parts them.
 		const other = "other!\n";
 		expect(Buffer.byteLength(other)).toBe(Buffer.byteLength(wanted));
 		const [row] = await db.sql(`SELECT mtime_ms FROM ${db.table} WHERE path = @1`, [file]);
 		await db.sql(`UPDATE ${db.table}_parts SET content = '' WHERE path = @1`, [file]);
 		await db.sql(`UPDATE ${db.table} SET content = @1, mtime_ms = @2 WHERE path = @3`, [other, row.mtime_ms, file]);
 		const otherDigest = new Bun.CryptoHasher("sha256").update(other).digest("hex");
-		await db.sql(`UPDATE ${db.table}_write_ids SET write_digest = @1 WHERE path = @2`, [otherDigest, file]);
+		await db.sql(
+			`UPDATE ${db.table}_write_ids SET write_digest = @1, ` +
+				`write_version = (SELECT xmin::text FROM ${db.table} WHERE path = @2) WHERE path = @2`,
+			[otherDigest, file],
+		);
+		expect(await writeVersionOf(db, file)).toBe(await rowXmin(db, file));
 		// The resend's bytes are not the row's, so it is a conflict, not a success for bytes that are gone.
 		await expect(storage.resolveWrites!(file)).rejects.toThrow();
 		expect((await db.row(file))?.content).toBe(other);

@@ -392,11 +392,13 @@ interface DialectQueries {
 	 * hashes it locked, null for none) and, with `idRows`, `stale` and
 	 * `undecided` (null for bytes outside the header window).
 	 *
-	 * With `stamped` (see {@link WriteIdQueries}), `size` also locks the row and reads its time and the write id
-	 * the write id table holds for it, and the statement takes `@wid` and the base it expects (`@base_checked`,
-	 * `@base_absent`, `@base_size`, `@base_mtime`, `@base_id_known`, `@base_id`): a row whose write id is
-	 * `@wid` is the append already applied (`applied`, and nothing changes); else the row grows only while it is
-	 * at the base, and `stamped` sets its write id to `@wid` with the growth.
+	 * With `stamped` (see {@link WriteIdQueries}), `size` also locks the row and reads its time and version and the
+	 * write id, digest and recorded version the write id table holds for it, and the statement takes `@wid` and the
+	 * base it expects (`@base_checked`, `@base_absent`, `@base_size`, `@base_mtime`, `@base_id_known`, `@base_id`,
+	 * `@base_version_known`, `@base_version`): a row whose write id is `@wid`, whose digest is `@digest` and which
+	 * is still at the version that id's write committed is the append already applied (`applied`, and nothing
+	 * changes); else the row grows only while it is at the base, version included, and `stamped` sets its write
+	 * id to `@wid` and its recorded version to the one the growth left.
 	 */
 	pgAppend: ((rung: number, idRows: boolean, stamped: boolean) => Statement) | undefined;
 	/** PostgreSQL: the statements of the write id table (see {@link WriteIdQueries}); unset elsewhere. */
@@ -668,12 +670,14 @@ interface DialectQueries {
 }
 
 /**
- * PostgreSQL: the statements of the write id table, `<table>_write_ids (path, write_id)`: one row per session row a
- * stamping write made, holding that write's id ({@link SessionWriteStamp}), changed in the same transaction as the
- * session row. A table of its own, not a column of the session table: an older build refuses to start on a session
- * table with a column it does not declare, and ignores a table it does not know, so older and newer processes can
- * share one database. An older build's write leaves the row's write id as it was, so a write's base compares the
- * session row's `byte_len` and `mtime_ms` too, which every build sets on every change of the row.
+ * PostgreSQL: the statements of the write id table, `<table>_write_ids (path, write_id, write_digest,
+ * write_version)`: one row per session row a stamping write made, holding that write's id
+ * ({@link SessionWriteStamp}), the digest of the bytes it sent and the row version (`xmin`) it committed, changed
+ * in the same transaction as the session row. A table of its own, not a column of the session table: an older
+ * build refuses to start on a session table with a column it does not declare, and ignores a table it does not
+ * know, so older and newer processes can share one database. An older build's write leaves the row's write id as
+ * it was, so a write's base compares the session row's `byte_len` and `mtime_ms` too, which every build sets on
+ * every change of the row, and its version, which the database sets and no writer can leave as it found it.
  */
 interface WriteIdQueries {
 	/** The table, with its schema. */
@@ -681,12 +685,20 @@ interface WriteIdQueries {
 	/** Make the table, when it is missing. */
 	readonly create: string;
 	/**
+	 * The columns a table from an earlier build of this change lacks, with the statement that adds each: start-up
+	 * runs those a table that is there has not got, as it does for the session table's own later columns.
+	 */
+	readonly addColumns: ReadonlyArray<{ readonly column: string; readonly ddl: string }>;
+	/** Lock the table alone, as its `ALTER TABLE` would: the migration looks at the catalog only under it. */
+	readonly lockTable: string;
+	/**
 	 * `@path`'s session row's revision: its `byte_len`, `mtime_ms`, its row version (`xmin`, the transaction that
-	 * wrote the row) and the write id the table holds for it. Read after the row's lock, in a statement of its own:
-	 * under READ COMMITTED its snapshot then holds every write that held the lock before.
+	 * wrote the row) and the write id, digest and recorded version the table holds for it. Read after the row's
+	 * lock, in a statement of its own: under READ COMMITTED its snapshot then holds every write that held the lock
+	 * before. `write_version` equal to `row_version` says the row is still the one that write id's write left.
 	 */
 	readonly revision: Statement;
-	/** Set `@path`'s write id to `@wid`. */
+	/** Set `@path`'s write id to `@wid`, its digest to `@digest` and its version to the row's own, and return that version. */
 	readonly stamp: Statement;
 	/** Delete `@path`'s write id. */
 	readonly forget: Statement;
@@ -1011,6 +1023,12 @@ interface RevisionRow {
 	write_id: string | null;
 	/** The digest of the bytes the write that stamped the row sent, `null` for a write that sent none. */
 	write_digest: string | null;
+	/**
+	 * The row version (`xmin`) the write that stamped the row committed, as that write's own statement returned
+	 * it, `null` for a row no stamping write of a build that records it made. Equal to {@link row_version} exactly
+	 * while the row is still the one that write left: any other writer moves the row's version and leaves this one.
+	 */
+	write_version: string | null;
 }
 
 /** `rowVersion` row. */
@@ -1702,6 +1720,7 @@ type PgOperation =
 	| "readChunks"
 	| "writeFull"
 	| "writeFullStream"
+	| "truncate"
 	| "append"
 	| "appendBatch"
 	| "updateSessionTitle"
@@ -2212,6 +2231,47 @@ interface IdTableRightsRow {
 	indexed: boolean;
 }
 /**
+ * How long the write id table's migration waits for its `ACCESS EXCLUSIVE` lock. `ALTER TABLE … ADD COLUMN`
+ * takes one, so a reader holding the table would otherwise hold the store's whole open behind it; past this the
+ * statement is refused (`55P03`), the migration is rolled back to its savepoint, and the store opens without
+ * write ids.
+ */
+const WRITE_ID_MIGRATION_LOCK_BOUND_MS = 2000;
+/** The columns the write id table holds, which start-up requires of it and its migration holds to `text`. */
+const WRITE_ID_COLUMNS = ["path", "write_id", "write_digest", "write_version"] as const;
+/**
+ * PostgreSQL: what relation `@table` names, whether this login holds the role that owns it (which `ALTER TABLE`
+ * asks of it), and whether it stands in an inheritance tree — `has_children` for a parent, `inherits` for a
+ * child. No row when nothing of that name is there. The write id table's migration reads it: only an ordinary
+ * table (`relkind` `r`) standing alone is altered. Measured on 16.16 and 18.7, each relation named as the write
+ * id table and given the statement this store ships: a partitioned parent and a legacy inheritance parent refuse
+ * it with `42P16`, a partition child and a view refuse it with `42809`, and a **legacy inheritance CHILD takes
+ * it and gains the column**. So `inherits` is the only term that stops that one relation — `ONLY` does not, and
+ * its own refusals cover the others — and a column added to it is a stranger's table changed for nothing, since
+ * the store's check refuses an inheriting table and never writes there. `has_children` stops the two parents
+ * before their `42P16` rather than after it. `inherits` reads `relispartition` beside `pg_inherits`, as the
+ * store's own check does: a relation marked a partition whose `pg_inherits` row is not there is refused by that
+ * check, so this one refuses it too rather than leaving it to PostgreSQL and the savepoint. Both links are read from `pg_inherits`, which holds what is true now: a table's
+ * `relhassubclass` stays set after `NO INHERIT` detached its last child, and a table left standing alone that
+ * way is one this migration may add to.
+ */
+const PG_RELATION_KIND = statement(
+	"postgres",
+	"SELECT c.relkind::text AS relkind, pg_catalog.pg_has_role(c.relowner, 'USAGE') AS owns, " +
+		"EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS p WHERE p.inhparent = c.oid) AS has_children, " +
+		"(c.relispartition OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhrelid = c.oid)) " +
+		"AS inherits " +
+		"FROM pg_catalog.pg_class AS c WHERE c.oid = pg_catalog.to_regclass(@table)",
+);
+
+/** {@link PG_RELATION_KIND} row. */
+interface RelationKindRow {
+	relkind: string;
+	owns: boolean;
+	has_children: boolean;
+	inherits: boolean;
+}
+/**
  * Whether each of the store's PostgreSQL tables exists, by name, as
  * `CREATE TABLE IF NOT EXISTS` finds it (any relation of that name counts;
  * the table check refuses one that is not an ordinary table),
@@ -2612,20 +2672,24 @@ function buildQueries(
 			`WHERE ${ids}.session_id IS DISTINCT FROM excluded.session_id), ` +
 			`id_gone AS (DELETE FROM ${ids} WHERE path = @path ` +
 			"AND EXISTS (SELECT 1 FROM named AS n WHERE n.sid IS NULL)), ";
-		// Stamped: the row's time, read under the row's lock (a locking read sees the row's latest version, as the size
-		// read does); the row's write id; `done` when a resend's own id is the row's, the append already applied; and
-		// the base the append expects, checked before the row grows. Only a resend is answered `done`: it carries the
-		// bytes of the write whose id it names, where an unrelated append of that id would have its bytes dropped.
-		// The write id of the base is a string, empty for a row that has none, so every append binds values of the
-		// same types and its prepared statement is reused.
+		// Stamped: the row's time and version, read under the row's lock (a locking read sees the row's latest
+		// version, as the size read does); the row's write id, digest and the version that id's write committed;
+		// `done` when a resend's own id is the row's AND the row is still the one that write left, the append
+		// already applied; and the base the append expects, checked before the row grows. Only a resend is answered
+		// `done`: it carries the bytes of the write whose id it names, where an unrelated append of that id would
+		// have its bytes dropped. The write id and the base's version are strings, empty for a row or a base that
+		// has none, so every append binds values of the same types and its prepared statement is reused.
 		const stamping = stamped
 			? `rev AS MATERIALIZED (SELECT mtime_ms, xmin::text AS rev_version FROM ${table} WHERE path = @path FOR NO KEY UPDATE), ` +
-				`wid AS MATERIALIZED (SELECT write_id, write_digest FROM ${writeIdTable} WHERE path = @path), ` +
+				`wid AS MATERIALIZED (SELECT write_id, write_digest, write_version FROM ${writeIdTable} WHERE path = @path), ` +
 				"done AS MATERIALIZED (SELECT 1 AS done FROM size, wid, rev WHERE CAST(@is_resend AS boolean) " +
 				"AND wid.write_id = CAST(@wid AS text) " +
 				// The bytes, not only the metadata: another writer that committed a different body of the same length,
 				// in the same millisecond, under this id must not be answered "already applied" for bytes it never took.
 				"AND wid.write_digest IS NOT DISTINCT FROM CAST(@digest AS text) " +
+				// The row this id's write left, not whatever row carries the id now: a writer that cannot reach this
+				// table leaves the id, the digest, the length and the millisecond, and moves the row's version.
+				"AND wid.write_version IS NOT DISTINCT FROM rev.rev_version " +
 				`AND size.byte_len = ${bigint("@base_size")} + ${len} AND rev.mtime_ms = ${bigint("@mtime")}), `
 			: "";
 		const baseHolds = stamped
@@ -2633,7 +2697,11 @@ function buildQueries(
 				"CAST(@base_absent AS boolean) THEN NOT EXISTS (SELECT 1 FROM size) ELSE EXISTS (SELECT 1 FROM size AS s, " +
 				`rev AS r WHERE s.byte_len = ${bigint("@base_size")} AND r.mtime_ms = ${bigint("@base_mtime")} ` +
 				"AND (NOT CAST(@base_id_known AS boolean) OR (SELECT w.write_id FROM wid AS w) IS NOT DISTINCT FROM " +
-				"NULLIF(CAST(@base_id AS text), ''))) END) "
+				"NULLIF(CAST(@base_id AS text), '')) " +
+				// The base's own row version, where the caller knows it (see SqlSessionStorageBackend.#expectedRowVersion):
+				// the one field of the revision another writer cannot leave as this store's write left it.
+				"AND (NOT CAST(@base_version_known AS boolean) OR r.rev_version IS NOT DISTINCT FROM " +
+				"NULLIF(CAST(@base_version AS text), ''))) END) "
 			: "";
 		const made = sql(
 			// Stamped, the row is always read, under FOR NO KEY UPDATE: the lock the append's own update takes, which
@@ -2649,9 +2717,11 @@ function buildQueries(
 					: `WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} `) +
 				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}${stamped ? ", xmin::text AS row_version" : ""}), ` +
 				(stamped
-					? `stamped AS (INSERT INTO ${writeIdTable} (path, write_id, write_digest) SELECT CAST(@path AS text), ` +
-						"CAST(@wid AS text), CAST(@digest AS text) FROM grown ON CONFLICT (path) DO UPDATE SET " +
-						"write_id = excluded.write_id, write_digest = excluded.write_digest), "
+					? // The version the row's own growth returned goes in with the id: the two are written once, together.
+						`stamped AS (INSERT INTO ${writeIdTable} (path, write_id, write_digest, write_version) ` +
+						"SELECT CAST(@path AS text), CAST(@wid AS text), CAST(@digest AS text), grown.row_version " +
+						"FROM grown ON CONFLICT (path) DO UPDATE SET write_id = excluded.write_id, " +
+						"write_digest = excluded.write_digest, write_version = excluded.write_version), "
 					: "") +
 				// A slot past the parts holds NULL.
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
@@ -3214,19 +3284,49 @@ function buildWriteIdQueries(table: string, writeIds: string, sql: (template: st
 	// writer can leave as it found it, since the database, not the client, gives it. Two writes of equal bytes
 	// length in the same millisecond, under the same write id, are one revision by every other field and two by
 	// this one.
+	//
+	// `write_version` is that same version as the write which stamped the row committed it, written with the id in
+	// the same statement. It is what binds an id to the revision it left: the row is still that write's exactly
+	// while `write_version` and the row's `xmin` are equal, so a replay can be answered for the write's own row
+	// rather than for whatever row carries its id now. Another writer that leaves the bytes' length, the
+	// millisecond and the id as it found them still moves `xmin` and cannot move `write_version`.
 	const revisionOf =
-		`SELECT r.byte_len, r.mtime_ms, r.xmin::text AS row_version, w.write_id, w.write_digest FROM ${table} AS r ` +
-		`LEFT JOIN ${writeIds} AS w ON w.path = r.path WHERE r.path = @path`;
+		`SELECT r.byte_len, r.mtime_ms, r.xmin::text AS row_version, w.write_id, w.write_digest, w.write_version ` +
+		`FROM ${table} AS r LEFT JOIN ${writeIds} AS w ON w.path = r.path WHERE r.path = @path`;
 	return {
 		table: writeIds,
 		create:
 			`CREATE TABLE IF NOT EXISTS ${writeIds} ` +
-			"(path TEXT PRIMARY KEY, write_id TEXT NOT NULL, write_digest TEXT)",
+			"(path TEXT PRIMARY KEY, write_id TEXT NOT NULL, write_digest TEXT, write_version TEXT)",
 		revision: sql(revisionOf),
+		// Taken before the migration looks at the catalog: the relation may be made a child of another table, or
+		// given one, between a look and an `ALTER TABLE`, and this lock is the one the `ALTER` takes anyway.
+		lockTable: `LOCK TABLE ONLY ${writeIds} IN ACCESS EXCLUSIVE MODE`,
+		// A table an earlier build of this change made, or a deployment created by hand from an earlier statement,
+		// has `path` and `write_id` and may have `write_digest`. Start-up adds what is missing, as it does for the
+		// session table's own later columns: without it such a deployment keeps a table the column check refuses,
+		// and stamps nothing at all — and `CREATE TABLE IF NOT EXISTS` would do nothing for it.
+		// `ONLY`: an `ADD COLUMN` without it recurses into the children of an inheritance parent, which is a
+		// relkind `r` table like any other, so the statement alone would change tables this store never reads.
+		// With `ONLY` PostgreSQL refuses it there ("column must be added to child tables too"), which the
+		// migration's savepoint takes, rather than altering a stranger's table; the check below skips such a
+		// relation before it comes to that.
+		//
+		// `IF NOT EXISTS`: the statement that another store already ran is then a no-op rather than `42701`, so
+		// two stores that planned the same column cannot refuse each other whatever order they reach the lock in.
+		// The statement `docs/session.md` gives an operator is the same form.
+		addColumns: [
+			{ column: "write_digest", ddl: `ALTER TABLE ONLY ${writeIds} ADD COLUMN IF NOT EXISTS write_digest TEXT` },
+			{ column: "write_version", ddl: `ALTER TABLE ONLY ${writeIds} ADD COLUMN IF NOT EXISTS write_version TEXT` },
+		],
 		stamp: sql(
-			`INSERT INTO ${writeIds} (path, write_id, write_digest) VALUES (@path, @wid, @digest) ` +
-				"ON CONFLICT (path) DO UPDATE SET write_id = excluded.write_id, write_digest = excluded.write_digest " +
-				`RETURNING (SELECT xmin::text FROM ${table} WHERE path = @path) AS row_version`,
+			// The version is read from the session row this transaction has already written, so it is this
+			// transaction's own: the same value the row's `xmin` carries once it commits.
+			`INSERT INTO ${writeIds} (path, write_id, write_digest, write_version) VALUES (@path, @wid, @digest, ` +
+				`(SELECT xmin::text FROM ${table} WHERE path = @path)) ` +
+				"ON CONFLICT (path) DO UPDATE SET write_id = excluded.write_id, write_digest = excluded.write_digest, " +
+				"write_version = excluded.write_version " +
+				"RETURNING write_version AS row_version",
 		),
 		forget: sql(`DELETE FROM ${writeIds} WHERE path = @path`),
 		forgetGone: count =>
@@ -4529,9 +4629,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
 				if (columns.length === 0) return { present: false, problems };
 				// `write_digest` holds the digest of the bytes each stamped write sent, so a replay is answered for
-				// its own content; a table from an earlier build of this change has no such column, and the store
-				// then stamps nothing rather than answering replays on metadata alone.
-				for (const column of ["path", "write_id", "write_digest"]) {
+				// its own content, and `write_version` the row version that write committed, so a replay is answered
+				// for the row the write itself left; a table from an earlier build of this change has neither column,
+				// and the store then stamps nothing rather than answering replays on metadata alone. `docs/session.md`
+				// states the statement that makes this table: a deployment whose login may not create it runs that
+				// statement itself, and a column missing there leaves the deployment with no resend protection at all.
+				const declared: readonly string[] = WRITE_ID_COLUMNS;
+				for (const column of declared) {
 					const row = columns.find(candidate => candidate.name === column);
 					if (!row) problems.push(`no column ${column}`);
 					else if (row.type_oid !== row.text_oid || Number(row.type_mod) !== -1) {
@@ -4539,9 +4643,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}
 				}
 				for (const row of columns) {
-					if (row.name !== "path" && row.name !== "write_id" && row.name !== "write_digest") {
-						problems.push(`column ${row.name}`);
-					}
+					if (!declared.includes(row.name)) problems.push(`column ${row.name}`);
 					if (row.has_default) problems.push(`a default on column ${row.name}`);
 					if (row.generated !== "") problems.push(`column ${row.name} generated from an expression`);
 					if (row.identity !== "") problems.push(`identity column ${row.name}`);
@@ -5589,7 +5691,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
 		const idStatements = await this.#pgIdStatements(look);
-		const writeIdStatement = await this.#pgWriteIdStatement();
+		const writeIdStatements = await this.#pgWriteIdStatements();
 		// Every table there and nothing of the id or write id table to make, or nothing this login may make: no
 		// start-up lock.
 		if (
@@ -5599,7 +5701,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			look.blobs &&
 			look.refs &&
 			!idStatements?.length &&
-			!writeIdStatement
+			writeIdStatements.length === 0
 		) {
 			return { indexMade: false, ids: idStatements !== undefined };
 		}
@@ -5634,33 +5736,56 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 			if (missing.length > 0) await transaction.unsafe(missing.join("; "));
-			// The write id table, in its own savepoint: a login refused it keeps every other table, and stamps no
-			// write id (see #setUpWriteIds).
-			if (writeIdStatement) {
-				await transaction.unsafe("SAVEPOINT omp_session_write_ids");
+			// The id table's statements first: one of them can be a `CREATE INDEX` over every row, and the write
+			// id table's `ADD COLUMN` takes an ACCESS EXCLUSIVE lock that this transaction holds to its COMMIT,
+			// where every other store's read of that table would queue behind it for the length of the build.
+			// Both are one-time upgrade states, and they meet on the deployment this change is for. It buys the
+			// READER that wait and no more: another store that needs start-up DDL of its own still waits for this
+			// whole transaction on the start-up lock, index build and all.
+			if (idStatements?.length) {
+				// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
+				await transaction.unsafe("SAVEPOINT omp_session_ids");
 				try {
-					await transaction.unsafe(writeIdStatement);
-					await transaction.unsafe("RELEASE SAVEPOINT omp_session_write_ids");
+					for (const idStatement of idStatements) await transaction.unsafe(idStatement);
+					await transaction.unsafe("RELEASE SAVEPOINT omp_session_ids");
 				} catch (err) {
 					if (!isPrivilegeRefusal(err)) throw err;
-					await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_write_ids");
-					logger.debug("SqlSessionStorage keeps no write id table", {
-						table: this.#q.writeIds?.table,
-						reason: toError(err).message,
-					});
+					await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_ids");
+					logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
+					idsMade = false;
 				}
 			}
-			if (!idStatements?.length) return;
-			// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
-			await transaction.unsafe("SAVEPOINT omp_session_ids");
-			try {
-				for (const idStatement of idStatements) await transaction.unsafe(idStatement);
-				await transaction.unsafe("RELEASE SAVEPOINT omp_session_ids");
-			} catch (err) {
-				if (!isPrivilegeRefusal(err)) throw err;
-				await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_ids");
-				logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
-				idsMade = false;
+			// The write id table, or the columns it lacks, in a savepoint of its own. The write id table is the one
+			// OPTIONAL thing this transaction makes, so nothing it meets may fail the open: every server error here
+			// rolls the savepoint back and the store runs without write ids (see #setUpWriteIds), where the open's
+			// other tables are what a session needs to be stored at all. Only an error the server did not answer
+			// (a lost connection) goes out, since no savepoint recovers from one.
+			if (writeIdStatements.length > 0) {
+				await transaction.unsafe("SAVEPOINT omp_session_write_ids");
+				try {
+					// `ADD COLUMN` and the look's own lock take ACCESS EXCLUSIVE: a reader holding the table makes
+					// this wait, and no longer than this.
+					await transaction.unsafe(`SET LOCAL lock_timeout = ${WRITE_ID_MIGRATION_LOCK_BOUND_MS}`);
+					// Planned again here, under the relation's lock rather than from what the catalog said before
+					// the start-up transaction: what the relation IS can change meanwhile — its kind, its place in
+					// an inheritance tree, the type of a column, who owns it — and the statements are idempotent, so
+					// a column another store added in between is not what this re-planning is for.
+					const planned = await this.#pgWriteIdStatements(transaction);
+					for (const statement of planned) await transaction.unsafe(statement);
+					await transaction.unsafe("SET LOCAL lock_timeout TO DEFAULT");
+					await transaction.unsafe("RELEASE SAVEPOINT omp_session_write_ids");
+				} catch (err) {
+					if (pgSqlstate(err) === undefined) throw err;
+					await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_write_ids");
+					// At warn, with the SQLSTATE: the start-up check's own warning says only which column is missing,
+					// and what an operator does about it differs by cause — `55P03` is a wait to repeat, `42501` and
+					// an unowned table are a grant, `42809` and `42P16` are a relation of the wrong kind or place to
+					// replace.
+					logger.warn("SqlSessionStorage keeps no write id table: its start-up statement was refused", {
+						table: this.#q.writeIds?.table,
+						...storeErrorFields(err),
+					});
+				}
 			}
 		});
 		return { indexMade, ids: idsMade };
@@ -5705,25 +5830,118 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * PostgreSQL, `createTable` on: the statement that makes the write id table when it is missing and this login
-	 * may make it ({@link PG_ID_TABLE_RIGHTS}'s `can_create`), else `undefined`: a login with no `CREATE` on the
-	 * store's schema is never sent it, and the store runs without write ids, as it did before them.
+	 * PostgreSQL, `createTable` on: the statements that make the write id table when it is missing, or add to a
+	 * table that is there the columns a later build of this change declares ({@link WriteIdQueries.addColumns}),
+	 * and `[]` when there is nothing to run. A login that may not make the table (no `CREATE` on the store's
+	 * schema, {@link PG_ID_TABLE_RIGHTS}'s `can_create`) or may not alter it (not the holder of its owning role)
+	 * is never sent one, and the store runs without write ids, as it did before them. The migration matters as
+	 * much as the creation: a deployment whose table an earlier build made already has it, so
+	 * `CREATE TABLE IF NOT EXISTS` does nothing for it, and without the added columns its start-up check refuses
+	 * the table and the store stamps nothing.
+	 *
+	 * Read through `executor` where the caller has the start-up transaction, which holds the start-up lock: the
+	 * plan is made again there, since two stores that both read the catalog BEFORE that lock plan the same
+	 * `ADD COLUMN` and the second meets `42701` (`column … already exists`). Only an ordinary table is altered
+	 * ({@link PG_RELATION_KIND}), and a column that is there with another type is left to the start-up check,
+	 * which names it: `ALTER TABLE … ADD COLUMN` cannot repair it and this store never drops a column.
 	 */
-	async #pgWriteIdStatement(): Promise<string | undefined> {
+	async #pgWriteIdStatements(executor?: SqlSessionStorageTransaction): Promise<string[]> {
 		const writeIds = this.#q.writeIds;
-		if (!writeIds) return undefined;
+		if (!writeIds) return [];
 		const name = `${this.#table}_write_ids`;
-		if (await this.#hasTable(name)) return undefined;
-		const [rights] = (await this.#readOne("open", PG_ID_TABLE_RIGHTS, {
-			schema: this.#schema ?? PG_SCHEMA,
-			table: this.#relation(name),
-		})) as IdTableRightsRow[];
-		if (rights?.can_create === true) return writeIds.create;
-		logger.debug("SqlSessionStorage keeps no write id table", {
+		const table = this.#relation(name);
+		const read = async (query: Statement, values: StatementValues): Promise<SqlSessionStorageResult> =>
+			executor ? await run(executor, query, values) : await this.#readOne("open", query, values);
+		const [first] = (await read(PG_RELATION_KIND, { table })) as RelationKindRow[];
+		const planned = await this.#planWriteIdStatements(read, first, name, table);
+		// The relation's own lock, and only for a store that has something to run: an `ACCESS EXCLUSIVE` request
+		// waits for every reader of the table and holds every later one behind it, and a store that finds nothing
+		// to do would pay and charge that for nothing — the common case once one store has migrated the table.
+		// With something to run the plan is made again under the lock, since another connection may make the
+		// relation a child, or give it one, between the look and the `ALTER TABLE`; the lock is the one the
+		// `ALTER` takes anyway, and the caller has bounded the wait for it.
+		if (planned.length === 0 || !executor || !first) return planned;
+		// A relation dropped between the look and this lock is `42P01` here, not an empty re-read: a savepoint of
+		// its own keeps that from ending the migration, and the plan is made again as for a relation that is not
+		// there, which makes it. Any other refusal is the caller's to take (see #createTables).
+		await executor.unsafe("SAVEPOINT omp_session_write_ids_lock");
+		try {
+			await executor.unsafe(writeIds.lockTable);
+			await executor.unsafe("RELEASE SAVEPOINT omp_session_write_ids_lock");
+		} catch (err) {
+			if (pgSqlstate(err) !== "42P01") throw err;
+			await executor.unsafe("ROLLBACK TO SAVEPOINT omp_session_write_ids_lock");
+			return await this.#planWriteIdStatements(read, undefined, name, table);
+		}
+		const [again] = (await read(PG_RELATION_KIND, { table })) as RelationKindRow[];
+		return await this.#planWriteIdStatements(read, again, name, table);
+	}
+
+	/**
+	 * {@link #pgWriteIdStatements}'s decision, from the relation `kind` names (`undefined` for none) and the
+	 * columns `read` finds: made once without the table's lock to learn whether anything is to be run, and again
+	 * under it before anything is.
+	 */
+	async #planWriteIdStatements(
+		read: (query: Statement, values: StatementValues) => Promise<SqlSessionStorageResult>,
+		kind: RelationKindRow | undefined,
+		name: string,
+		table: string,
+	): Promise<string[]> {
+		const writeIds = this.#q.writeIds;
+		if (!writeIds) return [];
+		if (!kind) {
+			const [rights] = (await read(PG_ID_TABLE_RIGHTS, {
+				schema: this.#schema ?? PG_SCHEMA,
+				table,
+			})) as IdTableRightsRow[];
+			if (rights?.can_create === true) return [writeIds.create];
+			logger.debug("SqlSessionStorage keeps no write id table", {
+				table: name,
+				reason: "this login may not create a table in the schema",
+			});
+			return [];
+		}
+		if (kind.relkind !== "r" || kind.has_children || kind.inherits) {
+			logger.debug("SqlSessionStorage adds no column to the write id table", {
+				table: name,
+				reason: kind.relkind === "r" ? `${name} stands in an inheritance tree` : `${name} is not an ordinary table`,
+				relkind: kind.relkind,
+				hasChildren: kind.has_children,
+				inherits: kind.inherits,
+			});
+			return [];
+		}
+		const held = new Map(((await read(PG_TABLE_COLUMNS, { table })) as TableColumnRow[]).map(row => [row.name, row]));
+		// What the start-up check refuses a table for, as far as its columns say it ({@link #findWriteIds}): a
+		// declared column of another type, any column with a default, generated or an identity, and any column the
+		// store does not declare. No column this migration could add makes such a table usable, so taking its
+		// ACCESS EXCLUSIVE lock and adding one would change an operator's table for nothing. The check itself
+		// refuses more — a primary key that is not `path`, a missing privilege, an object on the table — which
+		// needs reads of its own; this is the part the columns already read answer.
+		const refused = [...held.values()]
+			.filter(row => {
+				if (!WRITE_ID_COLUMNS.includes(row.name as (typeof WRITE_ID_COLUMNS)[number])) return true;
+				if (row.has_default || row.generated !== "" || row.identity !== "") return true;
+				return row.type_oid !== row.text_oid || Number(row.type_mod) !== -1;
+			})
+			.map(row => `${row.name} of type ${row.type}`);
+		if (refused.length > 0) {
+			logger.warn("SqlSessionStorage adds no column to the write id table: start-up refuses the table as it is", {
+				table: name,
+				columns: refused,
+			});
+			return [];
+		}
+		const missing = writeIds.addColumns.filter(({ column }) => !held.has(column));
+		if (missing.length === 0) return [];
+		if (kind.owns) return missing.map(({ ddl }) => ddl);
+		logger.debug("SqlSessionStorage adds no column to the write id table", {
 			table: name,
-			reason: "this login may not create a table in the schema",
+			columns: missing.map(({ column }) => column),
+			reason: "this login does not hold the role that owns the table",
 		});
-		return undefined;
+		return [];
 	}
 
 	/** Whether `name`, one of the store's tables, exists: it has columns. */
@@ -7193,7 +7411,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		expectedSize?: number | null,
 		stamp?: SessionWriteStamp,
 	): Promise<void> {
-		this.#refuseUnstampedResend("writeFull", path, stamp);
+		await this.#writeWhole("writeFull", path, content, mtimeMs, title, expectedSize, stamp);
+	}
+
+	/**
+	 * {@link writeFull}'s body, for the operation `operation` names: a truncate writes the whole row too, and says
+	 * so in its refusals and its logs rather than reporting its caller's name.
+	 */
+	async #writeWhole(
+		operation: "writeFull" | "truncate",
+		path: string,
+		content: string,
+		mtimeMs: number,
+		title: SessionTitleUpdate | undefined,
+		expectedSize: number | null | undefined,
+		stamp: SessionWriteStamp | undefined,
+	): Promise<void> {
+		this.#refuseUnstampedResend(operation, path, stamp);
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -7204,11 +7438,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const sid = this.#ids ? storedSessionId(content) : undefined;
 		let recordVersion: () => void = () => {};
 		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("writeFull", fences, async transaction => {
+			this.#fencedTransaction(operation, fences, async transaction => {
 				this.#wrote(path);
 				const { outcome, rowVersion } = await this.#replaceRow(
 					transaction,
-					"writeFull",
+					operation,
 					path,
 					mtimeMs,
 					title,
@@ -7383,15 +7617,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		};
 		const writeIds = this.#writeIdsReady;
 		if (stamp && writeIds) {
-			const found = await this.#stampedRevision(
-				transaction,
-				operation,
-				path,
-				stamp,
-				expectedSize,
-				applied,
-				this.#writeDigest(sent),
-			);
+			// Once for this write: the digest hashes the whole session body, and the check and the stamp want the same one.
+			const digest = this.#writeDigest(sent);
+			const found = await this.#stampedRevision(transaction, operation, path, stamp, expectedSize, applied, digest);
 			// A replay changes nothing, so the version to record is the one the row is at: the version left by the
 			// write this replay answers for. Recording none would leave the path unprotected after the answer.
 			if (found.state === "already applied") {
@@ -7408,8 +7636,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} else {
 				await run(transaction, this.#q.upsertRow, row);
 			}
-			const digest = this.#writeDigest(sent) ?? null;
-			const rowVersion = this.#versionLeft(await run(transaction, writeIds.stamp, { path, wid: stamp.id, digest }));
+			const stamped = await run(transaction, writeIds.stamp, { path, wid: stamp.id, digest: digest ?? null });
+			const rowVersion = this.#versionLeft(stamped);
 			return { outcome: "applied", rowVersion };
 		}
 		if (expectedSize === null) {
@@ -7432,8 +7660,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * A stamped write's check, on PostgreSQL while the store stamps writes. A first send that checks nothing (no
 	 * {@link SessionWriteStamp.checked}, no `expectedSize`) reads nothing: `"unchecked"`. Otherwise `path`'s session
-	 * row is locked and its `byte_len`, `mtime_ms` and write id read. A resend whose write id the row carries is
-	 * `"already applied"` (debug log, nothing changes). Else the row must be at the stamp's base: no row for a base
+	 * row is locked and its `byte_len`, `mtime_ms`, version and write id read. A resend whose write id the row
+	 * carries, whose bytes the row's digest names, and whose row is still at the version that id's write committed,
+	 * is `"already applied"` (debug log, nothing changes). Else the row must be at the stamp's base: no row for a base
 	 * of `null`, else the base's `byte_len` and, on a store that claims sessions or for a resend, its `mtime_ms`
 	 * (which every build sets, an older one that stamps nothing included) and, when the base names one, its write
 	 * id; a first send of a store that claims nothing is held to the size alone, as before. A resend is held to the
@@ -7464,19 +7693,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// waits for a lock, so one read with the lock could miss a write id that a write holding the lock committed.
 		await run(transaction, this.#q.lockSize, { path });
 		const [row] = (await run(transaction, writeIds.revision, { path })) as RevisionRow[];
-		// The version the row is AT, as this read found it. A replay changes nothing, so this is the version the
-		// write it answers for left, and the caller records it: without it the path would carry no version after
-		// an acknowledged replay, and its next checked write would have nothing to be held to.
+		// The version the row is AT, as this read found it. A replay is answered only while the row is still the one
+		// its write left (below), so this is that write's own version, and the caller records it: without it the path
+		// would carry no version after an acknowledged replay, and its next checked write would have nothing to be
+		// held to.
 		const observed = row?.row_version ?? undefined;
-		// Already applied: the row carries this write's id AND the state this write leaves, its byte length and its
-		// time. The id alone says a client is sending some write of its own again, not which one: an id an earlier
-		// operation of the path left would otherwise answer for bytes the store never took.
+		// Already applied: the row carries this write's id, the state this write leaves (its byte length and its
+		// time), the digest of its bytes, AND the version that id's write committed. The id alone says a client is
+		// sending some write of its own again, not which one: an id an earlier operation of the path left would
+		// otherwise answer for bytes the store never took. The version is what no other writer can leave as it found
+		// it: a writer whose login cannot reach the write id table commits its own bytes under this row's id, digest,
+		// length and millisecond, and moves the row's version away from the one the write recorded with its id.
 		if (resend && row && row.write_id === stamp.id && applied !== undefined) {
 			const left =
 				(applied.size === undefined || this.#measured(path, row.byte_len) === applied.size) &&
 				rowNumber(row.mtime_ms) === applied.mtimeMs &&
 				// The bytes the row carries are this write's own, not another writer's of the same length and time.
-				(row.write_digest ?? undefined) === digest;
+				(row.write_digest ?? undefined) === digest &&
+				// The row is the one this write left, not another writer's row that carries its id.
+				row.write_version !== null &&
+				row.write_version === row.row_version;
 			if (left) {
 				logger.debug("SqlSessionStorage found a write already applied", { operation, path, writeId: stamp.id });
 				return { state: "already applied", rowVersion: observed };
@@ -7503,19 +7739,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Whether `path`'s row, whose version is `version`, is still the one this store's write of `base` left: true
-	 * when this store kept no record of that write (another process's row, or one written before this store ran),
-	 * when the record names another write id than the base, or when the versions are the same. False is the one
+	 * when no version parts them ({@link #expectedRowVersion}), or when they are the same. False is the one
 	 * reading that no other field of the revision can give: a different body of the same byte length, written in
 	 * the same millisecond, under the write id the base names.
 	 */
 	#rowVersionHolds(path: string, base: SessionRevision, version: string | null): boolean {
 		if (version === null) return true;
+		const expected = this.#expectedRowVersion(path, base);
+		return expected === undefined || expected === version;
+	}
+
+	/**
+	 * The row version `path`'s row carries if it is still the one this store's write of `base` left, `undefined`
+	 * where nothing names it: the version the revision was read at, else the one this store's own last committed
+	 * write of the base's write id left ({@link #rowVersions}), else none — another process's row, one written
+	 * before this store ran, or a record of another write of the path. Every check of a base reads this one rule:
+	 * {@link #rowVersionHolds} for a write this store sends in TypeScript, and `@base_version` for the append,
+	 * whose check runs in its own statement (see {@link DialectQueries.pgAppend}).
+	 */
+	#expectedRowVersion(path: string, base: SessionRevision): string | undefined {
 		// The revision was read at a version of its own (a backend read gave it): the row must still be there.
-		if (base.rowVersion !== undefined) return base.rowVersion === version;
+		if (base.rowVersion !== undefined) return base.rowVersion;
 		const record = this.#rowVersions.get(path);
-		if (!record) return true;
-		if (base.writeId === undefined || record.writeId !== base.writeId) return true;
-		return record.version === version;
+		if (!record) return undefined;
+		if (base.writeId === undefined || record.writeId !== base.writeId) return undefined;
+		return record.version;
 	}
 
 	/**
@@ -7810,6 +8058,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values.base_mtime = String(base?.mtimeMs ?? 0);
 			values.base_id_known = base?.writeId !== undefined;
 			values.base_id = base?.writeId ?? "";
+			// The row version the base names, by the rule every other check of a base reads (#expectedRowVersion):
+			// without it an append is held to the length, the millisecond and the write id alone, each of which
+			// another writer can leave exactly as this store's own write left it.
+			const baseVersion = base ? this.#expectedRowVersion(path, base) : undefined;
+			values.base_version_known = baseVersion !== undefined;
+			values.base_version = baseVersion ?? "";
 			// The digest of the bytes this append sends: a replay is answered for its own content (see #writeDigest).
 			values.digest = this.#writeDigest(parts.map(part => part.content)) ?? null;
 			// A resend locks the row first, so the statement's snapshot holds a first send whose commit the server
@@ -8475,7 +8729,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async truncate(path: string, mtimeMs: number, stamp?: SessionWriteStamp): Promise<void> {
-		await this.writeFull(path, "", mtimeMs, undefined, undefined, stamp);
+		await this.#writeWhole("truncate", path, "", mtimeMs, undefined, undefined, stamp);
 	}
 
 	async remove(paths: string[], dir?: string): Promise<void> {
@@ -8700,7 +8954,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * With `stamp` while the store stamps writes: a `dst` whose write id is the stamp's is the move already applied
-	 * (nothing changes); else `src` must be at the stamp's base, and `dst` takes the stamp's write id.
+	 * (nothing changes, and the destination is recorded at the version the move committed, so its next checked
+	 * write is refused where anything touched the row since); else `src` must be at the stamp's base, and `dst`
+	 * takes the stamp's write id and version.
 	 */
 	async move(src: string, dst: string, mtimeMs: number, noReplace = false, stamp?: SessionWriteStamp): Promise<void> {
 		this.#refuseUnstampedResend("move", src, stamp);
@@ -8756,6 +9012,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						path: dst,
 						writeId: stamp.id,
 					});
+					// The move landed: its id is on the destination, and no writer that cannot reach this table puts
+					// it there. What the id does NOT say is that the destination still holds the bytes the move put
+					// there: the row's version moves for another writer's body and for a bare touch alike (an
+					// operator's `UPDATE … SET title = title`, a column type change that rewrites the table). A
+					// destination whose body is wholly in parts could be parted by those part rows, which carry the
+					// move's own version and cover its byte length; that proof holds for a move alone, since an
+					// append's parts carry the versions of the appends that wrote them, so the store keeps one rule on
+					// every path instead (see docs/session.md, "Maintenance on the session table"). So the
+					// destination is recorded at the version the move COMMITTED, not the version the row is at now:
+					// with nothing else written the two are the same and the destination's next checked write lands,
+					// and where anything touched the row that write is refused once, as it is on every other path
+					// this store holds to a version. Acknowledging the move and refusing the write that would go over
+					// another writer's bytes keeps a committed move from being reported as failed. A `write_version`
+					// of `null` is a row no stamping write of this build made: it records nothing, as such a row does
+					// everywhere else.
+					recordVersion = this.#recordRowVersion(dst, stamp, moved.write_version);
 					return;
 				}
 			}
@@ -8769,7 +9041,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (
 					actual !== base.size ||
 					rowNumber(row.mtime_ms) !== base.mtimeMs ||
-					(base.writeId !== undefined && (row.write_id ?? null) !== base.writeId)
+					(base.writeId !== undefined && (row.write_id ?? null) !== base.writeId) ||
+					// The row version too, by the rule every other check of a base reads (#rowVersionHolds): the
+					// length, the millisecond and the write id are each a writer's to leave as it found them.
+					!this.#rowVersionHolds(src, base, row.row_version)
 				) {
 					throw new SessionWriteConflictError(src, base.size, actual, true);
 				}

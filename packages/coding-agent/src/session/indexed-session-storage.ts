@@ -2741,8 +2741,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Move `src` to `dst`. On a backend that stamps writes the move carries an id, which `dst` takes, and expects
 	 * `src`'s revision; a move whose outcome is unknown is kept for the store's answer ({@link UnresolvedWrite}),
-	 * which a resend with the same id gives: applied when `dst` carries the id (or `src` is still at the revision
-	 * the move expected, and the resend moves it), a conflict otherwise.
+	 * which a resend with the same id gives: applied when `dst` carries the id, which no writer that cannot reach
+	 * the backend's own record puts there (the destination is then held to the version that move committed, so a
+	 * write over bytes another writer left there is refused); applied too when `src` is still at the revision the
+	 * move expected, and the resend moves it; a conflict otherwise.
 	 */
 	async #rename(src: string, dst: string, noReplace: boolean, options?: SessionStorageWriteOptions): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();

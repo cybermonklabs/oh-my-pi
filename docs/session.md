@@ -1158,23 +1158,84 @@ The root command (interactive, print, RPC, ACP and `omp join`) installs one proc
    - **Read:** `findPathsById(id)` gives each stored file whose row names the id, compared in lower case, with its size and time from the session table; `findPathsByIdPrefix(prefix)` those whose id starts with `prefix`, by a range of the `session_id` index from the prefix up to the prefix with its trailing `f`s and hyphens dropped and its last digit raised. That range holds every id with the prefix only for lower-case canonical ids (`en_US.UTF-8`, say, ignores `-` at its first level), so the read takes only a lower-case prefix of a canonical id (hex digits, with hyphens where a canonical id has them) and answers `undefined` for any other key. A row is a hint: a file that an older build wrote, moved or deleted has no row, or a stale one, so a reader reads each file's header before it counts. The rows are the database's: a write the storage queued and that has not landed is not among them.
    - **No-ids mode:** with `createTable` on, the store makes the table and its index in start-up statements of their own, after the other tables, and on PostgreSQL `<table>_ids_cpath` with a table it makes (on an id table that was there it makes no index on `path`, whose build would hold every writer of the table). A login that may not make a missing one leaves the store without the table instead of failing the open: on PostgreSQL, read first, a login without `CREATE` on the schema, or one that is not the owner of an id table without its index, which is never sent the statement (a refusal there, `42501`, would close the connection, see below); on MySQL and MariaDB a refusal (errors 1044, 1142, 1227) of a table that is not there with its index, and on SQLite `SQLITE_READONLY` or `SQLITE_AUTH`. With `createTable: false` a store that finds no id table runs without it, and one that finds it checks it (below). Without it the store writes no id row and both reads answer `undefined`; every other answer is the same.
    - **Redis** storage keeps the same rows while its path index is filling or enabled (see below): a hash `<prefix>ids` (path to id), a score-zero sorted set `<prefix>id:<id>` of each id's paths, and a sorted set `<prefix>id:` of the ids that have a path, in lexical order. A full write and the swap of a streamed one set the path's id. An append sets it when the key held no bytes before, or when it completes the header line within the first 64 KiB. A move reads the moved bytes' header for the destination's id; a delete deletes the row. While the prefix is filling or enabled, each script checks every actual metadata/index key's type and write permission before publishing a file. Redis 7 and later use `redis.acl_check_cmd`; Redis 6 uses invalid-syntax HSET/ZADD probes at the actual keys and HDEL/ZREM probes on confirmed-absent fields or members. Colliding probe names are not reserved or removed. Native file mutations run before index publication; a staged publish proves its destination's PERSIST permission before renaming. A directory delete on any prefix declares all file keys it removes. Only on a done index does it check its directory again before mutation, retrying without a write if a concurrent child was not declared. Without a done index it deletes only the declared paths. Reads validate candidates against their stored headers. `findPathsById` reads the id's sorted set and each path's size and mtime in one script; `findPathsByIdPrefix` takes the ids from one `ZRANGEBYLEX` of `<prefix>id:`. Both check the index's done mark in that command and answer `undefined` while it is off or filling, so callers use the legacy search. File and memory storage keep no id table and have neither read.
-- `<table>_write_ids` (PostgreSQL only): one row per session row that a write of this version made, `path` (its key) and `write_id`, the id of that write. Every write of a session row (an append, a full write, a title update, a truncation, a move) carries an id, made once for the bytes it sends, and the revision it expects: the `byte_len` and `mtime_ms` this store last saw on the row, and the write id when this store's own write left it (every build sets `mtime_ms` on every change of the row). The store commits the write id in the same transaction as the bytes. A store that claims sessions holds an append, a checked full write and a move to that whole revision; a store that claims nothing holds them to what they held before (an append to nothing, a checked full write to its size); a title update or an unchecked write is held to nothing, as before. A resend is answered by its id first: a row whose write id is the write's own AND whose stored digest is this write's own bytes is the write already applied, and nothing changes; otherwise a resend that expects a revision (an append, a checked full write, a move, on either kind of store) takes the row only at that whole revision, else it is a conflict; an unchecked resend takes the row as its first send would have. A write whose `COMMIT` answer never came back (a closed connection, `25P03`, `57014`, an internal error at its `COMMIT`) is kept and sent again, the same bytes with the same id, before any other write of its path, and that answer decides whether it landed: the store reads nothing back to decide. It is a table of its own, not a column of the session table, so an older build, which refuses a session table with a column it does not declare, still starts and writes beside this one; its writes leave a row's write id as it was and change its `mtime_ms`. Start-up makes the table when it is missing and checks it as it checks the others; a login that may not make it, or a table that is not as declared, leaves the store writing as before, with one warning. A delete removes the rows of the paths it deletes; a move gives the destination the move's id.
+- `<table>_write_ids` (PostgreSQL only): one row per session row that a write of this version made, `path` (its key), `write_id`, the id of that write, `write_digest`, the digest of the bytes it sent (`NULL` for a write that sends none of its own), and `write_version`, the row version (`xmin`) that write committed. Every write of a session row (an append, a full write, a title update, a truncation, a move) carries an id, made once for the bytes it sends, and the revision it expects: the `byte_len` and `mtime_ms` this store last saw on the row, the write id when this store's own write left it (every build sets `mtime_ms` on every change of the row), and the row version that revision was read or written at. The store commits the write id, the digest and the version in the same transaction as the bytes, in one statement with the row. A store that claims sessions holds an append, a checked full write and a move to that whole revision, the row version included; a store that claims nothing holds them to what they held before (an append to nothing, a checked full write to its size); a title update or an unchecked write is held to nothing, as before. A resend is answered by its id first: a row whose write id is the write's own, whose stored digest is this write's own bytes, AND which is still at the version that id's write committed (`write_version` equal to the row's `xmin`) is the write already applied, and nothing changes; otherwise a resend that expects a revision (an append, a checked full write, a move, on either kind of store) takes the row only at that whole revision, else it is a conflict; an unchecked resend takes the row as its first send would have. A write whose `COMMIT` answer never came back (a closed connection, `25P03`, `57014`, an internal error at its `COMMIT`) is kept and sent again, the same bytes with the same id, before any other write of its path, and that answer decides whether it landed: the store reads nothing back to decide. It is a table of its own, not a column of the session table, so an older build, which refuses a session table with a column it does not declare, still starts and writes beside this one; its writes leave a row's write id, digest and version as they were and change its `mtime_ms`, which is what the row's own `xmin` then parts. Start-up makes the table when it is missing and checks it as it checks the others, `write_digest` and `write_version` included; where the table is there and lacks one of those two — an earlier build of this change made it, or an operator ran an earlier form of the statement — start-up ADDS the column (`ALTER TABLE ONLY … ADD COLUMN IF NOT EXISTS`, so two stores cannot refuse each other and no child of an inheritance tree is touched), as it adds the session table's own later columns, and only the holder of the table's owning role may do that. It adds nothing to a relation that is not an ordinary table standing alone, or that holds one of those columns with another type, since no column it could add would make such a relation one the store writes to. A login that may make neither, or a table that is not as declared in any other way, leaves the store writing as before, with one warning, and refuses every resend (`SessionResendUnsupportedError`) — so a deployment that keeps the table by hand must create all four columns, or add the two to the table it already has, as the statements below do. **Start-up settles this once.** A store that finds the table short of a column, or that cannot take the `ACCESS EXCLUSIVE` lock its migration needs within 2 seconds (a reader holding that table while this store starts), opens and stores every session as before and stamps no write id **for the rest of that process**: nothing retries the migration, and only a restart tries again. `SessionManager` then falls back to what it did before write ids — it reads a session back to decide whose the bytes are — rather than refusing to write, so such a process is degraded rather than failed, and what it has lost is the exactly-once protection of a kept write. A delete removes the rows of the paths it deletes; a move gives the destination the move's id and the version it committed, and a move's replay is answered by that id alone — it proves the move landed, and a committed move is not reported as failed — and records the destination at the version the move committed, so a write over bytes another writer left there is refused rather than the move itself (see “Maintenance on the session table” below).
   A revision is `byte_len`, `mtime_ms`, the write id, and on PostgreSQL the row's own version (`xmin`, the
   transaction that wrote it), read in the same locking read, and — for a replay answered by id — the digest of
-  the bytes the stamping write stored (`write_digest`). The first three are the writer's to choose, so two
-  writers can leave a row at the same byte length, in the same millisecond, under the same write id (an older
-  build's write changes the bytes and the row's time and leaves the write id as it found it); the row version is
-  the database's, and no writer can leave it as it found it, so a PostgreSQL row this store's own stamping write
-  made is held to that version through a listing refresh too. A replay is answered "already applied" only when
-  the row still carries the digest of this write's own bytes, so another writer that committed a different body
-  of the same length, in the same millisecond, under the same id is not mistaken for it. Known limits: **SQLite
-  and MySQL keep no write id at all**, so they stamp nothing, part no equal-length same-millisecond write, and —
-  since they cannot tell a resend from a new write — refuse a resend rather than apply it a second time (a first
-  send is applied as before). On PostgreSQL a row **no stamping write made** (an older build's, or one written
-  before this store ran) carries a write id and digest of `NULL`, so an equal-length edit of another writer in
-  the same millisecond under a `NULL` id is not parted; the row version still parts it where this store made the
-  row. The remaining cross-store close is a content digest compare-and-set on the store's publish path, which a
-  second member is adding on E8.
+  the bytes the stamping write stored (`write_digest`) and the version that write committed (`write_version`).
+  The first three are the writer's to choose, so two writers can leave a row at the same byte length, in the same
+  millisecond, under the same write id (an older build's write changes the bytes and the row's time and leaves
+  the write id as it found it); the row version is the database's, and no writer can leave it as it found it, so
+  a PostgreSQL row this store's own stamping write made is held to that version by every check that reads a base
+  — an append, a checked full write, a move — and through a listing refresh too. A replay is answered "already
+  applied" only when the row still carries the digest of this write's own bytes and is still at the version that
+  write committed, so another writer that committed a different body of the same length, in the same
+  millisecond, under the same id is not mistaken for it. Known limits: **SQLite and MySQL keep no write id at
+  all**, so they stamp nothing, part no equal-length same-millisecond write, and — since they cannot tell a
+  resend from a new write — refuse a resend rather than apply it a second time (a first send is applied as
+  before). On PostgreSQL a row **no stamping write made** (an older build's, or one written before this store
+  ran) carries a write id, digest and version of `NULL`, so an equal-length edit of another writer in the same
+  millisecond under a `NULL` id is not parted; the row version still parts it where this store made the row. A
+  writer that changes only the parts under a path, leaving the session row untouched, moves no version and is
+  parted by nothing here. `xmin` is a 32-bit transaction id: freezing keeps it as the store reads it (PostgreSQL
+  16, 17 and 18 return the raw value for a frozen tuple, and `VACUUM FULL` and `CLUSTER` keep it; measured on
+  16.16, the oldest server this store opens), but it wraps, so a foreign write that lands exactly 2^32
+  transactions after the one it is compared with reads as the same version.
+  Nothing bounds how long a kept write or a recorded base lives but the process, so that window is not bounded
+  either. Such a collision needs the foreign write to match the fields the check in question compares as well:
+  the byte length, the millisecond and the write id for an append, a checked full write and a move's source; the
+  write id alone for a move's destination, whose acknowledgement compares nothing else. It needs no matching
+  digest, since a writer that cannot reach this table leaves the digest the stamping write
+  stored, which is the one a replay reads, and a base check compares no digest at all. It fails in one
+  direction only: a foreign write is taken for this store's own, never a legitimate write refused. It is
+  documented rather than measured because measuring it is vacuous, not merely expensive: a transaction id is
+  not settable, so the only simulation within reach is to write a contrived equal `write_version`, which tests
+  that two equal strings compare equal — what the code does by construction — and a real cycle is billions of
+  transactions on a server whose freeze machinery exists to stop anyone reaching one.
+  A LOGICAL replica is a separate case from both: its rows are written by the subscriber's own
+  transactions, so a `write_version` copied with the row matches nothing there, every replay is refused and every
+  base check fails. That is one-directional and safe — nothing is written over — but a store pointed at a logical
+  replica of a session table stamps writes it can never answer.
+  The remaining cross-store close is a content digest compare-and-set on the store's publish
+  path, which a second member is adding on E8.
+- **Maintenance on the session table, and what a moved row version does and does not mean.** The row version says
+  only that the row was written again, never by whom or whether its bytes changed: a bare touch moves it as much
+  as another writer's body does, and the store does not part the two. One case could be parted without a digest:
+  a move whose destination holds its body wholly in parts, since those part rows carry the move's own version and
+  cover its byte length, so a body changed since the move cannot leave them as they are. That proof holds for a
+  move alone — an append's parts carry the versions of the appends that wrote them — so the store keeps one rule
+  on every path rather than a lenient one here, and the general close stays with the E8 member above. What
+  refuses a write is a CHANGE IN `xmin`, whatever statement caused it, not any particular statement shape.
+  **What an operator sees is not one refused write.** The storage refuses the
+  session's next checked write — an append, a checked full write, a move's source — and `SessionManager` reads
+  that refusal (a conflict whose byte length did not change) as another writer's bytes it must not go over: it
+  leaves the stored transcript exactly as it is and **continues the session in a new file under a NEW session
+  id**, whose header names the old id as its `parentSession`, reporting the `"replaced"` persistence notice and
+  publishing the whole transcript there once. The turn is kept; the session forks. It does not re-read the row and
+  write again at the same path: this error class is answered by the fork, which skips the conflict scan and the
+  retry there. (A session resumed from a compacted cut reads the entries before that cut first, so the fork can
+  read the old file's prefix on its way; it still writes nothing at the old path.) Under
+  `OMP_SESSION_EXCLUSIVE=1` it forks nothing: the session **stops** instead, writes nothing more, and its flush
+  and close reject with `SessionExclusiveStopError`, which ends the run. A direct storage client (no
+  `SessionManager`) sees the one refusal, and a listing refresh then reads the row at the version it is at, after
+  which its next write lands. A kept write of this store's own is answered as before: its id and digest are the
+  row's and only its recorded version moved, so a resend of a full write or an append is refused as a conflict
+  and sent as a fresh write. A kept MOVE is answered "already applied" instead, because its destination's write
+  id alone proves the move landed and a committed move must not be reported as failed; the destination is then
+  recorded at the version the move committed, so the write after it is the one that is refused.
+  Measured on PostgreSQL 16.16, over a table of 64 session rows:
+
+  | statement | rows whose `xmin` changed | writes refused |
+  |---|---|---|
+  | `VACUUM`, `VACUUM FREEZE`, `VACUUM FULL`, `CLUSTER` | 0 of 64 (`VACUUM FULL` and `CLUSTER` replace the heap file and still keep every value) | none |
+  | `UPDATE <table> SET title = title` | every row it touches | the next checked write of each |
+  | `ALTER TABLE … ALTER COLUMN … TYPE` (both forms this document gives) | 64 of 64 | 2 of 2 |
+  | `ALTER TABLE … ADD COLUMN … integer NOT NULL DEFAULT 7` | 0 of 64 (a constant default rewrites no heap) | none |
+  | `ALTER TABLE … ADD COLUMN … double precision NOT NULL DEFAULT random()` | 64 of 64 (a volatile default rewrites the heap) | 2 of 2 |
+
+  Autovacuum was not exercised in that run; its freezing does the work `VACUUM FREEZE` does, which keeps the
+  value the store reads. **A column added to the session table is worse than a refused write, whichever default
+  it has:** the store's schema check refuses a column it does not declare, so a store that opens afterwards does
+  not start at all until the column is dropped.
 - **Table name length.** Because `<table>_write_ids` is the longest derived name, a session table name is limited
   to 53 characters (the 63-character identifier limit less that 10-character suffix), down from 57. A deployment
   whose session table name is 54–57 characters cannot open its store until the table is renamed to 53 or fewer;
@@ -1327,7 +1388,17 @@ CREATE INDEX omp_session_files_rhash ON omp_session_files_refs (sha256);
 CREATE TABLE IF NOT EXISTS public.omp_session_files_ids (path TEXT PRIMARY KEY, session_id TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS omp_session_files_sid ON public.omp_session_files_ids (session_id);
 CREATE INDEX IF NOT EXISTS omp_session_files_ids_cpath ON public.omp_session_files_ids (path COLLATE "C");
-CREATE TABLE IF NOT EXISTS public.omp_session_files_write_ids (path TEXT PRIMARY KEY, write_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS public.omp_session_files_write_ids (path TEXT PRIMARY KEY, write_id TEXT NOT NULL,
+  write_digest TEXT, write_version TEXT);
+-- An omp_session_files_write_ids table an earlier build of this change left, which the CREATE above does not touch.
+-- Start-up runs these two itself where the table is an ordinary one standing alone that this login owns; run them
+-- by hand only on such a table. ONLY is what keeps them off the children of a table that has any: without it
+-- PostgreSQL adds the column to every child as well. A table with children refuses them with 42P16 ("column must
+-- be added to child tables too") and nothing changes: leave that inheritance tree as it is and give the store a
+-- standalone table of its own at the configured name once that name is free — until then it stores every session
+-- as before, with write id stamping off and every resend refused.
+ALTER TABLE ONLY public.omp_session_files_write_ids ADD COLUMN IF NOT EXISTS write_digest TEXT;
+ALTER TABLE ONLY public.omp_session_files_write_ids ADD COLUMN IF NOT EXISTS write_version TEXT;
 CREATE TABLE omp_session_leases (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL,
   pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL);
 CREATE INDEX omp_session_leases_holder ON omp_session_leases (holder);
