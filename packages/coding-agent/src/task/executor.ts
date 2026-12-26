@@ -1359,6 +1359,14 @@ interface RunMonitorArgs {
 	completionProbe: boolean;
 	/** Fires each time a terminal `yield` is recorded for this run. */
 	onYieldAccepted?: () => void;
+	/**
+	 * Whether an event's run ({@link AgentEventOrder.run}) is one this monitor serves. A monitor is
+	 * subscribed to a session, not to a run, and a wake turn's monitor stays subscribed through the
+	 * post-turn settle: a drive that takes the session during it reaches this monitor too, and its
+	 * replies are that drive's, not this turn's. Left out, every run the monitor is subscribed for
+	 * is its own, which is what a monitor that owns the session for its whole drive wants.
+	 */
+	ownsRun?: (run: number) => boolean;
 }
 
 /**
@@ -1474,6 +1482,22 @@ function isAsyncResultInjection(message: AgentMessage | undefined): boolean {
 	return message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE;
 }
 
+/**
+ * Whether `event` stands in a run its reader serves. Two bounds, both on where the event stands
+ * among the agent's runs ({@link eventOrderOf}): an external event speaks for no run at all, and a
+ * run outside `ownsRun` is another drive's. An event no agent stamped is the session's own and
+ * counts as the reader's, as it always has; a reader with no `ownsRun` owns every run it is
+ * subscribed for, which is what one that holds the session for its whole drive wants.
+ *
+ * This is the one ownership test for every reader subscribed to a session it does not own alone:
+ * the run monitor's reply, tool and usage branches, and the wake turn's parent-steer subscriber.
+ */
+function isOwnRunEvent(event: AgentEvent, ownsRun?: (run: number) => boolean): boolean {
+	const order = eventOrderOf(event);
+	if (order === undefined) return true;
+	return order.external !== true && (ownsRun === undefined || ownsRun(order.run));
+}
+
 function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const {
 		index,
@@ -1487,6 +1511,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		softRequestBudgetNotice,
 		maxRuntimeMs,
 		completionProbe,
+		ownsRun = () => true,
 	} = args;
 	const startTime = Date.now();
 
@@ -1999,6 +2024,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			});
 	};
 
+	/**
+	 * Whether an assistant event carries a reply of a run this monitor serves. Two bounds, both on
+	 * where the event stands among the agent's runs ({@link eventOrderOf}): an external event speaks
+	 * for no run at all, and a run outside {@link RunMonitorArgs.ownsRun} is another drive's. An
+	 * event no agent stamped is the session's own and counts as this monitor's, as it always has.
+	 */
+	const isOwnReplyEvent = (event: AgentEvent): boolean => isOwnRunEvent(event, ownsRun);
+
 	const processEvent = (event: AgentEvent) => {
 		if (resolved) return;
 		const now = Date.now();
@@ -2024,6 +2057,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				break;
 
 			case "tool_execution_start": {
+				// A tool call of a run this monitor does not serve is another drive's work, not
+				// this turn's: it belongs in neither this turn's tool tap nor its progress.
+				if (!isOwnReplyEvent(event)) break;
 				progress.toolCount++;
 				progress.currentTool = event.toolName;
 				let startArgs: Record<string, unknown> = {};
@@ -2071,6 +2107,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			}
 
 			case "tool_execution_end": {
+				// Another drive's tool result, its `yield` included: not this turn's work, and not
+				// a reason to end this turn's run.
+				if (!isOwnReplyEvent(event)) break;
 				const finished = activeTools.get(event.toolCallId);
 				activeTools.delete(event.toolCallId);
 				if (finished) {
@@ -2218,6 +2257,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			}
 
 			case "tool_execution_update": {
+				if (!isOwnReplyEvent(event)) break;
 				// Surface nested-subagent progress mid-flight. The child task
 				// tool emits incremental `onUpdate` calls carrying its current
 				// `TaskToolDetails` (results + progress); we stash the latest
@@ -2236,8 +2276,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 
 			case "message_update": {
 				if (event.message?.role !== "assistant") break;
-				// A reply from outside the task's runs is no output of the task.
-				if (eventOrderOf(event)?.external === true) break;
+				// A reply from outside the task's runs, or from a run this monitor does not serve, is
+				// no output of the task.
+				if (!isOwnReplyEvent(event)) break;
 				const assistantEvent = (
 					event as AgentEvent & {
 						assistantMessageEvent?: { type?: string; delta?: string };
@@ -2261,8 +2302,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			case "message_end": {
 				// Extract text from assistant and toolResult messages (not user prompts)
 				const role = event.message?.role;
-				// A reply from outside the task's runs is no answer, report, request or output of the task.
-				if (role === "assistant" && eventOrderOf(event)?.external !== true) {
+				// A reply from outside the task's runs, or from a run this monitor does not serve, is no
+				// answer, report, request or output of the task.
+				if (role === "assistant" && isOwnReplyEvent(event)) {
 					assistantStreaming = false;
 					sawAssistantMessage = true;
 					lastOwnReply = event.message as AssistantMessage;
@@ -2314,7 +2356,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				// Extract and accumulate usage (prefer message.usage, fallback to event.usage)
 				const eventUsage = isRecord(event) && "usage" in event ? event.usage : undefined;
 				const messageUsage = getMessageUsage(event.message) || eventUsage;
-				if (isRecord(messageUsage)) {
+				// Another drive's request was not made for this turn, so its tokens and cost are not
+				// this turn's to report.
+				if (isRecord(messageUsage) && isOwnReplyEvent(event)) {
 					// Only count assistant messages (not tool results, etc.)
 					if (role === "assistant") {
 						const costRecord = isRecord(messageUsage.cost) ? messageUsage.cost : undefined;
@@ -3650,7 +3694,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
-	session.setIrcWakeTurnObserver(records => {
+	session.setIrcWakeTurnObserver((records, turn) => {
 		// Autonomous IRC wake turns reuse the session's YieldTool just like
 		// runSubagentFollowUpTurn; clear the prior run's incremental-section flag
 		// and retry counters so this wake turn's guards see only its own state.
@@ -3749,6 +3793,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onProgress: progress => reportJobProgress?.(progress),
 			onToolResult: result => appendToolResult(tools, result),
 			onYieldAccepted: registerWakeJob,
+			// This monitor stays subscribed through the turn's post-turn settle, where a follow-up
+			// drive can take the session: only the runs of this turn answer the peers that woke it.
+			ownsRun: turn?.ownsRun,
 		});
 
 		const startedPayload = {
@@ -3772,6 +3819,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		let ownerPrompted = false;
 		const unsubscribeParentSteer = session.subscribe(event => {
 			if (event.type !== "message_end" || !session.isParentIrcSteer(event.message)) return;
+			// A steer another drive consumed entered that drive's run, not this turn's: it makes the
+			// parent the owner of that drive's answer, never of this turn's reply.
+			if (!isOwnRunEvent(event, turn?.ownsRun)) return;
 			ownerPrompted = true;
 			registerWakeJob();
 		});

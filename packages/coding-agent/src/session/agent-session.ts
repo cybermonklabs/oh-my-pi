@@ -1378,6 +1378,22 @@ type TaggedInputEffects = {
 	resumeAtInterrupt?: number;
 };
 
+/**
+ * The turn an installed observer was started for: which of the agent's runs are that turn's own
+ * ({@link AgentSession} `#startTurnObservation`). A monitor is subscribed to the session, not to a
+ * run, and it stays subscribed through the post-turn settle, so subscription alone does not say
+ * whose reply an event carries.
+ */
+export interface ObservedTurn {
+	/**
+	 * Whether run `run` ({@link AgentEventOrder.run}) is one of this turn's. Its own run and every
+	 * continuation of it are; a drive the session did not observe (an executor-driven prompt on the
+	 * same live session) takes the session from this turn, and no run from that point on is this
+	 * turn's.
+	 */
+	ownsRun(run: number): boolean;
+}
+
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
 	finish: (error?: unknown) => void | Promise<void>;
@@ -1385,6 +1401,12 @@ type TurnObservation = {
 	turnEnded: boolean;
 	closed: boolean;
 	turnError: unknown;
+	/**
+	 * The agent's newest ordinal when a drive this session did not observe claimed it
+	 * ({@link ObservedTurn.ownsRun}); `undefined` while no such drive has. Ordinals only rise, so a
+	 * run above it started after that drive took the session and is not this turn's.
+	 */
+	foreignFrom: number | undefined;
 };
 
 /** The run a scheduled continuation claims the agent with, and who waits to learn its ordinal. */
@@ -1996,7 +2018,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver:
-		| ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
+		| ((records: AgentMessage[], turn?: ObservedTurn) => ((error?: unknown) => void | Promise<void>) | undefined)
 		| undefined;
 	/** Active {@link holdIrcWakes} holds. */
 	#ircWakeHolds = 0;
@@ -3283,16 +3305,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!open.turnEnded) return undefined;
 			void this.#closeTurnObservation(open);
 		}
+		const observation: Partial<TurnObservation> & Pick<TurnObservation, "foreignFrom"> = { foreignFrom: undefined };
 		let finish: TurnObservation["finish"] | undefined;
 		try {
-			finish = this.#ircWakeTurnObserver?.(records);
+			finish = this.#ircWakeTurnObserver?.(records, {
+				ownsRun: run => observation.foreignFrom === undefined || run <= observation.foreignFrom,
+			});
 		} catch (error) {
 			logger.warn("Turn observer failed to start", { error: String(error) });
 		}
 		if (!finish) return undefined;
-		const observation: TurnObservation = { finish, turnEnded: false, closed: false, turnError: undefined };
-		this.#openTurnObservation = observation;
-		return observation;
+		const started = Object.assign(observation, {
+			finish,
+			turnEnded: false,
+			closed: false,
+			turnError: undefined,
+		}) as TurnObservation;
+		this.#openTurnObservation = started;
+		return started;
 	}
 
 	/**
@@ -15398,6 +15428,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					() => {
 						// Only this prompt's successful claim wakes steers parked on its dispatch.
 						this.#wakeDispatchLiveWaiters();
+						// This drive has claimed the agent, so the run it just took is the newest ordinal
+						// and every ordinal below it was taken before this drive existed. An open
+						// observation whose turn has ended is still subscribed while it settles its owned
+						// async work, and this drive's runs reach its monitor too: record the boundary
+						// here, where a run was actually claimed. Everything the preflight above can
+						// refuse - a model, a credential, the usage cap, the claim boundary itself -
+						// claims no run, and a drive that claims none takes nothing from the turn: its
+						// own later continuations stay its own. `ownsRun` compares `order.run`, the
+						// ordinal a run took when it STARTED, so the turn's own later model requests keep
+						// rising ordinals under that low run and stay owned, and a continuation that has
+						// claimed but not started already took its ordinal below this one. Only a run
+						// claimed after this point is above it. The first boundary sticks
+						// (`foreignFrom === undefined`), so two drives cannot push it forward. The
+						// observation is not closed: its own settle still has to finish, and its relay
+						// still owes its waker an answer.
+						const supersededTurn = this.#openTurnObservation;
+						if (supersededTurn?.turnEnded === true && supersededTurn.foreignFrom === undefined) {
+							supersededTurn.foreignFrom = this.agent.eventOrdinal - 1;
+						}
 						unstartedRun = undefined;
 						if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
 						if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
@@ -16673,6 +16722,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
+			// A drive that reaches here has passed every preflight, and `agent.prompt` claims the agent
+			// with no await before it: the run about to start takes the next ordinal. An open
+			// observation whose turn has ended is still subscribed while it settles its owned async
+			// work, so this drive's runs reach its monitor too; record where this drive took the
+			// session, so nothing from here on reads as that turn's reply
+			// ({@link ObservedTurn.ownsRun}). A prompt refused before this point claims no run and
+			// moves no cutoff, so the turn keeps its own later continuations. An observed prompt
+			// replaced the open observation already, and its own turn has not ended.
+			// The observation is not closed: its own settle still has to finish, and its relay still
+			// owes its waker an answer.
+			const supersededTurn = this.#openTurnObservation;
+			if (supersededTurn?.turnEnded === true && supersededTurn.foreignFrom === undefined) {
+				supersededTurn.foreignFrom = this.agent.eventOrdinal;
+			}
 			// `agent.prompt` claims the agent with no await before it, so the next run to start is this turn's.
 			const firstRun = this.#runCount + 1;
 			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
@@ -20508,9 +20571,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Installs task-executor monitoring around kept-alive subagent turns that
 	 * have no executor caller: IRC wakes, focused prompts and bare continuations.
+	 * Each turn's observer is handed that turn ({@link ObservedTurn}), which says
+	 * which of the agent's runs are the turn's own.
 	 */
 	setIrcWakeTurnObserver(
-		observer: ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined) | undefined,
+		observer:
+			| ((records: AgentMessage[], turn?: ObservedTurn) => ((error?: unknown) => void | Promise<void>) | undefined)
+			| undefined,
 	): void {
 		this.#ircWakeTurnObserver = observer;
 	}
