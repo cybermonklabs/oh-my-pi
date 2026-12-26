@@ -199,6 +199,24 @@ export class IrcBridge {
 		return snapshot;
 	}
 
+	/** Snapshots and discards what {@link clearPending} does, for an in-place context reset
+	 *  (`/clear`), except a peer's deferred wake: it waits on a wake hold or on a turn of its
+	 *  own, not on the cleared transcript, so it stays queued with its receipt still owed. */
+	clearPendingForContextReset(): IrcPendingSnapshot {
+		const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
+		const snapshot = {
+			interrupts: this.#interrupts,
+			asides: this.#asides,
+			deferredWakes: this.#deferredWakes.filter(record => !isPeer(record)),
+			idleWakes: this.#idleWakes,
+		};
+		this.#interrupts = [];
+		this.#asides = [];
+		this.#deferredWakes = this.#deferredWakes.filter(isPeer);
+		this.#idleWakes = [];
+		return snapshot;
+	}
+
 	/** Restores a snapshot taken by `clearPending`, for a rolled-back session transition. Merges
 	 *  ahead of whatever queued in the meantime (e.g. an in-flight IRC auto-reply appending while
 	 *  the rolled-back switch's async load/hooks were still running) instead of overwriting it, so
