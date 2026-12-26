@@ -32,6 +32,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 const BOUND_MS = 10_000;
@@ -40,6 +41,10 @@ const STOPPED_PROMPT = "The run the user stops.";
 const UNRELATED_PROMPT = "An unrelated run.";
 const LIVE_PARTIAL = "the unrelated run is still writing this";
 const CARD = "withdrawn while the run tore down";
+const NEIGHBOUR_TYPE = "test-hidden-context";
+const NEIGHBOUR = "ordinary hidden next-turn context";
+const TRIGGERED_TYPE = "test-triggered-message";
+const TRIGGERED = "the message whose own turn the preflight never gave it";
 const noop = (): void => {};
 
 let active: { session: AgentSession; auth: AuthStorage; temp: TempDir; restore: () => void } | undefined;
@@ -86,6 +91,14 @@ function isAdvisorCard(message: AgentMessage): boolean {
 	return message.role === "custom" && "customType" in message && message.customType === ADVISOR_TYPE;
 }
 
+function isNeighbour(message: AgentMessage): boolean {
+	return message.role === "custom" && "customType" in message && message.customType === NEIGHBOUR_TYPE;
+}
+
+function isTriggered(message: AgentMessage): boolean {
+	return message.role === "custom" && "customType" in message && message.customType === TRIGGERED_TYPE;
+}
+
 /** Text of a live message, whatever kind of message the agent currently holds. */
 function liveText(message: AgentMessage | null | undefined): string | undefined {
 	if (!message || !("content" in message)) return undefined;
@@ -104,6 +117,8 @@ it("keeps an unrelated newer run's live partial when a stop replays its advisor 
 
 	const stoppedStreaming = Promise.withResolvers<void>();
 	const partialLive = Promise.withResolvers<void>();
+	// Ends the unrelated reply, so the card's recording can be read after that run is over.
+	const releaseUnrelated = Promise.withResolvers<void>();
 	// The stop, held after its agent_end drain and before it replays the cards it withdrew.
 	const settling = Promise.withResolvers<void>();
 	const releaseSettle = Promise.withResolvers<void>();
@@ -147,13 +162,16 @@ it("keeps an unrelated newer run's live partial when a stop replays its advisor 
 					// The run the user stops: nothing written yet, and it ends only on the abort.
 					stoppedStreaming.resolve();
 				} else {
-					// The unrelated run: a partial that never terminates on its own, so it is
+					// The unrelated run: a partial that terminates only when the test says so, so it is
 					// still streaming when the stop reaches its card replay.
 					stream.push({
 						type: "text_delta",
 						contentIndex: 0,
 						delta: LIVE_PARTIAL,
 						partial: assistant(LIVE_PARTIAL),
+					});
+					void releaseUnrelated.promise.then(() => {
+						stream.push({ type: "done", reason: "stop", message: assistant(LIVE_PARTIAL) });
 					});
 				}
 				signal?.addEventListener(
@@ -200,7 +218,13 @@ it("keeps an unrelated newer run's live partial when a stop replays its advisor 
 	await withTimeout(partialLive.promise, BOUND_MS, "The unrelated run never streamed its partial");
 
 	// A suppressed advisor delivery parks hidden behind that run, so it is the stop's to replay.
+	// An ordinary hidden next-turn message sits in the same queue: it is the control for the flush,
+	// which must take the card the stop parked and leave its neighbour to ride the next prompt.
 	await session.sendCustomMessage(advisorCard(CARD), { deliverAs: "nextTurn", triggerTurn: false });
+	await session.sendCustomMessage(
+		{ customType: NEIGHBOUR_TYPE, content: NEIGHBOUR, display: true },
+		{ deliverAs: "nextTurn", triggerTurn: false },
+	);
 	expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(0);
 
 	releaseSettle.resolve();
@@ -214,4 +238,179 @@ it("keeps an unrelated newer run's live partial when a stop replays its advisor 
 		agentStreaming: session.agent.state.isStreaming,
 		calls: callLog.join(","),
 	}).toEqual({ live: LIVE_PARTIAL, cards: 0, agentStreaming: true, calls: "stopped,unrelated" });
+
+	// The card is owed a record, not a later prompt's input. Once that reply is over it is written
+	// exactly once, after the reply, without starting or joining a turn, and the session reports
+	// nothing queued - which is what the RPC `session_settled` wait reads.
+	releaseUnrelated.resolve();
+	await withTimeout(unrelated, BOUND_MS, "The unrelated run never finished");
+	await withTimeout(session.waitForIdle(), BOUND_MS, "The session never went idle");
+	const cards = session.agent.state.messages.filter(isAdvisorCard);
+	const recorded = cards[0];
+	const startedTurn = recorded && "startedTurn" in recorded ? recorded.startedTurn : undefined;
+	const persisted = sessionManager
+		.getBranch()
+		.filter(entry => entry.type === "custom_message" && entry.customType === ADVISOR_TYPE);
+	expect({
+		cards: cards.length,
+		startedTurn,
+		lastTwo: session.agent.state.messages.slice(-2).map(message => message.role),
+		persisted: persisted.length,
+		queued: session.queuedMessageCount,
+		neighbourRecorded: session.agent.state.messages.filter(isNeighbour).length,
+		calls: callLog.join(","),
+	}).toEqual({
+		cards: 1,
+		startedTurn: undefined,
+		lastTwo: ["assistant", "custom"],
+		persisted: 1,
+		queued: 0,
+		neighbourRecorded: 0,
+		calls: "stopped,unrelated",
+	});
+}, 30_000);
+
+/**
+ * The same defect one list further in. A message that asked for its own turn, whose usage
+ * preflight an abort ended, is kept in the transcript without a turn — through the same
+ * `#recordWithoutTurn`, so it splices into whatever run claimed the core while that preflight
+ * waited, exactly as the stop's card did.
+ *
+ * Two seams decide the shape of this row:
+ *  - `#promptAgentInitiatedMessage` opens its own in-flight bracket, so the session reads as
+ *    streaming for the whole call whatever the agent is doing. A prompt submitted then queues
+ *    rather than claiming the core, which is why the abort comes first: it zeroes that bracket
+ *    (`#resetInFlight`) and ends the preflight in one move, and the prompt after it starts a run
+ *    the triggered message is no part of. The park therefore cannot ask `isStreaming`; it asks
+ *    `agent.state.isStreaming`, the question about a RUN.
+ *  - The preflight's only await is `TurnRecovery.maybeApplyUsageAwareFallback`, so holding that
+ *    holds the window open. The abort lands inside it, and releasing it returns a refused turn.
+ */
+it("records a triggered message whose preflight an abort ended, after the run that claimed the core", async () => {
+	const temp = TempDir.createSync("@pi-advisor-card-triggered-");
+	const auth = await AuthStorage.create(":memory:");
+	auth.keys.setRuntime("anthropic", "test-key");
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+
+	const partialLive = Promise.withResolvers<void>();
+	const releaseUnrelated = Promise.withResolvers<void>();
+	// The triggered message's usage preflight, held inside its one await.
+	const preflightHeld = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	let held = false;
+	const callLog: string[] = [];
+
+	const maybeApplyUsageAwareFallback = TurnRecovery.prototype.maybeApplyUsageAwareFallback;
+	const spy = spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback");
+	spy.mockImplementation(async function (
+		this: TurnRecovery,
+		signal: AbortSignal,
+		confirmer?: Parameters<typeof maybeApplyUsageAwareFallback>[1],
+	): Promise<boolean> {
+		if (held) return maybeApplyUsageAwareFallback.call(this, signal, confirmer);
+		held = true;
+		preflightHeld.resolve();
+		await releasePreflight.promise;
+		// No fallback was committed; the aborted signal below is what refuses the turn.
+		return false;
+	});
+
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [] },
+		streamFn: (_model, context, options) => {
+			const stream = new AssistantMessageEventStream();
+			const which = JSON.stringify(context.messages ?? []).includes(UNRELATED_PROMPT) ? "unrelated" : "side";
+			callLog.push(which);
+			const signal = options?.signal;
+			queueMicrotask(() => {
+				if (which === "side") {
+					stream.push({ type: "done", reason: "stop", message: assistant("side call") });
+					return;
+				}
+				stream.push({ type: "start", partial: assistant("") });
+				stream.push({
+					type: "text_delta",
+					contentIndex: 0,
+					delta: LIVE_PARTIAL,
+					partial: assistant(LIVE_PARTIAL),
+				});
+				void releaseUnrelated.promise.then(() => {
+					stream.push({ type: "done", reason: "stop", message: assistant(LIVE_PARTIAL) });
+				});
+				signal?.addEventListener(
+					"abort",
+					() => {
+						stream.push({ type: "error", reason: "aborted", error: assistant(LIVE_PARTIAL, "aborted") });
+					},
+					{ once: true },
+				);
+			});
+			return stream;
+		},
+	});
+	agent.subscribe((event: AgentEvent) => {
+		if (event.type !== "message_start" && event.type !== "message_update") return;
+		if (liveText(event.message) === LIVE_PARTIAL) partialLive.resolve();
+	});
+
+	const sessionManager = SessionManager.inMemory();
+	const session = new AgentSession({
+		agent,
+		sessionManager,
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+		modelRegistry: new ModelRegistry(auth, temp.join("models.yml")),
+	});
+	active = { session, auth, temp, restore: () => spy.mockRestore() };
+
+	const triggered = session.sendCustomMessage(
+		{ customType: TRIGGERED_TYPE, content: TRIGGERED, display: true },
+		{ deliverAs: "nextTurn", triggerTurn: true },
+	);
+	void triggered.catch(noop);
+	await withTimeout(preflightHeld.promise, BOUND_MS, "The triggered message never reached its usage preflight");
+
+	// Not awaited: this stop's own unwind waits for the call the preflight is holding open.
+	const stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+	void stopping.catch(noop);
+	// `#promptAgentInitiatedMessage`'s own in-flight bracket reads as streaming until the stop's
+	// `#resetInFlight` zeroes it, and a prompt submitted before that queues instead of claiming the
+	// core. This is the wake that reset sends.
+	await withTimeout(session.waitForStreamEnd(), BOUND_MS, "The stop never released the core");
+
+	const unrelated = session.prompt(UNRELATED_PROMPT);
+	void unrelated.catch(noop);
+	await withTimeout(partialLive.promise, BOUND_MS, "The unrelated run never streamed its partial");
+
+	releasePreflight.resolve();
+	await withTimeout(triggered, BOUND_MS, "The triggered send never finished");
+
+	// Parked, not spliced: the run that claimed the core keeps the partial it is writing.
+	expect({
+		live: liveText(session.agent.state.streamMessage),
+		recorded: session.agent.state.messages.filter(isTriggered).length,
+		agentStreaming: session.agent.state.isStreaming,
+	}).toEqual({ live: LIVE_PARTIAL, recorded: 0, agentStreaming: true });
+
+	releaseUnrelated.resolve();
+	await withTimeout(unrelated, BOUND_MS, "The unrelated run never finished");
+	await withTimeout(session.waitForIdle(), BOUND_MS, "The session never went idle");
+	const recorded = session.agent.state.messages.filter(isTriggered);
+	const startedTurn = recorded[0] && "startedTurn" in recorded[0] ? recorded[0].startedTurn : undefined;
+	expect({
+		recorded: recorded.length,
+		startedTurn,
+		lastTwo: session.agent.state.messages.slice(-2).map(message => message.role),
+		persisted: sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom_message" && entry.customType === TRIGGERED_TYPE).length,
+		calls: callLog.join(","),
+	}).toEqual({
+		recorded: 1,
+		startedTurn: undefined,
+		lastTwo: ["assistant", "custom"],
+		persisted: 1,
+		calls: "unrelated",
+	});
 }, 30_000);
