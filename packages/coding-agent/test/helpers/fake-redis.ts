@@ -10,7 +10,8 @@
  * (and for directory removal), after a native file mutation the fake completes idempotent row publication
  * before surfacing a later injected write failure. Unmarked single-file writes keep legacy single-pass order.
  * A string command does not check its key's type, and expiry is not modeled, so a streamed write's staging key
- * stays until a script deletes or renames it.
+ * stays until a script deletes or renames it. Each write script keeps a path's spend field (`"\0spend\0" .. path`
+ * in the generation hash) as the storage's script does, last of its writes, and `OMP_READ_SPEND` reads it.
  */
 import type { RedisSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { UNVERSIONED } from "@oh-my-pi/pi-coding-agent/session/redis-window-generation";
@@ -221,6 +222,37 @@ export function createFakeRedis(): FakeRedis {
 		return match && match[2] === fieldOf(metaKey, path) ? match[1] : undefined;
 	};
 
+	/** The field of the generation hash that keeps `path`'s spend summary, as the scripts' `SPEND` names it. */
+	const spendField = (path: string): string => `\0spend\0${path}`;
+
+	/**
+	 * The summary text of `path`'s spend field while it is bound, as the scripts' `bound_spend` reads it: its summary
+	 * is well formed, the generation value it names is the one `generationKey` holds for `path`, whose mtime is the
+	 * one `metaKey` holds, and its size is the byte length of `fileKey` (0 when missing, as STRLEN gives it);
+	 * `undefined` otherwise.
+	 */
+	const boundSpend = (fileKey: string, metaKey: string, generationKey: string, path: string): string | undefined => {
+		const match = /^(s1:[0-9a-f]{16}:([0-9a-f]{12})) (.+)$/s.exec(fieldOf(generationKey, spendField(path)) ?? "");
+		if (!match || match[3] !== fieldOf(generationKey, path)) return undefined;
+		if (/^\S+ (.*)$/s.exec(match[3])?.[1] !== fieldOf(metaKey, path)) return undefined;
+		return byteLength(fileKey) === Number.parseInt(match[2], 16) ? match[1] : undefined;
+	};
+
+	/**
+	 * A write script's last write to `path`'s spend field: `summary` bound to `generation` when given, else, where
+	 * `drop`, the field deleted. Called after the script's other writes, so a failure among them skips it.
+	 */
+	const keepSpend = (
+		generationKey: string,
+		path: string,
+		summary: string | undefined,
+		generation: string,
+		drop: boolean,
+	): void => {
+		if (summary) runWrites([["hset", () => setField(generationKey, spendField(path), `${summary} ${generation}`)]]);
+		else if (drop) runWrites([["hdel", () => deleteField(generationKey, spendField(path))]]);
+	};
+
 	/**
 	 * The keys a `SCAN MATCH` pattern matches, for the one form the storage sends: a prefix with each of its glob
 	 * characters escaped by `\`, then `*`. Any other pattern throws instead of answering as a server might not.
@@ -272,7 +304,7 @@ export function createFakeRedis(): FakeRedis {
 
 	/** What each script does, by its marker, as the storage's script with that marker does it. */
 	const scripts: Record<string, FakeScript> = {
-		"-- OMP_WRITE_FULL": (keys, [content, path, mtimeMs, hasTitle, title, expected, token]) => {
+		"-- OMP_WRITE_FULL": (keys, [content, path, mtimeMs, hasTitle, title, expected, token, _id, summary]) => {
 			const [fileKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 4);
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
@@ -281,10 +313,12 @@ export function createFakeRedis(): FakeRedis {
 			fieldOf(metaKey, path);
 			fieldOf(titleKey, path);
 			fieldOf(generationKey, path);
+			const spent = fieldOf(generationKey, spendField(path)) !== null;
 			if (index) {
 				pathsAt(pathsKey);
 				fieldOf(sizesKey, path);
 			}
+			if (spent) runWrites([["hdel", () => deleteField(generationKey, spendField(path))]]);
 			runWrites(
 				[
 					["set", () => setString(fileKey, content)],
@@ -305,13 +339,14 @@ export function createFakeRedis(): FakeRedis {
 				],
 				index ? 1 : undefined,
 			);
+			keepSpend(generationKey, path, summary, `${token} ${mtimeMs}`, false);
 			return [1, Buffer.byteLength(content, "utf-8"), Number(index)];
 		},
 		"-- OMP_STAGE_PART": ([stagingKey], [part]) => {
 			runWrites([["append", () => strings.set(stagingKey, (strings.get(stagingKey) ?? "") + part)]]);
 			return byteLength(stagingKey);
 		},
-		"-- OMP_WRITE_STAGED": (keys, [path, mtimeMs, hasTitle, title, expected, size, token]) => {
+		"-- OMP_WRITE_STAGED": (keys, [path, mtimeMs, hasTitle, title, expected, size, token, _id, summary]) => {
 			const [stagingKey, fileKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 5);
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
@@ -328,11 +363,13 @@ export function createFakeRedis(): FakeRedis {
 			fieldOf(metaKey, path);
 			fieldOf(titleKey, path);
 			fieldOf(generationKey, path);
+			const spent = fieldOf(generationKey, spendField(path)) !== null;
 			if (index) {
 				pathsAt(pathsKey);
 				fieldOf(sizesKey, path);
 			}
 			const body = strings.get(stagingKey) ?? "";
+			if (spent) runWrites([["hdel", () => deleteField(generationKey, spendField(path))]]);
 			runWrites(
 				[
 					staged === 0
@@ -359,9 +396,10 @@ export function createFakeRedis(): FakeRedis {
 				],
 				index ? 1 : undefined,
 			);
+			keepSpend(generationKey, path, summary, `${token} ${mtimeMs}`, false);
 			return [1, staged, Number(index)];
 		},
-		"-- OMP_APPEND": (keys, [line, path, mtimeMs, token]) => {
+		"-- OMP_APPEND": (keys, [line, path, mtimeMs, token, _id, summary]) => {
 			const [fileKey, metaKey, generationKey, titleKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 4);
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
@@ -386,6 +424,7 @@ export function createFakeRedis(): FakeRedis {
 				["hset", () => setField(generationKey, path, `${kept} ${mtimeMs}`)],
 			);
 			runWrites(writes, index ? 1 : undefined);
+			keepSpend(generationKey, path, summary, `${kept} ${mtimeMs}`, false);
 			return [byteLength(fileKey), Number(index)];
 		},
 		"-- OMP_UPDATE_TITLE": (keys, [path, mtimeMs, title, token]) => {
@@ -395,11 +434,13 @@ export function createFakeRedis(): FakeRedis {
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
 			// The script's read of the title hash, before its first write.
 			fieldOf(titleKey, path);
+			const carried = boundSpend(fileKey, metaKey, generationKey, path);
 			runWrites([
 				["hset", () => setField(metaKey, path, mtimeMs)],
 				["hset", () => setField(titleKey, path, title)],
 				["hset", () => setField(generationKey, path, `${kept} ${mtimeMs}`)],
 			]);
+			keepSpend(generationKey, path, carried, `${kept} ${mtimeMs}`, false);
 			return [1, Number(index)];
 		},
 		"-- OMP_READ_FULL": ([fileKey, titleKey, metaKey], [path, maxBytes]) => {
@@ -409,6 +450,21 @@ export function createFakeRedis(): FakeRedis {
 			const mtime = fieldOf(metaKey, path);
 			const size = Buffer.byteLength(text);
 			return maxBytes !== undefined && size >= Number(maxBytes) ? [null, size, title, mtime] : [text, title, mtime];
+		},
+		"-- OMP_READ_SPEND": ([generationKey, metaKey, ...fileKeys], paths) => {
+			const found: Array<string | number | null> = [];
+			for (const [i, path] of paths.entries()) {
+				const key = fileKeys[i];
+				if (!strings.has(key) && !hashes.has(key) && !sortedSets.has(key)) continue;
+				found.push(
+					path,
+					strings.has(key) ? byteLength(key) : null,
+					fieldOf(generationKey, spendField(path)),
+					fieldOf(generationKey, path),
+					fieldOf(metaKey, path),
+				);
+			}
+			return found;
 		},
 		"-- OMP_SCOPE_ROWS": ([metaKey, pathsKey, sizesKey, markKey], [prefix, dirCount, id, ...rest]) => {
 			const read = done(markKey);
@@ -523,6 +579,9 @@ export function createFakeRedis(): FakeRedis {
 			const title = fieldOf(titleKey, src);
 			fieldOf(metaKey, src);
 			fieldOf(generationKey, src);
+			const carried = boundSpend(srcKey, metaKey, generationKey, src);
+			const srcSpent = fieldOf(generationKey, spendField(src)) !== null;
+			const dstSpent = fieldOf(generationKey, spendField(dst)) !== null;
 			const content = strings.get(srcKey);
 			if (index) {
 				pathsAt(pathsKey);
@@ -567,6 +626,8 @@ export function createFakeRedis(): FakeRedis {
 				],
 				index ? 1 : undefined,
 			);
+			if (moved && srcSpent) runWrites([["hdel", () => deleteField(generationKey, spendField(src))]]);
+			keepSpend(generationKey, dst, carried, `${token} ${mtimeMs}`, dstSpent);
 			return [1, Number(index)];
 		},
 		// The operator's steps over the derived keys (`[ids, id order, paths, sizes, mark]`); the fake keeps no id rows,
@@ -659,7 +720,13 @@ export function createFakeRedis(): FakeRedis {
 					...paths.flatMap((path): FakeWrite[] => [
 						["hdel", () => deleteField(metaKey, path)],
 						["hdel", () => deleteField(titleKey, path)],
-						["hdel", () => deleteField(generationKey, path)],
+						[
+							"hdel",
+							() => {
+								deleteField(generationKey, path);
+								deleteField(generationKey, spendField(path));
+							},
+						],
 						...(index ? ([["hdel", () => deleteField(sizesKey, path)]] as FakeWrite[]) : []),
 						...(index ? ([["zrem", () => dropPath(pathsKey, path)]] as FakeWrite[]) : []),
 					]),

@@ -86,6 +86,7 @@ import type {
 	RestoredQueuedMessage,
 	RoleModelCycle,
 	RoleModelCycleResult,
+	SessionFinalUsage,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
@@ -1065,18 +1066,26 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/**
-	 * Dispose on the home worker. When the lifecycle stops waiting, release the holds for this
-	 * dispose and any other pending commands, even if the mirror has already closed.
+	 * Dispose on the home worker; a session that is already gone counts as disposed. When the lifecycle stops
+	 * waiting, release the holds for this dispose and any other pending commands, even if the mirror has already
+	 * closed. `onFinalUsage` is kept on this side and called with the reply's usage: the worker answers with the
+	 * usage its session handed off, one value rather than a callback it invokes across the RPC. (The peer path, a
+	 * worker's handle to a main-hosted session, forwards the whole options object instead, and the RPC does pass a
+	 * function; nothing passes one there, since the only caller that does is the lifecycle's park, and a worker's
+	 * lifecycle is a proxy of main's — `installGlobal` in `thread/services/agents.ts` — so its parks run on main.)
 	 */
 	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
-		const disposing = this.#closed === undefined ? this.#command("dispose", options) : undefined;
+		const { onFinalUsage, ...wire } = options ?? {};
+		const pending = this.#closed === undefined ? this.#command("dispose", options ? wire : undefined) : undefined;
 		if (wait) this.#abandonHoldsOn(wait);
-		if (!disposing) return;
+		if (!pending) return;
+		let final: SessionFinalUsage | undefined;
 		try {
-			await disposing;
+			final = (await pending) as SessionFinalUsage | undefined;
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}
+		if (final) onFinalUsage?.(final);
 	}
 
 	#abandonHoldsOn(wait: AbortSignal): void {

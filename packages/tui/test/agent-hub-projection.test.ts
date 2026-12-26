@@ -207,10 +207,11 @@ describe("aggregateCost", () => {
 		expect(aggregateCost(args)).toBeCloseTo(1.2);
 	});
 
-	it("does not invent a parked row from direct-cost history without a retained snapshot", () => {
+	it("bills a parked row's cost snapshot also when no retained sample or metrics hold it", () => {
+		// The park's (or a settlement's) snapshot of the run: a worker parked before any sample of its live session.
 		const ref = { id: "worker", session: null, history: { directCost: 2 } } as unknown as AgentRecordLike;
 		const args = { rows: [ref], observedById: new Map(), sessionCosts: new WeakMap() };
-		expect(aggregateCost(args)).toBe(0);
+		expect(aggregateCost(args)).toBe(2);
 		ref.history!.metrics = { tokens: 1, requests: 1, tools: 0, durationMs: 0, cost: 0.4 };
 		expect(aggregateCost(args)).toBe(2);
 	});

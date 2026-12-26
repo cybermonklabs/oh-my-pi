@@ -112,6 +112,19 @@ const suppressedTranscripts = new Map<string, { sessionFile: string; holder: Liv
 /** How many refusals are remembered; a tree with more live transcripts forgets the least recently met. */
 const MAX_SUPPRESSED_TRANSCRIPTS = 256;
 
+/** Listeners of {@link onTranscriptSuppressed}. */
+const suppressedTranscriptListeners = new Set<(sessionFile: string) => void>();
+
+/**
+ * Hear each transcript a roster scan refuses to offer because a journal holder other than this thread's own agent
+ * loop holds it (another process, another thread of this one, or a copy of a journal running here): the path of the
+ * transcript. Returns the unsubscribe.
+ */
+export function onTranscriptSuppressed(listener: (sessionFile: string) => void): () => void {
+	suppressedTranscriptListeners.add(listener);
+	return () => suppressedTranscriptListeners.delete(listener);
+}
+
 function noteSuppressedTranscript(id: string, sessionFile: string, holder: LiveJournalHolder): void {
 	// Re-inserted so the bound below drops the least recently met entry.
 	suppressedTranscripts.delete(id);
@@ -119,6 +132,13 @@ function noteSuppressedTranscript(id: string, sessionFile: string, holder: LiveJ
 	for (const oldest of suppressedTranscripts.keys()) {
 		if (suppressedTranscripts.size <= MAX_SUPPRESSED_TRANSCRIPTS) break;
 		suppressedTranscripts.delete(oldest);
+	}
+	for (const listener of suppressedTranscriptListeners) {
+		try {
+			listener(sessionFile);
+		} catch (error) {
+			logger.warn("Suppressed transcript listener failed", { sessionFile, error: String(error) });
+		}
 	}
 }
 

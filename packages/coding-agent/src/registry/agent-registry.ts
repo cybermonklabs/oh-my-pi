@@ -396,7 +396,11 @@ export interface AgentReadSnapshots {
 export type RegistryEvent =
 	| { type: "registered"; ref: AgentRef }
 	| { type: "status_changed"; ref: AgentRef }
-	| { type: "metadata_changed"; ref: AgentRef }
+	/**
+	 * `settledCost`: the final spend of the run that ended last, once its session drained ({@link
+	 * AgentRegistryApi.settleRunCost}); absent on every other metadata change.
+	 */
+	| { type: "metadata_changed"; ref: AgentRef; settledCost?: number }
 	| { type: "removed"; ref: AgentRef };
 
 /** Listener for {@link AgentRegistryApi.onChange}. */
@@ -463,15 +467,22 @@ export interface AgentRegistryApi {
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a short activity gist for the work-aware roster. */
 	setActivity(id: string, activity: string): void;
-	/** Attach a live session to `id` when it still matches `expected`. */
+	/** Attach a live session to `id` when it still matches `expected`; emits `metadata_changed`. */
 	attachSession(
 		id: string,
 		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
 	): boolean;
-	/** Detach the live session of `id` when it still matches `expected`. */
+	/** Detach the live session of `id` when it still matches `expected`; emits `metadata_changed`. */
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
+	/**
+	 * Record `cost` as the final spend of the run `id` ended (detached, and its session disposed, so it bills no
+	 * more): the record's cost snapshot takes it, and `metadata_changed` carries it as `settledCost`. Refused when
+	 * `id` no longer matches `expected`, a session is attached again, or `cost` is below the record's snapshot: a
+	 * cumulative reading of the transcript that fell (a rollback) is no final spend, and the run stays unsettled.
+	 */
+	settleRunCost(id: string, cost: number, expected?: AgentRefExpectation): boolean;
 	/** Remove `id` when it still matches `expected`. */
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
 	/** Bind `name` to the live agent `targetId` running the journal at `sessionFile`, so {@link get} reaches it. */
@@ -790,8 +801,9 @@ export class AgentRegistry implements AgentRegistryApi {
 	/**
 	 * Record a short activity gist for the work-aware roster. Display-only and
 	 * read on demand (`irc list`, peer roster), so it emits no event — keeping
-	 * the per-tool-call update rate off the registry listener path (same as
-	 * `attachSession`, which also bumps `lastActivity` without emitting). Only a
+	 * the per-tool-call update rate off the registry listener path. (`attachSession`
+	 * bumps `lastActivity` too, and does emit: whoever accounts for an agent's spend
+	 * must hear that it can bill.) Only a
 	 * `running` agent has current work: a heartbeat for any other status is
 	 * dropped, so a late progress flush can't resurrect activity on a ref that
 	 * `setStatus` just cleared. Every running heartbeat refreshes `lastActivity`
@@ -832,6 +844,8 @@ export class AgentRegistry implements AgentRegistryApi {
 			ref.sessionFile = sessionFile;
 		}
 		ref.lastActivity = Date.now();
+		// The agent can bill from here on: whoever accounts for its spend hears it now, not at a later sample.
+		this.#emit({ type: "metadata_changed", ref });
 		return true;
 	}
 
@@ -839,6 +853,21 @@ export class AgentRegistry implements AgentRegistryApi {
 		const ref = this.#refs.get(id);
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = null;
+		// Whoever accounts for its spend reads it now; the run is settled only by settleRunCost.
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	settleRunCost(id: string, cost: number, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref || !this.#matchesExpected(ref, expected) || ref.session !== null) return false;
+		if (!Number.isFinite(cost) || cost < 0) return false;
+		const previous = ref.history?.directCost;
+		// A cumulative reading of the same transcript below an earlier one lost entries: its spend is not known.
+		if (typeof previous === "number" && Number.isFinite(previous) && cost + 1e-9 < previous) return false;
+		const settledCost = cost;
+		ref.history = historyAsKept({ ...ref.history, directCost: settledCost }, ref);
+		this.#emit({ type: "metadata_changed", ref, settledCost });
 		return true;
 	}
 

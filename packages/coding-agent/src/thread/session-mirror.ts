@@ -50,6 +50,7 @@ import type {
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
 	RoleModelCycleResult,
+	SessionFinalUsage,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
@@ -284,7 +285,12 @@ export type SessionHostProtocol = {
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	removeQueuedMessage: RpcMethod<[target: QueuedMessageTarget, queue: "steering" | "followUp"], boolean>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
-	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
+	/**
+	 * The reply carries the session's usage once its run drained, when it did. The RPC does pass a function
+	 * (`rpc.ts` exports one as a back-reference), so `onFinalUsage` could cross; it is answered as a value
+	 * instead, which reaches the caller with the dispose it awaited rather than in a later call of its own.
+	 */
+	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], SessionFinalUsage | undefined>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;

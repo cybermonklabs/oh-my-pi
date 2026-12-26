@@ -208,7 +208,11 @@ export class MainSessionBridge {
 		if (opened.agentId !== undefined) ownWorkerToolScope(this.#peer.link, opened.state.sessionId, opened.agentId);
 	}
 
-	/** A publisher closed its session (dispose began). */
+	/**
+	 * A publisher closed its session (dispose began). A dispose main has in flight holds the worker on its own,
+	 * through the command's hold, until its reply arrives with the run's final usage or the lifecycle's teardown
+	 * deadline drops it.
+	 */
 	closed(key: string, reason = "disposed"): void {
 		const open = this.#open.get(key);
 		if (!open) return;
@@ -412,6 +416,7 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 			return registry.attachSession(id, session, sessionFile, expected);
 		},
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
+		settleRunCost: (registry, id, cost, expected) => registry.settleRunCost(id, cost, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		bindLiveName: (registry, name, targetId, sessionFile) => registry.bindLiveName(name, targetId, sessionFile),
 		get: (registry, id) => registry.get(id),

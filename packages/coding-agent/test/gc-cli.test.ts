@@ -1,7 +1,7 @@
 import { SQL } from "bun";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { constants as fsConstants, type Stats } from "node:fs";
+import { constants as fsConstants, existsSync, statSync, type Stats, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -19,6 +19,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	encodeSpendSidecar,
+	SPEND_SIDECAR_BYTES,
+	spendSidecarPath,
+} from "@oh-my-pi/pi-coding-agent/session/session-spend";
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	FileSessionStorage,
@@ -2260,6 +2265,30 @@ describe("runGcCommand stale state", () => {
 		for (const kept of [newestReport, youngReport, unrelated, liveReplica]) {
 			expect(await Bun.file(kept).exists()).toBe(true);
 		}
+	});
+
+	test("--stale counts the spend sidecar it reclaims beside a journal, in a dry run and in a real one", async () => {
+		const agentDir = path.join(root, "agent");
+		const collabDir = path.join(root, "collab");
+		const replica = await writeAged(collabDir, "room-spend.jsonl", "{}\n", 60);
+		// A summary this build published beside it: `gc` deletes it, so what it reports reclaimed counts it.
+		const sidecar = spendSidecarPath(replica);
+		const state = statSync(replica, { bigint: true });
+		writeFileSync(sidecar, encodeSpendSidecar(1.5, state)!, "latin1");
+		const journalBytes = Number(state.size);
+		const sidecarBytes = statSync(sidecar).size;
+		expect(sidecarBytes).toBe(SPEND_SIDECAR_BYTES);
+
+		const flags = { agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30 };
+		const dryRun = await runGcCommand({ flags });
+		expect(dryRun.stale).toMatchObject({ expiredReplicas: 1, wouldDelete: 1, deleted: 0 });
+		expect(dryRun.stale?.bytes).toBe(journalBytes + sidecarBytes);
+
+		const applied = await runGcCommand({ flags: { ...flags, apply: true } });
+		expect(applied.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });
+		expect(applied.stale?.bytes).toBe(journalBytes + sidecarBytes);
+		expect(existsSync(replica)).toBe(false);
+		expect(existsSync(sidecar)).toBe(false);
 	});
 
 	test("--apply keeps old collab replicas a terminal resumes or a running guest holds open", async () => {

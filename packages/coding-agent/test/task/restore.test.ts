@@ -38,18 +38,23 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { activeBranch, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	MemorySessionStorage,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as subSessionsModule from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { type RestoreOutcome, restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
-import { readRestoreTranscripts } from "@oh-my-pi/pi-coding-agent/task/restore-transcripts";
+import { readRestoreSpawnCall, readRestoreTranscripts } from "@oh-my-pi/pi-coding-agent/task/restore-transcripts";
 import { TASK_LAUNCH_DISCARDED_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VIBE_CLI_AGENT, VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import type { SingleResult, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { type RestoringSessionManager, restoringSessionManager } from "../helpers/restoring-session-manager";
 
 const zeroUsage = {
@@ -399,6 +404,9 @@ describe("restoreSession (omp --restore)", () => {
 		"Replaced",
 		"Vibe-1",
 		"Reused",
+		"ClockReset",
+		"SavedCut",
+		"PastWindow",
 	];
 	let tempDir: TempDir | undefined;
 	let manager: AsyncJobManager | undefined;
@@ -651,6 +659,96 @@ describe("restoreSession (omp --restore)", () => {
 
 		expect(second.outcome.subagents).toEqual(["Cut"]);
 		expect(second.followUp).toHaveBeenCalledTimes(1);
+	});
+
+	/**
+	 * A parent that left a `task` call cut off, with the activation of the run restore goes on with, and the
+	 * worker that call started, written by `write`. Restore must go on with that worker and name its call to the
+	 * parent's resumed turn, so the parent does not make the same `task` call a second time.
+	 *
+	 * Each case writes the worker so that its records' own timestamps are older than the run, while the time
+	 * restore judges it by — the last message of its branch, an interrupted-turn record counting at the cut time
+	 * it carries — is not. A discovery that bounds its reads by record timestamps drops the worker and, with it,
+	 * the parent's guard against replaying the call.
+	 */
+	async function restoreWorkerOfLastRun(
+		id: string,
+		write: (context: { mainFile: string; cwd: string; runStartedAt: number }) => Promise<void>,
+	) {
+		const tick = clockFrom(Date.parse("2026-12-24T12:00:00.000Z"));
+		const { main, mainFile, cwd } = openParent();
+		recordSessionActivation(main);
+		const runStartedAt = Date.now();
+		tick();
+		main.appendMessage(toolCallMessage("call_task", "task"));
+		appendExecutionStart(main, "call_task", "task");
+		await write({ mainFile, cwd, runStartedAt });
+		setSystemTime(new Date(runStartedAt + 2_000));
+		return restoreParent(main, mainFile);
+	}
+
+	/** The record exit recovery closes a cut-off turn with, counting at the cut time `cutAt` it carries. */
+	function interruptedTurnAbort(cutAt: number): AssistantMessage {
+		return assistant({ stopReason: "aborted", errorMessage: INTERRUPTED_TURN_ERROR, timestamp: cutAt });
+	}
+
+	it("goes on with a worker whose cut-off turn the run left after a clock reset wrote its records back in time", async () => {
+		// The process wrote the recovery record with a clock that had moved backward, so every record of the
+		// transcript reads older than the run that wrote them, while the turn was cut off during that run.
+		const { outcome, restoreTurn } = await restoreWorkerOfLastRun("ClockReset", async ctx => {
+			setSystemTime(new Date(ctx.runStartedAt - 600));
+			await writeSubagent(
+				ctx.mainFile,
+				ctx.cwd,
+				"ClockReset",
+				[...cutOff, interruptedTurnAbort(ctx.runStartedAt + 1_500)],
+				{ spawnCallId: "call_task" },
+			);
+		});
+
+		expect(outcome.subagents).toEqual(["ClockReset"]);
+		expect(restoreTurn).toHaveBeenCalledWith({ relaunched: { call_task: ["ClockReset"] } });
+	});
+
+	it("goes on with a worker whose recovery record keeps a cut time later than every record of its transcript", async () => {
+		// Exit recovery writes the interrupted-turn record at the time the exit it reads gives for the cut, which
+		// can be later than the write: the saved cut time is what restore judges, as `lastMessageTime` reads it.
+		const { outcome, restoreTurn } = await restoreWorkerOfLastRun("SavedCut", async ctx => {
+			setSystemTime(new Date(ctx.runStartedAt - 500));
+			await writeSubagent(
+				ctx.mainFile,
+				ctx.cwd,
+				"SavedCut",
+				[...cutOff, interruptedTurnAbort(ctx.runStartedAt + 50)],
+				{ spawnCallId: "call_task" },
+			);
+		});
+
+		expect(outcome.subagents).toEqual(["SavedCut"]);
+		expect(restoreTurn).toHaveBeenCalledWith({ relaunched: { call_task: ["SavedCut"] } });
+	});
+
+	it("goes on with a worker whose last message lies before the tail window, under records the run wrote after it", async () => {
+		// The transcript ends in records that are no messages, so a tail window holds none of its conversation: the
+		// time restore judges this worker by is not in that window at all, and only the whole transcript gives it.
+		const { outcome, restoreTurn } = await restoreWorkerOfLastRun("PastWindow", async ctx => {
+			setSystemTime(new Date(ctx.runStartedAt - 500));
+			const file = await writeSubagent(
+				ctx.mainFile,
+				ctx.cwd,
+				"PastWindow",
+				[...cutOff, interruptedTurnAbort(ctx.runStartedAt + 1)],
+				{ spawnCallId: "call_task" },
+			);
+			const sub = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+			// Three records of about 1 KiB each: the 3 KiB tail window holds two of them whole and part of the
+			// third, so it parses as a window of its own and holds no message at all.
+			for (const line of ["a", "b", "c"]) sub.appendCustomEntry("note", line.repeat(900));
+			await sub.close();
+		});
+
+		expect(outcome.subagents).toEqual(["PastWindow"]);
+		expect(restoreTurn).toHaveBeenCalledWith({ relaunched: { call_task: ["PastWindow"] } });
 	});
 
 	it("flushes each relaunch's reactivation record to the session's store before the relaunch starts", async () => {
@@ -2759,6 +2857,12 @@ describe("restoreSession (omp --restore)", () => {
 		workerTurn: Message[],
 		firstHandovers: Array<{ id: string; aborted?: boolean }>,
 		replayed?: { text: string; details: Record<string, unknown> },
+		/**
+		 * `lastRun: false` restores as a process that finds no earlier activation does (an older omp ran the
+		 * session last), where restore goes on with nothing. `beforeRestore` writes the worker's transcript once
+		 * more before that restore reads it.
+		 */
+		options?: { lastRun?: boolean; owedByParent?: boolean; beforeRestore?: (workerFile: string) => Promise<void> },
 	) {
 		const tick = clockFrom(Date.parse("2026-11-17T12:00:00.000Z"));
 		const { main, mainFile, cwd } = openParent();
@@ -2766,8 +2870,16 @@ describe("restoreSession (omp --restore)", () => {
 		const anchor = main.appendMessage(evalAndBashReply());
 		tick();
 		appendExecutionStart(main, "call_eval", "eval");
+		if (options?.owedByParent) {
+			await recordEvalAgentJobs({ sessionManager: main } as unknown as ToolSession, ["Worker"], "owed", [
+				"call_eval",
+			]);
+		}
 		tick();
-		await writeSubagent(mainFile, cwd, "Worker", workerTurn, { spawnCallId: "call_eval", normalExit: true });
+		const workerFile = await writeSubagent(mainFile, cwd, "Worker", workerTurn, {
+			spawnCallId: "call_eval",
+			normalExit: true,
+		});
 		tick();
 		const agentResults = firstHandovers.map(handed => ({ ...handed, handedAt: Date.now() }));
 		main.appendMessage(toolResultMessage("call_eval", "eval", { agentResults }, true));
@@ -2779,8 +2891,194 @@ describe("restoreSession (omp --restore)", () => {
 			replayed === undefined ? result : { ...result, content: [{ type: "text", text: replayed.text }] },
 		);
 		appendExecutionStart(main, "call_bash", "bash");
+		await options?.beforeRestore?.(workerFile);
+		if (options?.lastRun === false) {
+			const sessionManager = restoringSessionManager(mainFile, main.getEntries(), main.getLeafId(), false);
+			await main.close();
+			return restoreWith(sessionManager);
+		}
 		return restoreParent(main, mainFile);
 	}
+
+	/**
+	 * Replaces `file`'s session header with a record that is none, and proves the file now reads as one with no
+	 * header: a transcript's first line is not always its header, so corrupting line 0 can leave it valid.
+	 */
+	async function breakHeader(file: string): Promise<void> {
+		const lines = (await Bun.file(file).text()).split("\n").filter(line => line.trim());
+		const at = lines.findIndex(line => {
+			const entry: unknown = JSON.parse(line);
+			return isRecord(entry) && entry.type === "session";
+		});
+		if (at === -1) throw new Error("Expected a session header to break");
+		lines[at] = JSON.stringify({ type: "note", text: "no header here" });
+		const text = `${lines.join("\n")}\n`;
+		await Bun.write(file, text);
+		expect(parseSessionContent(text).invalidHeader).toBe(true);
+	}
+
+	it("reads a spawn call from the mark the bounded discovery leaves, refusing an owed record a header cannot back", async () => {
+		// The mark records what the discovery proved: `{}` for a header it validated, nothing at all for one it
+		// could not. The reader of the spawn call takes the parent's owed record on the first, and reads the
+		// transcript itself on the second, where an unreadable one is refused and reported, so the parent's
+		// resumed turn is told to skip a call only for a subagent that really is there.
+		const { main, mainFile, cwd } = openParent();
+		const file = await writeSubagent(mainFile, cwd, "Worker", finished, { spawnCallId: "call_eval" });
+		await main.close();
+		const storage = defaultSessionStorage();
+		const subFile = { key: "Worker", parent: null, agentId: "Worker", file, compressed: false, aborted: false };
+		const read = async (mark: Record<string, never> | undefined, owed: readonly string[] | undefined) => {
+			const warn = vi.spyOn(logger, "warn");
+			try {
+				const ids = await readRestoreSpawnCall(subFile, storage, mark, owed);
+				const warned = warn.mock.calls.some(([message]) =>
+					String(message).startsWith("Subagent transcript unreadable"),
+				);
+				return { ids, warned };
+			} finally {
+				warn.mockRestore();
+			}
+		};
+
+		const valid = { owed: await read({}, ["call_eval"]), alone: await read({}, undefined) };
+		await breakHeader(file);
+		const corrupt = { owed: await read(undefined, ["call_eval"]), alone: await read(undefined, undefined) };
+		// What a mark that claims a header nobody proved would do with the same transcript: the owed record is
+		// taken as it stands, so the parent is told to skip a call whose subagent cannot be read at all.
+		const claimedWithoutProof = await read({}, ["call_eval"]);
+
+		expect({ valid, corrupt, claimedWithoutProof }).toEqual({
+			valid: {
+				owed: { ids: ["call_eval"], warned: false },
+				alone: { ids: ["call_eval"], warned: false },
+			},
+			corrupt: {
+				owed: { ids: undefined, warned: true },
+				alone: { ids: undefined, warned: true },
+			},
+			claimedWithoutProof: { ids: ["call_eval"], warned: false },
+		});
+	});
+
+	/** Appends a record that no newline ends, as a process cut off mid-write leaves one. */
+	async function tearTail(file: string): Promise<void> {
+		const text = await Bun.file(file).text();
+		await Bun.write(file, `${text}{"type":"custom","id":"torn","parentId":null,"customType":"note"`);
+		expect(parseSessionContent(text).invalidHeader).toBe(false);
+	}
+
+	/** Leaves `file` holding only blanks, as a transcript a process made and never wrote to reads. */
+	async function blankFile(file: string): Promise<void> {
+		const text = " \t\n\n";
+		await Bun.write(file, text);
+		// The loader calls no header invalid in a file with no records at all: that is what this shape tests.
+		expect(parseSessionContent(text).invalidHeader).toBe(false);
+	}
+
+	/** Empties `file` altogether. */
+	async function emptyFile(file: string): Promise<void> {
+		await Bun.write(file, "");
+		expect(parseSessionContent("").invalidHeader).toBe(false);
+	}
+
+	/** Leaves `file` holding its session header and nothing else, as a session that has just started reads. */
+	async function headerOnly(file: string): Promise<void> {
+		const lines = (await Bun.file(file).text()).split("\n").filter(line => line.trim());
+		const head = lines.find(line => {
+			const entry: unknown = JSON.parse(line);
+			return isRecord(entry) && entry.type === "session";
+		});
+		if (!head) throw new Error("Expected a session header to keep");
+		const text = `${head}\n`;
+		await Bun.write(file, text);
+		expect(parseSessionContent(text).invalidHeader).toBe(false);
+	}
+
+	for (const header of ["valid", "invalid", "torn", "blank", "empty", "header-only"] as const) {
+		for (const skipRecorded of [true, false]) {
+			it(`restores a session an older omp last ran and keeps the parent's earlier skip only for a worker whose header reads (${header}, skip ${skipRecorded ? "recorded" : "not recorded"})`, async () => {
+				// A session that records no run goes on with no worker, so none of their transcripts is read whole.
+				// That saving must claim nothing else: a header this reading never validated stays unknown, or the
+				// reader of the spawn call accepts the parent's owed record for a transcript nothing can read, and
+				// the parent's resumed turn is told not to run a call that nothing is going on with. A file of no
+				// records invalidates no header, so it is such an unknown, not a known-good one. A transcript this
+				// reading did see whole and found a broken header in is reported unreadable here, as a load of it
+				// would report it, whether or not anything goes on to read it; a tail torn mid-record, and a file
+				// that holds nothing a process could have written yet, prove nothing either way and are passed
+				// over in silence, since a false alarm is worse than none.
+				const warn = vi.spyOn(logger, "warn");
+				const broken = {
+					valid: undefined,
+					invalid: breakHeader,
+					torn: tearTail,
+					blank: blankFile,
+					empty: emptyFile,
+					"header-only": headerOnly,
+				}[header];
+				// Only a transcript whose header this reading can validate is taken as known.
+				const known = header === "valid" || header === "torn" || header === "header-only";
+				const { outcome, restoreTurn } = await replayedEvalBatch(
+					finished,
+					[{ id: "Worker", aborted: true }],
+					skipRecorded
+						? { text: restoreSkippedCallReason(["Worker"]), details: { [SKIP_FLAG]: true } }
+						: undefined,
+					{ lastRun: false, owedByParent: true, beforeRestore: broken },
+				);
+				const unreadable = warn.mock.calls.filter(([message]) =>
+					String(message).startsWith("Subagent transcript unreadable"),
+				);
+
+				expect({
+					relaunched: outcome.subagents,
+					skipped: restoreTurn.mock.calls[0]?.[0],
+					warnedUnreadable: unreadable.length > 0,
+				}).toEqual({
+					relaunched: [],
+					skipped: known && skipRecorded ? { relaunched: {}, ran: { call_eval: ["Worker"] } } : { relaunched: {} },
+					warnedUnreadable: header === "invalid",
+				});
+			});
+		}
+	}
+
+	it("keeps quiet about a patch record in a worker's tail that patches a message before it", async () => {
+		// The bounded reading parses a window of the transcript, where a patch of a record before the window has
+		// no target. That is no fault of the transcript: a whole-file reader's warning there would be noise at
+		// every start, on every worker a long turn pushed past the window.
+		const warn = vi.spyOn(logger, "warn");
+		const { outcome } = await replayedEvalBatch(
+			[{ role: "user", content: "x".repeat(200_000), timestamp: Date.now() }, finished[1]!],
+			[{ id: "Worker", aborted: true }],
+			{ text: restoreSkippedCallReason(["Worker"]), details: { [SKIP_FLAG]: true } },
+			{
+				lastRun: false,
+				beforeRestore: async file => {
+					const lines = (await Bun.file(file).text()).split("\n").filter(line => line.trim());
+					const entries = lines.map(line => JSON.parse(line) as { type: string; id?: string });
+					const target = entries.find(entry => entry.type === "message")?.id;
+					const leaf = entries.at(-1)?.id;
+					if (!target || !leaf) throw new Error("Expected a message to patch and a record to follow");
+					const record = {
+						type: "custom",
+						customType: "entry_patch",
+						id: "patch-before-the-window",
+						parentId: leaf,
+						timestamp: new Date().toISOString(),
+						data: { patches: [{ entryId: target, message: { content: [{ type: "text", text: "elided" }] } }] },
+					};
+					await Bun.write(file, `${lines.join("\n")}\n${JSON.stringify(record)}\n`);
+				},
+			},
+		);
+
+		expect({
+			relaunched: outcome.subagents,
+			missingTarget: warn.mock.calls.filter(([message]) =>
+				String(message).startsWith("Entry patch record targets no matching entry"),
+			).length,
+		}).toEqual({ relaunched: [], missingTarget: 0 });
+	});
 
 	for (const [label, aborted] of [
 		[
