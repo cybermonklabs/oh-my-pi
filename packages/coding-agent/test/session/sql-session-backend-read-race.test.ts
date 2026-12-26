@@ -7,7 +7,10 @@
  *   or a reply the bounded head and tail windows miss, gives one body's
  *   prompt and reply;
  * - the read-back after a failed atomic publish, which decides whether the
- *   body landed anyway, never takes the other store's body for its own.
+ *   body landed anyway, never takes the other store's body for its own. On
+ *   PostgreSQL, whose store stamps writes and reads nothing back, the publish
+ *   is kept for the store's answer instead: its resend, after the other
+ *   store's rewrite landed, is refused as a conflict.
  *
  * Runs on SQLite always, and on PostgreSQL and MySQL when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
@@ -15,6 +18,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { listSessions } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageResult,
@@ -157,6 +161,28 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await writer.writeLinesAtomic(file, previous);
 			const other = await db.open({ lease: STILL });
 			lostCommit.arm();
+			if (adapter === "postgres") {
+				// The store keeps the publish for its answer and reads nothing back. The other store's rewrite lands
+				// next; the publish's resend, with its id, finds neither its id nor the revision it expected.
+				const error = await rejection(
+					writer.writeLinesAtomic(file, own, { expectedSize: writer.statSync(file).size }),
+				);
+				await other.writeLinesAtomic(file, rival);
+				await other.drain();
+				const refusal = await rejection(writer.resolveWrites!(file));
+				expect({
+					error: error instanceof Error ? error.message : String(error),
+					refusal: refusal instanceof SessionWriteConflictError,
+					indexedSize: writer.statSync(file).size,
+					stored: (await db.row(file))?.content === rival.join(""),
+				}).toEqual({
+					error: LOST_REPLY,
+					refusal: true,
+					indexedSize: Buffer.byteLength(previous.join("")),
+					stored: true,
+				});
+				return;
+			}
 			race.arm(async () => {
 				await other.writeLinesAtomic(file, rival);
 				await other.drain();

@@ -125,7 +125,7 @@ const PROBE = /^SELECT name FROM pg_catalog\.pg_settings WHERE name\b/;
 const LOOK = /^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /;
 const TITLE_UPDATE = /^UPDATE "public"\.omp_session_files SET title = /;
 /** The index load: each session's path, size and time, and no title. */
-const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_files$/;
+const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len(?:, [^,]+ AS \w+)* FROM "public"\.omp_session_files$/;
 /** A whole read: the session row's content, with its title columns, then its parts. */
 const FULL_READ = /^SELECT 0 AS kind, 0 AS start_offset, content\b/;
 const SLICES = /^SELECT 0 AS kind, 0 AS start_offset, CASE /;
@@ -461,7 +461,7 @@ function answer(
 	}
 	// A scoped load: the rows of the paths it names, or of the paths under the directory it names (its value that
 	// ends with the separator).
-	if (sql.startsWith(`SELECT path, mtime_ms, byte_len FROM ${SESSIONS} WHERE `)) {
+	if (/^SELECT path, mtime_ms, byte_len(?:, .+ AS \w+)* FROM /.test(sql) && sql.includes(`FROM ${SESSIONS} WHERE `)) {
 		const dir = strings.find(value => value.endsWith("/"));
 		const named = sql.includes(" WHERE path IN (");
 		return reply(
@@ -1936,7 +1936,12 @@ type MethodKeys<T> = {
  * `loadIndexAndFindPathsById` and `readFullCapped` are optional Redis-only backend capabilities, not SQL operations.
  */
 type Operation =
-	| Exclude<MethodKeys<SessionStorageBackend>, "claimsPath" | "loadIndexAndFindPathsById" | "readFullCapped">
+	| Exclude<
+			MethodKeys<SessionStorageBackend>,
+			// `forgetPath` and `ownRowVersion` send no statement: they drop or answer what the store keeps in memory
+			// for a path, as `claimsPath` answers from memory.
+			"claimsPath" | "forgetPath" | "ownRowVersion" | "loadIndexAndFindPathsById" | "readFullCapped"
+	  >
 	| MethodKeys<SessionBlobTier>
 	| "claim"
 	| "acquire"

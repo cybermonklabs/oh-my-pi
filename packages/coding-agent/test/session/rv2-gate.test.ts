@@ -59,7 +59,7 @@ async function settle(run: () => Promise<unknown>): Promise<string | null> {
 
 /** A scoped index read: by directory, prefix or path key. */
 function isScopedIndexLoad(query: string): boolean {
-	return query.startsWith("SELECT path, mtime_ms, byte_len FROM ") && query.includes(" WHERE ");
+	return query.startsWith("SELECT path, mtime_ms, byte_len") && query.includes(" WHERE ");
 }
 
 describe("the write gate when a scoped index load fails", () => {

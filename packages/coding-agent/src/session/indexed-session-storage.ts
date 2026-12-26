@@ -8,6 +8,7 @@ import {
 	byteLimit,
 	byteOffset,
 	byteWindow,
+	mintWriteId,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
@@ -35,6 +36,76 @@ export interface SessionStorageIndexEntry {
 	path: string;
 	size: number;
 	mtimeMs: number;
+	/**
+	 * The row version the backend's read gave, where it has one (PostgreSQL's `xmin`): the part of a revision no
+	 * writer chooses, which tells this storage's own row from another writer's of the same length and time.
+	 */
+	rowVersion?: string;
+	/**
+	 * The write id the read gave for the row on a backend that stamps writes, `null` for a row no stamping write
+	 * made: a revision a read names, not only its size and time.
+	 */
+	writeId?: string | null;
+}
+
+/**
+ * The revision of a stored session a write expects to replace or extend: its write id (`null` when no stamping
+ * write made it; `undefined` when not known, compared by size and time alone), byte length and time
+ * (`mtime_ms`, which every writer of a SQL store sets on every change of the row, a build that stamps nothing
+ * included).
+ */
+export interface SessionRevision {
+	readonly writeId: string | null | undefined;
+	readonly size: number;
+	readonly mtimeMs: number;
+	/**
+	 * The row version this revision was read at, where the backend gives one (PostgreSQL's `xmin`): the field of a
+	 * revision the database sets, which another writer cannot leave as it found it.
+	 */
+	readonly rowVersion?: string;
+}
+
+/**
+ * A write's id and the revision it expects, which a backend that stamps writes commits with the write:
+ * - the row's write id is `id` → the write is already applied, and nothing changes;
+ * - else the row is at `base` (`null`: no row at the path) → the body and `id` are applied together, in one
+ *   transaction;
+ * - else → `SessionWriteConflictError`, nothing changed.
+ *
+ * `base` names the revision the write was made from, whether or not its first send checks it ({@link checked}):
+ * a write that checks nothing writes over whatever the row holds when it is sent, but its resend is held to the
+ * revision it was written from, so bytes another writer committed meanwhile are never replaced by a write that
+ * never saw them.
+ */
+export interface SessionWriteStamp {
+	readonly id: string;
+	readonly base: SessionRevision | null | undefined;
+	/** Whether the first send is held to {@link base}; a resend always is. */
+	readonly checked?: true;
+	/**
+	 * Set on a resend of a write whose outcome was unknown ({@link IndexedSessionStorage.resolveWrites}): the backend
+	 * locks the row before it reads the row's write id, so a first send whose commit the server still runs is seen
+	 * committed, and answered "already applied", rather than read from a snapshot taken before it. The answer belongs
+	 * to a resend alone: it carries the bytes of the write whose id it names, which an unrelated write of the same id
+	 * would not.
+	 */
+	readonly resend?: true;
+}
+
+/** A backend's write ids ({@link SessionStorageBackend.writeIds}). */
+export interface SessionWriteIdSupport {
+	/** Whether the backend stamps writes now (it found or made what it keeps them in). */
+	readonly active: boolean;
+	/**
+	 * Whether the backend's start-up has not settled yet whether it stamps writes. Writes queued meanwhile take ids,
+	 * since every send waits for start-up; the backend uses a write's stamp only when it stamps writes.
+	 */
+	readonly pending?: boolean;
+	/**
+	 * Whether `error`, as a write of the backend threw it, leaves the write's outcome unknown: the commit was sent
+	 * and no answer came back. Every other failure wrote nothing.
+	 */
+	outcomeUnknown(error: unknown): boolean;
 }
 
 /**
@@ -153,6 +224,25 @@ export interface SessionStorageBackend {
 	 */
 	readonly readsStoredRows?: boolean;
 	/**
+	 * Set by a backend that stamps writes ({@link SessionWriteStamp}: SQL storage on PostgreSQL). Its write methods
+	 * then take a stamp as their last argument.
+	 */
+	readonly writeIds?: SessionWriteIdSupport;
+	/**
+	 * This storage holds no entry of `path` any more (it was released, deleted, or a read found it gone): a
+	 * backend that keeps anything keyed by a path, such as the row version its own write left, drops it here, so
+	 * what it keeps is bounded by what this storage holds.
+	 */
+	forgetPath?(path: string): void;
+	/**
+	 * The row version the backend's own last committed stamped write of `path` left, with that write's id, where
+	 * it kept one. An entry this storage made from its own write carries no row version of its own (no read gave
+	 * it one), so a read that finds the row at the same length, millisecond and write id has nothing in the entry
+	 * to compare: this is what the comparison asks instead, and it is the one field another writer cannot leave
+	 * as it found it. Unset on a backend that stamps no write.
+	 */
+	ownRowVersion?(path: string): { readonly writeId: string; readonly version: string } | undefined;
+	/**
 	 * Whether a claim of this store still holds `path` (SQL storage's leased paths): the storage keeps its view of
 	 * a path a claim holds when the last session that held the path lets it go
 	 * ({@link IndexedSessionStorage.releasePath}). A backend without claims omits it.
@@ -244,7 +334,8 @@ export interface SessionStorageBackend {
 	 * spend summary over that content (`spend.size` its byte length), kept
 	 * beside the bytes in the same transaction or script, bound to this write
 	 * (see {@link readSpend}); without one, no summary the path held reads as
-	 * valid after the write.
+	 * valid after the write. `stamp`, given only to a backend with
+	 * {@link writeIds}: see {@link SessionWriteStamp}.
 	 */
 	writeFull(
 		path: string,
@@ -253,6 +344,7 @@ export interface SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		stamp?: SessionWriteStamp,
 	): Promise<void>;
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
@@ -273,6 +365,7 @@ export interface SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		stamp?: SessionWriteStamp,
 	): Promise<void>;
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
@@ -283,7 +376,14 @@ export interface SessionStorageBackend {
 	 * length the writer expects after the line), the writer's spend summary,
 	 * kept in the same transaction or script as the line (see {@link readSpend}).
 	 */
-	append(path: string, line: string, mtimeMs: number, expectedSize?: number, spend?: SessionSpend): Promise<void>;
+	append(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		expectedSize?: number,
+		spend?: SessionSpend,
+		stamp?: SessionWriteStamp,
+	): Promise<void>;
 	/**
 	 * Append `lines`, in order, as one write that stores all of them or none.
 	 * `expectedSize` is the size this store's index held for `path` before the
@@ -302,13 +402,19 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		expectedSize?: number,
 		spend?: SessionSpend,
+		stamp?: SessionWriteStamp,
 	): Promise<void>;
 	/**
 	 * Set the session's title metadata and time; its stored bytes and size stay as they are. Rejects with
 	 * `ENOENT`, writing nothing, when the store holds no session at `path`. A spend summary valid before stays valid.
 	 */
-	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
-	truncate(path: string, mtimeMs: number): Promise<void>;
+	updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		mtimeMs: number,
+		stamp?: SessionWriteStamp,
+	): Promise<void>;
+	truncate(path: string, mtimeMs: number, stamp?: SessionWriteStamp): Promise<void>;
 	/**
 	 * The spend summaries of `paths` ({@link SessionStorage.readSpend}): for each path the store holds, the cost of
 	 * the summary kept with its last write when that summary is bound to the stored state now (the length and the
@@ -331,7 +437,7 @@ export interface SessionStorageBackend {
 	 * summary valid for `src` before the move is valid for `dst` after it; a
 	 * replaced `dst`'s goes.
 	 */
-	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
+	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean, stamp?: SessionWriteStamp): Promise<void>;
 	/**
 	 * The stored files whose id row names `id` (in lower case), each with its
 	 * size and time: see {@link SessionStorage.findPathsById}. `undefined` when
@@ -376,6 +482,45 @@ export class SessionAppendBatchRolledBackError extends Error {
 }
 
 /**
+ * A write of a path this storage keeps unresolved: its backend write failed with its outcome unknown (the commit was
+ * sent and no answer came back, see {@link SessionWriteIdSupport.outcomeUnknown}). It is kept exactly as it was sent
+ * (its lines, or its kept body, and its stamp) and resent with the same stamp before any later write of its paths
+ * runs ({@link IndexedSessionStorage.resolveWrites}); until the store answers it, every other write of those paths
+ * fails unsent.
+ */
+interface UnresolvedWrite {
+	readonly paths: readonly string[];
+	/** The write ids it carried: each line's of an append batch, else the write's own. */
+	readonly ids: readonly string[];
+	/** The stamp it was sent with. */
+	readonly stamp: SessionWriteStamp;
+	/** Send it again, the same bytes with `stamp`: its own, marked as a resend. */
+	readonly resend: (stamp: SessionWriteStamp) => Promise<void>;
+	/** Lay its effect on the index, once the store answered that it is applied. */
+	readonly applied: () => void;
+	/** Free what it holds (a kept body), once answered. */
+	readonly release?: () => void;
+	/** Settles with the store's answer. */
+	readonly answer: PromiseWithResolvers<void>;
+	/** The latest failure: the write's own, then its last resend's. */
+	error: unknown;
+}
+
+/**
+ * A write refused because a write of its path waits for the store's answer ({@link UnresolvedWrite}): nothing of it
+ * was sent. `cause` is that write's latest failure.
+ */
+export class SessionWriteAwaitsAnswerError extends Error {
+	readonly path: string;
+
+	constructor(path: string, cause: unknown) {
+		super(`A write of ${path} waits for the store's answer to an earlier write; nothing was sent`, { cause });
+		this.name = "SessionWriteAwaitsAnswerError";
+		this.path = path;
+	}
+}
+
+/**
  * What the index keeps of a path: its size and time, for the synchronous
  * answers (`existsSync`, `statSync`, the listings). No title: every read
  * takes the title from the backend read it makes, with the bytes.
@@ -383,6 +528,26 @@ export class SessionAppendBatchRolledBackError extends Error {
 interface IndexEntry {
 	readonly size: number;
 	readonly mtimeMs: number;
+	/**
+	 * The id of this storage's own write that made this state (see {@link SessionWriteStamp}); unset for an entry a
+	 * backend read gave, and when the backend stamps no write. A write over an entry without one expects the
+	 * entry's size and time alone.
+	 */
+	readonly writeId?: string | null;
+	/**
+	 * Set on an entry a backend read gave for a path this storage's own stamped write had made, at a revision that
+	 * write did not leave: another writer changed the row. The entry takes the row's size and time, so a listing
+	 * reads what the store holds, and {@link IndexedSessionStorage.writeIdSync} answers `null`, which refuses this
+	 * storage's next write of the path unless its caller accepts the revision it read
+	 * ({@link SessionStorageWriteOptions.accepts}).
+	 */
+	readonly foreign?: true;
+	/**
+	 * The row version a backend read gave for this entry (PostgreSQL's `xmin`, see
+	 * {@link SessionStorageIndexEntry.rowVersion}): part of the revision a write over this entry expects, and the
+	 * one part another writer cannot leave as this storage's own write left it.
+	 */
+	readonly rowVersion?: string;
 	/**
 	 * Set on an entry restored after a failed removal: the backend may have
 	 * deleted part of the path (Redis deletes the file key before the
@@ -406,6 +571,11 @@ interface EnqueueOptions {
 	 * skips the task, just before the operation rejects with that failure.
 	 */
 	onAbort?: (error: unknown) => void;
+	/**
+	 * The task resends a write kept unresolved ({@link UnresolvedWrite}): it runs while that write waits for the
+	 * store's answer, which refuses every other task of its paths unsent.
+	 */
+	resolving?: true;
 }
 
 /** An asynchronous write's places in its paths' write order ({@link IndexedSessionStorage}'s `#reserveAsyncWrite`). */
@@ -422,6 +592,8 @@ interface IndexAppend {
 	previous: IndexEntry | undefined;
 	/** Set when the queued op removes the path (unlink, delete, rename source). */
 	removal?: true;
+	/** The write id of the op that installed it, when the backend stamps writes. */
+	writeId?: string;
 }
 
 /**
@@ -442,6 +614,23 @@ interface QueuedLine {
 	readonly settled: PromiseWithResolvers<void>;
 	/** The writer's spend summary that goes with the line ({@link SessionStorageBackend.append}). */
 	readonly spend: SessionSpend | undefined;
+	/** The line's write id ({@link SessionStorageWriteOptions.writeId}); set when the backend stamps writes. */
+	readonly writeId: string | undefined;
+}
+
+/**
+ * The revision `entry` names, which a write over it expects ({@link SessionWriteStamp.base}): `null` for no entry,
+ * a path that holds no session.
+ */
+function revisionOf(entry: IndexEntry | undefined): SessionRevision | null {
+	if (!entry) return null;
+	// A foreign revision: its write id is whatever that writer left, so the write expects the size and time alone.
+	return {
+		writeId: entry.foreign ? undefined : entry.writeId,
+		size: entry.size,
+		mtimeMs: entry.mtimeMs,
+		rowVersion: entry.rowVersion,
+	};
 }
 
 /**
@@ -1002,12 +1191,161 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
 	 */
 	readonly #releasedPaths = new Set<string>();
+	/** The writes kept for the store's answer ({@link UnresolvedWrite}), by each of their paths. */
+	readonly #unresolved = new Map<string, UnresolvedWrite>();
+	/** The same writes, by each write id they carried ({@link writeResolution}). */
+	readonly #unresolvedIds = new Map<string, UnresolvedWrite>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
 		if (actualSize !== expectedSize) {
 			throw new SessionWriteConflictError(path, expectedSize, actualSize);
 		}
+	}
+
+	/** Whether the backend stamps writes now ({@link SessionStorageBackend.writeIds}). */
+	#stamps(): boolean {
+		return this.#backend.writeIds?.active === true;
+	}
+
+	/**
+	 * Whether a write queued now takes a write id: the backend stamps writes, or its start-up has not settled yet
+	 * whether it does ({@link SessionWriteIdSupport.pending}).
+	 */
+	#mintsIds(): boolean {
+		const support = this.#backend.writeIds;
+		return support?.active === true || support?.pending === true;
+	}
+
+	/**
+	 * The stamp of a write with id `id` (one minted when the caller gave none) over `previous`, the entry its index
+	 * frame replaces. The stamp always names that entry's revision (no entry: the path held none), which the first
+	 * send is held to when `checked` and every resend is held to ({@link SessionWriteStamp.base}). `undefined` when
+	 * the backend stamps no write.
+	 */
+	#stamp(id: string | undefined, previous: IndexEntry | undefined, checked: boolean): SessionWriteStamp | undefined {
+		if (!this.#mintsIds()) return undefined;
+		const stamp = { id: id ?? mintWriteId(), base: revisionOf(previous) };
+		return checked ? { ...stamp, checked: true } : stamp;
+	}
+
+	/** Whether the backend reports `error`, its failure of a stamped write, as leaving the write's outcome unknown. */
+	#outcomeUnknown(stamp: SessionWriteStamp | undefined, error: unknown): stamp is SessionWriteStamp {
+		return stamp !== undefined && this.#backend.writeIds?.outcomeUnknown(error) === true;
+	}
+
+	/**
+	 * Refuse a write of `path` whose caller does not accept the write id this view of it holds
+	 * ({@link SessionStorageWriteOptions.accepts}), as a conflict at the size the view holds.
+	 */
+	#assertAccepted(path: string, options: SessionStorageWriteOptions | undefined): void {
+		const accepts = options?.accepts;
+		const entry = this.#index.get(path);
+		const held = entry?.foreign ? null : entry?.writeId;
+		if (!accepts || !entry || held === undefined || accepts(held)) return;
+		const expected = typeof options?.expectedSize === "number" ? options.expectedSize : entry.size;
+		throw new SessionWriteConflictError(path, expected, entry.size, true);
+	}
+
+	/** Refuse a write of `paths` while a write of one of them waits for the store's answer ({@link UnresolvedWrite}). */
+	#assertAnswered(paths: readonly string[]): void {
+		for (const path of paths) {
+			const kept = this.#unresolved.get(path);
+			if (kept) throw new SessionWriteAwaitsAnswerError(path, kept.error);
+		}
+	}
+
+	/**
+	 * Keep a write whose outcome is unknown for the store's answer (see {@link UnresolvedWrite}). Its index frame
+	 * fails as any failed write's does; {@link resolveWrites} resends it.
+	 */
+	#keepUnresolved(write: Omit<UnresolvedWrite, "answer">): void {
+		const kept: UnresolvedWrite = { ...write, answer: Promise.withResolvers<void>() };
+		kept.answer.promise.catch(() => {});
+		for (const path of kept.paths) this.#unresolved.set(path, kept);
+		for (const id of kept.ids) this.#unresolvedIds.set(id, kept);
+		logger.warn("Session write kept to send again: its commit's outcome is unknown", {
+			paths: kept.paths,
+			writeIds: kept.ids,
+			error: toError(kept.error).message,
+		});
+	}
+
+	/** Settle `kept` with the store's answer: applied, or refused with `refusal`. */
+	#answer(kept: UnresolvedWrite, refusal?: unknown): void {
+		for (const path of kept.paths) if (this.#unresolved.get(path) === kept) this.#unresolved.delete(path);
+		for (const id of kept.ids) if (this.#unresolvedIds.get(id) === kept) this.#unresolvedIds.delete(id);
+		kept.release?.();
+		if (refusal !== undefined) {
+			kept.answer.reject(refusal);
+			return;
+		}
+		kept.applied();
+		kept.answer.resolve();
+	}
+
+	/** {@link SessionStorage.writeResolution}. */
+	writeResolution(writeId: string): Promise<void> | undefined {
+		return this.#unresolvedIds.get(writeId)?.answer.promise;
+	}
+
+	/**
+	 * {@link SessionStorage.resolveWrites}: the kept write of `path` sent again, with the same stamp, after every
+	 * operation queued on its paths before it. Only the store's answer to the stamp settles it (applied, already
+	 * or now; a conflict; a fence that finds another holder; no session there): any other failure of the resend
+	 * (a lease check that timed out, a statement or commit that failed) keeps it, and its body, for the next try,
+	 * which runs the fence again.
+	 */
+	async resolveWrites(path: string): Promise<void> {
+		const kept = this.#unresolved.get(path);
+		if (!kept) return;
+		await this.#enqueuePaths(
+			kept.paths,
+			async () => {
+				if (!kept.paths.every(each => this.#unresolved.get(each) === kept)) return false;
+				try {
+					await kept.resend({ ...kept.stamp, resend: true });
+				} catch (err) {
+					// A batch's refusal comes wrapped: its statement threw it, which rolled the batch back.
+					const answer = err instanceof SessionAppendBatchRolledBackError ? err.cause : err;
+					if (
+						answer instanceof SessionWriteConflictError ||
+						answer instanceof SessionLeaseLostError ||
+						isEnoent(answer)
+					) {
+						this.#answer(kept, answer);
+						throw answer;
+					}
+					kept.error = err;
+					throw err;
+				}
+				this.#answer(kept);
+			},
+			{ trackDrain: false, resolving: true },
+		);
+	}
+
+	/** {@link SessionStorage.writeIdSync}. */
+	writeIdSync(path: string): string | null | undefined {
+		if (!this.#pathLoaded(path)) return undefined;
+		const entry = this.#index.get(path);
+		return entry?.foreign ? null : entry?.writeId;
+	}
+
+	/**
+	 * The row version this storage's view of `path` holds ({@link IndexEntry.rowVersion}), `null` where the read
+	 * gave none and `undefined` for a path this storage holds no entry of: what tells a caller that the revision
+	 * it accepted is still the one the store holds, where no write id parts them.
+	 */
+	rowVersionSync(path: string): string | null | undefined {
+		const entry = this.#index.get(path);
+		if (!entry) return undefined;
+		return entry.rowVersion ?? null;
+	}
+
+	/** {@link SessionStorage.stampsWrites}. */
+	stampsWrites(): boolean {
+		return this.#stamps();
 	}
 
 	constructor(backend: SessionStorageBackend) {
@@ -1168,13 +1506,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * the entry stays until the read has recorded what it loaded ({@link #merge}). A directory it loaded
 	 * then answers for the path, and the entry stays with that load.
 	 */
+	/** Drop `path`'s entry, and tell the backend that nothing of this storage holds the path any more. */
+	#dropIndexEntry(path: string): void {
+		this.#index.delete(path);
+		this.#backend.forgetPath?.(path);
+	}
+
 	_evictReleasedPath(path: string): void {
 		if (!this.#releasedPaths.has(path)) return;
 		if (this.#pathBusy(path) || this.#inRefreshWindow(path) || this.#backend.claimsPath?.(path)) return;
 		this.#releasedPaths.delete(path);
 		this.#loadedPaths.delete(path);
 		// A directory, key prefix or whole load still answers for the path: its entry stays with that load.
-		if (!this.#pathLoaded(path)) this.#index.delete(path);
+		if (!this.#pathLoaded(path)) this.#dropIndexEntry(path);
 	}
 
 	/** Whether a read in flight keeps `file`'s local entry: this storage changed it while the read ran ({@link #touch}). */
@@ -1183,10 +1527,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		return false;
 	}
 
-	/** Whether this storage still works on `file`: a writer open on it, or a write of it queued or in flight. */
+	/** Whether this storage still works on `file`: a writer open on it, or a write of it queued, in flight or unresolved. */
 	#pathBusy(file: string): boolean {
 		for (const writer of this.#writers) if (writer.path === file) return true;
 		return (
+			this.#unresolved.has(file) ||
 			this.#pendingFrames.has(file) ||
 			this.#gathering.has(file) ||
 			this.#pathTails.has(file) ||
@@ -1285,7 +1630,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * released on such a path while the read ran is let go only once the
 	 * read has recorded its coverage, or failed ({@link _evictReleasedPath}):
 	 * a directory the read loaded then keeps the entry, and the path stays
-	 * listed and present.
+	 * listed and present. Every entry takes the row the read gave, so a
+	 * listing reads the sizes and times the store holds; a row at another
+	 * revision than this storage's own stamped write left is marked foreign
+	 * ({@link IndexEntry.foreign}), which refuses this storage's next write of
+	 * the path unless its caller accepts the revision the read showed
+	 * ({@link SessionStorageWriteOptions.accepts}).
 	 */
 	async #merge(
 		read: () => Promise<Iterable<SessionStorageIndexEntry> | undefined>,
@@ -1299,14 +1649,42 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (rows === undefined) return undefined;
 			const found = [...rows];
 			const fresh = new Map<string, IndexEntry>();
-			for (const row of found) fresh.set(row.path, { size: row.size, mtimeMs: row.mtimeMs });
+			for (const row of found) {
+				const read: IndexEntry = { size: row.size, mtimeMs: row.mtimeMs };
+				const versioned = row.rowVersion === undefined ? read : { ...read, rowVersion: row.rowVersion };
+				// The row's own write id, where the read gave one: an entry a read makes names the revision it read.
+				fresh.set(row.path, row.writeId === undefined ? versioned : { ...versioned, writeId: row.writeId });
+			}
 			const settled = (path: string): boolean => !window.has(path) && !this.#pendingFrames.has(path);
 			for (const path of covered()) {
-				if (!fresh.has(path) && settled(path)) this.#index.delete(path);
+				if (!fresh.has(path) && settled(path)) this.#dropIndexEntry(path);
 			}
 			for (const [path, entry] of fresh) {
 				if (!settled(path)) continue;
-				this.#index.set(path, entry);
+				const known = this.#index.get(path);
+				// The row this storage's own stamped write left, read again: the entry keeps that write's id, so a
+				// later read of a row another writer has moved still has an id to compare and marks it foreign.
+				const unchanged =
+					known?.writeId !== undefined &&
+					known.size === entry.size &&
+					known.mtimeMs === entry.mtimeMs &&
+					// The id the read names, where it names one: a row another stamping write left is not this one.
+					(entry.writeId === undefined || entry.writeId === known.writeId) &&
+					// The row version parts two writes of equal length in one millisecond: a row at another version
+					// than the revision this entry stands for is another writer's, whatever its length and time say.
+					// An entry this storage made from its own write has no version of its own — no read gave it one
+					// — so the version that write left is asked of the backend ({@link
+					// SessionStorageBackend.ownRowVersion}) rather than passed over: passing over it is how a
+					// foreign row of the same length, millisecond and write id was read as this storage's own, and
+					// its version then written into the entry, where it answered for the row this storage wrote.
+					this.#versionHolds(path, known, entry);
+				// A row at another revision than this storage's own write left: the entry takes the row, and says so.
+				// The mark stays through later reads, until a write of this storage replaces the entry: a second
+				// read, which finds no write id of ours to compare, must not read the row as ours again.
+				const foreign = known?.foreign === true || (known?.writeId !== undefined && !unchanged);
+				if (foreign) this.#index.set(path, { ...entry, foreign: true });
+				else if (unchanged) this.#index.set(path, { ...entry, writeId: known.writeId });
+				else this.#index.set(path, entry);
 				if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
 			}
 			recordLoaded(found);
@@ -1316,6 +1694,23 @@ export class IndexedSessionStorage implements SessionStorage {
 			// The releases this read held back go now, after the coverage it recorded.
 			if (this.#releasedPaths.size > 0) for (const path of window) this._evictReleasedPath(path);
 		}
+	}
+
+	/**
+	 * Whether the row a read gave for `path` is the revision `known` stands for, by the one field of a revision
+	 * no writer chooses. Where the read gave no version there is nothing to compare. Where `known` carries the
+	 * version it was read at, the row must still be at it. Where it does not — an entry this storage made from
+	 * its own write — the version that write left is the backend's to answer ({@link
+	 * SessionStorageBackend.ownRowVersion}), and only for the write whose id the entry carries: a record of some
+	 * other write of the path says nothing about this one, and no record at all leaves the length, millisecond
+	 * and write id to decide, as they did before.
+	 */
+	#versionHolds(path: string, known: IndexEntry, read: IndexEntry): boolean {
+		if (read.rowVersion === undefined) return true;
+		if (known.rowVersion !== undefined) return known.rowVersion === read.rowVersion;
+		const own = this.#backend.ownRowVersion?.(path);
+		if (!own || own.writeId !== known.writeId) return true;
+		return own.version === read.rowVersion;
 	}
 
 	/** Whether the canonical key range of `dir`, resolved, is loaded, by a prefix, a directory, or whole. */
@@ -1490,8 +1885,10 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
+		this.#assertAnswered([path]);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize, options?.spendCost);
+		this.#assertAccepted(path, options);
+		this.#queueFullWrite(path, this.#bodies.text(path, content), options);
 	}
 
 	/**
@@ -1499,49 +1896,115 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * reads `lines` once, into a temporary file, or, where the platform has no
 	 * account ids, into compressed blocks in memory, and publishes the body
 	 * from there, so it is never one string; when the spool cannot be used it
-	 * streams the lines to the backend instead. For one without, publishes the
-	 * joined lines (see {@link FullBodies.linesSync}).
+	 * streams the lines to the backend instead (a backend that stamps writes
+	 * keeps them compressed in memory instead, see {@link FullBodies.linesSync}).
+	 * For one without, publishes the joined lines.
 	 */
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
+		this.#assertAnswered([path]);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize, options?.spendCost);
+		this.#assertAccepted(path, options);
+		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options);
 	}
 
-	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
-	#queueFullWrite(
-		path: string,
-		body: FullBody,
-		expectedSize: number | null | undefined,
-		spendCost: number | undefined,
-	): void {
+	/**
+	 * Install `body` in the index and queue its publish, tracked by {@link drain}. A publish whose outcome is unknown
+	 * is kept for the store's answer with its body, which is freed only once answered.
+	 */
+	#queueFullWrite(path: string, body: FullBody, options: SessionStorageWriteOptions | undefined): void {
+		const expectedSize = options?.expectedSize;
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
-		this.#setIndex(path, body.byteLength, mtimeMs);
-		this.#pushFrame(path, { mtimeMs, previous });
-		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize, undefined, spendCost), {
-			trackDrain: true,
-		});
+		const spendCost = options?.spendCost;
+		const stamp = this.#stamp(options?.writeId, previous, expectedSize !== undefined);
+		this.#setIndex(path, body.byteLength, mtimeMs, undefined, stamp?.id);
+		this.#pushFrame(path, { mtimeMs, previous, writeId: stamp?.id });
+		let kept = false;
+		const write = this.#enqueuePath(
+			path,
+			async () => {
+				try {
+					await body.publish(mtimeMs, expectedSize, undefined, spendCost, stamp);
+				} catch (err) {
+					if (this.#outcomeUnknown(stamp, err)) {
+						kept = true;
+						this.#keepUnresolved({
+							paths: [path],
+							ids: [stamp.id],
+							stamp,
+							resend: resent => body.publish(mtimeMs, expectedSize, undefined, spendCost, resent),
+							applied: () => this.#setIndex(path, body.byteLength, mtimeMs, undefined, stamp.id),
+							release: body.release,
+							error: err,
+						});
+					}
+					throw err;
+				}
+			},
+			{ trackDrain: true },
+		);
 		this.#trackFrame(path, mtimeMs, write);
-		if (body.release) void write.then(body.release, body.release);
+		const release = body.release;
+		if (release) {
+			void write.then(release, () => {
+				if (!kept) release();
+			});
+		}
 	}
 
 	/**
 	 * Set `path`'s title in the backend's metadata. The index takes only the
-	 * update's time: readers read the title with the bytes, from the backend.
+	 * update's time (and, on a backend that stamps writes, its id): readers
+	 * read the title with the bytes, from the backend.
 	 */
-	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		options?: SessionStorageWriteOptions,
+	): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			this.#assertAnswered([path]);
 			const previous = this.#index.get(path);
 			if (!previous) throw enoent(path);
+			this.#assertAccepted(path, options);
 			const mtimeMs = this.#allocMtimeMs();
-			this.#index.set(path, { ...previous, mtimeMs });
-			this.#pushFrame(path, { mtimeMs, previous });
-			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
-				trackDrain: false,
-			});
+			// A title update changes no bytes, and its id replaces the row's: on a store that stamps writes it is
+			// held to the revision it was made over, or it would hand this storage's own revision line to bytes
+			// another writer put there and nobody here has read.
+			const stamp = this.#stamp(options?.writeId, previous, true);
+			const updated: IndexEntry = stamp
+				? { ...previous, mtimeMs, writeId: stamp.id, rowVersion: undefined }
+				: { ...previous, mtimeMs };
+			this.#index.set(path, updated);
+			this.#pushFrame(path, { mtimeMs, previous, writeId: stamp?.id });
+			const send = (sent = stamp) => this.#backend.updateSessionTitle(path, title, mtimeMs, sent);
+			const pending = this.#enqueuePath(
+				path,
+				async () => {
+					try {
+						await send();
+					} catch (err) {
+						if (this.#outcomeUnknown(stamp, err)) {
+							this.#keepUnresolved({
+								paths: [path],
+								ids: [stamp.id],
+								stamp,
+								resend: send,
+								applied: () => {
+									this.#touch(path);
+									this.#index.set(path, updated);
+								},
+								error: err,
+							});
+						}
+						throw err;
+					}
+				},
+				{ trackDrain: false },
+			);
 			this.#trackFrame(path, mtimeMs, pending);
 			try {
 				await pending;
@@ -2141,14 +2604,37 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			this.#assertAnswered([path]);
 			const previous = this.#index.get(path);
 			const mtimeMs = this.#allocMtimeMs();
 			const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
-			this.#setIndex(path, byteLength(content), mtimeMs);
-			this.#pushFrame(path, { mtimeMs, previous });
-			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
-				trackDrain: false,
-			});
+			// As before, a plain write checks nothing; its id still replaces the row's.
+			const stamp = this.#stamp(undefined, previous, false);
+			this.#setIndex(path, byteLength(content), mtimeMs, undefined, stamp?.id);
+			this.#pushFrame(path, { mtimeMs, previous, writeId: stamp?.id });
+			const send = (sent = stamp) =>
+				this.#backend.writeFull(path, content, mtimeMs, title, undefined, undefined, sent);
+			const pending = this.#enqueuePath(
+				path,
+				async () => {
+					try {
+						await send();
+					} catch (err) {
+						if (this.#outcomeUnknown(stamp, err)) {
+							this.#keepUnresolved({
+								paths: [path],
+								ids: [stamp.id],
+								stamp,
+								resend: send,
+								applied: () => this.#setIndex(path, byteLength(content), mtimeMs, undefined, stamp.id),
+								error: err,
+							});
+						}
+						throw err;
+					}
+				},
+				{ trackDrain: false },
+			);
 			this.#trackFrame(path, mtimeMs, pending);
 			await pending;
 		});
@@ -2164,7 +2650,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * publishes it from there, and after a failed publish compares the stored
 	 * bytes with the spool by size and SHA-256; when the spool cannot be used
 	 * it streams the lines to the backend instead. For one without, publishes
-	 * the joined lines (see {@link FullBodies.lines}).
+	 * the joined lines (see {@link FullBodies.lines}). A backend that stamps
+	 * writes keeps an unusable spool's body compressed in memory instead, and
+	 * reads nothing back.
 	 */
 	async writeLinesAtomic(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
 		await this.#publishAtomic(path, options, () => this.#bodies.lines(path, lines));
@@ -2181,7 +2669,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * before it. A synchronous write (`writeTextSync`, a writer's append)
 	 * still queues at once, ahead of the publish, since it sets the index at
 	 * once. A body prepared at once adds no turn before the index takes it, as
-	 * one prepared off the event loop must.
+	 * one prepared off the event loop must. On a backend that stamps writes
+	 * nothing is read back: a publish whose outcome is unknown is kept, with
+	 * its body, for the store's answer ({@link UnresolvedWrite}), and fails as
+	 * any failed publish does.
 	 */
 	async #publishAtomic(
 		path: string,
@@ -2196,6 +2687,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		// it waits for belongs to that operation's caller, not to an unhandled rejection here.
 		reservation.turn.catch(() => {});
 		let body: FullBody | undefined;
+		// Set when the publish is kept for the store's answer, which then owns the body.
+		let keptBody = false;
 		try {
 			const prepared = prepare();
 			const ready = prepared instanceof Promise ? await prepared : prepared;
@@ -2207,11 +2700,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			// body was prepared or the earlier writes settled, and bumped the epoch.
 			// Re-check before touching the index or enqueueing the backend publish.
 			if (commitGuard && !commitGuard()) return;
+			this.#assertAnswered([path]);
 			this.#assertExpectedSize(path, options?.expectedSize);
+			this.#assertAccepted(path, options);
 			const previous = this.#index.get(path);
 			const mtimeMs = this.#allocMtimeMs();
-			this.#setIndex(path, ready.byteLength, mtimeMs);
-			this.#pushFrame(path, { mtimeMs, previous });
+			const stamp = this.#stamp(options?.writeId, previous, options?.expectedSize !== undefined);
+			this.#setIndex(path, ready.byteLength, mtimeMs, undefined, stamp?.id);
+			this.#pushFrame(path, { mtimeMs, previous, writeId: stamp?.id });
 			// Set when the commit guard refuses the publish, which then writes nothing.
 			let refused = false;
 			const mayPublish =
@@ -2229,7 +2725,25 @@ export class IndexedSessionStorage implements SessionStorage {
 				await this.#enqueuePath(
 					path,
 					async () => {
-						await ready.publish(mtimeMs, options?.expectedSize, mayPublish, options?.spendCost);
+						try {
+							await ready.publish(mtimeMs, options?.expectedSize, mayPublish, options?.spendCost, stamp);
+						} catch (err) {
+							if (this.#outcomeUnknown(stamp, err)) {
+								keptBody = true;
+								this.#keepUnresolved({
+									paths: [path],
+									ids: [stamp.id],
+									stamp,
+									// The answer is owed whether or not the guard still passes: the first send may have landed.
+									resend: resent =>
+										ready.publish(mtimeMs, options?.expectedSize, undefined, options?.spendCost, resent),
+									applied: () => this.#setIndex(path, ready.byteLength, mtimeMs, undefined, stamp.id),
+									release: ready.release,
+									error: err,
+								});
+							}
+							throw err;
+						}
 						if (refused) return false;
 					},
 					{ trackDrain: false },
@@ -2237,25 +2751,27 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#dropFrame(path, mtimeMs);
 			} catch (err) {
 				const error = toError(err);
-				try {
-					if (await ready.isStored()) {
-						this.#dropFrame(path, mtimeMs);
-						return;
+				if (!stamp) {
+					try {
+						if (await ready.isStored()) {
+							this.#dropFrame(path, mtimeMs);
+							return;
+						}
+					} catch {
+						// Preserve the original write failure; verification was unavailable.
 					}
-				} catch {
-					// Preserve the original write failure; verification was unavailable.
 				}
 				this.#failFrame(path, mtimeMs);
 				throw error;
 			}
 		} finally {
 			reservation.release();
-			body?.release?.();
+			if (!keptBody) body?.release?.();
 		}
 	}
 
-	rename(src: string, dst: string): Promise<void> {
-		return this.#rename(src, dst, false);
+	rename(src: string, dst: string, options?: SessionStorageWriteOptions): Promise<void> {
+		return this.#rename(src, dst, false, options);
 	}
 
 	/**
@@ -2263,15 +2779,24 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * another client committed to the shared store, makes it reject with
 	 * `EEXIST` naming `dst`, and neither path changes.
 	 */
-	renameNoReplace(src: string, dst: string): Promise<void> {
-		return this.#rename(src, dst, true);
+	renameNoReplace(src: string, dst: string, options?: SessionStorageWriteOptions): Promise<void> {
+		return this.#rename(src, dst, true, options);
 	}
 
-	async #rename(src: string, dst: string, noReplace: boolean): Promise<void> {
+	/**
+	 * Move `src` to `dst`. On a backend that stamps writes the move carries an id, which `dst` takes, and expects
+	 * `src`'s revision; a move whose outcome is unknown is kept for the store's answer ({@link UnresolvedWrite}),
+	 * which a resend with the same id gives: applied when `dst` carries the id, which no writer that cannot reach
+	 * the backend's own record puts there (the destination is then held to the version that move committed, so a
+	 * write over bytes another writer left there is refused); applied too when `src` is still at the revision the
+	 * move expected, and the resend moves it; a conflict otherwise.
+	 */
+	async #rename(src: string, dst: string, noReplace: boolean, options?: SessionStorageWriteOptions): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		// Both paths take their places at once: a write to either called after the rename lands after it.
 		await this.#inAsyncWriteOrder([src, dst], async () => {
 			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
+			this.#assertAnswered([src, dst]);
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
 			if (src === dst) {
@@ -2280,14 +2805,42 @@ export class IndexedSessionStorage implements SessionStorage {
 			}
 			const dstPrevious = this.#index.get(dst);
 			if (noReplace && dstPrevious) throw eexist(dst);
+			this.#assertAccepted(src, options);
+			const stamp = this.#stamp(options?.writeId, entry, true);
 			this.#index.delete(src);
-			this.#index.set(dst, { ...entry });
+			// The destination entry is what this storage's own write left, not what a read gave: it keeps no row
+			// version of the source's row (see IndexEntry.rowVersion); the store holds the one its write committed.
+			this.#index.set(dst, stamp ? { ...entry, writeId: stamp.id, rowVersion: undefined } : { ...entry });
 			this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
-			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious, writeId: stamp?.id });
 			try {
-				await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
-					trackDrain: false,
-				});
+				const send = (sent = stamp) => this.#backend.move(src, dst, entry.mtimeMs, noReplace, sent);
+				await this.#enqueuePaths(
+					[src, dst],
+					async () => {
+						try {
+							await send();
+						} catch (err) {
+							if (this.#outcomeUnknown(stamp, err)) {
+								this.#keepUnresolved({
+									paths: [src, dst],
+									ids: [stamp.id],
+									stamp,
+									resend: send,
+									applied: () => {
+										this.#touch(src);
+										this.#touch(dst);
+										this.#index.delete(src);
+										this.#index.set(dst, { ...entry, writeId: stamp.id, rowVersion: undefined });
+									},
+									error: err,
+								});
+							}
+							throw err;
+						}
+					},
+					{ trackDrain: false },
+				);
 				this.#dropFrame(src, entry.mtimeMs);
 				this.#dropFrame(dst, entry.mtimeMs);
 			} catch (err) {
@@ -2302,13 +2855,18 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			this.#assertAnswered([path]);
 			const previous = this.#index.get(path);
 			if (!previous) throw enoent(path);
+			// Drop the local entry now, but tell the backend to forget the path (its kept row version) only once the
+			// removal commits: a removal that rolls back restores this entry (#failFrame), and its row version is
+			// still the base a later equal-length edit of this storage must be refused against.
 			this.#index.delete(path);
 			this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
 			try {
 				await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
 				this.#dropFrame(path, previous.mtimeMs);
+				this.#backend.forgetPath?.(path);
 			} catch (err) {
 				this.#failFrame(path, previous.mtimeMs);
 				throw toError(err);
@@ -2330,6 +2888,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			// path index, also remove directory rows found when deletion takes its
 			// locks. Redis without a done index removes only the captured paths.
 			await this.refresh({ prefixes: [prefix], paths: [sessionPath] });
+			this.#assertAnswered([sessionPath]);
 			const sessionEntry = this.#index.get(sessionPath);
 			if (!sessionEntry) throw enoent(sessionPath);
 
@@ -2341,6 +2900,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			for (const path of paths) {
 				const entry = this.#index.get(path);
 				if (entry) previous.set(path, entry);
+				// As in unlink: the local entry goes now, the backend keeps what it holds until the removal commits.
 				this.#index.delete(path);
 			}
 			for (const [path, entry] of previous) {
@@ -2349,7 +2909,10 @@ export class IndexedSessionStorage implements SessionStorage {
 
 			try {
 				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
-				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+				for (const [path] of previous) {
+					this.#dropFrame(path, sessionEntry.mtimeMs);
+					this.#backend.forgetPath?.(path);
+				}
 			} catch (err) {
 				// A failed removal restores every index entry, even when the backend
 				// already deleted the content (the reply was lost): the session
@@ -2388,20 +2951,42 @@ export class IndexedSessionStorage implements SessionStorage {
 		this._evictReleasedPath(writer.path);
 	}
 
-	_truncateForWriter(path: string): number {
+	_truncateForWriter(path: string): { mtimeMs: number; stamp: SessionWriteStamp | undefined } {
+		this.#assertAnswered([path]);
 		const mtimeMs = this.#allocMtimeMs();
-		this.#pushFrame(path, { mtimeMs, previous: this.#index.get(path) });
-		this.#setIndex(path, 0, mtimeMs);
-		return mtimeMs;
+		const previous = this.#index.get(path);
+		// A truncation, as before, checks nothing; its id still replaces the row's.
+		const stamp = this.#stamp(undefined, previous, false);
+		this.#pushFrame(path, { mtimeMs, previous, writeId: stamp?.id });
+		this.#setIndex(path, 0, mtimeMs, undefined, stamp?.id);
+		return { mtimeMs, stamp };
 	}
 
-	_queueTruncate(path: string, mtimeMs: number, getError?: () => Error | undefined): Promise<void> {
+	_queueTruncate(
+		path: string,
+		{ mtimeMs, stamp }: { mtimeMs: number; stamp: SessionWriteStamp | undefined },
+		getError?: () => Error | undefined,
+	): Promise<void> {
 		const tracked = this.#enqueuePath(
 			path,
 			async () => {
 				const error = getError?.();
 				if (error) throw error;
-				await this.#backend.truncate(path, mtimeMs);
+				try {
+					await this.#backend.truncate(path, mtimeMs, stamp);
+				} catch (err) {
+					if (this.#outcomeUnknown(stamp, err)) {
+						this.#keepUnresolved({
+							paths: [path],
+							ids: [stamp.id],
+							stamp,
+							resend: resent => this.#backend.truncate(path, mtimeMs, resent),
+							applied: () => this.#setIndex(path, 0, mtimeMs, undefined, stamp.id),
+							error: err,
+						});
+					}
+					throw err;
+				}
 			},
 			{ trackDrain: true },
 		);
@@ -2409,12 +2994,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		return tracked;
 	}
 
-	_appendForWriter(path: string, line: string): IndexAppend {
+	_appendForWriter(path: string, line: string, writeId?: string): IndexAppend {
+		this.#assertAnswered([path]);
 		const mtimeMs = this.#allocMtimeMs();
 		const previous = this.#index.get(path);
 		const size = (previous?.size ?? 0) + byteLength(line);
-		this.#setIndex(path, size, mtimeMs, previous);
-		return { mtimeMs, previous };
+		const id = this.#mintsIds() ? (writeId ?? mintWriteId()) : undefined;
+		this.#setIndex(path, size, mtimeMs, previous, id);
+		return { mtimeMs, previous, writeId: id };
 	}
 
 	/**
@@ -2434,7 +3021,15 @@ export class IndexedSessionStorage implements SessionStorage {
 		const { mtimeMs } = append;
 		const bytes = byteLength(line);
 		this.#pushFrame(path, append);
-		const queued: QueuedLine = { line, bytes, frame: append, getError, settled: Promise.withResolvers(), spend };
+		const queued: QueuedLine = {
+			line,
+			bytes,
+			frame: append,
+			getError,
+			settled: Promise.withResolvers(),
+			spend,
+			writeId: append.writeId,
+		};
 		const gathering = this.#gathering.get(path);
 		if (gathering) gathering.push(queued);
 		else this.#queueBatch(path, [queued]);
@@ -2492,34 +3087,70 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * bytes leave the store's queued appends then, so a later write of the
 	 * batch that stalls keeps only the lines they still count. A batch that
 	 * fails otherwise fails every line: whether it stored them is unknown, so
-	 * none is appended again.
+	 * none is appended again here. On a backend that stamps writes, a batch
+	 * carries its last line's id and expects its first line's base, and a line
+	 * appended alone carries its own: each line's id is minted once, when it is
+	 * queued, so a rolled-back batch's lines go alone under ids nothing applied.
+	 * A write whose outcome is unknown is kept, with its lines as sent, for the
+	 * store's answer ({@link UnresolvedWrite}).
 	 */
 	async #appendLines(path: string, lines: readonly QueuedLine[]): Promise<void> {
+		const stamps = this.#stamps();
 		if (this.#backend.appendBatch && lines.length > 1 && appendsChain(lines)) {
+			const texts = lines.map(queued => queued.line);
+			const last = lines[lines.length - 1];
+			const previous = lines[0].frame.previous;
+			const expectedSize = previous?.size ?? 0;
+			const stamp: SessionWriteStamp | undefined =
+				stamps && last.writeId !== undefined ? { id: last.writeId, base: revisionOf(previous) } : undefined;
+			const send = (sent = stamp) =>
+				this.#backend.appendBatch!(path, texts, last.frame.mtimeMs, expectedSize, last.spend, sent);
 			try {
-				await this.#backend.appendBatch(
-					path,
-					lines.map(queued => queued.line),
-					lines[lines.length - 1].frame.mtimeMs,
-					lines[0].frame.previous?.size ?? 0,
-					lines[lines.length - 1].spend,
-				);
+				await send();
 				for (const queued of lines) queued.settled.resolve();
 				return;
 			} catch (err) {
+				if (this.#outcomeUnknown(stamp, err)) {
+					const bytes = lines.reduce((total, queued) => total + queued.bytes, 0);
+					this.#keepUnresolved({
+						paths: [path],
+						ids: lines.flatMap(queued => (queued.writeId === undefined ? [] : [queued.writeId])),
+						stamp,
+						resend: send,
+						applied: () => this.#setIndex(path, expectedSize + bytes, last.frame.mtimeMs, previous, stamp.id),
+						error: err,
+					});
+				}
 				if (!(err instanceof SessionAppendBatchRolledBackError)) throw err;
 			}
 		}
 		for (const queued of lines) {
 			const error = queued.getError?.();
 			if (error) throw error;
-			await this.#backend.append(
-				path,
-				queued.line,
-				queued.frame.mtimeMs,
-				queued.frame.previous?.size ?? 0,
-				queued.spend,
-			);
+			const { line, frame } = queued;
+			const stamp: SessionWriteStamp | undefined =
+				stamps && queued.writeId !== undefined
+					? { id: queued.writeId, base: revisionOf(frame.previous) }
+					: undefined;
+			const send = (sent = stamp) =>
+				this.#backend.append(path, line, frame.mtimeMs, frame.previous?.size ?? 0, queued.spend, sent);
+			try {
+				await send();
+			} catch (err) {
+				if (this.#outcomeUnknown(stamp, err)) {
+					const previous = frame.previous;
+					this.#keepUnresolved({
+						paths: [path],
+						ids: [stamp.id],
+						stamp,
+						resend: send,
+						applied: () =>
+							this.#setIndex(path, (previous?.size ?? 0) + queued.bytes, frame.mtimeMs, previous, stamp.id),
+						error: err,
+					});
+				}
+				throw err;
+			}
 			queued.line = "";
 			queued.settled.resolve();
 		}
@@ -2535,14 +3166,15 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Set `path`'s size and time. An append passes the entry it extends,
+	 * Set `path`'s size, time and write id. An append passes the entry it extends,
 	 * whose unconfirmed mark it keeps: it does not restore what a failed
 	 * removal deleted. A full write or a truncation passes none, and a full
 	 * write confirms the path.
 	 */
-	#setIndex(path: string, size: number, mtimeMs: number, extended?: IndexEntry): void {
+	#setIndex(path: string, size: number, mtimeMs: number, extended?: IndexEntry, writeId?: string): void {
 		this.#touch(path);
-		this.#index.set(path, extended?.unconfirmed ? { size, mtimeMs, unconfirmed: true } : { size, mtimeMs });
+		const entry: IndexEntry = writeId === undefined ? { size, mtimeMs } : { size, mtimeMs, writeId };
+		this.#index.set(path, extended?.unconfirmed ? { ...entry, unconfirmed: true } : entry);
 		if (mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = mtimeMs;
 	}
 
@@ -2640,7 +3272,8 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/**
 	 * Queue `task`, a backend write, behind the pending ops on `paths`. A task that resolves to `false`
-	 * wrote nothing.
+	 * wrote nothing. While a write of one of `paths` waits for the store's answer ({@link UnresolvedWrite}), the task
+	 * fails at its turn, unsent, unless it is the resend ({@link EnqueueOptions.resolving}).
 	 */
 	#enqueuePaths(paths: readonly string[], task: () => Promise<void | false>, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
@@ -2657,11 +3290,23 @@ export class IndexedSessionStorage implements SessionStorage {
 				(options.abortOnPredecessorFailure ? this.#pathPending.get(path) : this.#pathTails.get(path)) ?? RESOLVED,
 		);
 		const { onAbort } = options;
+		const run = options.resolving
+			? task
+			: () => {
+					try {
+						this.#assertAnswered(unique);
+					} catch (err) {
+						// Refused unsent: the caller hears why first, as for a skipped task.
+						onAbort?.(err);
+						throw err;
+					}
+					return task();
+				};
 		// A write queued while the open is deferred (see openOnFirstUse) waits for it; any other runs as it always did.
 		const settled = Promise.all(previous);
 		const operation = (this.#deferredOpen ? settled.then(() => this.pendingOpen()) : settled)
 			.then(
-				task,
+				run,
 				// Skipped, by a failed predecessor or a failed deferred open: the caller hears why first.
 				onAbort &&
 					(err => {
@@ -2788,8 +3433,8 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		this.#path = path;
 		this.#onError = options?.onError;
 		if ((options?.flags ?? "a") === "w") {
-			const mtimeMs = storage._truncateForWriter(path);
-			this.#trackPromise(storage._queueTruncate(path, mtimeMs, () => this.#error));
+			const truncation = storage._truncateForWriter(path);
+			this.#trackPromise(storage._queueTruncate(path, truncation, () => this.#error));
 		}
 	}
 
@@ -2818,19 +3463,19 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		return next;
 	}
 
-	appendSync(line: string, spend?: SessionSpend): void {
+	appendSync(line: string, spend?: SessionSpend, writeId?: string): void {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		// Local index is updated immediately; remote publish stays ordered on the
 		// path queue. Callers that need remote durability still await append()/flush().
-		const append = this.#storage._appendForWriter(this.#path, line);
+		const append = this.#storage._appendForWriter(this.#path, line, writeId);
 		void this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error, spend));
 	}
 
-	async append(line: string, spend?: SessionSpend): Promise<void> {
+	async append(line: string, spend?: SessionSpend, writeId?: string): Promise<void> {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
-		const append = this.#storage._appendForWriter(this.#path, line);
+		const append = this.#storage._appendForWriter(this.#path, line, writeId);
 		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error, spend));
 	}
 

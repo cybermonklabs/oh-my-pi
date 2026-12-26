@@ -117,17 +117,20 @@ export interface SessionStorageWriter {
 	 * the entries the line ends with, and the journal's byte length after it): in the same transaction or script on
 	 * SQL and Redis storage, in the journal's sidecar right after the line on file storage. See
 	 * {@link SessionStorage.readSpend}.
+	 *
+	 * `writeId` is the append's id ({@link SessionStorageWriteOptions.writeId}); a store that stamps no write ignores
+	 * it.
 	 */
-	append(line: string, spend?: SessionSpend): Promise<void>;
+	append(line: string, spend?: SessionSpend, writeId?: string): Promise<void>;
 	/**
 	 * Synchronous append when the backend can apply the line before return.
 	 * File and memory implement this so {@link SessionManager} can latch the
 	 * first write failure before the appending call returns (surfaced by a later
 	 * flushSync/close/next append — the turn loop does not throw from append).
 	 * Indexed backends update the local index immediately and queue remote I/O.
-	 * `spend` as {@link append} takes it.
+	 * `spend` and `writeId` as {@link append} takes them.
 	 */
-	appendSync?(line: string, spend?: SessionSpend): void;
+	appendSync?(line: string, spend?: SessionSpend, writeId?: string): void;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -148,6 +151,23 @@ export interface SessionStorageWriteOptions {
 	 * held no longer matches it.
 	 */
 	spendCost?: number;
+	/**
+	 * The write's id ({@link mintWriteId}), minted once for the bytes it carries: a store that stamps writes
+	 * (PostgreSQL) commits it with them, and answers a resend of the same write after a lost reply "already
+	 * applied". Such a store mints one when none is given; any other ignores it.
+	 */
+	writeId?: string;
+	/**
+	 * Whether the caller accepts `writeId`, the write id the store's view of the file holds now (`null`: none, a row
+	 * no stamping write made), as the revision it writes over. A store that stamps writes refuses the write as a
+	 * {@link SessionWriteConflictError} when the caller does not; any other ignores it.
+	 */
+	accepts?: (writeId: string | null) => boolean;
+}
+
+/** A new write id ({@link SessionStorageWriteOptions.writeId}): 128 random bits in lower-case hex. */
+export function mintWriteId(): string {
+	return crypto.randomUUID().replaceAll("-", "");
 }
 
 /**
@@ -158,8 +178,13 @@ export class SessionWriteConflictError extends Error {
 	readonly path: string;
 	readonly expectedSize: number | null;
 	readonly actualSize: number | null;
+	/**
+	 * Set by a store that stamps writes ({@link SessionStorageWriteOptions.writeId}) when the session is not at the
+	 * revision the write expected: another write changed it, also one that left its byte length as it was.
+	 */
+	readonly revisionChanged: boolean;
 
-	constructor(path: string, expectedSize: number | null, actualSize: number | null) {
+	constructor(path: string, expectedSize: number | null, actualSize: number | null, revisionChanged = false) {
 		const expected = expectedSize === null ? "missing" : `${expectedSize} bytes`;
 		const actual = actualSize === null ? "missing" : `${actualSize} bytes`;
 		super(`Session file changed before rewrite: ${path} (expected ${expected}, found ${actual}).`);
@@ -167,6 +192,29 @@ export class SessionWriteConflictError extends Error {
 		this.path = path;
 		this.expectedSize = expectedSize;
 		this.actualSize = actualSize;
+		this.revisionChanged = revisionChanged;
+	}
+}
+
+/**
+ * A write was sent again, by its id, to a store that stamps no write id: every engine but PostgreSQL, and
+ * PostgreSQL where the write id table is absent or not this login's to make. Such a store keeps no record that
+ * the first send landed, so it cannot answer the resend by its id, and writing the bytes again would store them
+ * a second time. The resend is refused instead, and nothing is written; the caller decides what to do with a
+ * write whose outcome stays unknown (see `docs/session.md`, "Write ids").
+ */
+export class SessionResendUnsupportedError extends Error {
+	readonly path: string;
+	readonly operation: string;
+
+	constructor(path: string, operation: string) {
+		super(
+			`Session write cannot be sent again on this store: ${path} (${operation}). ` +
+				"It keeps no write ids, so it cannot tell a resend from a new write.",
+		);
+		this.name = "SessionResendUnsupportedError";
+		this.path = path;
+		this.operation = operation;
 	}
 }
 
@@ -642,6 +690,35 @@ export interface SessionStorage {
 	 * it.
 	 */
 	confirmWrites?(path: string): Promise<void>;
+	/**
+	 * The answer to the write that carried `writeId` (see {@link SessionStorageWriteOptions.writeId}), when that write
+	 * failed with its outcome unknown (its commit was sent and no answer came back): the store keeps that write as it
+	 * was sent and resends it, with the same id, before any later write of its paths ({@link resolveWrites}). The
+	 * promise resolves once the store answers that the write is applied (already or by the resend), and rejects with
+	 * the store's refusal (a {@link SessionWriteConflictError}, or a {@link SessionLeaseLostError}) once it answers
+	 * that it is not. `undefined` for any other write: one that landed, one that failed with nothing written, one
+	 * that was never sent. A store that stamps no write never keeps one.
+	 */
+	writeResolution?(writeId: string): Promise<void> | undefined;
+	/**
+	 * The row version this storage's view of `path` holds, where its backend gives one (PostgreSQL's `xmin`):
+	 * `null` for a read that gave none, `undefined` for a path it holds no entry of. A caller that accepted a
+	 * revision with no write id of its own compares this before it writes again.
+	 */
+	rowVersionSync?(path: string): string | null | undefined;
+	/** Whether this storage stamps its writes now ({@link SessionStorageWriteOptions.writeId}): PostgreSQL SQL storage. */
+	stampsWrites?(): boolean;
+	/**
+	 * Resend the write kept for `path` (see {@link writeResolution}), in its place in `path`'s write order; resolves
+	 * at once when none is kept. Rejects with the store's refusal, or, when the resend also failed, with that failure:
+	 * the write stays kept, and every other write of its paths fails unsent until it is answered.
+	 */
+	resolveWrites?(path: string): Promise<void>;
+	/**
+	 * The write id this storage's view of `path` holds (`null`: a row no stamping write made), or `undefined` when the
+	 * store stamps no write or does not hold `path`.
+	 */
+	writeIdSync?(path: string): string | null | undefined;
 	ensureDirSync(dir: string): void;
 	existsSync(path: string): boolean;
 	/**
@@ -668,7 +745,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(path: string, update: SessionTitleUpdate, options?: SessionStorageWriteOptions): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The stored byte length from a fresh backend read, before any display title overlay.
@@ -954,14 +1031,14 @@ export interface SessionStorage {
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
-	rename(path: string, nextPath: string): Promise<void>;
+	rename(path: string, nextPath: string, options?: SessionStorageWriteOptions): Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
 	 * by another client of a shared store while the rename runs, it rejects
 	 * with `EEXIST` naming `nextPath` and changes neither path. Optional: only
 	 * key-indexed backends (`session.storage: sql`) implement it.
 	 */
-	renameNoReplace?(path: string, nextPath: string): Promise<void>;
+	renameNoReplace?(path: string, nextPath: string, options?: SessionStorageWriteOptions): Promise<void>;
 	unlink(path: string): Promise<void>;
 	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
 	/**

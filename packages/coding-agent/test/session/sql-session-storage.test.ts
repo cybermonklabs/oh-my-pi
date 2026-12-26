@@ -816,14 +816,18 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		await client.end();
 	});
 
-	it("refuses table names too long to leave room for the _parts table", async () => {
+	it("refuses table names too long to leave room for the longest derived table, _write_ids", async () => {
 		const client = new SQL("sqlite::memory:");
-		await expect(SqlSessionStorage.create({ client, table: "t".repeat(58) })).rejects.toThrow(
+		// 54 characters leaves 64 for `<table>_write_ids`, one past PostgreSQL's identifier limit, where the server
+		// truncates the name: the store would create one relation and look up another.
+		await expect(SqlSessionStorage.create({ client, table: "t".repeat(54) })).rejects.toThrow(
 			/table name must match/,
 		);
-		const storage = await createLoaded({ client, table: "t".repeat(57) });
+		const longest = "t".repeat(53);
+		expect(`${longest}_write_ids`.length).toBe(63);
+		const storage = await createLoaded({ client, table: longest });
 		await storage.writeText("/s/x.jsonl", "ok\n");
-		expect(await readStoredSession(client, "t".repeat(57), "/s/x.jsonl")).toBe("ok\n");
+		expect(await readStoredSession(client, longest, "/s/x.jsonl")).toBe("ok\n");
 		await client.end();
 	});
 

@@ -95,7 +95,7 @@ async function present(file: string): Promise<boolean> {
 }
 
 /** A store's read of every session row's path, size and time: its whole refresh, which reads no transcript. */
-const WHOLE_LOAD = /^SELECT path, mtime_ms, byte_len FROM \S+$/;
+const WHOLE_LOAD = /^SELECT path, mtime_ms, byte_len(?:, [^,]+ AS \w+)* FROM \S+$/;
 
 /**
  * The store gc resolves for `session.storage: sql`, recording its statements in `sent`; with `claims`, one

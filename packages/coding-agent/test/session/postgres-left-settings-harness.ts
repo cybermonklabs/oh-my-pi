@@ -419,6 +419,14 @@ export interface LeftLogVerdict {
 	readonly errors: LeftLogLine[];
 	/** The store backends of a debug print entry on which the rule accepted a parse tree or plan line. */
 	readonly debugPrint: Array<{ readonly pid: number; readonly entry: string }>;
+	/**
+	 * Every `STATEMENT` record this rule read as a submission's own double log and so did NOT count, with the
+	 * text it repeated. This is the one shape the log cannot part (see {@link checkServerLog}): each entry is
+	 * either a statement that failed after the server logged it, or a second submission of the same text that
+	 * the server refused before running it, and only the client's own count tells them apart. A caller that
+	 * expects a backend to send a text twice asserts on this list rather than on `counts`, which cannot see it.
+	 */
+	readonly doubleLogged: Array<{ readonly pid: number; readonly sql: string }>;
 }
 
 const LOG_PREFIX = /^.*? pid=(\d+) app=(.*?) code=([0-9A-Z]{5}) ([A-Z0-9]+): {2}/;
@@ -474,7 +482,23 @@ function* logLines(log: string): Generator<ParsedLine> {
  * it on that backend. Every other line of those backends is flagged. Each
  * backend's `statement:` and `execute` lines, less those that begin with
  * `marker`, must number its recorded messages. Lines of other backends are
- * not read.
+ * not read. A statement the server refused before it ran it is logged only
+ * as the `STATEMENT` record of its `ERROR`, the record that directly follows
+ * it; it counts as the statement it is. A statement the server logged and
+ * then failed, which it logs twice, counts once, and a `STATEMENT` record of
+ * a debug print, which follows a `LOG`, is no statement of its own.
+ *
+ * One shape this log cannot part, so the rule under-counts it by one: a
+ * statement the server LOGGED AND RAN, followed by the SAME text submitted
+ * again and refused before execution (its table dropped between the two).
+ * PostgreSQL writes `execute … : X`, then `ERROR`, then `STATEMENT: X` for
+ * that pair, which is byte for byte what one logged-then-failed submission
+ * of `X` writes, and only the client's own count tells them apart — the very
+ * number this rule checks. Counting both would redden every backend whose
+ * logged statement then failed (the repairless cases here), so the rule
+ * consumes the double log: it reports one submission where two were sent.
+ * Give a repeated submission different text, or a different backend, for
+ * this rule to see it.
  */
 export function checkServerLog(
 	log: string,
@@ -490,14 +514,47 @@ export function checkServerLog(
 	/** For a backend whose last record was part of an accepted debug print: the levels its next record may have. */
 	const follows = new Map<number, readonly string[]>();
 	const lines = new Map<number, number>();
+	/**
+	 * For each backend, the text of its last counted `statement:`/`execute` submission. The server logs that text a
+	 * second time, as the `STATEMENT` record of the submission's own `ERROR`, when it then fails; that one double
+	 * log is consumed here (or cleared when a later record shows the submission did not fail), so a genuine later
+	 * submission of the same text is still counted and never mistaken for this one's double log.
+	 */
+	const doubleLog = new Map<number, string>();
+	/** For each backend, whether its records are the fields of an `ERROR`/`FATAL` (through `DETAIL`/`CONTEXT`/`HINT`). */
+	const inErrorBlock = new Map<number, boolean>();
+	const doubleLogged: Array<{ pid: number; sql: string }> = [];
 	for (const parsed of logLines(log)) {
 		const store = pids.get(parsed.pid);
 		if (!store) continue;
 		const { message, ...line } = parsed;
 		const statement = line.level === "LOG" && message.startsWith("statement: ") ? message.slice(11) : undefined;
 		const own = statement?.startsWith(marker) === true;
-		if ((statement !== undefined || (line.level === "LOG" && EXECUTE.test(message))) && !own) {
+		const executed =
+			line.level === "LOG" && EXECUTE.test(message) ? message.slice(message.indexOf(": ") + 2) : undefined;
+		const submitted = statement ?? executed;
+		// Count by submission, not by text. A `statement:` or `execute` the store sent is one submission; so is a
+		// `STATEMENT` record of an `ERROR` whose statement the server refused before it logged it as run (a bad
+		// bind, a permission check). The ONE `STATEMENT` that does not count is a submission's own double log — its
+		// `ERROR`'s `STATEMENT`, which repeats the just-counted text — and only for the submission that produced it:
+		// a later identical text is a genuine repeat and counts again.
+		if (submitted !== undefined && !own) {
 			lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
+			doubleLog.set(line.pid, submitted);
+			inErrorBlock.set(line.pid, false);
+		} else if (line.level === "ERROR" || line.level === "FATAL") {
+			inErrorBlock.set(line.pid, true);
+		} else if (line.level === "STATEMENT" && inErrorBlock.get(line.pid) === true && !message.startsWith(marker)) {
+			// A `STATEMENT` repeating the text this backend just logged is read as that submission's own double
+			// log and not counted; it is reported, because the same records are also what a SECOND submission of
+			// that text, refused before it ran, writes, and the log cannot part the two (see above).
+			if (doubleLog.get(line.pid) === message) doubleLogged.push({ pid: line.pid, sql: message });
+			else lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
+			doubleLog.delete(line.pid);
+			inErrorBlock.set(line.pid, false);
+		} else if (line.level !== "DETAIL" && line.level !== "CONTEXT" && line.level !== "HINT") {
+			inErrorBlock.set(line.pid, false);
+			doubleLog.delete(line.pid);
 		}
 		if (line.level === "ERROR") errors.push(line);
 		let opening: string | undefined;
@@ -544,5 +601,6 @@ export function checkServerLog(
 		openings: openings.filter(opening => seen.has(opening)),
 		errors,
 		debugPrint: [...accepted].map(([pid, entry]) => ({ pid, entry })),
+		doubleLogged,
 	};
 }

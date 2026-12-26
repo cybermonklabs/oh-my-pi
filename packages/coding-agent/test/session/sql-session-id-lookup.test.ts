@@ -355,7 +355,7 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 			expect(w.storage.statSync(changed).mtimeMs).toBe(before.mtimeMs);
 			expect(w.storage.listFilesSync(w.roleDir, "*.jsonl").sort()).toEqual([older, changed, added].sort());
 
-			const metadata = sent.filter(({ sql }) => sql.startsWith("SELECT path, mtime_ms, byte_len FROM "));
+			const metadata = sent.filter(({ sql }) => sql.startsWith("SELECT path, mtime_ms, byte_len"));
 			expect(metadata.filter(({ sql }) => !sql.includes(" WHERE "))).toEqual([]);
 			const ranges = metadata.filter(({ sql }) => !sql.includes(" WHERE path IN ("));
 			expect(ranges).toHaveLength(1);
