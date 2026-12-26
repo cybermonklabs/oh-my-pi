@@ -269,6 +269,7 @@ import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { kRequestImagePlaceholder } from "./session/session-stats";
 import { getRestorableSessionModels } from "./session/session-context";
 import { SessionManager } from "./session/session-manager";
+import { mintSessionInstanceId } from "./session/session-instance";
 import { memoryRecallScope } from "./session/session-memory";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
@@ -1023,6 +1024,11 @@ export interface CreateAgentSessionOptions {
 	 * @internal
 	 */
 	expectedAgentRef?: AgentRef | null;
+	/**
+	 * Session-instance id a fresh spawn's session starts with, fixed by its launch before the run started
+	 * (`session/session-instance.ts`). A revive takes {@link expectedAgentRef}'s instead.
+	 */
+	instanceId?: string;
 	/** Parent task ID prefix for nested artifact naming (e.g., "Extensions") */
 	parentTaskPrefix?: string;
 	/** Parent's async jobs and delivery sinks; child sessions never resolve a process-global manager. */
@@ -3030,6 +3036,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
 			getAgentId: () => resolvedAgentId,
+			// The session the tools run in, not whichever session holds its name later.
+			getAgentSession: () => session,
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
 				const model = session.agent.state.model;
@@ -5059,6 +5067,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The session reference is attached after construction below; until then
 		// the ref names the storage that holds its transcript, so a kill in between
 		// writes its tombstone there and not in the process default storage.
+		//
+		// The session's instance id is fixed here, before anything can address the agent: a revive of the exact
+		// parked record carries that record's id over; a fresh spawn takes the id its launch fixed before the run
+		// started (passed in, or on its launch job while it waited); anything else gets a new one.
+		const launchJob =
+			options.expectedAgentRef === null && options.instanceId === undefined
+				? options.asyncJobManager?.getJob(resolvedAgentId)
+				: undefined;
+		const sessionInstanceId =
+			options.expectedAgentRef?.instanceId ??
+			(options.expectedAgentRef ? undefined : options.instanceId) ??
+			(launchJob?.agentId === resolvedAgentId && launchJob.status === "running"
+				? launchJob.agentInstanceId
+				: undefined) ??
+			mintSessionInstanceId();
 		const registrationInput = {
 			id: resolvedAgentId,
 			displayName: resolvedAgentDisplayName,
@@ -5068,6 +5091,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running" as const,
 			storage: sessionManager.getStorage(),
+			instanceId: sessionInstanceId,
 		};
 		registeredAgentRef =
 			options.expectedAgentRef === undefined
@@ -5864,6 +5888,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			ttsrManager,
 			obfuscator,
 			agentId: resolvedAgentId,
+			instanceId: sessionInstanceId,
 			agentKind,
 			agentRegistry,
 			providerSessionId: options.providerSessionId,

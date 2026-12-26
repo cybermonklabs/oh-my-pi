@@ -28,6 +28,7 @@ import {
 	type AsyncJobRegistrationRef,
 	type AsyncJobRunResult,
 	type AsyncJobType,
+	type PublishSettledOptions,
 } from "../../async/job-manager";
 import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { RpcMethod } from "../rpc";
@@ -52,6 +53,8 @@ export interface AsyncJobWire {
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
 	readonly agentId?: string;
+	readonly agentInstanceId?: string;
+	readonly ownerInstanceId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -102,6 +105,8 @@ export interface WireRegisterOptions {
 	readonly ownerId?: string;
 	readonly messageFailureOwners?: readonly string[];
 	readonly agentId?: string;
+	readonly agentInstanceId?: string;
+	readonly ownerInstanceId?: string;
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -143,12 +148,7 @@ export type AsyncJobManagerProtocol = {
 		{ id: string; registration: string | undefined }
 	>;
 	publishCompleted: RpcMethod<
-		[
-			type: AsyncJobType,
-			label: string,
-			result: AsyncJobRunResult,
-			options: { id?: string; ownerId?: string; agentId?: string },
-		],
+		[type: AsyncJobType, label: string, result: AsyncJobRunResult, options: PublishSettledOptions],
 		string
 	>;
 	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined, reason: unknown], boolean>;

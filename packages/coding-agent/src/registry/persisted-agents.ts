@@ -37,6 +37,7 @@ import {
 	MAIN_AGENT_ID,
 	qualifyPersistedAgentId,
 	type RegisterInput,
+	refInstanceId,
 	sessionFileBelongsToRoot,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
@@ -98,6 +99,49 @@ export function liveJournalRefusal(id: string, sessionFile: string, holder: Live
 		case "here":
 			return `Agent "${id}" is the transcript of a session this process is opening right now; it is not revivable while that session takes it. Retry in a moment, or read history://${id}.`;
 	}
+}
+
+/**
+ * When a session in this process runs the journal `sessionFile` of the record `id` (a pane resumed on a
+ * subagent's transcript), the name means that session's agent: drop the dead record, bind the name to the
+ * live agent, and return its ref. A journal held in another process, or a copy of a live one, has no agent
+ * to name here (undefined).
+ */
+export function bindRunningJournalName(
+	registry: AgentRegistryApi,
+	id: string,
+	sessionFile: string,
+	holder: LiveJournalHolder,
+): AgentRef | undefined {
+	if (holder !== "here") return undefined;
+	for (const live of registry.list()) {
+		if (live.id === id || !live.session || !live.sessionFile) continue;
+		if (!isSameJournalFile(live.sessionFile, sessionFile)) continue;
+		const stale = registry.get(id);
+		if (stale && !stale.session && stale.sessionFile && isSameJournalFile(stale.sessionFile, sessionFile)) {
+			registry.unregister(id, stale);
+		}
+		if (!registry.bindLiveName(id, live.id, live.sessionFile)) return undefined;
+		return live;
+	}
+	return undefined;
+}
+
+/**
+ * The record a send to `name` is addressed to: `ref`, the caller's one lookup of the name (made here when
+ * omitted). A parked record whose journal a session in this process runs is first repaired to name that
+ * session (the repair the lifecycle would make on delivery), so the send is addressed to the session instance
+ * that is really there.
+ */
+export function addressedRecord(
+	registry: AgentRegistryApi,
+	name: string,
+	ref: AgentRef | undefined = registry.get(name),
+): AgentRef | undefined {
+	if (!ref || ref.session || !ref.sessionFile || ref.kind === "advisor" || ref.status === "aborted") return ref;
+	const holder = sessionJournalLiveness(ref.sessionFile);
+	if (holder === "free") return ref;
+	return bindRunningJournalName(registry, ref.id, ref.sessionFile, holder) ?? ref;
 }
 
 /**
@@ -953,6 +997,12 @@ interface PersistedRosterLatch {
 	 */
 	live: Map<string, LiveOwnedEntry>;
 	/**
+	 * The record this root's scan put under each name (as the registration returned it, or the live agent a
+	 * running journal's name was bound to), with the session instance it named then: what a send that waited
+	 * for discovery may address, instead of whatever holds the name when it looks again.
+	 */
+	restored: Map<string, RestoredRecord>;
+	/**
 	 * {@link sessionWriterClaimGeneration} when the scan behind this latch
 	 * started. A holder in this process that starts or stops writing a journal,
 	 * or moves its writer, changes what the scan would decide for it while the
@@ -990,6 +1040,26 @@ interface LiveOwnedEntry {
 	runner: string;
 	/** The transcript in this root's tree. */
 	sessionFile: string;
+}
+
+/** A record a roster scan put under a name, and the session instance it named then. */
+export interface RestoredRecord {
+	ref: AgentRef;
+	instanceId: string | undefined;
+}
+
+/**
+ * The record the latest roster scan of `root` put under `name`: the discovery's own result, which a send that
+ * waited for discovery addresses. Undefined when that scan put nothing under the name.
+ */
+export function restoredRosterRecord(
+	registry: AgentRegistryApi,
+	root: string,
+	name: string,
+): RestoredRecord | undefined {
+	// The latches live on the registry object itself, as `ensurePersistedRoster` keeps them.
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	return taggedRegistry[kPersistedRosterLatches]?.get(root)?.restored.get(name);
 }
 
 /** Whether `ref` is this root's own parked ref for `entry`: no session, on the same transcript. */
@@ -1620,6 +1690,7 @@ function scanRoot(
 		owned: new Map(),
 		suppressed: new Map(),
 		live: new Map(),
+		restored: new Map(),
 		// Read when the scan body starts, after any other root's scan ahead of it.
 		claimGeneration: 0,
 		localScopeGeneration: 0,
@@ -1632,6 +1703,7 @@ function scanRoot(
 		owned: latch.owned,
 		suppressed: latch.suppressed,
 		live: latch.live,
+		onRestored: (id: string, ref: AgentRef) => latch.restored.set(id, { ref, instanceId: refInstanceId(ref) }),
 		storage,
 		directorySnapshot: undefined as TranscriptDirectorySnapshot | undefined,
 	};
@@ -1930,6 +2002,11 @@ export async function registerPersistedSubagents(
 		directorySnapshot?: TranscriptDirectorySnapshot;
 		/** Observe refs already registered from a different root whose transcript is also present in this root. */
 		onCopiedRef?: (ref: AgentRef) => void;
+		/**
+		 * Observe each record the scan put under a name: the parked or killed record it registered (as returned
+		 * by the registration, not a later lookup), or the live agent it bound a running journal's name to.
+		 */
+		onRestored?: (id: string, ref: AgentRef) => void;
 	} = {},
 ): Promise<void> {
 	if (!sessionFile?.endsWith(".jsonl")) return;
@@ -1965,6 +2042,7 @@ export async function registerPersistedSubagents(
 		{ lastYield: performance.now() },
 		options.suppressed,
 		options.onCopiedRef,
+		options.onRestored,
 		options.live,
 		options.directorySnapshot,
 	);
@@ -2031,6 +2109,7 @@ async function registerPersistedSubagentsFromDir(
 	clock: ScanYieldClock,
 	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
+	onRestored?: (id: string, ref: AgentRef) => void,
 	liveOwned?: Map<string, LiveOwnedEntry>,
 	directorySnapshot?: TranscriptDirectorySnapshot,
 ): Promise<void> {
@@ -2084,6 +2163,7 @@ async function registerPersistedSubagentsFromDir(
 			clock,
 			suppressed,
 			onCopiedRef,
+			onRestored,
 			liveOwned,
 			directorySnapshot,
 		);
@@ -2128,13 +2208,16 @@ async function registerPersistedSubagentsFromDir(
 			// peer's `agent://<name>`, Hub focus and a `task` resume reach the
 			// running agent, and drop the phantom an earlier scan left on the
 			// journal before the session went live.
+			// The name now means the live agent only if the binding took (no real holder occupies it).
+			let bound = live.id === liveId;
 			if (live.id !== liveId) {
 				const phantom = registry.get(liveId);
 				if (phantom && !phantom.session && phantom.sessionFile === sessionFile) {
 					registry.unregister(liveId, phantom);
 				}
-				registry.bindLiveName(liveId, live.id, liveFile);
+				bound = registry.bindLiveName(liveId, live.id, liveFile);
 			}
+			if (bound) onRestored?.(liveId, live);
 			// This root's to keep: the entry changes exactly when that agent
 			// stops running this journal. If its ref is then gone and nothing
 			// else holds the name, the agent ended and the latch is old (a
@@ -2312,6 +2395,8 @@ async function registerPersistedSubagentsFromDir(
 			}
 			if (existing.sessionFile === sessionFile) {
 				owned?.set(id, sessionFile);
+				// Confirmed as this root's own transcript: the scan's result for the name, as a registration is.
+				onRestored?.(id, existing);
 				transcripts.push({
 					id,
 					sessionFile,
@@ -2395,6 +2480,8 @@ async function registerPersistedSubagentsFromDir(
 				const ref = registerPersistedGeneration(registry, input, expected);
 				if (ref) {
 					owned?.set(id, sessionFile);
+					// The record this scan put under the name, as registered: not whatever holds the name later.
+					onRestored?.(id, ref);
 					transcripts.push({
 						id,
 						sessionFile,
