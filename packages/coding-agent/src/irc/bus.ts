@@ -148,7 +148,12 @@ function inOrder<T>(tails: Map<string, Promise<void>>, key: string, run: () => P
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
 	send(msg: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt>;
-	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
+	/**
+	 * Superseded for wake-turn ownership. This checks only sender, recipient, and time, including progress.
+	 * At this revision, no production code in `src` calls it outside the RPC bridge. Older workers still call
+	 * it over RPC, where removing the handler makes their calls fail. Use `sentRunsSince` with
+	 * `isOwnRunEvent` to check whether a send belongs to the wake turn.
+	 */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
 	/** Runs in this session that sent `to` during a sent-mark hold, at or after `sinceTs`. */
 	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string): number[];
@@ -443,7 +448,12 @@ export class IrcBus implements IrcBusApi {
 		return this.#sentMarkHolds.has(agentId) || isLive(this.#registry.get(agentId));
 	}
 
-	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
+	/**
+	 * Superseded for wake-turn ownership. This checks only sender, recipient, and time, including progress.
+	 * At this revision, no production code in `src` calls it outside the RPC bridge. Older workers still call
+	 * it over RPC, where removing the handler makes their calls fail. Use `sentRunsSince` with
+	 * `isOwnRunEvent` to check whether a send belongs to the wake turn.
+	 */
 	sentSince(from: string, to: string, sinceTs: number): boolean {
 		return [this.#lastSent, this.#lastProgress].some(table => (table.get(from)?.get(to)?.ts ?? -1) >= sinceTs);
 	}
