@@ -56,6 +56,11 @@
 - Fixed `ChildProcess.kill()` and disposing a `ChildProcess` reporting the process's exit as an unhandled rejection when the process exits before anyone waits on it
 - Fixed a kill of a command run with `spawn(cmd, { subreaper: true })` (Linux, not `detached`) letting the command run on when the kill came while the subreaper was launching it. SIGSTOP does not end a fork in progress, and the stop signalled only the subreaper, so a command the fork added after the stop's last look survived the kill. The stop's freeze and kill now also reach the process group the subreaper leads, and Linux delivers a group signal to a child that a fork in progress adds. One gap remains: a command that leaves the group with `setsid()` or `setpgid()` (as coreutils `timeout` and job-control shells do) after its fork and before the kill escapes it, which needs another process to resume the frozen subreaper in that window
 - Fixed `extractRetryHint` ignoring a wait stated in seconds (`Try again in 90 seconds.`, `try again in 45 secs`) or as `Please retry after 20 seconds.`, so a caller waits the time the provider states instead of its own backoff
+- Added `currentLogPath()`, the log file this process is writing now, which after a size or local-day rotation is a later part than `getLogPath()`'s `omp.<day>.<pid>.log`.
+
+### Fixed
+
+- Fixed a rotated process log reading as a process that went silent: the part that fills now ends by naming the part that continues it, the new part begins by naming the part it continues from, and a retention sweep that removes other parts of the same run names them in every part it keeps.
 
 ## [18.18.2] - 2026-11-08
 

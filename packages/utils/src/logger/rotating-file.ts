@@ -21,6 +21,19 @@ export interface RotatingFileBatchOptions {
 	readonly maxBytes: number;
 }
 
+/**
+ * One side of a rotation handover: the part being left and the part that
+ * continues it, by file name.
+ */
+export interface RotationContinuation {
+	/** `"closing"`: written last in {@link previous}. `"opening"`: written first in {@link next}. */
+	readonly kind: "closing" | "opening";
+	/** File name, without its directory, of the part being left. */
+	readonly previous: string;
+	/** File name, without its directory, of the part that continues it. */
+	readonly next: string;
+}
+
 /** Configuration for a process-local rotating file sink. */
 export interface RotatingFileOptions {
 	readonly directory: string;
@@ -42,6 +55,31 @@ export interface RotatingFileOptions {
 	 * staying pinned to a file the sink later prunes.
 	 */
 	readonly onRotate?: (filePath: string) => void;
+	/**
+	 * Formats the record that marks a rotation, called once per side: the
+	 * `"closing"` record is the last record this sink writes to the part being
+	 * left and the `"opening"` record the first record of the part that follows
+	 * it, so a reader who holds either part can reach the other. The returned
+	 * line is written like any other record (no trailing EOL), and a sink
+	 * without this option writes no rotation records at all.
+	 *
+	 * The first file a sink opens continues nothing and gets no record.
+	 *
+	 * The opening record is written before the closing one, so a process killed
+	 * between them leaves a reader with no pointer rather than a pointer to a
+	 * part that was never created. A reader should SCAN a part for its closing
+	 * record instead of reading the last line: writes that bypass this sink
+	 * (the stderr guard's duplicated fd 2) can land after it.
+	 */
+	readonly continuationRecord?: (continuation: RotationContinuation) => string;
+	/**
+	 * Formats the record that marks this sink's own retention: when `maxFiles`
+	 * is passed, the parts it deleted are named in the oldest part left, so a
+	 * reader whose `previousFile` is missing reads why. Pruning is
+	 * oldest-first, so only the backward chain can be cut this way, and a sink
+	 * without this option writes no such record.
+	 */
+	readonly retentionRecord?: (removedFiles: readonly string[]) => string;
 }
 
 /**
@@ -66,6 +104,8 @@ export class RotatingFileSink {
 	readonly #maxFiles: number;
 	readonly #batch: RotatingFileBatchOptions | undefined;
 	readonly #onRotate: ((filePath: string) => void) | undefined;
+	readonly #continuationRecord: ((continuation: RotationContinuation) => string) | undefined;
+	readonly #retentionRecord: ((removedFiles: readonly string[]) => string) | undefined;
 	/** Files this sink created, oldest first. */
 	readonly #files: string[] = [];
 	#activeDay: string | undefined;
@@ -91,6 +131,8 @@ export class RotatingFileSink {
 		this.#maxFiles = options.maxFiles;
 		this.#batch = options.batch;
 		this.#onRotate = options.onRotate;
+		this.#continuationRecord = options.continuationRecord;
+		this.#retentionRecord = options.retentionRecord;
 	}
 
 	#openFd(filePath: string): void {
@@ -124,11 +166,7 @@ export class RotatingFileSink {
 	write(line: string, flushNow = false, day = localDay(new Date())): void {
 		if (this.#closed) return;
 		this.#selectFile(day);
-		const record = `${line}${os.EOL}`;
-		const bytes = Buffer.byteLength(record, "utf8");
-		this.#pending += record;
-		this.#pendingBytes += bytes;
-		this.#activeBytes += bytes;
+		this.#buffer(line);
 		const batch = this.#batch;
 		if (flushNow || !batch || this.#pendingBytes >= batch.maxBytes) {
 			this.flush();
@@ -136,6 +174,15 @@ export class RotatingFileSink {
 			this.#flushTimer = inLoadContext(() => setTimeout(this.#flushFromTimer, batch.intervalMs));
 			this.#flushTimer.unref();
 		}
+	}
+
+	/** Buffer one record for the active file, with no file selection of its own. */
+	#buffer(line: string): void {
+		const record = `${line}${os.EOL}`;
+		const bytes = Buffer.byteLength(record, "utf8");
+		this.#pending += record;
+		this.#pendingBytes += bytes;
+		this.#activeBytes += bytes;
 	}
 
 	/** Write every buffered record to the active file now. */
@@ -155,12 +202,7 @@ export class RotatingFileSink {
 			this.#registerFile(activePath);
 			this.#openFd(activePath);
 		}
-		let off = 0;
-		while (off < buf.length) {
-			const written = fs.writeSync(this.#fd!, buf, off);
-			if (written <= 0) break;
-			off += written;
-		}
+		writeAll(this.#fd!, buf);
 	}
 
 	#flushFromTimer = (): void => {
@@ -187,46 +229,150 @@ export class RotatingFileSink {
 	#selectFile(day: string): void {
 		const dayChanged = day !== this.#activeDay;
 		if (!dayChanged && this.#activeBytes <= this.#maxBytes) return;
+		// Resolve the destination BEFORE anything is written, so the record that
+		// closes the part being left can name the part that continues it. The
+		// active path must not move until the buffer has been written to it.
+		const previousPath = this.#activePath;
+		let index = dayChanged ? 0 : this.#activeIndex;
+		let nextPath = this.#pathFor(day, index);
+		let nextBytes = dayChanged ? this.#sizeOf(nextPath) : this.#activeBytes;
+		while (nextBytes > this.#maxBytes) {
+			index++;
+			nextPath = this.#pathFor(day, index);
+			nextBytes = this.#sizeOf(nextPath);
+		}
+		// A sink's first file continues nothing, and a part this sink never
+		// wrote to has no reader to hand on.
+		const format = this.#continuationRecord;
+		const handover =
+			format !== undefined &&
+			previousPath !== undefined &&
+			previousPath !== nextPath &&
+			(this.#fd !== undefined || this.#pendingBytes > 0)
+				? { previous: path.basename(previousPath), next: path.basename(nextPath) }
+				: undefined;
+		let marks: { opening: string; closing: string } | undefined;
+		if (format && handover) {
+			try {
+				marks = {
+					opening: format({ kind: "opening", ...handover }),
+					closing: format({ kind: "closing", ...handover }),
+				};
+			} catch {
+				// A formatter that fails must not stop the rotation.
+			}
+		}
 		// The buffered records belong to the current file: write them there, then
 		// close its descriptor BEFORE the next file is registered, because
 		// registration prunes beyond maxFiles — on Windows the pruned
 		// predecessor cannot be deleted while still open, which would leak it.
 		this.flush();
 		this.#closeFd();
-		if (dayChanged) {
-			this.#activeDay = day;
-			this.#activeIndex = 0;
-			this.#setActivePath(day, 0);
-		}
-		while (this.#activeBytes > this.#maxBytes) {
-			this.#activeIndex++;
-			this.#setActivePath(day, this.#activeIndex);
-		}
+		this.#activeDay = day;
+		this.#activeIndex = index;
+		this.#activePath = nextPath;
+		this.#activeBytes = nextBytes;
+		if (!marks || previousPath === undefined) return;
+		// The successor must exist before the part being left names it: a process
+		// killed between the two writes leaves a reader with no pointer, which it
+		// can see, rather than a pointer to a file that never appeared. So the
+		// opening record is written at once instead of riding the next batch.
+		this.#buffer(marks.opening);
+		this.flush();
+		// Registering the new part may have pruned the one being left; naming it
+		// then would recreate a file retention just removed.
+		if (this.#files.includes(previousPath)) this.#appendRecord(previousPath, marks.closing);
 	}
 
-	#setActivePath(day: string, index: number): void {
+	/** Append one record to a part this sink wrote earlier; see {@link appendLogRecord}. */
+	#appendRecord(filePath: string, line: string): void {
+		appendLogRecord(filePath, line);
+	}
+
+	#pathFor(day: string, index: number): string {
 		const suffix = index === 0 ? "" : `.${index}`;
-		this.#activePath = path.join(
-			this.#directory,
-			`${this.#filenamePrefix}.${day}.${this.#filenameSuffix}.log${suffix}`,
-		);
+		return path.join(this.#directory, `${this.#filenamePrefix}.${day}.${this.#filenameSuffix}.log${suffix}`);
+	}
+
+	#sizeOf(filePath: string): number {
 		try {
-			this.#activeBytes = fs.statSync(this.#activePath).size;
+			return fs.statSync(filePath).size;
 		} catch {
-			this.#activeBytes = 0;
+			return 0;
 		}
 	}
 
+	/** Active log file this sink is writing to, or `undefined` before the first record. */
+	get activePath(): string | undefined {
+		return this.#activePath;
+	}
+
+	/**
+	 * Track a file this sink created and prune beyond `maxFiles`, oldest first.
+	 * Pruning cuts the chain backwards, so the oldest part left is told what is
+	 * gone — the same record the logger's shared sweep writes.
+	 */
 	#registerFile(filePath: string): void {
 		if (this.#files.includes(filePath)) return;
 		this.#files.push(filePath);
+		const removed: string[] = [];
 		while (this.#files.length > this.#maxFiles) {
-			const removed = this.#files.shift();
-			if (!removed) break;
+			const gone = this.#files.shift();
+			if (!gone) break;
 			try {
-				fs.rmSync(removed, { force: true });
+				fs.rmSync(gone, { force: true });
+				removed.push(path.basename(gone));
 			} catch {
 				// Retention is best-effort; the current record must still be written.
+			}
+		}
+		const oldest = this.#files[0];
+		if (removed.length === 0 || oldest === undefined || this.#retentionRecord === undefined) return;
+		// A part this sink has not created yet cannot carry the note; the chain
+		// it would describe is one file long anyway.
+		this.#appendRecord(oldest, this.#retentionRecord(removed));
+	}
+}
+
+/** Write every byte of `buf` to `fd`, which a single `writeSync` does not promise. */
+function writeAll(fd: number, buf: Buffer): void {
+	let off = 0;
+	while (off < buf.length) {
+		const written = fs.writeSync(fd, buf, off);
+		if (written <= 0) break;
+		off += written;
+	}
+}
+
+/**
+ * Append one record to a log file nothing holds open — a part a sink finished
+ * with, or one a retention sweep kept. The ONE path for both, so neither can
+ * lose what the other learned:
+ *
+ * - the file is never created (no `O_CREAT`), because a part a reader, an
+ *   operator or a peer sweep removed must stay removed;
+ * - the whole record is written, which one `writeSync` does not promise, since
+ *   half a record is a line no reader can parse;
+ * - the times are read and restored THROUGH THE SAME DESCRIPTOR, so a note
+ *   about rotation or retention never reads as activity of the run that wrote
+ *   the file. A debug bundle orders a day's parts by modification time, and
+ *   that order decides which records its per-file limit keeps.
+ */
+export function appendLogRecord(filePath: string, line: string): void {
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+		const before = fs.fstatSync(fd);
+		writeAll(fd, Buffer.from(`${line}${os.EOL}`, "utf8"));
+		fs.futimesSync(fd, before.atime, before.mtime);
+	} catch {
+		// Best-effort: a part that cannot be reopened keeps its last records.
+	} finally {
+		if (fd !== undefined) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Nothing left to do with a descriptor that will not close.
 			}
 		}
 	}

@@ -20,8 +20,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isPromise } from "node:util/types";
-import { getLogsDir, localDay } from "./dirs";
-import { RotatingFileSink } from "./logger/rotating-file";
+import { getLogPath, getLogsDir, localDay } from "./dirs";
+import { appendLogRecord, type RotationContinuation, RotatingFileSink } from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
 import { setStderrRedirectTarget } from "./stderr-guard";
 import { drainModuleLoadEvents } from "./timing-buffer";
@@ -189,6 +189,11 @@ const RETAINED_STALE_LOG_DAYS = 5;
  * hash-named audits past the same window. Live PID namespaces are never
  * touched. The calendar-day boundary preserves daily diagnostic coverage while
  * bounding completed-process storage and scans.
+ *
+ * A run's parts name each other (see {@link rotationContinuationRecord}), and
+ * this sweep can remove a part two survivors point at. Every file it keeps of
+ * a run it took parts from therefore ends with one record naming what is gone,
+ * so a reader follows a pointer into a stated gap instead of into nothing.
  */
 function pruneStaleProcessLogs(dir: string): void {
 	let entries: fs.Dirent[];
@@ -206,6 +211,15 @@ function pruneStaleProcessLogs(dir: string): void {
 	const cutoffMs = cutoff.getTime();
 
 	const staleLogsByProcessDay = new Map<string, Array<{ path: string; rollover: number }>>();
+	/** Parts this sweep removed, and parts it kept, by PID: a run's chain spans its days. */
+	const removedByPid = new Map<string, string[]>();
+	const keptByPid = new Map<string, string[]>();
+	const noteRemoved = (pidText: string, filePath: string): void => {
+		removedByPid.set(pidText, [...(removedByPid.get(pidText) ?? []), path.basename(filePath)]);
+	};
+	const noteKept = (pidText: string, filePath: string): void => {
+		keptByPid.set(pidText, [...(keptByPid.get(pidText) ?? []), filePath]);
+	};
 	for (const entry of entries) {
 		if (!entry.isFile()) continue;
 		const entryPath = path.join(dir, entry.name);
@@ -233,7 +247,8 @@ function pruneStaleProcessLogs(dir: string): void {
 		}
 		if (!logMatch?.[1]) continue;
 		if (logMatch[1] < cutoffDate || logMatch[1] > currentDate) {
-			removeBestEffort(entryPath);
+			// A peer sweep may have removed it first; only what this call removed is named.
+			if (removeBestEffort(entryPath)) noteRemoved(pidText, entryPath);
 			continue;
 		}
 
@@ -246,8 +261,12 @@ function pruneStaleProcessLogs(dir: string): void {
 		staleLogsByProcessDay.set(key, staleLogs);
 	}
 
-	for (const staleLogs of staleLogsByProcessDay.values()) {
-		if (staleLogs.length <= RETAINED_STALE_LOGS_PER_PROCESS_DAY) continue;
+	for (const [key, staleLogs] of staleLogsByProcessDay) {
+		const pidText = key.slice(0, key.indexOf(":"));
+		if (staleLogs.length <= RETAINED_STALE_LOGS_PER_PROCESS_DAY) {
+			for (const stale of staleLogs) noteKept(pidText, stale.path);
+			continue;
+		}
 		const ranked: Array<{ path: string; mtimeMs: number; rollover: number }> = [];
 		for (const stale of staleLogs) {
 			try {
@@ -259,15 +278,52 @@ function pruneStaleProcessLogs(dir: string): void {
 		ranked.sort(
 			(a, b) => b.mtimeMs - a.mtimeMs || b.rollover - a.rollover || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
 		);
-		for (const stale of ranked.slice(RETAINED_STALE_LOGS_PER_PROCESS_DAY)) removeBestEffort(stale.path);
+		for (const stale of ranked.slice(0, RETAINED_STALE_LOGS_PER_PROCESS_DAY)) noteKept(pidText, stale.path);
+		for (const stale of ranked.slice(RETAINED_STALE_LOGS_PER_PROCESS_DAY)) {
+			if (removeBestEffort(stale.path)) noteRemoved(pidText, stale.path);
+		}
+	}
+
+	for (const [pidText, removed] of removedByPid) {
+		const kept = keptByPid.get(pidText);
+		if (!kept || kept.length === 0 || removed.length === 0) continue;
+		const line = retentionGapRecord(Number(pidText), removed);
+		// The sink's own pruning note and this one take the same path, so neither
+		// creates a file a reader removed, truncates its record, or moves an mtime.
+		for (const filePath of kept) appendLogRecord(filePath, line);
 	}
 }
 
-function removeBestEffort(filePath: string): void {
+/** Most removed file names one gap record carries; a long window can remove many. */
+const GAP_RECORD_NAMED_FILES = 10;
+
+/**
+ * The record a kept part ends with when retention removed other parts of the
+ * same run: it names them, so a reader whose `nextFile` or `previousFile` is
+ * missing reads why instead of finding nothing. Used by the shared sweep below
+ * and by each sink's own `maxFiles` pruning.
+ */
+function retentionGapRecord(pid: number, removedFiles: readonly string[]): string {
+	const named = removedFiles.slice(0, GAP_RECORD_NAMED_FILES);
+	const rest = removedFiles.length - named.length;
+	const list = rest > 0 ? `${named.join(", ")} and ${rest} more` : named.join(", ");
+	return formatLogRecord(
+		"warn",
+		`retention removed ${removedFiles.length} other part(s) of this run: ${list}`,
+		{ logRotation: "pruned", pid, removedCount: removedFiles.length, removedFiles: named },
+		formatLocalTimestamp(new Date()),
+		undefined,
+	);
+}
+
+/** Remove `filePath`; `true` only when this call is the one that removed it. */
+function removeBestEffort(filePath: string): boolean {
 	try {
-		fs.rmSync(filePath, { force: true });
+		fs.rmSync(filePath);
+		return true;
 	} catch {
 		// Retention is best-effort; another process may have pruned the same file.
+		return false;
 	}
 }
 
@@ -429,6 +485,30 @@ function flushOnExit(): void {
 	flush();
 }
 
+/**
+ * One rotation record, in the same shape as every other record so existing
+ * readers parse it: `logRotation` is the side (`closing` in the part being
+ * left, `opening` in the part that continues it), and `previousFile` /
+ * `nextFile` name the two parts.
+ */
+function rotationContinuationRecord(continuation: RotationContinuation): string {
+	const message =
+		continuation.kind === "closing"
+			? `log continues in ${continuation.next}`
+			: `log continues from ${continuation.previous}`;
+	return formatLogRecord(
+		"info",
+		message,
+		{
+			logRotation: continuation.kind,
+			previousFile: continuation.previous,
+			nextFile: continuation.next,
+		},
+		formatLocalTimestamp(new Date()),
+		undefined,
+	);
+}
+
 /** Build a rotating file sink with process-local rotation and shared retention. */
 function makeFileTransport(dir?: string): RotatingFileSink {
 	const logsDir = ensureDir(dir ?? getLogsDir());
@@ -449,6 +529,14 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		batch: { intervalMs: FILE_FLUSH_INTERVAL_MS, maxBytes: FILE_FLUSH_BYTES },
 		// Keep the stderr guard's fd 2 on the file this sink is writing.
 		onRotate: setStderrRedirectTarget,
+		// A reader who holds one part must be able to reach the next: the part
+		// that fills ends by naming its successor, the successor begins by
+		// naming it. Without them a rotated file reads as a process that went
+		// silent mid-run.
+		continuationRecord: rotationContinuationRecord,
+		// This sink's own `maxFiles` pruning cuts the chain backwards; the oldest
+		// part left says which parts are gone, as the shared sweep does.
+		retentionRecord: removed => retentionGapRecord(process.pid, removed),
 	});
 }
 
@@ -480,6 +568,19 @@ export function flush(): void {
 	} catch {
 		// Flushing diagnostics must never mask the caller's own work or failure.
 	}
+}
+
+/**
+ * The log file this process is writing now: the part the rotating sink last
+ * opened, which after a size or local-day rotation is NOT
+ * {@link getLogPath}'s `omp.<day>.<pid>.log`. Falls back to that name while no
+ * record has been written yet, or when the file transport is off.
+ *
+ * Anything that shows an owner "the log" must resolve it here, or it shows a
+ * part the process left hours ago and reads as a process that went silent.
+ */
+export function currentLogPath(): string {
+	return activeTransports?.file?.activePath ?? getLogPath();
 }
 
 /**

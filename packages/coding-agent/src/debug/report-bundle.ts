@@ -8,7 +8,7 @@ import type { Dirent, Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
-import { APP_NAME, getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, logger } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getLogsDir, getReportsDir, isEnoent, localDay, logger } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import { defaultSessionStorage, retryRacedRead, type SessionStorage } from "../session/session-storage";
@@ -257,7 +257,9 @@ async function addDirectoryToArchive(
 export async function getLogText(): Promise<string> {
 	// The file transport batches writes; include this process's latest records.
 	logger.flush();
-	return readLastLines(getLogPath(), MAX_LOG_LINES);
+	// The live part, not `omp.<day>.<pid>.log`: after a rotation that one is
+	// frozen, and showing it reads as a process that stopped logging.
+	return readLastLines(logger.currentLogPath(), MAX_LOG_LINES);
 }
 
 /**
@@ -350,32 +352,68 @@ async function collectSameDayLogs(
 
 const LOG_FILE_PATTERN = new RegExp(`^${APP_NAME}\\.(\\d{4}-\\d{2}-\\d{2})\\.\\d+\\.log(?:\\.\\d+)?$`);
 
-export async function createDebugLogSource(): Promise<DebugLogSource> {
-	const logsDir = getLogsDir();
-	const todayPath = getLogPath();
-	const todayName = path.basename(todayPath);
-	let olderFiles: string[] = [];
+/** Dated process logs in `logsDir`, newest day first, without `activeName`. */
+async function listOlderLogs(logsDir: string, activeName: string): Promise<string[]> {
 	try {
 		const entries = await fs.readdir(logsDir, { withFileTypes: true });
-		const datedFiles = entries
+		return entries
 			.filter(entry => entry.isFile())
 			.map(entry => {
 				const match = LOG_FILE_PATTERN.exec(entry.name);
 				return match ? { name: entry.name, date: match[1] } : undefined;
 			})
 			.filter((entry): entry is { name: string; date: string } => entry !== undefined)
-			.filter(entry => entry.name !== todayName)
-			.sort((a, b) => b.date.localeCompare(a.date));
-		olderFiles = datedFiles.map(entry => entry.name);
+			.filter(entry => entry.name !== activeName)
+			.sort((a, b) => b.date.localeCompare(a.date))
+			.map(entry => entry.name);
 	} catch {
-		olderFiles = [];
+		return [];
 	}
+}
+
+/**
+ * The parts of one run that precede `activeName`, newest first. A run's parts
+ * are a numbered chain (`…log`, `…log.1`, `…log.2`), so they are known from
+ * the live part's name alone, whatever a directory listing caught.
+ */
+async function earlierPartsOfRun(logsDir: string, activeName: string): Promise<string[]> {
+	const match = /^(.*\.log)(?:\.(\d+))?$/.exec(activeName);
+	const base = match?.[1];
+	if (!base) return [];
+	const parts: string[] = [];
+	for (let index = (match?.[2] ? Number(match[2]) : 0) - 1; index >= 0; index--) {
+		const name = index === 0 ? base : `${base}.${index}`;
+		const exists = await fs
+			.stat(path.join(logsDir, name))
+			.then(() => true)
+			.catch(() => false);
+		if (exists) parts.push(name);
+	}
+	return parts;
+}
+
+export async function createDebugLogSource(): Promise<DebugLogSource> {
+	const logsDir = getLogsDir();
+	// The part shown first and the parts offered as history are one view, and a
+	// roll can land anywhere in the middle of making it: resolving the live part
+	// again at read time shows a part the listing already put in history, and a
+	// listing taken before a roll leaves the parts it opened out of both halves.
+	//
+	// So the live part is resolved AFTER the listing, and the parts before it are
+	// taken from its own name rather than from the listing — a run's parts are a
+	// numbered chain. However many times the sink rolls while this runs, the view
+	// opens on the part being written and reaches every earlier part once.
+	const listed = await listOlderLogs(logsDir, path.basename(logger.currentLogPath()));
+	const activePath = logger.currentLogPath();
+	const activeName = path.basename(activePath);
+	const chain = await earlierPartsOfRun(logsDir, activeName);
+	const olderFiles = [...chain, ...listed.filter(name => name !== activeName && !chain.includes(name))];
 
 	let cursor = 0;
 
 	const getInitialText = async (): Promise<string> => {
 		logger.flush();
-		return readLastLines(todayPath, MAX_LOG_LINES);
+		return readLastLines(activePath, MAX_LOG_LINES);
 	};
 
 	const hasOlderLogs = (): boolean => cursor < olderFiles.length;
