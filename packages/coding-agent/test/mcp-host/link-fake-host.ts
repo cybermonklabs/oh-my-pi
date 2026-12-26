@@ -249,7 +249,11 @@ export function selectInnerDiscoveryDeadlineFirst() {
 		reads++;
 		return clock() + (reads >= 2 ? 1 : 0);
 	});
-	vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, delay, ...args) => {
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+		callback: (...args: unknown[]) => void,
+		delay?: number,
+		...args: unknown[]
+	) => {
 		const isInner = selecting;
 		const isOuter = !selecting && delay === 50 && outerDelay === undefined;
 		if (isOuter) outerDelay = delay;
@@ -261,7 +265,7 @@ export function selectInnerDiscoveryDeadlineFirst() {
 		}, delay);
 		if (outerDelay !== undefined && innerDelay !== undefined) registered.resolve();
 		return handle;
-	});
+	}) as typeof globalThis.setTimeout);
 	vi.spyOn(HostLink.prototype, "request").mockImplementation(function <T>(
 		this: HostLink,
 		method: string,
