@@ -255,6 +255,7 @@ import {
 	writeTerminalBreadcrumb,
 } from "./session-paths";
 import { maskSessionEntry, maskTitleUpdate } from "./session-entry-mask";
+import { SessionBodyLinesChangedError } from "./session-body";
 import { forgetExternalizedImages, persistedEntryText } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
@@ -264,6 +265,7 @@ import {
 	defaultSessionStorage,
 	DRAFT_ONLY_SESSION_MARKER,
 	FileSessionStorage,
+	isIdleTransactionTimeout,
 	isPostgresLeaseFenceTimeout,
 	isSameJournalFile,
 	isSessionStoreOutage,
@@ -2101,6 +2103,126 @@ function sessionBodyDigest(body: SessionFileBody): SessionBodyDigest {
 }
 
 /**
+ * What a person can do about a held transcript, by the state its line reports, with each route named by what it
+ * reads. The held entries are the part the store does NOT have, so every route that reads the store misses them:
+ * a parent's `/dump all` builds a child's document from its stored transcript (`collectSubSessions`), and a
+ * parked or revived copy reads the store too. The one route that reaches them reads this manager's journal: a
+ * retained `AgentSession` handle's `exportToHtml()`. The terminal's own `/export` and `/dump` are that session's
+ * and go when it closes. Whether the journal outlives the hold is the owner's choice (`seal`'s `keepEntries`,
+ * which the interactive mode sets), so the line after a drop differs by it.
+ */
+const HELD_ACTIONS: Record<string, string> = {
+	open:
+		"Unsaved entries are in memory. Another check runs when a write to this store lands. The closed session's " +
+		"own /export and /dump are gone with it, and a parent's /dump all reads this session's stored transcript, " +
+		"which is missing these entries; a retained AgentSession handle still writes them out with exportToHtml() " +
+		"while this process runs.",
+	published: "The entries reached the store. Nothing is held for this session now.",
+	dropped:
+		"The stored transcript is not this session's to replace, so its entries were not saved. The hold is over " +
+		"and this manager's journal is cleared with it, so there is nothing left to export: what the store holds " +
+		"is all there is.",
+	"dropped-kept":
+		"The stored transcript is not this session's to replace, so its entries were not saved. They are still " +
+		"this session's to read, so a retained AgentSession handle writes them out with exportToHtml() while " +
+		"this process runs; what the store holds is missing them.",
+	released: "The session released its entries. Nothing is held for it now.",
+};
+
+/**
+ * How many passes of its held body a manager keeps while it cannot tell which of them the store took (see
+ * `SessionManager.#heldWrittenPasses`): the two a store that reads the lines twice can take, from each of the two
+ * sends that can leave them unconfirmed.
+ */
+const HELD_WRITTEN_PASSES = 4;
+
+/**
+ * What one whole pass of a {@link SessionFileBody}'s lines held, taken as that pass yields its last line: its
+ * {@link SessionBodyDigest}, the ids of its oversized lines, and its stamp with that pass's layout. A publish is
+ * recorded from the pass whose bytes the store holds, never from a later pass: each pass reads the live entries
+ * again, and one patched since holds bytes no store was given.
+ */
+interface SessionBodyPass {
+	readonly digest: SessionBodyDigest;
+	readonly oversizedLines: ReadonlySet<string>;
+	readonly stamp: SessionBodyStamp;
+}
+
+/** The {@link SessionBodyPass} of the pass of `body` that just yielded its last line, whose lines hash to `sha256`. */
+function endedPass(body: SessionFileBody, sha256: string): SessionBodyPass {
+	const { layout } = body.stamp;
+	return {
+		digest: { bytes: body.bytes, fingerprint: snapshotFingerprint(sha256, sha256) },
+		// Each pass makes a new set; a later pass changes none of this one.
+		oversizedLines: body.oversizedLines,
+		// Each pass clears and refills the layout's maps: this pass keeps copies.
+		stamp: {
+			...body.stamp,
+			layout: {
+				lines: new Map(layout.lines),
+				maskEpochs: new Map(layout.maskEpochs),
+				resumes: new Map(layout.resumes),
+				complete: layout.complete,
+				maskPass: layout.maskPass && { ...layout.maskPass },
+			},
+		},
+	};
+}
+
+/** One whole pass of `body`'s lines, hashed while holding one line at a time, and what it held. */
+function sessionBodyPass(body: SessionFileBody): SessionBodyPass {
+	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+	for (const line of body.lines) hasher.update(line);
+	return endedPass(body, hasher.digest("hex"));
+}
+
+/** The pass among `passes` whose bytes the stored read `stored` holds, compared by byte length and fingerprint. */
+function passStoredAs(passes: readonly SessionBodyPass[], stored: StoredTranscriptState): SessionBodyPass | undefined {
+	if (stored.kind !== "present") return undefined;
+	return passes.find(({ digest }) => digest.bytes === stored.size && digest.fingerprint === stored.fingerprint);
+}
+
+/**
+ * `body`'s lines for one write, and `passes`: the {@link SessionBodyPass} of each pass of them the write read to its
+ * end, in order. A pass the write stops early records nothing. A store takes the bytes of one of them: of its only
+ * pass on every path that reads the lines once (joined text, the spool, a compressed snapshot, a file's staging).
+ * When the spool fails, the store measures a first pass and streams a second, and it takes the second only when its
+ * bytes are the first's; when they differ, the write lands only if the store already holds the first's.
+ */
+function bodyPasses(body: SessionFileBody): { lines: Iterable<string>; passes: SessionBodyPass[] } {
+	const passes: SessionBodyPass[] = [];
+	const lines: Iterable<string> = {
+		*[Symbol.iterator]() {
+			const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+			for (const line of body.lines) {
+				hasher.update(line);
+				yield line;
+			}
+			passes.push(endedPass(body, hasher.digest("hex")));
+		},
+	};
+	return { lines, passes };
+}
+
+/**
+ * The {@link snapshotFingerprint} of the first `size` bytes of `body` when they end one of its lines, else
+ * `undefined`: what a stored read of exactly those bytes, with the title the body's slot holds, fingerprints as. It
+ * reads no further than those bytes; nothing is recorded from it.
+ */
+function sessionBodyPrefixFingerprint(body: SessionFileBody, size: number): string | undefined {
+	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+	let hashed = 0;
+	for (const line of body.lines) {
+		hashed += Buffer.byteLength(line, "utf8");
+		if (hashed <= size) hasher.update(line);
+		if (hashed >= size) break;
+	}
+	if (hashed !== size) return undefined;
+	const sha256 = hasher.digest("hex");
+	return snapshotFingerprint(sha256, sha256);
+}
+
+/**
  * Whether a stored read ({@link storedTranscriptChunks}) holds exactly the body `expected` describes, compared by
  * stored byte length and {@link snapshotFingerprint} while holding one stored chunk at a time.
  */
@@ -2401,6 +2523,11 @@ export class SessionManager {
 		"encoded-state-literal": 0,
 		"state-decode-failed": 0,
 	};
+	/**
+	 * How often a held transcript that nothing wakes says it is still held (see `#armHeldEscalation`). A send runs
+	 * only when another write lands on the store, so without this a quiet hold would report nothing at all.
+	 */
+	static heldTranscriptEscalateMs = 300_000;
 	/** Lines conservatively left at an older epoch when a publish no longer describes the live entry generation. */
 	static storeMaskEpochRetainedLines = 0;
 	/** Loaded records a full rewrite kept because its own masking pass proved them unchanged, counted per walk. */
@@ -2633,8 +2760,42 @@ export class SessionManager {
 	 * (see {@link #hold}).
 	 */
 	#heldBasis: StoredTranscriptState | undefined;
+	/** Names the current hold in its lines: one process can hold one path twice, so the path does not name it. */
+	#heldId: string | undefined;
+	/**
+	 * What a send decided, when it found the stored bytes neither this manager's own nor provably another
+	 * writer's: the stored state it read and the body it compared it with. While all of it holds, a later send
+	 * has nothing new to decide (see {@link #unclaimedStill}).
+	 */
+	#heldUnclaimed:
+		| {
+				size: number | null;
+				fingerprint: string | null;
+				left: StoredTranscriptState["kind"];
+				file: string | undefined;
+				fence: number | null;
+				generation: number;
+				entryCount: number;
+				revision: number;
+				prefix: string;
+		  }
+		| undefined;
 	/** The send the store queue started for this session, while it runs (see {@link #sendOnce}). */
-	#storeSend: Promise<void> | undefined;
+	#storeSend: Promise<boolean> | undefined;
+	/**
+	 * Passes of the body a held send handed to the store and could not confirm: its read-back failed, or found
+	 * none of them. The store may hold any of them, and these are this manager's only evidence that it does; a
+	 * later send that cannot recognise the body it stored itself reads it as another writer's and drops the hold
+	 * over bytes it wrote. They outlive the send that wrote them and end with the hold ({@link #unhold}), at most
+	 * {@link HELD_WRITTEN_PASSES} of them, the most recent first.
+	 */
+	#heldWrittenPasses: SessionBodyPass[] = [];
+	/** When the current hold began, for the age its lines carry; unset while nothing is held. */
+	#heldSince: number | undefined;
+	/** How many sends have read the store for the current hold, as its lines report it. */
+	#heldChecks = 0;
+	/** The timer that says a hold is still open while no write lands to drive a send; ends with the hold. */
+	#heldEscalation: NodeJS.Timeout | undefined;
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
@@ -9314,9 +9475,11 @@ export class SessionManager {
 	 * ({@link SessionExclusiveStopError}) while it does not. While a
 	 * {@link dropSession} deletes the current file, this waits for the delete
 	 * to settle first. A close that rejects while the store refuses this
-	 * session's writes keeps the transcript (see {@link #hold}); a close that
-	 * lands sends the sessions the same store refused and waits for those
-	 * sends (see {@link #sendRefusedSessions}).
+	 * session's writes keeps the transcript (see {@link #hold}); a sealed
+	 * session's close refused with PostgreSQL's SQLSTATE 25P03 sends it once
+	 * more at once, and resolves when that send lands. A close that lands
+	 * sends the sessions the same store refused and waits for those sends
+	 * (see {@link #sendRefusedSessions}).
 	 */
 	async close(): Promise<void> {
 		this.#dropStartedSessionFile();
@@ -9343,9 +9506,18 @@ export class SessionManager {
 				!this.#entriesReleased &&
 				!this.#exclusiveStop &&
 				this.#shouldHaveSessionFile()
-			)
+			) {
 				await this.#hold();
-			throw error;
+				// SQLSTATE 25P03 is this process's own stall in an open transaction, not a store that refuses
+				// writes: a sealed session (a dispose's close, which an exit can follow at once) sends its held
+				// transcript once more now rather than only after another write lands on the store. The close
+				// counts as landed only when that send landed with every entry the session holds.
+				if (this.#released && isIdleTransactionTimeout(error)) {
+					const sent = await this.#sendOnce();
+					failed = !sent || this.#heldBasis !== undefined || this.#diskFailure !== undefined;
+				}
+			}
+			if (failed) throw error;
 		} finally {
 			// The close's writes read older entries from the store; nothing reads them after close, also when the
 			// close fails early (a marker unlink that throws). A failed close whose transcript stays (held for a
@@ -9467,11 +9639,14 @@ export class SessionManager {
 		}
 	}
 
-	/** One send of this session, started after the caller returns; a send already running is joined. */
-	#sendOnce(): Promise<void> {
+	/**
+	 * One send of this session, started after the caller returns; a send already running is joined. Resolves true
+	 * when a held transcript's send landed with every entry this manager holds now.
+	 */
+	#sendOnce(): Promise<boolean> {
 		if (this.#storeSend) return this.#storeSend;
 		const send = Promise.resolve()
-			.then(() => (this.#heldBasis ? this.#sendHeld() : this.#resendRefusedEntries()))
+			.then(() => (this.#heldBasis ? this.#sendHeld() : this.#resendRefusedEntries().then(() => false)))
 			.finally(() => {
 				this.#storeSend = undefined;
 			});
@@ -9516,8 +9691,78 @@ export class SessionManager {
 	 * unless it was sealed with `keepEntries` (see {@link seal}).
 	 */
 	async #hold(): Promise<void> {
-		this.#heldBasis = (await this.#readStoredTranscript()).state;
+		const basis = (await this.#readStoredTranscript()).state;
+		this.#beginHold(basis);
+	}
+
+	/**
+	 * Hold `basis`, and say so when this is a hold beginning rather than one continuing: a monitor closes what it
+	 * saw open, and a hold assigned without a line of its own would end without ever having started. The id it
+	 * takes names this hold, since a session id and a path name the file, not the hold over it, and one process
+	 * can hold the same file twice.
+	 */
+	#beginHold(basis: StoredTranscriptState): void {
+		// A journal that has been released is empty and its manager has left the resend queue: a hold over it
+		// would be held for nothing, checked by nothing, and would keep saying so on its timer. The answer of a
+		// write that arrives after that release is simply late.
+		if (this.#entriesReleased) return;
+		// Read after the store read that precedes this call, never before it: two closes that both found no hold
+		// would otherwise both open one, and an unpaired open is what this record and its id exist to prevent.
+		const opening = this.#heldSince === undefined;
+		this.#heldBasis = basis;
+		// A hold that begins, or begins again over other bytes, decides everything for itself: what an earlier
+		// send read as neither claimable nor another writer's was read against the basis it had then.
+		this.#heldUnclaimed = undefined;
+		// Every path that ends a hold leaves the resend queue, so every path that begins one joins it here rather
+		// than at the single caller that remembered to. A hold no landed write can drive is a hold nothing ever
+		// resolves: it would keep its timer, and its opening record would never be answered. Joining again for a
+		// hold that was already held changes nothing.
 		this.#joinStoreQueue();
+		if (!opening) return;
+		this.#heldSince = Date.now();
+		this.#heldId = crypto.randomUUID();
+		this.#heldChecks = 0;
+		this.#armHeldEscalation();
+		logger.warn("Holding a session transcript a refused close could not save", this.#heldStatus("held-open"));
+	}
+
+	/**
+	 * What a held transcript's state is, for an operator reading the log and for a monitor counting: the stable
+	 * `reason`, how long the hold has lasted, how many sends have looked at the store for it, and what a person
+	 * can do about it now, which differs by how the hold stands.
+	 */
+	#heldStatus(reason: string): Record<string, unknown> {
+		return {
+			sessionFile: this.#sessionFile,
+			sessionId: this.#sessionId,
+			holdId: this.#heldId,
+			reason,
+			heldMs: this.#heldSince === undefined ? 0 : Date.now() - this.#heldSince,
+			checks: this.#heldChecks,
+			// A drop ends the hold; whether the entries go with it is read, not assumed. They go only where the
+			// hold's end releases them, which is a sealed session whose owner did not ask to keep them. A session
+			// that was never sealed, or one sealed with `keepEntries`, still holds them after the drop, and one
+			// whose entries are already released has nothing either way.
+			action:
+				reason === "dropped" && !this.#entriesReleased && (!this.#released || this.#keepsEntries)
+					? HELD_ACTIONS["dropped-kept"]!
+					: (HELD_ACTIONS[reason] ?? HELD_ACTIONS.open!),
+		};
+	}
+
+	/**
+	 * Say again, while nothing lands on the store, that a transcript is still held: the sends that would report it
+	 * run only on another write's success, so a hold nothing wakes is the one no log line would otherwise name.
+	 * The timer never keeps the process alive, and ends with the hold.
+	 */
+	#armHeldEscalation(): void {
+		if (this.#heldEscalation !== undefined) return;
+		const timer = setInterval(() => {
+			if (this.#heldBasis === undefined) return;
+			logger.warn("A held session transcript has not reached the store", this.#heldStatus("held-unsent"));
+		}, SessionManager.heldTranscriptEscalateMs);
+		timer.unref?.();
+		this.#heldEscalation = timer;
 	}
 
 	/**
@@ -9532,11 +9777,24 @@ export class SessionManager {
 
 	/**
 	 * End the hold; a sealed session has nothing left to write, so it drops its
-	 * transcript too, unless its owner sealed it with `keepEntries`.
+	 * transcript too, unless its owner sealed it with `keepEntries`. A hold
+	 * that existed ends with one line saying how it ended, at the level the
+	 * line that opened it used: a deployment that keeps warnings and drops
+	 * anything below them would otherwise see every hold open and none close.
 	 */
-	#unhold(): void {
+	#unhold(outcome: "published" | "dropped" | "released" = "released"): void {
 		const held = this.#heldBasis !== undefined;
+		if (held) logger.warn("Held session transcript resolved", { ...this.#heldStatus(outcome), outcome });
 		this.#heldBasis = undefined;
+		this.#heldWrittenPasses = [];
+		this.#heldUnclaimed = undefined;
+		if (this.#heldEscalation !== undefined) {
+			clearInterval(this.#heldEscalation);
+			this.#heldEscalation = undefined;
+		}
+		this.#heldSince = undefined;
+		this.#heldId = undefined;
+		this.#heldChecks = 0;
 		this.#leaveStoreQueue();
 		if (held) this.#releaseSessionClaim();
 		if (held) this.#releaseHeldPaths();
@@ -9564,10 +9822,54 @@ export class SessionManager {
 	}
 
 	/**
+	 * One read step of a held send ({@link #sendHeld}): what the store holds at this session's path now. With
+	 * `reindex`, this manager's own writes of the path settle first and the store's index entry for it is read
+	 * again (a deferring store checks a publish's fence against that entry, which a failed write of ours left at
+	 * the size before it). Every read of the store a held send makes is one of these, and a failure of any read in
+	 * it is `unread`: it shows no change of another writer's, so the hold stays for the next send. Never rejects.
+	 */
+	async #readStoredForSend(
+		reindex: boolean,
+		parseHeader = false,
+	): Promise<{ state: StoredTranscriptState; first?: FileEntry }> {
+		const sessionFile = this.#sessionFile;
+		if (!sessionFile) return { state: { kind: "absent" } };
+		if (reindex) {
+			// A failed write of ours rejects this wait; the read below says what it left.
+			await this.#storage.confirmWrites?.(sessionFile).catch(() => undefined);
+			try {
+				await this.#storage.refresh?.({ paths: [sessionFile] });
+			} catch {
+				return { state: { kind: "unread" } };
+			}
+		}
+		return this.#readStoredTranscript(parseHeader);
+	}
+
+	/**
+	 * What this file means by "the same body", in one place: the entry array's generation and length, the
+	 * revision of the entries' own bodies, and the line prefix (title slot and header) every write carries. A
+	 * send's record compares a pass against it ({@link #heldSent}), and a send that decided nothing could change
+	 * its answer remembers it ({@link #heldUnclaimed}); two definitions of it in one file is how a decision came
+	 * to be remembered against less than it read.
+	 */
+	#bodyIdentity(): { generation: number; entryCount: number; revision: number; prefix: string } {
+		return {
+			generation: this.#entriesGeneration,
+			entryCount: this.#entries.length,
+			revision: this.#bodyRevision,
+			prefix: this.#titleSlotLine() + this.#lineFor(this.#header),
+		};
+	}
+
+	/**
 	 * Whether the store still holds the transcript this session's close left:
 	 * absent then and now, or the same content as then. When the close could
 	 * not read it, the byte length this session last stored and its header,
-	 * the stored transcript's `first` entry.
+	 * the stored transcript's `first` entry; the caller of a publish checks
+	 * those bytes against the body itself as well ({@link #sendHeld}), since
+	 * another writer's body of that length under this session's id answers
+	 * both of these.
 	 */
 	#storedAsLeft(left: StoredTranscriptState, now: StoredTranscriptState, first: FileEntry | undefined): boolean {
 		if (left.kind === "absent") return now.kind === "absent";
@@ -9579,84 +9881,260 @@ export class SessionManager {
 	}
 
 	/**
-	 * One send of the held transcript, only over the stored transcript the
-	 * close left (see {@link #storedAsLeft}). The store holding exactly this
-	 * transcript already counts as sent. Any other stored state is another
-	 * writer's and is never replaced: the hold ends with a warning. A stored
-	 * file that cannot be read keeps the hold without a write. Never rejects:
-	 * a refusal is latched and keeps the hold.
+	 * Whether `now` and this manager are, in every input that decision read, what the last send already read as
+	 * neither this manager's own nor another writer's (see {@link #heldUnclaimed}): the stored bytes, the body
+	 * ({@link #bodyIdentity}), the path, the fence this manager would publish at, and what its close left. A key
+	 * narrower than the decision is a decision remembered for a state it was never taken in — a parent move
+	 * leaves the stored bytes and the body alone while moving both the path and the fence, and the answer there
+	 * is to publish, not to keep.
 	 */
-	async #sendHeld(): Promise<void> {
+	#unclaimedStill(now: StoredTranscriptState, left: StoredTranscriptState): boolean {
+		const seen = this.#heldUnclaimed;
+		if (!seen) return false;
+		const identity = this.#bodyIdentity();
+		return (
+			seen.size === (now.kind === "present" ? now.size : null) &&
+			seen.fingerprint === (now.kind === "present" ? now.fingerprint : null) &&
+			seen.left === left.kind &&
+			seen.file === this.#sessionFile &&
+			seen.fence === this.#expectedDiskSize &&
+			seen.generation === identity.generation &&
+			seen.entryCount === identity.entryCount &&
+			seen.revision === identity.revision &&
+			seen.prefix === identity.prefix
+		);
+	}
+
+	/**
+	 * One send of the held transcript, only over the stored transcript the
+	 * close left (see {@link #storedAsLeft}), or over stored bytes that are
+	 * this body's first lines: this manager's own writes, past its last
+	 * confirmed size when an append landed but its COMMIT answer was lost.
+	 * Where the close could not read the store, those first lines are what
+	 * tells its own bytes from another writer's of the same length. The
+	 * store holding exactly this transcript, or a pass of it this manager
+	 * wrote and could not confirm ({@link #heldWrittenPasses}), already
+	 * counts as sent. Any other stored state is another writer's and is
+	 * never replaced: the hold ends with a warning. Every read of the store
+	 * is one step ({@link #readStoredForSend}): one that fails keeps the
+	 * hold without a write. What is recorded as landed is the pass of the
+	 * body whose bytes the store holds (see {@link SessionBodyPass}); a
+	 * write whose passes the store could not be read for is kept instead,
+	 * for a later send to recognise. A failure to produce the body (its
+	 * older entries' file) or of the write itself is no read of the store:
+	 * an outage is latched and keeps the hold, a write the store refused
+	 * because the body changed between its two reads of it replaced nothing
+	 * and keeps the hold, and any other failure (a permission refusal, a
+	 * statement timeout inside the write) ends it, so a body that cannot be
+	 * produced or written is not tried again on every landed write. Never
+	 * rejects. Resolves true when the send landed with every entry this
+	 * manager holds.
+	 */
+	async #sendHeld(): Promise<boolean> {
 		const sessionFile = this.#sessionFile;
 		const left = this.#heldBasis;
 		if (!sessionFile || !left || this.#entriesReleased) {
 			this.#unhold();
-			return;
+			return false;
 		}
+		this.#heldChecks++;
 		try {
 			// When the close could not read the store, the stored header says whose transcript it holds now.
-			const now = await this.#readStoredTranscript(left.kind === "unread");
-			if (now.state.kind === "unread") return;
-			// One body throughout: its byte count is known once a pass has read
-			// every line (its digest, or the write).
+			const now = await this.#readStoredForSend(false, left.kind === "unread");
+			if (now.state.kind === "unread") return false;
+			// A send that found the stored bytes neither its own nor another writer's answers the same way until
+			// the stored bytes, this body or its header change. Reading them is the whole of this send until one
+			// does: no body to serialize, no hash of it, no second read, and no line repeating what the first
+			// said. Every landed write of every session on this store starts one of these.
+			if (this.#unclaimedStill(now.state, left)) return false;
 			const writeToken = this.#beginWholeWrite();
 			let published = false;
 			try {
 				const body = this.#serializeBody(writeToken);
-				let digest: SessionBodyDigest | undefined;
-				const storedIsBody = (stored: StoredTranscriptState): boolean => {
-					if (stored.kind !== "present") return false;
-					digest ??= sessionBodyDigest(body);
-					return stored.size === digest.bytes && stored.fingerprint === digest.fingerprint;
+				// One whole pass of the body, taken once: a stored state with its bytes holds that pass.
+				let whole: SessionBodyPass | undefined;
+				const storedPass = (stored: StoredTranscriptState): SessionBodyPass | undefined => {
+					if (stored.kind !== "present") return undefined;
+					whole ??= sessionBodyPass(body);
+					return passStoredAs([whole], stored);
 				};
-				if (storedIsBody(now.state)) {
-					this.#heldSent(body, writeToken);
+				const landed = (pass: SessionBodyPass): boolean => {
 					published = true;
-					return;
-				}
-				if (!this.#storedAsLeft(left, now.state, now.first))
-					return this.#dropHeld(sessionFile, "another writer changed the file");
-				const options = {
-					expectedSize: now.state.kind === "present" ? now.state.size : null,
-					spendCost: body.spendCost,
+					return this.#heldSent(pass, writeToken);
 				};
-				try {
-					await (this.#storage.writeLinesAtomic
-						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-						: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
-					await this.#storage.drain(sessionFile);
-				} catch (error) {
-					if (!(error instanceof SessionWriteConflictError)) throw error;
-					if (storedIsBody((await this.#readStoredTranscript()).state)) {
-						this.#heldSent(body, writeToken);
-						published = true;
-						return;
+				// A pass a send wrote and could not confirm is this manager's own, however long ago it wrote it.
+				const knownPass = (stored: StoredTranscriptState): SessionBodyPass | undefined =>
+					storedPass(stored) ?? passStoredAs(this.#heldWrittenPasses, stored);
+				// A pass this manager wrote is its own bytes: either it is this transcript now, and the hold ends, or
+				// it is older bytes of it that landed, and the rest of the transcript publishes over them here.
+				const asStored = knownPass(now.state);
+				if (asStored && landed(asStored)) return true;
+				// Stored bytes past this manager's last confirmed size that are the body's first lines, ending a line,
+				// are its own landed writes (an append whose COMMIT answer was lost): a publish over them at their size
+				// loses nothing of another writer's. A shorter stored prefix is another writer's cut, and is kept.
+				const storedIsOwnPrefix = (stored: StoredTranscriptState): boolean =>
+					stored.kind === "present" && stored.fingerprint === sessionBodyPrefixFingerprint(body, stored.size);
+				const ownPrefixSize = (stored: StoredTranscriptState): number | undefined =>
+					stored.kind === "present" && stored.size > (this.#expectedDiskSize ?? 0) && storedIsOwnPrefix(stored)
+						? stored.size
+						: undefined;
+				// The hold's snapshot detects changes after close, but can already include
+				// a same-lease writer's append. Fence the publish at our last confirmed size. Any other stored state is
+				// read again, reindexed: a publish over our own prefix follows that read with no wait between, as a
+				// publish over the snapshot follows the read of `now`. A close that could not read the store leaves
+				// {@link #storedAsLeft} only the byte length and the header to compare, and another writer's body of
+				// exactly that length under this session's id passes both: publish over it only when its bytes are
+				// this body's own first lines.
+				const asLeft =
+					asStored !== undefined ||
+					(this.#storedAsLeft(left, now.state, now.first) &&
+						(left.kind !== "unread" || now.state.kind !== "present" || storedIsOwnPrefix(now.state)));
+				let stored = asLeft ? now.state : (await this.#readStoredForSend(true)).state;
+				let expectedSize = asLeft ? this.#expectedDiskSize : undefined;
+				for (let publishes = 0; ; publishes++) {
+					if (expectedSize === undefined) {
+						// Unreadable now: the hold stays, as when the send began.
+						if (stored.kind === "unread") return false;
+						const pass = knownPass(stored);
+						if (pass) {
+							if (landed(pass)) return true;
+							// Its own older bytes: what this manager now records as stored is the publish's fence.
+							expectedSize = this.#expectedDiskSize;
+						} else {
+							expectedSize = ownPrefixSize(stored);
+							if (expectedSize === undefined) {
+								// Stored bytes this send cannot reproduce from its body. Where the close read the
+								// store, they are another writer's: the hold ends. Where it could not, this manager
+								// never saw what it left, so they may be its own under a header, title slot or entry
+								// revision changed since, with no other writer anywhere; the two cannot be told apart
+								// here. Of the outcomes this send can take, only a drop is irreversible, and only a
+								// drop needs no second writer to lose a transcript, so the ambiguous state keeps the
+								// hold and says so.
+								if (left.kind === "unread") {
+									// Nothing this manager holds can change this answer by itself: the stored bytes
+									// stay as they are, the body only moves further from them, and the fence is
+									// fixed. Remember what could change it, so the sends that every later landed
+									// write starts cost one read and say nothing more until something does.
+									this.#heldUnclaimed = {
+										...this.#bodyIdentity(),
+										size: stored.kind === "present" ? stored.size : null,
+										fingerprint: stored.kind === "present" ? stored.fingerprint : null,
+										left: left.kind,
+										file: this.#sessionFile,
+										fence: this.#expectedDiskSize,
+									};
+									logger.warn("Kept a held session transcript over stored bytes it cannot claim", {
+										...this.#heldStatus("stored-bytes-unclaimed"),
+										storedSize: stored.kind === "present" ? stored.size : null,
+										expectedSize: this.#expectedDiskSize,
+									});
+									return false;
+								}
+								this.#dropHeld(sessionFile, "another writer changed the file");
+								return false;
+							}
+						}
 					}
-					return this.#dropHeld(sessionFile, "another writer changed the file");
+					// Two publishes in one send, whichever read found their fence: a send that keeps meeting a
+					// conflict leaves the rest for a later landed write rather than holding the store queue behind
+					// it. Counted at the publish itself, so no path into it passes the count.
+					if (publishes >= 2) return false;
+					const options = { expectedSize, spendCost: body.spendCost };
+					const written = bodyPasses(body);
+					try {
+						await (this.#storage.writeLinesAtomic
+							? this.#storage.writeLinesAtomic(sessionFile, written.lines, options)
+							: this.#storage.writeTextAtomic(sessionFile, Array.from(written.lines).join(""), options));
+						await this.#storage.drain(sessionFile);
+					} catch (error) {
+						// The store read the body twice and the entries changed between its reads, so it replaced
+						// nothing: the hold stays, and the next send publishes the body as it stands then.
+						if (error instanceof SessionBodyLinesChangedError) return false;
+						if (!(error instanceof SessionWriteConflictError)) {
+							// The write threw after the store may have taken its bytes (a lost COMMIT answer, a
+							// connection closed): keep its passes for the send that follows, as a write whose
+							// read-back found none of them does. A conflict and a lines-changed refusal both prove
+							// nothing landed, so they keep nothing.
+							this.#rememberWrittenPasses(written.passes);
+							throw error;
+						}
+						stored = (await this.#readStoredForSend(true)).state;
+						expectedSize = undefined;
+						continue;
+					}
+					// What the store took: the bytes of the write's only pass, or of its passes that agree. Passes that
+					// differ (entries changed between a store's two reads) are told apart by one read after the write.
+					// A store that read no whole pass took none; a read that fails or finds none of them records
+					// nothing, and the hold stays for the next send to read.
+					const [first, ...more] = written.passes;
+					if (!first) return false;
+					const { bytes, fingerprint } = first.digest;
+					const agree = more.every(({ digest }) => digest.bytes === bytes && digest.fingerprint === fingerprint);
+					const pass = agree ? first : passStoredAs(written.passes, (await this.#readStoredForSend(false)).state);
+					if (pass) return landed(pass);
+					// The store took one of these and this send could not learn which. Keep them: without them the next
+					// send reads the body this one stored as another writer's, and drops the hold over its own bytes.
+					this.#rememberWrittenPasses(written.passes);
+					return false;
 				}
-				this.#heldSent(body, writeToken);
-				published = true;
-				return;
 			} finally {
 				this.#settleWholeWrite(writeToken, published);
 			}
 		} catch (error) {
 			this.#noteDiskFailure(error);
 			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
+			return false;
 		}
 	}
 
-	#heldSent(body: SessionFileBody, writeToken: WholeWriteToken): void {
-		this.#clearDiskError();
-		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
-		this.#materializeOwnFreshBreadcrumb();
-		this.#unhold();
-		SessionManager.#journalSettled(this.#sessionFile);
+	/**
+	 * Keep `passes` as bytes this manager handed the store and could not confirm (see {@link #heldWrittenPasses}),
+	 * most recent first, without a duplicate of one already kept.
+	 */
+	#rememberWrittenPasses(passes: readonly SessionBodyPass[]): void {
+		const known = new Set(this.#heldWrittenPasses.map(({ digest }) => `${digest.bytes}:${digest.fingerprint}`));
+		this.#heldWrittenPasses = [
+			...passes.filter(({ digest }) => !known.has(`${digest.bytes}:${digest.fingerprint}`)),
+			...this.#heldWrittenPasses,
+		].slice(0, HELD_WRITTEN_PASSES);
 	}
 
-	#dropHeld(sessionFile: string, reason: string): void {
-		logger.warn("Dropped a held session transcript", { sessionFile, reason });
-		this.#unhold();
+	/**
+	 * Record a held send whose `pass` the store holds. When that pass is this transcript now (every entry, at the
+	 * current revision of their bodies, under the current title and header), end the hold and return true. Otherwise
+	 * (a patch or a header change since the body was serialized) the hold stays, over the pass that landed, so the
+	 * next send publishes the rest over it; false.
+	 */
+	#heldSent(pass: SessionBodyPass, writeToken: WholeWriteToken): boolean {
+		const { stamp, digest, oversizedLines } = pass;
+		const identity = this.#bodyIdentity();
+		const current =
+			stamp.generation === identity.generation &&
+			stamp.entryCount === identity.entryCount &&
+			stamp.revision === identity.revision &&
+			stamp.prefix === identity.prefix;
+		if (!current) {
+			this.#recordPublish(stamp, digest.bytes, oversizedLines, true, writeToken);
+			// The hold may have ended while this write was in flight: a hold that begins here is a hold, and says so.
+			this.#beginHold({ kind: "present", size: digest.bytes, fingerprint: digest.fingerprint });
+			return false;
+		}
+		this.#clearDiskError();
+		this.#recordPublish(stamp, digest.bytes, oversizedLines, true, writeToken);
+		this.#materializeOwnFreshBreadcrumb();
+		this.#unhold("published");
+		SessionManager.#journalSettled(this.#sessionFile);
+		return true;
+	}
+
+	/**
+	 * End the hold because the stored transcript is not this session's to replace, or because its body or its
+	 * write failed in a way no later send repairs. `detail` says which, in its own field: the `reason` a monitor
+	 * reads stays the outcome.
+	 */
+	#dropHeld(sessionFile: string, detail: string): void {
+		logger.warn("Dropped a held session transcript", { ...this.#heldStatus("dropped"), sessionFile, detail });
+		this.#unhold("dropped");
 		SessionManager.#journalSettled(sessionFile);
 	}
 

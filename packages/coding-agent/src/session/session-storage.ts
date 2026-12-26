@@ -437,6 +437,27 @@ function pgSqlStateRefusal(error: Error): boolean {
 	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
 }
 
+/**
+ * Whether `error`, or an error it wraps as {@link refusalOf} reads them (an `AggregateError`'s errors, a `cause`),
+ * is PostgreSQL's SQLSTATE 25P03: the server ended a transaction this process left idle past
+ * `idle_in_transaction_session_timeout`. Nothing of that transaction committed, and the stall was this process's
+ * own, not the store refusing writes, so the write can be sent again at once.
+ */
+export function isIdleTransactionTimeout(error: unknown): boolean {
+	return idleTimeoutIn(error, 0);
+}
+
+/** Whether `error` is SQLSTATE 25P03, `depth` wrappers in; deeper than four is not. */
+function idleTimeoutIn(error: unknown, depth: number): boolean {
+	if (!(error instanceof Error) || depth > 4) return false;
+	if (error instanceof AggregateError) {
+		const errors: unknown[] = error.errors;
+		return errors.some(inner => idleTimeoutIn(inner, depth + 1));
+	}
+	if ("errno" in error && error.errno === "25P03") return true;
+	return idleTimeoutIn(error.cause, depth + 1);
+}
+
 /** The process that holds a session's claim, as a waiting claimant is told. */
 export interface SessionClaimHolder {
 	host: string;
