@@ -16,6 +16,7 @@
  * key under any other spelling of the directory stays where it is. A listing
  * ({@link listTranscriptTree}) walks the directory, as it always has.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
@@ -25,6 +26,7 @@ import {
 	artifactsTreeKeys,
 	artifactsTreeScope,
 	artifactsTreeStems,
+	FileSessionStorage,
 	LINE_STREAM_CHUNK,
 	retryRacedRead,
 	type SessionStorage,
@@ -58,6 +60,18 @@ export function listTranscriptTree(storage: SessionStorage, dir: string, pattern
 export interface TranscriptPlacement {
 	from: string;
 	to: string;
+	fileIdentity?: fs.Stats;
+}
+
+/** File identity survives a same-filesystem rename and ordinary appends. */
+export function sameTranscriptFile(left: fs.Stats | undefined, right: fs.Stats | undefined): boolean {
+	return (
+		left?.isFile() === true &&
+		right?.isFile() === true &&
+		left.dev === right.dev &&
+		left.ino === right.ino &&
+		left.birthtimeMs === right.birthtimeMs
+	);
 }
 
 /**
@@ -201,28 +215,42 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
  * earlier placement of this move (two spellings' children of one name): that
  * move fails with `EEXIST` naming it, so the session's tree never ends up
  * split or holding another session's child. Under file storage the directory
- * move already placed what it could, and a transcript whose destination is
- * taken stays where it is.
+ * move already placed what it could. The recovery sweep takes remaining
+ * transcripts with free, authorized destinations, using `allowPlacement`
+ * to check ownership against the directory move and earlier recovered files.
  */
 export async function moveTranscriptTree(
 	storage: SessionStorage,
 	fromDir: string,
 	toDir: string,
 	pattern = "*.jsonl",
+	allowPlacement?: (placement: TranscriptPlacement, recovered: readonly TranscriptPlacement[]) => Promise<boolean>,
 ): Promise<TranscriptPlacement[]> {
 	const moved: TranscriptPlacement[] = [];
+	const fileStorage = storage instanceof FileSessionStorage;
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	try {
 		for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-			if (!storage.renameNoReplace && (await storage.exists(to))) continue;
+			if (!fileStorage && !storage.renameNoReplace && (await storage.exists(to))) continue;
+			if (allowPlacement && !(await allowPlacement({ from, to }, moved))) continue;
 			storage.ensureDirSync(path.dirname(to));
+			// Parent creation follows the first guard. Resample the journals and the
+			// alternate archive name before testing the exact destination entry.
+			if (allowPlacement && !(await allowPlacement({ from, to }, moved))) continue;
+			let fileIdentity: fs.Stats | undefined;
 			try {
+				if (fileStorage) {
+					fileIdentity = fs.lstatSync(from, { throwIfNoEntry: false });
+					// Inspect the directory entry itself, after the async ownership check.
+					// A dangling symlink is occupied too. The ordinary rename is not atomic with this check.
+					if (!fileIdentity || fs.lstatSync(to, { throwIfNoEntry: false })) continue;
+				}
 				await (storage.renameNoReplace ? storage.renameNoReplace(from, to) : storage.rename(from, to));
 			} catch (err) {
 				if (isEnoent(err)) continue;
 				throw err;
 			}
-			moved.push({ from, to });
+			moved.push(fileIdentity ? { from, to, fileIdentity } : { from, to });
 		}
 	} catch (err) {
 		try {

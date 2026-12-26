@@ -60,7 +60,9 @@ import {
 	sessionStoreMaskFor,
 	settingsStoreMask,
 } from "../secrets/session-store-mask";
+import { artifactIdFromName } from "./artifact-filenames";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
+import { RESERVED_AGENT_IDS } from "./artifacts-dir-entries";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
 	coldEntryForPersistence,
@@ -151,7 +153,7 @@ import {
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type { SessionStorageChunk } from "./indexed-session-storage";
-import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
+import { ARCHIVED_SESSION_SUFFIX, isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
 	findRecentSessionContinuation,
@@ -271,6 +273,7 @@ import {
 	copyTranscriptTree,
 	moveTranscriptTree,
 	restoreTranscripts,
+	sameTranscriptFile,
 	type TranscriptPlacement,
 } from "./session-transcript-tree";
 import {
@@ -498,9 +501,150 @@ export async function copySessionArtifacts(
 	}
 }
 
-/** The numeric id an artifact file name (`<id>.<tool>.log`) carries, if any. */
-function artifactIdOf(name: string): string | undefined {
-	return /^(\d+)\./.exec(name)?.[1];
+/** Identity of each journal placed individually by the filesystem merge. */
+type ArtifactRelocation = Map<string, fs.Stats>;
+
+async function lstatMergeEntry(file: string): Promise<fs.Stats | undefined> {
+	try {
+		return await fs.promises.lstat(file);
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+}
+
+/** Find the first journal the file collector would see, without following symlinks. */
+async function findExistingJournal(
+	dir: string,
+	names: readonly string[],
+): Promise<{ name: string; stat: fs.Stats } | undefined> {
+	for (const name of names) {
+		const stat = await lstatMergeEntry(path.join(dir, name));
+		if (stat?.isFile()) return { name, stat };
+	}
+	return undefined;
+}
+
+/** Read only the first record, including from a compressed journal. */
+async function readMoveJournalId(file: string): Promise<string | undefined> {
+	let id: string | undefined;
+	try {
+		const stream = Bun.file(file).stream();
+		const chunks = isArchivedSessionPath(file) ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
+		await visitEntriesFromFileStream(
+			file,
+			entry => {
+				if (isValidSessionHeader(entry)) id = entry.id;
+				return false;
+			},
+			{ chunks, throwIfMissing: true, maxRecords: 1, maxBytes: 1024 * 1024 },
+		);
+	} catch {
+		// An unreadable journal cannot establish that the destination holds the source session.
+		return undefined;
+	}
+	return id;
+}
+
+async function ownsMoveJournal(
+	source: string | undefined,
+	destination: string,
+	observed: fs.Stats,
+	placed: fs.Stats | undefined,
+): Promise<boolean> {
+	if (sameTranscriptFile(placed, observed)) return true;
+	if (source === undefined) return false;
+	const [sourceId, destinationId] = await Promise.all([readMoveJournalId(source), readMoveJournalId(destination)]);
+	return (
+		sourceId !== undefined &&
+		sourceId === destinationId &&
+		sameTranscriptFile(observed, await lstatMergeEntry(destination))
+	);
+}
+
+/** Follow directory edges owned by the source journal, including one already in the destination bucket. */
+async function allowsTranscriptRecovery(
+	sourceRoot: string,
+	destinationRoot: string,
+	from: string,
+	to: string,
+	relocation: ArtifactRelocation,
+	recovered: readonly TranscriptPlacement[],
+): Promise<boolean> {
+	const placedAt = (file: string) =>
+		recovered.findLast(placement => placement.to === file)?.fileIdentity ?? relocation.get(file);
+
+	let source = path.normalize(sourceRoot);
+	let destination = path.normalize(destinationRoot);
+	const root = await lstatMergeEntry(destination);
+	if (root && !root.isDirectory()) return false;
+	const relative = path.relative(destination, path.dirname(to));
+	let journalScope = true;
+	for (const name of relative ? relative.split(path.sep) : []) {
+		journalScope &&= !RESERVED_AGENT_IDS.includes(name.toLowerCase());
+		if (journalScope) {
+			const journals = [`${name}.jsonl`, `${name}${ARCHIVED_SESSION_SUFFIX}`];
+			const destinationJournal = await findExistingJournal(destination, journals);
+			const sourceJournal = await findExistingJournal(source, journals);
+			if (destinationJournal === undefined) {
+				// Parent transcripts are considered before their descendants.
+				if (sourceJournal !== undefined) return false;
+			} else {
+				const journalFile = path.join(destination, destinationJournal.name);
+				const sourceFile = sourceJournal ? path.join(source, sourceJournal.name) : undefined;
+				if (!(await ownsMoveJournal(sourceFile, journalFile, destinationJournal.stat, placedAt(journalFile)))) {
+					return false;
+				}
+			}
+		}
+		source = path.join(source, name);
+		destination = path.join(destination, name);
+		const occupant = await lstatMergeEntry(destination);
+		if (occupant && !occupant.isDirectory()) return false;
+	}
+	if (journalScope) {
+		// A live file would shadow a foreign archive even with a free .jsonl path.
+		const archive = `${to}.gz`;
+		const archiveStat = await lstatMergeEntry(archive);
+		if (archiveStat?.isFile() && !(await ownsMoveJournal(from, archive, archiveStat, placedAt(archive))))
+			return false;
+	}
+	return true;
+}
+
+/** Tie a copy's receipt to the bytes of the original journal without loading it whole. */
+async function copiedJournalIdentity(
+	from: string,
+	to: string,
+	original: fs.Stats | undefined,
+): Promise<fs.Stats | undefined> {
+	const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+	await using source = await fs.promises.open(from, flags);
+	await using destination = await fs.promises.open(to, flags);
+	const [sourceStat, destinationStat] = await Promise.all([source.stat(), destination.stat()]);
+	if (
+		!sameTranscriptFile(original, sourceStat) ||
+		!destinationStat.isFile() ||
+		sourceStat.size !== destinationStat.size
+	)
+		return undefined;
+	const chunkSize = 64 * 1024;
+	const sourceBytes = Buffer.allocUnsafe(chunkSize);
+	const destinationBytes = Buffer.allocUnsafe(chunkSize);
+	for (let offset = 0; offset < sourceStat.size; offset += chunkSize) {
+		const bytes = Math.min(chunkSize, sourceStat.size - offset);
+		const [left, right] = await Promise.all([
+			source.read(sourceBytes, 0, bytes, offset),
+			destination.read(destinationBytes, 0, bytes, offset),
+		]);
+		if (
+			left.bytesRead !== bytes ||
+			right.bytesRead !== bytes ||
+			!sourceBytes.subarray(0, bytes).equals(destinationBytes.subarray(0, bytes))
+		)
+			return undefined;
+	}
+	return destinationStat;
 }
 
 /**
@@ -510,23 +654,33 @@ function artifactIdOf(name: string): string | undefined {
  * unavailable an exclusive copy keeps the same guarantee. A directory rename
  * only ever replaces an empty directory, which is harmless.
  */
-async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: boolean): Promise<void> {
+async function moveEntryWithoutReplacing(
+	from: string,
+	to: string,
+	isDirectory: boolean,
+	journal = false,
+): Promise<fs.Stats | undefined> {
 	if (isDirectory) {
 		await fs.promises.rename(from, to);
 		return;
 	}
+	// A hard link publishes the source inode. Do not infer it later from the destination pathname.
+	let placed = journal ? await lstatMergeEntry(from) : undefined;
 	try {
 		await fs.promises.link(from, to);
 	} catch (err) {
 		if (isEexist(err)) throw err;
 		await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
+		if (journal) placed = await copiedJournalIdentity(from, to, placed);
 	}
+	if (journal && !sameTranscriptFile(placed, await lstatMergeEntry(to))) return undefined;
 	try {
 		await fs.promises.unlink(from);
 	} catch (err) {
 		// The entry has landed; a second copy left behind is not a failed move.
 		if (!isEnoent(err)) logger.debug("Artifact placed but its source copy could not be removed", { from, to });
 	}
+	return placed;
 }
 
 /** What `destination` currently holds: entries by name, and the artifact ids (`<id>.<tool>.log`) already in use. */
@@ -537,7 +691,7 @@ async function destinationOccupancy(
 	const occupants = new Map(present.map(entry => [entry.name, entry]));
 	const takenIds = new Set<string>();
 	for (const entry of present) {
-		const id = artifactIdOf(entry.name);
+		const id = entry.isDirectory() ? undefined : artifactIdFromName(entry.name);
 		if (id !== undefined) takenIds.add(id);
 	}
 	return { occupants, takenIds };
@@ -548,45 +702,95 @@ async function destinationOccupancy(
  * exist on both sides, then remove `source` once it is empty. Nothing at the
  * destination is ever replaced: an entry whose name — or, for `<id>.<tool>.log`
  * artifact files, whose id — is already taken stays at the source, as does one
- * whose move fails. Once moving has begun this never throws, so the caller is
- * never left with a session file rolled back away from artifacts that already
- * moved. Returns the entries left at the source, each with its reason.
+ * whose move fails. A child session's directory also stays at the source if
+ * this merge did not place its journal at the destination. Once moving has
+ * begun this never throws, so the caller is never left with a session file
+ * rolled back away from artifacts that already moved. Returns the entries
+ * left at the source, each with its reason.
  */
 async function mergeDirectoryInto(
 	source: string,
 	destination: string,
+	relocation: ArtifactRelocation,
 	stranded: string[] = [],
 	prefix = "",
 ): Promise<string[]> {
 	let { occupants, takenIds } = await destinationOccupancy(destination);
 	const strandedBefore = stranded.length;
-	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
+	const entries = await fs.promises.readdir(source, { withFileTypes: true });
+	const journalScope = !prefix.split("/").some(name => RESERVED_AGENT_IDS.includes(name.toLowerCase()));
+	const sourceFiles = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
+	// Place each journal before deciding whether its directory can follow it.
+	entries.sort((a, b) => Number(a.isDirectory()) - Number(b.isDirectory()));
+	for (const entry of entries) {
 		const from = path.join(source, entry.name);
 		const to = path.join(destination, entry.name);
 		const label = prefix + entry.name;
-		const id = artifactIdOf(entry.name);
+		const id = entry.isDirectory() ? undefined : artifactIdFromName(entry.name);
 		try {
 			// A writer can publish another `<id>.*` file while earlier entries move,
 			// and a different file name slips past link(2)'s EEXIST; list again right
 			// before an id-bearing move so the check is one syscall old, not the
 			// whole merge. Inside the boundary: a failed listing strands this entry
 			// like a failed move would, instead of aborting a merge already under way.
+			const isDirectory = entry.isDirectory();
+			const otherJournal = !journalScope
+				? undefined
+				: isArchivedSessionPath(entry.name)
+					? entry.name.slice(0, -".gz".length)
+					: entry.name.endsWith(".jsonl")
+						? `${entry.name}.gz`
+						: undefined;
 			if (id !== undefined) ({ occupants, takenIds } = await destinationOccupancy(destination));
-			const occupant = occupants.get(entry.name);
+			if (isDirectory && journalScope && !RESERVED_AGENT_IDS.includes(entry.name.toLowerCase())) {
+				// The export collector associates a directory with its sibling journal,
+				// preferring a live file over its archive.
+				const journals = [`${entry.name}.jsonl`, `${entry.name}${ARCHIVED_SESSION_SUFFIX}`];
+				const sourceJournal = journals.find(name => sourceFiles.has(name));
+				const destinationJournal = await findExistingJournal(destination, journals);
+				let owned = sourceJournal === undefined && destinationJournal === undefined;
+				if (destinationJournal) {
+					const journalFile = path.join(destination, destinationJournal.name);
+					const sourceFile = sourceJournal ? path.join(source, sourceJournal) : undefined;
+					owned = await ownsMoveJournal(
+						sourceFile,
+						journalFile,
+						destinationJournal.stat,
+						relocation.get(journalFile),
+					);
+				}
+				if (!owned) {
+					stranded.push(`${label} (journal did not move)`);
+					continue;
+				}
+			} else if (entry.isFile() && otherJournal !== undefined) {
+				// A live journal and its archive use the same child directory.
+				const otherPath = path.join(destination, otherJournal);
+				const other = await lstatMergeEntry(otherPath);
+				if (other?.isFile() && !(await ownsMoveJournal(from, otherPath, other, relocation.get(otherPath)))) {
+					stranded.push(`${label} (journal name taken)`);
+					continue;
+				}
+			}
+			// A writer can create a child directory after the initial listing.
+			const occupant = isDirectory ? await lstatMergeEntry(to) : occupants.get(entry.name);
 			if (occupant === undefined && (id === undefined || !takenIds.has(id))) {
-				if (entry.isDirectory()) {
+				if (isDirectory) {
 					try {
 						await moveEntryWithoutReplacing(from, to, true);
 					} catch (err) {
 						if (!isFsError(err) || err.code !== "EXDEV") throw err;
 						await fs.promises.mkdir(to);
-						await mergeDirectoryInto(from, to, stranded, `${label}/`);
+						await mergeDirectoryInto(from, to, relocation, stranded, `${label}/`);
 					}
 				} else {
-					await moveEntryWithoutReplacing(from, to, false);
+					const journal = entry.isFile() && otherJournal !== undefined;
+					const placed = await moveEntryWithoutReplacing(from, to, false, journal);
+					if (placed) relocation.set(to, placed);
+					else if (journal) stranded.push(`${label} (journal changed during move)`);
 				}
-			} else if (occupant?.isDirectory() && entry.isDirectory()) {
-				await mergeDirectoryInto(from, to, stranded, `${label}/`);
+			} else if (occupant?.isDirectory() && isDirectory) {
+				await mergeDirectoryInto(from, to, relocation, stranded, `${label}/`);
 			} else {
 				stranded.push(`${label} (${occupant === undefined ? "id" : "name"} taken)`);
 			}
@@ -619,7 +823,7 @@ async function mergeDirectoryInto(
  * there, not by the code: an existing directory is merged into.
  *
  * A name or artifact id taken on both sides is left at the source rather than
- * resolved: artifact ids resolve by `<id>.` prefix against one directory, so
+ * resolved: numeric artifact ids name tool logs within one directory, so
  * overwriting the destination copy or parking a renamed duplicate beside it
  * would each destroy or misdirect a referenced artifact. The copy already at
  * the destination keeps the id; the session's own copy stays at the source,
@@ -627,7 +831,11 @@ async function mergeDirectoryInto(
  * but not reachable through `artifact://` — two writers that shared one id
  * space cannot both be.
  */
-async function relocateArtifactsDirectory(source: string, destination: string): Promise<"renamed" | "merged"> {
+async function relocateArtifactsDirectory(
+	source: string,
+	destination: string,
+	relocation: ArtifactRelocation,
+): Promise<"renamed" | "merged"> {
 	try {
 		await fs.promises.rename(source, destination);
 		return "renamed";
@@ -649,7 +857,7 @@ async function relocateArtifactsDirectory(source: string, destination: string): 
 			throw err;
 		}
 	}
-	const stranded = await mergeDirectoryInto(source, destination);
+	const stranded = await mergeDirectoryInto(source, destination, relocation);
 	if (stranded.length > 0) {
 		logger.warn("Merged session artifacts into an existing directory; some entries left at source", {
 			source,
@@ -7941,7 +8149,7 @@ export class SessionManager {
 					await this.#writeTitleSlot({
 						title: this.#sessionName,
 						source: this.#titleSource,
-						updatedAt: this.#titleUpdatedAt,
+						updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
 					}).catch(() => undefined);
 				}
 			}
@@ -8369,6 +8577,7 @@ export class SessionManager {
 				let sessionMoved = false;
 				let artifactsRenamed = false;
 				let movedTranscripts: TranscriptPlacement[] = [];
+				const artifactRelocation: ArtifactRelocation = new Map();
 
 				try {
 					if (sessionFileExisted && sessionPathChanged) {
@@ -8411,21 +8620,32 @@ export class SessionManager {
 							await fs.promises.mkdir(path.dirname(newArtifactsDir), { recursive: true });
 							// Only a whole-directory rename can be undone by renaming back;
 							// a merge leaves the rollback below to the session file alone.
-							artifactsRenamed =
-								(await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir)) === "renamed";
+							const disposition = await relocateArtifactsDirectory(
+								oldArtifactsDir,
+								newArtifactsDir,
+								artifactRelocation,
+							);
+							artifactsRenamed = disposition === "renamed";
 						}
 					}
 					if (storedTreeChanged) {
-						// What the directory move did not carry: under `session.storage:
-						// sql` the subagent transcripts and the unsent draft are rows keyed
-						// under the old directory, whatever the disk holds. Under file
-						// storage the directory move placed everything but transcripts
-						// whose name was taken, and it decides which tool artifacts stay.
+						const fileStorage = this.#storage instanceof FileSessionStorage;
 						movedTranscripts = await moveTranscriptTree(
 							this.#storage,
 							oldArtifactsDir,
 							newArtifactsDir,
-							this.#storage instanceof FileSessionStorage ? "*.jsonl" : "*",
+							fileStorage ? "*.jsonl" : "*",
+							fileStorage
+								? ({ from, to }, recovered) =>
+										allowsTranscriptRecovery(
+											oldArtifactsDir,
+											newArtifactsDir,
+											from,
+											to,
+											artifactRelocation,
+											recovered,
+										)
+								: undefined,
 						);
 					}
 				} catch (err) {

@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import artifactDoc from "../prompts/internal-urls/artifact.md" with { type: "text" };
+import { artifactUrlIdFromName, findArtifactUrlFilename } from "../session/artifact-filenames";
 import { artifactsDirsFromRegistry } from "./registry-helpers";
 import type {
 	InternalResource,
@@ -47,8 +48,8 @@ async function scanArtifactIds(dirs: string[]): Promise<string[]> {
 	const ids = new Set<string>();
 	for (const files of listings) {
 		for (const f of files) {
-			const m = f.match(/^(\d+)\./);
-			if (m) ids.add(m[1]!);
+			const id = artifactUrlIdFromName(f);
+			if (id !== undefined) ids.add(id);
 		}
 	}
 	return [...ids].sort((a, b) => Number(a) - Number(b));
@@ -133,14 +134,14 @@ async function resolveArtifactFile(url: InternalUrl, context?: ResolveContext): 
 			if (isEnoent(err)) continue;
 			throw err;
 		}
-		const match = files.find(f => f.startsWith(`${id}.`));
+		const match = findArtifactUrlFilename(files, id);
 		if (match) {
 			foundPath = path.join(dir, match);
 			break;
 		}
 		for (const f of files) {
-			const m = f.match(/^(\d+)\./);
-			if (m) availableIds.add(m[1]);
+			const artifactId = artifactUrlIdFromName(f);
+			if (artifactId !== undefined) availableIds.add(artifactId);
 		}
 	}
 

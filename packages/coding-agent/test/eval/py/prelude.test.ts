@@ -197,6 +197,27 @@ describe("python prelude", () => {
 		expect(requests).toEqual([]);
 	});
 
+	it("reads the tool log when a child archive is listed first", async () => {
+		using artifacts = TempDir.createSync("@eval-py-artifact-collision-");
+		await Bun.write(artifacts.join("7.Alpha.jsonl.gz"), Bun.gzipSync("child transcript"));
+		await Bun.write(artifacts.join("7.json"), '{"kind":"metadata"}');
+		await Bun.write(artifacts.join("7.zzz.log"), "tool output");
+		await Bun.write(artifacts.join("8.Alpha.jsonl.gz"), Bun.gzipSync("another child transcript"));
+		await Bun.write(artifacts.join("8.json"), '{"kind":"fallback"}');
+		const result = await runPrelude(
+			[
+				"real_listdir = os.listdir",
+				"os.listdir = lambda directory: sorted(real_listdir(directory))",
+				'print(read("artifact://7"))',
+				'print(read("artifact://8"))',
+			].join("\n"),
+			{ PI_EVAL_LOCAL_ROOTS: JSON.stringify({ artifact: artifacts.path() }) },
+		);
+		expect(result.stderr).toBe("");
+		expect(result.exitCode).toBe(0);
+		expect(result.stdout).toBe('tool output\n{"kind":"fallback"}\n');
+	});
+
 	it("reads an artifact another session holds in full, however large, through the read tool", async () => {
 		using tmp = TempDir.createSync("@omp-py-prelude-artifact-fallback-");
 		await Bun.write(tmp.join("owner", "7.bash.log"), largeArtifact);
