@@ -13,7 +13,7 @@
  * names where a skipped listing could differ from a done one.
  *
  * Runs on file storage and SQLite always, and on PostgreSQL, MySQL and Redis
- * when `OMP_TEST_SQL_POSTGRES_URL`,
+ * (path index off and on) when `OMP_TEST_SQL_POSTGRES_URL`,
  * `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name servers. The storage
  * counts cover calls through the storage only; the restore's liveness header
  * reads, tombstone and artifact probes, and sidecar `readdir` are direct
@@ -31,6 +31,7 @@ import {
 	sessionFilesFromDisk,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { registerRestoreTranscript } from "@oh-my-pi/pi-coding-agent/registry/persisted-scan";
 import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -44,14 +45,16 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { cliDatabase } from "../session/sql-session-lease-fixture";
 
-type StorageKind = "file" | "sqlite" | "postgres" | "mysql" | "redis";
+type StorageKind = "file" | "sqlite" | "postgres" | "mysql" | "redis" | "redis-indexed";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL;
 const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
-const KINDS: StorageKind[] = ["file", "sqlite", "postgres", "mysql", "redis"];
+const KINDS: StorageKind[] = ["file", "sqlite", "postgres", "mysql", "redis", "redis-indexed"];
 const unavailable = (kind: StorageKind) =>
-	(kind === "postgres" && !POSTGRES_URL) || (kind === "mysql" && !MYSQL_URL) || (kind === "redis" && !REDIS_URL);
+	(kind === "postgres" && !POSTGRES_URL) ||
+	(kind === "mysql" && !MYSQL_URL) ||
+	(kind.startsWith("redis") && !REDIS_URL);
 /** The clock the renders read. Every registered row's activity lies after it, so each reads `0s ago`. */
 const RENDER_CLOCK = new Date("2000-01-01T00:00:00.000Z");
 /** The activity of the refs a test registers itself. */
@@ -80,7 +83,7 @@ async function openStorage(kind: StorageKind): Promise<SessionStorage> {
 		const client = new SQL("sqlite::memory:");
 		cleanups.push(() => client.end());
 		open = () => SqlSessionStorage.create({ client });
-	} else if (kind === "redis") {
+	} else if (kind === "redis" || kind === "redis-indexed") {
 		const client = new RedisClient(REDIS_URL!);
 		const prefix = `omp-test:history-index:${crypto.randomUUID()}:`;
 		cleanups.push(async () => {
@@ -91,6 +94,7 @@ async function openStorage(kind: StorageKind): Promise<SessionStorage> {
 				client.close();
 			}
 		});
+		if (kind === "redis-indexed") await RedisSessionStorage.enablePathIndex({ client, prefix });
 		open = async () => {
 			const storage = await RedisSessionStorage.create({ client, prefix });
 			cleanups.push(() => storage.drain());
@@ -230,6 +234,31 @@ function spyReaddir(transform: (dir: string, listed: fs.Dirent[]) => fs.Dirent[]
 	const listDir = async (dir: fs.PathLike, options?: unknown) =>
 		transform(String(dir), (await readdir(dir, options as never)) as unknown as fs.Dirent[]);
 	return spyOn(fs.promises, "readdir").mockImplementation(listDir as unknown as typeof fs.promises.readdir);
+}
+
+async function nestedPatchTree(kind: StorageKind) {
+	const fixture = await tree(kind, artifactsDir =>
+		["Plain", "Worker", "Worker.nested-2-extra"].map(id => ({
+			id,
+			parent: "Main",
+			file: path.join(artifactsDir, `${id}.jsonl`),
+		})),
+	);
+	const at = (name: string) => path.join(fixture.artifactsDir, name);
+	for (const name of [
+		"Worker.nested-0-alpha.patch",
+		"Worker.nested-10-kappa.patch",
+		"Worker.nested-2-extra.nested-0-engine.patch",
+		"Worker.nested-2-gamma.patch",
+		"Worker.nested-x-bad.patch",
+		"Worker.nested-3-notes.txt",
+		"Other.nested-1-orphan.patch",
+	]) {
+		fs.writeFileSync(at(name), "");
+	}
+	fs.mkdirSync(at("Worker.nested-5-dir.patch"));
+	fs.symlinkSync(at("Worker.nested-0-alpha.patch"), at("Worker.nested-7-link.patch"));
+	return { fixture, at };
 }
 
 /** The object in `storage`'s prototype chain that holds its method `name`. */
@@ -411,29 +440,7 @@ for (const kind of KINDS) {
 		});
 
 		it("restores each transcript's nested patches in capture order", async () => {
-			const fixture = await tree(kind, artifactsDir =>
-				["Plain", "Worker", "Worker.nested-2-extra"].map(id => ({
-					id,
-					parent: "Main",
-					file: path.join(artifactsDir, `${id}.jsonl`),
-				})),
-			);
-			const { artifactsDir } = fixture;
-			const at = (name: string) => path.join(artifactsDir, name);
-			for (const name of [
-				"Worker.nested-0-alpha.patch",
-				"Worker.nested-10-kappa.patch",
-				// Worker's capture 2, and the first capture of the transcript whose stem holds ".nested-".
-				"Worker.nested-2-extra.nested-0-engine.patch",
-				"Worker.nested-2-gamma.patch",
-				"Worker.nested-x-bad.patch",
-				"Worker.nested-3-notes.txt",
-				"Other.nested-1-orphan.patch",
-			]) {
-				fs.writeFileSync(at(name), "");
-			}
-			fs.mkdirSync(at("Worker.nested-5-dir.patch"));
-			fs.symlinkSync(at("Worker.nested-0-alpha.patch"), at("Worker.nested-7-link.patch"));
+			const { fixture, at } = await nestedPatchTree(kind);
 			// Name order, so a capture number that does not parse meets the sort in a fixed order.
 			const sorted = spyReaddir((_dir, listed) =>
 				[...listed].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
@@ -466,6 +473,47 @@ for (const kind of KINDS) {
 					at("Worker.nested-x-bad.patch"),
 				],
 				"Worker.nested-2-extra": [at("Worker.nested-2-extra.nested-0-engine.patch")],
+			});
+		});
+
+		it("restores a transcript's nested patches through omp --restore's registration, as it always has", async () => {
+			const { fixture, at } = await nestedPatchTree(kind);
+			const restored: Record<string, unknown> = {};
+			const sorted = spyReaddir((_dir, listed) =>
+				[...listed].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+			);
+			try {
+				for (const id of ["Plain", "Worker", "Worker.nested-2-extra"]) {
+					const ref = await registerRestoreTranscript(
+						AgentRegistry.global(),
+						{ id, parentId: "Main", sessionFile: at(`${id}.jsonl`) },
+						fixture.rootFile,
+						fixture.storage,
+						async () => undefined,
+					);
+					restored[id] = ref && typeof ref === "object" ? (ref.history?.nestedPatchPaths ?? null) : ref;
+				}
+				restored.outside = await registerRestoreTranscript(
+					AgentRegistry.global(),
+					{ id: "Outside", parentId: "Main", sessionFile: path.join(fixture.base, "other", "Outside.jsonl") },
+					fixture.rootFile,
+					fixture.storage,
+					async () => undefined,
+				);
+			} finally {
+				sorted.mockRestore();
+			}
+			expect(restored).toEqual({
+				Plain: null,
+				Worker: [
+					at("Worker.nested-0-alpha.patch"),
+					at("Worker.nested-2-extra.nested-0-engine.patch"),
+					at("Worker.nested-2-gamma.patch"),
+					at("Worker.nested-10-kappa.patch"),
+					at("Worker.nested-x-bad.patch"),
+				],
+				"Worker.nested-2-extra": [at("Worker.nested-2-extra.nested-0-engine.patch")],
+				outside: undefined,
 			});
 		});
 

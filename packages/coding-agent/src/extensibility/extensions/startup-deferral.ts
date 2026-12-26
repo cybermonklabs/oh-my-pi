@@ -10,7 +10,7 @@
  * first frame replays the transcript with them, and the schemes reach the
  * markdown renderer at UI init), a `resources_discover` handler (the startup
  * pass folds its skill, prompt and theme directories into the session before
- * the first prompt; a late bind replays only `session_start`), or the todo
+ * the first prompt), or the todo
  * backend `todo.backend` selects (a resumed session's list goes to it at
  * `session_start`; an extension whose backends are all unselected may defer).
  * Each load records that verdict in agent.db, keyed by the module's resolved

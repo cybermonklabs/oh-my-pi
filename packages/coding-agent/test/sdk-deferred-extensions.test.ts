@@ -86,25 +86,6 @@ describe("startup-deferred extensions", () => {
 		});
 	});
 
-	it("keeps a resources_discover contributor eager after recording its verdict", async () => {
-		const storage = await AgentStorage.open(kit.dir.join("agent.db"));
-		const skillsDir = kit.dir.join("skills");
-		const contributor = extension(
-			"skill-contributor.ts",
-			`pi.on("resources_discover", () => ({ skillPaths: [${JSON.stringify(skillsDir)}] }));`,
-		);
-		const entry: ExtensionPathEntry = { path: contributor, scope: "explicit" };
-		const loaded = await loadExtensions([entry], kit.dir.path());
-		await recordStartupVerdicts(storage, loaded.extensions);
-		expect(await partitionStartupExtensions(storage, [entry], kit.dir.path(), "native")).toEqual({
-			eager: [entry],
-			deferred: [],
-		});
-	});
-
-	// The startup `resources_discover` pass folds an extension's skill, prompt and theme directories
-	// into the session before the first prompt, and a late bind replays only `session_start`. A
-	// deferred contributor would lose its skills on every fresh interactive launch after its first.
 	it("keeps an extension that answers resources_discover eager after its verdict is recorded", async () => {
 		const storage = await AgentStorage.open(kit.dir.join("agent.db"));
 		const skillsDir = kit.dir.join("skills");
@@ -148,66 +129,6 @@ describe("startup-deferred extensions", () => {
 		expect(session.getEnabledToolNames()).toContain("deferred_probe");
 		expect(fs.readFileSync(logPath, "utf8")).toBe("eager\ndeferred\n");
 		expect(session.extensionPaths?.map(entry => entry.path)).toContain(deferredPath);
-	});
-
-	it("discovers deferred skill paths before dispatching startup sends, without replaying eager handlers", async () => {
-		const log = kit.dir.join("resources.log");
-		const skills = kit.dir.join("contributed");
-		await Bun.write(
-			kit.dir.join("contributed", "deferred-skill", "SKILL.md"),
-			"---\nname: deferred-skill\ndescription: Discovered after the composer starts.\n---\nBody\n",
-		);
-		await Bun.write(
-			kit.dir.join("contributed", "visible-skill", "SKILL.md"),
-			"---\nname: visible-skill\ndescription: A visible discovered skill.\n---\nBody\n",
-		);
-		const eager = extension(
-			"eager-resources.ts",
-			`
-			pi.on("resources_discover", event => {
-				require("node:fs").appendFileSync(${JSON.stringify(log)}, "eager:" + event.reason + "\\n");
-			});`,
-		);
-		const deferred = extension(
-			"deferred-resources.ts",
-			`
-			pi.on("session_start", () => {
-				pi.sendMessage({ customType: "deferred-ready", content: "ready", display: true }, { triggerTurn: false });
-			});
-			pi.on("resources_discover", event => {
-				require("node:fs").appendFileSync(${JSON.stringify(log)}, "deferred:" + event.reason + "\\n");
-				return { skillPaths: [${JSON.stringify(skills)}] };
-			});`,
-		);
-		const eventBus = new EventBus();
-		const session = await kit.start({
-			disableExtensionDiscovery: undefined,
-			preloadedExtensions: await loadExtensions([eager], kit.dir.path(), eventBus),
-			deferredExtensionPaths: [{ path: deferred, scope: "explicit" }],
-			mergeDiscoveredSkillPaths: true,
-			inheritedHiddenSkillNames: ["deferred-skill"],
-			eventBus,
-			rules: [],
-			preloadedCustomToolPaths: [],
-			toolNames: ["read"],
-		});
-		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
-		const send = session.sendCustomMessage.bind(session);
-		const visibleAtSend: boolean[] = [];
-		const sent = Promise.withResolvers<void>();
-		vi.spyOn(session, "sendCustomMessage").mockImplementation(async (...args) => {
-			visibleAtSend.push(session.skills.some(skill => skill.name === "deferred-skill"));
-			const result = await send(...args);
-			sent.resolve();
-			return result;
-		});
-		await session.loadDeferredExtensions();
-		await sent.promise;
-		expect(visibleAtSend).toEqual([true]);
-		expect(await Bun.file(log).text()).toBe("eager:startup\ndeferred:startup\n");
-		const systemPrompt = session.systemPrompt.join("\n");
-		expect(systemPrompt).toContain("visible-skill");
-		expect(systemPrompt).not.toContain("deferred-skill");
 	});
 
 	it("discovers deferred skill paths before dispatching startup sends, without replaying eager handlers", async () => {
