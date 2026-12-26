@@ -527,9 +527,19 @@ async function copySessionArtifactsNow(
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
 	let realSource = sourceSessionFile;
+	let sourceResolutionFailed = false;
 	try {
 		realSource = await fs.promises.realpath(sourceSessionFile);
-	} catch {}
+	} catch (error) {
+		if (!isEnoent(error)) {
+			sourceResolutionFailed = true;
+			logger.warn("Failed to resolve session artifacts source", {
+				sourceSessionFile,
+				destinationSessionFile,
+				error: toError(error).message,
+			});
+		}
+	}
 	const sourceArtifactsDir = artifactsDirectoryFor(realSource);
 	// Disk artifacts still follow the real journal, but stored transcripts follow the exact key on keyed stores.
 	const sourceStoredDir = artifactsDirectoryFor(
@@ -540,10 +550,15 @@ async function copySessionArtifactsNow(
 	// One stored tree for both keys: nothing to copy. On a store that keeps keys as given, a relative key's tree
 	// copies to the absolute key it resolves to, while the one directory on disk both name is left as it is.
 	if (sameSessionKey(storage, sourceStoredDir, destinationArtifactsDir)) return;
+	if (sourceResolutionFailed) {
+		artifactsCopyUnmarked.add(path.resolve(destinationSessionFile));
+		if (storage instanceof FileSessionStorage) return;
+	}
 	/** Whether any copier below could not do all of its work: the tree is then marked once, at the end. */
 	let incomplete = false;
 	try {
 		if (
+			!sourceResolutionFailed &&
 			path.resolve(sourceArtifactsDir) !== path.resolve(destinationArtifactsDir) &&
 			(await fs.promises.stat(sourceArtifactsDir)).isDirectory()
 		) {
