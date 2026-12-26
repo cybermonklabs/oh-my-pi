@@ -42,6 +42,7 @@ Implications:
 Artifact types share this directory:
 
 - truncated tool output files: `<numericId>.<toolType>.log` (for `artifact://`)
+- numeric JSON files: `<numericId>.json` (an `artifact://` fallback for existing JSON queries)
 - subagent output files: `<outputId>.md` (for `agent://`)
 - subagent session JSONL sidecars: `<outputId>.jsonl` when task execution receives an artifacts directory
 
@@ -156,12 +157,14 @@ Handled by `ArtifactProtocolHandler` over registered active session artifact dir
 
 - requires a numeric ID
 - prefers the calling session's pinned artifacts directory before other registered sessions, because numeric IDs are session-local
-- searches for filename prefix `<id>.`
+- prefers a matching `<id>.<toolType>.log` in each directory and falls back to the exact filename `<id>.json`
 - returns raw `text/plain` for inline resolution
-- when missing, reports available numeric artifact IDs
+- lists IDs from those two filename forms in completion and in missing-artifact errors
 - refuses to materialize a full artifact larger than 8 MiB; use bounded `read` selectors or the reported backing path for search/copy workflows
 
 `locate` returns the backing file path at any size without loading its bytes; `read`, search, and the bash URL filesystem go through it.
+
+The JavaScript and Python eval readers use the same filename order in their injected artifact directory. `ArtifactManager` allocates and looks up tool logs. Exact numeric JSON is a fallback for `artifact://` reads.
 
 Failure behavior:
 
@@ -221,7 +224,9 @@ Blob implications after fork:
 
 `SessionManager.moveTo()` renames both session file and artifact directory to the new default session directory, with rollback logic if a later step fails. This preserves artifact identity while relocating session scope.
 
-When the destination artifact directory already exists — for example, a session returning to a project whose old artifact path a subprocess kept writing to — directories are merged recursively. Entries with a taken name, or numeric `<id>.<tool>.log` artifact ID, stay at the source; failed moves are also stranded and logged. Neither copy is overwritten or renumbered. A merged move is not rolled back by renaming the directory back; only the session-file move is. Cross-device relocation uses copy/remove fallbacks.
+When the destination artifact directory already exists, the move merges it recursively. Entries can stay at the source because a name or tool-log ID is taken, placement fails, or journal ownership cannot be established. When a child session has a journal, its directory can follow a journal the move placed or a destination journal with the same readable session ID. Live and gzip journals with the same stem share that directory. Reserved artifact folders use ordinary directory merge rules.
+
+The file-backed recovery sweep retries stranded live transcripts after checking journal ownership again. Indexed stores move transcript and draft rows separately. A merged move can roll back the session-file move without renaming the merged directory back. Cross-device relocation uses copy/remove fallbacks.
 
 ## Failure handling and fallback paths
 
@@ -238,7 +243,7 @@ When the destination artifact directory already exists — for example, a sessio
 | Full `artifact://` resolution exceeds 8 MiB               | Rejects inline materialization; `locate`-based reads and search remain available                         |
 | OutputSink artifact writer init fails                     | Continues with bounded in-memory output only                                                             |
 | Non-persistent `saveArtifact`                             | Stores text in `SessionManager` memory map; not file-backed URL data                                     |
-| Artifact directory already exists at the move destination | Directories merged; an entry whose name or artifact id is taken stays at the source and is logged (warn) |
+| Artifact directory already exists at the move destination | Directories merge and log entries left at the source after a collision, placement failure, or ownership refusal |
 
 ## Binary blob externalization vs text-output artifacts
 

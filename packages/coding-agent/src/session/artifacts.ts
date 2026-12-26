@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
+import { artifactIdFromName } from "./artifact-filenames";
 
 /**
  * Sanitize a tool name for safe use as the middle segment of the artifact
@@ -157,10 +158,9 @@ export class ArtifactManager implements ArtifactManagerApi {
 		}
 		let maxId = -1;
 		for (const file of files) {
-			// Files are named: {id}.{toolType}.log
-			const match = file.match(/^(\d+)\..*\.log$/);
-			if (match) {
-				const id = parseInt(match[1], 10);
+			const artifactId = artifactIdFromName(file);
+			if (artifactId !== undefined) {
+				const id = parseInt(artifactId, 10);
 				if (id > maxId) maxId = id;
 			}
 		}
@@ -206,7 +206,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 	 */
 	async exists(id: string): Promise<boolean> {
 		const files = await this.listFiles();
-		return files.some(f => f.startsWith(`${id}.`));
+		return files.some(file => artifactIdFromName(file) === id);
 	}
 
 	/**
@@ -230,7 +230,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 	 */
 	async getPath(id: string): Promise<string | null> {
 		const files = await this.listFiles();
-		const match = files.find(f => f.startsWith(`${id}.`));
+		const match = files.find(file => artifactIdFromName(file) === id);
 		return match ? path.join(this.#dir, match) : null;
 	}
 }

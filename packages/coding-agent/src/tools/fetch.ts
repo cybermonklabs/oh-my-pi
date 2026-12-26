@@ -1727,19 +1727,6 @@ interface ReadUrlEntry {
 	content: string;
 }
 
-async function findArtifactPath(session: ToolSession, artifactId: string): Promise<string | null> {
-	const artifactsDir = session.getArtifactsDir?.();
-	if (!artifactsDir) return null;
-
-	try {
-		const files = await fs.readdir(artifactsDir);
-		const match = files.find(file => file.startsWith(`${artifactId}.`));
-		return match ? path.join(artifactsDir, match) : null;
-	} catch {
-		return null;
-	}
-}
-
 async function persistReadUrlArtifact(
 	session: ToolSession,
 	output: string,
@@ -1748,16 +1735,6 @@ async function persistReadUrlArtifact(
 	if (!artifact?.path) return undefined;
 	await Bun.write(artifact.path, output);
 	return artifact;
-}
-
-async function ensureReadUrlArtifact(session: ToolSession, entry: ReadUrlEntry): Promise<ReadUrlEntry> {
-	if (entry.artifactId && entry.artifactPath) return entry;
-	if (entry.artifactId) {
-		const artifactPath = await findArtifactPath(session, entry.artifactId);
-		if (artifactPath) return { ...entry, artifactPath };
-	}
-	const artifact = await persistReadUrlArtifact(session, entry.output);
-	return artifact?.id ? { ...entry, artifactId: artifact.id, artifactPath: artifact.path } : entry;
 }
 
 function readUrlContentExtension(finalUrl: string): string {
@@ -1889,7 +1866,8 @@ export async function executeReadUrl(
 	}
 	const needsArtifact = truncation.truncated;
 	if (needsArtifact && !entry.artifactId) {
-		entry = await ensureReadUrlArtifact(session, entry);
+		const artifact = await persistReadUrlArtifact(session, entry.output);
+		if (artifact?.id) entry = { ...entry, artifactId: artifact.id, artifactPath: artifact.path };
 	}
 	const output = needsArtifact ? truncation.content : entry.output;
 	const details: ReadUrlToolDetails = {
