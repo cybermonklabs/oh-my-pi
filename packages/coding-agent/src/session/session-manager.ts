@@ -3130,15 +3130,12 @@ export class SessionManager {
 		// follows its parent's lease.
 		if (errorLike instanceof SessionLeaseLostError) {
 			const file = this.#sessionFile;
-			const root = file ? sessionLeaseRoot(file) : undefined;
-			const subagent = !!file && !!root && path.resolve(file).startsWith(`${root.stem}${path.sep}`);
-			if (
-				this.#followParentMove() ||
-				subagent ||
-				!this.#released ||
-				this.#exclusiveStop ||
-				path.resolve(errorLike.path) !== file
-			) {
+			// A refused write can report after the manager has followed the parent. The old key's lease cannot move
+			// the copy already writing under the new parent's lease.
+			if (!file || !sameSessionKey(this.#storage, errorLike.path, file)) return errorLike;
+			const root = sessionLeaseRoot(file);
+			const subagent = !!root && path.resolve(file).startsWith(`${root.stem}${path.sep}`);
+			if (this.#followParentMove() || subagent || !this.#released || this.#exclusiveStop) {
 				return errorLike;
 			}
 		}
@@ -3700,7 +3697,9 @@ export class SessionManager {
 	 * its move-off is recorded by then), follow any further move-offs of that
 	 * sibling, and move this transcript, `childFile`, to the same relative path
 	 * under the last sibling's artifacts directory once the parent's artifact
-	 * copy there has landed; then publish the whole transcript over that copy.
+	 * copy there has landed. An existing destination must hold this same child
+	 * journal before the follow adopts the path. A refused destination leaves
+	 * the entries pending and the failure visible to flush and close.
 	 * When the parent does not go on here (another process holds or moved it,
 	 * and nothing records where), this transcript forks to a session of its own
 	 * beside the parent file, under a lease it takes there, its header naming
@@ -3768,9 +3767,30 @@ export class SessionManager {
 			sibling.slice(0, -JSONL_SUFFIX_LENGTH),
 			path.relative(parentStem, path.resolve(childFile)),
 		);
-		// The size check below is synchronous: a key-indexed store answers it only for a path it loaded.
-		await this.#storage.load?.({ paths: [next] });
-		if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
+		const stillFollowing = () =>
+			this.#sessionFile === childFile && !this.#switchedSince(generation) && !this.#entriesReleased;
+		if (!stillFollowing()) return;
+		// Read the stored header, even when the index already holds the copy's size.
+		const destination = await probeSessionFile(next, this.#storage, {
+			refresh: readsRefreshing(this.#storage),
+		}).catch(error => {
+			if (stillFollowing()) this.#noteDiskFailure(error);
+			return undefined;
+		});
+		if (!destination || !stillFollowing()) return;
+		const nextSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
+		const header = destination.header;
+		const own = this.#header;
+		if (
+			nextSize !== null &&
+			(!header ||
+				header.id !== own.id ||
+				header.timestamp !== own.timestamp ||
+				(header.parentSession ?? null) !== (own.parentSession ?? null))
+		) {
+			this.#noteDiskFailure(new Error(`Cannot follow the parent: ${next} does not hold this child journal.`));
+			return;
+		}
 		this.#closeWriterEventually();
 		this.#sessionClaim?.release?.();
 		this.#sessionClaim = undefined;
@@ -3779,8 +3799,7 @@ export class SessionManager {
 		this.#journal = { copiedFrom: this.#journal };
 		this.#heldAdoptionFile = undefined;
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: next };
-		// The parent's copy holds this transcript's durable bytes; the publish replaces them.
-		this.#expectedDiskSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
+		this.#expectedDiskSize = nextSize;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;

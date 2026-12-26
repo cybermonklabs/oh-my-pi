@@ -14,6 +14,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import {
 	LEASE_BACKENDS,
@@ -121,6 +122,199 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await taker.close();
 			}
 		}, 60_000);
+
+		for (const [change, outcome] of [
+			["none", "exports the reply under its own child journal"],
+			["title", "exports the reply after its own child journal is renamed"],
+			["cwd", "exports the reply after its own child journal changes working directory"],
+			["id", "refuses a foreign child journal"],
+			["timestamp", "refuses a foreign child journal that reuses the id with a different creation time"],
+			["parent", "refuses a foreign child journal that reuses the id with a different parent reference"],
+		] as const) {
+			it(`lease follow ${outcome}`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const cwd = db.dir.join("project");
+				const movedCwd = db.dir.join("moved-project");
+				const title = "Worker retitled by the current lease holder";
+				const options = { suppressBreadcrumb: true };
+				const parent = SessionManager.create(cwd, db.dir.join("sessions"), storage, options);
+				await using cleanup = new AsyncDisposableStack();
+				cleanup.defer(() => parent.close());
+				parent.appendMessage(createAssistantMessage("parent's first reply"));
+				await parent.flush();
+				const parentFile = parent.getSessionFile();
+				if (!parentFile) throw new Error("the parent has no session file");
+				const childFile = path.join(stemOf(parentFile), "Worker.jsonl");
+				const child = await SessionManager.open(childFile, undefined, storage, {
+					...options,
+					initialCwd: cwd,
+					parentSession: parentFile,
+				});
+				cleanup.defer(() => child.close().catch(() => undefined));
+				child.appendMessage(createAssistantMessage("worker's first reply"));
+				await child.flush();
+				const childId = child.getSessionId();
+				const creationTime = child.getHeader()?.timestamp;
+				if (!creationTime) throw new Error("the child has no creation timestamp");
+				const parentId = parent.getSessionId();
+				expect((await db.leases(parentId)).map(claim => claim.pid)).toEqual([process.pid]);
+
+				await db.ageLease(parentId, STILL.expiryMs + 30_000);
+				await using taker = await LeaseProcess.start(
+					{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
+					db.dir.join("taker"),
+				);
+				const amend = change === "cwd" || change === "title";
+				const held = await taker.run({
+					op: "hold",
+					file: parentFile,
+					sessionDir: path.dirname(parentFile),
+					subagent: amend ? childFile : undefined,
+				});
+				expect([held.error, held.sessionFile]).toEqual([undefined, parentFile]);
+				expect((await db.leases(parentId)).map(claim => claim.pid)).toEqual([taker.pid]);
+				if (amend) {
+					const amended = await taker.run(
+						change === "cwd" ? { op: "amendSubagent", cwd: movedCwd } : { op: "amendSubagent", title },
+					);
+					expect([amended.error, amended.sessionId, amended.sessionFile]).toEqual([undefined, childId, childFile]);
+					expect(child.getHeader()?.cwd).toBe(cwd);
+				}
+				const original = (await db.row(childFile))?.content;
+
+				// The same lease loss can start the child's follow before the parent finishes flushing. Hold the
+				// parent's artifact copy open after its real writer has stored the child, so the follow still waits.
+				const copyStored = Promise.withResolvers<string>();
+				const finishCopy = Promise.withResolvers<void>();
+				const openWriter = storage.openWriter.bind(storage);
+				storage.openWriter = (file, options) => {
+					const writer = openWriter(file, options);
+					if (file !== childFile && path.basename(file) === "Worker.jsonl" && options?.flags === "w") {
+						const close = writer.close.bind(writer);
+						writer.close = async () => {
+							await close();
+							copyStored.resolve(file);
+							await finishCopy.promise;
+						};
+					}
+					return writer;
+				};
+				parent.appendMessage(userTurn("parent's turn after losing the lease"));
+				const parentFlushed = parent.flush();
+				cleanup.defer(async () => {
+					finishCopy.resolve();
+					await parentFlushed;
+				});
+				const target = await Promise.race([
+					copyStored.promise,
+					parentFlushed.then(() => {
+						throw new Error("the parent finished without copying the child journal");
+					}),
+				]);
+				const sibling = parent.getSessionFile();
+				if (!sibling) throw new Error("the parent has no sibling");
+				expect(sibling).not.toBe(parentFile);
+				expect(target).toBe(path.join(stemOf(sibling), "Worker.jsonl"));
+				expect(child.getSessionFile()).toBe(childFile);
+				const copied = await db.row(target);
+				if (!copied) throw new Error("the parent did not copy the child journal");
+				const other = await db.open({ claims: false });
+				let expectedId = childId;
+				let expectedTime = creationTime;
+				let expectedParent = parentFile;
+				let foreign: string | undefined;
+				if (change === "id") {
+					// Create a real, independent journal with the same initial cwd and parent as the live child.
+					const foreignFile = db.dir.join("independent.jsonl");
+					const independent = await SessionManager.open(foreignFile, undefined, other, {
+						...options,
+						initialCwd: cwd,
+						parentSession: parentFile,
+					});
+					try {
+						independent.appendMessage(createAssistantMessage("a rival's first turn"));
+						await independent.flush();
+						const row = await db.row(foreignFile);
+						const header = independent.getHeader();
+						if (!row || !header) throw new Error("the independent journal was not stored");
+						expectedId = header.id;
+						expect(expectedId).not.toBe(childId);
+						// Match the creation time at the destination so ID alone distinguishes these journal headers.
+						foreign = row.content.replace(
+							`"timestamp":${JSON.stringify(header.timestamp)}`,
+							`"timestamp":${JSON.stringify(creationTime)}`,
+						);
+					} finally {
+						await independent.close();
+					}
+				} else if (change === "timestamp") {
+					expectedTime = new Date(Date.parse(creationTime) - 1_000).toISOString();
+					foreign = copied.content.replace(
+						`"timestamp":${JSON.stringify(creationTime)}`,
+						`"timestamp":${JSON.stringify(expectedTime)}`,
+					);
+				} else if (change === "parent") {
+					const otherParentId = `${parentId.startsWith("e") ? "f" : "e"}${parentId.slice(1)}`;
+					expectedParent = parentFile.replace(`${parentId}.jsonl`, `${otherParentId}.jsonl`);
+					foreign = copied.content.replace(
+						`"parentSession":${JSON.stringify(parentFile)}`,
+						`"parentSession":${JSON.stringify(expectedParent)}`,
+					);
+				}
+				const replaceDestination = change === "id" || change === "timestamp" || change === "parent";
+				if (replaceDestination) {
+					if (foreign === undefined) throw new Error("no foreign journal to install");
+					expect(foreign).not.toBe(copied.content);
+					expect(Buffer.byteLength(foreign)).toBe(copied.byteLen);
+					await other.writeTextAtomic(target, foreign, { expectedSize: copied.byteLen });
+					expect((await db.row(target))?.content).toBe(foreign);
+				}
+				const before = (await collectSubSessions(sibling, { storage: other })).Worker;
+				expect(before?.header).toMatchObject({
+					id: expectedId,
+					timestamp: expectedTime,
+					parentSession: expectedParent,
+					cwd: change === "cwd" ? movedCwd : cwd,
+				});
+				if (change === "title") {
+					expect(before?.entries.some(entry => entry.type === "title_change" && entry.title === title)).toBe(true);
+				}
+
+				finishCopy.resolve();
+				await parentFlushed;
+				await child.flush();
+				const reply = "worker's late reply";
+				child.appendMessage(createAssistantMessage(reply));
+				const flush = await child.flush().then(
+					() => "saved",
+					() => "refused",
+				);
+
+				const exported = (await collectSubSessions(sibling, { storage: other })).Worker;
+				const hasLateReply = exported?.entries.some(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "assistant" &&
+						entry.message.content.some(block => block.type === "text" && block.text === reply),
+				);
+				expect({ headerId: exported?.header?.id, hasLateReply }).toEqual({
+					headerId: expectedId,
+					hasLateReply: !replaceDestination,
+				});
+				expect((await db.row(childFile))?.content).toBe(original);
+				if (replaceDestination) {
+					expect((await db.row(target))?.content).toBe(foreign);
+					expect(child.getSessionFile()).toBe(childFile);
+					expect(flush).toBe("refused");
+				} else {
+					expect(child.getSessionFile()).toBe(target);
+					expect(child.getSessionId()).toBe(childId);
+					expect(exported?.header).toMatchObject({ timestamp: creationTime, parentSession: parentFile });
+					expect(flush).toBe("saved");
+				}
+			}, 60_000);
+		}
 
 		it("does not follow a move-off its parent made before it closed: a later subagent transcript whose lease is lost forks", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");

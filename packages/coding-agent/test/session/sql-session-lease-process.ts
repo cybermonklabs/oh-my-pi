@@ -16,6 +16,8 @@
  *   the session first, and again right before each full write, so the append and every full write meet
  *   a changed file.
  * - `{ op: "appendSubagent", text }`: the same for the held subagent transcript.
+ * - `{ op: "amendSubagent", cwd }` or `{ op: "amendSubagent", title }`: claim the held subagent, then
+ *   change its recorded workspace at the same key or set its title.
  * - `{ op: "closeHeld" }`: close the held session's manager, leaving the subagent transcript's open.
  * - `{ op: "openSubagent", file }`: close the held subagent transcript's manager, if any, and open `file` as the
  *   held subagent transcript instead.
@@ -332,6 +334,19 @@ async function handle(command: Record<string, unknown>): Promise<Record<string, 
 				: appendTo(held, String(command.text));
 		case "appendSubagent":
 			return appendTo(subagent, String(command.text));
+		case "amendSubagent": {
+			if (!subagent) throw new Error("no subagent to amend");
+			await subagent.claimOpenedSession();
+			if (typeof command.cwd === "string") {
+				const file = subagent.getSessionFile();
+				if (!file) throw new Error("no subagent file");
+				await subagent.moveTo(command.cwd, path.dirname(file));
+			} else if (!(await subagent.setSessionName(String(command.title), "user"))) {
+				throw new Error("subagent rejected its title change");
+			}
+			await subagent.flush();
+			return { sessionFile: subagent.getSessionFile(), sessionId: subagent.getSessionId() };
+		}
 		case "closeHeld": {
 			await held?.close();
 			return { sessionFile: held?.getSessionFile() };
