@@ -1321,6 +1321,7 @@ interface StopUnwind {
 interface NextTurnTake {
 	readonly clear: symbol;
 	messages: CustomMessage[];
+	preserveAdvisors: boolean;
 }
 
 interface AcceptedAliasOwner {
@@ -1783,15 +1784,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeQueueDrainWaiters();
 	}
 
-	/** Put a record into the hidden next-prompt queue. An advisor card goes in parked: this push is
-	 *  the one way into that list, so marking here is what makes {@link #parkedWithoutTurnRecords}
-	 *  hold EVERY card the queue holds, whoever queued it and whenever a stop gets round to replaying
-	 *  it. Without that, a card a `deliverAs: "nextTurn"` send queues waits unmarked until a stop
-	 *  claims it ({@link abort}), and a prompt arriving in between takes it as its own input and
-	 *  persists it with `startedTurn: true` against a turn it was no part of. The take that leaves
-	 *  parked records behind cannot also be the reader that knows every way a card arrives. */
+	/** Put a record into the hidden next-prompt queue. An advisor card queued while a stop unwinds
+	 *  goes in parked: that stop's replay claims every card this queue holds ({@link abort}) and
+	 *  preserves it as a record of its own, so the card is owed a record from the moment it is
+	 *  queued. The mark closes the window between the queueing and that replay, in which
+	 *  {@link #takePromptNextTurnMessages} - which leaves parked records alone, and cannot also be
+	 *  the reader that knows every way a card arrives - would hand the card to a prompt as that
+	 *  prompt's input, to be persisted with `startedTurn: true` against a turn it was no part of.
+	 *  With no stop unwinding, a card queued hidden is ordinary next-prompt context: it rides the
+	 *  next prompt, and an abort takes back what that prompt did not send ({@link #endNextTurnTake}). */
 	#pushPendingNextTurnMessage(message: CustomMessage): void {
-		if (isAdvisorCard(message)) this.#parkedWithoutTurnRecords.add(message);
+		if (this.#stopUnwinds.size > 0 && isAdvisorCard(message)) this.#parkedWithoutTurnRecords.add(message);
 		this.#nextTurnMessageOrder.set(message, this.#nextTurnMessageSequence++);
 		this.#pendingNextTurnMessagesValue.push(message);
 		this.#wakeQueueDrainWaiters();
@@ -1836,17 +1839,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * A take that ends unclaimed returns where its queue would hold it: in the queue, in the rollback snapshot of the
-	 * switch still in progress whose clear came next, or nowhere after any other clear. No take holds an advisor card
-	 * to return: every card in the hidden queue is parked as it is queued ({@link #pushPendingNextTurnMessage}), and a
-	 * take leaves parked records where they are ({@link #takePromptNextTurnMessages}).
+	 * switch still in progress whose clear came next, or nowhere after any other clear. Abort's advisor preservation
+	 * waits for this outcome: a busy retry can still claim after abort, and must not both send and separately preserve
+	 * the same advice.
 	 */
 	#endNextTurnTake(take: NextTurnTake): void {
 		if (!this.#nextTurnTakes.delete(take) || take.messages.length === 0) return;
 		if (take.clear === this.#nextTurnQueueClear) {
-			this.#pendingNextTurnMessages = this.#nextTurnMessagesInOrder([
-				...take.messages,
-				...this.#pendingNextTurnMessages,
-			]);
+			const preserved = take.preserveAdvisors ? take.messages.filter(isAdvisorCard) : [];
+			const restored = take.preserveAdvisors
+				? take.messages.filter(message => !isAdvisorCard(message))
+				: take.messages;
+			this.#pendingNextTurnMessages = this.#nextTurnMessagesInOrder([...restored, ...this.#pendingNextTurnMessages]);
+			for (const message of preserved) this.#preserveAdvisorCard(message);
 			return;
 		}
 		for (const rollback of this.#nextTurnQueueRollbacks) {
@@ -16549,13 +16554,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Take the messages a prompt can own, leaving served-model notices for per-request context and
 	 *  the records {@link #parkWithoutTurnRecord} holds for {@link #flushParkedWithoutTurnRecords}.
-	 *  A parked record is owed a record of its own, never a turn's input, and an advisor card is
-	 *  parked as it enters the queue ({@link #pushPendingNextTurnMessage}), so this test does not
-	 *  rest on a stop having replayed the card first. The flush declines while ANY stop unwinds, so
-	 *  a card parked behind one run can still be waiting when a second stop is the only reason left,
-	 *  and a prompt arriving before that stop's drain would otherwise take the card and persist it
-	 *  with `startedTurn: true` against a turn it was no part of. Reaching the drain in the right
-	 *  state is not enough on its own; the race is against the prompt. */
+	 *  A parked record is owed a record of its own, never a turn's input: the flush declines while
+	 *  ANY stop unwinds, so a card parked behind one run can still be waiting when a second stop is
+	 *  the only reason left, and a prompt arriving before that stop's drain would otherwise take the
+	 *  card and persist it with `startedTurn: true` against a turn it was no part of. Reaching the
+	 *  drain in the right state is not enough on its own; the race is against the prompt. A card
+	 *  queued while a stop unwinds is marked as it is queued ({@link #pushPendingNextTurnMessage}),
+	 *  so the race against that stop's own replay does not decide this either. */
 	#takePromptNextTurnMessages(): NextTurnTake {
 		const pending = this.#pendingNextTurnMessagesValue;
 		const retained = (message: CustomMessage): boolean =>
@@ -16578,6 +16583,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const take: NextTurnTake = {
 			clear: this.#nextTurnQueueClear,
 			messages,
+			preserveAdvisors: false,
 		};
 		this.#nextTurnTakes.add(take);
 		return take;
@@ -19098,6 +19104,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const parkedAdvisorCards = this.#pendingNextTurnMessages.filter(isAdvisorCard);
 			if (parkedAdvisorCards.length > 0) {
 				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(m => !isAdvisorCard(m));
+			}
+			// Advice an unclaimed take holds is preserved only once the take ends unsent ({@link #endNextTurnTake}):
+			// a busy retry can still claim the take after this abort and send that advice itself.
+			for (const take of this.#nextTurnTakes) {
+				if (take.clear === this.#nextTurnQueueClear) take.preserveAdvisors = true;
 			}
 			for (const message of [...strandedMessages, ...parkedAdvisorCards]) {
 				if (isAdvisorCard(message)) this.#preserveAdvisorCard(message);
