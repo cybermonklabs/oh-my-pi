@@ -1063,7 +1063,8 @@ describe("subagent runtime fallback on a real provider error", () => {
 			[named, listed, other],
 			namedWorkerSettings({
 				"task.namedModelFallback": false,
-				// The named model still cools (45 to 75 s) when the listed one fails: past this bound the task ends.
+				// The named model cools (45 to 75 s) when the listed one fails, past this bound: an alternate
+				// cooling this far out is a dead end, so the walk hands the failed route back to the policy.
 				"retry.maxDelayMs": 1_000,
 				"retry.fallbackChains": { [NAMED]: [OTHER], [LISTED]: [OTHER], default: [OTHER] },
 			}),
@@ -1073,8 +1074,10 @@ describe("subagent runtime fallback on a real provider error", () => {
 		expect(listed.calls.length).toBeGreaterThan(0);
 		expect(other.calls).toHaveLength(0);
 		expect(result.exitCode).not.toBe(0);
-		// Both listed models cool past retry.maxDelayMs: the task ends with the stop that names the soonest of them.
-		expect(result.error).toContain("Every model this turn can use is cooling");
+		// With no route left but the list's last entry, the policy spends its remaining attempts there,
+		// and the turn ends on that route's own budget (`retry.maxRetries`) with the provider's text.
+		expect(result.error).toContain(`[${LISTED}]`);
+		expect(result.error).toContain("Retry budget exhausted after 2 retries");
 		expect(result.error).toContain(OVERLOADED);
 	});
 
