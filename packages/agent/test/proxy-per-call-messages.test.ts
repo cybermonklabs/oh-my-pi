@@ -137,4 +137,27 @@ describe("streamProxy as an Agent's stream function", () => {
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toBe("Session cost cap reached");
 	});
+
+	it("tells the dispatch hold of a request once the fetch accepted it, and not of one the fetch threw on", async () => {
+		const server = proxyServer();
+		let reports = 0;
+		const beforeDispatch = Object.assign(() => {}, { onDispatch: () => void reports++ });
+		const refusing = (() => {
+			throw new Error("refused locally before submitting");
+		}) as unknown as FetchImpl;
+		const refused = await streamProxy(createMockModel().model, { messages: [] }, {
+			authToken: "not-a-secret",
+			proxyUrl: PROXY_URL,
+			fetch: refusing,
+			beforeDispatch,
+		}).result();
+		expect({ stopReason: refused.stopReason, reports }).toEqual({ stopReason: "error", reports: 0 });
+		await streamProxy(createMockModel().model, { messages: [] }, {
+			authToken: "not-a-secret",
+			proxyUrl: PROXY_URL,
+			fetch: server.fetch,
+			beforeDispatch,
+		}).result();
+		expect({ requests: server.requests, reports }).toEqual({ requests: 1, reports: 1 });
+	});
 });

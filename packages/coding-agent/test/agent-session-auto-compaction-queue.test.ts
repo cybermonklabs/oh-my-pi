@@ -3,6 +3,7 @@ import { scheduler } from "node:timers/promises";
 import { Agent, AgentBusyError, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
+import type { DispatchHold } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -15,6 +16,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { retryOwnershipChecks } from "@oh-my-pi/pi-coding-agent/session/retry-ownership";
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
@@ -84,7 +86,12 @@ describe("AgentSession auto-compaction queue resume", () => {
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
+	/** Retry-ownership violations the transition reported during the test: each test must end with none. */
+	const violations: string[] = [];
+
 	beforeEach(async () => {
+		violations.length = 0;
+		retryOwnershipChecks.onViolation = violation => violations.push(violation);
 		vi.useFakeTimers();
 		useSummaryMethod = false;
 
@@ -215,6 +222,8 @@ describe("AgentSession auto-compaction queue resume", () => {
 				(globalThis as typeof globalThis & { __ompManualCompactCancel?: boolean }).__ompManualCompactCancel =
 					undefined;
 				vi.restoreAllMocks();
+				retryOwnershipChecks.onViolation = undefined;
+				expect(violations).toEqual([]);
 			}
 		}
 	});
@@ -2165,9 +2174,10 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 	it("settles a successful retry before active-goal compaction continuation starts", async () => {
 		// A retry can succeed with a non-empty text stop that is already over the
-		// active-goal compaction threshold. The successful message itself must
-		// close the retry lifecycle before agent_end routes into compaction, so
-		// early terminal routes cannot leave prompt/idle gates blocked.
+		// active-goal compaction threshold. The retry's own run answers it (on the
+		// mock stream): that answer closes the retry lifecycle before agent_end
+		// routes into compaction, so early terminal routes cannot leave prompt/idle
+		// gates blocked.
 		vi.useRealTimers();
 		const now = Date.now();
 		session.setGoalModeState({
@@ -2194,16 +2204,38 @@ describe("AgentSession auto-compaction queue resume", () => {
 		cfgRetryModelFallback.set(session.settings, false);
 
 		mockSchedulerWaitWithClock();
-		vi.spyOn(session.agent, "continue").mockImplementation(async () => {
-			session.agent.clearAllQueues();
+		// The retry's continuation runs a real run on the mock stream: it continues from the task's input and its
+		// request is answered over the threshold. The compaction's own continuation gets a short answer.
+		session.agent.replaceMessages([{ role: "user", content: "hello", timestamp: now - 2 }]);
+		const mainProvider = createMockModel({
+			id: "claude-sonnet-4-5",
+			provider: "anthropic",
+			responses: [
+				{
+					content: ["Recovered; continuing the active goal."],
+					usage: { input: 5000, output: 1000, cacheRead: 85000, cacheWrite: 0, totalTokens: 91000 },
+				},
+			],
+			handler: () => ({ content: ["Continued after compaction."] }),
 		});
+		session.agent.streamFn = (model, context, options) => {
+			// As a transport does: the request goes out past the loop's hold, which hears of it, before the model answers.
+			(options?.beforeDispatch as DispatchHold | undefined)?.onDispatch?.();
+			return mainProvider.stream(model, context, options);
+		};
+		session.agent.getApiKey = () => "test-key";
 
 		const { promise: retryStarted, resolve: onRetryStarted } = Promise.withResolvers<void>();
 		const { promise: retryEnded, resolve: onRetryEnded } = Promise.withResolvers<void>();
 		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
+		const order: string[] = [];
 		session.subscribe(event => {
 			if (event.type === "auto_retry_start") onRetryStarted();
-			if (event.type === "auto_retry_end") onRetryEnded();
+			if (event.type === "auto_retry_end") {
+				order.push(`retry end: ${event.success ? "success" : event.finalError}`);
+				onRetryEnded();
+			}
+			if (event.type === "auto_compaction_start") order.push(`compaction start: ${event.reason}`);
 			if (event.type === "auto_compaction_end") onCompactionDone();
 		});
 
@@ -2233,35 +2265,17 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await withTimeout(retryStarted, 1000, "Retry start timed out");
 		expect(session.isRetrying).toBe(true);
 
-		const recoveredOverThreshold = {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "Recovered; continuing the active goal." }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "stop" as const,
-			usage: {
-				input: 5000,
-				output: 1000,
-				cacheRead: 85000,
-				cacheWrite: 0,
-				totalTokens: 91000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: now,
-		};
-		session.agent.emitExternalEvent({ type: "message_end", message: recoveredOverThreshold });
-		await withTimeout(retryEnded, 1000, "Retry end timed out");
+		await withTimeout(retryEnded, 5_000, "Retry end timed out");
 		// Subscribers see auto_retry_end before the retry lifecycle closes behind
 		// the extension notification; the state must settle within the same task.
 		await scheduler.yield();
 		expect(session.isRetrying).toBe(false);
 
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [recoveredOverThreshold] });
-
-		await withTimeout(compactionDone, 1000, "Compaction end timed out");
+		await withTimeout(compactionDone, 5_000, "Compaction end timed out");
 		await session.waitForIdle();
 
+		expect(order.slice(0, 2)).toEqual(["retry end: success", "compaction start: threshold"]);
+		expect(mainProvider.calls.length).toBeGreaterThanOrEqual(1);
 		expect(getRuntimeSignals()).toContain("compaction:start:threshold");
 		expect(session.isRetrying).toBe(false);
 	});

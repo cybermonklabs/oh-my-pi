@@ -371,6 +371,43 @@ export interface PreparedInputSettlement {
 	finish(result: "accept" | "rollback"): void;
 }
 
+/**
+ * Where an event an agent run emitted stands among that agent's runs and model requests ({@link eventOrderOf}). Each
+ * run takes an ordinal when it starts, before any gate, hook or setup step, and each model request takes the next one
+ * when it goes out: one sequence, so two events compare across runs ({@link isLaterEventOrder}).
+ */
+export interface AgentEventOrder {
+	/** The ordinal the event's run took when it started. */
+	readonly run: number;
+	/** The run's newest ordinal when it emitted the event: its own, or that of the newest request it began. */
+	readonly ordinal: number;
+	/** The number of the model request the event answers ({@link modelRequestOf}), when it is a reply to one. */
+	readonly request?: number;
+	/**
+	 * The event came from outside the agent's runs ({@link Agent.emitExternalEvent}, or sent between runs): it has no
+	 * run of its own, and its ordinal is its arrival's.
+	 */
+	readonly external?: true;
+}
+
+/**
+ * What happens to each run of an {@link Agent}, reported synchronously as it happens ({@link Agent.setRunObserver}),
+ * by the run's ordinal ({@link AgentEventOrder.run}). Each report is made once per run.
+ */
+export interface AgentRunObserver {
+	/** The run took its ordinal: a continuation as it claims the agent, a prompt as its loop starts. */
+	started(run: number): void;
+	/**
+	 * The run has evidence that a request of it left: the transport accepted it, the provider answered it, or the
+	 * provider's own reply carried output. A request number, a local refusal or a local rewrite is no such evidence.
+	 */
+	sent(run: number): void;
+	/** {@link Agent.reset} left the run behind: it sends nothing more, and what it still emits is not the agent's. */
+	retired(run: number): void;
+	/** The run is over: it emits nothing more. */
+	ended(run: number): void;
+}
+
 /** Configuration for the agent loop. */
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model;
@@ -719,6 +756,27 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * the task to another model in a new run stops only where `turnBoundary` is true.
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
+
+	/**
+	 * Called once for each model request the loop makes, after every gate let it through and before the stream
+	 * function runs: returns the request's number. The reply that request produces (its answer, its error, or its
+	 * abort) carries the number on its `message_end` ({@link modelRequestOf}); an assistant message no request produced
+	 * (a gate's stop, an abort before the model call) carries none.
+	 */
+	beginModelRequest?: () => number;
+
+	/**
+	 * Called when the loop has evidence that its current model request left: the transport accepted it (its dispatch
+	 * hold heard of the send), the provider answered it (`onResponse`), or the provider's own reply carried output
+	 * before any local transform. Never for a request a hold, a guard or an abort stopped, or one still being built.
+	 */
+	onRequestEvidence?: () => void;
+
+	/**
+	 * Whether {@link Agent.reset} left this loop's run behind. Its dispatch hold then refuses (the attempt fails with
+	 * nothing sent), and the loop calls no stream function for it.
+	 */
+	isRunRetired?: () => boolean;
 
 	/**
 	 * Optional transform applied to tool call arguments before execution.

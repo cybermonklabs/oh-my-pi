@@ -268,12 +268,12 @@ function buildTransportFetch(
 				if (method === "POST") recordDispatchOrigin(model, input);
 				deadline?.resume();
 				// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
-				// the step above stopped: nothing between this and the call can still stop it. Told as the
-				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
-				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
-				// after the send, not ours.
-				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
+				// the step above stopped: nothing between this and the call can still stop it. Told once the call
+				// accepted the request (it returned without throwing), in the same synchronous step: a fetch that
+				// throws before it submits anything sent nothing. What a fetch runs before it returns (a gateway that
+				// answers in the call) is the provider's time either way: the answer is read only after this step.
 				const response = base(input, wireInit);
+				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
 				if (method === "POST" && !skipDispatchReport && holds.length > 0) {
 					observeWireRequest(holds, "http", model, input, wireInit?.headers, wireInit?.body);
 				}

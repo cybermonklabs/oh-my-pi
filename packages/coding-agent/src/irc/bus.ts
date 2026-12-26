@@ -66,10 +66,23 @@ export function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage): boolean 
 	return !msg.progress && (filter.repliesFrom?.includes(msg.from) ?? false);
 }
 
+/** A run ordinal is scoped to the session instance that issued it. */
+interface IrcSendRun {
+	readonly sessionKey: string;
+	readonly run: number;
+}
+
 /** When a send went out: wall-clock `ts`, and `seq` to order sends within one millisecond. */
 interface SendMark {
 	ts: number;
 	seq: number;
+	run?: IrcSendRun;
+}
+
+interface SentMarkHold {
+	count: number;
+	afterSequence: number;
+	marks: Map<string, Map<string, SendMark>>;
 }
 
 /** A send awaiting its delivery, and whether the bus forgot either end meanwhile (see {@link IrcBus.forgetAgent}). */
@@ -83,7 +96,7 @@ interface InFlightSend {
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
 const MAILBOX_CAP = 100;
 
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { sequence?: number };
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { sequence?: number; run?: IrcSendRun };
 
 export interface UnansweredSend {
 	to: string;
@@ -137,6 +150,8 @@ export interface IrcBusApi {
 	send(msg: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt>;
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
+	/** Runs in this session that sent `to` during a sent-mark hold, at or after `sinceTs`. */
+	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string): number[];
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
 	/** Reserve one sequence for all legs before discovery or revival. */
@@ -246,7 +261,7 @@ export class IrcBus implements IrcBusApi {
 	readonly #queuedSends = new Map<number, QueuedSend>();
 	readonly #queuedSendListeners = new Map<string, Set<() => void>>();
 	/** Open {@link holdSentMarks} holds, by agent. */
-	readonly #sentMarkHolds = new Map<string, number>();
+	readonly #sentMarkHolds = new Map<string, SentMarkHold>();
 	readonly #unsubscribe: () => void;
 
 	constructor(registry: AgentRegistryApi = AgentRegistry.global(), lifecycle?: AgentLifecycleApi) {
@@ -279,7 +294,7 @@ export class IrcBus implements IrcBusApi {
 	 * sent to that agent, so delivery, the receipt and the reply bookkeeping
 	 * all name the agent that received it.
 	 */
-	async send({ sequence, ...msg }: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+	async send({ sequence, run, ...msg }: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt> {
 		const queued = sequence === undefined ? undefined : this.#queuedSends.get(sequence);
 		const leg = queued?.from === msg.from ? queued.targets.get(msg.to) : undefined;
 		if (sequence !== undefined && !leg) {
@@ -290,6 +305,7 @@ export class IrcBus implements IrcBusApi {
 			if (resolved !== msg.to && resolved === msg.from) return ownTranscriptRefusal(msg.to, resolved);
 			const message: IrcMessage = { ...msg, to: resolved, id: Snowflake.next(), ts: queued?.at ?? Date.now() };
 			const mark: SendMark = { ts: message.ts, seq: sequence ?? ++this.#sendSeq };
+			const hold = this.#sentMarkHolds.get(message.from);
 			const flight: InFlightSend = { from: message.from, to: message.to, fromForgotten: false, toForgotten: false };
 			this.#inFlight.add(flight);
 			let receipt: IrcDeliveryReceipt;
@@ -307,9 +323,9 @@ export class IrcBus implements IrcBusApi {
 			if (recipientForgotten && !this.#keepsSentMarks(message.from)) return receipt;
 			// The receipt names who received it: the lifecycle can readdress the message.
 			if (message.progress) {
-				this.#record(this.#lastProgress, message.from, receipt.to, mark);
+				this.#recordSent(this.#lastProgress, message.from, receipt.to, { ...mark, run }, hold);
 			} else {
-				this.#record(this.#lastSent, message.from, receipt.to, mark);
+				this.#recordSent(this.#lastSent, message.from, receipt.to, { ...mark, run }, hold);
 				if (!recipientForgotten && !message.broadcast && !message.wakeRelay) {
 					this.#record(this.#lastDirect, message.from, receipt.to, mark);
 				}
@@ -318,6 +334,25 @@ export class IrcBus implements IrcBusApi {
 		} finally {
 			leg?.done.resolve();
 		}
+	}
+
+	#recordSent(
+		table: Map<string, Map<string, SendMark>>,
+		from: string,
+		to: string,
+		mark: SendMark,
+		hold: SentMarkHold | undefined,
+	): void {
+		this.#record(table, from, to, mark);
+		// A later run can overwrite the latest mark while the wake is still settling.
+		if (!hold || mark.seq <= hold.afterSequence || !mark.run) return;
+		let marks = hold.marks.get(to);
+		if (!marks) {
+			marks = new Map();
+			hold.marks.set(to, marks);
+		}
+		const key = `${mark.run.sessionKey}:${mark.run.run}`;
+		if ((marks.get(key)?.seq ?? 0) < mark.seq) marks.set(key, mark);
 	}
 
 	#record(table: Map<string, Map<string, SendMark>>, from: string, to: string, mark: SendMark): void {
@@ -390,16 +425,14 @@ export class IrcBus implements IrcBusApi {
 	 * releasing twice does nothing.
 	 */
 	holdSentMarks(agentId: string): () => void {
-		this.#sentMarkHolds.set(agentId, (this.#sentMarkHolds.get(agentId) ?? 0) + 1);
+		const hold = this.#sentMarkHolds.get(agentId) ?? { count: 0, afterSequence: this.#sendSeq, marks: new Map() };
+		hold.count++;
+		this.#sentMarkHolds.set(agentId, hold);
 		let released = false;
 		return () => {
 			if (released) return;
 			released = true;
-			const left = (this.#sentMarkHolds.get(agentId) ?? 1) - 1;
-			if (left > 0) {
-				this.#sentMarkHolds.set(agentId, left);
-				return;
-			}
+			if (--hold.count > 0) return;
 			this.#sentMarkHolds.delete(agentId);
 			this.forgetAgent(agentId);
 		};
@@ -410,13 +443,17 @@ export class IrcBus implements IrcBusApi {
 		return this.#sentMarkHolds.has(agentId) || isLive(this.#registry.get(agentId));
 	}
 
-	/**
-	 * Whether `from` successfully sent `to` anything, progress included, at or
-	 * after `sinceTs`. The wake-turn relay uses it to skip agents that already
-	 * answered their waker themselves, or promised it a later answer.
-	 */
+	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean {
 		return [this.#lastSent, this.#lastProgress].some(table => (table.get(from)?.get(to)?.ts ?? -1) >= sinceTs);
+	}
+
+	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string): number[] {
+		const runs: number[] = [];
+		for (const mark of this.#sentMarkHolds.get(from)?.marks.get(to)?.values() ?? []) {
+			if (mark.ts >= sinceTs && mark.run?.sessionKey === sessionKey) runs.push(mark.run.run);
+		}
+		return runs;
 	}
 
 	trackQueuedSend(

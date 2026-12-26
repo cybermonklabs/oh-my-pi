@@ -1,6 +1,7 @@
 /** Agent class that uses the agent-loop directly.
  * No transport abstraction - calls streamSimple via the loop.
  */
+import * as asyncHooks from "node:async_hooks";
 import { isPromise } from "node:util/types";
 import {
 	type ApiKey,
@@ -45,11 +46,15 @@ import {
 	agentLoop,
 	agentLoopContinue,
 	createSyntheticToolResultMessage,
+	eventOrderOf,
+	modelRequestOf,
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
 	steeringQueueState,
 	unpairedToolCallTail,
+	withEventOrder,
+	withModelRequest,
 } from "./agent-loop";
 import {
 	type AppendOnlyContextManager,
@@ -79,6 +84,7 @@ import type {
 	AgentRouteChange,
 	AgentRouteHook,
 	AgentRouteStop,
+	AgentRunObserver,
 	AgentRunRoute,
 	AgentState,
 	AgentTool,
@@ -100,6 +106,8 @@ import { isSoftToolRequirement } from "./types";
 
 /** The request {@link Agent.buildSideRequestContext} passes its provider-context transform. */
 const SIDE_REQUEST: ProviderContextRequest = { sideRequest: true };
+
+const executingRun = new asyncHooks.AsyncLocalStorage<{ agent: Agent; ordinal: number }>();
 
 /**
  * Default convertToLlm: Keep only LLM-compatible replay messages.
@@ -443,6 +451,12 @@ export interface AgentContinueOptions {
 	toolChoice?: ToolChoice;
 	/** A follow-up wake: the run starts only on the follow-up batch it accepts ({@link FollowUpWake}). */
 	followUpWake?: FollowUpWake;
+	/**
+	 * Called with the ordinal the run took as it claimed the agent ({@link Agent.eventOrdinal}), before any hook, gate
+	 * or setup step: every event the run emits carries it ({@link eventOrderOf}), so the claimer can tell its run's
+	 * events from another run's.
+	 */
+	onRunClaimed?: (runOrdinal: number) => void;
 }
 
 type FollowUpWake = {
@@ -708,8 +722,19 @@ export class Agent {
 	#onRouteChange?: AgentRouteChange;
 	/** The stop the last run ended with when its route hook let no request go out (`agent_end.stop`). */
 	#lastRunStop?: AgentRouteStop;
+	/** Model requests this agent's loops have made ({@link modelRequests}). */
+	#modelRequests = 0;
+	/** Ordinals this agent's runs and model requests took as each started, in one sequence ({@link eventOrdinal}). */
+	#ordinals = 0;
+	/** The ordinal a continuation's run took as it claimed the agent, until its loop starts ({@link #runLoop}). */
+	#claimedRunOrdinal: number | undefined;
+	/** The newest model request whose reply has not been emitted yet: a run that throws ends on its reply. */
+	#unansweredRequest: number | undefined;
 	/** The run in flight ({@link AgentRunState}); a run that ends clears it unless a newer run replaced it. */
 	#run?: AgentRunState;
+	/** Runs that took an ordinal and have not ended, with what the observer has heard of each ({@link setRunObserver}). */
+	readonly #liveRuns = new Map<number, { sent: boolean; retired: boolean }>();
+	#runObserver?: AgentRunObserver;
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#missingContextMessageProvider?: AgentLoopConfig["getMissingContextMessages"];
 	#telemetry?: AgentLoopConfig["telemetry"];
@@ -2088,6 +2113,73 @@ export class Agent {
 	}
 
 	/**
+	 * How many model requests this agent's loops have made: the number of the newest. Each reply carries the number of
+	 * the request it answers on its `message_end` ({@link modelRequestOf}), so a reply whose handling ends after newer
+	 * requests went out can tell that it is older.
+	 */
+	get modelRequests(): number {
+		return this.#modelRequests;
+	}
+
+	/**
+	 * The newest ordinal a run or a model request of this agent took. Each run takes one when it starts, before any gate,
+	 * hook or setup step, and each request the next when it goes out; every event a run emits carries its place
+	 * ({@link eventOrderOf}), so one that happened before a newer run or request started can tell that it is older.
+	 */
+	get eventOrdinal(): number {
+		return this.#ordinals;
+	}
+
+	/** The run executing this work, including tool calls dispatched inside a provider request. */
+	static executingRunOrdinal(agent: Agent | undefined): number | undefined {
+		const scope = executingRun.getStore();
+		if (!agent || scope?.agent !== agent) return undefined;
+		const run = agent.#liveRuns.get(scope.ordinal);
+		return run && !run.retired ? scope.ordinal : undefined;
+	}
+
+	/**
+	 * Reports what happens to each run of this agent ({@link AgentRunObserver}), synchronously, as it happens; `undefined`
+	 * stops the reports. One observer at a time; a report that throws is logged and changes nothing for the run.
+	 */
+	setRunObserver(observer: AgentRunObserver | undefined): void {
+		this.#runObserver = observer;
+	}
+
+	#reportRun(report: keyof AgentRunObserver, run: number): void {
+		const observer = this.#runObserver;
+		if (!observer) return;
+		try {
+			observer[report](run);
+		} catch (error) {
+			logger.warn("Agent run observer threw", {
+				report,
+				run,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	#runStarted(run: number): void {
+		this.#liveRuns.set(run, { sent: false, retired: false });
+		this.#reportRun("started", run);
+	}
+
+	/** Evidence that a request of `run` left ({@link AgentLoopConfig.onRequestEvidence}): reported once per run. */
+	#runSent(run: number): void {
+		const state = this.#liveRuns.get(run);
+		if (!state || state.sent || state.retired) return;
+		state.sent = true;
+		this.#reportRun("sent", run);
+	}
+
+	/** The run is over; reported once, by whichever of its `finally` blocks runs first. */
+	#runEnded(run: number): void {
+		if (!this.#liveRuns.delete(run)) return;
+		this.#reportRun("ended", run);
+	}
+
+	/**
 	 * The run's route ({@link AgentLoopConfig.chooseRoute}). A route other than the run's is installed here for the
 	 * run (its model, with the tokenizer and context window {@link setModel} fits, and its effort, with reasoning on
 	 * or off as the choice says), the host then follows it ({@link AgentRouteChange}), and the loop gets the agent's
@@ -2195,7 +2287,19 @@ export class Agent {
 		this.#missingContextMessageProvider = fn;
 	}
 
+	/**
+	 * Applies and sends an event from outside the agent's runs. An assistant reply takes an ordinal of its own as it
+	 * arrives ({@link eventOrderOf}, marked external): it comes after every run, request and external reply before it.
+	 * An event the caller stamped stays external too: nothing from outside the runs speaks for a run.
+	 */
 	emitExternalEvent(event: AgentEvent) {
+		const stamped = eventOrderOf(event);
+		if (stamped) {
+			if (!stamped.external) withEventOrder(event, { ...stamped, external: true });
+		} else if (event.type === "message_end" && event.message.role === "assistant") {
+			const ordinal = ++this.#ordinals;
+			withEventOrder(event, { run: ordinal, ordinal, external: true });
+		}
 		switch (event.type) {
 			case "message_start":
 			case "message_update":
@@ -2837,6 +2941,12 @@ export class Agent {
 	}
 
 	reset() {
+		// Every run still live is left behind: it sends nothing more (its dispatch hold refuses), and the observer hears it.
+		for (const [run, state] of this.#liveRuns) {
+			if (state.retired) continue;
+			state.retired = true;
+			this.#reportRun("retired", run);
+		}
 		if (this.#queuedMessageClaims.steering || this.#queuedMessageClaims.followUp) {
 			this.#abortController?.abort();
 			this.#abortController = undefined;
@@ -2940,8 +3050,13 @@ export class Agent {
 		this.#state.isStreaming = true;
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
+		// The run's ordinal, taken as it claims the agent: before the dequeue and preparation hooks below.
+		const runOrdinal = ++this.#ordinals;
+		this.#claimedRunOrdinal = runOrdinal;
+		this.#runStarted(runOrdinal);
 
 		try {
+			options?.onRunClaimed?.(runOrdinal);
 			const dequeueSignal = this.#continuationDequeueSignal(signal) ?? continuationAbortController.signal;
 			const firstTurnToolChoice = options?.toolChoice;
 			const followUpWake = options?.followUpWake;
@@ -3076,8 +3191,11 @@ export class Agent {
 
 			await this.#runLoop(undefined, { firstTurnToolChoice }, signal, true);
 		} finally {
+			// The run is over, whether or not a loop ran (a claim that dequeued nothing, a throw before the loop).
+			this.#runEnded(runOrdinal);
 			this.#restoreUndeliveredQueuedMessages(continuationAbortController);
 			resolve();
+			if (this.#claimedRunOrdinal === runOrdinal) this.#claimedRunOrdinal = undefined;
 			if (this.#abortController === continuationAbortController) {
 				this.#state.isStreaming = false;
 				this.#state.streamMessage = null;
@@ -3118,6 +3236,28 @@ export class Agent {
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
+		// The run's place among this agent's runs and requests, taken before any gate, hook or setup step (a continuation
+		// took it as it claimed the agent). Every event the run emits carries it: the run's ordinal, that of the newest
+		// request it began, and the request a reply answers.
+		const claimedOrdinal = runStateClaimed ? this.#claimedRunOrdinal : undefined;
+		this.#claimedRunOrdinal = undefined;
+		const runOrdinal = claimedOrdinal ?? ++this.#ordinals;
+		// A continuation's claim reported its run; a prompt's run starts here (see the `try` below).
+		const ownsRunReport = claimedOrdinal === undefined;
+		let runNewestOrdinal = runOrdinal;
+		const requestOrdinals = new Map<number, number>();
+		const stamp = <E extends AgentEvent>(event: E): E => {
+			const request = modelRequestOf(event);
+			if (request === undefined) return withEventOrder(event, { run: runOrdinal, ordinal: runNewestOrdinal });
+			return withEventOrder(event, {
+				run: runOrdinal,
+				ordinal: requestOrdinals.get(request) ?? runNewestOrdinal,
+				request,
+			});
+		};
+		// Every event the run emits goes through this one path, bound to the run: an emission that ends late (a Cursor
+		// result transform awaited past a reset and a newer run) still carries this run's place.
+		const emit = (event: AgentEvent): void => this.#emit(stamp(event));
 		const model = this.#state.model;
 		if (!model) throw new Error("No model configured");
 
@@ -3334,6 +3474,14 @@ export class Agent {
 					return this.commitInputThinking?.(messages, requestModel);
 				}
 			},
+			onRequestEvidence: () => this.#runSent(runOrdinal),
+			isRunRetired: () => this.#liveRuns.get(runOrdinal)?.retired === true,
+			beginModelRequest: () => {
+				this.#unansweredRequest = ++this.#modelRequests;
+				runNewestOrdinal = ++this.#ordinals;
+				requestOrdinals.set(this.#modelRequests, runNewestOrdinal);
+				return this.#modelRequests;
+			},
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal, call) => {
@@ -3503,14 +3651,22 @@ export class Agent {
 		const completedToolCallIds = new Set<string>();
 		let turnOpen = false;
 
+		if (ownsRunReport) this.#runStarted(runOrdinal);
 		try {
 			options?.dequeued?.onClaimed?.();
-			const stream = messages
-				? agentLoop(messages, context, config, loopSignal, this.streamFn)
-				: agentLoopContinue(context, config, loopSignal, this.streamFn);
+			// A request a superseded run left unanswered is not this run's.
+			this.#unansweredRequest = undefined;
+			const stream = executingRun.run({ agent: this, ordinal: runOrdinal }, () =>
+				messages
+					? agentLoop(messages, context, config, loopSignal, this.streamFn)
+					: agentLoopContinue(context, config, loopSignal, this.streamFn),
+			);
 
 			for await (let event of stream) {
 				if (this.#abortController !== loopAbortController) return;
+				// A run `reset()` left behind is not the agent's any more: what it still emits reaches neither the
+				// transcript nor the listeners (its end is still reported, in the `finally` below).
+				if (this.#liveRuns.get(runOrdinal)?.retired) continue;
 				// Withdrawn input the loop already holds for this run never reaches the transcript.
 				if (event.type === "message_start" || event.type === "message_end") {
 					if (this.#withdrawnMessages.get(loopAbortController)?.has(event.message)) continue;
@@ -3541,10 +3697,16 @@ export class Agent {
 
 					case "message_end":
 						partial = null;
+						if (modelRequestOf(event) === this.#unansweredRequest) this.#unansweredRequest = undefined;
 						// Check if this is an assistant message with buffered Cursor tool results.
 						// If so, split the message to emit tool results at the correct position.
 						if (event.message.role === "assistant" && this.#cursorToolResultBuffer.length > 0) {
-							await this.#emitCursorSplitAssistantMessage(event.message as AssistantMessage);
+							await this.#emitCursorSplitAssistantMessage(
+								event.message as AssistantMessage,
+								modelRequestOf(event),
+								emit,
+								() => this.#abortController === loopAbortController && !this.#liveRuns.get(runOrdinal)?.retired,
+							);
 							continue; // Skip default emit - split method handles everything
 						}
 						this.#state.streamMessage = null;
@@ -3574,11 +3736,17 @@ export class Agent {
 				}
 
 				// Emit to listeners
-				this.#emit(event);
+				emit(event);
 			}
 
-			// Handle any remaining partial message
-			if (partial && partial.role === "assistant" && Array.isArray(partial.content) && partial.content.length > 0) {
+			// Handle any remaining partial message (a run a reset left behind appends nothing)
+			if (
+				partial &&
+				partial.role === "assistant" &&
+				Array.isArray(partial.content) &&
+				partial.content.length > 0 &&
+				!this.#liveRuns.get(runOrdinal)?.retired
+			) {
 				const onlyEmpty = !partial.content.some(
 					c =>
 						(c.type === "thinking" && c.thinking.trim().length > 0) ||
@@ -3595,6 +3763,12 @@ export class Agent {
 			}
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
+			// A run a reset left behind (its hold refused with `RunRetiredError`, say) writes no reply into the history the
+			// reset cleared.
+			if (this.#liveRuns.get(runOrdinal)?.retired) return;
+			// The run ends on the reply to the request it was making, if it made one: that request's number goes with it.
+			const request = this.#unansweredRequest;
+			this.#unansweredRequest = undefined;
 			const stoppedForAbort = loopSignal.aborted;
 			const errorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
@@ -3621,7 +3795,11 @@ export class Agent {
 			const pendingTransforms = this.#cursorToolResultBuffer
 				.filter(entry => entry.pending !== undefined)
 				.map(entry => entry.pending);
-			if (pendingTransforms.length > 0) await Promise.all(pendingTransforms);
+			if (pendingTransforms.length > 0) {
+				await Promise.all(pendingTransforms);
+				// A reset (or a newer run) during that wait: this run writes nothing more.
+				if (this.#abortController !== loopAbortController || this.#liveRuns.get(runOrdinal)?.retired) return;
+			}
 			const bufferedCursorResults = this.#cursorToolResultBuffer.map(({ toolResult }) => toolResult);
 			const bufferedCursorContext = joinAdditionalContext(
 				this.#cursorToolResultBuffer.map(({ additionalContext }) => additionalContext),
@@ -3663,24 +3841,24 @@ export class Agent {
 
 			if (shouldEmitVisibleError) {
 				if (!turnOpen) {
-					this.#emit({ type: "turn_start" });
+					emit({ type: "turn_start" });
 					turnOpen = true;
 				}
 				if (!hadAssistantStart) {
 					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
+					emit({ type: "message_start", message: errorMsg });
 				}
 				this.#state.streamMessage = null;
 				this.appendMessage(errorMsg);
 				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
+				emit(withModelRequest({ type: "message_end", message: errorMsg }, request));
 				const toolResults: ToolResultMessage[] = [];
 				this.#cursorToolResultBuffer = [];
 				const bufferedCursorToolCallIds = new Set(bufferedCursorResults.map(({ toolCallId }) => toolCallId));
 				for (const toolResult of bufferedCursorResults) {
 					this.appendMessage(toolResult);
-					this.#emit({ type: "message_start", message: toolResult });
-					this.#emit({ type: "message_end", message: toolResult });
+					emit({ type: "message_start", message: toolResult });
+					emit({ type: "message_end", message: toolResult });
 					toolResults.push(toolResult);
 				}
 				for (const block of errorMsg.content) {
@@ -3688,14 +3866,14 @@ export class Agent {
 					if (bufferedCursorToolCallIds.has(block.id)) continue;
 					// The provider's text, so `details` only — never the model's view.
 					const toolResult = createSyntheticToolResultMessage(block, "error", { upstreamError: errorMessage });
-					this.#emit({
+					emit({
 						type: "tool_execution_start",
 						toolCallId: block.id,
 						toolName: block.name,
 						args: block.arguments,
 						intent: block.intent,
 					});
-					this.#emit({
+					emit({
 						type: "tool_execution_end",
 						toolCallId: block.id,
 						toolName: block.name,
@@ -3703,34 +3881,36 @@ export class Agent {
 						isError: true,
 					});
 					this.appendMessage(toolResult);
-					this.#emit({ type: "message_start", message: toolResult });
-					this.#emit({ type: "message_end", message: toolResult });
+					emit({ type: "message_start", message: toolResult });
+					emit({ type: "message_end", message: toolResult });
 					toolResults.push(toolResult);
 				}
 				const agentEndMessages: AgentMessage[] = [errorMsg, ...toolResults];
 				if (bufferedCursorContext !== undefined) {
-					agentEndMessages.push(this.#emitCursorAdditionalContext(bufferedCursorContext));
+					agentEndMessages.push(this.#emitCursorAdditionalContext(bufferedCursorContext, emit));
 				}
-				this.#emit({ type: "turn_end", message: errorMsg, toolResults });
+				emit({ type: "turn_end", message: errorMsg, toolResults });
 				turnOpen = false;
-				this.#emit({ type: "agent_end", messages: agentEndMessages });
+				emit({ type: "agent_end", messages: agentEndMessages });
 			} else {
 				// Context hooks can reject on abort before provider streaming starts.
 				// Publish the boundary just like a streaming abort so subscribers can
 				// persist it and recover the interrupted turn after a reload.
-				if (!turnOpen) this.#emit({ type: "turn_start" });
+				if (!turnOpen) emit({ type: "turn_start" });
 				if (!hadAssistantStart) {
 					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
+					emit({ type: "message_start", message: errorMsg });
 				}
 				this.#state.streamMessage = null;
 				this.appendMessage(errorMsg);
 				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
-				this.#emit({ type: "turn_end", message: errorMsg, toolResults: [] });
-				this.#emit({ type: "agent_end", messages: [errorMsg] });
+				emit(withModelRequest({ type: "message_end", message: errorMsg }, request));
+				emit({ type: "turn_end", message: errorMsg, toolResults: [] });
+				emit({ type: "agent_end", messages: [errorMsg] });
 			}
 		} finally {
+			// Before the prompt resolves: whoever waits on it finds the run's end reported.
+			this.#runEnded(runOrdinal);
 			this.#isPaused = false;
 			if (this.#run === run) this.#run = undefined;
 			this.#restoreUndeliveredQueuedMessages(loopAbortController);
@@ -3747,7 +3927,12 @@ export class Agent {
 		}
 	}
 
+	/**
+	 * Sends `e` to the listeners, stamped with its place ({@link eventOrderOf}): a run's events come stamped through that
+	 * run's own emitter; any other event is stamped external, at the agent's newest ordinal.
+	 */
 	#emit(e: AgentEvent) {
+		if (!eventOrderOf(e)) withEventOrder(e, { run: this.#ordinals, ordinal: this.#ordinals, external: true });
 		for (const listener of this.#listeners) {
 			try {
 				const result = listener(e) as unknown;
@@ -3781,7 +3966,14 @@ export class Agent {
 	 * toolCall blocks; it also copied `preambleText` into every text block on
 	 * multi-text turns, producing duplicated text on replay.
 	 */
-	async #emitCursorSplitAssistantMessage(assistantMessage: AssistantMessage): Promise<void> {
+	async #emitCursorSplitAssistantMessage(
+		assistantMessage: AssistantMessage,
+		request: number | undefined,
+		/** The emitter of the run the message ends: it stamps that run's place ({@link eventOrderOf}). */
+		emit: (event: AgentEvent) => void,
+		/** Whether the run still owns the agent after the transforms' wait (a reset or a newer run ends that). */
+		stillOwns: () => boolean,
+	): Promise<void> {
 		const buffer = this.#cursorToolResultBuffer;
 		this.#cursorToolResultBuffer = [];
 		this.#cursorToolResultDrain = buffer;
@@ -3789,20 +3981,23 @@ export class Agent {
 			// Keep the detached batch observable while its transforms finish.
 			const pending = buffer.filter(entry => entry.pending !== undefined).map(entry => entry.pending);
 			if (pending.length > 0) await Promise.all(pending);
+			// A reset or a newer run during that wait: the retired run appends and emits nothing more.
+			if (!stillOwns()) return;
 
 			this.#state.streamMessage = null;
 			this.appendMessage(assistantMessage);
-			this.#emit({ type: "message_end", message: assistantMessage });
+			emit(withModelRequest({ type: "message_end", message: assistantMessage }, request));
 
 			for (const { toolResult } of buffer) {
-				this.#emit({ type: "message_start", message: toolResult });
+				emit({ type: "message_start", message: toolResult });
 				this.appendMessage(toolResult);
-				this.#emit({ type: "message_end", message: toolResult });
+				emit({ type: "message_end", message: toolResult });
 			}
 			const additionalContext = joinAdditionalContext(buffer.map(entry => entry.additionalContext));
-			if (additionalContext !== undefined) this.#emitCursorAdditionalContext(additionalContext);
+			if (additionalContext !== undefined) this.#emitCursorAdditionalContext(additionalContext, emit);
 		} finally {
-			this.#cursorToolResultDrain = undefined;
+			// Clear only this batch's drain record: a newer run's drain stays.
+			if (this.#cursorToolResultDrain === buffer) this.#cursorToolResultDrain = undefined;
 		}
 	}
 
@@ -3812,11 +4007,11 @@ export class Agent {
 	 * those tools server-side mid-stream, so the context reaches the next
 	 * provider request instead of the current one.
 	 */
-	#emitCursorAdditionalContext(text: string): AgentMessage {
+	#emitCursorAdditionalContext(text: string, emit: (event: AgentEvent) => void): AgentMessage {
 		const message = createAdditionalContextMessage(text);
-		this.#emit({ type: "message_start", message });
+		emit({ type: "message_start", message });
 		this.appendMessage(message);
-		this.#emit({ type: "message_end", message });
+		emit({ type: "message_end", message });
 		return message;
 	}
 }

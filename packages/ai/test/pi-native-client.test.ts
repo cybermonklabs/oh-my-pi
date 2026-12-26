@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, type Mock, mock, spyOn } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { encodeStream } from "@oh-my-pi/pi-ai/providers/pi-native-server";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -241,6 +242,25 @@ describe("streamPiNative request shape", () => {
 
 		const body = JSON.parse(captured.init?.body as string);
 		expect(body.options.requestMetadata).toEqual({ team: "growth", environment: "staging", run: "42" });
+	});
+
+	it("reports a pi-native send once through streamSimple's transport, and none for a call a guard held", async () => {
+		let reports = 0;
+		let sends = 0;
+		const fetchImpl: FetchImpl = (async () => {
+			sends++;
+			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
+		}) as FetchImpl;
+		const beforeDispatch = Object.assign(() => {}, { onDispatch: () => void reports++ });
+		await streamSimple(fakeModel(), baseContext, { apiKey: "gw-bearer", fetch: fetchImpl, beforeDispatch }).result();
+		expect({ reports, sends }).toEqual({ reports: 1, sends: 1 });
+		const removeGuard = addModelCallGuard({ refuse: () => "held for the test" });
+		try {
+			await streamSimple(fakeModel(), baseContext, { apiKey: "gw-bearer", fetch: fetchImpl, beforeDispatch }).result();
+		} finally {
+			removeGuard();
+		}
+		expect({ reports, sends }).toEqual({ reports: 1, sends: 1 });
 	});
 
 	it("forwards a model-configured User-Agent override across the pi-native wire", async () => {

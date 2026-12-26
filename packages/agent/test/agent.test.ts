@@ -1476,6 +1476,64 @@ describe("Agent", () => {
 		});
 	});
 
+	it.each(["done", "fail"] as const)(
+		"writes nothing from a run a reset left behind while a Cursor transform was held (stream %s)",
+		async ending => {
+			const mock = createMockModel({ responses: [] });
+			const toolCall = {
+				type: "toolCall" as const,
+				id: `cursor-tool-reset-${ending}`,
+				name: "shell",
+				arguments: { command: "pwd" },
+				[kCursorExecResolved]: true,
+			};
+			const started = createAssistantMessage([toolCall]);
+			const realToolResult: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				content: [{ type: "text", text: "original" }],
+				isError: false,
+				timestamp: Date.now(),
+			};
+			const gate = Promise.withResolvers<void>();
+			const transformStarted = Promise.withResolvers<void>();
+			const agent = new Agent({
+				initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+				cursorOnToolResult: async message => {
+					transformStarted.resolve();
+					await gate.promise;
+					return { ...message, content: [{ type: "text" as const, text: "transformed" }] };
+				},
+				streamFn: (_model, _context, options) => {
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => {
+						void options?.cursorOnToolResult?.(realToolResult);
+						stream.push({ type: "start", partial: started });
+						if (ending === "done") stream.push({ type: "done", reason: "stop", message: started });
+						else stream.fail(new Error("connection reset mid-transform"));
+					});
+					return stream;
+				},
+			});
+			const afterReset: string[] = [];
+			let reset = false;
+			agent.subscribe(event => {
+				if (reset) afterReset.push(event.type);
+			});
+			const turn = agent.prompt("trigger").catch(() => {});
+			await transformStarted.promise;
+			// Let the run reach its wait on the held transform (the assistant drain, or the error path's wait).
+			for (let i = 0; i < 5; i++) await new Promise<void>(resolve => setImmediate(resolve));
+			agent.reset();
+			reset = true;
+			gate.resolve();
+			await turn;
+			// The left-behind run appends and emits nothing after the reset: the history the reset cleared stays empty.
+			expect({ messages: agent.state.messages, afterReset }).toEqual({ messages: [], afterReset: [] });
+		},
+	);
+
 	it("exposes buffered Cursor results until the assistant drain empties them", async () => {
 		const mock = createMockModel({ responses: [] });
 		const toolCall = {

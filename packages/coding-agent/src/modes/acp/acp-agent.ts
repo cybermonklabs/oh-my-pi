@@ -407,6 +407,13 @@ type ManagedSessionRecord = {
 	// inside the dispatch window). Marked by cancel(); consumed at slot
 	// creation so a stop never leaves a prompt streaming behind the client's back.
 	pendingPromptDispatches: Array<PromptDispatchCancellation>;
+	/**
+	 * The stop of an autonomous run, which owns no client prompt slot. The next prompt waits for it
+	 * exactly as it waits for a cancelled client turn's cleanup: without that wait the prompt is
+	 * admitted while the stop is still unwinding, so a steer during its setup reads the outgoing
+	 * run and a steer after it goes live loses the ownership the stop's completion clears.
+	 */
+	autonomousCancelCleanup: Promise<void> | undefined;
 	liveMessageId: string | undefined;
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
@@ -1311,6 +1318,14 @@ export class AcpAgent implements Agent {
 					await previousTurn.promise.catch(() => undefined);
 					await previousTurn.cleanup;
 				}
+				// The same wait for a cancel that stopped an autonomous run: it has no prompt slot of
+				// its own, so this is the only place its unwind can be awaited before a new prompt is
+				// admitted on the session it is still tearing down.
+				const autonomousCleanup = record.autonomousCancelCleanup;
+				if (autonomousCleanup) {
+					record.autonomousCancelCleanup = undefined;
+					await autonomousCleanup;
+				}
 				this.#throwIfRecordClosed(record);
 
 				const converted = this.#convertPromptBlocks(params.prompt);
@@ -1658,17 +1673,23 @@ export class AcpAgent implements Agent {
 			() => timeoutGate.reject(new Error("ACP cancel cleanup timed out")),
 			this.#cancelCleanupTimeoutMs,
 		);
-		try {
-			await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeoutGate.promise]);
-		} catch (error: unknown) {
-			logger.warn("ACP cancel cleanup timed out; closing session", {
-				acpSessionId: record.protocolSessionId,
-				error,
-			});
-			await this.#closeManagedSession(record.protocolSessionId, record);
-		} finally {
-			clearTimeout(timer);
-		}
+		// Published before the first await so a prompt this client sends next waits for this stop to
+		// finish unwinding, the way a cancelled client turn's own cleanup makes it wait.
+		const unwind = (async (): Promise<void> => {
+			try {
+				await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeoutGate.promise]);
+			} catch (error: unknown) {
+				logger.warn("ACP cancel cleanup timed out; closing session", {
+					acpSessionId: record.protocolSessionId,
+					error,
+				});
+				await this.#closeManagedSession(record.protocolSessionId, record);
+			} finally {
+				clearTimeout(timer);
+			}
+		})();
+		record.autonomousCancelCleanup = unwind;
+		await unwind;
 	}
 
 	/**
@@ -2047,6 +2068,7 @@ export class AcpAgent implements Agent {
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
 			promptTurn: undefined,
+			autonomousCancelCleanup: undefined,
 			promptQueue: { promise: Promise.resolve(), release: undefined },
 			liveMessageId: undefined,
 			liveMessageProgress: undefined,

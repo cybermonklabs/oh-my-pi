@@ -540,7 +540,8 @@ export interface SessionAdvisorsHost {
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	isDisposed(): boolean;
-	abortInProgress(): boolean;
+	/** Whether a stop that is still unwinding ended the run a card would reach. */
+	stopEndedActiveRun(): boolean;
 	allowAgentInitiatedTurns(): boolean;
 	planModeState(): PlanModeState | undefined;
 	clientBridge(): ClientBridge | undefined;
@@ -1873,7 +1874,7 @@ export class SessionAdvisors {
 			// counts `#promptInFlightCount` during post-turn unwind). Only a running
 			// loop consumes a steer at its next boundary.
 			streaming: this.#host.agent.state.isStreaming && !this.#preserveTerminalYieldAdvice,
-			aborting: this.#host.abortInProgress(),
+			aborting: this.#host.stopEndedActiveRun(),
 			terminalAnswerNoQueuedWork,
 			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
 		});
@@ -1939,7 +1940,7 @@ export class SessionAdvisors {
 			autoResumeSuppressed: this.#advisorAutoResumeSuppressed,
 			preserveOnly: this.#preserveAdvisorAdvice,
 			streaming: false,
-			aborting: this.#host.abortInProgress(),
+			aborting: this.#host.stopEndedActiveRun(),
 			terminalAnswerNoQueuedWork: this.#hasTerminalTextAnswerWithoutQueuedWork(),
 			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
 		});

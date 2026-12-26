@@ -1,4 +1,4 @@
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { AsyncJobManagerApi } from "../async/job-manager";
@@ -10,9 +10,10 @@ import {
 	resolveRosterRoot,
 	rosterRestorePending,
 } from "../registry/persisted-agents";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
-import { IrcBus } from "./bus";
+import { IrcBus, type IrcSend } from "./bus";
 
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 
@@ -72,6 +73,13 @@ interface SendOrder {
 	signal: AbortSignal;
 }
 
+function captureSendingRun({ registry, senderId }: SendContext): IrcSend["run"] {
+	const sender = registry.get(senderId)?.session;
+	const localSender = sender && isLocalAgentSession(sender) ? sender : undefined;
+	const run = Agent.executingRunOrdinal(localSender?.agent);
+	return localSender && run !== undefined ? { sessionKey: localSender.instanceKey, run } : undefined;
+}
+
 /** Reserve routing order before a remote manager can start the job body. */
 export function enqueueSend(
 	manager: AsyncJobManagerApi | undefined,
@@ -89,6 +97,7 @@ export function enqueueSend(
 	let jobId: string;
 	const broadcast = to === "all";
 	try {
+		const sendingRun = captureSendingRun(deps);
 		const targets = broadcast ? registry.listVisibleTo(from).map(ref => ref.id) : [to];
 		const lookupRoot =
 			!broadcast && sessionFileHint && storage && !(storage instanceof FileSessionStorage) && !registry.get(to)
@@ -104,7 +113,7 @@ export function enqueueSend(
 			broadcast ? "Broadcast message" : `Message to ${to}`,
 			async ({ signal }) => {
 				try {
-					const result = await deliverSend(deps, params, { sequence, targets, signal });
+					const result = await deliverSend(deps, params, sendingRun, { sequence, targets, signal });
 					const text = result.content.find(part => part.type === "text")?.text ?? "Message delivery failed.";
 					if (result.isError || result.details?.receipts?.some(receipt => receipt.outcome === "failed")) {
 						throw new Error(text);
@@ -136,7 +145,7 @@ export async function executeSend(
 	deps: SendContext,
 	params: SendParams,
 ): Promise<AgentToolResult<CoordinationDetails>> {
-	return validateSend(deps, params) ?? (await deliverSend(deps, params));
+	return validateSend(deps, params) ?? (await deliverSend(deps, params, captureSendingRun(deps)));
 }
 
 function validateSend(deps: SendContext, params: SendParams): AgentToolResult<CoordinationDetails> | undefined {
@@ -161,6 +170,7 @@ function validateSend(deps: SendContext, params: SendParams): AgentToolResult<Co
 async function deliverSend(
 	{ registry, senderId, sessionFileHint, storage }: SendContext,
 	params: SendParams,
+	sendingRun: IrcSend["run"],
 	order?: SendOrder,
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const to = params.to.trim();
@@ -198,6 +208,7 @@ async function deliverSend(
 						to: target,
 						body: params.message,
 						sequence: order?.sequence,
+						run: sendingRun,
 						...(isBroadcast ? { broadcast: true } : {}),
 						...(params.progress ? { progress: true } : {}),
 					},
