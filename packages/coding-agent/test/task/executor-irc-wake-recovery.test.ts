@@ -1,0 +1,1115 @@
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { logger, withTimeout } from "@oh-my-pi/pi-utils";
+import {
+	CONTEXT_OVERFLOW,
+	clockAt,
+	OPUS_ROUTE,
+	type RouteRequest,
+	routesOf,
+	SOL_ROUTE,
+	seedTurns,
+	useRouteRows,
+} from "../helpers/model-route-rows";
+
+const rows = useRouteRows({ name: "executor-irc-wake-recovery" });
+const parent = "WakeParent";
+const child = "WakeChild";
+const report = "The successor verified the change.";
+const rateLimit = "429 rate_limit_error: tokens per minute quota exceeded";
+
+/** How the parent's message reaches the idle child: an IRC send that wakes it, or an idle yield-queue delivery. */
+type WakePath = "woken" | "idle";
+const paths: WakePath[] = ["woken", "idle"];
+
+const replies: Record<"report" | "empty" | "abort", MockResponse> = {
+	report: { content: [report] },
+	empty: { content: [], stopReason: "length" },
+	abort: { content: [], stopReason: "aborted", errorMessage: "Cancelled during recovery." },
+};
+
+const retrying = { chains: { [SOL_ROUTE]: [OPUS_ROUTE] }, settings: { "retry.rateLimitWalksChain": true } };
+/** A length stop below the compaction threshold is sent again (`incomplete-retry`). */
+const resendsLengthStops = {
+	"compaction.enabled": true,
+	"compaction.methodOrder": ["shake"],
+	"compaction.keepRecentTokens": 1,
+	"contextPromotion.enabled": false,
+};
+
+function watchWakeJob() {
+	const manager = new AsyncJobManager({});
+	const deliveries: string[] = [];
+	const settlements = vi.fn();
+	manager.registerDeliverySink(parent, (_jobId, text) => {
+		deliveries.push(text);
+	});
+	manager.onJobSettled(settlements);
+	return { manager, deliveries, settlements };
+}
+
+function monitorWake(live: AgentSession, maxRuntimeMs?: number): void {
+	AgentRegistry.global().register({
+		id: child,
+		displayName: child,
+		kind: "sub",
+		parentId: parent,
+		session: live,
+		status: "idle",
+	});
+	attachIrcWakeTurnMonitor(live, {
+		id: child,
+		agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+		structured: false,
+		storeMaskCwd: rows.dir,
+		maxRuntimeMs,
+	});
+	live.yieldQueue.register<string>("parent-wake", {
+		build: ([message]) => ({
+			role: "custom",
+			customType: "irc:incoming",
+			content: message!,
+			display: false,
+			details: { id: "request-report", from: parent, message },
+			attribution: "agent",
+			timestamp: Date.now(),
+		}),
+	});
+}
+
+/**
+ * Sends the parent's message. A woken child gets it over the IRC bus, which marks the send as unanswered until the
+ * child answers; an idle delivery can return before asynchronous maintenance schedules the next run.
+ */
+async function wake(live: AgentSession, path: WakePath, body = "Report your findings."): Promise<void> {
+	if (path === "idle") {
+		await withTimeout(live.yieldQueue.enqueueWithReceipt("parent-wake", body), 5_000, "The wake was not delivered");
+		return;
+	}
+	if (!AgentRegistry.global().get(parent)) {
+		const owner = rows.session({ model: rows.sol, answer: () => ({ content: ["Unused parent"] }) }).live;
+		AgentRegistry.global().register({
+			id: parent,
+			displayName: parent,
+			kind: "main",
+			session: owner,
+			status: "idle",
+		});
+	}
+	const sent = await IrcBus.global().send({ from: parent, to: child, body });
+	expect(sent.outcome).toBe("woken");
+}
+
+async function settleWake(live: AgentSession, manager: AsyncJobManager): Promise<void> {
+	await live.waitForIdle();
+	await live.waitForIrcReplies();
+	await manager.waitForAll();
+	await manager.drainDeliveries({ filter: { ownerId: parent } });
+}
+
+const agentRequests = (requests: readonly RouteRequest[]) => requests.filter(request => request.by === "agent");
+
+/** Runs each handler on the continuation scheduler's debug log of that message, with the log's fields. */
+function onSchedulerLog(handlers: Record<string, (fields: Record<string, unknown> | undefined) => void>): void {
+	const debug = logger.debug.bind(logger);
+	vi.spyOn(logger, "debug").mockImplementation((message: string, fields?: Record<string, unknown>) => {
+		handlers[message]?.(fields);
+		return debug(message, fields);
+	});
+}
+
+afterEach(() => {
+	IrcBus.resetGlobalForTests();
+	AgentRegistry.resetGlobalForTests();
+});
+
+describe("parent-owned wake recovery", () => {
+	describe.each(paths)("%s wake", path => {
+		it.each([
+			["retry", "report", "completed"],
+			["retry", "empty", "failed"],
+			["model-return", "report", "completed"],
+			["model-return", "empty", "failed"],
+			["model-return", "abort", "cancelled"],
+		] as const)("settles once after a %s successor ends with %s", async (source, outcome, status) => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const retry = source === "retry";
+			const requestedReadyAt = Date.now() + 60_000;
+			const clock: AgentTool = {
+				name: "advance",
+				label: "Advance",
+				description: "Ends the requested model's cooldown",
+				parameters: type({}),
+				execute: async () => {
+					clockAt(requestedReadyAt + 1_000);
+					return { content: [{ type: "text", text: "Requested model is ready." }] };
+				},
+			};
+			if (!retry) rows.registry.suppressSelector(OPUS_ROUTE, requestedReadyAt, "503 Service Unavailable");
+			const { live, requests } = rows.session({
+				model: retry ? rows.sol : rows.opus,
+				chains: retry ? { [SOL_ROUTE]: [OPUS_ROUTE] } : { [OPUS_ROUTE]: [SOL_ROUTE] },
+				settings: { "retry.rateLimitWalksChain": true },
+				maxRetries: 1,
+				tools: retry ? [] : [clock],
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => {
+					if (requests.length > 2) return { content: ["Reply to the unrelated wake."] };
+					if (requests.length === 2) return replies[outcome];
+					return retry
+						? {
+								content: outcome === "empty" ? ["Partial answer from the failed request."] : [],
+								stopReason: "error",
+								errorMessage: rateLimit,
+							}
+						: { content: [{ type: "toolCall", name: "advance", arguments: {} }] };
+				},
+			});
+			const endMaintenance = Promise.withResolvers<void>();
+			const onAgentEnd = live.goalRuntime.onAgentEnd.bind(live.goalRuntime);
+			vi.spyOn(live.goalRuntime, "onAgentEnd").mockImplementation(async input => {
+				if (requests.length === 1) await endMaintenance.promise;
+				await onAgentEnd(input);
+			});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const newerEntered = Promise.withResolvers<void>();
+			const newerRelease = Promise.withResolvers<void>();
+			live.agent.addBeforeModelCall(async () => {
+				if (requests.length === 1) {
+					entered.resolve();
+					await release.promise;
+				} else if (outcome === "report" && requests.length === 2) {
+					newerEntered.resolve();
+					await newerRelease.promise;
+				}
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				endMaintenance.resolve();
+				await withTimeout(entered.promise, 5_000, "Successor did not reach its request gate");
+				const job = manager.getJob(child);
+				expect(job).toBeDefined();
+				const pendingStatus = job?.status;
+				const earlyDeliveries = deliveries.length;
+				if (outcome === "report") {
+					// A newer message while the successor runs goes into that run, which leaves it for a
+					// turn of its own: the parent's job must not wait for that turn.
+					const delivery = await live.deliverIrcMessage({
+						id: "wake-OtherPeer",
+						from: "OtherPeer",
+						to: child,
+						body: "Unrelated question.",
+						ts: Date.now(),
+					});
+					expect(delivery).toBe("injected");
+				}
+				release.resolve();
+				if (outcome === "report") {
+					await withTimeout(newerEntered.promise, 5_000, "The unrelated wake did not start");
+					await withTimeout(job!.promise, 2_000, "The parent job waited for an unrelated wake");
+					newerRelease.resolve();
+				}
+				await settleWake(live, manager);
+
+				expect(routesOf(requests).slice(0, 2)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
+				expect(requests.map(request => request.run)).toEqual(outcome === "report" ? [1, 2, 3] : [1, 2]);
+				expect(settlements).toHaveBeenCalledTimes(1);
+				expect(job?.status).toBe(status);
+				if (outcome === "report") {
+					expect(job?.resultText).toBe(report);
+					expect(deliveries).toEqual([report]);
+				} else {
+					expect(job?.errorText).toMatch(outcome === "empty" ? /failed.*(?:report|answer|output)/i : /cancel/i);
+					// A cancellation the parent did not make reaches it like a failure.
+					expect(deliveries).toEqual([job?.errorText ?? ""]);
+				}
+				// The job's delivery answers the parent's message.
+				if (path === "woken") expect(IrcBus.global().unansweredSends(parent, 0)).toEqual([]);
+				expect(pendingStatus).toBe("running");
+				expect(earlyDeliveries).toBe(0);
+			} finally {
+				endMaintenance.resolve();
+				release.resolve();
+				newerRelease.resolve();
+				await live.waitForIdle();
+				await live.waitForIrcReplies();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("keeps the wake pending while the post-compaction run is held", async () => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const model = rows.model("anthropic", "claude-sonnet-4-5");
+			const { live, requests } = rows.session({
+				model,
+				seed: session => seedTurns(session, model, 8),
+				settings: {
+					"compaction.enabled": true,
+					"compaction.autoContinue": true,
+					"compaction.asyncEnabled": false,
+					"compaction.methodOrder": ["soft"],
+					"compaction.keepRecentTokens": 1,
+					"contextPromotion.enabled": false,
+					"retry.enabled": false,
+				},
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => {
+					if (requests.at(-1)?.by === "side") return { content: ["Summarized the old turns."] };
+					return agentRequests(requests).length === 1 ? CONTEXT_OVERFLOW : { content: [report] };
+				},
+			});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			live.agent.addBeforeModelCall(async () => {
+				if (requests.some(request => request.by === "side") && agentRequests(requests).length === 1) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await withTimeout(entered.promise, 5_000, "The post-compaction run did not reach its request gate");
+				const job = manager.getJob(child);
+				expect(job?.status).toBe("running");
+				expect(deliveries).toEqual([]);
+				release.resolve();
+				await settleWake(live, manager);
+
+				expect(agentRequests(requests).map(request => request.run)).toEqual([1, 2]);
+				expect(settlements).toHaveBeenCalledTimes(1);
+				expect(job?.status).toBe("completed");
+				expect(deliveries).toEqual([report]);
+			} finally {
+				release.resolve();
+				await live.waitForIdle();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("keeps the wake pending across a resend after a length stop", async () => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				settings: resendsLengthStops,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => (requests.length === 1 ? replies.empty : replies.report),
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await settleWake(live, manager);
+
+				expect(requests.map(request => request.run)).toEqual([1, 2]);
+				expect(settlements).toHaveBeenCalledTimes(1);
+				expect(manager.getJob(child)?.status).toBe("completed");
+				expect(deliveries).toEqual([report]);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("keeps the wake pending across a rule's interrupt", async () => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const ttsrManager = new TtsrManager({
+				enabled: true,
+				contextMode: "discard",
+				interruptMode: "always",
+				repeatMode: "once",
+				repeatGap: 10,
+			});
+			ttsrManager.addRule({
+				name: "no-unwrap",
+				path: "/tmp/no-unwrap.md",
+				content: "Do not use .unwrap()",
+				condition: ["\\.unwrap\\("],
+				_source: { provider: "test", providerName: "test", path: "/tmp/no-unwrap.md", level: "project" },
+			});
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager, ttsrManager },
+				answer: () =>
+					[{ content: ["let value = result.unwrap("] }, replies.report][requests.length - 1] ?? {
+						content: ["Reply to the peer."],
+					},
+			});
+			// A peer's message after the cut-off run's end, while the rule's resume waits to start,
+			// must not end the parent's job with the cut-off run.
+			let peerSent = false;
+			live.subscribe(event => {
+				if (event.type !== "agent_end" || peerSent) return;
+				peerSent = true;
+				void live.deliverIrcMessage({
+					id: "peer-question",
+					from: "OtherPeer",
+					to: child,
+					body: "Unrelated question.",
+					ts: Date.now(),
+				});
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await settleWake(live, manager);
+
+				expect(requests.length).toBeGreaterThanOrEqual(2);
+				expect(settlements).toHaveBeenCalledTimes(1);
+				expect(manager.getJob(child)?.status).toBe("completed");
+				expect(deliveries).toEqual([report]);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("keeps an earlier report when a later turn of the wake writes no text", async () => {
+			const { manager, deliveries } = watchWakeJob();
+			const firstReport = "The first report.";
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => (requests.length === 1 ? { content: [firstReport] } : { content: [], stopReason: "stop" }),
+			});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			live.agent.addBeforeModelCall(async () => {
+				if (requests.length === 0) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await withTimeout(entered.promise, 5_000, "The wake did not reach its request gate");
+				// The parent's follow-up steers a second turn, which answers with nothing.
+				const steer = await live.deliverIrcMessage({
+					id: "follow-up",
+					from: parent,
+					to: child,
+					body: "Anything to add?",
+					ts: Date.now(),
+				});
+				expect(steer).toBe("injected");
+				release.resolve();
+				await settleWake(live, manager);
+
+				expect(requests.length).toBeGreaterThan(1);
+				expect(manager.getJob(child)?.status).toBe("completed");
+				expect(deliveries).toEqual([firstReport]);
+			} finally {
+				release.resolve();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("reports a stop during the resend's delay as a cancellation", async () => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				settings: resendsLengthStops,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => (requests.length === 1 ? replies.empty : replies.report),
+			});
+			const stopped = Promise.withResolvers<void>();
+			onSchedulerLog({
+				// The log comes before the resend's task starts its delay: stop once that task holds its signal.
+				"agent.continue scheduled": fields => {
+					if (fields?.source !== "incomplete-retry") return;
+					queueMicrotask(() => void live.abort().then(stopped.resolve, stopped.reject));
+				},
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await withTimeout(stopped.promise, 5_000, "The resend was never scheduled");
+				await settleWake(live, manager);
+
+				expect(requests).toHaveLength(1);
+				expect(settlements).toHaveBeenCalledTimes(1);
+				const job = manager.getJob(child);
+				expect(job?.status).toBe("cancelled");
+				expect(job?.errorText).toMatch(/cancel/i);
+				expect(deliveries).toEqual([job?.errorText ?? ""]);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("names why the resend did not start", async () => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				settings: resendsLengthStops,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => (requests.length === 1 ? replies.empty : replies.report),
+			});
+			// A handoff that starts while the resend waits out its delay refuses the resend.
+			onSchedulerLog({
+				"agent.continue scheduled": fields => {
+					if (fields?.source !== "incomplete-retry") return;
+					Object.defineProperty(live, "isGeneratingHandoff", { configurable: true, get: () => true });
+				},
+				"agent.continue skipped after scheduling": () => {
+					Reflect.deleteProperty(live, "isGeneratingHandoff");
+				},
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await settleWake(live, manager);
+
+				expect(requests).toHaveLength(1);
+				expect(settlements).toHaveBeenCalledTimes(1);
+				const job = manager.getJob(child);
+				expect(job?.status).toBe("failed");
+				expect(job?.errorText).toContain("returned no report");
+				expect(job?.errorText).toContain("Recovery did not start: session-unavailable");
+				expect(deliveries).toEqual([job?.errorText ?? ""]);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it.each(["usage refusal", "setup error", "maintenance error"] as const)(
+			"reports the provider error and the %s that stopped its recovery",
+			async outcome => {
+				const { manager, deliveries, settlements } = watchWakeJob();
+				const { live, requests } = rows.session({
+					model: rows.sol,
+					chains: retrying.chains,
+					settings: {
+						...retrying.settings,
+						"retry.enabled": outcome !== "maintenance error",
+						"retry.usageAwareFallback": outcome === "usage refusal",
+						"retry.usageReservePolicy": "fail-closed",
+					},
+					extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+					answer: () => ({ stopReason: "error", errorMessage: rateLimit }),
+				});
+				let retryAnnounced = false;
+				const retryEnds: string[] = [];
+				live.subscribe(event => {
+					if (event.type === "auto_retry_start") retryAnnounced = true;
+					if (event.type === "auto_retry_end" && event.finalError) retryEnds.push(event.finalError);
+				});
+				const reasons = {
+					"usage refusal": "reserve policy is fail-closed",
+					"setup error": "Could not apply the retry's stored prompt",
+					"maintenance error": "Post-turn maintenance failed: The goal check broke",
+				};
+				if (outcome === "usage refusal") {
+					vi.spyOn(rows.authStorage.health, "model").mockImplementation(async () =>
+						retryAnnounced
+							? {
+									state: "depleted",
+									accounts: [{ credentialId: 1, credentialType: "oauth", state: "depleted" }],
+								}
+							: { state: "unknown", accounts: [] },
+					);
+				} else if (outcome === "setup error") {
+					const applyPendingPrompt = live.applyPendingPrompt.bind(live);
+					vi.spyOn(live, "applyPendingPrompt").mockImplementation(async (...args) => {
+						if (retryAnnounced) throw new Error(reasons["setup error"]);
+						return await applyPendingPrompt(...args);
+					});
+				} else {
+					vi.spyOn(live.goalRuntime, "onAgentEnd").mockRejectedValue(new Error("The goal check broke"));
+				}
+				monitorWake(live);
+				try {
+					await wake(live, path);
+					await settleWake(live, manager);
+
+					expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+					if (outcome !== "maintenance error") expect(retryEnds.join(" ")).toContain(reasons[outcome]);
+					expect(settlements).toHaveBeenCalledTimes(1);
+					const job = manager.getJob(child);
+					expect(job?.status).toBe("failed");
+					expect(job?.errorText).toContain(`[${SOL_ROUTE}] ${rateLimit}`);
+					expect(job?.errorText).toContain(reasons[outcome]);
+					expect(deliveries).toEqual([job?.errorText ?? ""]);
+				} finally {
+					await manager.dispose({ timeoutMs: 1_000 });
+				}
+			},
+		);
+
+		it("reports a retry stopped as it is announced as a cancellation", async () => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				...retrying,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => ({ stopReason: "error", errorMessage: rateLimit }),
+			});
+			const retryEnds: string[] = [];
+			live.subscribe(event => {
+				if (event.type === "auto_retry_start") {
+					expect(manager.getJob(child)?.status).toBe("running");
+					live.abortRetry();
+				}
+				if (event.type === "auto_retry_end" && event.finalError) retryEnds.push(event.finalError);
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await settleWake(live, manager);
+
+				expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+				expect(retryEnds.join(" ")).toMatch(/cancel/i);
+				expect(settlements).toHaveBeenCalledTimes(1);
+				const job = manager.getJob(child);
+				expect(job?.status).toBe("cancelled");
+				expect(job?.errorText).toContain("Retry cancelled");
+				expect(job?.errorText).not.toContain(rateLimit);
+				expect(deliveries).toEqual([job?.errorText ?? ""]);
+				if (path === "woken") expect(IrcBus.global().unansweredSends(parent, 0)).toEqual([]);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("delivers a runtime-limit stop as a failure", async () => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const { live } = rows.session({
+				model: rows.sol,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => ({ content: ["Too late."], delayMs: 20_000 }),
+			});
+			monitorWake(live, 300);
+			try {
+				await wake(live, path);
+				await settleWake(live, manager);
+
+				expect(settlements).toHaveBeenCalledTimes(1);
+				const job = manager.getJob(child);
+				expect(job?.status).toBe("failed");
+				expect(deliveries).toHaveLength(1);
+				expect(deliveries[0]).toMatch(/runtime limit/i);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("stays silent when the parent cancels the job during recovery", async () => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				...retrying,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => (requests.length === 1 ? { stopReason: "error", errorMessage: rateLimit } : replies.report),
+			});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			live.agent.addBeforeModelCall(async () => {
+				if (requests.length === 1) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await withTimeout(entered.promise, 5_000, "Successor did not reach its request gate");
+				expect(manager.cancel(child, { ownerId: parent }, new Error("Parent cancelled"))).toBe(true);
+				release.resolve();
+				await settleWake(live, manager);
+
+				expect(requests).toHaveLength(1);
+				expect(settlements).toHaveBeenCalledTimes(1);
+				expect(manager.getJob(child)?.status).toBe("cancelled");
+				expect(deliveries).toEqual([]);
+			} finally {
+				release.resolve();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("answers a second parent message that arrives while the first run's maintenance is held", async () => {
+			const { manager, deliveries } = watchWakeJob();
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				...retrying,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () =>
+					requests.length === 1 ? { stopReason: "error", errorMessage: rateLimit } : { content: [`${report} #2`] },
+			});
+			const held = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const onAgentEnd = live.goalRuntime.onAgentEnd.bind(live.goalRuntime);
+			vi.spyOn(live.goalRuntime, "onAgentEnd").mockImplementation(async input => {
+				if (requests.length === 1) {
+					held.resolve();
+					await release.promise;
+				}
+				await onAgentEnd(input);
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await withTimeout(held.promise, 5_000, "The first run's maintenance did not start");
+				await live.deliverIrcMessage({
+					id: "second-parent-wake",
+					from: parent,
+					to: child,
+					body: "A second question.",
+					ts: Date.now(),
+				});
+				release.resolve();
+				await settleWake(live, manager);
+
+				expect(deliveries).toEqual([`${report} #2`]);
+				expect(manager.getJob(child)?.status).toBe("completed");
+			} finally {
+				release.resolve();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		// A turn whose only answer went to the parent as a message: sent, or queued and not yet delivered.
+		// Neither is "no report"; a turn that wrote and queued nothing is.
+		it.each([
+			["sent", "completed", `Wake turn completed; ${child} sent a message during this turn.`],
+			["queued", "completed", `Wake turn completed; ${child} queued a message during this turn.`],
+			["neither", "failed", "The subagent returned no report"],
+		] as const)("settles a report-less wake whose message was %s", async (answer, status, body) => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => ({ content: [], stopReason: "stop" }),
+			});
+			const bus = IrcBus.global();
+			// A send counts for the turn only from a run it owns (`sentRunsSince` with `isOwnRunEvent`): run 1 is the
+			// wake's own run.
+			const sentRunsSince = vi.spyOn(bus, "sentRunsSince").mockReturnValue(answer === "sent" ? [1] : []);
+			// The bus reports an in-flight delivery of this turn's reply by returning its wait.
+			const pending = vi
+				.spyOn(bus, "pendingReplyDeliveries")
+				.mockReturnValue(answer === "queued" ? [Promise.resolve()] : []);
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await settleWake(live, manager);
+
+				// An empty reply is sent again, so the turn's request count is its own business.
+				expect(requests.length).toBeGreaterThan(0);
+				expect(sentRunsSince).toHaveBeenCalled();
+				expect(pending).toHaveBeenCalled();
+				expect(settlements).toHaveBeenCalledTimes(1);
+				const job = manager.getJob(child);
+				expect(job?.status).toBe(status);
+				expect(deliveries).toHaveLength(1);
+				expect(deliveries[0]).toContain(body);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		// A parent that waits on the job watches it, which holds its delivery back until the wait
+		// stops watching. A cancellation the child caused is news the parent is owed; one the parent
+		// asked for is not.
+		it.each([
+			["the child's own stop reaches a watching parent", "child", true],
+			["a cancel the parent asked for stays silent", "parent", false],
+		] as const)("%s", async (_name, source, delivered) => {
+			const { manager, deliveries } = watchWakeJob();
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				settings: resendsLengthStops,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => (requests.length === 1 ? replies.empty : replies.report),
+			});
+			const stopped = Promise.withResolvers<void>();
+			onSchedulerLog({
+				"agent.continue scheduled": fields => {
+					if (fields?.source !== "incomplete-retry") return;
+					queueMicrotask(() => {
+						if (source === "parent") {
+							expect(manager.cancel(child, { ownerId: parent }, new Error("Parent cancelled"))).toBe(true);
+							stopped.resolve();
+						} else void live.abort().then(stopped.resolve, stopped.reject);
+					});
+				},
+			});
+			monitorWake(live);
+			try {
+				// The parent's wait starts watching before the turn can settle.
+				expect(manager.watchJobs([child])).toBe(1);
+				await wake(live, path);
+				await withTimeout(stopped.promise, 5_000, "The resend was never scheduled");
+				await live.waitForIdle();
+				await live.waitForIrcReplies();
+				await manager.waitForAll();
+				// The wait returns without consuming the result.
+				expect(manager.unwatchJobs([child])).toBe(1);
+				await manager.drainDeliveries({ filter: { ownerId: parent } });
+
+				const job = manager.getJob(child);
+				expect(job?.status).toBe("cancelled");
+				expect(deliveries).toEqual(delivered ? [job?.errorText ?? ""] : []);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		it("keeps a complete report when a later failed request writes partial text", async () => {
+			const { manager, deliveries } = watchWakeJob();
+			const complete = "The complete answer to the first question.";
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				...retrying,
+				maxRetries: 1,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () =>
+					requests.length === 1
+						? { content: [complete] }
+						: requests.length === 2
+							? {
+									content: ["Partial text before the failure."],
+									stopReason: "error",
+									errorMessage: rateLimit,
+								}
+							: { content: [], stopReason: "stop" },
+			});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			live.agent.addBeforeModelCall(async () => {
+				if (requests.length === 0) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await withTimeout(entered.promise, 5_000, "The wake did not reach its request gate");
+				// The parent's follow-up steers the run that then fails and retries.
+				const steer = await live.deliverIrcMessage({
+					id: "follow-up",
+					from: parent,
+					to: child,
+					body: "Anything to add?",
+					ts: Date.now(),
+				});
+				expect(steer).toBe("injected");
+				release.resolve();
+				await settleWake(live, manager);
+
+				expect(requests.length).toBeGreaterThan(2);
+				expect(manager.getJob(child)?.status).toBe("completed");
+				expect(deliveries).toEqual([complete]);
+			} finally {
+				release.resolve();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		// A failed request can leave a local tool call behind instead of text. The run never made
+		// that call, so the report of the request before it stands; a call the run really made is
+		// work, and it invalidates that report as it always did.
+		it.each([
+			["keeps a complete report when a failed request carries a tool call it never ran", "cut-off", true],
+			["invalidates an earlier report when the tool call runs", "ran", false],
+		] as const)("%s", async (_name, request, keepsReport) => {
+			const { manager, deliveries } = watchWakeJob();
+			const complete = "The complete answer to the first question.";
+			const ran: string[] = [];
+			const probe: AgentTool = {
+				name: "probe",
+				label: "Probe",
+				description: "Records that the run made this call",
+				parameters: type({}),
+				execute: async () => {
+					ran.push("probe");
+					return { content: [{ type: "text", text: "The probe ran." }] };
+				},
+			};
+			const call = { type: "toolCall", name: "probe", arguments: {} } as const;
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				...retrying,
+				maxRetries: 1,
+				tools: [probe],
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () =>
+					requests.length === 1
+						? { content: [complete] }
+						: requests.length === 2
+							? request === "cut-off"
+								? { content: [call], stopReason: "error", errorMessage: rateLimit }
+								: { content: [call] }
+							: { content: [], stopReason: "stop" },
+			});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			live.agent.addBeforeModelCall(async () => {
+				if (requests.length === 0) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await withTimeout(entered.promise, 5_000, "The wake did not reach its request gate");
+				const steer = await live.deliverIrcMessage({
+					id: "follow-up",
+					from: parent,
+					to: child,
+					body: "Anything to add?",
+					ts: Date.now(),
+				});
+				expect(steer).toBe("injected");
+				release.resolve();
+				await settleWake(live, manager);
+
+				expect(requests.length).toBeGreaterThan(2);
+				expect(ran).toEqual(request === "cut-off" ? [] : ["probe"]);
+				const job = manager.getJob(child);
+				if (keepsReport) {
+					expect(job?.status).toBe("completed");
+					expect(deliveries).toEqual([complete]);
+				} else {
+					expect(job?.status).toBe("failed");
+					expect(deliveries).toHaveLength(1);
+					expect(deliveries[0]).toContain("returned no report");
+				}
+			} finally {
+				release.resolve();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		// Work the provider already ran did happen, so the prose before it is stale whether the
+		// stream that carried its result then failed or not. The recovery predicate for a Cursor
+		// transport reset after a marked tool result is turn-recovery-replay-unsafe.test.ts:1004.
+		it.each([
+			["cut off", "error"],
+			["healthy", "stop"],
+		] as const)("drops an earlier report when a %s stream carries work the provider ran", async (_name, stop) => {
+			const { manager, deliveries } = watchWakeJob();
+			const complete = "The complete answer to the first question.";
+			const resolved = { type: "toolCall", name: "probe", arguments: {} } as const;
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				...retrying,
+				maxRetries: 1,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () =>
+					requests.length === 1
+						? { content: [complete] }
+						: requests.length === 2
+							? stop === "error"
+								? { content: [resolved], stopReason: "error", errorMessage: rateLimit }
+								: { content: [resolved] }
+							: { content: [], stopReason: "stop" },
+			});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			live.agent.addBeforeModelCall(async () => {
+				if (requests.length === 0) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			// Cursor's exec channel marks a call it already ran server-side. The mock provider
+			// rebuilds tool-call blocks field by field (`normalizeContent`), which drops a symbol
+			// the response carries, so the probe marks the assembled block instead. Registered
+			// before the monitor attaches, so the monitor reads the ended message already marked.
+			live.subscribe(event => {
+				if (event.type !== "message_end" || event.message.role !== "assistant") return;
+				for (const block of event.message.content) {
+					if (block.type === "toolCall" && block.name === "probe") {
+						Object.assign(block, { [kCursorExecResolved]: true });
+					}
+				}
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await withTimeout(entered.promise, 5_000, "The wake did not reach its request gate");
+				const steer = await live.deliverIrcMessage({
+					id: "follow-up",
+					from: parent,
+					to: child,
+					body: "Anything to add?",
+					ts: Date.now(),
+				});
+				expect(steer).toBe("injected");
+				release.resolve();
+				await settleWake(live, manager);
+
+				expect(requests.length).toBeGreaterThan(2);
+				const job = manager.getJob(child);
+				expect(job?.status).toBe("failed");
+				expect(deliveries).toHaveLength(1);
+				expect(deliveries[0]).not.toContain(complete);
+				expect(deliveries[0]).toContain("returned no report");
+			} finally {
+				release.resolve();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		// The output bound cuts a request off as an error does: `resendsLengthStops` sends it again,
+		// so neither its truncated text nor a call it never finished is the turn's answer.
+		it.each([
+			["truncated text", "The second half of the answer, cut off mid-"],
+			["an unfinished tool call", { type: "toolCall", name: "probe", arguments: {} }],
+		] as const)("keeps a complete report when the output bound cuts a request off after %s", async (_name, tail) => {
+			const { manager, deliveries } = watchWakeJob();
+			const complete = "The complete answer to the first question.";
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				settings: resendsLengthStops,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () =>
+					requests.length === 1
+						? { content: [complete] }
+						: requests.length === 2
+							? { content: [tail], stopReason: "length" }
+							: { content: [], stopReason: "stop" },
+			});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			live.agent.addBeforeModelCall(async () => {
+				if (requests.length === 0) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await withTimeout(entered.promise, 5_000, "The wake did not reach its request gate");
+				const steer = await live.deliverIrcMessage({
+					id: "follow-up",
+					from: parent,
+					to: child,
+					body: "Anything to add?",
+					ts: Date.now(),
+				});
+				expect(steer).toBe("injected");
+				release.resolve();
+				await settleWake(live, manager);
+
+				// Whether the resend goes out is the resend policy's business; what the wake reports is not.
+				expect(requests.length).toBeGreaterThanOrEqual(2);
+				expect(manager.getJob(child)?.status).toBe("completed");
+				expect(deliveries).toEqual([complete]);
+			} finally {
+				release.resolve();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+
+		// The output bound does not always end in a successor: a turn whose window is open and whose
+		// truncated text is a real deliverable keeps that turn and schedules nothing. The truncated
+		// text is then the only answer the wake has, so the parent gets it.
+		it("delivers truncated text when the output bound ends a wake with no successor", async () => {
+			const { manager, deliveries, settlements } = watchWakeJob();
+			const truncated = "The only answer this wake produced, cut off mid-";
+			const { live, requests } = rows.session({
+				model: rows.sol,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => ({ content: [truncated], stopReason: "length" }),
+			});
+			monitorWake(live);
+			try {
+				await wake(live, path);
+				await settleWake(live, manager);
+
+				// One request, no successor: nothing else can answer this wake.
+				expect(requests).toHaveLength(1);
+				expect(settlements).toHaveBeenCalledTimes(1);
+				expect(manager.getJob(child)?.status).toBe("completed");
+				expect(deliveries).toEqual([truncated]);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		});
+	});
+
+	it("holds a wake that arrives between a turn's runs until that turn's recovery settles", async () => {
+		const { manager, deliveries } = watchWakeJob();
+		const second = "The answer to the second question.";
+		const { live, requests } = rows.session({
+			model: rows.sol,
+			settings: resendsLengthStops,
+			extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+			answer: () => [replies.empty, replies.report, { content: [second] }][requests.length - 1] ?? replies.report,
+		});
+		const scheduled = Promise.withResolvers<void>();
+		onSchedulerLog({
+			"agent.continue scheduled": fields => {
+				if (fields?.source === "incomplete-retry") scheduled.resolve();
+			},
+		});
+		monitorWake(live);
+		try {
+			await wake(live, "idle");
+			await withTimeout(scheduled.promise, 5_000, "The resend was never scheduled");
+			// The resend waits out its delay with no run in flight: the idle child takes a message as a wake.
+			const delivered = await live.deliverIrcMessage({
+				id: "second-wake",
+				from: parent,
+				to: child,
+				body: "A second question.",
+				ts: Date.now(),
+			});
+			expect(delivered).toBe("woken");
+			await settleWake(live, manager);
+
+			expect(requests.map(request => request.run)).toEqual([1, 2, 3]);
+			expect(deliveries).toEqual([report, second]);
+		} finally {
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	});
+
+	it("reports both the provider failure and the route stop when a wake's retry cannot send", async () => {
+		const { manager, deliveries, settlements } = watchWakeJob();
+		const { live, requests } = rows.session({
+			model: rows.sol,
+			chains: retrying.chains,
+			settings: { ...retrying.settings, "retry.maxDelayMs": 100 },
+			extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+			answer: () => ({ stopReason: "error", errorMessage: rateLimit }),
+		});
+		live.subscribe(event => {
+			if (event.type !== "auto_retry_start") return;
+			const until = Date.now() + 300_000;
+			rows.registry.suppressSelector(SOL_ROUTE, until, "The requested route is still cooling.");
+			rows.registry.suppressSelector(OPUS_ROUTE, until, "The fallback route became unavailable.");
+		});
+		monitorWake(live);
+		try {
+			await wake(live, "woken");
+			await settleWake(live, manager);
+
+			expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+			const stop = live.lastRouteStop;
+			expect(stop?.code).toBe("model_cooldown");
+			const job = manager.getJob(child);
+			expect(job?.status).toBe("failed");
+			expect(settlements).toHaveBeenCalledTimes(1);
+			expect(deliveries).toHaveLength(1);
+			expect(deliveries[0]).toContain(`[${SOL_ROUTE}] ${rateLimit}`);
+			expect(deliveries[0]).toContain(stop!.reason);
+		} finally {
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	});
+});
