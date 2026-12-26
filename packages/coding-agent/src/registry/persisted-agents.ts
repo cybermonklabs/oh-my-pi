@@ -1928,8 +1928,12 @@ export async function registerPersistedSubagents(
 		/** Storage holding the transcripts; defaults to the configured one. */
 		storage?: SessionStorage;
 		directorySnapshot?: TranscriptDirectorySnapshot;
-		/** Observe refs already registered from a different root whose transcript is also present in this root. */
-		onCopiedRef?: (ref: AgentRef) => void;
+		/**
+		 * The journal of a ref registered from a different root whose transcript a fork copied into this one,
+		 * proven by their header ids. It is the one the comparison read, not the one its ref holds when this
+		 * runs: `AgentRegistry.attachSession` can move a ref in between, so the ref is not passed at all.
+		 */
+		onCopiedRef?: (comparedSessionFile: string) => void;
 	} = {},
 ): Promise<void> {
 	if (!sessionFile?.endsWith(".jsonl")) return;
@@ -2030,7 +2034,7 @@ async function registerPersistedSubagentsFromDir(
 	// shared through recursion (see {@link ScanYieldClock}).
 	clock: ScanYieldClock,
 	suppressed?: Map<string, string>,
-	onCopiedRef?: (ref: AgentRef) => void,
+	onCopiedRef?: (comparedSessionFile: string) => void,
 	liveOwned?: Map<string, LiveOwnedEntry>,
 	directorySnapshot?: TranscriptDirectorySnapshot,
 ): Promise<void> {
@@ -2300,14 +2304,21 @@ async function registerPersistedSubagentsFromDir(
 				existing.sessionFile !== sessionFile &&
 				(existing.status === "idle" || existing.status === "aborted")
 			) {
+				// The journal compared, read before the two header reads and reported instead of the ref's
+				// current one: a ref is a handle, and `AgentRegistry.attachSession` can point it at another
+				// transcript while those reads are in flight (`sdk.ts`'s `onSessionFileChanged`, on a session
+				// switch, `/new`, a fork, a `/move` and a sibling's write), so a caller that read the ref
+				// afterwards would record the proof against a journal nobody compared. The guard below does
+				// not cover that: `registry.get(id) === existing` tests ref identity, which a repoint keeps.
+				const comparedSource = existing.sessionFile;
 				const [sourceHeaderId, copiedHeaderId] = await Promise.all([
-					readSessionHeaderId(existing.sessionFile, storage),
+					readSessionHeaderId(comparedSource, storage),
 					readSessionHeaderId(sessionFile, storage),
 				]);
 				clock.lastYield = performance.now();
 				if (!shouldContinue()) return;
 				if (sourceHeaderId !== undefined && sourceHeaderId === copiedHeaderId && registry.get(id) === existing) {
-					onCopiedRef?.(existing);
+					onCopiedRef?.(comparedSource);
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
