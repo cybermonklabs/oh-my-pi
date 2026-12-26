@@ -5984,24 +5984,29 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Whether a stop of the generations up to `upToGeneration` ends the open retry ({@link abortRetry}). A stop cancels
+	 * only work it ended. An open attempt records the generation it retries, so a retry opened by a run admitted while
+	 * this stop unwinds — a newer generation — is left alone. Before any attempt is announced there is no such record,
+	 * and a failed run awaiting its end would then have every end cancelled by a stop that did not end it: with no
+	 * record, ask about the run whose events are being handled instead. A caller that names no generation ends
+	 * whatever is open, as a disposal must.
+	 */
+	stopEndsRetry(upToGeneration: number | undefined): boolean {
+		if (upToGeneration === undefined) return true;
+		return (this.#retryGeneration ?? this.#host.activeRunGeneration()) <= upToGeneration;
+	}
+
+	/**
 	 * Cancel an in-progress retry. The cancel stops the turn (the user's Esc, an
 	 * abort) unless `cutOff`: a process exit or shutdown cuts the turn off instead,
 	 * and `omp --restore` goes on with it as its failed attempt left it. Every live
 	 * end routine and resume stops deciding and every parked failure is dropped; an
 	 * attempt no live run owns closes now, and one a live run owns closes at that
 	 * run's next exit with this intent, unless `final` (a disposal past its drain).
+	 * A stop of earlier generations leaves a newer one's retry alone ({@link stopEndsRetry}).
 	 */
 	abortRetry(options: { cutOff?: boolean; final?: boolean; upToGeneration?: number } = {}): void {
-		// A stop cancels only work it ended. An open attempt records the generation it retries, so a
-		// retry opened by a run admitted while this stop unwinds — a newer generation — is left alone.
-		// Before any attempt is announced there is no such record, and a failed run awaiting its end
-		// would then have every end cancelled by a stop that did not end it: with no record, ask about
-		// the run whose events are being handled instead. A caller that names no generation cancels
-		// whatever is open, as a disposal must.
-		if (options.upToGeneration !== undefined) {
-			const retried = this.#retryGeneration ?? this.#host.activeRunGeneration();
-			if (retried > options.upToGeneration) return;
-		}
+		if (!this.stopEndsRetry(options.upToGeneration)) return;
 		this.#retryCancelStopsTurn = options.cutOff !== true;
 		this.#retryAbortController?.abort();
 		this.#retryGeneration = undefined;

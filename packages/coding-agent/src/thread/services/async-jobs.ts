@@ -30,6 +30,7 @@
  */
 import {
 	type AsyncJob,
+	AsyncJobCancelledError,
 	AsyncJobError,
 	AsyncJobManager,
 	type AsyncJobProcess,
@@ -56,6 +57,7 @@ import { RemoteAsyncJobManager } from "./async-jobs-remote";
 import { ignoreSettle, PeerCleanups } from "./support";
 
 registerRpcError("AsyncJobError", message => new AsyncJobError(message));
+registerRpcError("AsyncJobCancelledError", message => new AsyncJobCancelledError(message));
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main side
