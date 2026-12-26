@@ -539,6 +539,9 @@ describe("RpcGoalController continuation gate", () => {
 			waitForAdmittedSubmissions: () => settle.whenCleared("hasAdmittedSubmission"),
 			waitForStreamEnd: () => settle.whenCleared("isStreaming"),
 			waitForSessionTransition: () => settle.whenCleared("isSessionTransitioning"),
+			onSessionTransitionsSettled: (callback: () => void) => {
+				void settle.whenCleared("isSessionTransitioning").then(callback);
+			},
 			waitForQueueDrain: () => settle.whenQueueDrained(),
 		};
 		let dropped = 0;

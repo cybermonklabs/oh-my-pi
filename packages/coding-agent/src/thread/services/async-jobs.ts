@@ -15,9 +15,10 @@
  * pulled (each synchronous read starts one background pull) or the body pushed
  * as it settled, so the widget registry's final read sees the job's last output.
  *
- * Every row a worker registers carries a `registrationId` no other row has, so
- * the worker attaches its live inputs only to the row of its own registration,
- * never to a later job main gives the same id.
+ * Every row carries its `registration` ({@link AsyncJob.registration}), which no
+ * other row has, so the worker attaches its live inputs only to the row of its
+ * own registration, never to a later job main gives the same id, and a
+ * worker-homed session reads and retires its jobs by registration.
  *
  * The run context's `reportProgress`, `markRunning` and `pushFeed` reach main's
  * job row and its mirror only until the run settles ({@link workerRunContext}):
@@ -144,10 +145,6 @@ class JobFeedMirror implements JobWidgetInputs {
 	}
 }
 
-/** The registration id of each row registered from a worker (see {@link AsyncJobWire.registrationId}). */
-const registrationIds = new WeakMap<AsyncJob, number>();
-let nextRegistrationId = 1;
-
 /** Cloneable projection of a main job row. */
 export function toJobWire(job: AsyncJob): AsyncJobWire {
 	const process = job.process;
@@ -183,7 +180,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 				}
 			: undefined,
 		hasWidgetInputs: job.widgetInputs !== undefined,
-		registrationId: registrationIds.get(job),
+		registration: job.registration,
 	};
 }
 
@@ -275,14 +272,14 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 				},
 				mainRegisterOptions(options, feed),
 			);
-			const registrationId = nextRegistrationId++;
+			// Read right after `register` put the row in: no later job holds the id yet.
 			const job = manager.getJob(id);
-			if (job) {
-				registrationIds.set(job, registrationId);
-				const onDiscard = options?.onDiscard;
-				if (onDiscard) manager.onForegroundDiscard(job, () => ignoreSettle(onDiscard(id, registrationId)));
+			const registration = job?.registration;
+			const onDiscard = options?.onDiscard;
+			if (job && registration !== undefined && onDiscard) {
+				manager.onForegroundDiscard(job, () => ignoreSettle(onDiscard(id, registration)));
 			}
-			return { id, registrationId };
+			return { id, registration };
 		},
 		publishCompleted: (manager, type, label, result, options) =>
 			manager.publishCompleted(type, label, result, options),
@@ -305,6 +302,10 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
+		getOwnedRegistrations: (manager, ownerId) => manager.getOwnedRegistrations(ownerId),
+		retireRegistrations: (manager, refs, ownerId, reason) =>
+			manager.retireRegistrations(refs, ownerId, fromWireReason(reason)),
+		isRegistrationRetired: (manager, registration) => manager.isRegistrationRetired(registration),
 		waitForAll: manager => manager.waitForAll(),
 		registerDeliverySink: (manager, ownerId, sink) =>
 			cleanups.track(

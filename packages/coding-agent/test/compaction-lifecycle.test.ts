@@ -209,6 +209,10 @@ describe("compaction queued for the next yield", () => {
 			waitForSessionTransition: vi.fn(async () => {
 				state.transitioning = false;
 			}),
+			onSessionTransitionsSettled: vi.fn((callback: () => void) => {
+				state.transitioning = false;
+				queueMicrotask(callback);
+			}),
 		};
 		const compactingAtFlush: boolean[] = [];
 		const flushCompactionQueue = vi.fn(async () => {

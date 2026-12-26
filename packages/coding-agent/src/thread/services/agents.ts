@@ -410,8 +410,11 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		startRun: (registry, id, expected) => registry.startRun(id, expected),
 		staleAcceptedRuns: registry => registry.staleAcceptedRuns(),
 		setActivity: (registry, id, activity) => registry.setActivity(id, activity),
-		attachSession: (registry, id, session, sessionFile, expected) =>
-			registry.attachSession(id, session, sessionFile, expected),
+		attachSession: (registry, id, session, sessionFile, expected, messages) => {
+			// The worker session's messages and its path land in one step: no main reader runs between them.
+			if (messages && session instanceof RemoteAgentSession) session.applyMessages(messages);
+			return registry.attachSession(id, session, sessionFile, expected);
+		},
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		settleRunCost: (registry, id, cost, expected) => registry.settleRunCost(id, cost, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
@@ -420,6 +423,7 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		list: registry => registry.list(),
 		listVisibleTo: (registry, id) => registry.listVisibleTo(id),
 		isRunning: (registry, ref) => registry.isRunning(ref),
+		readSnapshot: (registry, query) => registry.readSnapshot(query),
 		subscribe: (registry, listener: RegistryListener) =>
 			bridge.forward(listener, forward => registry.onChange(forward)),
 		awaitsHold: (registry, waiter, awaited, options) => bridge.track(registry.awaits.hold(waiter, awaited, options)),

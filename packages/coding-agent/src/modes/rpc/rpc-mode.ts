@@ -75,6 +75,7 @@ import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
 import {
+	disposalFailures,
 	formatPersistenceDurabilityFailure,
 	formatPersistenceFailure,
 	formatPersistenceNotice,
@@ -1533,7 +1534,7 @@ export function registerRpcPersistenceSurface(
 ): () => void {
 	const unsubscribeFailures = session.sessionManager.onPersistenceError(error => {
 		onFailure?.(error);
-		const message = formatPersistenceFailure(error.message);
+		const message = formatPersistenceFailure(error);
 		output({ type: "notice", level: "error", message, source: "session-persistence" });
 		process.stderr.write(`${message}\n`);
 	});
@@ -2041,14 +2042,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await liveBridge.stop();
 			await session.dispose();
 		} catch (error) {
-			if (error instanceof SessionExclusiveStopError) {
+			// A disposal that also could not finish a transition's writes rejects with both failures in one error,
+			// so each check below is asked of what that rejection holds (see `disposalFailures`).
+			const failures = disposalFailures(error);
+			if (failures.some(failure => failure instanceof SessionExclusiveStopError)) {
 				// The stop line is on stderr already (the rejection waits for it), and the stop ends the process 1 too.
 				await outputWriter.close();
 				return postmortem.exitAfterCleanup(1);
 			}
 			// The latch holds the latest failure, which may not be the one the observer first heard.
 			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || error !== latched) throw error;
+			if (!latched || !failures.includes(latched)) throw error;
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
 			await outputWriter.close();

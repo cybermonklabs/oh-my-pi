@@ -824,6 +824,12 @@ export class WorkPoolRegistry {
 	}
 
 	readonly #pools = new Map<string, WorkPool>();
+	/**
+	 * The key {@link listOwnerPools} gives each pool, minted at {@link create}: it names that pool alone,
+	 * never a later pool its owner makes under the same name once this one is released.
+	 */
+	readonly #releaseKeys = new WeakMap<WorkPool, string>();
+	#nextReleaseKey = 1;
 
 	#key(ownerId: string, name: string): string {
 		return `${ownerId}\0${name}`;
@@ -836,6 +842,7 @@ export class WorkPoolRegistry {
 		if (this.#pools.has(key)) throw new ToolError(`workpool "${options.name}" already exists`);
 		const pool = new WorkPool(session, options);
 		this.#pools.set(key, pool);
+		this.#releaseKeys.set(pool, `${key}\0${this.#nextReleaseKey++}`);
 		return pool;
 	}
 
@@ -844,12 +851,29 @@ export class WorkPoolRegistry {
 		return this.#pools.get(this.#key(ownerId, name));
 	}
 
-	/** Close and forget every pool owned by an ending session. */
-	releaseOwner(ownerId: string): void {
+	/** Keys of the pools `ownerId` owns now, for {@link releasePools}. */
+	listOwnerPools(ownerId: string): string[] {
+		const keys: string[] = [];
+		for (const pool of this.#pools.values()) {
+			const releaseKey = this.#releaseKeys.get(pool);
+			if (pool.ownerId === ownerId && releaseKey !== undefined) keys.push(releaseKey);
+		}
+		return keys;
+	}
+
+	/** Close and forget exactly the pools `keys` name ({@link listOwnerPools}); other pools stay. */
+	releasePools(keys: readonly string[]): void {
+		const released = new Set(keys);
 		for (const [key, pool] of this.#pools) {
-			if (pool.ownerId !== ownerId) continue;
+			const releaseKey = this.#releaseKeys.get(pool);
+			if (releaseKey === undefined || !released.has(releaseKey)) continue;
 			pool.close();
 			this.#pools.delete(key);
 		}
+	}
+
+	/** Close and forget every pool owned by an ending session. */
+	releaseOwner(ownerId: string): void {
+		this.releasePools(this.listOwnerPools(ownerId));
 	}
 }

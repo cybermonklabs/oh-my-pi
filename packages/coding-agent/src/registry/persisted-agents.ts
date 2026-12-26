@@ -37,6 +37,7 @@ import {
 	MAIN_AGENT_ID,
 	qualifyPersistedAgentId,
 	type RegisterInput,
+	sessionFileBelongsToRoot,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
 import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
@@ -911,6 +912,12 @@ interface PersistedRosterLatch {
 	/** Whether the scan requested a fresh storage index rather than loading a cached view. */
 	refreshedDirectories: boolean;
 	/**
+	 * The last refresh of the caller tree's index that still matched this
+	 * roster: when it started, and the revision it matched. A lookup that
+	 * started before it counts it as its own check ({@link refreshCallerIndex}).
+	 */
+	indexVerified?: { startedAt: number; revision: number };
+	/**
 	 * Narrowest root-ownership token: every (id → sessionFile) pair this root's
 	 * scan restored as a parked ref — registered fresh, replaced from another
 	 * root, or confirmed already pointing at this root's own transcript. A
@@ -1147,14 +1154,6 @@ function rosterScanError(error: unknown): string {
 	return text.length <= 200 ? text : `${text.slice(0, 197)}...`;
 }
 
-/** Whether `sessionFile` is the root transcript or lives in its artifacts tree. */
-export function sessionFileBelongsToRoot(sessionFile: string, rootSessionFile: string): boolean {
-	const file = path.resolve(sessionFile);
-	const root = path.resolve(rootSessionFile);
-	const artifactRoot = root.slice(0, -".jsonl".length);
-	return file === root || file.startsWith(`${artifactRoot}${path.sep}`);
-}
-
 /** Keep old parked trees out of a new/current session's model-facing roster. */
 export function isCurrentSessionRosterRef(
 	ref: { status: string; sessionFile: string | null },
@@ -1328,6 +1327,11 @@ export function setRosterLookupWaitForTests(ms: number | undefined): void {
 	lookupWaitMs = ms ?? LOOKUP_WAIT_DEFAULT_MS;
 }
 
+/** The `performance.now()` time a roster lookup that starts now stops waiting at. */
+export function rosterLookupDeadline(): number {
+	return performance.now() + lookupWaitMs;
+}
+
 /** The roster a lookup answers from: the caller's session file and the storage its tree is in. */
 export interface RosterLookupScope {
 	sessionFile?: string | null;
@@ -1369,7 +1373,7 @@ export async function lookOnceMore<T>(
 ): Promise<T | undefined> {
 	const owner = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterOwner];
 	const mark = owner ? owner.lookupMark() : rosterLookupMark(registry);
-	const deadline = performance.now() + lookupWaitMs;
+	const deadline = rosterLookupDeadline();
 	const found = await look();
 	if (found !== undefined || !scope.sessionFile) return found;
 	const lookup = { sessionFile: scope.sessionFile, verifyDirectories: scope.verifyDirectories };
@@ -1421,10 +1425,11 @@ async function skipIndexedRosterWait(
 	if (!storage.trackTranscriptIndex || !storage.refresh) return false;
 	const root = await resolveRosterRoot(registry, sessionFile, storage);
 	if (!root) return false;
-	const latch = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root);
-	if (!latch?.indexedTranscriptsCurrent || latch.storageKey !== transcriptStorageKey(storage)) return false;
+	const latch = indexedLatch(registry, root, storage);
+	if (!latch) return false;
 	const revision = settledRosterRevision(registry, root);
 	if (revision === undefined) return false;
+	const startedAt = performance.now();
 	let refreshed: Promise<boolean>;
 	try {
 		// Treat refresh errors as a miss so normal discovery handles and reports them.
@@ -1438,9 +1443,86 @@ async function skipIndexedRosterWait(
 	if (!(await settlesBefore(refreshed, deadline))) {
 		// The caller may have a match we have not seen. Do not serve the foreign
 		// result or start another refresh outside the lookup's wait bound.
-		throw new Error("The caller's session index refresh is pending; try again in a moment.");
+		throw new Error(INDEX_REFRESH_PENDING);
 	}
-	return (await refreshed) && settledRosterRevision(registry, root) === revision && latch.indexedTranscriptsCurrent();
+	if (!(await refreshed) || indexedRosterRevision(registry, root, storage) !== revision) return false;
+	latch.indexVerified = { startedAt, revision };
+	return true;
+}
+
+const INDEX_REFRESH_PENDING = "The caller's session index refresh is pending; try again in a moment.";
+
+/** `root`'s latch in this thread that captured `storage`'s index rows of the caller tree. */
+function indexedLatch(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+): PersistedRosterLatch | undefined {
+	const latch = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root);
+	return latch?.indexedTranscriptsCurrent && latch.storageKey === transcriptStorageKey(storage) ? latch : undefined;
+}
+
+/**
+ * The settled roster revision of `root` whose caller-tree rows the index
+ * `storage` has loaded still match. It does not refresh that index.
+ */
+export function indexedRosterRevision(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+): number | undefined {
+	const latch = indexedLatch(registry, root, storage);
+	if (!latch) return undefined;
+	const revision = settledRosterRevision(registry, root);
+	return revision !== undefined && latch.indexedTranscriptsCurrent?.() ? revision : undefined;
+}
+
+/** A lookup in progress: when it started, and the `performance.now()` time it stops waiting at. */
+export interface CallerIndexLookup {
+	since: number;
+	deadline: number;
+}
+
+/**
+ * Bring `storage`'s view of `root`'s tree up to date for `lookup`, refreshing
+ * within its deadline, and return the settled roster revision the caller
+ * tree's index rows still match: undefined when they moved past it, or when
+ * this thread keeps no indexed roster of `root`. A matching refresh that
+ * started after the lookup did (its roster wait's) counts, so the lookup
+ * refreshes once.
+ * @throws when the refresh is still pending at the lookup's deadline.
+ */
+export async function refreshCallerIndex(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+	lookup: CallerIndexLookup,
+): Promise<number | undefined> {
+	const latch = indexedLatch(registry, root, storage);
+	const verified = latch?.indexVerified;
+	if (
+		verified &&
+		verified.startedAt >= lookup.since &&
+		indexedRosterRevision(registry, root, storage) === verified.revision
+	) {
+		return verified.revision;
+	}
+	if (!storage.refresh) return indexedRosterRevision(registry, root, storage);
+	const revision = latch ? settledRosterRevision(registry, root) : undefined;
+	const startedAt = performance.now();
+	const refreshed = storage.refresh({ dirs: [root.slice(0, -".jsonl".length)] });
+	// A pending refresh says nothing about the caller's tree: neither list it
+	// nor serve another root's agent in its place.
+	const settled = await settlesBefore(
+		refreshed.catch(() => {}),
+		lookup.deadline,
+	);
+	if (!settled) throw new Error(INDEX_REFRESH_PENDING);
+	await refreshed;
+	if (!latch || revision === undefined) return undefined;
+	if (indexedRosterRevision(registry, root, storage) !== revision) return undefined;
+	latch.indexVerified = { startedAt, revision };
+	return revision;
 }
 
 /**

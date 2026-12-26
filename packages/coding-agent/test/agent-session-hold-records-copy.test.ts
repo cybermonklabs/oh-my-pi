@@ -15,6 +15,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	createAssistantMessage,
@@ -184,6 +185,38 @@ describe("hold records of a transcript copied into another session file", () => 
 		// Precondition: the resumed process keeps the transcript's prompt while the change is under five minutes old.
 		expect(withoutCacheControl(second.system)).toBe(withoutCacheControl(first.system));
 		expect(withoutCacheControl(third.system)).not.toBe(withoutCacheControl(first.system));
+	}, 60_000);
+
+	it("ends a hold in the session's own file after a fork at an entry failed before its commit", async () => {
+		using dir = TempDir.createSync("@pi-hold-records-copy-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		// A change only the bash definition renders is held, then a fork at the newest reply fails in its memory reset,
+		// after it moved the change to its copy. The session never left its file: when the change goes out five
+		// minutes on, its end is recorded there, which a change still keyed to the failed copy would not write.
+		const live = await runProcess(
+			dir,
+			{ overlay: LONG_ENTRIES, agentsMd: "Build with make." },
+			async (session, settings, overlay) => {
+				setClock(0);
+				await session.prompt("first");
+				await reloadOverlay({ session, settings, overlay }, CHANGED, ["holdToolDeclarationChange"]);
+				const reply = session.sessionManager
+					.getBranch()
+					.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+				if (!reply) throw new Error("Expected the newest reply");
+				vi.spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(async () => {
+					throw new Error("forced fork failure");
+				});
+				await expect(session.fork(reply.id)).rejects.toThrow("forced fork failure");
+				setClock(6 * MINUTE_MS);
+				await session.prompt("second");
+			},
+		);
+		const records = (await Bun.file(live.sessionFile).text())
+			.split("\n")
+			.filter(line => line.includes('"system-prompt-hold'))
+			.map(line => (JSON.parse(line) as { customType: string }).customType);
+		expect(records).toEqual(["system-prompt-hold", "system-prompt-hold-end"]);
 	}, 60_000);
 
 	it("ends a hold in the file a resumed session moved to, so a later restart there keeps its stored prompt", async () => {

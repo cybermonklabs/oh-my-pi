@@ -211,7 +211,15 @@ it("agent:// marks a published output as the previous run while the agent stream
 		session: mainSession,
 		sessionFile: rootSessionFile,
 	});
-	registry.register({ id: "Visuals", displayName: "sub", kind: "sub", parentId: "Main", session: wokenSession });
+	// The banner speaks for the agent that owns the output: its transcript is beside `Visuals.md`.
+	registry.register({
+		id: "Visuals",
+		displayName: "sub",
+		kind: "sub",
+		parentId: "Main",
+		session: wokenSession,
+		sessionFile: path.join(rootArtifactsDir, "Visuals.jsonl"),
+	});
 
 	const handler = new AgentProtocolHandler();
 	const whileRunning = await handler.resolve(new URL("agent://Visuals") as never);

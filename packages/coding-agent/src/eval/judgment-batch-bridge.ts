@@ -511,13 +511,28 @@ export function getJudgmentBatch(id: string, session: ToolSession): JudgmentBatc
 	return batch && batch.ownerId === ownerOf(session) ? batch : undefined;
 }
 
-/** Cancel and forget every batch owned by an agent session. */
-export function releaseJudgmentBatches(ownerId: string): void {
+/** Ids of the batches an agent session owns now; batch ids are never reused. */
+export function listJudgmentBatches(ownerId: string): string[] {
+	const ids: string[] = [];
 	for (const [id, batch] of batches) {
-		if (batch.ownerId !== ownerId) continue;
+		if (batch.ownerId === ownerId) ids.push(id);
+	}
+	return ids;
+}
+
+/** Cancel and forget exactly the batches `ids` (as {@link listJudgmentBatches} named them). */
+export function releaseJudgmentBatchesById(ids: readonly string[]): void {
+	for (const id of ids) {
+		const batch = batches.get(id);
+		if (!batch) continue;
 		batch.cancel();
 		batches.delete(id);
 	}
+}
+
+/** Cancel and forget every batch owned by an agent session. */
+export function releaseJudgmentBatches(ownerId: string): void {
+	releaseJudgmentBatchesById(listJudgmentBatches(ownerId));
 }
 
 function requireBatch(args: Record<string, unknown>, session: ToolSession): JudgmentBatch {

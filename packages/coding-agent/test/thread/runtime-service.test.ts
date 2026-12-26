@@ -97,13 +97,13 @@ const PAST_RETENTION_MS = 60 * 60 * 1000;
 /**
  * Main's end of a worker's job manager link, served in this thread so that a case runs the worker's manager under
  * this thread's clock. It serves what registering and reading a job takes: each `register` gets the id it names and
- * a registration id no other row carries, as main gives them, and `getJob` answers with the row of the latest
+ * a registration no other row carries, as main gives them, and `getJob` answers with the row of the latest
  * registration under an id.
  */
 class InThreadJobsLink implements RemoteObject<AsyncJobManagerProtocol> {
 	readonly id = 1;
 	readonly #rows = new Map<string, AsyncJobWire>();
-	readonly #bodies = new Map<number, WireJobRun>();
+	readonly #bodies = new Map<string, WireJobRun>();
 	#nextRegistration = 1;
 	readonly #serve: {
 		[K in keyof AsyncJobManagerProtocol]?: (
@@ -116,11 +116,11 @@ class InThreadJobsLink implements RemoteObject<AsyncJobManagerProtocol> {
 			register: (type, label, run, options) => {
 				const id = options?.id;
 				if (id === undefined) throw new Error("the in-thread link gives out no ids");
-				const registrationId = this.#nextRegistration++;
+				const registration = `registration-${this.#nextRegistration++}`;
 				const hasWidgetInputs = options?.feed?.brief !== undefined;
-				this.#rows.set(id, { id, type, label, status: "running", startTime: 0, hasWidgetInputs, registrationId });
-				this.#bodies.set(registrationId, run);
-				return { id, registrationId };
+				this.#rows.set(id, { id, type, label, status: "running", startTime: 0, hasWidgetInputs, registration });
+				this.#bodies.set(registration, run);
+				return { id, registration };
 			},
 			getJob: id => this.#rows.get(id),
 		};
@@ -129,7 +129,7 @@ class InThreadJobsLink implements RemoteObject<AsyncJobManagerProtocol> {
 	/** Run the body of the latest registration under `id` to its end, as main runs a job a worker registered. */
 	async run(id: string): Promise<void> {
 		const row = this.#rows.get(id);
-		const body = row?.registrationId === undefined ? undefined : this.#bodies.get(row.registrationId);
+		const body = row?.registration === undefined ? undefined : this.#bodies.get(row.registration);
 		if (!row || !body) throw new Error(`no registration under ${id}`);
 		const signal = new AbortController().signal;
 		await body({ jobId: id, signal, reportProgress: async () => {}, markRunning: () => {} });
@@ -471,6 +471,51 @@ describe("runtime thread services: async jobs", () => {
 		workers.exitLatest("crash");
 		manager.publishCompleted("task", "after exit", { text: "late" }, { ownerId: "Worker" });
 		expect(await manager.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
+	}, 30_000);
+
+	it("carries each job's registration to a worker, which reads, retires and checks them on main", async () => {
+		// If this regresses, a worker-homed session cannot tell its outgoing job from a later job main gives the
+		// same id, or cannot retire the outgoing one: a session switch lands the old job's result in the new transcript.
+		const manager = newManager();
+		const probe = await startWorker();
+		await probe("registrationSink", manager, "Worker");
+		const id = await jobId(probe, manager, "Worker");
+		const registration = manager.getJob(id)?.registration;
+		if (registration === undefined) throw new Error(`no registration on main's row ${id}`);
+		expect(await probe("ownedRegistrations", manager, "Worker")).toEqual([{ id, registration }]);
+
+		await settle(probe, manager, id);
+		expect(await manager.drainDeliveries({ timeoutMs: 5_000 })).toBe(true);
+		expect(await probe("deliveries")).toEqual([{ jobId: id, text: "done", registration, retired: false }]);
+
+		// A second job still runs when both are retired. The delivered job's row goes and nothing carries its
+		// registration any more, so main forgets it; the running job's cancelled row still carries its own.
+		const running = await jobId(probe, manager, "Worker");
+		const runningRegistration = manager.getJob(running)?.registration;
+		if (runningRegistration === undefined) throw new Error(`no registration on main's row ${running}`);
+		const refs = [
+			{ id, registration },
+			{ id: running, registration: runningRegistration },
+		];
+		await probe("retireRegistrations", manager, refs, "Worker");
+		expect({
+			onMain: refs.map(ref => manager.isRegistrationRetired(ref.registration)),
+			onWorker: [
+				await probe("isRegistrationRetired", manager, registration),
+				await probe("isRegistrationRetired", manager, runningRegistration),
+			],
+			row: manager.getJob(id),
+			runningStatus: manager.getJob(running)?.status,
+		}).toEqual({ onMain: [false, true], onWorker: [false, true], row: undefined, runningStatus: "cancelled" });
+		await manager.getJob(running)?.promise;
+
+		// A later job under the same id is another registration: not retired, and its result is delivered.
+		manager.publishCompleted("task", "later job", { text: "later" }, { id, ownerId: "Worker" });
+		const later = manager.getJob(id)?.registration;
+		expect(later).toBeString();
+		expect(later).not.toBe(registration);
+		expect(await manager.drainDeliveries({ timeoutMs: 5_000 })).toBe(true);
+		expect(await probe("deliveries")).toEqual([{ jobId: id, text: "later", registration: later, retired: false }]);
 	}, 30_000);
 });
 

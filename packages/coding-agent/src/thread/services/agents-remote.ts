@@ -32,6 +32,8 @@ import {
 } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
+	AgentReadQuery,
+	AgentReadSnapshots,
 	AgentRef,
 	AgentRefExpectation,
 	AgentRegistryApi,
@@ -43,6 +45,7 @@ import type {
 import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
 import type { IrcBusApi, IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { takePublishedMessages } from "../session-publisher";
 import { onSessionWriterRelease } from "../../session/session-storage";
 import type { RemoteObject } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
@@ -202,13 +205,17 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		this.#remote.notify("setActivity", id, activity);
 	}
 
+	/**
+	 * One call: a session homed on this thread sends its live messages with the path, so main's mirror and its
+	 * registry take both in one step ({@link takePublishedMessages}).
+	 */
 	attachSession(
 		id: string,
 		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
 	): boolean {
-		return this.#remote.callSync("attachSession", id, session, sessionFile, expected);
+		return this.#remote.callSync("attachSession", id, session, sessionFile, expected, takePublishedMessages(session));
 	}
 
 	detachSession(id: string, expected?: AgentRefExpectation): boolean {
@@ -241,6 +248,11 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 
 	isRunning(ref: AgentRef): boolean {
 		return this.#remote.callSync("isRunning", ref);
+	}
+
+	/** One call: main takes every field of the snapshot in one synchronous step. */
+	readSnapshot(query: AgentReadQuery): AgentReadSnapshots {
+		return this.#remote.callSync("readSnapshot", query);
 	}
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */

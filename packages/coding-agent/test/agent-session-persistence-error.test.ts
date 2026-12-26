@@ -8,7 +8,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { LeftTranscriptWriteError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
@@ -104,6 +104,61 @@ describe("AgentSession persistence failure context", () => {
 			),
 		).toBe(false);
 		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain("session-persistence-error");
+	});
+
+	it("tells the agent once per transcript a transition left what it lacks, not that its own saving failed", async () => {
+		const mock = createMockModel({ provider: "openai", id: "gpt-test", responses: [{ content: ["acknowledged"] }] });
+		const sessionManager = SessionManager.create("/cwd", "/sessions", new MemorySessionStorage());
+		await sessionManager.ensureOnDisk();
+		authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("openai", "test-key");
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+
+		// Two failures for one transcript make one notice with their sum; another transcript gets its own.
+		sessionManager.reportPersistenceError(
+			new LeftTranscriptWriteError("/sessions/left.jsonl", 3, new Error("EACCES: permission denied")),
+		);
+		sessionManager.reportPersistenceError(
+			new LeftTranscriptWriteError("/sessions/left.jsonl", 2, new Error("EACCES: permission denied")),
+		);
+		sessionManager.reportPersistenceError(
+			new LeftTranscriptWriteError("/sessions/other.jsonl", 1, new Error("ENOSPC: no space left")),
+		);
+		await session.prompt("continue the task");
+
+		const notices = session.agent.state.messages.flatMap(message =>
+			message.role === "custom" &&
+			(message.customType === "session-left-transcript-write-error" ||
+				message.customType === "session-persistence-error")
+				? [{ customType: message.customType, content: message.content, display: message.display }]
+				: [],
+		);
+		expect(notices).toEqual([
+			{
+				customType: "session-left-transcript-write-error",
+				content:
+					"A session transition could not write 5 event(s) to `/sessions/left.jsonl`, the transcript this session left. That transcript lacks them, and nothing retries the write. This session's own transcript is not affected and keeps saving.",
+				display: false,
+			},
+			{
+				customType: "session-left-transcript-write-error",
+				content:
+					"A session transition could not write 1 event(s) to `/sessions/other.jsonl`, the transcript this session left. That transcript lacks them, and nothing retries the write. This session's own transcript is not affected and keeps saving.",
+				display: false,
+			},
+		]);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain("nothing retries the write");
 	});
 
 	it("does not deliver a queued persistence warning after a later append in the turn recovers", async () => {

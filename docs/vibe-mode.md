@@ -21,7 +21,7 @@ Toggle it with the `/vibe` slash command:
 
 `/vibe` is an interactive-TUI command. The mode and worker lifecycle events are persisted with the parent session. Resuming a session whose current mode is `vibe` rehydrates completed workers as idle/parked sessions with their child transcripts; a turn interrupted by process restart is not resumed automatically. Explicitly killed or mode-exit workers stay terminal.
 
-Switching to a saved session suspends the source scope: running worker turns are cancelled and queued directives are cleared, but the persisted child conversations are not tombstoned. Returning to that parent can rehydrate them; this differs from deliberately exiting `/vibe`.
+Switching to a saved session (or reloading this one) suspends the source scope once the switch commits: running worker turns are cancelled and queued directives are cleared, but the persisted child conversations are not tombstoned. Returning to that parent can rehydrate them; this differs from deliberately exiting `/vibe`. A switch that fails changes nothing: the workers, their turns, and their queued directives go on. A worker turn that ends during a switch waits until the switch commits or fails: after a failure it reports to the source session as usual; after a commit the source scope is suspended and nothing of the worker goes to the new session.
 
 ## The two worker tiers
 

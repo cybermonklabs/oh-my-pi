@@ -884,8 +884,11 @@ export class SessionAdvisors {
 	 * subscription attribution the torn-down runtime can no longer report.
 	 */
 	restoreCost(costs: ReadonlyMap<string, number>, providersBySlug?: ReadonlyMap<string, ReadonlySet<string>>): void {
-		this.#advisorCosts = new Map(costs);
-		this.#advisorSubscriptionSlugs = this.#deriveSubscriptionSlugs(costs, providersBySlug);
+		// Both values are computed before either is assigned: a throw leaves the ledger as it was.
+		const advisorCosts = new Map(costs);
+		const subscriptionSlugs = this.#deriveSubscriptionSlugs(costs, providersBySlug);
+		this.#advisorCosts = advisorCosts;
+		this.#advisorSubscriptionSlugs = subscriptionSlugs;
 	}
 
 	/**

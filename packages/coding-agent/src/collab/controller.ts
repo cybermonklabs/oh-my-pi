@@ -240,7 +240,9 @@ export class CollabController {
 		// Pin and expose only the session left after commit or rollback.
 		if (this.#ctx.session.isSessionTransitioning) {
 			const shutdown = (this.#shutdownWake ??= Promise.withResolvers<void>()).promise;
-			await Promise.race([this.#ctx.session.waitForSessionTransition(), shutdown]);
+			// The launch runs on the controller's own chain, which no transition waits for.
+			const settled = new Promise<void>(resolve => this.#ctx.session.onSessionTransitionsSettled(resolve));
+			await Promise.race([settled, shutdown]);
 		}
 		// Manual upgrades may reach this after awaiting the old room's stop.
 		// Shutdown or an explicit stop may have overtaken either wait.

@@ -1060,7 +1060,7 @@ describe("AgentSession advisor toggle", () => {
 			await branchDir.remove().catch(() => {});
 		}
 	});
-	it("clears advisor cost when a branch hook throws after the session changed", async () => {
+	it("keeps the advisor cost when a branch hook throws before the branch commits", async () => {
 		const failure = new Error("session_branch handler failed");
 		const extensionRunner = {
 			hasHandlers: () => false,
@@ -1092,12 +1092,12 @@ describe("AgentSession advisor toggle", () => {
 
 			await expect(branchSession.branch(entryId)).rejects.toThrow(failure);
 
-			// The hook failed only after the branch had already taken over the transcript,
-			// so the abandoned conversation's spend must not be billed to the new one.
-			expect(branchManager.getSessionFile()).not.toBe(previousSessionFile);
-			expect(branchSession.getAdvisorCost()).toBe(0);
+			// The hook failed before the branch's commit, so the branch rolled back: the session goes on in the
+			// transcript it left, whose spend stays its own and keeps adding up.
+			expect(branchManager.getSessionFile()).toBe(previousSessionFile);
+			expect(branchSession.getAdvisorCost()).toBeCloseTo(0.5, 8);
 			appendAdvisorCost(advisor, 0.25, 2);
-			expect(branchSession.getAdvisorCost()).toBeCloseTo(0.25, 8);
+			expect(branchSession.getAdvisorCost()).toBeCloseTo(0.75, 8);
 		} finally {
 			await branchSession.dispose();
 			await branchDir.remove().catch(() => {});

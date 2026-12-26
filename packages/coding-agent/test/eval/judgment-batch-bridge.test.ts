@@ -13,7 +13,9 @@ import { executeJs } from "../../src/eval/js/executor";
 import {
 	type JudgmentBatchItem,
 	type JudgmentBatchStatus,
+	listJudgmentBatches,
 	releaseJudgmentBatches,
+	releaseJudgmentBatchesById,
 	runEvalJudgmentBatch,
 } from "../../src/eval/judgment-batch-bridge";
 import {
@@ -600,6 +602,32 @@ describe("judge_batch bridge", () => {
 		await expect(runEvalJudgmentBatch({ op: "attach", id: created.id }, { session })).rejects.toThrow(
 			`unknown judge_batch "${created.id}"`,
 		);
+	});
+
+	it("releases exactly the batches listed for an owner, not one the same owner started after the listing", async () => {
+		// A session switch lists the outgoing session's batches before its hooks run and releases those at the commit.
+		// Fails when the release by id releases the owner's every batch (the hook's goes too) or the listing crosses
+		// owners (another session's batch goes).
+		const gate = Promise.withResolvers<string>();
+		mockJudge({ "state-held": gate.promise });
+		const { session } = makeSession();
+		const { session: other } = makeSession({ agentId: "Other" });
+		try {
+			const outgoing = await create(session, ["state-held"]);
+			const foreign = await create(other, ["state-held"]);
+			const captured = listJudgmentBatches("Main");
+			expect(captured).toEqual([outgoing.id]);
+			const hook = await create(session, ["state-held"]);
+
+			releaseJudgmentBatchesById(captured);
+
+			await expect(status(session, outgoing.id)).rejects.toThrow(`unknown judge_batch "${outgoing.id}"`);
+			expect((await status(session, hook.id)).running).toBe(true);
+			expect((await status(other, foreign.id)).running).toBe(true);
+			expect(listJudgmentBatches("Main")).toEqual([hook.id]);
+		} finally {
+			gate.resolve("tests: no");
+		}
 	});
 
 	it("runs without a job manager", async () => {

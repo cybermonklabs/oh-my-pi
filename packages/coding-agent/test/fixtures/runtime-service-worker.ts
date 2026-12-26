@@ -4,6 +4,7 @@ import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJobManagerApi,
 	type AsyncJobRegisterOptions,
+	type AsyncJobRegistrationRef,
 	type AsyncJobRun,
 	type AsyncJobRunResult,
 } from "../../src/async/job-manager";
@@ -126,6 +127,16 @@ function jobOptions(value: unknown): JobOptions {
 		foreground: Reflect.get(value, "foreground") === true,
 		inputs: Reflect.get(value, "inputs") === true,
 	};
+}
+
+function registrationRefs(value: unknown): AsyncJobRegistrationRef[] {
+	if (!Array.isArray(value)) throw new Error("expected registration refs");
+	return value.map(ref => {
+		const id: unknown = Reflect.get(ref, "id");
+		const registration: unknown = Reflect.get(ref, "registration");
+		if (typeof id !== "string" || typeof registration !== "string") throw new Error("expected a registration ref");
+		return { id, registration };
+	});
 }
 
 /**
@@ -321,6 +332,22 @@ const probe: RuntimeProbe = async (op, ...args) => {
 				deliveries.push({ jobId, text, status: job?.status, isRow: job instanceof RemoteAsyncJob });
 			});
 			return true;
+		case "registrationSink": {
+			const jobs = manager(args[0]);
+			// Asks main while main waits on this very delivery, as a worker-homed session's check does.
+			jobs.registerDeliverySink(String(args[1]), (jobId, text, job) => {
+				const registration = job?.registration;
+				deliveries.push({ jobId, text, registration, retired: jobs.isRegistrationRetired(registration) });
+			});
+			return true;
+		}
+		case "ownedRegistrations":
+			return manager(args[0]).getOwnedRegistrations(String(args[1]));
+		case "retireRegistrations":
+			manager(args[0]).retireRegistrations(registrationRefs(args[1]), String(args[2]));
+			return true;
+		case "isRegistrationRetired":
+			return manager(args[0]).isRegistrationRetired(typeof args[1] === "string" ? args[1] : undefined);
 		case "deliveries":
 			return deliveries.splice(0);
 		case "cost": {

@@ -13,6 +13,8 @@ import type {
 } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
+	AgentReadQuery,
+	AgentReadSnapshots,
 	AgentRef,
 	AgentRefExpectation,
 	AgentRegistryApi,
@@ -23,6 +25,7 @@ import type {
 import type { RosterLookupMark, RosterWaitScope } from "../../registry/persisted-agents";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RpcMethod } from "../rpc";
+import type { SessionMessagesDelta } from "../session-mirror";
 
 /** Remote-object kind of the main `AgentRegistry`. */
 export const AGENT_REGISTRY_KIND = "agent-registry";
@@ -49,8 +52,18 @@ export type AgentRegistryProtocol = {
 	startRun: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	staleAcceptedRuns: RpcMethod<[], AgentRef[]>;
 	setActivity: RpcMethod<[id: string, activity: string], void>;
+	/**
+	 * A worker-homed session's attach carries its live messages (`messages`), which main applies to the session's
+	 * mirror in the same step as the path: a main reader never finds the new path over the old messages.
+	 */
 	attachSession: RpcMethod<
-		[id: string, session: AgentSessionHandle, sessionFile?: string | null, expected?: AgentRefExpectation],
+		[
+			id: string,
+			session: AgentSessionHandle,
+			sessionFile?: string | null,
+			expected?: AgentRefExpectation,
+			messages?: SessionMessagesDelta,
+		],
 		boolean
 	>;
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
@@ -61,6 +74,7 @@ export type AgentRegistryProtocol = {
 	list: RpcMethod<[], AgentRef[]>;
 	listVisibleTo: RpcMethod<[id: string], AgentRef[]>;
 	isRunning: RpcMethod<[ref: AgentRef], boolean>;
+	readSnapshot: RpcMethod<[query: AgentReadQuery], AgentReadSnapshots>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	subscribe: RpcMethod<[listener: RegistryListener], () => void>;
 	awaitsHold: RpcMethod<[waiter: string, awaited: readonly string[], options: { interruptible: boolean }], () => void>;

@@ -3,7 +3,10 @@
  * owner is asked whether to change directory). A switch that is refused restores the session it
  * started from. Overlapping switches must still leave the session in a state one of them chose,
  * and a message sent to a session must reach that session's transcript only, once, if it is the
- * session left live, and must never hang the process.
+ * session left live, and must never hang the process. A transition requested from inside a
+ * running transition of the same session (its reconciler, also through another session's
+ * transition) is refused at once: it neither runs beside the one that owns the session nor waits
+ * for it.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -19,6 +22,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { bounded, outcomeOf } from "./helpers/transition-journals";
 
 const BODY = "which files do you own?";
 /** A 1x1 PNG, so a message carries an image whose normalization a test can hold. */
@@ -275,97 +279,57 @@ describe("overlapping session switches", () => {
 		}
 	}, 30_000);
 
-	it("runs a transition that calls back into its session through another session's transition", async () => {
+	it("refuses a transition that calls back into its session through another session's transition", async () => {
 		const outer = createSession();
 		const other = createSession();
-		const breakCycle = Promise.withResolvers<void>();
-		let resetFinished = false;
+		let reset: Promise<string> | undefined;
 		outer.setSessionSwitchReconciler(async () => {
 			await other.newSession();
 		});
 		other.setSessionSwitchReconciler(async () => {
 			// The other session's transition resets the outer session's context, from inside both transitions.
-			await Promise.race([
-				outer.resetSessionContext().then(() => {
-					resetFinished = true;
-				}),
-				breakCycle.promise,
-			]);
+			reset ??= outcomeOf(outer.resetSessionContext());
+			await bounded(reset);
 		});
 		const targetCwd = path.join(tempDir.path(), "ancestor-cwd");
 		await fs.mkdir(targetCwd, { recursive: true });
 		const file = await sessionFileIn(targetCwd, "ancestor");
-		const switching = outer.switchSession(file, { onCwdChange: async () => true });
-		try {
-			const finished = await Promise.race([switching.then(() => true), Bun.sleep(10_000).then(() => false)]);
-			expect(finished).toBe(true);
-			expect(resetFinished).toBe(true);
-		} finally {
-			breakCycle.resolve();
-			await Promise.allSettled([switching]);
-		}
+		const switching = bounded(outcomeOf(outer.switchSession(file, { onCwdChange: async () => true })));
+		expect({ switching: await switching, reset: await reset, file: outer.sessionManager.getSessionFile() }).toEqual({
+			switching: "ran: true",
+			reset: "refused",
+			file,
+		});
 	}, 30_000);
 
-	it("keeps a new session requested after a transition whose unawaited nested switch is refused later", async () => {
+	it("refuses a switch its transition's reconciler starts without awaiting it, and runs a new session requested later", async () => {
 		const target = createSession();
-		let nested: RefusedSwitch | undefined;
-		const nestedStarted = Promise.withResolvers<void>();
-		let started = false;
+		let nested: Promise<string> | undefined;
 		target.setSessionSwitchReconciler(async () => {
-			if (started) return;
-			started = true;
-			// Started from the outer switch and not awaited: it outlives the outer switch's own work.
-			nested = await startRefusedSwitch(target, "nested");
-			nestedStarted.resolve();
+			// Started from the outer switch and not awaited: it fails at once instead of outliving the outer switch.
+			nested ??= outcomeOf(target.switchSession(path.join(tempDir.path(), "nested.jsonl")));
 		});
 		const file = await sessionFileIn(target.sessionManager.getCwd(), "outer");
-		let starting: Promise<boolean> | undefined;
-		try {
-			const outer = target.switchSession(file);
-			await nestedStarted.promise;
-			expect(await outer).toBe(true);
-			// A new session requested now must wait for the nested switch, not run while it is pending.
-			let startFinished = false;
-			starting = target.newSession().then(value => {
-				startFinished = true;
-				return value;
-			});
-			await Bun.sleep(500);
-			expect(startFinished).toBe(false);
-			nested!.refuse();
-			expect(await nested!.done).toBe(false);
-			expect(await starting).toBe(true);
-			const newSessionId = target.sessionManager.getSessionId();
-			await target.waitForSessionTransition();
-			expect(target.sessionManager.getSessionId()).toBe(newSessionId);
-			expect(target.sessionManager.getSessionFile()).not.toBe(file);
-		} finally {
-			nested?.refuse();
-			await Promise.allSettled([nested?.done, starting]);
-		}
+		expect(await target.switchSession(file)).toBe(true);
+		expect(await nested).toBe("refused");
+		// No transition is pending now: a new session requested after the switch runs at once.
+		expect(target.isSessionTransitioning).toBe(false);
+		expect(await target.newSession()).toBe(true);
+		expect(target.sessionManager.getSessionFile()).not.toBe(file);
 	}, 30_000);
 
-	it("drops an aside sent before a transition whose unawaited nested switch is refused after it commits", async () => {
+	it("drops an aside sent before a transition whose reconciler's unawaited switch is refused", async () => {
 		const target = createSession();
-		let nested: RefusedSwitch | undefined;
-		const nestedStarted = Promise.withResolvers<void>();
-		let started = false;
+		let nested: Promise<string> | undefined;
 		target.setSessionSwitchReconciler(async () => {
-			if (started) return;
-			started = true;
-			// Started from the outer switch and not awaited: it settles after the outer switch does.
-			nested = await startRefusedSwitch(target, "nested");
-			nestedStarted.resolve();
+			nested ??= outcomeOf(target.switchSession(path.join(tempDir.path(), "nested.jsonl")));
 		});
 		const file = await sessionFileIn(target.sessionManager.getCwd(), "outer");
 		const aside = sendHeldAside(target);
 		try {
 			await aside.normalizing;
-			const outer = target.switchSession(file);
-			await nestedStarted.promise;
-			expect(await outer).toBe(true);
-			nested!.refuse();
-			expect(await nested!.done).toBe(false);
+			expect(await target.switchSession(file)).toBe(true);
+			expect(await nested).toBe("refused");
 			aside.release();
 			// The aside's admission must finish, and claims no turn; it ran into a spin on the session
 			// generation instead, which starves every timer, the test's own timeout included.
@@ -379,103 +343,74 @@ describe("overlapping session switches", () => {
 			expect(target.messages.filter(message => messageText(message).includes(BODY))).toHaveLength(0);
 		} finally {
 			aside.release();
-			nested?.refuse();
-			await Promise.allSettled([nested?.done, aside.delivery]);
+			await Promise.allSettled([nested, aside.delivery]);
 		}
 	}, 30_000);
 
-	it("leaves the accepted switch's session live when two nested switches it started are refused in turn", async () => {
+	it("leaves the accepted switch's session live when two switches its reconciler starts are refused", async () => {
 		const target = createSession();
-		const nested: RefusedSwitch[] = [];
-		const nestedStarted = Promise.withResolvers<void>();
-		let started = false;
+		const nested: Promise<string>[] = [];
 		target.setSessionSwitchReconciler(async () => {
-			if (started) return;
-			started = true;
-			// Started from the outer switch and not awaited: two siblings, both pending at once.
-			nested.push(await startRefusedSwitch(target, "sibling-b"));
-			nested.push(await startRefusedSwitch(target, "sibling-c"));
-			nestedStarted.resolve();
+			if (nested.length > 0) return;
+			// Started from the outer switch and not awaited: two siblings, each refused at once.
+			nested.push(outcomeOf(target.switchSession(path.join(tempDir.path(), "sibling-b.jsonl"))));
+			nested.push(outcomeOf(target.switchSession(path.join(tempDir.path(), "sibling-c.jsonl"))));
 		});
 		const file = await sessionFileIn(target.sessionManager.getCwd(), "accepted");
-		try {
-			const outer = target.switchSession(file);
-			await nestedStarted.promise;
-			nested[0]!.refuse();
-			expect(await nested[0]!.done).toBe(false);
-			nested[1]!.refuse();
-			expect(await nested[1]!.done).toBe(false);
-			expect(await outer).toBe(true);
-			await target.waitForSessionTransition();
+		expect(await target.switchSession(file)).toBe(true);
+		expect(await Promise.all(nested)).toEqual(["refused", "refused"]);
+		expect(target.isSessionTransitioning).toBe(false);
 
-			// Both nested switches were refused: the accepted switch's session is live and gets the next message.
-			expect(target.sessionManager.getSessionFile()).toBe(file);
-			await target.prompt("after the refusals");
-			await target.waitForIdle();
-			expect(target.messages.some(message => messageText(message).includes("after the refusals"))).toBe(true);
-			expect(target.sessionManager.getSessionFile()).toBe(file);
-		} finally {
-			for (const pending of nested) pending.refuse();
-			await Promise.allSettled(nested.map(pending => pending.done));
-		}
+		// Both nested switches were refused: the accepted switch's session is live and gets the next message.
+		expect(target.sessionManager.getSessionFile()).toBe(file);
+		await target.prompt("after the refusals");
+		await target.waitForIdle();
+		expect(target.messages.some(message => messageText(message).includes("after the refusals"))).toBe(true);
+		expect(target.sessionManager.getSessionFile()).toBe(file);
 	}, 30_000);
 
-	it("keeps a later new session waiting for a grandchild switch a nested transition left pending", async () => {
+	it("refuses a switch the reconciler awaits, so it starts no grandchild, and runs a new session requested later", async () => {
 		const target = createSession();
 		const cwd = target.sessionManager.getCwd();
 		const outerFile = await sessionFileIn(cwd, "outer");
 		const middleFile = await sessionFileIn(cwd, "middle");
-		let grandchild: RefusedSwitch | undefined;
+		const middle: string[] = [];
 		let reconciled = 0;
 		target.setSessionSwitchReconciler(async () => {
 			reconciled++;
-			// The outer switch awaits a nested middle switch; the middle one starts a grandchild and does not await it.
-			if (reconciled === 1) await target.switchSession(middleFile);
-			else if (reconciled === 2) grandchild = await startRefusedSwitch(target, "grandchild");
+			// The outer switch awaits a nested middle switch: it is refused at once instead of waiting for the
+			// outer switch, which waits for it.
+			if (reconciled === 1) middle.push(await bounded(outcomeOf(target.switchSession(middleFile))));
 		});
-		let starting: Promise<boolean> | undefined;
-		try {
-			expect(await target.switchSession(outerFile)).toBe(true);
-			if (!grandchild) throw new Error("Expected the grandchild switch to be pending");
-			// A new session requested now must wait for the grandchild, not run while it is pending.
-			let startFinished = false;
-			starting = target.newSession().then(value => {
-				startFinished = true;
-				return value;
-			});
-			await Bun.sleep(500);
-			expect(startFinished).toBe(false);
-			grandchild.refuse();
-			expect(await grandchild.done).toBe(false);
-			expect(await starting).toBe(true);
-			const newSessionFile = target.sessionManager.getSessionFile();
-			await target.waitForSessionTransition();
-
-			// The new session stays live and gets the next message.
-			expect(target.sessionManager.getSessionFile()).toBe(newSessionFile);
-			expect(newSessionFile).not.toBe(middleFile);
-			await target.prompt("after the grandchild");
-			await target.waitForIdle();
-			expect(target.sessionManager.getSessionFile()).toBe(newSessionFile);
-			expect(target.messages.some(message => messageText(message).includes("after the grandchild"))).toBe(true);
-		} finally {
-			grandchild?.refuse();
-			await Promise.allSettled([grandchild?.done, starting]);
-		}
+		expect(await bounded(outcomeOf(target.switchSession(outerFile)))).toBe("ran: true");
+		expect({ middle, reconciled, file: target.sessionManager.getSessionFile() }).toEqual({
+			middle: ["refused"],
+			reconciled: 1,
+			file: outerFile,
+		});
+		// A new session requested now runs at once: nothing the outer switch started is pending.
+		expect(await target.newSession()).toBe(true);
+		const newSessionFile = target.sessionManager.getSessionFile();
+		expect(newSessionFile).not.toBe(middleFile);
+		await target.prompt("after the refusal");
+		await target.waitForIdle();
+		expect(target.sessionManager.getSessionFile()).toBe(newSessionFile);
+		expect(target.messages.some(message => messageText(message).includes("after the refusal"))).toBe(true);
 	}, 30_000);
 
 	it("never runs a transition still queued when its session is disposed", async () => {
 		const target = createSession();
 		const sessionFile = target.sessionManager.getSessionFile();
 		const pending = await startRefusedSwitch(target, "held");
-		const starting = target.newSession();
+		// Read at once: the refusal comes while the test still waits for the dispose.
+		const starting = outcomeOf(target.newSession());
 		const disposing = target.dispose();
 		// The new session is refused once the held switch settles, while the dispose still runs: observe the refusal
 		// now, or bun fails the test with it as an unhandled rejection before the test reads it below.
 		void starting.catch(() => {});
 		pending.refuse();
 		await Promise.allSettled([pending.done, disposing]);
-		await expect(starting).rejects.toThrow("disposed before this session transition could run");
+		expect(await starting).toBe("failed: The session was disposed before this session transition could run.");
 		expect(target.sessionManager.getSessionFile()).toBe(sessionFile);
 	}, 30_000);
 });

@@ -2207,7 +2207,10 @@ export class CommandController {
 			await this.ctx.waitForSubmissionDispatches();
 			await session.waitForAdmittedSubmissions();
 			// Let a session switch commit or roll back before judging which conversation is live.
-			if (session.isSessionTransitioning) await session.waitForSessionTransition();
+			// The watcher runs detached (started with `void`): nothing a transition waits for waits for it.
+			if (session.isSessionTransitioning) {
+				await new Promise<void>(resolve => session.onSessionTransitionsSettled(resolve));
+			}
 			if (session.hasPendingAsyncWork()) await session.settleAsyncWork();
 			if (this.ctx.session !== session) return;
 			if (this.ctx.yieldCompaction !== request) {

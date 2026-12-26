@@ -25,6 +25,7 @@ import {
 	type AsyncJobDetails,
 	type AsyncJobFilter,
 	type AsyncJobReapResult,
+	type AsyncJobRegistrationRef,
 	type AsyncJobRunResult,
 	type AsyncJobType,
 } from "../../async/job-manager";
@@ -59,10 +60,12 @@ export interface AsyncJobWire {
 	/** Whether the job offers widget inputs on the root's thread. */
 	readonly hasWidgetInputs: boolean;
 	/**
-	 * Which registration from a worker this row is, unique on main for its lifetime (see
-	 * {@link AsyncJobManagerProtocol.register}); absent for a row nothing registered from a worker.
+	 * The row's registration ({@link AsyncJob.registration}), which no other row ever carries: a worker
+	 * attaches the live inputs of a job it registered only to the row of that registration, never to a
+	 * later job main gives the same id, and a worker session checks it with
+	 * {@link AsyncJobManagerProtocol.isRegistrationRetired}.
 	 */
-	readonly registrationId?: number;
+	readonly registration?: string;
 }
 
 /** New text of one widget source since the previous delta. */
@@ -106,9 +109,9 @@ export interface WireRegisterOptions {
 	readonly feed?: WireJobFeed;
 	/**
 	 * Called once main discards the row of this foreground job after its release, with its id and
-	 * {@link AsyncJobWire.registrationId}; never once main promoted it.
+	 * {@link AsyncJobWire.registration}; never once main promoted it.
 	 */
-	readonly onDiscard?: WireCallback<[jobId: string, registrationId: number]>;
+	readonly onDiscard?: WireCallback<[jobId: string, registration: string]>;
 }
 
 /** The run context main hands a worker job body. */
@@ -134,10 +137,10 @@ export type AsyncJobManagerProtocol = {
 	atCapacity: RpcMethod<[], boolean>;
 	onJobSettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	onDeliverySettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
-	/** The job's id and its {@link AsyncJobWire.registrationId}, which no other row ever carries. */
+	/** The job's id and its {@link AsyncJobWire.registration}, which no other row ever carries. */
 	register: RpcMethod<
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
-		{ id: string; registrationId: number }
+		{ id: string; registration: string | undefined }
 	>;
 	publishCompleted: RpcMethod<
 		[
@@ -172,6 +175,9 @@ export type AsyncJobManagerProtocol = {
 	>;
 	cancelAndReapOwnerJobs: RpcMethod<[ownerId: string, deadlineAt: number, reason: unknown], AsyncJobReapResult>;
 	drainDeliveries: RpcMethod<[options: { timeoutMs?: number; filter?: AsyncJobFilter } | undefined], boolean>;
+	getOwnedRegistrations: RpcMethod<[ownerId: string], AsyncJobRegistrationRef[]>;
+	retireRegistrations: RpcMethod<[refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason: unknown], void>;
+	isRegistrationRetired: RpcMethod<[registration: string | undefined], boolean>;
 	isDeliverySuppressed: RpcMethod<[jobId: string], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;
 	isDeliverySuperseded: RpcMethod<[jobId: string], boolean>;

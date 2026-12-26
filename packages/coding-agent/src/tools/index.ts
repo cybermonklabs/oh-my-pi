@@ -216,6 +216,20 @@ export interface AcceptedModelAlias {
 	isValid(): boolean;
 }
 
+/**
+ * What a background writer to a session's journal reads of that session's transitions (a switch, a reload, `/new`, a
+ * branch). While one is pending the session manager may hold a provisional journal; a rollback puts the old one back.
+ * An `AgentSession` satisfies it.
+ */
+export interface SessionTransitionView {
+	/** A transition of the session is pending. */
+	readonly isSessionTransitioning: boolean;
+	/** Runs `callback` once every pending transition settled (published or rolled back); returns at once. */
+	onSessionTransitionsSettled(callback: () => void): void;
+	/** The journal readers are given: the committed binding, never a provisional one. */
+	readonly publishedSessionFile: string | undefined;
+}
+
 /** Session context for tool factories */
 export interface ToolSession {
 	/** Current working directory */
@@ -355,6 +369,8 @@ export interface ToolSession {
 	getEvalSessionId?: () => string | null;
 	/** Get session file */
 	getSessionFile: () => string | null;
+	/** The owning session's transitions; a writer to {@link sessionManager} that is not part of one waits them out. */
+	getSessionTransitions?: () => SessionTransitionView | undefined;
 	/**
 	 * Owning journal; full SDK managers also supply registered identity, the
 	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs, and

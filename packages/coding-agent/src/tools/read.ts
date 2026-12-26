@@ -40,7 +40,13 @@ import {
 } from "../ida";
 import { normalizeToLF } from "../edit/normalize";
 import { getEditStore, recordFullySeenRows } from "../edit/store";
-import { extractUriScheme, InternalUrlRouter, type SchemeSpec, sessionResolveContext } from "../internal-urls";
+import {
+	extractUriScheme,
+	type InternalResource,
+	InternalUrlRouter,
+	type SchemeSpec,
+	sessionResolveContext,
+} from "../internal-urls";
 import { isMarkdownPath } from "@oh-my-pi/pi-tui/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -2025,7 +2031,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				}
 				if (target.kind === "resource") {
 					try {
-						return await this.#handleInternalUrl(url, target.spec, parsed, question, signal);
+						return await this.#handleInternalUrl(url, target.spec, parsed, question, signal, target.resource);
 					} catch (error) {
 						// An opaque `name:rest` that no MCP server advertises is most likely a plain
 						// path (`Dockerfile:5`), so read it as one instead of reporting an MCP miss.
@@ -3257,6 +3263,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	/**
 	 * Read a routed URL through its handler: virtual, remote, and device schemes,
 	 * plus located URLs whose target is a directory or has no local file.
+	 * `routed` is the resource the handler already rendered while routing the
+	 * read ({@link InternalUrlRouter.target}); without it the URL is resolved here.
 	 * Discrete values (`shape: "value"`) return as-is; documents page through
 	 * line selectors.
 	 */
@@ -3266,18 +3274,21 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		parsedSel: ParsedSelector,
 		question: string | undefined,
 		signal?: AbortSignal,
+		routed?: InternalResource,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		if (parsedSel.kind === "image") {
 			// A file-backed URL that locate deferred to a remote resolve (an unknown skill:// while
 			// MCP is available) reports its local miss (`Unknown skill`), not the selector refusal.
-			if (spec.backing === "file") {
+			// A routed read already made its one choice, a resource and no file: it is not looked up again.
+			if (spec.backing === "file" && !routed) {
 				await InternalUrlRouter.instance().locate(url, sessionResolveContext(this.session, { signal }), {
 					localOnly: true,
 				});
 			}
 			throw new ToolError("The ':img' selector requires a file-backed path.");
 		}
-		const resource = await InternalUrlRouter.instance().resolve(url, sessionResolveContext(this.session, { signal }));
+		const resource =
+			routed ?? (await InternalUrlRouter.instance().resolve(url, sessionResolveContext(this.session, { signal })));
 		if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
 		const details: ReadToolDetails = {
 			resolvedPath: resource.sourcePath,

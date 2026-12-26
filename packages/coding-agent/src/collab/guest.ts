@@ -695,7 +695,9 @@ export class CollabGuestLink {
 						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 					}
 				} else if (entry.type === "message") {
-					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, entry.message]);
+					// The agent's own list: `session.messages` is what the session publishes, which a transition
+					// can still hold back.
+					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.agent.state.messages, entry.message]);
 				} else if (entry.type !== "model_change" && entry.type !== "thinking_level_change") {
 					// Every other entry changes the host's model context other than
 					// by appending one message: a compaction or branch summary

@@ -64,11 +64,13 @@ setInternalUrlSchemeHost({
 /**
  * Routed read/search target.
  * - `file`: a file-backed scheme whose URL located a local path; read it through the filesystem pipeline.
- * - `resource`: anything else; resolve it with {@link InternalUrlRouter.resolve} on `url.href`.
+ * - `resource`: anything else; read `resource` when the handler already rendered it from the lookup
+ *   that routed the read ({@link ProtocolHandler.route}), else resolve it with
+ *   {@link InternalUrlRouter.resolve} on `url.href`.
  */
 export type UrlTarget =
 	| { kind: "file"; url: InternalUrl; spec: SchemeSpec; path: string; sel?: string }
-	| { kind: "resource"; url: InternalUrl; spec: SchemeSpec; sel?: string };
+	| { kind: "resource"; url: InternalUrl; spec: SchemeSpec; sel?: string; resource?: InternalResource };
 
 /** A registered hierarchical URL after single-slash alias normalization. */
 interface RegisteredUrl {
@@ -298,6 +300,13 @@ export class InternalUrlRouter {
 		if (!handler) return null;
 		const url = parseInternalUrl(bare);
 		const spec = handler.spec;
+		if (spec.backing === "file" && handler.route) {
+			// One lookup answers both questions: the read never resolves the URL again.
+			const routed = await handler.route(url, context);
+			if ("path" in routed) return { kind: "file", url, spec, path: routed.path, sel };
+			const resource = { ...routed.resource, immutable: routed.resource.immutable ?? spec.immutable };
+			return { kind: "resource", url, spec, sel, resource };
+		}
 		if (spec.backing === "file" && handler.locate) {
 			const located = await handler.locate(url, context);
 			if (located !== null) return { kind: "file", url, spec, path: located, sel };
