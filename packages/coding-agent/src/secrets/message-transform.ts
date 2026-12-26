@@ -15,7 +15,7 @@ import {
 	setLeftOutTurns,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
-import { copyCompactionSummaryEntry } from "../session/compaction-summary-entry";
+import { copyEntryProvenance } from "../session/messages";
 import type { SessionContext } from "../session/session-context";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
@@ -48,7 +48,9 @@ function deobfuscateLeftOutTurns(obfuscator: SecretObfuscator, turns: readonly L
 		const content = deobfuscateAssistantContent(obfuscator, turn.content);
 		if (content === turn.content) return turn;
 		changed = true;
-		return { ...turn, content };
+		const copy: LeftOutTurn = { ...turn, content };
+		copyEntryProvenance(copy, turn);
+		return copy;
 	});
 	return changed ? next : turns;
 }
@@ -97,7 +99,7 @@ export function deobfuscateAgentMessages(obfuscator: SecretObfuscator, messages:
 			}
 		}
 		// A summary's copy still names the compaction it was made from, for the reader of its archive.
-		if (updated !== message) copyCompactionSummaryEntry(updated, message);
+		if (updated !== message) copyEntryProvenance(updated, message);
 		return updated;
 	});
 	return changed ? result : messages;

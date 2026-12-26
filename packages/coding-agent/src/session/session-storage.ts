@@ -148,25 +148,56 @@ export interface SessionStorageWriteOptions {
 	 * held no longer matches it.
 	 */
 	spendCost?: number;
+	/**
+	 * The session this write belongs to. With a numeric `expectedSize`, the write is refused
+	 * ({@link SessionWriteConflictError}), writing nothing, when the stored bytes start with a header naming another
+	 * session ({@link storedHeaderNamesAnotherSession}): another writer put another session's journal at the path,
+	 * of the same length. Only a caller that writes its own session's body passes it; one that replaces a path with
+	 * another session's content (as the id rows' rule allows) passes none, and is checked by size alone.
+	 */
+	sessionId?: string;
+}
+
+/** Options of {@link SessionStorage.updateSessionTitle}. */
+export interface SessionTitleWriteOptions {
+	/**
+	 * The journal's UTF-8 byte length the caller decided the title from. When the stored journal is not that long
+	 * (another writer appended to it, or wrote it whole, since), the update rejects with
+	 * {@link SessionWriteConflictError} and writes nothing. Unset, the title is written whatever the journal holds.
+	 */
+	expectedSize?: number;
+	/**
+	 * The session the title belongs to. With `expectedSize`, the update also rejects, writing nothing, when the stored
+	 * journal's header names another session ({@link storedHeaderNamesAnotherSession}): another writer put another
+	 * session's journal at the path, of whatever length. A journal whose header cannot be read is checked by its size.
+	 */
+	sessionId?: string;
 }
 
 /**
  * The session changed after a writer loaded it, so replacing it would discard
- * another writer's durable entries.
+ * another writer's durable entries; or the path now holds another session
+ * (`foundSessionId`), which a write of this one would overwrite.
  */
 export class SessionWriteConflictError extends Error {
 	readonly path: string;
 	readonly expectedSize: number | null;
 	readonly actualSize: number | null;
+	readonly foundSessionId: string | undefined;
 
-	constructor(path: string, expectedSize: number | null, actualSize: number | null) {
+	constructor(path: string, expectedSize: number | null, actualSize: number | null, foundSessionId?: string) {
 		const expected = expectedSize === null ? "missing" : `${expectedSize} bytes`;
 		const actual = actualSize === null ? "missing" : `${actualSize} bytes`;
-		super(`Session file changed before rewrite: ${path} (expected ${expected}, found ${actual}).`);
+		super(
+			foundSessionId === undefined
+				? `Session file changed before rewrite: ${path} (expected ${expected}, found ${actual}).`
+				: `Session file changed before rewrite: ${path} holds another session (${foundSessionId}).`,
+		);
 		this.name = "SessionWriteConflictError";
 		this.path = path;
 		this.expectedSize = expectedSize;
 		this.actualSize = actualSize;
+		this.foundSessionId = foundSessionId;
 	}
 }
 
@@ -666,9 +697,10 @@ export interface SessionStorage {
 	 *
 	 * File-like backends rewrite the fixed-width JSONL title slot; indexed
 	 * backends can store the semantic title fields and synthesize the slot when
-	 * reading.
+	 * reading. With `options.expectedSize`, the write is checked against the
+	 * journal's size as one step with it ({@link SessionTitleWriteOptions}).
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(path: string, update: SessionTitleUpdate, options?: SessionTitleWriteOptions): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The stored byte length from a fresh backend read, before any display title overlay.
@@ -1146,6 +1178,70 @@ function writeSpendSidecar(sidecar: string, text: string): void {
 	try {
 		const bytes = Buffer.from(text, "latin1");
 		if (fs.writeSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) throw new Error(`Short write of ${sidecar}`);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * The first {@link SESSION_HEADER_PREFIX_BYTES} bytes of the file open at `fd`, or at `fpath`, as text: the window
+ * a stored header is read from ({@link storedSessionHeaderRecord}).
+ */
+function readHeadSync(source: number | string): string {
+	const fd = typeof source === "number" ? source : fs.openSync(source, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(SESSION_HEADER_PREFIX_BYTES);
+		let filled = 0;
+		while (filled < buffer.length) {
+			const read = fs.readSync(fd, buffer, filled, buffer.length - filled, filled);
+			if (read === 0) break;
+			filled += read;
+		}
+		return buffer.toString("utf8", 0, filled);
+	} finally {
+		if (typeof source !== "number") fs.closeSync(fd);
+	}
+}
+
+/**
+ * Write the fixed-width title `slot` over the first bytes of `target`, the file the journal `journal` names (its
+ * own path, or the one a symlink at it names: {@link sessionPublishTarget}). With `expectedSize`, refuse
+ * ({@link SessionWriteConflictError}, writing nothing) when that file is not that long, or, given `sessionId`, when
+ * its header names another session. The write moves the file's time and changes no spend, so a sidecar valid before
+ * it is bound again to the file as it leaves it ({@link restampSpendSidecar}). Returns the identity of the file
+ * written, read through the descriptor that wrote it.
+ */
+function writeTitleSlotAt(
+	journal: string,
+	target: string,
+	slot: Buffer,
+	expectedSize?: number,
+	sessionId?: string,
+): fs.BigIntStats {
+	const fd = fs.openSync(target, "r+");
+	try {
+		const spend = heldSpend(journal, fd);
+		const held = fs.fstatSync(fd, { bigint: true });
+		if (expectedSize !== undefined && Number(held.size) !== expectedSize) {
+			throw new SessionWriteConflictError(journal, expectedSize, Number(held.size));
+		}
+		if (expectedSize !== undefined && sessionId !== undefined) {
+			const found = storedHeaderNamesAnotherSession(readHeadSync(fd), sessionId);
+			if (found !== undefined) throw new SessionWriteConflictError(journal, expectedSize, expectedSize, found);
+		}
+		let offset = 0;
+		while (offset < slot.length) {
+			const written = fs.writeSync(fd, slot, offset, slot.length - offset, offset);
+			if (written === 0) {
+				throw new Error("Short write");
+			}
+			offset += written;
+		}
+		noteOwnChange(journal, fs.fstatSync(fd, { bigint: true }));
+		if (spend) restampSpendSidecar(journal, fd, spend);
+		return held;
+	} catch (err) {
+		throw toError(err);
 	} finally {
 		fs.closeSync(fd);
 	}
@@ -2390,6 +2486,19 @@ export function storedSessionId(head: string): string | undefined {
 	return storedSessionHeader(head)?.id;
 }
 
+/**
+ * The session id the header of a stored journal whose bytes start with `head` names
+ * ({@link storedSessionHeaderRecord}, the id as written, of any length), when it names another session than
+ * `sessionId` (their {@link sessionIdKey}s differ); `undefined` when it names this one, or no header can be read
+ * within the window: a write checked by size alone then. Checks a write of one session against another installed
+ * at its path, inside the store's lock or transaction, from the bytes the store holds.
+ */
+export function storedHeaderNamesAnotherSession(head: string, sessionId: string | undefined): string | undefined {
+	if (sessionId === undefined) return undefined;
+	const stored = storedSessionHeaderRecord(head)?.header?.id;
+	return stored !== undefined && sessionIdKey(stored) !== sessionIdKey(sessionId) ? stored : undefined;
+}
+
 /** A canonical session id whose every digit is 0: the tail that completes a prefix for {@link isCanonicalSessionIdPrefix}. */
 const CANONICAL_ID_TEMPLATE = "00000000-0000-0000-0000-000000000000";
 
@@ -2769,6 +2878,20 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
 
+	/**
+	 * A whole publish of session `sessionId` checked against the size it expects (`expectedSize`, a number: the
+	 * journal exists) refuses ({@link SessionWriteConflictError}) when the journal at `target` starts with a header
+	 * naming another session: another writer put another session's journal at the path, of the same length. The
+	 * header is read from the stored bytes; one that cannot be read refuses nothing, the size having been checked.
+	 * A caller that passes no session (one replacing a path with another session's content) is checked by size
+	 * alone. Run under the publish lock, after the size check.
+	 */
+	#assertSameSession(target: string, sessionId: string | undefined, expectedSize: number | null | undefined): void {
+		if (typeof expectedSize !== "number" || sessionId === undefined) return;
+		const found = storedHeaderNamesAnotherSession(readHeadSync(target), sessionId);
+		if (found !== undefined) throw new SessionWriteConflictError(target, expectedSize, expectedSize, found);
+	}
+
 	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		let actualSize: number | null;
@@ -2783,8 +2906,14 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
+	/**
+	 * The lockfile of the journal `fpath` names, beside it: for a symlinked journal, beside the file the link names,
+	 * so every writer of one journal takes one lockfile and one OS gate whichever path it was given (a writer's
+	 * appends, a whole publish, which writes through the link, and a checked title write).
+	 */
 	#publishLockPath(fpath: string): string {
-		return path.join(path.dirname(fpath), `.${path.basename(fpath)}.lock`);
+		const target = sessionPublishTarget(fpath);
+		return path.join(path.dirname(target), `.${path.basename(target)}.lock`);
 	}
 
 	/**
@@ -3106,29 +3235,42 @@ export class FileSessionStorage implements SessionStorage {
 
 	/**
 	 * Rewrite the title slot in place. It moves the file's time, so a spend sidecar valid before is bound again to the
-	 * file as the write leaves it ({@link restampSpendSidecar}): a title changes no spend.
+	 * file as the write leaves it ({@link restampSpendSidecar}): a title changes no spend. With
+	 * `options.expectedSize`, the write is checked against the journal's size, and against the session its header
+	 * names, as one step with it ({@link SessionTitleWriteOptions}).
 	 */
-	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(
+		fpath: string,
+		update: SessionTitleUpdate,
+		options?: SessionTitleWriteOptions,
+	): Promise<void> {
 		const target = sessionPublishTarget(fpath);
-		this.#withPublishLock(target, () => {
-			const fd = fs.openSync(target, "r+");
-			try {
-				const held = heldSpend(fpath, fd);
-				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
-				let offset = 0;
-				while (offset < buf.length) {
-					const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-					if (written === 0) throw new Error("Short write");
-					offset += written;
-				}
-				noteOwnChange(fpath, fs.fstatSync(fd, { bigint: true }));
-				if (held) restampSpendSidecar(fpath, fd, held);
-			} catch (err) {
-				throw toError(err);
-			} finally {
-				fs.closeSync(fd);
-			}
-		});
+		const slot = Buffer.from(serializeTitleSlot(update), "utf-8");
+		const expectedSize = options?.expectedSize;
+		let wrote: fs.BigIntStats | undefined;
+		const write = (): void => {
+			wrote = writeTitleSlotAt(fpath, target, slot, expectedSize, options?.sessionId);
+		};
+		if (expectedSize === undefined) {
+			// An unchecked title takes the publish lock, as every in-place write of a journal does: it cannot be
+			// refused, so it has nothing to re-run under a weaker gate.
+			this.#withPublishLock(target, write);
+			return;
+		}
+		// The size and header read through the slot write run under the journal's append lock, the gate its appends and
+		// whole publishes take whichever path names it: no cooperating writer appends or publishes between them. Like an
+		// append, it takes the lockfile only while an older binary's publisher holds one, so a journal in a read-only
+		// directory still takes its title.
+		const landed = (): boolean => {
+			const live = statPathByHandle(fpath);
+			return wrote !== undefined && live !== undefined && live.ino === wrote.ino && live.dev === wrote.dev;
+		};
+		const lockPath = this.#publishLockPath(fpath);
+		try {
+			this.#withAppendLock(fpath, lockPath, this.#osGatePath(lockPath), write, landed);
+		} catch (err) {
+			throw toError(err);
+		}
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -3423,6 +3565,7 @@ export class FileSessionStorage implements SessionStorage {
 			return;
 		}
 		this.#assertExpectedSize(target, options?.expectedSize);
+		this.#assertSameSession(target, options?.sessionId, options?.expectedSize);
 		try {
 			this.renameSync(tempPath, target);
 		} catch (err) {
@@ -4308,18 +4451,39 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
-		const actualSize = this.#files.get(path)?.size ?? null;
+		const entry = this.#files.get(path);
+		const actualSize = entry?.size ?? null;
 		if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
 			throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
 		}
-		const entry = createMemoryFileEntry(content, Date.now());
-		this.#files.set(path, entry);
-		if (options?.spendCost !== undefined) this.#spend.set(entry, { cost: options.spendCost, size: entry.size });
+		if (typeof options?.expectedSize === "number" && entry) {
+			const found = storedHeaderNamesAnotherSession(materializeMemoryEntry(entry), options.sessionId);
+			if (found !== undefined) {
+				throw new SessionWriteConflictError(path, options.expectedSize, options.expectedSize, found);
+			}
+		}
+		const next = createMemoryFileEntry(content, Date.now());
+		this.#files.set(path, next);
+		if (options?.spendCost !== undefined) this.#spend.set(next, { cost: options.spendCost, size: next.size });
 	}
 
-	async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		update: SessionTitleUpdate,
+		options?: SessionTitleWriteOptions,
+	): Promise<void> {
 		const entry = this.#requireEntry(path);
-		const next = createMemoryFileEntry(overlayTitleSlotContent(materializeMemoryEntry(entry), update), Date.now());
+		if (options?.expectedSize !== undefined && entry.size !== options.expectedSize) {
+			throw new SessionWriteConflictError(path, options.expectedSize, entry.size);
+		}
+		const content = materializeMemoryEntry(entry);
+		if (options?.expectedSize !== undefined) {
+			const found = storedHeaderNamesAnotherSession(content, options.sessionId);
+			if (found !== undefined) {
+				throw new SessionWriteConflictError(path, options.expectedSize, options.expectedSize, found);
+			}
+		}
+		const next = createMemoryFileEntry(overlayTitleSlotContent(content, update), Date.now());
 		this.#files.set(path, next);
 		// A title changes no spend: a summary valid before stays valid.
 		const spend = this.#spend.get(entry);
@@ -4451,7 +4615,11 @@ export class MemorySessionStorage implements SessionStorage {
 
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
 		if (options?.commitGuard && !options.commitGuard()) return Promise.resolve();
-		this.writeTextSync(path, content, { expectedSize: options?.expectedSize, spendCost: options?.spendCost });
+		this.writeTextSync(path, content, {
+			expectedSize: options?.expectedSize,
+			sessionId: options?.sessionId,
+			spendCost: options?.spendCost,
+		});
 		return Promise.resolve();
 	}
 

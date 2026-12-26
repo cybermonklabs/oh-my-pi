@@ -50,9 +50,12 @@ import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../
 import { hasStoredPromptRanges, sealStoredPromptRanges } from "./session-tools";
 import {
 	coalesceStoredSessionLines,
+	lineBytesDigest,
 	storedSessionLine,
 	rememberStoredSessionLine,
 	type StoredSessionLine,
+	storedLineDigest,
+	withLineDigest,
 } from "./session-entry-ranges";
 import {
 	recordMaskedHistory,
@@ -91,6 +94,7 @@ import {
 	type CustomMessage,
 	type FileMentionMessage,
 	type HookMessage,
+	markProjectedEntry,
 	normalizeCustomMessagePayload,
 	type PythonExecutionMessage,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
@@ -288,7 +292,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 } from "./session-storage";
-import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
+import { type SessionTitleUpdate, serializeTitleSlot, slottedTitle } from "./session-title-slot";
 import {
 	copyTranscriptTree,
 	moveTranscriptTree,
@@ -304,12 +308,14 @@ import { recordSessionRecap, recordSessionTitle } from "./session-index";
 import {
 	applyEntryPatches,
 	type EntryPatch,
+	type EntryPatchTargets,
 	maskEntryPatchRecord,
 	setPatchedFields,
 	toEntryPatchData,
 	WINDOW_ENTRY_PATCH_HOOKS,
 	withoutEntryPatches,
 } from "./entry-patches";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	applyToolResultPrunes,
 	isToolResultPruneData,
@@ -1200,6 +1206,20 @@ export class SessionEntryIndex {
 		return this.#labels.entries();
 	}
 
+	/**
+	 * Set the labels as `entries`, in their order, give them: a target's later label wins, as a load of the file
+	 * gives them. For entries another writer's records placed among this manager's own, which `insert` met in
+	 * another order.
+	 */
+	relabel(entries: readonly SessionEntry[]): void {
+		this.#labels.clear();
+		for (const entry of entries) {
+			if (entry.type !== "label") continue;
+			if (entry.label) this.#labels.set(entry.targetId, entry.label);
+			else this.#labels.delete(entry.targetId);
+		}
+	}
+
 	usageSnapshot(): UsageStatistics {
 		return { ...this.#usage };
 	}
@@ -1622,6 +1642,8 @@ interface SessionHistory {
 	 * reads them, whatever the size of their prefix.
 	 */
 	readonly markedRecords: MarkedRecords;
+	/** A foreign append changed entries before this cut. Loading the prefix discards this history fence. */
+	foreignPatchBeforeCut?: true;
 }
 
 /** The entries of a session from a compaction's cut on, as `SessionManager.#loadTranscriptTail` read them. */
@@ -1717,6 +1739,11 @@ interface SessionBodyStamp {
 	revision: number;
 	/** Serialized title slot and header lines. */
 	prefix: string;
+	/**
+	 * The owed title generation (`#titleOwedGeneration`) when the title slot line was serialized: a body that lands
+	 * at the session file holds the title standing then, which settles every title store owed up to it.
+	 */
+	titleGeneration: number;
 	layout: SessionLineLayout;
 }
 
@@ -1752,6 +1779,23 @@ interface DurableFrontier {
 	issued: number;
 	issuedSize: number;
 	readonly confirmedAhead: Map<number, { end: number; bytes: number }>;
+}
+
+/**
+ * Whether `entry` is a `title_change` record whose fields hold a title: a string title, a source that is one of
+ * the two, as the title slot's reader takes them, and a time a date reads (the slot stores it as an ISO time, a
+ * fixed width). Another writer's record can hold anything; one that does not counts as no record.
+ */
+function isTitleRecord(entry: SessionEntry): entry is TitleChangeEntry {
+	if (entry.type !== TITLE_CHANGE_ENTRY_TYPE) return false;
+	const record = entry as Partial<Record<keyof TitleChangeEntry, unknown>>;
+	return (
+		typeof record.title === "string" &&
+		(record.source === "user" || record.source === "auto") &&
+		typeof record.timestamp === "string" &&
+		record.timestamp.length <= 64 &&
+		Number.isFinite(Date.parse(record.timestamp))
+	);
 }
 
 /** A frontier proving the first `count` entries of `generation` occupy exactly `size` bytes, with nothing pending. */
@@ -1877,6 +1921,64 @@ function patchWithout(patch: StoredEntryPatch, gone: ReadonlySet<string>): Store
 	return { entryId: patch.entryId, ...(entry ? { entry } : {}), ...(message ? { message } : {}) };
 }
 
+/** Whether `entry` is an `entry_patch` or a `tool_result_prune` record. */
+function isPatchOrPruneRecord(entry: FileEntry): entry is CustomEntry {
+	return (
+		entry.type === "custom" &&
+		(entry.customType === ENTRY_PATCH_CUSTOM_TYPE || entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE)
+	);
+}
+
+/**
+ * `entries` with each `entry_patch` and `tool_result_prune` record narrowed to what it sets on the entries `keep`
+ * accepts (a copy of the record; one left with none is left out); every other entry as it is.
+ */
+function recordsNamingOnly(entries: readonly SessionEntry[], keep: (id: string) => boolean): SessionEntry[] {
+	const out: SessionEntry[] = [];
+	for (const entry of entries) {
+		if (isEntryPatchRecord(entry) && isEntryPatchData(entry.data)) {
+			const patches = entry.data.patches.filter(patch => keep(patch.entryId));
+			if (patches.length > 0) out.push({ ...entry, data: { ...entry.data, patches } } as SessionEntry);
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE &&
+			isToolResultPruneData(entry.data)
+		) {
+			const results = entry.data.results.filter(result => keep(result.entryId));
+			if (results.length > 0) out.push({ ...entry, data: { ...entry.data, results } });
+		} else {
+			out.push(entry);
+		}
+	}
+	return out;
+}
+
+/** Set `target[key]` as an own data property, even for a key such as `__proto__` that assignment treats apart. */
+function defineOwnField(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
+/**
+ * Give `held` the own fields of `stored`, in place: fields `stored` lacks go, the others take its values, and a
+ * message entry's `message` object keeps its identity (the live messages share a finished entry's) and takes the
+ * stored message's fields the same way.
+ */
+function takeOwnFields(held: SessionEntry, stored: SessionEntry): void {
+	const target = held as unknown as Record<string, unknown>;
+	const source = stored as unknown as Record<string, unknown>;
+	for (const key of Object.keys(target)) if (!Object.hasOwn(source, key)) delete target[key];
+	for (const key of Object.keys(source)) {
+		const value = source[key];
+		const current = target[key];
+		if (key === "message" && isRecord(current) && isRecord(value) && Object.isExtensible(current)) {
+			for (const field of Object.keys(current)) if (!Object.hasOwn(value, field)) delete current[field];
+			for (const field of Object.keys(value)) defineOwnField(current, field, value[field]);
+			continue;
+		}
+		defineOwnField(target, key, value);
+	}
+}
+
 /**
  * Whether a patch or prune record among `records` from `cutIndex` on names an entry before that index: an entry the
  * compaction's resume record was built from as it was, which the record no longer describes.
@@ -1991,7 +2093,38 @@ interface ForeignEntries {
 	/** How many of this manager's entries, in order from the first, the file holds before them. */
 	shared: number;
 	extendsFrontier: boolean;
+	/**
+	 * The ids of the entries the file holds, in the file's order (an id the file repeats at its first place). Set by a
+	 * whole read (`#foreignEntryScan`), where the file can hold the foreign entries between entries both writers hold,
+	 * or those in another order than `#entries`; unset, the foreign entries all go at `at`.
+	 */
+	order?: readonly string[];
+	/** What a read of the whole journal saw (unset for the append path's read of the bytes past the frontier). */
+	whole?: WholeJournalRead;
 }
+
+/** A queued patch or prune can have a layout before the store accepts its bytes. */
+const unconfirmedPatchLines = new WeakSet<StoredSessionLine>();
+
+/**
+ * A read of the whole journal (`#foreignEntryScan`): its header and every record in file order, each as stored, with
+ * the ids of the entries this manager holds whose stored line another writer changed (its digest is not the one this
+ * manager knows), and whether one moved.
+ */
+interface WholeJournalRead {
+	header: SessionHeader;
+	records: SessionEntry[];
+	changed: Set<string>;
+	removed: CustomEntry[];
+	moved: boolean;
+}
+
+/**
+ * What the disk task of a title store found (see `#storeOwedTitle`): the title stored (or nothing owed); an entry
+ * missing from storage, so no slot write ahead of its record; the slot write refused because the journal's size is
+ * not the one this manager wrote and took in; the slot write refused otherwise, or no frontier to check it against.
+ */
+type TitleStoreOutcome = "stored" | "unsaved" | "conflict" | "refused";
 
 /**
  * One full-file serialization: title slot, header, and entry lines in file
@@ -2488,6 +2621,46 @@ export class SessionExclusiveStopError extends Error {
 }
 
 /**
+ * What {@link SessionManager.takeInForeignWrites} rejects with when the session's journal changed size since this
+ * manager last read or wrote it and reading it failed: what another writer committed there (a patch that removed a
+ * value, among others) is unknown.
+ */
+export class SessionForeignWritesUnreadError extends Error {
+	constructor(
+		readonly sessionFile: string,
+		cause: unknown,
+	) {
+		super(`Session file ${sessionFile} changed since this process last read it, and reading it failed.`, { cause });
+		this.name = "SessionForeignWritesUnreadError";
+	}
+}
+
+/** An adopted foreign patch targets an entry before the resume cut and loading that prefix failed. */
+export class SessionForeignPatchHistoryUnreadError extends Error {
+	constructor(sessionFile: string, cause: unknown) {
+		super(`Cannot read the older entries of ${sessionFile} to apply another writer's patch.`, { cause });
+		this.name = "SessionForeignPatchHistoryUnreadError";
+	}
+}
+
+/**
+ * An entry another writer's records patched, as it stood before they applied: an assistant reply, its content cloned,
+ * or a compaction's `preserveData`, cloned ({@link SessionManager.onForeignEntryPatches}).
+ */
+export type ForeignPatchedEntryBefore =
+	| { readonly type: "message"; readonly message: SessionMessageEntry["message"] }
+	| { readonly type: "compaction"; readonly preserveData: CompactionEntry["preserveData"] };
+
+/**
+ * A subscriber of {@link SessionManager.onForeignEntryPatches}: the ids of the entries another writer's records patched,
+ * and, for those that are assistant replies or compactions, each as it stood before the patch.
+ */
+export type ForeignEntryPatchListener = (
+	entryIds: ReadonlySet<string>,
+	before: ReadonlyMap<string, ForeignPatchedEntryBefore>,
+) => void;
+
+/**
  * Thrown by {@link SessionManager.forkFrom} when the fork source is missing.
  * The CLI maps this to a clean session-resolution failure at its own boundary
  * (this module must not import `main.ts`, where `SessionResolutionError` lives).
@@ -2634,6 +2807,15 @@ export class SessionManager {
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
+	/**
+	 * The title that stands, set by a rename or taken from another writer's records, is owed to the store
+	 * ({@link #storeOwedTitle}) while the newest owed store (`#titleOwedGeneration`) is past the newest done one
+	 * (`#titleStoredGeneration`). A store writes the title as it stands when it runs, so it settles every store owed
+	 * up to then. What a session owes is that session's: a manager that leaves it stores it there first and then
+	 * drops what is left ({@link #settleOwedTitle}).
+	 */
+	#titleOwedGeneration = 0;
+	#titleStoredGeneration = 0;
 	#entriesArray: SessionEntry[] = [];
 	#storedLines = new Map<string, StoredSessionLine>();
 	/**
@@ -2925,6 +3107,11 @@ export class SessionManager {
 	/** Per-target patch revisions accepted by this manager for patches it issued itself. */
 	#acceptedEntryPatchRevisions = new WeakMap<object, number>();
 	#patchMasks = new WeakMap<object, PatchedEntryMask>();
+	/** Patches prepared from current state yield to a competing writer that lands first. */
+	#preparedPatches = new WeakSet<readonly EntryPatch[]>();
+	#preparedPatchRecords = new WeakSet<SessionEntry>();
+	/** Body edits with no replay record, until a whole write that includes their revision succeeds. */
+	#pendingInlineEdits = new WeakMap<SessionEntry, number>();
 	/**
 	 * A record's build epoch and provenance revision belong to its compaction, not its transient record object.
 	 * Sealing ranges, dropping the id set for the cap and refreshing carried entries therefore preserve it;
@@ -2945,6 +3132,7 @@ export class SessionManager {
 	 */
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
+	#foreignEntryPatchCallbacks = new Set<ForeignEntryPatchListener>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
 	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
 	/**
@@ -2969,6 +3157,12 @@ export class SessionManager {
 	 * {@link close} gave the claim up, and once the claim was lost.
 	 */
 	#sessionClaim: { sessionId: string; release: (() => void) | undefined } | undefined;
+
+	/** The writer claim this manager holds on its current session, or none. */
+	#heldClaim(): { sessionId: string; release: (() => void) | undefined } | undefined {
+		const claim = this.#sessionClaim;
+		return claim?.release && claim.sessionId === this.#sessionId ? claim : undefined;
+	}
 	/**
 	 * Set once an `OMP_SESSION_EXCLUSIVE=1` session began to stop (see {@link #stopExclusive}): what a flush or close
 	 * that finds an entry unsaved rejects with, once `announced` (the stop line is on stderr), and whether the seal
@@ -2976,11 +3170,11 @@ export class SessionManager {
 	 */
 	#exclusiveStop: { error: SessionExclusiveStopError; announced: Promise<void>; dropped: boolean } | undefined;
 	/**
-	 * The entries the last load read from storage, by file, entries generation and count: storage holds each of them,
-	 * also when the load leaves no durable frontier (a migrated file, a torn last record, an unknown size), until the
-	 * array is replaced, the session moves to another file, or an entry is appended.
+	 * The entries the last load or whole take-in read, by file, generation and count. Storage holds each of them
+	 * until the array is replaced, the session moves to another file, or an entry is appended. A take-in's size lets
+	 * a title store check its journal even after a rewritten line makes the append frontier unusable.
 	 */
-	#loadedEntries: { file: string; generation: number; count: number } | undefined;
+	#loadedEntries: { file: string; generation: number; count: number; size?: number } | undefined;
 	/**
 	 * Set while this manager holds its session from a compaction's cut on: what the entries before the cut give it,
 	 * and where {@link loadHistory} reads them. `#entries` then holds the entries from the cut on, and every count of
@@ -4011,12 +4205,18 @@ export class SessionManager {
 	 * transcript is not this session's journal (its first entry is not this
 	 * session's header), and the visit stops there. `at` is where they go in
 	 * `#entries` to keep the file's order: after the last entry both hold, so
-	 * this manager's entries the file lacks still follow them.
+	 * this manager's entries the file lacks still follow them; `order` lists
+	 * every entry the file holds in its order, for a file that holds them
+	 * elsewhere or this manager's entries in another order.
 	 * `extendsFrontier` reports that the file is this manager's first
 	 * `shared` entries, at least the durable frontier's, followed only by
 	 * them: another writer (a clone's original healing a missed entry) may
-	 * have appended this manager's own next entries before them. One scan
-	 * serves one read: a read again starts a new scan.
+	 * have appended this manager's own next entries before them. The read
+	 * keeps every record as stored (`whole`), and finds each entry both hold
+	 * whose line another writer rewrote in place: its digest is not the one
+	 * this manager knows, or either is unknown. A changed or moved line keeps
+	 * the frontier from extending. One scan serves one read: a read again
+	 * starts a new scan.
 	 */
 	#foreignEntryScan(): {
 		visit: (entry: FileEntry) => boolean;
@@ -4025,23 +4225,39 @@ export class SessionManager {
 		found: () => ForeignEntries | undefined;
 	} {
 		let ownJournal: boolean | undefined;
+		let header: SessionHeader | undefined;
 		let malformedRecords = 0;
 		let bytes = 0;
 		let sharedInOrder = true;
+		let moved = false;
 		const foreign: SessionEntry[] = [];
 		const shared = new Set<string>();
+		const order: string[] = [];
+		const listed = new Set<string>();
+		const records: SessionEntry[] = [];
+		const changed = new Set<string>();
 		return {
 			visit: raw => {
 				if (ownJournal === undefined) {
 					ownJournal = raw.type === "session" && raw.id === this.#sessionId;
+					if (ownJournal) header = raw as SessionHeader;
 					return ownJournal;
 				}
 				const entry = raw as SessionEntry;
+				records.push(entry);
 				if (!this.#index.has(entry.id)) {
 					foreign.push(entry);
+					if (!listed.has(entry.id)) {
+						listed.add(entry.id);
+						order.push(entry.id);
+					}
 					return true;
 				}
 				shared.add(entry.id);
+				if (!listed.has(entry.id)) {
+					listed.add(entry.id);
+					order.push(entry.id);
+				}
 				const sharedEntry = this.#index.get(entry.id);
 				if (
 					foreign.length > 0 ||
@@ -4049,6 +4265,22 @@ export class SessionManager {
 					sharedEntry?.parentId !== entry.parentId
 				) {
 					sharedInOrder = false;
+				}
+				const line = storedSessionLine(entry);
+				const known = sharedEntry ? (this.#storedLines.get(entry.id) ?? storedSessionLine(sharedEntry)) : undefined;
+				const digest = line ? storedLineDigest(line) : undefined;
+				const knownDigest = known ? storedLineDigest(known) : undefined;
+				if (
+					!line ||
+					!known ||
+					digest === undefined ||
+					knownDigest === undefined ||
+					digest !== knownDigest ||
+					line.bytes !== known.bytes
+				) {
+					changed.add(entry.id);
+				} else if (line.start !== known.start) {
+					moved = true;
 				}
 				return true;
 			},
@@ -4062,17 +4294,33 @@ export class SessionManager {
 			},
 			bytes: () => bytes,
 			found: () => {
-				if (!ownJournal) return undefined;
+				if (!ownJournal || !header) return undefined;
+				const removed = this.#entries.filter((entry): entry is CustomEntry => {
+					if (!isPatchOrPruneRecord(entry) || listed.has(entry.id) || patchedEntryIds(entry).length === 0)
+						return false;
+					const line = this.#storedLines.get(entry.id);
+					return line !== undefined && !unconfirmedPatchLines.has(line);
+				});
 				const durable = this.#durable;
 				const extendsFrontier =
 					sharedInOrder &&
+					!moved &&
+					changed.size === 0 &&
+					removed.length === 0 &&
 					malformedRecords === 0 &&
 					durable?.generation === this.#entriesGeneration &&
 					durable.issued === durable.confirmed &&
 					shared.size >= durable.confirmed;
 				let at = this.#entries.length;
 				while (at > 0 && !shared.has(this.#entries[at - 1]!.id)) at--;
-				return { foreign, at, shared: shared.size, extendsFrontier };
+				return {
+					foreign,
+					at,
+					shared: shared.size,
+					extendsFrontier,
+					order,
+					whole: { header, records, changed, removed, moved: moved || !sharedInOrder },
+				};
 			},
 		};
 	}
@@ -4088,57 +4336,407 @@ export class SessionManager {
 	 * them with the rest. A `tool_result_prune` record among them blanks the
 	 * tool results it names, and an `entry_patch` record sets its fields on
 	 * the entries it names, as a load does: the rewrite writes those effects
-	 * inline and the patch record empty.
+	 * inline and the patch record empty. The labels and title follow the journal's order. A whole read also rebuilds
+	 * entries another writer rewrote in place ({@link #rebuildForeignRewrites}) and supplies the stored line ranges.
+	 * When the read first loaded the entries before the newest compaction's cut, no compaction keeps a resume
+	 * record: the prefix read does not prove the entries used to fold those states stayed unchanged.
 	 */
-	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
+	#adoptForeignEntries(found: ForeignEntries, diskSize: number, historyLoaded = false): Error | undefined {
 		const leaf = this.#index.leafId();
 		const durable = this.#durable;
+		const entriesBefore = this.#entries;
+		const titlesBefore = entriesBefore.filter(isTitleRecord).map(entry => ({ ...entry }));
 		const kept: SessionEntry[] = [];
+		const keptIds = new Set<string>();
 		for (const entry of found.foreign) {
 			// A recovery that raced this one may already have kept it.
-			if (this.#index.has(entry.id)) continue;
-			// Each insert moves the leaf onto the entry it keeps, and the leaf goes back below: a branch view handed
-			// out before must not grow with entries off its branch. Detached at the first record kept, so an adoption
-			// that keeps none leaves the view, which reads in flight compare, as it was.
-			if (kept.length === 0) this.#index.detachBranchView();
-			this.#index.insert(entry);
+			if (this.#index.has(entry.id) || keptIds.has(entry.id)) continue;
+			keptIds.add(entry.id);
 			kept.push(entry);
 		}
-		this.#index.setLeaf(leaf);
-		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
-		this.#expectedDiskSize = diskSize;
-		// A cold target is made whole without reading its images, and goes back to the store with the values
-		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
+		const rewrites = found.whole && this.#foreignRewriteTargets(found.whole, kept, keptIds);
+		if (rewrites) {
+			for (const id of rewrites.affected) {
+				const entry = this.#index.get(id);
+				if (entry && this.#pendingInlineEdits.has(entry)) {
+					return new Error(`Cannot take in entry ${id} from another writer: it has an unsaved in-place edit.`);
+				}
+			}
+		}
 		const hydrated: SessionEntry[] = [];
 		const targets = wholeTargetsOf(this.#index, hydrated);
+		const before = new Map<string, ForeignPatchedEntryBefore>();
+		this.#rememberForeignPatchTargets(kept.flatMap(patchedEntryIds), targets, before);
+		// Each insert moves the leaf: readers holding the old branch must not see it grow onto another branch.
+		if (kept.length > 0) this.#index.detachBranchView();
+		for (const entry of kept) {
+			if (entry.type === "message" && entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+			SessionManager.#sanitizeLoadedEntry(entry);
+			this.#index.insert(entry);
+		}
+		this.#index.setLeaf(leaf);
+		this.#entries = found.order
+			? this.#entriesInFileOrder(kept, found.order)
+			: [...entriesBefore.slice(0, found.at), ...kept, ...entriesBefore.slice(found.at)];
+		this.#expectedDiskSize = diskSize;
+		for (const record of found.whole?.removed ?? []) {
+			// Keep the branch's parent link, but never replay a record the writer removed.
+			record.data = record.customType === ENTRY_PATCH_CUSTOM_TYPE ? { patches: [] } : { results: [] };
+			this.#storedLines.delete(record.id);
+		}
+		// A cold target is made whole without reading its images and goes back to the store with the new values.
 		const pruned = applyToolResultPrunes(kept, targets);
 		const patched = applyEntryPatches(kept, targets);
-		// Past the adopted records, this manager's entries not yet in the file: the append writes them after those.
-		if (found.extendsFrontier && patched) this.#trimUnwrittenPatches(kept, found.at + kept.length);
+		if (!found.whole && found.extendsFrontier && patched) {
+			this.#trimUnwrittenPatches(kept, this.#entries.slice(found.at + kept.length));
+		}
 		for (const target of hydrated) {
 			if (!convertToColdEntry(target, () => this.#openColdStore()))
 				resolveBlobRefsInEntriesSync([target], this.#blobs);
 		}
-		if (pruned || patched) this.#bodyRevision++;
+		// A bounded read can keep a record naming an entry before the cut. Loading the prefix applies that record.
+		if (this.#history && kept.some(record => patchedEntryIds(record).some(id => !this.#index.has(id)))) {
+			this.#history.foreignPatchBeforeCut = true;
+		}
+		const rebuilt = found.whole && rewrites ? this.#rebuildForeignRewrites(found.whole, rewrites, before) : undefined;
+		const rebuiltIds = rebuilt?.ids;
+		const taken = rebuiltIds?.size ?? 0;
+		if (taken > 0) {
+			this.#index.detachBranchView();
+			this.#reindexEntries();
+			this.#index.setLeaf(leaf);
+		} else if (kept.length > 0 || found.order) {
+			this.#index.relabel(this.#entries);
+		}
+		if (found.whole) {
+			for (const record of found.whole.records) {
+				const line = storedSessionLine(record);
+				const entry = this.#index.get(record.id);
+				if (!line || !entry) continue;
+				this.#storedLines.set(record.id, line);
+				if (entry !== record) rememberStoredSessionLine(entry, line);
+			}
+		}
 		this.#durable =
 			found.extendsFrontier && durable && kept.length === found.foreign.length
 				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
 				: undefined;
+		const rewrittenTitles = this.#entries.filter(entry => rebuiltIds?.has(entry.id) && isTitleRecord(entry));
+		this.#takeStandingTitle([...kept, ...rewrittenTitles], titlesBefore);
+		const dropped = historyLoaded ? this.#dropResumeRecords(() => true) : (rebuilt?.droppedResume ?? false);
+		if (taken > 0 || dropped) {
+			this.#loadRevision++;
+			this.#readRevision++;
+		}
+		if (pruned || patched || taken > 0 || dropped || found.whole?.removed.length) {
+			this.#bodyRevision++;
+			this.#notifyForeignEntryPatches(kept, before, rebuiltIds);
+		}
 		if (kept.length > 0)
 			logger.warn("Kept session entries another writer added", {
 				sessionFile: this.#sessionFile,
 				adopted: kept.length,
 			});
+		return undefined;
 	}
 
 	/**
-	 * Takes the fields `foreign`, records another writer appended and that just applied, set on this manager's entries
-	 * out of this manager's own `entry_patch` records from `firstUnwritten` on, which are not yet in the file (a failed
-	 * write's among them) and which the append writes after them. Each local value was set before the foreign records
-	 * applied, so memory holds the foreign value; without this, the file would replay the local one over it. A record
-	 * left with no field holds `{ patches: [] }`, as a full rewrite writes every record.
+	 * `#entries` and `kept` as the file orders them (`order`), then this manager's entries the file lacks, in their
+	 * order: a rewrite then keeps the file's order, the one the journal's records are read in.
 	 */
-	#trimUnwrittenPatches(foreign: readonly SessionEntry[], firstUnwritten: number): void {
+	#entriesInFileOrder(kept: readonly SessionEntry[], order: readonly string[]): SessionEntry[] {
+		const byId = new Map<string, SessionEntry>();
+		for (const entry of this.#entries) byId.set(entry.id, entry);
+		for (const entry of kept) byId.set(entry.id, entry);
+		const placed: SessionEntry[] = [];
+		for (const id of order) {
+			const entry = byId.get(id);
+			if (!entry) continue;
+			placed.push(entry);
+			byId.delete(id);
+		}
+		for (const entry of this.#entries) if (byId.has(entry.id)) placed.push(entry);
+		return placed;
+	}
+
+	/**
+	 * Take, and store, the title the journal gives once `kept`, another writer's entries, joined `#entries` at
+	 * their place in the journal. Nothing changes unless a title record is new (one of `kept`) or moved out of the
+	 * order `titlesBefore`, the records before, held them in. Records fold in journal order as
+	 * {@link setSessionName} takes titles: a user rename replaces the title, an auto title only one that is no
+	 * user's. When the records before explain the title this manager held (their fold gives it), the fold of all
+	 * the records, in their new order, gives the title. When they do not (a branch copy that inherited a later
+	 * rename than the records it holds, a session read from its newest compaction on, a title from before records
+	 * were kept), that title stands for everything up to the last record this manager held, and only the records
+	 * after it fold over it. A record whose title, source or time cannot be a title's counts as none
+	 * ({@link isTitleRecord}). The title changes when the record the fold gives has another source or another whole
+	 * title than the one this manager holds (the record's own when the slot gave this manager only a cut of it).
+	 * When the title changed, or `kept` holds a title record (its writer may have written the slot and the
+	 * recent-sessions title index), the title that stands is recorded in that index and stored as a rename stores
+	 * it ({@link #storeTitleInPlace}). A record holds the title as the store keeps it, a held value masked; the
+	 * slot write masks it again without nesting a marker.
+	 */
+	#takeStandingTitle(kept: readonly SessionEntry[], titlesBefore: readonly TitleChangeEntry[]): void {
+		const titles = this.#entries.filter(isTitleRecord);
+		const keptIds = new Set<string>();
+		for (const entry of kept) if (isTitleRecord(entry)) keptIds.add(entry.id);
+		let from = titles.findIndex(entry => keptIds.has(entry.id));
+		let known = 0;
+		for (let index = 0; index < titles.length && (from < 0 || index < from); index++) {
+			const entry = titles[index]!;
+			if (keptIds.has(entry.id)) continue;
+			if (titlesBefore[known]?.id !== entry.id) {
+				from = index;
+				break;
+			}
+			known++;
+		}
+		if (from < 0 && known === titlesBefore.length) return;
+		const fold = (records: readonly TitleChangeEntry[], source?: SessionTitleSource) => {
+			let taken: TitleChangeEntry | undefined;
+			for (const entry of records) {
+				if (entry.source !== "user" && source === "user") continue;
+				taken = entry;
+				source = entry.source;
+			}
+			return taken;
+		};
+		// Whether `entry` gives the title this manager holds: its title, or the cut of it a title slot holds, which
+		// is what a session read from its journal holds.
+		const holds = (entry: TitleChangeEntry) =>
+			entry.source === this.#titleSource &&
+			(entry.title === this.#sessionName ||
+				slottedTitle({
+					title: entry.title,
+					source: entry.source,
+					updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
+				}).title === this.#sessionName);
+		const before = fold(titlesBefore);
+		const explained = before ? holds(before) : this.#sessionName === undefined;
+		let lastKnown = -1;
+		titles.forEach((entry, index) => {
+			if (!keptIds.has(entry.id)) lastKnown = index;
+		});
+		const taken = explained ? fold(titles) : fold(titles.slice(lastKnown + 1), this.#titleSource);
+		// The title this manager holds, whole: the title of the record that gives it when the records before explain
+		// it (the slot holds a cut of a long one, which another long title can share), else the one it holds.
+		const held = explained && before ? before.title : this.#sessionName;
+		const changed = taken !== undefined && (taken.source !== this.#titleSource || taken.title !== held);
+		if (taken && changed) {
+			this.#sessionName = taken.title;
+			this.#titleSource = taken.source;
+			this.#titleUpdatedAt = new Date(Date.parse(taken.timestamp)).toISOString();
+			this.#header.title = taken.title;
+			this.#header.titleSource = taken.source;
+			if (taken.source === "user") this.#titleRevision++;
+			this.#notifySessionNameListeners();
+		}
+		if (!changed && keptIds.size === 0) return;
+		// The recent-sessions title index follows, as a rename's does (setSessionName): also when the title stays,
+		// since the other writer may have recorded its own title there, as it may have written the slot.
+		const stands = this.#sessionName;
+		if (stands !== undefined && this.#persist && this.#storage instanceof FileSessionStorage) {
+			recordMaskedHistory(this, stands, "title", stored => recordSessionTitle(this.#sessionId, stored));
+		}
+		this.#storeTitleInPlace();
+	}
+
+	/**
+	 * Owe the store of the title that stands, as a rename does ({@link #persistTitleChangeEntry}), with no record of
+	 * its own, and start it ({@link #storeOwedTitle}). It is owed until stored: `flush()` and `close()` store it too,
+	 * the one past a {@link seal} as well, as the entries appended before the seal are kept.
+	 */
+	#storeTitleInPlace(): void {
+		if (!this.#persist || !this.#sessionFile) return;
+		this.#titleOwedGeneration++;
+		// A file with no slot gets the title from a whole rewrite, which `flush()` or `close()` makes: one started
+		// here would race the write that took the records in.
+		if (!this.#hasTitleSlot) {
+			this.#rewriteRequired = true;
+			return;
+		}
+		void this.#storeOwedTitle(false).catch(() => undefined);
+	}
+
+	/** Whether a store of the title that stands is owed ({@link #titleOwedGeneration}). */
+	#owesTitle(): boolean {
+		return this.#titleOwedGeneration > this.#titleStoredGeneration;
+	}
+
+	/** Record the owed stores up to `generation` done. */
+	#titleStored(generation: number): void {
+		if (generation > this.#titleStoredGeneration) this.#titleStoredGeneration = generation;
+	}
+
+	/**
+	 * Store a title this session owes ({@link #titleOwedGeneration}) before this manager leaves the session for
+	 * another, so the next one gets none of it. A store that fails is logged: the title's record is in the journal.
+	 */
+	async #storeTitleOfSessionLeft(): Promise<void> {
+		if (!this.#owesTitle()) return;
+		await this.#storeOwedTitle(this.#released).catch((error: unknown) => {
+			logger.warn("A title the session owed was unstored when this manager left it", {
+				sessionFile: this.#sessionFile,
+				error: String(error),
+			});
+		});
+	}
+
+	/** Drop what this manager owes the session it leaves: a store owed there is never the next session's. */
+	#settleOwedTitle(): void {
+		if (this.#owesTitle()) {
+			logger.warn("A title the session owed was dropped when this manager left it", {
+				sessionFile: this.#sessionFile,
+			});
+		}
+		this.#titleStoredGeneration = this.#titleOwedGeneration;
+	}
+
+	/**
+	 * Store the title a rename, a take-in ({@link #storeTitleInPlace}) or a failed delete's held title owes, as it
+	 * stands when the store runs, so this manager's stores land in the order it decided the titles and each holds
+	 * the newest: in the title slot in place where the file has one, on the disk queue behind the writes in
+	 * progress, checked against the journal this manager wrote or took in (its stored size, and the
+	 * session its header names), so it writes nothing over a journal another writer changed since or over another
+	 * session put at the path; else by a whole rewrite, which gives the file a slot, and whose body, once it lands,
+	 * settles the title it holds ({@link #recordPublish}). A pending drop of the file holds it for the file that follows; a batch's or a move's own rewrite
+	 * publishes it. No slot gets a title ahead of its record: while an entry is missing from storage, the write that
+	 * retries the entries carries the title (`flush()`, `close()`), except a failed delete's held title
+	 * (`slotAheadOfRecord`), which goes through the slot at once. The disk task only decides; a whole write it
+	 * leads to runs once it settled.
+	 *
+	 * A refused slot write (the size check included) falls back to a whole rewrite, whose conflict recovery takes
+	 * another writer's new records in and decides the title again. `terminal` is the store `close()` makes past a
+	 * seal, which takes nothing in: the slot in place, or the body published whole as close's terminal write
+	 * publishes it (no slot, an entry missing, a refused slot write); a journal another writer changed since makes
+	 * it reject and write nothing, as the title this manager decided may no longer stand.
+	 */
+	async #storeOwedTitle(terminal: boolean, { slotAheadOfRecord = false } = {}): Promise<void> {
+		if (!this.#owesTitle() || !this.#persist || !this.#sessionFile) return;
+		const owed = this.#titleOwedGeneration;
+		const drop = this.#pendingDropOfSessionFile();
+		if (drop) {
+			drop.titleHeld = true;
+			this.#titleStored(owed);
+			return;
+		}
+		if (this.#atomicEntryBatch || this.#sessionFileRelocating) {
+			this.#rewriteRequired = true;
+			return;
+		}
+		if (!this.#hasTitleSlot) {
+			if (terminal) {
+				await this.#publishBodyForTitle(owed);
+				return;
+			}
+			if (this.#released) return;
+			this.#rewriteRequired = true;
+			// While an entry is missing from storage a whole rewrite would only fail again: the write that retries it does.
+			// A whole rewrite gives the file a slot; the body that lands settles the title it holds (#recordPublish).
+			if (!this.#hasUnsavedEntries()) await this.#rewriteAtomically();
+			return;
+		}
+		const epoch = this.#diskEpoch;
+		let conflict: SessionWriteConflictError | undefined;
+		const outcome = await this.#scheduleDiskWork(
+			async (): Promise<TitleStoreOutcome> => {
+				const sessionFile = this.#sessionFile;
+				const generation = this.#titleOwedGeneration;
+				if (generation <= this.#titleStoredGeneration || !sessionFile) return "stored";
+				const held = this.#pendingDropOfSessionFile();
+				if (held) {
+					held.titleHeld = true;
+					this.#titleStored(generation);
+					return "stored";
+				}
+				const durable = this.#durable;
+				const read = this.#loadedEntries;
+				const readSize =
+					read?.file === sessionFile &&
+					read.generation === this.#entriesGeneration &&
+					read.count === this.#entries.length &&
+					read.size === this.#expectedDiskSize
+						? read.size
+						: undefined;
+				if (!slotAheadOfRecord && readSize === undefined && this.#hasUnsavedEntries()) return "unsaved";
+				const expectedSize = durable?.generation === this.#entriesGeneration ? durable.issuedSize : readSize;
+				if (expectedSize === undefined) return "refused";
+				const update: SessionTitleUpdate = {
+					title: this.#sessionName,
+					source: this.#titleSource,
+					updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
+				};
+				try {
+					// Checked against the journal this manager wrote and took in: its size, and the session its header names.
+					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()), {
+						expectedSize,
+						sessionId: this.#sessionId,
+					});
+					this.#titleStored(generation);
+					return "stored";
+				} catch (error) {
+					if (!(error instanceof SessionWriteConflictError)) return "refused";
+					conflict = error;
+					return "conflict";
+				}
+			},
+			terminal ? { ignoreEpoch: true } : { epoch },
+		);
+		if (outcome === undefined || outcome === "stored") return;
+		if (outcome === "unsaved" && !terminal) {
+			this.#rewriteRequired = true;
+			return;
+		}
+		if (terminal) {
+			if (outcome === "conflict") {
+				throw new Error(
+					"The session's title was not stored: another writer changed its journal after this session was sealed.",
+					{ cause: conflict },
+				);
+			}
+			await this.#publishBodyForTitle(this.#titleOwedGeneration);
+			return;
+		}
+		if (!this.#released && this.#diskEpoch === epoch) {
+			// The rewrite's conflict recovery takes another writer's new records in and decides the title again; the body
+			// that lands settles the title it holds (#recordPublish), and a rewrite a seal skipped or the store refused
+			// leaves it owed, for the next `flush()` or `close()`.
+			this.#rewriteRequired = true;
+			await this.#rewriteAtomically();
+		}
+	}
+
+	/**
+	 * The store `close()` makes past a seal when the slot cannot take the title (the file has none, an entry is
+	 * missing from storage, or the store refused the slot write): publish the body whole, the missing records with
+	 * the title, as close's terminal write publishes it, with the store's conflict check and the lease's move off
+	 * another holder's file. Rejects when that publish fails, so close reports the title unsaved and the slot keeps
+	 * what it held. Entries a release dropped, or a stop under OMP_SESSION_EXCLUSIVE=1, write nothing.
+	 */
+	async #publishBodyForTitle(owed: number): Promise<void> {
+		if (this.#entriesReleased || this.#exclusiveStop) return;
+		const sessionFile = this.#sessionFile;
+		if (!sessionFile) return;
+		const operationError = new Error("A title the session owed was unstored when the session closed.");
+		await this.#scheduleDiskWork(
+			async () => {
+				await this.#publishAuthoritativeBody(sessionFile, operationError);
+				this.#titleStored(owed);
+			},
+			{ ignoreEpoch: true },
+		);
+	}
+
+	/**
+	 * A patch prepared from the old value yields to fields that a foreign patch just set. On a whole read any
+	 * prepared patch of a rebuilt target is discarded: it was computed from the target as it stood before that read.
+	 * Ordinary pending patches still apply in journal order. An emptied record keeps its branch link.
+	 */
+	#trimUnwrittenPatches(
+		foreign: readonly SessionEntry[],
+		pending: readonly SessionEntry[],
+		rebuilt?: ReadonlySet<string>,
+	): void {
 		const applied = new Set<string>();
 		for (const record of foreign) {
 			if (!isEntryPatchRecord(record) || !isEntryPatchData(record.data)) continue;
@@ -4148,11 +4746,15 @@ export class SessionManager {
 				for (const field of patchedFields(patch)) applied.add(`${patch.entryId}\u0000${field}`);
 			}
 		}
-		for (let index = firstUnwritten; index < this.#entries.length; index++) {
-			const record = this.#entries[index]!;
-			if (!isEntryPatchRecord(record) || !isEntryPatchData(record.data)) continue;
+		for (const record of pending) {
+			if (!this.#preparedPatchRecords.has(record) || !isEntryPatchRecord(record) || !isEntryPatchData(record.data))
+				continue;
 			let trimmed = false;
 			const patches = record.data.patches.flatMap(patch => {
+				if (rebuilt?.has(patch.entryId)) {
+					trimmed = true;
+					return [];
+				}
 				const gone = patchedFields(patch).filter(field => applied.has(`${patch.entryId}\u0000${field}`));
 				if (gone.length === 0) return [patch];
 				trimmed = true;
@@ -4164,17 +4766,210 @@ export class SessionManager {
 	}
 
 	/**
+	 * Read the older entries when an adopted foreign patch named a target before the cut. This applies the patch
+	 * and removes the history fence. No read is needed after switching to a different journal.
+	 */
+	loadHistoryForForeignPatch(): Promise<void> | undefined {
+		const history = this.#history;
+		if (!history?.foreignPatchBeforeCut) return undefined;
+		return this.loadHistory().catch((cause: unknown) => {
+			throw new SessionForeignPatchHistoryUnreadError(history.file, cause);
+		});
+	}
+
+	/**
+	 * Report a failed prefix read to {@link takeInForeignWrites} without recording a disk write failure.
+	 */
+	async #readHistoryForForeignPatch(): Promise<{ error: unknown } | undefined> {
+		const load = this.loadHistoryForForeignPatch();
+		if (!load) return undefined;
+		try {
+			await load;
+		} catch (error) {
+			return { error };
+		}
+		return undefined;
+	}
+
+	/** The shared records to rebuild, selected before the kept entries change the order or apply their patches. */
+	#foreignRewriteTargets(
+		whole: WholeJournalRead,
+		kept: readonly SessionEntry[],
+		keptIds: ReadonlySet<string>,
+	): { affected: Set<string>; stored: Map<string, SessionEntry>; fileRecords: CustomEntry[] } {
+		const stored = new Map(whole.records.map(record => [record.id, record]));
+		const fileRecords = whole.records.filter(isPatchOrPruneRecord);
+		const named = new Map<string, number>();
+		for (const record of [...this.#entries, ...kept]) {
+			if (!isPatchOrPruneRecord(record)) continue;
+			for (const id of new Set(patchedEntryIds(record))) named.set(id, (named.get(id) ?? 0) + 1);
+		}
+		const heldOrder = this.#entries.filter(entry => isPatchOrPruneRecord(entry) && stored.has(entry.id));
+		const fileOrder = fileRecords.filter(record => !keptIds.has(record.id));
+		const reordered =
+			heldOrder.length !== fileOrder.length || heldOrder.some((record, at) => record.id !== fileOrder[at]!.id);
+		const affected = new Set(whole.changed);
+		for (const record of whole.removed) for (const target of patchedEntryIds(record)) affected.add(target);
+		for (const id of whole.changed) {
+			const held = this.#index.get(id);
+			if (held) for (const target of patchedEntryIds(held)) affected.add(target);
+		}
+		for (const record of fileRecords) {
+			if (reordered || whole.changed.has(record.id)) {
+				for (const id of patchedEntryIds(record)) affected.add(id);
+			} else if (keptIds.has(record.id)) {
+				for (const id of patchedEntryIds(record)) if ((named.get(id) ?? 0) > 1) affected.add(id);
+			}
+		}
+		for (const id of affected) {
+			if (keptIds.has(id) || !stored.has(id) || !this.#index.has(id)) affected.delete(id);
+		}
+		return { affected, stored, fileRecords };
+	}
+
+	/**
+	 * Rebuild a shared entry from its stored line. As on a load, every prune applies before every patch, in journal
+	 * order followed by pending records. Keep its message object and its parent in the held graph. A resume record
+	 * folded from an older value drops when the affected entry lies before its cut.
+	 */
+	#rebuildForeignRewrites(
+		whole: WholeJournalRead,
+		{
+			affected,
+			stored,
+			fileRecords,
+		}: {
+			affected: ReadonlySet<string>;
+			stored: ReadonlyMap<string, SessionEntry>;
+			fileRecords: readonly CustomEntry[];
+		},
+		before: Map<string, ForeignPatchedEntryBefore>,
+	): { ids: Set<string>; droppedResume: boolean } {
+		const removed = new Set(whole.removed.map(record => record.id));
+		const pending = this.#entries.filter(entry => !stored.has(entry.id) && !removed.has(entry.id));
+		this.#trimUnwrittenPatches([], pending, affected);
+		const fresh = new Map<string, SessionEntry>();
+		const migration = new SessionEntryMigration(whole.header, false);
+		migration.migrate(whole.header);
+		for (const id of affected) {
+			const record = stored.get(id)!;
+			migration.migrate(record);
+			if (record.type === "message" && record.message.role === "assistant") normalizeAssistantUsage(record.message);
+			fresh.set(id, record);
+		}
+		if (fresh.size === 0) return { ids: new Set(), droppedResume: false };
+		// A load's passes over the stored lines: every prune, then every patch, in file order and then this manager's
+		// records the file lacks, each narrowed to the entries taken in again.
+		const passRecords = recordsNamingOnly([...fileRecords, ...pending.filter(isPatchOrPruneRecord)], id =>
+			fresh.has(id),
+		).filter(isPatchOrPruneRecord);
+		const targets: EntryPatchTargets = { get: id => fresh.get(id) };
+		applyToolResultPrunes(passRecords, targets);
+		applyEntryPatches(passRecords, targets);
+		for (const record of fresh.values()) SessionManager.#sanitizeLoadedEntry(record);
+		const warm: SessionEntry[] = [];
+		this.#rememberForeignPatchTargets(fresh.keys(), wholeTargetsOf(this.#index, warm), before);
+		const hydrated = new Set(warm);
+		for (const [id, record] of fresh) {
+			const held = this.#index.get(id)!;
+			// An in-place edit may change the body. Keep the parent this manager already followed.
+			record.parentId = held.parentId;
+			if (hydrateColdEntry(held, { resolveBlobs: false })) hydrated.add(held);
+			takeOwnFields(held, record);
+			if (held.type === "message") invalidateMessageCache(held.message);
+			this.#lineMaskEpochs.delete(held);
+			this.#recordedHere.delete(held);
+			this.#acceptedEntryPatchRevisions.delete(held);
+			this.#patchMasks.delete(held);
+			this.#recordMaskEpochs.delete(held);
+			const line = storedSessionLine(record);
+			if (line && line.bytes > TRANSCRIPT_READ_CAP) this.#oversizedLines.add(id);
+			else this.#oversizedLines.delete(id);
+			if (!hydrated.has(held)) resolveBlobRefsInEntriesSync([held], this.#blobs);
+		}
+		for (const held of hydrated) {
+			if (!convertToColdEntry(held, () => this.#openColdStore())) resolveBlobRefsInEntriesSync([held], this.#blobs);
+		}
+		const placed = new Map(this.#entries.map((entry, at) => [entry.id, at]));
+		let first = Number.POSITIVE_INFINITY;
+		for (const id of fresh.keys()) first = Math.min(first, placed.get(id) ?? Number.POSITIVE_INFINITY);
+		const droppedResume = this.#dropResumeRecords(compaction => {
+			const cut = compaction.resume ? placed.get(compaction.resume.cutEntryId) : undefined;
+			return cut === undefined || first < cut;
+		});
+		return { ids: new Set(fresh.keys()), droppedResume };
+	}
+
+	/** Drop the resume record of each compaction `stale` accepts; whether one was dropped. */
+	#dropResumeRecords(stale: (compaction: CompactionEntry) => boolean): boolean {
+		let dropped = false;
+		for (const entry of this.#entries) {
+			if (entry.type !== "compaction" || !entry.resume || !stale(entry)) continue;
+			delete entry.resume;
+			this.#recordMaskEpochs.delete(entry);
+			dropped = true;
+		}
+		return dropped;
+	}
+
+	/**
+	 * Whether a patch or prune record among `appended` (another writer's) names an entry this manager holds that
+	 * another record, held or appended, names too: applied over the entry as it stands, it would not give what a
+	 * load gives, which applies every prune and then every patch in file order.
+	 */
+	#appendedRecordsNeedLoadOrder(appended: readonly SessionEntry[], shared: number): boolean {
+		const records = appended.filter(isPatchOrPruneRecord);
+		if (records.length === 0) return false;
+		const appendedPrunes = records.some(record => record.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE);
+		const named = new Map<string, number>();
+		for (const [index, record] of [...this.#entries, ...records].entries()) {
+			if (!isPatchOrPruneRecord(record)) continue;
+			// An unwritten prepared patch yields conflicting fields. Prunes still need the load's passes.
+			if (index >= shared && !appendedPrunes && this.#preparedPatchRecords.has(record)) continue;
+			for (const id of new Set(patchedEntryIds(record))) named.set(id, (named.get(id) ?? 0) + 1);
+		}
+		return records.some(record =>
+			patchedEntryIds(record).some(id => this.#index.has(id) && (named.get(id) ?? 0) > 1),
+		);
+	}
+
+	/**
+	 * Whether the last line of the entries `durable` covers still ends at its issued size and holds the bytes this
+	 * manager knows it by ({@link storedLineDigest}): another writer's rewrite that changed a length before it moved
+	 * it. With no entry yet, the header read proves the file. A line whose digest this manager does not know cannot be
+	 * proven: the caller reads the journal whole. Length changes that cancel before the line leave it in place; the
+	 * next whole read takes them in.
+	 */
+	#frontierLineIntact(sessionFile: string, durable: DurableFrontier): boolean {
+		const last = durable.confirmed > 0 ? this.#entries[durable.confirmed - 1] : undefined;
+		if (!last) return true;
+		const line = this.#storedLines.get(last.id) ?? storedSessionLine(last);
+		const digest = line ? storedLineDigest(line) : undefined;
+		if (!line || digest === undefined || line.start + line.bytes !== durable.issuedSize) return false;
+		let text: string;
+		try {
+			text = this.#storage.readTextRangeSync!(sessionFile, line.start, durable.issuedSize);
+		} catch {
+			return false;
+		}
+		return lineBytesDigest(text) === digest;
+	}
+
+	/**
 	 * Another writer appended to the session file past `durable`, the file now
 	 * measuring `storedSize`: a session's previous process does with its exit
 	 * marker after this one resumed it, and a clone's original does when it
 	 * heals an entry both hold. A bounded header read first proves the file
-	 * still names this session. It then reads only the bytes past the frontier.
-	 * When they are whole records, this manager's next entries in order
-	 * followed only by entries that parent into known ones or are roots
-	 * (`parentId: null`, as after {@link resetLeaf}), keep those and extend
-	 * the frontier over all of them. Otherwise the caller republishes, and its
-	 * conflict recovery keeps them or moves the session off a file that holds
-	 * another one.
+	 * still names this session, and a read of the frontier's last line that it
+	 * still sits where this manager knows it, with the bytes it knows
+	 * ({@link #frontierLineIntact}): a rewrite that changed a length before it
+	 * moved it, and is read whole instead. It then reads only the bytes past
+	 * the frontier. When they are whole records, this manager's next entries
+	 * in order followed only by entries that parent into known ones or are
+	 * roots (`parentId: null`, as after {@link resetLeaf}), keep those and
+	 * extend the frontier over all of them. Otherwise the caller republishes,
+	 * and its conflict recovery keeps them or moves the session off a file that
+	 * holds another one.
 	 */
 	#adoptEntriesAppendedPastFrontier(sessionFile: string, durable: DurableFrontier, storedSize: number): boolean {
 		if (this.#storage.defersSyncPublish || !this.#storage.readTextRangeSync || durable.issued !== durable.confirmed)
@@ -4188,11 +4983,13 @@ export class SessionManager {
 			return false;
 		}
 		if (headerId !== this.#sessionId) return false;
+		if (!this.#frontierLineIntact(sessionFile, durable)) return false;
 
 		const foreign: SessionEntry[] = [];
 		const foreignIds = new Set<string>();
 		let shared = durable.confirmed;
 		let position = durable.issuedSize;
+		let lineStart = position;
 		let partial = "";
 		while (position < storedSize) {
 			let end = Math.min(position + SESSION_TAIL_APPEND_CHUNK_BYTES, storedSize);
@@ -4213,7 +5010,10 @@ export class SessionManager {
 			for (;;) {
 				const newline = records.indexOf("\n", start);
 				if (newline === -1) break;
-				const line = records.slice(start, newline);
+				const line = records.slice(start, newline + 1);
+				const bytes = Buffer.byteLength(line, "utf8");
+				const offset = lineStart;
+				lineStart += bytes;
 				start = newline + 1;
 				if (line.trim().length === 0) continue;
 				let record: unknown;
@@ -4235,12 +5035,16 @@ export class SessionManager {
 				if (!parentKnown || foreignIds.has(record.id)) return false;
 				foreign.push(record);
 				foreignIds.add(record.id);
+				rememberStoredSessionLine(record, withLineDigest({ start: offset, bytes }, line));
 			}
 			partial = records.slice(start);
 			position = end;
 		}
 		// A record the other writer has not finished would otherwise join the next append's first line.
 		if (partial.length > 0) return false;
+		// A record of the other writer's naming an entry another record names too takes a load's order (every prune,
+		// then every patch, in file order): the caller republishes, and the conflict recovery reads the journal whole.
+		if (this.#appendedRecordsNeedLoadOrder(foreign, shared)) return false;
 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
 		this.#adoptForeignEntries({ foreign, at: shared, shared, extendsFrontier: true }, storedSize);
 		return this.#durable !== undefined;
@@ -4297,8 +5101,8 @@ export class SessionManager {
 			const found = scan.found();
 			if (!found) return this.#moveOffSessionFile("replaced");
 			resolveBlobRefsInEntriesSync(found.foreign, this.#blobs);
-			this.#adoptForeignEntries(found, scan.bytes());
-			return contested;
+			const blocked = this.#adoptForeignEntries(found, scan.bytes());
+			return blocked ? this.#moveOffSessionFile("contested", { why: blocked.message }) : contested;
 		}
 	}
 
@@ -4353,6 +5157,7 @@ export class SessionManager {
 		}
 		// The scan tells this manager's entries from another writer's: the ones before the newest compaction's cut
 		// are read first, or all of them would read as the other writer's.
+		const historyLoaded = this.#history !== undefined;
 		if (this.#history) await this.loadHistory();
 		const epoch = this.#diskEpoch;
 		let scan = this.#foreignEntryScan();
@@ -4386,8 +5191,109 @@ export class SessionManager {
 		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
-		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
-		return contested;
+		const blocked = this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes(), historyLoaded);
+		return blocked ? this.#moveOffSessionFile("contested", { why: blocked.message }) : contested;
+	}
+
+	/**
+	 * Take in what another writer committed to this session's journal since this manager last read or wrote it,
+	 * writing nothing. The stored size is read behind this manager's own queued writes: on file storage always (a
+	 * stat); on a store whose size read is a statement (SQL, Redis) while this manager holds a writer claim on the
+	 * session, since a writer that takes none (an older omp, an external tool) can still write it. A store built
+	 * without claims (the SQL storage's SDK default, which keeps a store as it was before claims) is outside this
+	 * detection: it is not read before a request, and its appends do not check the stored size either, so another
+	 * writer's write there is not taken in. A size that cannot be read is no change known: nothing is taken in, and
+	 * the request goes ahead. Only when the size is not the one this manager expects is the journal read: the bytes
+	 * past the durable frontier alone when they are plain appends ({@link #adoptEntriesAppendedPastFrontier}),
+	 * else the whole journal, the entries before the newest compaction's cut first, and the other writer's entries
+	 * adopted as a recovery of a refused write does ({@link #adoptForeignEntries}, with its `entry_patch` and
+	 * `tool_result_prune` records applied and {@link onForeignEntryPatches} told). This holds while a rewrite is
+	 * required (a resume that tolerated a malformed record) and before the file is proven current: the scan finds the
+	 * other writer's entries by id. After a whole read the next write republishes against the size just read. A
+	 * journal that no longer holds this session, or that is gone, is left to that next write, which recovers or moves
+	 * off as it does now. A journal whose size changed and that cannot be read rejects
+	 * ({@link SessionForeignWritesUnreadError}): its caller cannot tell what the other writer changed. An adopted
+	 * patch that needs an unreadable prefix reports that failure instead. Whether anything was taken in.
+	 */
+	async takeInForeignWrites(): Promise<boolean> {
+		// A detached or stopped manager does not read its old journal. A live manager can still owe a prefix read
+		// when the current stored size is unknown, because adoption happens before that read.
+		if (!this.#persist || this.#released || this.#exclusiveStop) return false;
+		const outcome = await this.#scheduleDiskWork(async (): Promise<boolean | { error: unknown }> => {
+			const sessionFile = this.#sessionFile;
+			// A record adopted by its bytes since (an append's recovery adopts so too) may name an entry before the cut.
+			const missedOlder = await this.#readHistoryForForeignPatch();
+			if (missedOlder) return missedOlder;
+			if (!sessionFile || this.#sessionFile !== sessionFile || this.#expectedDiskSize === null) return false;
+			if (this.#storage.defersSyncPublish) {
+				await this.#storage.confirmWrites?.(sessionFile).catch(() => undefined);
+			}
+			if (this.#storage.readStoredSize && !this.#heldClaim()) return false;
+			let storedSize: number;
+			try {
+				storedSize = this.#storage.readStoredSize
+					? await this.#storage.readStoredSize(sessionFile)
+					: this.#storage.statSync(sessionFile).size;
+			} catch {
+				return false;
+			}
+			if (this.#sessionFile !== sessionFile) return false;
+			if (storedSize === this.#expectedDiskSize) return false;
+			const durable = this.#durable;
+			if (
+				durable?.generation === this.#entriesGeneration &&
+				durable.issuedSize === this.#expectedDiskSize &&
+				storedSize > durable.issuedSize &&
+				this.#adoptEntriesAppendedPastFrontier(sessionFile, durable, storedSize)
+			) {
+				return (await this.#readHistoryForForeignPatch()) ?? true;
+			}
+			const historyLoaded = this.#history !== undefined;
+			try {
+				if (this.#storage.defersSyncPublish) await this.#storage.refresh?.({ paths: [sessionFile] });
+				if (this.#history) await this.loadHistory();
+			} catch (error) {
+				return { error: new SessionForeignWritesUnreadError(sessionFile, error) };
+			}
+			const epoch = this.#diskEpoch;
+			const scan = this.#foreignEntryScan();
+			try {
+				await visitEntriesFromFileStream(sessionFile, scan.visit, {
+					...scan.options,
+					storage: this.#storage,
+					throwIfMissing: true,
+				});
+			} catch (error) {
+				return isEnoent(error) || isEnotdir(error)
+					? false
+					: { error: new SessionForeignWritesUnreadError(sessionFile, error) };
+			}
+			if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile) return false;
+			const found = scan.found();
+			// Nothing to take in: no new entry, no line another writer rewrote or moved, no prefix read for it.
+			const rewritten =
+				found?.whole && (found.whole.changed.size > 0 || found.whole.removed.length > 0 || found.whole.moved);
+			if (!found || (found.foreign.length === 0 && !rewritten && !historyLoaded)) return false;
+			await resolveBlobRefsInEntries(found.foreign, this.#blobs);
+			if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile) return false;
+			const diskSize = scan.bytes();
+			const blocked = this.#adoptForeignEntries({ ...found, extendsFrontier: false }, diskSize, historyLoaded);
+			if (blocked) return { error: blocked };
+			if (found.order?.length === this.#entries.length) {
+				// Here no recovery rewrite will carry the title. Allow its checked slot write without an append frontier.
+				this.#loadedEntries = {
+					file: sessionFile,
+					generation: this.#entriesGeneration,
+					count: this.#entries.length,
+					size: diskSize,
+				};
+			}
+			return true;
+		});
+		if (typeof outcome === "object" && outcome !== null) {
+			throw outcome.error;
+		}
+		return outcome === true;
 	}
 
 	/**
@@ -4805,7 +5711,12 @@ export class SessionManager {
 					refused = !commitGuard();
 					return !refused;
 				});
-			const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard, spendCost: body.spendCost };
+			const options = {
+				expectedSize: this.#expectedDiskSize,
+				sessionId: this.#sessionId,
+				commitGuard: guard,
+				spendCost: body.spendCost,
+			};
 			try {
 				await (this.#storage.writeLinesAtomic
 					? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -5429,6 +6340,9 @@ export class SessionManager {
 		this.#expectedDiskSize = bytes;
 		SessionManager.#storeAccepted(this.#storage, this);
 		this.#oversizedLines = new Set(oversizedLines);
+		// The slot that landed holds the title standing when the body was serialized, whatever the entries did since:
+		// it settles the title stores owed up to then (generations only grow, so no later decision).
+		if (atSessionFile) this.#titleStored(stamp.titleGeneration);
 		if (!atSessionFile || stamp.generation !== this.#entriesGeneration) {
 			if (atSessionFile) {
 				for (const entry of this.#entries) {
@@ -5473,6 +6387,10 @@ export class SessionManager {
 			const entry = this.#entries[index]!;
 			const line = this.#storedLines.get(entry.id);
 			if (line) rememberStoredSessionLine(entry, line);
+			const inlineEdit = this.#pendingInlineEdits.get(entry);
+			if (line && refreshProvenance && inlineEdit !== undefined && inlineEdit <= stamp.revision) {
+				this.#pendingInlineEdits.delete(entry);
+			}
 			const maskEpoch = stamp.layout.maskEpochs.get(entry.id);
 			if (maskEpoch !== undefined && refreshProvenance) {
 				this.#lineMaskEpochs.set(entry, { epoch: maskEpoch, wholeRevision: refreshedRev });
@@ -5684,7 +6602,7 @@ export class SessionManager {
 					const entry = entries[index]!;
 					const line = manager.#lineFor(entry, mask, true, layout, bytes, writeToken);
 					const lineBytes = Buffer.byteLength(line, "utf8");
-					layout.lines.set(entry.id, { start: bytes, bytes: lineBytes });
+					layout.lines.set(entry.id, withLineDigest({ start: bytes, bytes: lineBytes }, line));
 					bytes += lineBytes;
 					if (lineBytes > TRANSCRIPT_READ_CAP) oversizedLines.add(entry.id);
 					bytesSinceGc += lineBytes;
@@ -5701,6 +6619,7 @@ export class SessionManager {
 			entryCount,
 			revision: this.#bodyRevision,
 			prefix: titleLine + headerLine,
+			titleGeneration: this.#titleOwedGeneration,
 			layout,
 		};
 		return {
@@ -5815,7 +6734,11 @@ export class SessionManager {
 				this.#closeWriterEventually();
 				for (let recoveries = 0; ; recoveries++) {
 					try {
-						const options = { expectedSize: this.#expectedDiskSize, spendCost: body.spendCost };
+						const options = {
+							expectedSize: this.#expectedDiskSize,
+							sessionId: this.#sessionId,
+							spendCost: body.spendCost,
+						};
 						if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 						else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);
 						break;
@@ -6065,6 +6988,7 @@ export class SessionManager {
 					const body = this.#serializeBody(writeToken);
 					const options = {
 						expectedSize: this.#expectedDiskSize,
+						sessionId: this.#sessionId,
 						commitGuard: () => !this.#released && this.#diskEpoch === epoch,
 						spendCost: body.spendCost,
 					};
@@ -6388,7 +7312,10 @@ export class SessionManager {
 						const entry = this.#entries[to]!;
 						line = this.#lineFor(entry, undefined, false, layout, durable.issuedSize + bytes);
 						lineBytes = Buffer.byteLength(line, "utf8");
-						layout.lines.set(entry.id, { start: durable.issuedSize + bytes, bytes: lineBytes });
+						layout.lines.set(
+							entry.id,
+							withLineDigest({ start: durable.issuedSize + bytes, bytes: lineBytes }, line),
+						);
 						if (lineBytes > TRANSCRIPT_READ_CAP) this.#oversizedLines.add(entry.id);
 					}
 					if (bytes > 0 && bytes + lineBytes > SESSION_TAIL_APPEND_CHUNK_BYTES) break;
@@ -6398,7 +7325,7 @@ export class SessionManager {
 				}
 				const cost = this.#spendThrough(to);
 				const spend = cost === undefined ? undefined : { cost, size: durable.issuedSize + bytes };
-				this.#appendTailChunk(writer, durable, from, to, chunk, bytes, spend);
+				this.#appendTailChunk(writer, durable, from, to, chunk, bytes, spend, layout.lines);
 				for (let index = from; index < to; index++) {
 					const entry = this.#entries[index]!;
 					const observed = layout.lines.get(entry.id)!;
@@ -6428,6 +7355,8 @@ export class SessionManager {
 	 * through them ({@link SessionSpend}), and advance the frontier over
 	 * them: at once on storage that applies the bytes before returning, on
 	 * confirmation on a deferring backend. Throws when the writer refuses it.
+	 * `lines` holds the stored line of every entry in the chunk: the patch and
+	 * prune records among them are held unconfirmed until the append settles.
 	 */
 	#appendTailChunk(
 		writer: SessionStorageWriter,
@@ -6437,6 +7366,7 @@ export class SessionManager {
 		chunk: string,
 		bytes: number,
 		spend: SessionSpend | undefined,
+		lines: ReadonlyMap<string, StoredSessionLine>,
 	): void {
 		// File writers apply the bytes to the OS page cache before returning,
 		// so a software crash right after still keeps them.
@@ -6453,6 +7383,14 @@ export class SessionManager {
 		// issued position lets the next append extend past these entries, and
 		// the durable size advances only on confirmation, so a lost publish
 		// never leaves the CAS token describing bytes the store never accepted.
+		const pendingPatchLines: StoredSessionLine[] = [];
+		for (let index = start; index < end; index++) {
+			const entry = this.#entries[index]!;
+			if (!isPatchOrPruneRecord(entry)) continue;
+			const line = lines.get(entry.id)!;
+			unconfirmedPatchLines.add(line);
+			pendingPatchLines.push(line);
+		}
 		if (writer.appendSync) writer.appendSync(chunk, spend);
 		const appendedTo = this.#sessionFile ?? "";
 		const confirmation = writer.appendSync ? writer.flush() : writer.append(chunk, spend);
@@ -6461,6 +7399,7 @@ export class SessionManager {
 		durable.issuedSize += bytes;
 		const settled = confirmation.then(
 			() => {
+				for (const line of pendingPatchLines) unconfirmedPatchLines.delete(line);
 				if (this.#durable !== durable) return;
 				// Confirmations can settle out of order; one that lands past
 				// the confirmed position waits until the gap before it fills.
@@ -6503,63 +7442,25 @@ export class SessionManager {
 	/**
 	 * Persist a title change. Its `title_change` entry is the new leaf, so it
 	 * goes through the ordinary append path; the fixed title slot is content,
-	 * rewritten in place when it can be and otherwise carried by the next full
-	 * rewrite.
+	 * stored as any title this manager owes is ({@link #storeOwedTitle}): in
+	 * place when it can be, otherwise by a full rewrite, and never ahead of the
+	 * record. The store writes the title as it stands when it runs, which can
+	 * take in another writer's user rename over this manager's auto title
+	 * ({@link #takeStandingTitle}), and is the newest of this manager's titles:
+	 * a store queued earlier writes no older title after it.
 	 */
-	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
+	async #persistTitleChangeEntry(entry: TitleChangeEntry): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		// Owed before the append: a whole publish the append makes at once carries this title and settles it.
+		const owedBefore = this.#titleOwedGeneration;
+		this.#titleOwedGeneration++;
 		this.#appendToSessionFile(entry);
-		if (!this.#shouldHaveSessionFile()) return;
-		const drop = this.#pendingDropOfSessionFile();
-		if (drop) {
-			drop.titleHeld = true;
+		if (!this.#shouldHaveSessionFile()) {
+			// No file yet: its first write gives it the slot. This rename owes nothing of its own.
+			if (this.#titleStoredGeneration === owedBefore) this.#titleStored(this.#titleOwedGeneration);
 			return;
 		}
-		// A batch's or a move's own full rewrite publishes the slot, and while an
-		// entry is missing from storage a full rewrite would only fail again.
-		if (this.#atomicEntryBatch || this.#sessionFileRelocating || this.#hasUnsavedEntries()) {
-			this.#rewriteRequired = true;
-			return;
-		}
-		if (!this.#hasTitleSlot) {
-			this.#rewriteRequired = true;
-			await this.#rewriteAtomically();
-			return;
-		}
-		await this.#writeTitleSlot(update);
-	}
-
-	/**
-	 * Write `update` into the title slot in place on the disk queue. When that
-	 * fails, rewrite the whole file as any full rewrite does
-	 * ({@link #rewriteAtomically}), once that disk work settled: it waits for a
-	 * recovery in flight, the entries recorded meanwhile follow it as one
-	 * append, and it settles with a recovery it hands its refusal to. A write
-	 * that moved the disk epoch meanwhile (a synchronous rewrite, a repair)
-	 * already published the header, and with it the title.
-	 */
-	async #writeTitleSlot(update: SessionTitleUpdate): Promise<void> {
-		const epoch = this.#diskEpoch;
-		const slotFailed = await this.#scheduleDiskWork(
-			async () => {
-				const sessionFile = this.#sessionFile;
-				if (this.#released || !sessionFile) return false;
-				const drop = this.#pendingDropOfSessionFile();
-				if (drop) {
-					drop.titleHeld = true;
-					return false;
-				}
-				try {
-					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()));
-					return false;
-				} catch {
-					this.#rewriteRequired = true;
-					return true;
-				}
-			},
-			{ epoch },
-		);
-		if (slotFailed && this.#diskEpoch === epoch) await this.#rewriteAtomically();
+		await this.#storeOwedTitle(false);
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {
@@ -6575,6 +7476,7 @@ export class SessionManager {
 
 	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
 		const previousSessionFile = this.#sessionFile;
+		this.#settleOwedTitle();
 		this.#diskTail = Promise.resolve();
 		this.#forgetMoveOffs();
 		this.#clearDiskError();
@@ -6953,6 +7855,57 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Remember the old assistant replies and compaction data a subscriber of {@link onForeignEntryPatches} needs.
+	 * A running loop may hold its own object of a reply. Leave out any value that cannot be copied.
+	 */
+	#rememberForeignPatchTargets(
+		ids: Iterable<string>,
+		targets: EntryPatchTargets,
+		before: Map<string, ForeignPatchedEntryBefore>,
+	): void {
+		if (this.#foreignEntryPatchCallbacks.size === 0) return;
+		for (const id of ids) {
+			if (before.has(id) || !this.#index.has(id)) continue;
+			const target = targets.get(id);
+			try {
+				if (target?.type === "message" && target.message.role === "assistant") {
+					const message = { ...target.message, content: structuredClone(target.message.content) };
+					before.set(id, { type: "message", message });
+				} else if (target?.type === "compaction") {
+					before.set(id, { type: "compaction", preserveData: structuredClone(target.preserveData) });
+				}
+			} catch (err) {
+				logger.debug("SessionManager: no copy of a patched entry as it stood before the patch", {
+					entryId: id,
+					error: String(err),
+				});
+			}
+		}
+	}
+
+	/** Tell subscribers which entries were patched or rebuilt, with their copies from before the update. */
+	#notifyForeignEntryPatches(
+		records: readonly SessionEntry[],
+		before: ReadonlyMap<string, ForeignPatchedEntryBefore>,
+		rebuilt: Iterable<string> = [],
+	): void {
+		if (this.#foreignEntryPatchCallbacks.size === 0) return;
+		const entryIds = new Set<string>();
+		for (const record of records) {
+			for (const id of patchedEntryIds(record)) if (this.#index.has(id)) entryIds.add(id);
+		}
+		for (const id of rebuilt) if (this.#index.has(id)) entryIds.add(id);
+		if (entryIds.size === 0) return;
+		for (const callback of Array.from(this.#foreignEntryPatchCallbacks)) {
+			try {
+				callback(entryIds, before);
+			} catch (err) {
+				logger.warn("SessionManager: foreign entry patch hook failed", { error: String(err) });
+			}
+		}
+	}
+
 	static #cleanTitle(raw: string): string {
 		return raw
 			.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
@@ -7075,7 +8028,7 @@ export class SessionManager {
 			oversizedLines: new Set(this.#oversizedLines),
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
-			history: this.#history,
+			history: this.#history && { ...this.#history },
 		};
 	}
 
@@ -7156,8 +8109,8 @@ export class SessionManager {
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
-		// A snapshot of a session read from its newest compaction on holds the entries from the cut on.
-		this.#history = snapshot.history;
+		// A snapshot holds the entries from the cut on and its own pending foreign patch state.
+		this.#history = snapshot.history && { ...snapshot.history };
 		this.#historyLoad = undefined;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
 		// The leaf the snapshot had, not the newest entry the replay above leaves it on.
@@ -7231,9 +8184,10 @@ export class SessionManager {
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
-	 * sibling candidate the forward move dropped. The entries and the leaf
-	 * stay as they are, a record another writer appended that the move took
-	 * in among them. The session file goes back
+	 * sibling candidate the forward move dropped. The entries, the leaf and
+	 * the title stay as they are, a record another writer appended that the
+	 * move took in among them, and the rename such a record gives (a move
+	 * changes no title). The session file goes back
 	 * to the snapshot's own key: on a store that keeps keys as given, a
 	 * relative key's session would otherwise land at the absolute key the
 	 * resolved directory and its name make, apart from the key the restored
@@ -7260,21 +8214,20 @@ export class SessionManager {
 				`could not relocate the session back to ${snapshot.sessionDir} (${error instanceof Error ? error.message : String(error)}); the session file remains at ${movedFile}`,
 			);
 		}
-		// What the move changed goes back: the cwd, the directory, the file, the header with its title, and the
+		// What the move changed goes back: the cwd, the directory, the file, the header (its title aside), and the
 		// runtime-only fallback and stashed sibling candidate it dropped. The entries, the leaf and the journal state
 		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
 		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
-		// which a rewrite of the snapshot's entries against that size would erase.
+		// which a rewrite of the snapshot's entries against that size would erase. A move changes no title, so the
+		// title stays too: a rename such a record gave (#takeStandingTitle) is the session's, which the snapshot's
+		// older title would overwrite in the title slot.
+		const current = this.#captureState();
 		this.restoreState({
-			...this.#captureState(),
+			...current,
 			cwd: snapshot.cwd,
 			sessionDir: snapshot.sessionDir,
 			sessionFile: snapshot.sessionFile,
-			header: snapshot.header,
-			sessionName: snapshot.sessionName,
-			titleSource: snapshot.titleSource,
-			titleUpdatedAt: snapshot.titleUpdatedAt,
-			hasTitleSlot: snapshot.hasTitleSlot,
+			header: { ...snapshot.header, title: current.header.title, titleSource: current.header.titleSource },
 			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
 			taskSiblingCandidate: snapshot.taskSiblingCandidate,
 		});
@@ -7437,6 +8390,9 @@ export class SessionManager {
 		for (let pass = 0; this.#queuedConflictRecovery && pass <= MAX_WRITE_CONFLICT_RECOVERIES; pass++) {
 			await this.#queuedConflictRecovery;
 		}
+		// A title the session left owes (a take-in on a journal with no slot waits for a whole write) is stored there
+		// before the switch gives up its claim: none of it is the next session's.
+		await this.#storeTitleOfSessionLeft();
 		// A write the drain or a recovery was the first to see refused can stop the session: it stays the session the
 		// stop judges, and the switch leaves nothing.
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
@@ -7592,6 +8548,9 @@ export class SessionManager {
 				}
 				drainedTail = this.#diskTail;
 			}
+			// A title such a write took in for the session left (a journal with no slot owes it a whole write) is
+			// stored there, before the new file is set.
+			await this.#storeTitleOfSessionLeft();
 			// A write in the session left that the gap drains were the first to see refused can stop the session too.
 			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 			// A writer a write opened since then is the session left's too: its appends go there.
@@ -7613,6 +8572,8 @@ export class SessionManager {
 			if (resolvedSessionFile !== requestedFile && this.#sessionDir === path.dirname(requestedFile)) {
 				this.#sessionDir = path.dirname(resolvedSessionFile);
 			}
+			// What the session left still owes is dropped with it, never stored in the one opened.
+			this.#settleOwedTitle();
 			this.#sessionFile = resolvedSessionFile;
 			// A move owed off the file it had is the session left's: the load below is judged afresh.
 			this.#moveOffOwed = undefined;
@@ -8106,6 +9067,7 @@ export class SessionManager {
 		const generation = this.#entriesGeneration;
 		const shift = older.entries.length;
 		const leaf = this.#index.leafId();
+		const foreignPatchBeforeCut = this.#history?.foreignPatchBeforeCut;
 		this.#entries = [...older.entries, ...this.#entries];
 		const durable = this.#durable;
 		if (durable?.generation === generation) {
@@ -8145,7 +9107,10 @@ export class SessionManager {
 		if (this.#coldStoreEnabled) {
 			for (const entry of hydrated) convertToColdEntry(entry, () => this.#openColdStore());
 		}
-		if (pruned || patched) this.#bodyRevision++;
+		// Reading the prefix for a foreign patch does not prove that the old resume records describe it.
+		const dropped = foreignPatchBeforeCut && this.#dropResumeRecords(() => true);
+		if (dropped) this.#readRevision++;
+		if (pruned || patched || dropped) this.#bodyRevision++;
 		this.#loadedMalformedRecords += older.malformedRecords;
 		// As on a full open, migrations and malformed records invalidate the append frontier; sanitization also
 		// requires the next write to republish, but does not change which stored entries the frontier accounts for.
@@ -8476,6 +9441,8 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
+		// A title the session left owes is stored there first, unless the caller abandons what it holds.
+		if (!abandoning) await this.#storeTitleOfSessionLeft();
 		this.#refusedSessionSwitch = undefined;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
 		const sessionFile = this.#resetToNewSession(options);
@@ -8589,16 +9556,14 @@ export class SessionManager {
 				// must not append the ones the file is missing.
 				this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: this.#entries.length };
 				// The file stays: publish what the delete held back. A title alone
-				// goes through the title slot; anything else needs a full rewrite.
+				// goes through the title slot at once, ahead of its record, which
+				// the next append writes; anything else needs a full rewrite.
 				if (drop.deferredRewrite || (drop.titleHeld && !this.#hasTitleSlot)) {
 					this.#rewriteRequired = true;
 					await this.#rewriteAtomically().catch(() => undefined);
 				} else if (drop.titleHeld) {
-					await this.#writeTitleSlot({
-						title: this.#sessionName,
-						source: this.#titleSource,
-						updatedAt: this.#titleUpdatedAt,
-					}).catch(() => undefined);
+					this.#titleOwedGeneration++;
+					await this.#storeOwedTitle(false, { slotAheadOfRecord: true }).catch(() => undefined);
 				}
 			}
 			throw failure;
@@ -8781,6 +9746,8 @@ export class SessionManager {
 		const loadFailure = await this.#writeEntriesWaitingForLoad();
 		if (loadFailure) throw loadFailure;
 		await this.#drainAndCloseWriter();
+		// A title the session left owes is stored there, not in the fork.
+		await this.#storeTitleOfSessionLeft();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
 		// Read once the drain is over: a write it ran can move the session to a sibling, which is the session
@@ -8789,6 +9756,7 @@ export class SessionManager {
 		if (!oldSessionFile) return undefined;
 		const parentSessionId = this.#sessionId;
 		this.#recordLeftSession(parentSessionId, oldSessionFile);
+		this.#settleOwedTitle();
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -9462,6 +10430,8 @@ export class SessionManager {
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
 		}
+		// A title this session owes whose store has not run, waited for its record, or found no slot to write.
+		if (this.#owesTitle()) await this.#storeOwedTitle(this.#released);
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
 	}
@@ -10187,7 +11157,7 @@ export class SessionManager {
 					// conflict leaves the rest for a later landed write rather than holding the store queue behind
 					// it. Counted at the publish itself, so no path into it passes the count.
 					if (publishes >= 2) return false;
-					const options = { expectedSize, spendCost: body.spendCost };
+					const options = { expectedSize, sessionId: this.#sessionId, spendCost: body.spendCost };
 					const written = bodyPasses(body);
 					try {
 						await (this.#storage.writeLinesAtomic
@@ -10324,6 +11294,14 @@ export class SessionManager {
 		// Settle any queued rewrite before healing the tail or closing the writer.
 		await this.#pendingWholeRewrite;
 		if (this.#sessionFile && this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle(true);
+		// A title this session owed before a seal is stored as the entries before it are, never ahead of a record
+		// still missing; a store that fails is reported once the rest of the close has run.
+		let titleFailure: unknown;
+		if (this.#owesTitle()) {
+			await this.#storeOwedTitle(this.#released).catch(error => {
+				titleFailure = error;
+			});
+		}
 		await this.#scheduleDiskWork(async () => {
 			const hadWriter = this.#writer !== undefined;
 			await this.#closeWriterHandle();
@@ -10397,6 +11375,8 @@ export class SessionManager {
 		// After a terminal release the entries are gone, so a latched failure
 		// cannot be shown harmless.
 		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
+		// The title that stands is still not in the store.
+		if (titleFailure !== undefined && this.#owesTitle()) throw titleFailure;
 	}
 
 	/** Drop this manager's hold on its cold store, closing the store when no other manager holds it. */
@@ -11469,6 +12449,24 @@ export class SessionManager {
 	}
 
 	/**
+	 * Subscribe to the entries of this session another writer's records
+	 * changed in place: an `entry_patch` or `tool_result_prune` record that a
+	 * write of this manager took in from the journal set fields on them, as a
+	 * load does (see `#adoptForeignEntries`). An entry the live messages copy
+	 * (a custom message, a failed or cut reply) is stale there until they are
+	 * rebuilt. `cb` gets the ids of those entries and, for each patched
+	 * assistant reply or compaction, a copy of it as it stood before the records
+	 * applied ({@link ForeignPatchedEntryBefore}). It runs inside the write that took
+	 * the records in: it must not write to the session itself.
+	 */
+	onForeignEntryPatches(cb: ForeignEntryPatchListener): () => void {
+		this.#foreignEntryPatchCallbacks.add(cb);
+		return () => {
+			this.#foreignEntryPatchCallbacks.delete(cb);
+		};
+	}
+
+	/**
 	 * The persistence failure latched for the current session file, or
 	 * `undefined`: the one a rejecting flush()/close() throws.
 	 */
@@ -11575,11 +12573,13 @@ export class SessionManager {
 		this.#entries.push(entry);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		await this.#persistTitleChangeEntry(entry);
 		// Keep the recent-sessions title index current so welcome-screen lookups
-		// never have to content-scan this session's file.
+		// never have to content-scan this session's file, with the title that
+		// stands after the append (it can take in another writer's rename).
 		if (this.#persist && this.#storage instanceof FileSessionStorage) {
-			recordMaskedHistory(this, title, "title", stored => recordSessionTitle(this.#sessionId, stored));
+			const stands = this.#sessionName ?? title;
+			recordMaskedHistory(this, stands, "title", stored => recordSessionTitle(this.#sessionId, stored));
 		}
 
 		this.#notifySessionNameListeners();
@@ -11780,6 +12780,7 @@ export class SessionManager {
 	): string {
 		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
 		this.#recordEntry(entry);
+		markProjectedEntry(message, entry.id);
 		return entry.id;
 	}
 
@@ -12159,6 +13160,7 @@ export class SessionManager {
 					data,
 					...this.#freshEntryFields(),
 				};
+				if (this.#preparedPatches.has(patches)) this.#preparedPatchRecords.add(record);
 				for (const { target } of changes) {
 					const provenance = this.#patchMasks.get(target)!;
 					if (provenance.records.at(-1) !== record) provenance.records.push(record);
@@ -12185,9 +13187,15 @@ export class SessionManager {
 	 */
 	async patchEntriesWith(prepare: () => readonly EntryPatch[] | undefined): Promise<boolean> {
 		this.#takeInForeignAppends();
-		const patches = prepare();
-		if (!patches || patches.length === 0) return false;
-		await this.patchEntries(patches);
+		const prepared = prepare();
+		if (!prepared || prepared.length === 0) return false;
+		const patches = [...prepared];
+		this.#preparedPatches.add(patches);
+		try {
+			await this.patchEntries(patches);
+		} finally {
+			this.#preparedPatches.delete(patches);
+		}
 		return true;
 	}
 
@@ -12254,10 +13262,10 @@ export class SessionManager {
 	/**
 	 * Append `message`, a custom message the agent was sent, as its entry ({@link appendCustomMessageEntry}). The entry
 	 * keeps the message's own timestamp: what names a turn by it (the image clamp, the date/cwd reminder) finds, after
-	 * a re-read, the same turn the model was sent.
+	 * a re-read, the same turn the model was sent. `message` is marked as standing for the entry (`projectedEntryId`).
 	 */
 	appendCustomMessage<T>(message: CustomMessage<T>): string {
-		return this.appendCustomMessageEntry(
+		const entryId = this.appendCustomMessageEntry(
 			message.customType,
 			message.content,
 			message.display,
@@ -12265,6 +13273,8 @@ export class SessionManager {
 			message.attribution,
 			message.timestamp,
 		);
+		markProjectedEntry(message, entryId);
+		return entryId;
 	}
 
 	/** Append a TTSR injection entry recording which rules were injected. */
@@ -12679,6 +13689,7 @@ export class SessionManager {
 		const entry = this.#index.get(id);
 		if (!entry) throw new Error(`Entry ${id} not found`);
 		const wasCold = hydrateColdEntry(entry);
+		if (this.#persist) this.#pendingInlineEdits.set(entry, ++this.#bodyRevision);
 		const result = update(entry);
 		if (entry.type === "compaction") noteArchiveWrite();
 		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
@@ -12950,6 +13961,8 @@ export class SessionManager {
 		this.#header = header;
 		this.#entries = [...entriesToKeep, ...labels];
 		this.#recordLeftSession(this.#sessionId, sourceSessionFile);
+		// Its callers flush first, which stores a title the source owes; the copy gets none of it.
+		this.#settleOwedTitle();
 		this.#sessionId = newSessionId;
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;
