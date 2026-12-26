@@ -5,8 +5,10 @@
  * connection is refused or whose transaction is read-only), the session still starts, as one started
  * any other way does: the refusal is latched and reported, the entries stay in memory, and a later
  * write sends them once the store accepts writes again. The first write is one attempt, with no wait.
- * A write conflict, a held publish lock, a database permission error and every other error that is not
- * a refusal still stop the session, as before.
+ * So does any other error of a SQL store's database or client (isSqlStoreError: a database permission
+ * error, an ended connection, a server error): a subagent whose first transcript write failed runs on,
+ * told of the failure (INFRA-9126). A write conflict, a held publish lock and every other error (a file
+ * system's, a claim store's) still stop the session, as before.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -14,6 +16,7 @@ import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
+	SessionLeaseLostError,
 	SessionLockError,
 	SessionWriteConflictError,
 	type WriteTextAtomicOptions,
@@ -67,7 +70,7 @@ describe("a new session file whose first write the store refuses", () => {
 		await manager.close();
 	});
 
-	for (const refusal of ["read-only", "connection"] as const) {
+	for (const refusal of ["read-only", "connection", "permission"] as const) {
 		it(`opens and writes every entry once a SQL store that refused with a ${refusal} error accepts writes`, async () => {
 			const client = new RefusingSqlClient(new SQL("sqlite::memory:"));
 			const storage = await SqlSessionStorage.create({ client });
@@ -78,7 +81,9 @@ describe("a new session file whose first write the store refuses", () => {
 			const manager = await SessionManager.open(sessionFile, sessionDir, storage, { initialCwd: "/cwd" });
 			const errors: string[] = [];
 			manager.onPersistenceError(error => errors.push(error.message));
-			expect(errors[0]).toContain(refusal === "connection" ? "Failed to connect" : "read-only");
+			expect(errors[0]).toContain(
+				{ connection: "Failed to connect", "read-only": "read-only", permission: "permission denied" }[refusal],
+			);
 			expect(await storedSqlContent(client, sessionFile)).toBe("");
 
 			manager.appendMessage({ role: "user", content: "while refused", timestamp: Date.now() });
@@ -174,17 +179,33 @@ describe("errors that are not refusals still reject the open, as before", () => 
 		expect(fs.existsSync(sessionFile)).toBe(false);
 	});
 
-	it("a database permission error on the first write", async () => {
-		const client = new RefusingSqlClient(new SQL("sqlite::memory:"));
-		const storage = await SqlSessionStorage.create({ client });
-		const sessionFile = path.resolve("/sessions/permission/child.jsonl");
+	it("a failed repair whose errors hold a lost lease beside a 25P03: the session this process may not write does not start", async () => {
+		const dir = tempDir();
+		const sessionDir = dir.join("sessions");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const sessionFile = path.join(sessionDir, "leased.jsonl");
+		const sessionId = "01a2a555-9126-7000-8000-000000000001";
+		const disk = installFullDisk(fpath => fpath === path.resolve(sessionFile));
+		disk.dirs = false;
+		// What a store write reports when the server ended its transaction for idleness and the repair that
+		// followed found the session held by another process.
+		disk.error = () =>
+			new AggregateError(
+				[
+					Object.assign(new Error("terminating connection due to idle-in-transaction timeout"), {
+						name: "PostgresError",
+						code: "ERR_POSTGRES_SERVER_ERROR",
+						errno: "25P03",
+					}),
+					new SessionLeaseLostError(sessionFile, sessionId),
+				],
+				"the write failed and its repair found another holder",
+			);
 
-		client.refusal = "permission";
 		await expect(
-			SessionManager.open(sessionFile, path.dirname(sessionFile), storage, { initialCwd: "/cwd" }),
-		).rejects.toThrow("permission denied");
-		client.refusal = undefined;
-		await client.end();
+			SessionManager.open(sessionFile, sessionDir, undefined, { initialCwd: dir.path() }),
+		).rejects.toBeInstanceOf(AggregateError);
+		expect(fs.existsSync(sessionFile)).toBe(false);
 	});
 
 	it("an ownership claim that throws on the first write", async () => {
