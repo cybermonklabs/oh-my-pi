@@ -5,6 +5,7 @@ import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/eve
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -27,6 +28,10 @@ function makeBridge(streaming: boolean) {
 		planModeEnabled: () => false,
 		emitSessionEvent: async (event: AgentSessionEvent) => observed.push(event),
 		wakeForIrc: (records: AgentMessage[]) => woken.push(records),
+		recordIdle: ({ make, save }: IdleRecord) => {
+			make?.();
+			save?.();
+		},
 	} as unknown as IrcBridgeHost;
 	const session = {} as AgentSession;
 	if (streaming)

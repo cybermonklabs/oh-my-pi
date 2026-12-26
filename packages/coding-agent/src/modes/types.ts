@@ -297,6 +297,8 @@ export interface ExecRunPresentation {
 	 * from now on (before, a provisional one built from the run).
 	 */
 	record(message: BashExecutionMessage | PythonExecutionMessage): void;
+	/** Admission fixes which conversation owns a live command's presentation. */
+	admitted(isCurrentConversation: () => boolean): void;
 }
 
 /** Options of {@link InteractiveModeContext.presentAssistant}. */
@@ -848,11 +850,8 @@ export interface InteractiveModeContext {
 	flushPendingCommandOutput(): void;
 	/** Hide the deferred command output preview; the output still mounts at the settle. False when none is shown (Esc falls through). */
 	dismissDeferredCommandOutput(): boolean;
-	/**
-	 * Remove every transcript block (disposing their roots, so timers and subscriptions stop) and
-	 * forget the block maps. Used before a full rebuild.
-	 */
-	resetTranscript(): void;
+	/** Replays the reset conversation while retaining only its live command presentations. */
+	replaceResetDisplay(): void;
 	showStatus(message: string, options?: ShowStatusOptions): void;
 	/** Show the ctrl+p role chip track above the editor, `activeIndex` filled. */
 	showModelCycleTrack(segments: readonly TrackSegment[], activeIndex: number): void;

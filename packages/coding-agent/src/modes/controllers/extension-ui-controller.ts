@@ -460,8 +460,7 @@ export class ExtensionUiController {
 				await options?.setup?.(sessionManager);
 				this.ctx.statusLine.refresh();
 				this.ctx.statusLine.resetActiveTime();
-				this.ctx.clearTransientSessionUi();
-				this.ctx.resetTranscript();
+				this.ctx.replaceResetDisplay();
 				this.ctx.present(() => successLineView("New session started"));
 				await this.ctx.reloadTodos();
 				return { cancelled: false };

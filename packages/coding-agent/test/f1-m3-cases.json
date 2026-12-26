@@ -1,0 +1,450 @@
+{
+  "refuses a prompt that enters while /clear waits before its reset": {
+    "row": "F1M3-T1",
+    "original": "F1-T1"
+  },
+  "refuses a prompt that enters while /new waits before its reset": {
+    "row": "F1M3-T2",
+    "original": "F1-T2"
+  },
+  "hands back a prompt waiting behind a run that /new aborts instead of running it in the old session": {
+    "row": "F1M3-T3",
+    "original": "F1-T3"
+  },
+  "leaves an IRC wake's records and held follow-up for /clear's reset when its window closes before the reset": {
+    "row": "F1M3-T4",
+    "original": "F1-T4"
+  },
+  "refuses an IRC wake whose work-pool wait ends inside /new's window, taking nothing from the queues": {
+    "row": "F1M3-T5",
+    "original": "F1-T5"
+  },
+  "delivers an IRC message refused before /clear's boundary in a wake turn after it": {
+    "row": "F1M3-T6",
+    "original": "F1-T6"
+  },
+  "drops a user-authored extension message that would start a turn while /clear waits before its reset": {
+    "row": "F1M3-T7",
+    "original": "F1-T7"
+  },
+  "drops an agent message whose usage preflight returns into /new's window": {
+    "row": "F1M3-T8",
+    "original": "F1-T8"
+  },
+  "skips a retry whose continue comes due while /clear waits before its reset": {
+    "row": "F1M3-T9",
+    "original": "F1-T9"
+  },
+  "skips a retry whose continue comes due while /new waits before its reset": {
+    "row": "F1M3-T10",
+    "original": "F1-T10"
+  },
+  "refuses prompts in a second /clear after a first one ended": {
+    "row": "F1M3-T11",
+    "original": "F1-T11"
+  },
+  "runs a prompt sent after /new failed before its reset": {
+    "row": "F1M3-T12",
+    "original": "F1-T12"
+  },
+  "refuses a prompt that enters while /clear waits after its reset, before its boundary": {
+    "row": "F1M3-T13",
+    "original": "F1-T13"
+  },
+  "gives back the plan reference and auto arm of a prompt /new refused after its setup, when /new then fails": {
+    "row": "F1M3-T14",
+    "original": "F1-T14"
+  },
+  "keeps the plan marked sent when a newer send marked it while the refused prompt waited": {
+    "row": "F1M3-T15",
+    "original": "F1-T15"
+  },
+  "runs a prompt a session_clear handler sends after the boundary": {
+    "row": "F1M3-T16",
+    "original": "F1-T16"
+  },
+  "gives back the plan reference when a newer refused setup only armed auto-prewalk": {
+    "row": "F1M3-T17",
+    "original": "F1-T17"
+  },
+  "runs a prompt sent after /clear failed in its memory reset": {
+    "row": "F1M3-T18",
+    "original": "F1-T18"
+  },
+  "does not send the plan again when /new fails after refusing a prompt that only armed auto-prewalk": {
+    "row": "F1M3-T19",
+    "original": "F1-T19"
+  },
+  "hands the next-turn messages a refused prompt took to the next prompt, in their order and ahead of any queued since": {
+    "row": "F1M3-T20",
+    "original": "F1-T20"
+  },
+  "clears the next-turn messages a refused prompt gave back when /new fails after its reset": {
+    "row": "F1M3-T21",
+    "original": "F1-T21"
+  },
+  "hands the batch of a hidden next-turn drain /new refused to the next prompt when /new fails before its reset": {
+    "row": "F1M3-T22",
+    "original": "F1-T22"
+  },
+  "returns NEXT_TURN_A and NEXT_TURN_B exactly once in enqueue order after a pre-reset failed new session": {
+    "row": "F1M3-T23R",
+    "original": "F1-T23"
+  },
+  "hands a hidden next-turn drain refused at its entry during /clear's memory reset to the next prompt": {
+    "row": "F1M3-T24",
+    "original": "F1-T24"
+  },
+  "keeps an IRC message /new's window refused out of the reset session when /new fails after its reset": {
+    "row": "F1M3-T25",
+    "original": "F1-T25"
+  },
+  "gives back the roster notice a refused prompt took, when /new then fails before its reset": {
+    "row": "F1M3-T27",
+    "original": "F1-T27"
+  },
+  "gives back the tool-command mount notice a refused prompt took, when /new then fails before its reset": {
+    "row": "F1M3-T28",
+    "original": "F1-T28"
+  },
+  "gives back the next-turn messages of two refused prompts in the order they were queued": {
+    "row": "F1M3-T30",
+    "original": "F1-T30"
+  },
+  "keeps a refused prompt's roster notice given back when a later refused setup took none": {
+    "row": "F1M3-T31",
+    "original": "F1-T31"
+  },
+  "keeps a refused prompt's mount notice given back when a later refused setup took none": {
+    "row": "F1M3-T32",
+    "original": "F1-T32"
+  },
+  "gives back the mount changes of two refused prompts when the later one took a change made after the first": {
+    "row": "F1M3-T33",
+    "original": "F1-T33"
+  },
+  "records no plan reference for refused setup and injects exactly one on the next accepted request": {
+    "row": "F1M3-T36R",
+    "original": "F1-T36"
+  },
+  "does not approve a plan the new session drafts when /new fails after the session manager's switch": {
+    "row": "F1M3-T37",
+    "original": "F1-T37"
+  },
+  "excludes PING_DURING_MOVE after a real reset when its reached work-pool wake wait resumes": {
+    "row": "F1M3-T38R",
+    "original": "F1-T38"
+  },
+  "keeps a session-stop continuation a refused hidden drain took when /new fails before its reset": {
+    "row": "F1M3-T39",
+    "original": "F1-T39"
+  },
+  "gives back a refused prompt's mount notice under a later unmount nothing took before /new failed": {
+    "row": "F1M3-T40",
+    "original": "F1-T40"
+  },
+  "rebuilds exactly one roster and mount notice after reset removes their prior context": {
+    "row": "F1M3-T41R",
+    "original": "F1-T41"
+  },
+  "undoes two refused prompts' opposite mount takes newest first, so a later unmount is still told": {
+    "row": "F1M3-T42",
+    "original": "F1-T42"
+  },
+  "keeps a refused hidden drain's batch ahead of the message its setup took when /new fails before its reset": {
+    "row": "F1M3-T43",
+    "original": "F1-T43"
+  },
+  "clears a next-turn message no prompt took when /new fails after its reset": {
+    "row": "F1M3-T44",
+    "original": "F1-T44"
+  },
+  "clears an idle IRC wake and a queued aside no turn took when /new fails after its reset": {
+    "row": "F1M3-T45",
+    "original": "F1-T45"
+  },
+  "hands a hidden drain refused after /new's reset point to the new session": {
+    "row": "F1M3-T47",
+    "original": "F1-T47"
+  },
+  "delivers an IRC message /new's window refused before its reset once, when /new fails before its reset": {
+    "row": "F1M3-T48",
+    "original": "F1-T48"
+  },
+  "finishes /new and delivers the IRC message it refused when a wake-state listener throws at the settle": {
+    "row": "F1M3-T49",
+    "original": "F1-T49"
+  },
+  "delivers two IRC messages in arrival order when /new refused the first and fails before its reset": {
+    "row": "F1M3-T50",
+    "original": "F1-T50"
+  },
+  "gives a refused hidden drain its own turn once the transition and its hooks are done": {
+    "row": "F1M3-T51",
+    "original": "F1-T51"
+  },
+  "leaves the roster mark a run's step boundary moved after a refused prompt's take": {
+    "row": "F1M3-T52",
+    "original": "F1-T52"
+  },
+  "drops an IRC message refused before a session switch inside /new's window": {
+    "row": "F1M3-T54",
+    "original": "F1-T54"
+  },
+  "drops an IRC message refused before a branch inside /new's window": {
+    "row": "F1M3-T55",
+    "original": "F1-T55"
+  },
+  "drops an IRC message refused before a /btw branch inside /new's window": {
+    "row": "F1M3-T57",
+    "original": "F1-T57"
+  },
+  "drops an IRC message refused before a tree move inside /new's window": {
+    "row": "F1M3-T58",
+    "original": "F1-T58"
+  },
+  "delivers an IRC message refused before a session switch that rolled back inside /new's window": {
+    "row": "F1M3-T59",
+    "original": "F1-T59"
+  },
+  "parks a peer's IRC message under a wake hold as a deferred wake that /clear keeps": {
+    "row": "F1M3-T60",
+    "original": "F1-T60"
+  },
+  "hands the IRC assignment wait back when /new refuses the assignment prompt and fails before its reset": {
+    "row": "F1M3-T61",
+    "original": "F1-T61"
+  },
+  "keeps an idle message sent after /clear's reset point in the live context and the session file alike": {
+    "row": "F1M3-T62",
+    "original": "F1-T62"
+  },
+  "keeps an idle message sent after /new's reset point in the new session's context and file, and one sent before it in the old session's file": {
+    "row": "F1M3-T63",
+    "original": "F1-T63"
+  },
+  "keeps a plan-mode aside sent after /clear's reset point in the live context and the session file alike": {
+    "row": "F1M3-T64",
+    "original": "F1-T64"
+  },
+  "keeps a plan-mode IRC message delivered after /clear's reset point in the live context and the session file alike": {
+    "row": "F1M3-T65",
+    "original": "F1-T65"
+  },
+  "keeps IRC records a prompt setup folds inside /new's window in the new session's context and file": {
+    "row": "F1M3-T66",
+    "original": "F1-T66"
+  },
+  "persists and paints two display messages held by /clear's window in the order they were sent": {
+    "row": "F1M3-T67",
+    "original": "F1-T67"
+  },
+  "keeps a bash command's result from inside /clear's window in the live context and the session file alike": {
+    "row": "F1M3-T68",
+    "original": "F1-T68"
+  },
+  "keeps a python cell's result from inside /clear's window in the live context and the session file alike": {
+    "row": "F1M3-T69",
+    "original": "F1-T69"
+  },
+  "saves records of two kinds held by /clear's window in the order they were sent": {
+    "row": "F1M3-T70",
+    "original": "F1-T70"
+  },
+  "are saved after the boundary of a /clear that clears the conversation while they are written": {
+    "row": "F1M3-T71",
+    "original": "F1-T71"
+  },
+  "saves its reminder after the boundary of a /clear that clears the conversation while it runs": {
+    "row": "F1M3-T72",
+    "original": "F1-T72"
+  },
+  "records a python cell /new's abort cancelled in the session /new leaves": {
+    "row": "F1M3-T73",
+    "original": "F1-T73"
+  },
+  "paints records of two kinds held by /clear's window in the order they were sent": {
+    "row": "F1M3-T75",
+    "original": "F1-T75"
+  },
+  "records a bash result queued during a run in the conversation /clear clears": {
+    "row": "F1M3-T76",
+    "original": "F1-T76"
+  },
+  "starts a bash command sent while /clear waits before its reset point once /clear is done, in the cleared conversation": {
+    "row": "F1M3-T77",
+    "original": "F1-T77"
+  },
+  "starts a python cell sent while /clear waits before its reset point once /clear is done, in the cleared conversation": {
+    "row": "F1M3-T78",
+    "original": "F1-T78"
+  },
+  "starts a bash command sent while /new waits before its reset point once /new is done, in the new session": {
+    "row": "F1M3-T79",
+    "original": "F1-T79"
+  },
+  "starts a bash command sent after /new's reset point once /new is done, in the new session, while one it found running stays with the old": {
+    "row": "F1M3-T80",
+    "original": "F1-T80"
+  },
+  "starts a python cell sent while /new waits before its reset point once /new is done, in the new session": {
+    "row": "F1M3-T81",
+    "original": "F1-T81"
+  },
+  "saves every record held by /clear's window before it paints any of them": {
+    "row": "F1M3-T82",
+    "original": "F1-T82"
+  },
+  "saves a plan-mode aside held by /new's window when /new fails before its switch": {
+    "row": "F1M3-T83",
+    "original": "F1-T83"
+  },
+  "are drawn once saved, and drawn again after /clear replaces the transcript": {
+    "row": "F1M3-T84",
+    "original": "F1-T84"
+  },
+  "cancels waiting bash and Python requests before admission without starting hooks, executors, or recording": {
+    "row": "F1M3-T85",
+    "original": "F1-T85"
+  },
+  "cancels waiting commands at disposal instead of starting them after the reset closes": {
+    "row": "F1M3-T86",
+    "original": "F1-T86"
+  },
+  "admits commands without a cycle when session_switch and session_clear hooks await them": {
+    "row": "F1M3-T87",
+    "original": "F1-T87"
+  },
+  "preserves requests accepted for /new before its internal abort begins": {
+    "row": "F1M3-T88",
+    "original": "F1-T88"
+  },
+  "RPC abort_bash overtakes a held clear_context and cancels its waiting bash request": {
+    "row": "F1M3-T89",
+    "original": "F1-T89"
+  },
+  "tracks held extension delivery through the idle and normal disposal drains": {
+    "row": "F1M3-T90",
+    "original": "F1-T90"
+  },
+  "clears old rows immediately with collapse true and none held records": {
+    "row": "F1M3-T91",
+    "original": "F1-T91"
+  },
+  "clears old rows immediately with collapse true and visible held records": {
+    "row": "F1M3-T92",
+    "original": "F1-T92"
+  },
+  "clears old rows immediately with collapse true and hidden held records": {
+    "row": "F1M3-T93",
+    "original": "F1-T93"
+  },
+  "clears old rows immediately with collapse false and none held records": {
+    "row": "F1M3-T94",
+    "original": "F1-T94"
+  },
+  "clears old rows immediately with collapse false and visible held records": {
+    "row": "F1M3-T95",
+    "original": "F1-T95"
+  },
+  "clears old rows immediately with collapse false and hidden held records": {
+    "row": "F1M3-T96",
+    "original": "F1-T96"
+  },
+  "keeps live bash output across clear display replacement": {
+    "row": "F1M3-T97",
+    "original": "F1-T97"
+  },
+  "keeps live python output across clear display replacement": {
+    "row": "F1M3-T98",
+    "original": "F1-T98"
+  },
+  "keeps live bash output across new display replacement": {
+    "row": "F1M3-T99",
+    "original": "F1-T99"
+  },
+  "keeps live python output across new display replacement": {
+    "row": "F1M3-T100",
+    "original": "F1-T100"
+  },
+  "keeps live bash output across extension display replacement": {
+    "row": "F1M3-T101",
+    "original": "F1-T101"
+  },
+  "keeps live python output across extension display replacement": {
+    "row": "F1M3-T102",
+    "original": "F1-T102"
+  },
+  "replays a command completed before clear replacement once with collapse true": {
+    "row": "F1M3-T103",
+    "original": "F1-T103"
+  },
+  "replays a command completed before clear replacement once with collapse false": {
+    "row": "F1M3-T104",
+    "original": "F1-T104"
+  },
+  "replays a command completed before new replacement once with collapse true": {
+    "row": "F1M3-T105",
+    "original": "F1-T105"
+  },
+  "replays a command completed before new replacement once with collapse false": {
+    "row": "F1M3-T106",
+    "original": "F1-T106"
+  },
+  "replays a command completed before extension replacement once with collapse true": {
+    "row": "F1M3-T107",
+    "original": "F1-T107"
+  },
+  "replays a command completed before extension replacement once with collapse false": {
+    "row": "F1M3-T108",
+    "original": "F1-T108"
+  },
+  "replays session_switch hook records after new replacement": {
+    "row": "F1M3-T109",
+    "original": "F1-T109"
+  },
+  "replays session_switch hook records after extension replacement": {
+    "row": "F1M3-T110",
+    "original": "F1-T110"
+  },
+  "keeps an outgoing live bash run out of /new's successor display": {
+    "row": "F1M3-T111",
+    "original": "F1-T111"
+  },
+  "drops an outgoing deferred pending-dock bash run when /new aborts its turn": {
+    "row": "F1M3-T112",
+    "original": "F1-T112"
+  },
+  "does not duplicate a recorded-yet-live bash run across clear replacement with collapse true": {
+    "row": "F1M3-T113",
+    "original": "F1-T113"
+  },
+  "does not duplicate a recorded-yet-live bash run across clear replacement with collapse false": {
+    "row": "F1M3-T114",
+    "original": "F1-T114"
+  },
+  "does not duplicate a recorded-yet-live bash run across new replacement with collapse true": {
+    "row": "F1M3-T115",
+    "original": "F1-T115"
+  },
+  "does not duplicate a recorded-yet-live bash run across new replacement with collapse false": {
+    "row": "F1M3-T116",
+    "original": "F1-T116"
+  },
+  "does not duplicate a recorded-yet-live bash run across extension replacement with collapse true": {
+    "row": "F1M3-T117",
+    "original": "F1-T117"
+  },
+  "does not duplicate a recorded-yet-live bash run across extension replacement with collapse false": {
+    "row": "F1M3-T118",
+    "original": "F1-T118"
+  },
+  "refuses a second bash submission and Esc cancels the waiting first command": {
+    "row": "F1M3-T119",
+    "original": "F1-T119"
+  },
+  "refuses a second python submission and Esc cancels the waiting first command": {
+    "row": "F1M3-T120",
+    "original": "F1-T120"
+  }
+}

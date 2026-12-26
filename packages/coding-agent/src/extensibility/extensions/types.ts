@@ -2487,6 +2487,11 @@ export interface ExtensionAPI {
 	 * an aside no running turn consumes still starts a turn in plan mode and under that suppression;
 	 * only a user interrupt after the send folds it.
 	 *
+	 * During a `/clear` or `/new` reset, a message that would start a turn immediately (`triggerTurn: true`,
+	 * including `nextTurn`, or an idle aside) is dropped with a session warning. An idle `nextTurn` message
+	 * without `triggerTurn` is appended: before the reset point it belongs to the outgoing conversation;
+	 * after that point it joins the successor.
+	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf). Unset, the message counts as made inside the session. It changes no
 	 * behaviour: no message of either origin ends the session's cyber-policy hold, which ends only at its
@@ -2793,6 +2798,8 @@ export type SendMessageHandler = <T = unknown>(
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn (plan mode or
 	 * interrupt suppression folds into context unless `triggerTurn` is set and no user interrupt came after the send).
+	 * A `/clear` or `/new` reset drops immediate turn starters with a session warning. An idle `nextTurn`
+	 * message without `triggerTurn` is appended to the conversation current at the reset point.
 	 */
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; origin?: InputOrigin },
 ) => Promise<void> | void;

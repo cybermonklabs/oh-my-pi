@@ -392,6 +392,12 @@ export default function (pi: ExtensionAPI) {
 - `triggerTurn: true` — starts a turn when idle (also honored with `deliverAs: "nextTurn"`: idle prompts immediately; while streaming the queued message schedules an internal continuation)
 - `origin: "outside"` — the message relays input from outside the session: a person, or a harness on their behalf (for example a person's turn delivered from a chat or ticket system). Leave it unset for messages the extension makes itself or relays from another agent. No input, outside or not, ends a model's cooldown, the cooldown after an OpenAI `cyber_policy` refusal included: each ends at its deadline. An omp without the option ignores it
 
+While `/clear` or `/new` resets the conversation, a message that would start a
+turn immediately (`triggerTurn: true`, including `nextTurn`, or an idle aside)
+is dropped with a session warning. An idle `nextTurn` message without
+`triggerTurn` is appended as usual: before the reset point it belongs to the
+outgoing conversation; after that point it joins the successor.
+
 When idle without `triggerTurn`, ordinary `sendMessage` delivery appends the
 message without starting a turn. A `display: true` message is rendered
 immediately; `"nextTurn"` delivery does not emit that immediate display event.
