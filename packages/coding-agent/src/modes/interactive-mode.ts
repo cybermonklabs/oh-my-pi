@@ -159,7 +159,12 @@ import {
 	hubFallbackStatsSession,
 	readLiveSessionCost,
 } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import { sumSubagentTreeCost, treeJournalOf } from "./agent-hub-runtime";
+import {
+	agentHubSessionFilter,
+	agentRunsInSessionFilter,
+	sumSubagentTreeCost,
+	treeJournalOf,
+} from "./agent-hub-runtime";
 import { SubagentSpendTracker } from "./subagent-spend-tracker";
 import {
 	type AgentSession,
@@ -5125,10 +5130,17 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#scheduleObserverUiSync("progress");
 			});
 		}
-		const agentIds = getRunningSubagentBadgeAgentIds(registry);
-		this.#runningSubagentCount = agentIds.length;
-		const inspectable = getInspectableSubagentCount(registry);
 		const rootSessionFile = this.sessionManager.getSessionFile() ?? undefined;
+		// Both counts name agents of this session only: the registry is process-global, so after a `/new` or a
+		// switch it still holds the agents of the root left behind. The inspectable count reads the Agent Hub's
+		// own roster rule ({@link agentHubSessionFilter}), so it can never name an agent the click into the hub
+		// cannot show. The running list asks the narrower question ({@link agentRunsInSessionFilter}): a fork
+		// copy makes a worker's history inspectable here, while its run belongs to the session holding the
+		// journal it writes.
+		const scope = { sessionFile: rootSessionFile ?? null, remote: this.collabGuest?.hubRemote };
+		const agentIds = getRunningSubagentBadgeAgentIds(registry, agentRunsInSessionFilter(scope));
+		this.#runningSubagentCount = agentIds.length;
+		const inspectable = getInspectableSubagentCount(registry, agentHubSessionFilter(scope));
 		const spend = this.#subagentTreeSpend(rootSessionFile);
 		// A collab guest's registry mirrors the host's agents, all of them: its count is never unknown. Published
 		// summaries make the spend known, not the agents, so the HUD follows the registry's own rule: it offers the
