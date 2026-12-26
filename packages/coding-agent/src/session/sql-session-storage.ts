@@ -1815,6 +1815,8 @@ const PG_NO_RESERVE =
 	"the store runs each transaction on one reserved connection";
 /** The warning of each PostgreSQL connection the store closes because no transaction can repair it (see `#postgres`). */
 const PG_REPAIR_WARNING = "SqlSessionStorage closed a PostgreSQL connection it cannot repair";
+/** What a SQLite transaction whose ROLLBACK failed too reports, before the fate of its connection (see `#sqliteRollbackFailure`). */
+const SQLITE_ROLLBACK_FAILED = "SqlSessionStorage: a SQLite transaction failed and its ROLLBACK failed too";
 /** The operation a PostgreSQL transaction of the store runs for, as {@link PG_REPAIR_WARNING} names it. */
 type PgOperation =
 	| "open"
@@ -3600,11 +3602,6 @@ function rowTitle(row: TitleColumns): SessionTitleUpdate | undefined {
 function isDuplicateColumnError(error: unknown): boolean {
 	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
 	return message.includes("duplicate column") || message.includes("already exists");
-}
-/** SQLite's refusal of a ROLLBACK after an error that already rolled the transaction back. */
-function isNoActiveTransactionError(error: unknown): boolean {
-	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-	return message.includes("no transaction is active");
 }
 /**
  * A transaction the database rolled back so that it can run again: MySQL
@@ -6275,23 +6272,136 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch (err) {
 				// A failed COMMIT (a reader in another process held the file past
 				// the busy timeout) leaves the transaction open, so roll back here.
-				// SQLite refuses the ROLLBACK when the error already rolled the
-				// transaction back (SQLITE_FULL, SQLITE_IOERR, ...); `err` is then
-				// the whole story. Any other ROLLBACK failure leaves the connection
-				// inside a transaction, so it is reported beside `err`.
+				// A failed ROLLBACK may mean either that the error already rolled
+				// the transaction back (SQLITE_FULL, SQLITE_IOERR, ...), where
+				// `err` is the whole story and the connection is clean, or that
+				// the transaction is still open on it. Which one, the connection
+				// says ({@link #sqliteTransactionOver}), never the failure's text:
+				// a driver or a wrapper may put any words in a message, and
+				// reading "no transaction is active" out of one that lies would
+				// return a connection inside its transaction and report a write
+				// that no database holds.
 				try {
 					await this.#client.unsafe("ROLLBACK");
 				} catch (rollbackErr) {
-					if (!isNoActiveTransactionError(rollbackErr)) {
-						throw new AggregateError(
-							[err, rollbackErr],
-							"SqlSessionStorage: a SQLite transaction failed and its ROLLBACK failed too",
-						);
+					if (!(await this.#sqliteTransactionOver())) {
+						throw await this.#sqliteRollbackFailure(err, rollbackErr);
 					}
 				}
 				throw err;
 			}
 		});
+	}
+
+	/**
+	 * Whether this SQLite connection has no transaction open, asked of the
+	 * connection itself: SQLite refuses a `BEGIN` inside a transaction
+	 * ("cannot start a transaction within a transaction") and takes no lock for
+	 * one outside it, since a deferred `BEGIN` locks nothing until its first
+	 * statement. So a `BEGIN` this connection accepts proves the transaction is
+	 * over, whatever any error said; the probe's own transaction is rolled back
+	 * at once. Anything else (the `BEGIN` refused, its `ROLLBACK` refused, a
+	 * connection that cannot answer) counts as a transaction still open, the
+	 * safe direction: the store then ends the connection rather than write on
+	 * one it cannot read the state of.
+	 */
+	async #sqliteTransactionOver(): Promise<boolean> {
+		try {
+			await this.#client.unsafe("BEGIN");
+		} catch {
+			return false;
+		}
+		try {
+			await this.#client.unsafe("ROLLBACK");
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * The error for a SQLite transaction whose ROLLBACK failed with its
+	 * transaction still open (see {@link #transaction}), after the store has
+	 * put the connection beyond further use. It carries `err` and `rollbackErr`
+	 * in every case, and says which of three things happened to the connection.
+	 *
+	 * Bun's SQLite adapter gives a client one connection, which every store on
+	 * that client shares and every later call runs on, so a connection left
+	 * inside a transaction would run the next statements of this process in a
+	 * transaction nothing commits, answer reads from bytes no database holds,
+	 * and keep its `BEGIN IMMEDIATE` write lock against every other process
+	 * until this one ends. Closing it rolls the transaction back and drops the
+	 * lock, and every later call then fails with a closed connection, which
+	 * says what happened; PostgreSQL closes the connection of a failed ROLLBACK
+	 * the same way (see {@link #postgres}), as a MySQL read's snapshot does on
+	 * a failed COMMIT (see {@link endReadSnapshot}).
+	 *
+	 * A private database ({@link isPrivateSqliteDatabase}: `:memory:` or a
+	 * private temporary file) is this connection's alone, so no other process
+	 * is waiting for its lock and the close has nothing to protect — while it
+	 * would destroy the database itself, every session in it, which no file
+	 * backs. There the store sends one more `ROLLBACK` first and keeps the
+	 * connection when that ends the transaction.
+	 *
+	 * A close that fails or that the client has no `end()` for leaves the
+	 * transaction open: the error then says so and carries the close's own
+	 * failure as a third error, rather than replacing the two failures the
+	 * caller needs.
+	 */
+	async #sqliteRollbackFailure(err: unknown, rollbackErr: unknown): Promise<AggregateError> {
+		if (this.#sqlitePrivate && (await this.#sqliteRollbackAgain())) {
+			return new AggregateError(
+				[err, rollbackErr],
+				`${SQLITE_ROLLBACK_FAILED}; a second ROLLBACK ended the transaction on its private database, so its connection is kept`,
+			);
+		}
+		const closeErr = await this.#closeSqlite();
+		if (closeErr === undefined) {
+			return new AggregateError([err, rollbackErr], `${SQLITE_ROLLBACK_FAILED}, so its connection is closed`);
+		}
+		logger.warn("SqlSessionStorage could not close its SQLite connection after a failed ROLLBACK", {
+			rollback: toError(rollbackErr).message,
+			message: toError(closeErr).message,
+		});
+		return new AggregateError(
+			[err, rollbackErr, closeErr],
+			`${SQLITE_ROLLBACK_FAILED}; its connection could not be closed and still holds the transaction`,
+		);
+	}
+
+	/**
+	 * Send one more `ROLLBACK` on a private SQLite database and report whether
+	 * the transaction is over after it, which the connection says
+	 * ({@link #sqliteTransactionOver}) rather than the statement's answer.
+	 */
+	async #sqliteRollbackAgain(): Promise<boolean> {
+		try {
+			await this.#client.unsafe("ROLLBACK");
+		} catch (err) {
+			logger.warn("SqlSessionStorage: the second ROLLBACK of a private SQLite database failed too", {
+				message: toError(err).message,
+			});
+			return false;
+		}
+		return this.#sqliteTransactionOver();
+	}
+
+	/**
+	 * Close this store's SQLite connection: `undefined` when it is closed, and
+	 * the failure that left it open otherwise — the client's `end()` rejecting,
+	 * throwing where it is called, or missing altogether.
+	 */
+	async #closeSqlite(): Promise<unknown> {
+		try {
+			const end = this.#client.end;
+			if (!end) {
+				return new Error("SqlSessionStorage: the SQLite client has no end(), so its connection stays open");
+			}
+			await end.call(this.#client);
+			return undefined;
+		} catch (closeErr) {
+			return closeErr;
+		}
 	}
 
 	async #retryConflicts(write: () => Promise<unknown>): Promise<void> {
