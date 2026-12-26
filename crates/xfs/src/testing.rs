@@ -30,7 +30,8 @@ const MAX_HOPS: usize = 40;
 /// test; under the process-wrapper sandbox `/tmp` is the host's, where a
 /// killed test's tree would stay. A Bazel 9.2.0 server that removed a chain
 /// of 1,215 levels left in its sandbox died (exit 37; it survived 1,205), so
-/// every chain a test builds stays far shorter.
+/// a test that builds a deeper chain removes it itself, deepest level first,
+/// before it ends; only a test killed before then leaves one for Bazel.
 ///
 /// A test's temporary directory can lie on a filesystem the listing cache
 /// refuses by design: a container's root filesystem is an overlay, and gVisor
