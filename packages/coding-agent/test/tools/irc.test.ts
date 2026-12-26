@@ -10,7 +10,11 @@ import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	AgentSession,
+	type AgentSessionEvent,
+	type ObservedTurn,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -21,7 +25,10 @@ import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
-type IrcWakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
+type IrcWakeObserver = (
+	records: AgentMessage[],
+	turn: ObservedTurn,
+) => ((error?: unknown) => void | Promise<void>) | undefined;
 
 const wakeAgent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 
@@ -922,12 +929,20 @@ describe("IRC", () => {
 				turnError?: Error;
 			} = {},
 		) {
+			const run = 1;
+			const agent = opts.beforeFinish ? new Agent() : undefined;
+			if (agent) {
+				const executingRun = Agent.executingRunOrdinal;
+				vi.spyOn(Agent, "executingRunOrdinal").mockImplementation(candidate =>
+					candidate === agent ? run : executingRun(candidate),
+				);
+			}
 			let observer: IrcWakeObserver | undefined;
 			const listeners: ((event: AgentSessionEvent) => void)[] = [];
 			const turns: Promise<void>[] = [];
 			const relays: Promise<void>[] = [];
 			const wake = (records: AgentMessage[]): void => {
-				const finish = observer?.(records);
+				const finish = observer?.(records, { ownsRun: ordinal => ordinal === run });
 				if (opts.yields) {
 					const event = {
 						type: "tool_execution_end",
@@ -956,6 +971,8 @@ describe("IRC", () => {
 			} as unknown as IrcBridgeHost);
 			const session = {
 				...createSessionDefaults(),
+				instanceKey: `main:wake-fixture-${id}`,
+				agent,
 				subscribe: (listener: (event: AgentSessionEvent) => void) => {
 					listeners.push(listener);
 					return () => listeners.splice(listeners.indexOf(listener), 1);
