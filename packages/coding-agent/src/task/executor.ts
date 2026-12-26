@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, eventOrderOf, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
-import type { Api, Model, ServiceTierByFamily, Usage } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Model, ServiceTierByFamily, Usage } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
@@ -1451,6 +1451,13 @@ interface SubagentRunMonitor {
 	answersGiven(): number;
 	/** Whether any assistant message ended while this monitor was attached. */
 	sawAssistantMessage(): boolean;
+	/**
+	 * The last reply of a run this monitor owns: an assistant `message_end` seen while it was
+	 * attached, external replies left out. A fresh monitor serves each drive and each wake turn, so a
+	 * reply an earlier one produced is never this one's, whatever the session's own reader answers
+	 * after a prune, a retention or a transcript rebuild changes what it returns.
+	 */
+	lastOwnReply(): AssistantMessage | undefined;
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
 	rawOutput(): string;
 	scheduleProgress(flush?: boolean): void;
@@ -1555,6 +1562,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let terminalError: string | undefined;
 	let consecutiveYieldToolErrors = 0;
 	let lastAssistantSalvageText: string | undefined;
+	let lastOwnReply: AssistantMessage | undefined;
 	// The latest prose that can describe completed work. Locally runnable work
 	// invalidates it; after tools Cursor already ran server-side, only text
 	// following the last such call qualifies. A text-less yield turn may still
@@ -2257,6 +2265,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				if (role === "assistant" && eventOrderOf(event)?.external !== true) {
 					assistantStreaming = false;
 					sawAssistantMessage = true;
+					lastOwnReply = event.message as AssistantMessage;
 					progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
@@ -2451,9 +2460,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const captureSalvage = (session: AgentSession): void => {
-		// Best-effort salvage: capture the last assistant text so
-		// cancelled/aborted children can surface "last activity" instead of
-		// "(no output)".
+		// Best-effort salvage: capture the last assistant text so cancelled/aborted children can
+		// surface "last activity" instead of "(no output)". This one reads the session rather than the
+		// monitor's own replies on purpose: it runs where the monitor saw no reply at all, so it has
+		// none of its own to read, and reading the monitor here leaves a woken child's relay empty.
 		try {
 			const lastContent = session.getLastAssistantMessage({ runsOnly: true })?.content;
 			if (Array.isArray(lastContent)) {
@@ -2558,6 +2568,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		},
 		attach,
 		captureSalvage,
+		lastOwnReply: () => lastOwnReply,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: () => lastReportTurnText,
 		answersGiven: () => answersGiven,
@@ -2738,21 +2749,33 @@ async function driveSessionToResult(
 		const failure = taskRetryFailure();
 		return failure && session.retryFailureOutranks(failure) ? failure : undefined;
 	};
-	// The reply the transcript already ended with when this drive began. A drive whose runs send no
-	// request of their own - a kept-alive follow-up whose route is blocked - adds no reply, and the one
-	// already there answered the drive before it: it is that drive's outcome, not this one's, exactly as
-	// a route stop or a kept failure recorded before this drive is not this drive's.
-	const replyAtStart = session.getLastAssistantMessage({ runsOnly: true });
-	// The transcript's last reply, unless it is the reply this drive began with, or the newest reply that
-	// arrived is part of a kept failure from after this drive delivered (that failure's own reply, or the
-	// reply its retry's own run ended with before sending anything; the session's record of it, which a
-	// transcript rebuild does not replace): such a reply is not the task's, and decides no reminder,
-	// barrier or result. Every reader of the task's last reply reads it through this.
+	// A terminal outcome the session synthesised for this drive and retained without a reply of its
+	// own: maintenance that gives up on a turn records one that way, so no `message_end` carries it
+	// and the monitor's last reply is still the turn it gave up on. A run's start clears the record,
+	// so one that differs from what the drive began with was retained during this drive and is its
+	// own; one that is still the record the drive began with belongs to the drive before it, which
+	// is the case a silent drive sees. This is the session's own record, like the route stop and the
+	// kept failure beside it, not a message a context rebuild replaces.
+	const retainedFailureAtStart = session.retainedTerminalFailure;
+	const retainedTaskFailure = () => {
+		const retained = session.retainedTerminalFailure;
+		return retained !== retainedFailureAtStart ? retained : undefined;
+	};
+	// The reply of a run this drive owns, and nothing else. The monitor serving this drive saw its
+	// `message_end` while attached here, so a reply an earlier drive produced is never one, whatever
+	// the session's own reader answers: that reader also returns a reply pruned from the transcript
+	// and retained for post-settle readers, and it stops returning it at the next run's start, so a
+	// drive whose runs send no request can watch its answer change from one earlier drive's reply to
+	// another's without producing any. Excluding the one reply a drive began with cannot see that;
+	// owning the replies can. A reply from outside the agent's runs never reaches the monitor either.
+	//
+	// The exception is the same one as before: the newest reply that arrived is part of a kept failure
+	// from after this drive delivered (that failure's own reply, or the reply its retry's own run ended
+	// with before sending anything), which is not the task's and decides no reminder, barrier or
+	// result. Every reader of the task's last reply reads it through this.
 	const lastTaskReply = () => {
-		// The task's runs' reply: one from outside them (an external event's) is never its outcome.
-		const last = session.getLastAssistantMessage({ runsOnly: true });
-		if (!last || last === replyAtStart) return undefined;
-		if (!driveDelivered()) return last;
+		const last = retainedTaskFailure() ?? monitor.lastOwnReply();
+		if (!last || !driveDelivered()) return last;
 		const failure = taskRetryFailure();
 		return failure && session.isNewestReplyOf(failure) ? undefined : last;
 	};
@@ -3732,7 +3755,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			AgentRegistry.global().markRunEnded(id, session);
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
-			const lastAssistant = session.getLastAssistantMessage({ runsOnly: true });
+			// The wake turn's own reply, from the monitor attached to it: a reply an earlier drive or
+			// an earlier wake left in the transcript is not this turn's answer and not its failure.
+			const lastAssistant = turnMonitor.lastOwnReply();
 			const yielded = turnMonitor.yieldCalled();
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = turnMonitor.abortKind() === "budget";

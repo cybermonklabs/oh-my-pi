@@ -17,21 +17,23 @@
  * refactored onto `routeStop.reason` or `failure.error` reads this drive's own state as the state
  * it started with and reports nothing.
  *
- * `runsOnly` has three readers, and this file bounds two of them: the outcome read
- * (`task/executor.ts:2753`) through the drive rows, and the session's own filter
- * (`session/agent-session.ts:9679`) through the row before last, so a filter that stopped filtering
- * cannot leave every caller of the option looking right and reading the wrong reply. The salvage
- * read (`task/executor.ts:2458`) is reached only by an aborted drive and no row here bounds it; the
- * wake turn's read (`:3735`) is covered through its result in
- * `test/task/peer-message-after-report.test.ts`.
+ * The drive asks the session's own reader for nothing. `getLastAssistantMessage` has exactly one
+ * caller left in `task/executor.ts`, the cancellation salvage (`:2468`), so no `runsOnly` argument
+ * of the drive's own result reads can be got wrong: there is no drive-start read to mutate. What
+ * remains is one reader in each half. The session's own filter
+ * (`session/agent-session.ts:9679`) is bounded by the row before last, so a filter that stopped
+ * filtering cannot leave every caller of the option looking right and reading the wrong reply. The
+ * salvage reads the session on purpose - it runs where the monitor saw no reply of its own - and no
+ * row here bounds it; it can still surface an earlier drive's report as a cancelled drive's last
+ * activity, which the commit body states.
  *
  * Three of these bounds hold at this commit and had no row of their own, which is why the rows for
  * them exist: a mutation diagonal over the drive's result reads — dropping each bound in turn —
  * survived every row of `agent-session-retry-task-result`, `agent-session-retry-recovery`,
  * `executor-result-acceptance` and `tools/irc`, with sabotage controls proving those files reach
- * the mutated code and can fail on it. The fourth, the reply the drive began with, did not hold:
- * the last row of this file was red before the commit that adds it, where a drive whose runs sent
- * no request answered with the reply the drive before it ended on.
+ * the mutated code and can fail on it. The fourth, the reply a drive may claim as its own, did not
+ * hold: the last rows of this file were red before the commits that add them, where a drive whose
+ * runs sent no request answered with the reply of a drive before it.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -69,6 +71,10 @@ const SAME_RETRY_FAILURE = "RETRY FAILURE whose reply is the one the earlier tas
 /** Text the reply an earlier drive ended with carries: a drive that sends nothing must not report it. */
 const PREVIOUS_DRIVE_FAILURE = "FAILURE the drive before this one ended with";
 const PREVIOUS_DRIVE_TEXT = "TEXT of the reply the drive before this one ended with";
+/** A terminal refusal the session pruned and kept returning until this drive's first run started. */
+const PRUNED_REFUSAL = "REFUSAL the session pruned and retained for post-settle readers";
+/** The outcome maintenance synthesises when it gives up on a turn, retained with no reply of its own. */
+const RECOVERY_GAVE_UP = "OUTCOME the session synthesised when recovery gave up on this drive's turn";
 
 const baseAgent: AgentDefinition = {
 	name: "task",
@@ -131,6 +137,17 @@ interface HarnessOptions {
 	began?: AssistantMessage[];
 	/** This drive's runs send no request, so they end the drive leaving no reply of their own. */
 	silentRuns?: boolean;
+	/**
+	 * A reply the session's reader keeps returning until this drive's first run starts, and stops
+	 * returning after it: a terminal refusal pruned from the transcript and retained for post-settle
+	 * readers, which the next run's start clears. Its going changes the reader's answer mid-drive.
+	 */
+	retainedUntilFirstPrompt?: AssistantMessage;
+	/**
+	 * A terminal outcome the session synthesises for this drive and retains once its first run has
+	 * started, without emitting a reply for it: what maintenance records when it gives up on a turn.
+	 */
+	retainsAfterFirstPrompt?: AssistantMessage;
 }
 
 /**
@@ -186,12 +203,18 @@ function createHarness(options: HarnessOptions): AgentSession {
 		isAdvisorActive: () => false,
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForAdvisorCatchup: async () => true,
-		// `runsOnly` skips the external reply, as the session's own reader does; the last row of this
-		// file is what holds the session to that.
-		getLastAssistantMessage: (readerOptions?: { runsOnly?: boolean }) =>
-			readerOptions?.runsOnly === true
-				? runReplies[runReplies.length - 1]
-				: (options.externalReply ?? runReplies[runReplies.length - 1]),
+		// What the session's own reader answers. It is deliberately not the drive's own work: a reader
+		// that returns a reply no run of this drive produced, and that changes its answer while the
+		// drive runs, is what the executor must not decide a result from.
+		getLastAssistantMessage: (readerOptions?: { runsOnly?: boolean }) => {
+			const retained = prompts === 0 ? options.retainedUntilFirstPrompt : undefined;
+			const newest = runReplies[runReplies.length - 1];
+			if (readerOptions?.runsOnly === true) return retained ?? newest;
+			return retained ?? options.externalReply ?? newest;
+		},
+		get retainedTerminalFailure(): AssistantMessage | undefined {
+			return prompts === 0 ? options.retainedUntilFirstPrompt : options.retainsAfterFirstPrompt;
+		},
 		get lastRouteStop(): RouteStop | undefined {
 			return liveRouteStop;
 		},
@@ -465,5 +488,112 @@ describe("subagent drive result ownership", () => {
 		});
 		expect(everything).not.toContain(PREVIOUS_DRIVE_FAILURE);
 		expect(everything).not.toContain(PREVIOUS_DRIVE_TEXT);
+	}, 30_000);
+
+	it("does not claim a reply the session's reader starts returning only after this drive's first run", async () => {
+		// The drive before this one ended in a terminal refusal; the session pruned it from the
+		// transcript and kept returning it to post-settle readers, and the first run of this drive
+		// clears that retention, so the reader's answer changes mid-drive from the refusal to the
+		// reply of the drive before THAT one. Excluding the one reply a drive began with cannot see
+		// this; owning the replies can, since this drive's runs produced neither.
+		const result = await drive(
+			createHarness({
+				began: [
+					assistantMessage({
+						stopReason: "error",
+						errorMessage: PREVIOUS_DRIVE_FAILURE,
+						content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+					}),
+				],
+				retainedUntilFirstPrompt: assistantMessage({ stopReason: "error", errorMessage: PRUNED_REFUSAL }),
+				silentRuns: true,
+			}),
+		);
+
+		const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+		expect({ exitCode: result.exitCode, stderr: result.stderr }).toEqual({
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_MISSING_YIELD,
+		});
+		expect(everything).not.toContain(PREVIOUS_DRIVE_FAILURE);
+		expect(everything).not.toContain(PREVIOUS_DRIVE_TEXT);
+		expect(everything).not.toContain(PRUNED_REFUSAL);
+	}, 30_000);
+
+	it("reports its own blocked route when its runs send no request", async () => {
+		// The other half of the same path, and the half the changelog claims: a run whose route hook
+		// let no request go out records the session's route stop as it ends. The drive answers with
+		// that stop of its own, not with the reply of the drive before it.
+		const result = await drive(
+			createHarness({
+				began: [
+					assistantMessage({
+						stopReason: "error",
+						errorMessage: PREVIOUS_DRIVE_FAILURE,
+						content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+					}),
+				],
+				records: { routeStop: routeStop(OWN_ROUTE_STOP) },
+				silentRuns: true,
+			}),
+		);
+
+		const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+		expect({ exitCode: result.exitCode, reports: result.stderr.includes(OWN_ROUTE_STOP) }).toEqual({
+			exitCode: 1,
+			reports: true,
+		});
+		expect(everything).not.toContain(PREVIOUS_DRIVE_FAILURE);
+		expect(everything).not.toContain(PREVIOUS_DRIVE_TEXT);
+	}, 30_000);
+
+	it("claims neither an earlier drive's reply nor a newer one from outside the agent's runs", async () => {
+		// The session's reader can answer with either: the run reply the drive began with, or a newer
+		// reply from outside the agent's runs. A drive whose runs send no request owns neither.
+		const result = await drive(
+			createHarness({
+				began: [
+					assistantMessage({
+						stopReason: "error",
+						errorMessage: PREVIOUS_DRIVE_FAILURE,
+						content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+					}),
+				],
+				externalReply: assistantMessage({
+					stopReason: "error",
+					errorMessage: EXTERNAL_REPLY,
+					content: [{ type: "text", text: EXTERNAL_REPLY_TEXT }],
+				}),
+				silentRuns: true,
+			}),
+		);
+
+		const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+		expect({ exitCode: result.exitCode, stderr: result.stderr }).toEqual({
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_MISSING_YIELD,
+		});
+		expect(everything).not.toContain(PREVIOUS_DRIVE_FAILURE);
+		expect(everything).not.toContain(PREVIOUS_DRIVE_TEXT);
+		expect(everything).not.toContain(EXTERNAL_REPLY);
+		expect(everything).not.toContain(EXTERNAL_REPLY_TEXT);
+	}, 30_000);
+
+	it("reports a terminal outcome the session retained for this drive with no reply of its own", async () => {
+		// Recovery that gives up on a turn records the outcome on the session and emits no reply for it,
+		// so the drive's own runs leave the turn it gave up on as their last reply. The diagnostic is
+		// still this drive's: a record the drive began with belongs to the drive before it, and a run's
+		// start clears it, so one that differs was retained here.
+		const result = await drive(
+			createHarness({
+				ownReply: assistantMessage({ stopReason: "length", content: [{ type: "text", text: OWN_REPLY_TEXT }] }),
+				retainsAfterFirstPrompt: assistantMessage({ stopReason: "error", errorMessage: RECOVERY_GAVE_UP }),
+			}),
+		);
+
+		expect({ exitCode: result.exitCode, reports: result.stderr.includes(RECOVERY_GAVE_UP) }).toEqual({
+			exitCode: 1,
+			reports: true,
+		});
 	}, 30_000);
 });

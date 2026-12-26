@@ -11787,6 +11787,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	getLastAssistantMessage(options?: { runsOnly?: boolean }): AssistantMessage | undefined {
 		return this.#prunedTerminalFailure ?? this.#findLastAssistantMessage(options?.runsOnly === true);
 	}
+	/**
+	 * The terminal failure this session is holding for post-settle readers: a classifier refusal
+	 * pruned at settle, or an outcome maintenance synthesised after it gave up on a turn, which it
+	 * retains without emitting a reply for it. A run's start clears it ({@link onAgentStart}), so a
+	 * caller that recorded this when its work began can tell one retained during its work from one
+	 * left before it. Unlike the transcript's last message, this record is the session's own and a
+	 * context rebuild does not replace it.
+	 */
+	get retainedTerminalFailure(): AssistantMessage | undefined {
+		return this.#prunedTerminalFailure;
+	}
 	/** Current effective system prompt blocks (includes any per-turn extension modifications) */
 	get systemPrompt(): string[] {
 		return this.agent.state.systemPrompt;
