@@ -532,13 +532,12 @@ it("records a triggered message whose preparation was rejected, after the run th
 }, 30_000);
 
 /**
- * The flush declines while ANY stop is unwinding, so a card parked behind one run can still be
- * waiting when a second stop is the only reason left. Reaching the drain in the right state is not
- * enough: the race is against a prompt arriving first, because the prompt's take leaves only
- * served-model notices behind. A prompt that takes the card sends it as its own input and persists
- * it with `startedTurn: true` - the original defect, after the flush was supposed to close it.
+ * The scene the rows below share: a stopped run, two stops each held after its own agent-end
+ * cleanup and released separately, an unrelated newer run streaming a partial reply, and an advisor
+ * card queued hidden behind that reply. Each row takes it from there, with the card in the hidden
+ * next-turn queue and neither stop having replayed it yet.
  */
-it("leaves a card parked behind a second stop out of the next prompt's input", async () => {
+async function twoStopScene() {
 	const temp = TempDir.createSync("@pi-advisor-card-two-stops-");
 	const auth = await AuthStorage.create(":memory:");
 	auth.keys.setRuntime("anthropic", "test-key");
@@ -624,13 +623,24 @@ it("leaves a card parked behind a second stop out of the next prompt's input", a
 	});
 
 	const sessionManager = SessionManager.inMemory();
+	// What reached the transcript store, for a row that reads the card's record after a dispose has
+	// detached the session's own view of it.
+	const append = spyOn(sessionManager, "appendCustomMessageEntry");
 	const session = new AgentSession({
 		agent,
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
 		modelRegistry: new ModelRegistry(auth, temp.join("models.yml")),
 	});
-	active = { session, auth, temp, restore: () => spy.mockRestore() };
+	active = {
+		session,
+		auth,
+		temp,
+		restore: () => {
+			append.mockRestore();
+			spy.mockRestore();
+		},
+	};
 
 	const stopped = session.prompt(STOPPED_PROMPT);
 	void stopped.catch(noop);
@@ -647,6 +657,20 @@ it("leaves a card parked behind a second stop out of the next prompt's input", a
 	void unrelated.catch(noop);
 	await withTimeout(partialLive.promise, BOUND_MS, "The unrelated run never streamed its partial");
 	await session.sendCustomMessage(advisorCard(CARD), { deliverAs: "nextTurn", triggerTurn: false });
+
+	return { append, callLog, first, release, releaseUnrelated, second, session, sessionManager, unrelated };
+}
+
+/**
+ * The flush declines while ANY stop is unwinding, so a card parked behind one run can still be
+ * waiting when a second stop is the only reason left. Reaching the drain in the right state is not
+ * enough: the race is against a prompt arriving first, because the prompt's take leaves only
+ * served-model notices behind. A prompt that takes the card sends it as its own input and persists
+ * it with `startedTurn: true` - the original defect, after the flush was supposed to close it.
+ */
+it("leaves a card parked behind a second stop out of the next prompt's input", async () => {
+	const { callLog, first, release, releaseUnrelated, second, session, sessionManager, unrelated } =
+		await twoStopScene();
 
 	// The first stop replays the card while that reply is live, so it parks.
 	release[0]!.resolve();
@@ -677,4 +701,80 @@ it("leaves a card parked behind a second stop out of the next prompt's input", a
 			.filter(entry => entry.type === "custom_message" && entry.customType === ADVISOR_TYPE).length,
 		calls: callLog.join(","),
 	}).toEqual({ cards: 1, startedTurn: undefined, queued: 0, persisted: 1, calls: "stopped,unrelated,next" });
+}, 30_000);
+
+/**
+ * The same scene, with the next prompt arriving before EITHER stop replays the card. The card is in
+ * the hidden next-turn queue from the moment it was sent, so what keeps it out of that prompt
+ * cannot be a mark some later replay sets: the queue's own entry point has to carry it. A prompt
+ * that takes the card sends it as its own input and persists it with `startedTurn: true` against a
+ * turn it was no part of - the same defect one interleaving earlier than the row above.
+ */
+it("leaves a queued card out of a later prompt before either stop replays it", async () => {
+	const { callLog, first, release, releaseUnrelated, second, session, sessionManager, unrelated } =
+		await twoStopScene();
+
+	// Finish the reply before either stop can replay the queued card.
+	releaseUnrelated.resolve();
+	await withTimeout(unrelated, BOUND_MS, "The unrelated run never finished");
+
+	// The reply is over, but neither stop has replayed the queued card yet.
+	expect({
+		cards: session.agent.state.messages.filter(isAdvisorCard).length,
+		queued: session.queuedMessageCount,
+	}).toEqual({ cards: 0, queued: 1 });
+
+	// The next prompt arrives first. It must not take the card as its own input.
+	await withTimeout(session.prompt(NEXT_PROMPT), BOUND_MS, "The next prompt never finished");
+	release[0]!.resolve();
+	await withTimeout(first, BOUND_MS, "The first stop never finished");
+	release[1]!.resolve();
+	await withTimeout(second, BOUND_MS, "The second stop never finished");
+	await withTimeout(session.waitForIdle(), BOUND_MS, "The session never went idle");
+
+	const cards = session.agent.state.messages.filter(isAdvisorCard);
+	const startedTurn = cards[0] && "startedTurn" in cards[0] ? cards[0].startedTurn : undefined;
+	expect({
+		cards: cards.length,
+		startedTurn,
+		queued: session.queuedMessageCount,
+		persisted: sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom_message" && entry.customType === ADVISOR_TYPE).length,
+		calls: callLog.join(","),
+	}).toEqual({ cards: 1, startedTurn: undefined, queued: 0, persisted: 1, calls: "stopped,unrelated,next" });
+}, 30_000);
+
+/**
+ * The same scene, closed by a dispose while the second stop is still unwinding. The settle flush
+ * declines while any stop unwinds, and disposal waits for no stop: it drains the core run and the
+ * event handlers and then disconnects, after which the record writer appends nothing. A card that
+ * has been parked is owed its record exactly once, whether the session ends normally or is
+ * disposed, so disposal must write it on its way out.
+ */
+it("persists a parked card when the session closes before the last stop returns", async () => {
+	const { append, callLog, first, release, releaseUnrelated, second, session, unrelated } = await twoStopScene();
+
+	// The first stop replays the card while that reply is live, so it parks.
+	release[0]!.resolve();
+	await withTimeout(first, BOUND_MS, "The first stop never finished");
+	releaseUnrelated.resolve();
+	await withTimeout(unrelated, BOUND_MS, "The unrelated run never finished");
+
+	// The reply is over and the second stop is the only reason the flush still declines.
+	expect({
+		cards: session.agent.state.messages.filter(isAdvisorCard).length,
+		queued: session.queuedMessageCount,
+	}).toEqual({ cards: 0, queued: 1 });
+
+	// No turn is live. Dispose while that stop is still the park's only barrier.
+	await withTimeout(session.dispose(), BOUND_MS, "The session never disposed");
+	release[1]!.resolve();
+	await withTimeout(second, BOUND_MS, "The second stop never finished");
+
+	const adviceAppends = append.mock.calls.filter(([customType]) => customType === ADVISOR_TYPE);
+	expect({ recorded: adviceAppends.length, calls: callLog.join(",") }).toEqual({
+		recorded: 1,
+		calls: "stopped,unrelated",
+	});
 }, 30_000);
