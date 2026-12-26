@@ -39,6 +39,7 @@ const BOUND_MS = 10_000;
 const ADVISOR_TYPE = "advisor";
 const STOPPED_PROMPT = "The run the user stops.";
 const UNRELATED_PROMPT = "An unrelated run.";
+const NEXT_PROMPT = "The prompt that arrives before the last stop leaves.";
 const LIVE_PARTIAL = "the unrelated run is still writing this";
 const CARD = "withdrawn while the run tore down";
 const NEIGHBOUR_TYPE = "test-hidden-context";
@@ -413,4 +414,267 @@ it("records a triggered message whose preflight an abort ended, after the run th
 		persisted: 1,
 		calls: "unrelated",
 	});
+}, 30_000);
+
+/**
+ * The fourth site on this path. A preparation that throws is caught by `#prepareTriggeredTurn`,
+ * which keeps the message in the transcript - through the same `#recordWithoutTurn`, so it erases
+ * the partial of whatever run claimed the core while the preparation waited.
+ */
+it("records a triggered message whose preparation was rejected, after the run that claimed the core", async () => {
+	const temp = TempDir.createSync("@pi-advisor-card-prepared-");
+	const auth = await AuthStorage.create(":memory:");
+	auth.keys.setRuntime("anthropic", "test-key");
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+
+	const partialLive = Promise.withResolvers<void>();
+	const releaseUnrelated = Promise.withResolvers<void>();
+	// The triggered message's preparation, held inside `#prepareAgentStart`.
+	const preparing = Promise.withResolvers<void>();
+	const releasePreparation = Promise.withResolvers<void>();
+	let held = false;
+	const callLog: string[] = [];
+
+	const applyPendingPrompt = AgentSession.prototype.applyPendingPrompt;
+	const spy = spyOn(AgentSession.prototype, "applyPendingPrompt");
+	spy.mockImplementation(async function (this: AgentSession, reason: string): Promise<void> {
+		if (held || reason !== "stored prompt first request") return applyPendingPrompt.call(this, reason);
+		held = true;
+		preparing.resolve();
+		await releasePreparation.promise;
+		throw new Error("The preparation this message needed was rejected");
+	});
+
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [] },
+		streamFn: (_model, context, options) => {
+			const stream = new AssistantMessageEventStream();
+			const which = JSON.stringify(context.messages ?? []).includes(UNRELATED_PROMPT) ? "unrelated" : "side";
+			callLog.push(which);
+			const signal = options?.signal;
+			queueMicrotask(() => {
+				if (which === "side") {
+					stream.push({ type: "done", reason: "stop", message: assistant("side call") });
+					return;
+				}
+				stream.push({ type: "start", partial: assistant("") });
+				stream.push({
+					type: "text_delta",
+					contentIndex: 0,
+					delta: LIVE_PARTIAL,
+					partial: assistant(LIVE_PARTIAL),
+				});
+				void releaseUnrelated.promise.then(() => {
+					stream.push({ type: "done", reason: "stop", message: assistant(LIVE_PARTIAL) });
+				});
+				signal?.addEventListener(
+					"abort",
+					() => {
+						stream.push({ type: "error", reason: "aborted", error: assistant(LIVE_PARTIAL, "aborted") });
+					},
+					{ once: true },
+				);
+			});
+			return stream;
+		},
+	});
+	agent.subscribe((event: AgentEvent) => {
+		if (event.type !== "message_start" && event.type !== "message_update") return;
+		if (liveText(event.message) === LIVE_PARTIAL) partialLive.resolve();
+	});
+
+	const sessionManager = SessionManager.inMemory();
+	const session = new AgentSession({
+		agent,
+		sessionManager,
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+		modelRegistry: new ModelRegistry(auth, temp.join("models.yml")),
+	});
+	active = { session, auth, temp, restore: () => spy.mockRestore() };
+
+	const triggered = session.sendCustomMessage(
+		{ customType: TRIGGERED_TYPE, content: TRIGGERED, display: true },
+		{ deliverAs: "nextTurn", triggerTurn: true },
+	);
+	void triggered.catch(noop);
+	await withTimeout(preparing.promise, BOUND_MS, "The triggered message never reached its preparation");
+
+	const stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+	void stopping.catch(noop);
+	await withTimeout(session.waitForStreamEnd(), BOUND_MS, "The stop never released the core");
+
+	const unrelated = session.prompt(UNRELATED_PROMPT);
+	void unrelated.catch(noop);
+	await withTimeout(partialLive.promise, BOUND_MS, "The unrelated run never streamed its partial");
+
+	releasePreparation.resolve();
+	await withTimeout(triggered.catch(noop), BOUND_MS, "The triggered send never finished");
+
+	expect({
+		live: liveText(session.agent.state.streamMessage),
+		recorded: session.agent.state.messages.filter(isTriggered).length,
+		agentStreaming: session.agent.state.isStreaming,
+	}).toEqual({ live: LIVE_PARTIAL, recorded: 0, agentStreaming: true });
+
+	releaseUnrelated.resolve();
+	await withTimeout(unrelated, BOUND_MS, "The unrelated run never finished");
+	await withTimeout(session.waitForIdle(), BOUND_MS, "The session never went idle");
+	const recorded = session.agent.state.messages.filter(isTriggered);
+	const startedTurn = recorded[0] && "startedTurn" in recorded[0] ? recorded[0].startedTurn : undefined;
+	expect({
+		recorded: recorded.length,
+		startedTurn,
+		lastTwo: session.agent.state.messages.slice(-2).map(message => message.role),
+		calls: callLog.join(","),
+	}).toEqual({ recorded: 1, startedTurn: undefined, lastTwo: ["assistant", "custom"], calls: "unrelated" });
+}, 30_000);
+
+/**
+ * The flush declines while ANY stop is unwinding, so a card parked behind one run can still be
+ * waiting when a second stop is the only reason left. Reaching the drain in the right state is not
+ * enough: the race is against a prompt arriving first, because the prompt's take leaves only
+ * served-model notices behind. A prompt that takes the card sends it as its own input and persists
+ * it with `startedTurn: true` - the original defect, after the flush was supposed to close it.
+ */
+it("leaves a card parked behind a second stop out of the next prompt's input", async () => {
+	const temp = TempDir.createSync("@pi-advisor-card-two-stops-");
+	const auth = await AuthStorage.create(":memory:");
+	auth.keys.setRuntime("anthropic", "test-key");
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+
+	const stoppedStreaming = Promise.withResolvers<void>();
+	const partialLive = Promise.withResolvers<void>();
+	const releaseUnrelated = Promise.withResolvers<void>();
+	// Two stops, each held after its own agent-end cleanup and released separately.
+	const settling = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	let stops = 0;
+	const callLog: string[] = [];
+
+	const onTaskAborted = GoalRuntime.prototype.onTaskAborted;
+	const spy = spyOn(GoalRuntime.prototype, "onTaskAborted");
+	spy.mockImplementation(async function (
+		this: GoalRuntime,
+		options?: { reason?: "interrupted" | "internal" },
+	): Promise<void> {
+		const index = stops++;
+		if (index < settling.length) {
+			settling[index]?.resolve();
+			await release[index]?.promise;
+		}
+		return onTaskAborted.call(this, options);
+	});
+
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [] },
+		streamFn: (_model, context, options) => {
+			const stream = new AssistantMessageEventStream();
+			const seen = JSON.stringify(context.messages ?? []);
+			// Newest first: every later context still holds the earlier prompts.
+			const which = seen.includes(NEXT_PROMPT)
+				? "next"
+				: seen.includes(UNRELATED_PROMPT)
+					? "unrelated"
+					: seen.includes(STOPPED_PROMPT)
+						? "stopped"
+						: "side";
+			callLog.push(which);
+			const signal = options?.signal;
+			queueMicrotask(() => {
+				if (which === "side" || which === "next") {
+					stream.push({ type: "done", reason: "stop", message: assistant(`${which} reply`) });
+					return;
+				}
+				stream.push({ type: "start", partial: assistant("") });
+				if (which === "stopped") {
+					stoppedStreaming.resolve();
+				} else {
+					stream.push({
+						type: "text_delta",
+						contentIndex: 0,
+						delta: LIVE_PARTIAL,
+						partial: assistant(LIVE_PARTIAL),
+					});
+					void releaseUnrelated.promise.then(() => {
+						stream.push({ type: "done", reason: "stop", message: assistant(LIVE_PARTIAL) });
+					});
+				}
+				signal?.addEventListener(
+					"abort",
+					() => {
+						stream.push({
+							type: "error",
+							reason: "aborted",
+							error: assistant(which === "stopped" ? "" : LIVE_PARTIAL, "aborted"),
+						});
+					},
+					{ once: true },
+				);
+			});
+			return stream;
+		},
+	});
+	agent.subscribe((event: AgentEvent) => {
+		if (event.type !== "message_start" && event.type !== "message_update") return;
+		if (liveText(event.message) === LIVE_PARTIAL) partialLive.resolve();
+	});
+
+	const sessionManager = SessionManager.inMemory();
+	const session = new AgentSession({
+		agent,
+		sessionManager,
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+		modelRegistry: new ModelRegistry(auth, temp.join("models.yml")),
+	});
+	active = { session, auth, temp, restore: () => spy.mockRestore() };
+
+	const stopped = session.prompt(STOPPED_PROMPT);
+	void stopped.catch(noop);
+	await withTimeout(stoppedStreaming.promise, BOUND_MS, "The stopped run never reached the provider");
+
+	const first = session.abort({ reason: USER_INTERRUPT_LABEL });
+	void first.catch(noop);
+	await withTimeout(settling[0]!.promise, BOUND_MS, "The first stop never reached its settle step");
+	const second = session.abort({ reason: USER_INTERRUPT_LABEL });
+	void second.catch(noop);
+	await withTimeout(settling[1]!.promise, BOUND_MS, "The second stop never reached its settle step");
+
+	const unrelated = session.prompt(UNRELATED_PROMPT);
+	void unrelated.catch(noop);
+	await withTimeout(partialLive.promise, BOUND_MS, "The unrelated run never streamed its partial");
+	await session.sendCustomMessage(advisorCard(CARD), { deliverAs: "nextTurn", triggerTurn: false });
+
+	// The first stop replays the card while that reply is live, so it parks.
+	release[0]!.resolve();
+	await withTimeout(first, BOUND_MS, "The first stop never finished");
+	releaseUnrelated.resolve();
+	await withTimeout(unrelated, BOUND_MS, "The unrelated run never finished");
+
+	// The reply is over and the second stop is the only reason the flush still declines.
+	expect({
+		cards: session.agent.state.messages.filter(isAdvisorCard).length,
+		queued: session.queuedMessageCount,
+	}).toEqual({ cards: 0, queued: 1 });
+
+	// A prompt arrives before that stop leaves. It must not take the card as its own input.
+	await withTimeout(session.prompt(NEXT_PROMPT), BOUND_MS, "The next prompt never finished");
+	release[1]!.resolve();
+	await withTimeout(second, BOUND_MS, "The second stop never finished");
+	await withTimeout(session.waitForIdle(), BOUND_MS, "The session never went idle");
+
+	const cards = session.agent.state.messages.filter(isAdvisorCard);
+	const startedTurn = cards[0] && "startedTurn" in cards[0] ? cards[0].startedTurn : undefined;
+	expect({
+		cards: cards.length,
+		startedTurn,
+		queued: session.queuedMessageCount,
+		persisted: sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom_message" && entry.customType === ADVISOR_TYPE).length,
+		calls: callLog.join(","),
+	}).toEqual({ cards: 1, startedTurn: undefined, queued: 0, persisted: 1, calls: "stopped,unrelated,next" });
 }, 30_000);

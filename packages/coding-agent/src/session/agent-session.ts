@@ -2878,7 +2878,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  (sessionManager.appendCustomMessageEntry) from that event, and a displayable custom aside that
 	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
 	 *  (extension-ui-controller's #applyCustomMessageDisplay). A background delivery's receipt settles
-	 *  here, where its record reaches the transcript. */
+	 *  here, where its record reaches the transcript.
+	 *
+	 *  This writes WHEREVER it is called, including into a run that is streaming: `message_start`
+	 *  makes the record that run's live `streamMessage` and `message_end` clears it and appends the
+	 *  record mid-reply. A keep on a setup path - a message that asked for a turn and did not get
+	 *  one - must therefore call {@link #recordWithoutTurnOrPark}, which asks that question first;
+	 *  four such keeps on the agent-initiated path each had the fault before they did. The guard
+	 *  does not belong in here: {@link #preserveAdvisorCard} falls through to this writer by
+	 *  design, and parking on `isStreaming` alone is the mutant that fails three cases expecting a
+	 *  visible card (measured over the advisor-and-stop suite, 463/11 against 472/2). */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		if (records.length === 0) return;
 		if (!this.#unsubscribeAgent) {
@@ -16512,21 +16521,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	/** Take the messages a prompt can own, leaving served-model notices for per-request context. */
+	/** Take the messages a prompt can own, leaving served-model notices for per-request context and
+	 *  the records {@link #parkWithoutTurnRecord} holds for {@link #flushParkedWithoutTurnRecords}.
+	 *  A parked record is owed a record of its own, never a turn's input: the flush declines while
+	 *  ANY stop unwinds, so a card parked behind one run can still be waiting when a second stop is
+	 *  the only reason left, and a prompt arriving before that stop's drain would otherwise take the
+	 *  card and persist it with `startedTurn: true` against a turn it was no part of. Reaching the
+	 *  drain in the right state is not enough on its own; the race is against the prompt. */
 	#takePromptNextTurnMessages(): NextTurnTake {
 		const pending = this.#pendingNextTurnMessagesValue;
+		const retained = (message: CustomMessage): boolean =>
+			message.customType === MODEL_FALLBACK_NOTICE_TYPE || this.#parkedWithoutTurnRecords.has(message);
 		let messages: CustomMessage[];
-		if (!pending.some(message => message.customType === MODEL_FALLBACK_NOTICE_TYPE)) {
+		if (!pending.some(retained)) {
 			this.#pendingNextTurnMessages = [];
 			messages = pending;
 		} else {
 			messages = [];
-			let retained = 0;
+			let kept = 0;
 			for (const message of pending) {
-				if (message.customType === MODEL_FALLBACK_NOTICE_TYPE) pending[retained++] = message;
+				if (retained(message)) pending[kept++] = message;
 				else messages.push(message);
 			}
-			pending.length = retained;
+			pending.length = kept;
 			// Compacted in place, so wake what waits on the pending next-turn list.
 			this.#wakeQueueDrainWaiters();
 		}
@@ -16780,7 +16797,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				userAuthored ? "prompt" : "wake",
 			);
 		} catch (error) {
-			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
+			// The fourth keep on this path, and the same hazard: the preparation's awaits can outlast
+			// the run this message belongs to, and a newer run can be live here.
+			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurnOrPark(message);
 			throw error;
 		}
 	}
