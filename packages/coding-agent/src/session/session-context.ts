@@ -631,7 +631,9 @@ export function buildSessionContext(
 
 	const trackMessageCacheState = (msg: AgentMessage): boolean => {
 		if (msg.role !== "assistant") return false;
-		const currentModel = `${msg.provider}/${msg.model}`;
+		// The API is part of the route the turn ran on: a switch of API alone sends another request layout, which
+		// explains a cache miss as a switch of model does.
+		const currentModel = `${msg.provider}/${msg.model}|${msg.api}`;
 		const modelChanged = lastAssistantModel !== undefined && lastAssistantModel !== currentModel;
 		lastAssistantModel = currentModel;
 		const cacheMissExplained = pendingReset || modelChanged;

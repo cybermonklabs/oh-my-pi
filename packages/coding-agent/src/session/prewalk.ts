@@ -3,6 +3,7 @@ import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AutoPrewalkDecision } from "../auto-prewalk/classifier";
+import { isSameServingRoute } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { resolveApprovedPlan } from "../plan-mode/approved-plan";
@@ -78,15 +79,37 @@ export interface PrewalkCoordinatorHost {
 	settings: Settings;
 	/** The session's requested model (not the temporary serving route), saved and restored across a hand-off. */
 	model(): Model | undefined;
+	/**
+	 * The route serving now (the agent's model), which {@link model} hides: a fallback the router chose, or a route
+	 * change the requested model still waits for, makes the two differ. Undefined when nothing serves yet.
+	 */
+	servingModel(): Model | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
+	/**
+	 * Whether the requested model's API is its chooser's own (a host's or a person's, not the catalog's), saved with
+	 * the model across a hand-off: the catalog may agree with it while the hand-off runs and move again afterwards.
+	 */
+	requestedApiChosen(): boolean;
 	resolveDefaultPrewalk(): Prewalk | undefined;
 	/** Resolves `prewalk.autoTarget`; warns and returns undefined when it cannot be used. */
 	resolveAutoPrewalkTarget(warn?: (message: string) => void): Prewalk | undefined;
 	/** Judges a new task for `prewalk.auto`; undefined when there is nothing to judge. */
 	classifyAutoPrewalk(request: string, signal: AbortSignal): Promise<AutoPrewalkDecision | undefined>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
-	setModelTemporary(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
+	/**
+	 * Selects `model` for this session only and returns the route that selection installs: the model as the host
+	 * prepared it (metadata a backend gives only once the model is up) and as the agent adopts it (a resolver may
+	 * put it on another API), which is the route the session serves, not the row asked for. Undefined when the host
+	 * installs none. `apiChosen` writes the model's API provenance ({@link requestedApiChosen}) into the selection
+	 * itself rather than reading it from the catalog, so a restore carries the choice its chooser made even where
+	 * the catalog agrees with it now; undefined reads the catalog.
+	 */
+	setModelTemporary(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		apiChosen?: boolean,
+	): Promise<Model | undefined>;
 	setActiveToolsByName(names: string[]): Promise<void>;
 	restoreNonMCPToolPresentation(
 		nonMCPToolNames: string[],
@@ -126,7 +149,15 @@ export interface PrewalkCoordinatorOptions {
 interface PrewalkHandoff {
 	source: Model;
 	sourceThinkingLevel: ConfiguredThinkingLevel | undefined;
+	/** Whether `source`'s API was its chooser's own when the hand-off took it ({@link PrewalkCoordinatorHost.requestedApiChosen}). */
+	sourceApiChosen: boolean;
+	/** The route the hand-off asked for: the requested model it wrote. */
 	target: Model;
+	/**
+	 * The route the hand-off got: what served once it was taken, which a host's model resolver may put on another
+	 * API than the row {@link target} names. The session is still where the hand-off left it while this serves.
+	 */
+	effectiveTarget: Model;
 	targetThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/** Armed by `prewalk.auto`: the handoff belongs to one task, so the next task returns to `source`. */
 	auto: boolean;
@@ -134,7 +165,8 @@ interface PrewalkHandoff {
 
 /** The previous task's state; reading it does not retire any of it. */
 export interface AutoPrewalkStart {
-	restore?: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined };
+	/** The model to return to, with the API provenance it carried when the hand-off took it. */
+	restore?: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined; apiChosen: boolean };
 	retiresArm: boolean;
 	retiresPrevious: boolean;
 	selectionIsCurrent(): boolean;
@@ -171,14 +203,18 @@ export class PrewalkCoordinator {
 		this.#host = host;
 		const prewalk = options.prewalk;
 		const handoff = prewalk ? host.sessionManager.getSessionLocalModelChange() : undefined;
-		// A revived session still on the target its recorded handoff switched to has spent this prewalk;
-		// one that starts elsewhere (an explicit startup model, a fallback) keeps the arm.
+		// A revived session still on the serving route its recorded handoff switched to has spent this prewalk; one
+		// that starts elsewhere — an explicit startup model, a fallback, or the same selector on another API or
+		// upstream, which is another route — keeps the arm. The journal records a selector and no API, so it says
+		// which recorded change this is; the live model says whether the session is on the route that change took.
 		const target = prewalk ? `${prewalk.target.provider}/${prewalk.target.id}` : undefined;
 		const current = host.model();
 		const spent =
+			prewalk !== undefined &&
 			handoff?.role === PREWALK_MODEL_CHANGE_ROLE &&
 			handoff.model === target &&
-			`${current?.provider}/${current?.id}` === target;
+			current !== undefined &&
+			isSameServingRoute(current, prewalk.target);
 		this.#prewalk = spent ? undefined : prewalk;
 		this.#planYolo = options.planYolo;
 		this.#autoSuppressed = options.suppressAutoPrewalk === true;
@@ -195,12 +231,16 @@ export class PrewalkCoordinator {
 		return prewalk !== undefined && !this.#isNoop(prewalk);
 	}
 
+	/**
+	 * Whether `prewalk` would change nothing: the session sits on its target's serving route (another API or upstream
+	 * is a real hand-off, {@link isSameServingRoute}) at the same effective effort ({@link prewalkWouldBeNoop}).
+	 */
 	#isNoop(prewalk: Prewalk): boolean {
-		return prewalkWouldBeNoop(
-			this.#host.model(),
-			this.#host.configuredThinkingLevel(),
-			prewalk.target,
-			prewalk.thinkingLevel,
+		const current = this.#host.model();
+		return (
+			current !== undefined &&
+			isSameServingRoute(current, prewalk.target) &&
+			prewalkWouldBeNoop(current, this.#host.configuredThinkingLevel(), prewalk.target, prewalk.thinkingLevel)
 		);
 	}
 
@@ -243,19 +283,35 @@ export class PrewalkCoordinator {
 		this.#prewalk = prewalk;
 	}
 
-	/** Whether the session still sits on the model and effort `handoff` switched to. */
+	/**
+	 * Whether the session still sits on the route and effort `handoff` switched to. Route identity, not the selector
+	 * name ({@link isSameServingRoute}), and both routes: the requested one the next run will ask for, measured
+	 * against the row the hand-off asked for ({@link PrewalkHandoff.target}), and the one serving now
+	 * ({@link PrewalkCoordinatorHost.servingModel}), measured against the route the hand-off actually got
+	 * ({@link PrewalkHandoff.effectiveTarget}, which a resolver may have put on another API than that row). A
+	 * fallback or a route change the requested model still waits for leaves the session somewhere this hand-off
+	 * never chose, where it stands down rather than overriding it, as it already does for an explicit selection,
+	 * which releases the hand-off; a catalog re-description that keeps the route still counts, so the next task
+	 * returns to its planning model, and a resolver that intentionally serves the target elsewhere still counts.
+	 */
 	#onHandoffTarget(handoff: PrewalkHandoff): boolean {
-		const current = this.#host.model();
+		const requested = this.#host.model();
+		const serving = this.#host.servingModel();
 		return (
-			current?.provider === handoff.target.provider &&
-			current?.id === handoff.target.id &&
+			requested !== undefined &&
+			isSameServingRoute(requested, handoff.target) &&
+			(serving === undefined || isSameServingRoute(serving, handoff.effectiveTarget)) &&
 			this.#host.configuredThinkingLevel() === handoff.targetThinkingLevel
 		);
 	}
 
 	async #restoreSource(handoff: PrewalkHandoff): Promise<void> {
 		try {
-			await this.#host.setModelTemporary(handoff.source, handoff.sourceThinkingLevel);
+			// The catalog may have agreed with a chosen API while the hand-off ran: the choice is the source's, not
+			// the row's that happened to match, so the selection itself carries it. Putting it back after the write
+			// would leave the requested model without its provenance for the span of that write, which a discovery
+			// landing started by the write's own `model_changed` already reads.
+			await this.#host.setModelTemporary(handoff.source, handoff.sourceThinkingLevel, handoff.sourceApiChosen);
 			// Temporary selection treats undefined as "keep/default"; restoration must preserve
 			// the original selector, including auto or an explicitly inherited effort.
 			this.#host.restoreThinkingLevel(handoff.sourceThinkingLevel);
@@ -319,7 +375,11 @@ export class PrewalkCoordinator {
 		return {
 			restore:
 				retireHandoff && this.#onHandoffTarget(handoff)
-					? { model: handoff.source, thinkingLevel: handoff.sourceThinkingLevel }
+					? {
+							model: handoff.source,
+							thinkingLevel: handoff.sourceThinkingLevel,
+							apiChosen: handoff.sourceApiChosen,
+						}
 					: undefined,
 			retiresArm,
 			retiresPrevious: retiresArm || retireHandoff,
@@ -484,14 +544,21 @@ export class PrewalkCoordinator {
 		}
 		const source = this.#host.model();
 		const sourceThinkingLevel = this.#host.configuredThinkingLevel();
+		const sourceApiChosen = this.#host.requestedApiChosen();
 		const auto = this.#autoArm === prewalk;
-		await this.#host.setModelTemporary(target, prewalk.thinkingLevel);
+		const installed = await this.#host.setModelTemporary(target, prewalk.thinkingLevel);
 		this.#clearPrewalkState();
 		if (source) {
 			this.#handoff = {
 				source,
 				sourceThinkingLevel,
+				sourceApiChosen,
 				target,
+				// The route the hand-off got, as that write answered for it: the preparation may re-read the target's
+				// metadata and the host's resolver may answer with another API for what that preparation produced.
+				// A run in flight installs nothing yet, so while one is going this is the write's answer for the
+				// target rather than an installed route, and the row the hand-off asked for is not it either.
+				effectiveTarget: installed ?? target,
 				targetThinkingLevel: this.#host.configuredThinkingLevel(),
 				auto,
 			};
@@ -534,10 +601,9 @@ export class PrewalkCoordinator {
 				`Prewalk: already armed for ${active.target.provider}/${active.target.id}, waiting for the first edit/write.`,
 				"prewalk",
 			);
-			const matches =
-				active.target.provider === target.provider &&
-				active.target.id === target.id &&
-				active.thinkingLevel === thinkingLevel;
+			// The armed target is the model the handoff serves: a target resolved later on another API (the catalog
+			// re-described the selector) is another route, not a match.
+			const matches = isSameServingRoute(active.target, target) && active.thinkingLevel === thinkingLevel;
 			if (matches) this.#autoArm = undefined;
 			return matches;
 		}
@@ -593,17 +659,23 @@ export class PrewalkCoordinator {
 		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
 	): Promise<PrewalkRestartResult> {
 		const active = this.#prewalk;
-		if (
-			active &&
-			(active.target.provider !== target.provider ||
-				active.target.id !== target.id ||
-				active.thinkingLevel !== targetThinkingLevel)
-		) {
+		if (active && (!isSameServingRoute(active.target, target) || active.thinkingLevel !== targetThinkingLevel)) {
 			this.arm(target, targetThinkingLevel);
 			return "rejected";
 		}
 
-		await this.#host.setModelTemporary(source, sourceThinkingLevel);
+		// The planning model goes back with the API provenance its chooser gave it, as the hand-off return does
+		// ({@link #restoreSource}): without it the restore reads the catalog row, which drops a host's or a person's
+		// own API choice for that selector. The live hand-off holds that provenance when it is this source's;
+		// otherwise the session's own is it, while the session still asks for this route.
+		const requested = this.#host.model();
+		const apiChosen =
+			this.#handoff && isSameServingRoute(this.#handoff.source, source)
+				? this.#handoff.sourceApiChosen
+				: requested !== undefined && isSameServingRoute(requested, source)
+					? this.#host.requestedApiChosen()
+					: undefined;
+		await this.#host.setModelTemporary(source, sourceThinkingLevel, apiChosen);
 		if (!active) return this.arm(target, targetThinkingLevel) ? "armed" : "reset";
 		if (this.#isNoop(active)) {
 			this.#scrubPlanNudge();

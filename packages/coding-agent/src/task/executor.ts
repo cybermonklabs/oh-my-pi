@@ -52,6 +52,7 @@ import {
 	enabledProviderModels,
 	formatModelStringWithRouting,
 	formatUnauthenticatedNamedModelsError,
+	isSameServingRoute,
 	type RequestedModelRoute,
 	type RequestedModelRouting,
 	resolveAgentAdvisorRolePattern,
@@ -5215,9 +5216,13 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 						pattern: prewalkPattern,
 						warning: resolvedPrewalk.warning,
 					});
-				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)) {
-					// Same model AND same effective thinking level: switching would only
-					// inject the plan/checklist nudges for no gain — skip. An effort-only
+				} else if (
+					model !== undefined &&
+					isSameServingRoute(model, target) &&
+					prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)
+				) {
+					// Same serving route (another API or upstream is a real hand-off) AND same effective thinking
+					// level: switching would only inject the plan/checklist nudges for no gain — skip. An effort-only
 					// delta on the same model still arms (it is a real cheapening hand-off).
 					logger.debug("Subagent prewalk target matches starting model and thinking level; skipping prewalk", {
 						agent: agent.name,

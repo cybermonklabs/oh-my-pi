@@ -277,9 +277,15 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 	 * Waits for main's answer, the cooldown that stands there, so the mirror keeps a later deadline main holds before
 	 * main's change reaches it. A link that closed or timed out answers nothing: the mirror keeps its own record.
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown | undefined {
+	suppressSelector(
+		selector: string,
+		untilMs: number,
+		cause?: string,
+		walkOnly?: true,
+		routeKey?: string,
+	): SelectorCooldown | undefined {
 		try {
-			return this.#remote.callSync("suppressSelector", selector, untilMs, cause, walkOnly);
+			return this.#remote.callSync("suppressSelector", selector, untilMs, cause, walkOnly, routeKey);
 		} catch (error) {
 			if (!(error instanceof RpcClosedError || error instanceof RpcTimeoutError)) throw error;
 			logger.warn("model registry mirror: cooldown not recorded on the main thread", {

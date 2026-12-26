@@ -37,6 +37,12 @@ export interface ModelCooldownEntryData {
 	cause?: string;
 	/** Only walks read the route's cooldown (`RouteFailure.walkOnly`); absent for one that holds every request. */
 	walkOnly?: true;
+	/**
+	 * The serving route the cooldown holds, the API included (`servingRouteKey`), when it holds that one row of
+	 * the name alone (`SelectorCooldown.routeKey`): a transient failure of an endpoint. Absent for a record that
+	 * holds every row of the name, and in entries written before this field, which a resume reads as that.
+	 */
+	routeKey?: string;
 }
 
 /**
