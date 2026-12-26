@@ -6395,7 +6395,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		try {
 			const end = this.#client.end;
 			if (!end) {
-				return new Error("SqlSessionStorage: the SQLite client has no end(), so its connection stays open");
+				return new StoreError("SqlSessionStorage: the SQLite client has no end(), so its connection stays open");
 			}
 			await end.call(this.#client);
 			return undefined;
