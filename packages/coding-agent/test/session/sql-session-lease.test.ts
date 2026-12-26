@@ -101,6 +101,15 @@ function sessionFile(db: LeaseDb, id = ID): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${id}.jsonl`);
 }
 
+function foreignFence(db: LeaseDb): RegExp {
+	const postgres = db.adapter === "postgres";
+	const table = postgres ? `"public"\\.${db.leaseTable}` : db.leaseTable;
+	const [sid, store] = postgres ? ["\\$1", "\\$2"] : ["\\?", "\\?"];
+	return new RegExp(
+		`^SELECT holder FROM ${table} WHERE session_id = ${sid} AND NOT substr\\(holder, 1, 16\\) = ${store} AND NOT `,
+	);
+}
+
 function processConfig(db: LeaseDb, lease = STILL): LeaseProcessConfig {
 	return { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease };
 }
@@ -1181,11 +1190,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("makes a claim wait for a write in flight from a store that holds no claim on the session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;
-			const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
 			const writer = await db.open({
 				lease: STILL,
 				wrap: client => {
-					gate = gatedClient(client, foreignFence);
+					gate = gatedClient(client, foreignFence(db));
 					return gate.client;
 				},
 			});
@@ -1217,11 +1225,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			// Another session and lease table on the same database, as a second deployment would have.
 			await using elsewhere = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;
-			const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
 			const writer = await db.open({
 				lease: STILL,
 				wrap: client => {
-					gate = gatedClient(client, foreignFence);
+					gate = gatedClient(client, foreignFence(db));
 					return gate.client;
 				},
 			});
@@ -1259,13 +1266,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const leaseTable = spelling === "upper case" ? db.leaseTable.toUpperCase() : db.leaseTable;
 					let gate: GatedClient | undefined;
-					const foreignFence = new RegExp(
-						`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `,
-					);
 					const writer = await db.open({
 						lease: STILL,
 						wrap: client => {
-							gate = gatedClient(client, foreignFence);
+							gate = gatedClient(client, foreignFence(db));
 							return gate.client;
 						},
 					});
@@ -1327,11 +1331,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const holdMs = 10_000;
 			const waitMs = 3000;
 			let gate: GatedClient | undefined;
-			const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
 			const writer = await db.open({
 				lease: STILL,
 				wrap: client => {
-					gate = gatedClient(client, foreignFence);
+					gate = gatedClient(client, foreignFence(db));
 					return gate.client;
 				},
 			});
@@ -1831,11 +1834,10 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 				await dead.drain();
 				await db.ageLease(ID, STILL.expiryMs + 60_000);
 				let gate: GatedClient | undefined;
-				const foreignFence = new RegExp(`FROM ${db.leaseTable} WHERE session_id = \\? AND holder <> `);
 				const writer = await db.open({
 					lease: STILL,
 					wrap: client => {
-						gate = gatedClient(client, foreignFence);
+						gate = gatedClient(client, foreignFence(db));
 						return gate.client;
 					},
 				});

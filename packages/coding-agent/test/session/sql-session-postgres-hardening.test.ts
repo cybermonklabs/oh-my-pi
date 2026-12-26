@@ -189,7 +189,7 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.includes("RETURNING holder")) return values?.includes(OTHER_ID) ? [] : [{ holder: "fake" }];
 		if (sql.startsWith("SELECT host, pid,")) return [{ host: "elsewhere", pid: 1, stale: 0 }];
 		// No other holder's fresh lease of a session the store did not claim; its own row of one it did.
-		if (sql.startsWith("SELECT holder FROM") && sql.includes(" AND holder <> ")) return [];
+		if (sql.startsWith("SELECT holder FROM") && sql.includes(" AND NOT substr(holder, 1, 16) = ")) return [];
 		if (sql.startsWith("SELECT holder FROM")) return [{ holder: "fake" }];
 		if (sql.includes("SET heartbeat_at = ")) return [{ session_id: ID }];
 		if (sql.endsWith("RETURNING path")) return [{ path: "renamed" }];
@@ -307,6 +307,9 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		await storage.refresh();
 		// A store on tables that lack their columns and the lease index adds them.
 		await SqlSessionStorage.create({ client: recordingPostgres(sent, { empty: true }), claims: true });
+		const unclaimedWriter = storage.openWriter(file);
+		await unclaimedWriter.append('{"type":"append without a claim"}\n');
+		await unclaimedWriter.close();
 		const release = await storage.acquireSessionClaim?.(ID, file);
 		expect(release).toBeFunction();
 		await storage.writeText(file, transcript(ID, "full write"));
@@ -347,7 +350,7 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^SELECT 'trigger' AS kind/,
 			/RETURNING holder$/,
 			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/,
-			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder <> \$2 AND NOT \(heartbeat_at < .* OR heartbeat_at > /,
+			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND NOT substr\(holder, 1, 16\) = \$2 AND NOT \(heartbeat_at < .* OR heartbeat_at > /,
 			/SET heartbeat_at = /,
 			/^SELECT host, pid,/,
 			/^DELETE FROM \S+ WHERE session_id = /,
@@ -363,26 +366,27 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		];
 		expect(kinds.filter(kind => !sent.some(statement => kind.test(statement.sql))).map(String)).toEqual([]);
 		expect(unlockedStatements(sent, CLAIM_OPENINGS)).toEqual([]);
-		// The holder token is a bound parameter: every comparison with it names a placeholder, but in an append's
-		// first round trip, a simple query that binds no value, where it comes after the opening as a literal of its
-		// own form, 32 lower-case hex digits.
-		const holderLiteral = /\bholder\s*(?:=|<>)\s*'/;
-		expect(
-			sent
-				.filter(statement => /\bholder\s*(?:=|<>)\s*(?![\s$']|excluded\.holder\b)/.test(statement.sql))
-				.map(s => s.sql),
-		).toEqual([]);
-		expect(
-			sent
-				.filter(statement => holderLiteral.test(statement.sql))
-				.filter(
-					statement =>
-						!opensAppend(statement.sql) || /\bholder\s*(?:=|<>)\s*'(?![0-9a-f]{32}')/.test(statement.sql),
-				)
-				.map(s => s.sql),
-		).toEqual([]);
-		expect(sent.some(statement => statement.sql.includes(" AND holder = $"))).toBe(true);
-		expect(sent.some(statement => opensAppend(statement.sql) && holderLiteral.test(statement.sql))).toBe(true);
+		// Only the simple-query append opening can embed a token literal. Its fence uses either the acquisition's
+		// 32-digit holder or the store's 16-digit prefix.
+		for (const [comparison, literal, parameter] of [
+			[/\bholder\s*(?:=|<>)\s*([^\s,;]+)/g, /^'[0-9a-f]{32}'$/, /^(?:\$\d+|excluded\.holder)$/],
+			[/\bsubstr\((?:\S+\.)?holder,\s*1,\s*16\)\s*=\s*([^\s,;]+)/g, /^'[0-9a-f]{16}'$/, /^\$\d+$/],
+		] as const) {
+			const comparisons = sent.flatMap(statement =>
+				Array.from(statement.sql.matchAll(comparison), ([, value]) => ({ statement, value })),
+			);
+			expect(
+				comparisons
+					.filter(
+						({ statement, value }) =>
+							!parameter.test(value) &&
+							!(literal.test(value) && opensAppend(statement.sql) && statement.values === undefined),
+					)
+					.map(({ statement }) => statement.sql),
+			).toEqual([]);
+			expect(comparisons.some(({ value }) => /^\$\d+$/.test(value))).toBe(true);
+			expect(comparisons.some(({ value }) => literal.test(value))).toBe(true);
+		}
 	});
 
 	it("sends each data read in a read transaction of its own: the read opening, the read, then COMMIT", async () => {
