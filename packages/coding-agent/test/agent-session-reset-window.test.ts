@@ -408,6 +408,8 @@ describe("AgentSession run starts inside a session reset", () => {
 		// The continue claims while the client prompt is still in setup.
 		session.resumeAfterAskReanswer();
 		await continueStreaming.promise;
+		// M3 adds an approved plan to every model call until one records it, so approving after the continue's request
+		// leaves the held client prompt as the only one that can carry the plan.
 		if (setup.approveAfterContinue) approvePlan(session, sessionManager);
 		const parked = watchBusyRetry(agent);
 		setupHold.open();
@@ -2685,6 +2687,8 @@ describe("AgentSession run starts inside a session reset", () => {
 			{
 				afterParked: async () => {
 					await session.setActiveToolPresentation(["read", "bash", "grep"], []);
+					// The provider sees the notice before the transcript does: the agent appends it only when it
+					// handles the notice's message_end, so the step's start is no transcript barrier.
 					const rosterRecorded = Promise.withResolvers<void>();
 					const unsubscribe = session.agent.subscribe(event => {
 						if (
