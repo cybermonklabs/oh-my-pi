@@ -1258,6 +1258,27 @@ const PG_SESSION_LOCK_CLASS = 0x6f6d70;
 const HOLDER_RE = /^[0-9a-f]{32}$/;
 
 /**
+ * An error the store itself constructs, whose message this repository wrote: a log may hold it, where a text
+ * the driver, a pooler or a wrapped client wrote may not (see {@link storeErrorFields}). It usually carries no
+ * SQLSTATE and no driver code, so without its message and its {@link StoreErrorReason} a log of it names no
+ * cause at all.
+ *
+ * The marker is the TYPE, never the text: a convention a string can satisfy is not provenance, and a wrapped
+ * client that worded its failure with this store's own opening would otherwise have its connection string
+ * logged. Where the store calls one of its own helpers in another module, the call site wraps what it catches
+ * in this, because the call site is what knows whose error it is.
+ */
+class StoreError extends Error {
+	constructor(
+		message: string,
+		readonly reason?: StoreErrorReason,
+		options?: ErrorOptions,
+	) {
+		super(message, options);
+		this.name = "StoreError";
+	}
+}
+/**
  * Another transaction held the lock a statement waited for past its bound:
  * PostgreSQL `lock_not_available` (SQLSTATE 55P03), MySQL and MariaDB
  * `ER_LOCK_WAIT_TIMEOUT` (errno 1205, also MariaDB's `NOWAIT` refusal), and
@@ -1300,9 +1321,9 @@ async function retryLockRefusals<T>(boundMs: number, attempt: (deadline: number)
  * fence's bound: the write's transaction is thrown away and runs again from
  * its start (see {@link retryLockRefusals}). Never leaves the store.
  */
-class FenceLockRefused extends Error {
+class FenceLockRefused extends StoreError {
 	constructor(readonly refusal: unknown) {
-		super("SqlSessionStorage: a fence's lock read was refused within its bound", { cause: refusal });
+		super("SqlSessionStorage: a fence's lock read was refused within its bound", undefined, { cause: refusal });
 	}
 }
 
@@ -1643,6 +1664,19 @@ type PgOperation =
 	| "blob.reference"
 	| "blob.sweep"
 	| "blob.mark";
+/**
+ * The lease steps among {@link PgOperation}. Their logs name a failure by its codes and never by a message the
+ * store did not write; {@link PG_REPAIR_WARNING} fires inside `#postgres`, which every lease step routes
+ * through, so it keeps its message for every other operation and drops it for these. A release does reach it:
+ * a `42501` there answered with four of those warnings, each carrying the driver's text.
+ */
+const PG_LEASE_OPERATIONS: Partial<Record<PgOperation, true>> = {
+	claim: true,
+	heartbeat: true,
+	release: true,
+	claimHolder: true,
+	leaseSweep: true,
+};
 /** The SQLSTATE of a PostgreSQL server error (Bun's `errno`), or `undefined` for any other error. */
 function pgSqlstate(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
@@ -1654,6 +1688,93 @@ function pgErrorCode(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
 	const code = "code" in error ? error.code : undefined;
 	return typeof code === "string" ? code : undefined;
+}
+/**
+ * Why a failed store step failed, where its SQLSTATE and the driver's code do not say: a closed vocabulary the
+ * store writes, never text from a driver, a pooler or a server. PostgreSQL answers a statement the server gave
+ * up on and a statement somebody cancelled with one SQLSTATE (57014) and one Bun code
+ * (`ERR_POSTGRES_SERVER_ERROR`), and they call for different work: `statement-timeout` for the query's own
+ * latency or a lock it waited on, `cancel-request` for who sent the cancel. `transaction-timeout` and
+ * `recovery-conflict` come under SQLSTATEs of their own (see {@link pgCancelReason}). `cancelled` is a cancel
+ * the store could not place, which a server whose `lc_messages` is not English gives: the field then says the
+ * statement was cancelled and no more, which is what the store knows.
+ */
+type StoreErrorReason =
+	| "statement-timeout"
+	| "transaction-timeout"
+	| "cancel-request"
+	| "recovery-conflict"
+	| "cancelled"
+	| "read-only-default";
+/**
+ * PostgreSQL's own `canceling statement due to …` messages, matched WHOLE. PostgreSQL 17's transaction
+ * deadline is not among them: it reports 25P04 and words it `terminating connection due to transaction
+ * timeout`, so {@link pgCancelReason} answers it by its SQLSTATE and reads no message at all. A message a
+ * pooler or a wrapped client
+ * reworded falls through to `cancelled` instead of being read as one of these: naming the wrong cause sends an
+ * operator to the wrong place, which is worse than naming none. A translated message falls through the same
+ * way.
+ */
+const PG_CANCEL_MESSAGES: ReadonlyArray<readonly [RegExp, StoreErrorReason]> = [
+	[/^canceling statement due to statement timeout$/i, "statement-timeout"],
+	[/^canceling statement due to user request$/i, "cancel-request"],
+	[/^canceling statement due to conflict with recovery$/i, "recovery-conflict"],
+];
+/** {@link READ_ONLY_REFUSAL} as the error the store throws, named by its reason. */
+function readOnlyRefusal(): StoreError {
+	return new StoreError(READ_ONLY_REFUSAL, "read-only-default");
+}
+/**
+ * {@link StoreErrorReason} of a cancel PostgreSQL reports, or `undefined` for any other failure. It answers
+ * three SQLSTATEs, because PostgreSQL reports its cancels under three: `57014` for a statement timeout and for
+ * `pg_cancel_backend`, `25P04` for PostgreSQL 17's `transaction_timeout`, and `40001` for a standby that
+ * cancelled a statement conflicting with its replay — which it shares with an ordinary serialization failure,
+ * so only the server's own message tells the two apart, and a `40001` whose message is anything else keeps no
+ * reason, since its SQLSTATE already says what it is.
+ */
+function pgCancelReason(error: Error, sqlstate: string | undefined): StoreErrorReason | undefined {
+	if (sqlstate === "25P04") return "transaction-timeout";
+	if (sqlstate !== "57014" && sqlstate !== "40001") return undefined;
+	const message = error.message.trim();
+	for (const [pattern, reason] of PG_CANCEL_MESSAGES) if (pattern.test(message)) return reason;
+	return sqlstate === "57014" ? "cancelled" : undefined;
+}
+/**
+ * What a log of a failed store step tells of `error`: its SQLSTATE (PostgreSQL's `errno`, MySQL's `sqlState`),
+ * Bun's error code and its {@link StoreErrorReason}, from `error` or the first error of its `cause` chain that
+ * has any of them, and the message of a {@link StoreError}. Never another message: a pooler's or a wrapped
+ * client's text can quote the connection string it tried, and the logger writes what it is given.
+ */
+function storeErrorFields(error: unknown): {
+	sqlstate: string | null;
+	code: string | null;
+	reason: StoreErrorReason | null;
+	message?: string;
+} {
+	let at: unknown = error;
+	// The outermost error this repository wrote, if any: it gives the message and, where it has one, the
+	// reason. The walk does NOT stop at it — a store wrapper such as FenceLockRefused carries the driver's
+	// error as its cause, and hiding that cause's SQLSTATE would lose the 55P03 recovery reads.
+	let ours: StoreError | undefined;
+	/** The first codes in the chain, which may be above or below the store's own error. */
+	let codes: { sqlstate: string | null; code: string | null; reason: StoreErrorReason | null } | undefined;
+	for (let depth = 0; depth <= 4 && at instanceof Error; depth++) {
+		const sqlState = "sqlState" in at && typeof at.sqlState === "string" ? at.sqlState : undefined;
+		const sqlstate = pgSqlstate(at) ?? sqlState;
+		const code = pgErrorCode(at);
+		if (ours === undefined && at instanceof StoreError) ours = at;
+		if (codes === undefined && (sqlstate !== undefined || code !== undefined)) {
+			codes = { sqlstate: sqlstate ?? null, code: code ?? null, reason: pgCancelReason(at, sqlstate) ?? null };
+		}
+		// Both halves are wanted, and they sit at different depths: a coded wrapper can carry a store refusal
+		// as its cause, and a store refusal can carry a coded driver error as its. Stopping at the first of
+		// either loses the other, so the walk runs on until it has both or the chain ends.
+		if (codes !== undefined && ours !== undefined) break;
+		at = at.cause;
+	}
+	const fields = codes ?? { sqlstate: null, code: null, reason: null };
+	if (!ours) return fields;
+	return { ...fields, reason: ours.reason ?? fields.reason, message: ours.message };
 }
 /** Whether `error` is {@link PG_READ_ONLY_CHECK}'s refusal. */
 function isPgReadOnlyRefusal(error: unknown): boolean {
@@ -1871,7 +1992,7 @@ function detectAdapter(client: SqlSessionStorageClient): SqlSessionStorageAdapte
 	if (reported === "postgres" || reported === "postgresql" || reported === "pg") return "postgres";
 	if (reported === "mysql" || reported === "mariadb") return "mysql";
 	if (reported === "sqlite" || reported === "sqlite3") return "sqlite";
-	throw new Error(
+	throw new StoreError(
 		`SqlSessionStorage: unable to infer adapter from client.options.adapter=${JSON.stringify(reported)}. ` +
 			`Pass an explicit \`adapter\` option ("postgres" | "mysql" | "sqlite").`,
 	);
@@ -1904,7 +2025,7 @@ function run(
 		query.sql,
 		query.params.map(name => {
 			const value = values[name];
-			if (value === undefined) throw new Error(`SqlSessionStorage: no value bound for @${name}`);
+			if (value === undefined) throw new StoreError(`SqlSessionStorage: no value bound for @${name}`);
 			return value;
 		}),
 	);
@@ -3624,7 +3745,7 @@ class SqlBlobTier implements SessionBlobTier {
 		await landing;
 		for (const hash of wanted) {
 			if (!this.#queued.has(hash)) continue;
-			throw this.#failed.get(hash) ?? new Error(`SqlSessionStorage: session image ${hash} is still queued`);
+			throw this.#failed.get(hash) ?? new StoreError(`SqlSessionStorage: session image ${hash} is still queued`);
 		}
 	}
 
@@ -3648,10 +3769,13 @@ class SqlBlobTier implements SessionBlobTier {
 
 	/** One land's pass over the queued blobs, in the order they were queued (see {@link SqlBlobTier}). */
 	async #landQueued(): Promise<void> {
-		const failure = (hash: string, reason: string, cause: Error) =>
-			new Error(
+		// The driver's own words go in the cause, never in this message: a consumer that prints only the
+		// message then holds nothing a driver or a pooler wrote.
+		const failure = (hash: string, cause: Error, why = "") =>
+			new StoreError(
 				`SqlSessionStorage: session image ${hash} did not reach ${this.#backend.table}_blobs, ` +
-					`so no transcript naming it is written yet: ${reason}`,
+					`so no transcript naming it is written yet${why}`,
+				undefined,
 				{ cause },
 			);
 		const queued = [...this.#queued];
@@ -3660,10 +3784,14 @@ class SqlBlobTier implements SessionBlobTier {
 		for (const [hash, blob] of queued) {
 			if (this.#queued.get(hash) !== blob) continue;
 			if (spent !== undefined) {
-				const reason =
-					`it was not tried after session image ${spent.hash} ` +
-					`met only PostgreSQL connections no transaction can repair: ${spent.error.message}`;
-				this.#failed.set(hash, failure(hash, reason, spent.error));
+				this.#failed.set(
+					hash,
+					failure(
+						hash,
+						spent.error,
+						`: it was not tried after session image ${spent.hash} met only PostgreSQL connections no transaction can repair`,
+					),
+				);
 				continue;
 			}
 			try {
@@ -3671,7 +3799,7 @@ class SqlBlobTier implements SessionBlobTier {
 				this.#failed.delete(hash);
 			} catch (err) {
 				const error = toError(err);
-				this.#failed.set(hash, failure(hash, error.message, error));
+				this.#failed.set(hash, failure(hash, error));
 				if (this.#backend.repairsSpent(err)) spent = { hash, error };
 			}
 		}
@@ -3842,7 +3970,7 @@ class StreamedBlobHashes {
 }
 
 /** A write names blobs of this store's that a delete took after they landed; they are landed again, and the write runs once more. */
-class BlobsGoneError extends Error {
+class BlobsGoneError extends StoreError {
 	constructor(readonly hashes: readonly string[]) {
 		super(`SqlSessionStorage: ${hashes.length} session image(s) this write names were deleted meanwhile`);
 		this.name = "BlobsGoneError";
@@ -4056,21 +4184,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#adapter = options.adapter ?? detectAdapter(options.client);
 		const table = options.table ?? DEFAULT_TABLE;
 		if (!IDENT_RE.test(table)) {
-			throw new Error(
+			throw new StoreError(
 				`SqlSessionStorage: table name must match ${IDENT_RE.source}, at most 57 characters so ` +
 					`${JSON.stringify(`${table}_parts`)} and ${JSON.stringify(`${table}_blobs`)} stay valid identifiers (got ${JSON.stringify(table)})`,
 			);
 		}
 		const leaseTable = options.leaseTable ?? DEFAULT_LEASE_TABLE;
 		if (!LEASE_IDENT_RE.test(leaseTable)) {
-			throw new Error(
+			throw new StoreError(
 				`SqlSessionStorage: leaseTable must match ${LEASE_IDENT_RE.source}, at most 56 characters so ` +
 					`${JSON.stringify(`${leaseTable}_holder`)} stays a valid identifier (got ${JSON.stringify(leaseTable)})`,
 			);
 		}
 		const lease = options.lease ?? { expiryMs: SESSION_LEASE_EXPIRY_MS, heartbeatMs: SESSION_LEASE_HEARTBEAT_MS };
 		if (!(lease.heartbeatMs > 0 && lease.expiryMs > lease.heartbeatMs)) {
-			throw new Error(
+			throw new StoreError(
 				`SqlSessionStorage: lease.expiryMs must exceed lease.heartbeatMs, which must be positive (got ${JSON.stringify(lease)})`,
 			);
 		}
@@ -4133,7 +4261,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#mysqlVersion = version;
 				this.#mysqlLocks = mysqlLockForm(version);
 				if (!this.#mysqlLocks) {
-					throw new Error(
+					throw new StoreError(
 						`SqlSessionStorage: claiming sessions needs MySQL 8.0 or later, or MariaDB 10.3 or later; this server is ${version || "of an unknown version"}, which bounds no lock wait without session state. Upgrade the server, or open the store without claims.`,
 					);
 				}
@@ -4162,7 +4290,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						undefined)
 					: undefined;
 			if (look?.in_recovery) {
-				throw new Error(
+				throw new StoreError(
 					`SqlSessionStorage: the PostgreSQL server is in recovery (a hot standby or a read replica), which accepts no write, so a store that ${this.#gate === "row" ? "claims sessions" : "makes its tables"} cannot start on it. Point the DSN at the primary.`,
 				);
 			}
@@ -4263,7 +4391,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// The first write under the claim runs the statement again and reports its failure.
 				logger.debug("SqlSessionStorage could not claim a session", {
 					sessionId: started.sessionId,
-					error: toError(err).message,
+					...storeErrorFields(err),
 				});
 			});
 		}
@@ -4322,7 +4450,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				if (await this.#ensureClaimed(claim)) return claim;
 			} catch (err) {
-				logger.debug("SqlSessionStorage could not claim a session", { sessionId, error: toError(err).message });
+				logger.debug("SqlSessionStorage could not claim a session", { sessionId, ...storeErrorFields(err) });
 				return claim;
 			}
 			// Refused: drop this registration; a later claim starts a statement of its own.
@@ -4337,7 +4465,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not read a session lease", {
 					sessionId,
-					error: toError(err).message,
+					...storeErrorFields(err),
 				});
 				return null;
 			}
@@ -4433,7 +4561,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// The row expires on its own once its heartbeat stops.
 				logger.warn("SqlSessionStorage could not release a session lease", {
 					sessionId,
-					error: toError(err).message,
+					...storeErrorFields(err),
 				});
 			});
 		this.#releases.set(sessionId, released);
@@ -4561,7 +4689,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const [row] = await this.#probeLease(sessionId);
 			return row ? { host: row.host, pid: rowNumber(row.pid) } : undefined;
 		} catch (err) {
-			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, error: toError(err).message });
+			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, ...storeErrorFields(err) });
 			return undefined;
 		}
 	}
@@ -4575,8 +4703,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				lease = tryAcquireSessionLease(key);
 			} catch (err) {
-				// As a file claim that cannot be probed: counts as held, guards nothing.
-				logger.debug("SqlSessionStorage could not take a session lock", { sessionId, error: toError(err).message });
+				// As a file claim that cannot be probed: counts as held, guards nothing — and this log is the
+				// only sign of that, so the refusal's own words must survive it. `tryAcquireSessionLease` and
+				// `sessionLeasePath` are this repository's, and they refuse an ownership directory in text they
+				// wrote and no driver did, so this call site is what knows the error is the store's own.
+				logger.debug("SqlSessionStorage could not take a session lock", {
+					sessionId,
+					...storeErrorFields(new StoreError(toError(err).message)),
+				});
 				lease = { release: () => {} };
 			}
 			if (!lease) return null;
@@ -4632,11 +4766,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (opening) await opening;
 		await claim.after;
 		for (const file of claim.paths.keys()) {
-			const [head] = await this.readSlices(file, SESSION_HEADER_PREFIX_BYTES, 0).catch((err: unknown) => {
-				// On PostgreSQL only a path with no session row yet has no header; any other failed read fails the claim.
-				if (this.#adapter === "postgres" && !isEnoent(err)) throw err;
-				return [""];
-			});
+			const [head] = await this.readSlices(file, SESSION_HEADER_PREFIX_BYTES, 0, false, "claim").catch(
+				(err: unknown) => {
+					// On PostgreSQL only a path with no session row yet has no header; any other failed read
+					// fails the claim.
+					if (this.#adapter === "postgres" && !isEnoent(err)) throw err;
+					return [""];
+				},
+			);
 			const id = sessionHeaderIdInPrefix(head ?? "");
 			if (id !== undefined && id !== (claim.headers.get(file) ?? claim.sessionId)) {
 				claim.foreign = true;
@@ -4794,15 +4931,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							if (deleted?.length)
 								logger.debug("SqlSessionStorage deleted expired leases", { count: deleted.length });
 						},
-						err =>
-							logger.debug("SqlSessionStorage could not sweep expired leases", { error: toError(err).message }),
+						err => logger.debug("SqlSessionStorage could not sweep expired leases", storeErrorFields(err)),
 					)
 					.finally(() => {
 						this.#leaseSweeping = false;
 					});
 			}
 		} catch (err) {
-			logger.debug("SqlSessionStorage lease heartbeat failed", { error: toError(err).message });
+			logger.debug("SqlSessionStorage lease heartbeat failed", storeErrorFields(err));
 		} finally {
 			this.#beating = false;
 		}
@@ -4918,17 +5054,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		values: StatementValues,
 	): Promise<SqlSessionStorageResult> {
 		const lease = this.#q.lease;
-		if (!lease) throw new Error("SqlSessionStorage: a locking read of a lease without a lease table");
+		if (!lease) throw new StoreError("SqlSessionStorage: a locking read of a lease without a lease table");
 		if (this.#adapter === "mysql") return run(executor, this.#mysqlForms(lease)[which], values);
 		if (which === "lock")
-			throw new Error("SqlSessionStorage: PostgreSQL claims in one statement, with no lease lock");
+			throw new StoreError("SqlSessionStorage: PostgreSQL claims in one statement, with no lease lock");
 		return run(executor, lease[which], values);
 	}
 
 	/** This MySQL-family server's lease locks; start-up refused a claiming store on a server that has none. */
 	#mysqlForms(lease: LeaseQueries): NonNullable<LeaseQueries["nowait"]>[MysqlLockForm] {
 		if (!this.#mysqlLocks || !lease.nowait) {
-			throw new Error("SqlSessionStorage: a MySQL lease lock before start-up found how the server bounds one");
+			throw new StoreError("SqlSessionStorage: a MySQL lease lock before start-up found how the server bounds one");
 		}
 		return lease.nowait[this.#mysqlLocks];
 	}
@@ -5203,11 +5339,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					(await this.#hasTable(idTable)) &&
 					(await this.#readOne("open", indexes, { table: idTable })).length > 0;
 				if (!kept)
-					logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
+					logger.debug("SqlSessionStorage keeps no id table", { table: idTable, why: toError(err).message });
 				return { indexMade: false, ids: kept };
 			}
 		}
-		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
+		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw readOnlyRefusal();
 		const idStatements = await this.#pgIdStatements(look);
 		// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
 		if (look?.session && look.parts && look.lease && look.blobs && look.refs && !idStatements?.length) {
@@ -5253,7 +5389,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch (err) {
 				if (!isPrivilegeRefusal(err)) throw err;
 				await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_ids");
-				logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
+				logger.debug("SqlSessionStorage keeps no id table", { table: idTable, why: toError(err).message });
 				idsMade = false;
 			}
 		});
@@ -5294,7 +5430,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		} else {
 			reason = "the table has no index led by session_id, which only its owner may make";
 		}
-		logger.debug("SqlSessionStorage keeps no id table", { table: name, reason });
+		logger.debug("SqlSessionStorage keeps no id table", { table: name, why: reason });
 		return undefined;
 	}
 
@@ -5348,8 +5484,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await check();
 			} catch (err) {
 				if (isLockTimeoutError(err)) continue;
-				throw new Error(
-					`SqlSessionStorage: the server reports version ${this.#mysqlVersion}, so claims would lock lease rows with ${syntax}, which it refuses (${toError(err).message}). Is it the server family its version names? Open the store without claims, or point the DSN at MySQL 8.0 or later or MariaDB 10.3 or later.`,
+				// The server's own words go in the cause, never in this message: moving driver text out of a
+				// message must not delete it, or a person loses the one thing that says why.
+				throw new StoreError(
+					`SqlSessionStorage: the server reports version ${this.#mysqlVersion}, so claims would lock lease rows with ${syntax}, which it refuses. Is it the server family its version names? Open the store without claims, or point the DSN at MySQL 8.0 or later or MariaDB 10.3 or later.`,
+					undefined,
+					{ cause: toError(err) },
 				);
 			}
 		}
@@ -5497,7 +5637,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let idleOnce = false;
 		for (let attempt = 1; ;) {
 			const reserving = this.#client.reserve?.();
-			if (!reserving) throw new Error(PG_NO_RESERVE);
+			if (!reserving) throw new StoreError(PG_NO_RESERVE);
 			const reserved = await reserving;
 			// What a failure leaves of this attempt's transaction.
 			let state: PgTransactionState = "unopened";
@@ -5517,7 +5657,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					} catch (err) {
 						state = await pgFirstRoundTripEnd(reserved, err);
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
-							throw new Error(READ_ONLY_REFUSAL);
+							throw readOnlyRefusal();
 						}
 						if (typeof err === "object" && err !== null) this.#firstRoundTripErrors.add(err);
 						throw err;
@@ -5527,7 +5667,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const results = first as unknown as SqlSessionStorageResult[];
 					answers = results.slice(results.length - after.length);
 				}
-				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
+				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw readOnlyRefusal();
 				if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
 				result = await work(reserved, answers);
 				committed = await reserved.unsafe("COMMIT");
@@ -5560,12 +5700,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
 					await reserved.close();
-					logger.warn(PG_REPAIR_WARNING, {
-						operation,
-						sqlstate: sqlstate ?? pgErrorCode(err),
-						message: toError(err).message,
-						attempt,
-					});
+					// One message, one shape per operation kind. A lease step is logged by its codes alone, and
+					// every lease step routes through here; every other operation keeps the `sqlstate` and
+					// `message` pair that two files assert it by.
+					logger.warn(
+						PG_REPAIR_WARNING,
+						// A fenced write's opening carries the lease fence, so this warning is a lease step's
+						// whatever the write is named by — but only where this store uses lease rows at all.
+						// A store opened without claims has no fence in its `after`, and keeps its message.
+						PG_LEASE_OPERATIONS[operation] === true || (after !== undefined && this.#gate === "row")
+							? { operation, ...storeErrorFields(err), attempt }
+							: {
+									operation,
+									sqlstate: sqlstate ?? pgErrorCode(err),
+									message: toError(err).message,
+									attempt,
+								},
+					);
 					if (attempt <= PG_REPAIR_RETRIES) {
 						attempt++;
 						continue;
@@ -5592,7 +5743,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			await reserved.release();
 			if (committed.command === "ROLLBACK") {
-				throw new Error(
+				throw new StoreError(
 					`SqlSessionStorage: PostgreSQL rolled back the ${operation} transaction; its COMMIT answered ROLLBACK`,
 				);
 			}
@@ -5726,7 +5877,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			missing.push(`table ${this.#leaseTable}`);
 		}
 		if (missing.length === 0) return;
-		throw new Error(
+		throw new StoreError(
 			`SqlSessionStorage: createTable is false, but the database has no ${missing.join(" and no ")}. ` +
 				`Apply the schema in ${SCHEMA_DOCS}, or let create() apply it.`,
 		);
@@ -5933,7 +6084,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			);
 		}
 		if (problems.length === 0) return;
-		throw new Error(
+		throw new StoreError(
 			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on tables as ${SCHEMA_DOCS} gives them, ` +
 				"with nothing else on them that could run code on its writes, and blob, reference and id tables " +
 				"this login can write.",
@@ -5985,17 +6136,25 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			if (found.length > 0) problems.push(`table ${idTable} has ${found.join(", ")}`);
 		}
+		// Why each probe failed, kept for the refusal's cause: an outage and a missing right read alike in
+		// the sentence below, and only the server's own words tell them apart.
+		const refusals: Error[] = [];
 		for (const { table, privilege, probe } of probes) {
 			try {
 				await this.#fencedTransaction("open", [], transaction => run(transaction, probe, {}).then(() => undefined));
 			} catch (err) {
-				problems.push(`the store's login cannot ${privilege} on table ${table} (${toError(err).message})`);
+				refusals.push(toError(err));
+				problems.push(`the store's login cannot ${privilege} on table ${table}`);
 			}
 		}
 		if (problems.length === 0) return;
-		throw new Error(
+		throw new StoreError(
 			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
 				`${SCHEMA_DOCS} gives them, which this login can write.`,
+			undefined,
+			// The first probe's own error: an outage and a missing right read alike above, and this is what
+			// tells them apart. `storeErrorFields` reads its codes through the chain.
+			refusals.length > 0 ? { cause: refusals[0] } : undefined,
 		);
 	}
 
@@ -6088,9 +6247,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		prefixBytes: number,
 		suffixBytes: number,
 		keepBom = false,
+		/**
+		 * Which step this read belongs to. A claim reads a transcript header before it runs its claim
+		 * statement, and that read is part of the claim: naming it so puts it inside the lease logging
+		 * boundary, where a failure is reported by its codes rather than by the driver's message.
+		 */
+		operation: PgOperation = "readSlices",
 	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
 		const rows = (await this.#exclusive(() =>
-			this.#readOne("readSlices", this.#q.readSlices, { path, prefix: prefixBytes, suffix: suffixBytes }),
+			this.#readOne(operation, this.#q.readSlices, { path, prefix: prefixBytes, suffix: suffixBytes }),
 		)) as SliceRow[];
 		let session: SliceRow | undefined;
 		const headParts: Array<{ offset: number; bytes: Uint8Array | null }> = [];
@@ -6615,7 +6780,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const counts = `${writes?.every ?? 0}:${writes?.slots[sqliteWriteSlot(path)] ?? 0}`;
 		if (this.#sqlitePrivate) return counts;
 		const [row] = (await this.#readOne("readChunks", "PRAGMA data_version")) as DataVersionRow[];
-		if (!row) throw new Error("SqlSessionStorage: SQLite answered PRAGMA data_version with no row");
+		if (!row) throw new StoreError("SqlSessionStorage: SQLite answered PRAGMA data_version with no row");
 		return `${counts}:${row.data_version}`;
 	}
 
@@ -6675,7 +6840,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	#unmeasured(path: string): Error {
-		return new Error(
+		return new StoreError(
 			`SqlSessionStorage: ${this.#table} row ${JSON.stringify(path)} has no byte_len; ` +
 				`run the byte_len backfill in ${SCHEMA_DOCS}.`,
 		);
@@ -6772,7 +6937,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			if (batch.length > 0) await insertBatch();
 			if (staged !== byteLength) {
-				throw new Error(`SqlSessionStorage: a full write of ${path} streamed ${staged} bytes, not ${byteLength}`);
+				throw new StoreError(
+					`SqlSessionStorage: a full write of ${path} streamed ${staged} bytes, not ${byteLength}`,
+				);
 			}
 			// As in writeFull, the blobs this content names land first (see SqlBlobTier), and a blob queued before
 			// them whose write's repairs are spent ends that land's pass.
@@ -6988,7 +7155,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<void> {
 		const { path, parts, len, expectedSize, named } = append;
 		const build = this.#q.pgAppend;
-		if (!build) throw new Error("SqlSessionStorage: a PostgreSQL append statement on another engine");
+		if (!build) throw new StoreError("SqlSessionStorage: a PostgreSQL append statement on another engine");
 		const values: Record<string, string | number | boolean | readonly string[] | null> = {
 			path,
 			mtime: append.mtimeMs,
@@ -7017,7 +7184,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values[`c${n}`] = part?.content ?? null;
 		}
 		const [row] = (await run(transaction, build(rung, this.#ids), values)) as PgAppendRow[];
-		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
+		if (!row) throw new StoreError(`SqlSessionStorage: the append statement of ${path} returned no row`);
 		if (row.byte_len === null) {
 			throw new SessionWriteConflictError(
 				path,
@@ -7323,7 +7490,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			rows => {
 				const packet = Number((rows as Array<{ max_packet?: unknown }>)[0]?.max_packet);
 				if (!Number.isFinite(packet) || packet <= 0) {
-					throw new Error("SqlSessionStorage: the server answered no max_allowed_packet");
+					throw new StoreError("SqlSessionStorage: the server answered no max_allowed_packet");
 				}
 				return Math.min(bound, packet - MYSQL_PACKET_HEADROOM);
 			},
@@ -7601,7 +7768,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								: grown
 									? this.#measured(path, grown.byte_len)
 									: null;
-						if (size === null) throw new Error(`SqlSessionStorage: an append batch found no row of ${path}`);
+						if (size === null) throw new StoreError(`SqlSessionStorage: an append batch found no row of ${path}`);
 						let offset = size - len;
 						const inWindow = this.#ids && len > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
 						let head = "";
