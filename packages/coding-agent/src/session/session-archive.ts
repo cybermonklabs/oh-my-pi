@@ -21,8 +21,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { getAgentDir, getSessionsDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir, isEexist, isEnoent } from "@oh-my-pi/pi-utils";
 import { withGcLock } from "./gc-lock";
+import type { SpendFileIdentity } from "./session-spend";
 import { carrySpendSidecar, heldJournalSpend, sessionStagingPath } from "./session-storage";
 
 /** Suffix `gc --archive` gives a transcript it has compressed. */
@@ -167,13 +168,9 @@ export async function inflateArchivedBytes(file: string): Promise<Uint8Array> {
 }
 
 /**
- * Inflate `source` onto `destination` through a temp file in the destination's
- * own directory, and return the bytes written. A truncated archive or a full
- * disk then leaves the destination untouched instead of a zero-length
- * transcript — which is exactly what a hand-written `gunzip -c … > …`
- * produces. The temp file shares the destination's directory so the publish
- * is a rename, which the archive and the sessions tree being on different
- * filesystems would otherwise rule out.
+ * Stage the inflated transcript beside `destination` and then publish it
+ * without replacing a live file. Staging in the live tree allows a hard link
+ * even when the archive lives on a separate filesystem.
  */
 export async function inflateArchivedTranscript(source: string, destination: string): Promise<number> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
@@ -182,21 +179,20 @@ export async function inflateArchivedTranscript(source: string, destination: str
 		const handle = await fs.open(tempPath, "w");
 		await pipeline(Bun.file(source).stream(), createGunzip(), handle.createWriteStream());
 		const { size } = await fs.stat(tempPath);
-		await fs.rename(tempPath, destination);
+		await fs.link(tempPath, destination);
 		return size;
 	} catch (error) {
-		await fs.rm(tempPath, { force: true });
 		throw archiveReadError(source, error);
+	} finally {
+		await fs.rm(tempPath, { force: true });
 	}
 }
 
 /**
  * Copy one entry out of the archive, resolving symlinks into real files.
  *
- * Each file lands on a temp beside its destination and is renamed into place,
- * so a killed restore never leaves a partial file at a real path — if it did,
- * the retry below would take that partial for a finished one, skip it, and
- * then drop the archive's complete copy.
+ * Stage each file beside its destination so a restore that stops mid-copy
+ * cannot leave incomplete bytes where a retry would see a finished file.
  *
  * An entry the live tree already holds is left alone: when a restore is
  * finishing an interrupted attempt the live side is the newer one. A live
@@ -234,15 +230,20 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 	const tempPath = sessionStagingPath(destination);
 	// Read the archived journal's summary before its bytes are copied: it may only be carried to those bytes.
 	const held = heldJournalSpend(source);
+	let written: SpendFileIdentity | undefined;
 	try {
 		await fs.copyFile(source, tempPath);
-		await fs.rename(tempPath, destination);
-		// The restored journal is a new file: it takes the archived one's spend summary while that still holds.
-		carrySpendSidecar(source, destination, held);
-	} catch (error) {
+		if (destination.endsWith(SESSION_SUFFIX)) written = await fs.stat(tempPath, { bigint: true });
+		try {
+			await fs.link(tempPath, destination);
+		} catch (error) {
+			if (!isEexist(error) || (await fs.lstat(destination)).isDirectory()) throw error;
+			return;
+		}
+	} finally {
 		await fs.rm(tempPath, { force: true });
-		throw error;
 	}
+	carrySpendSidecar(source, destination, held, written);
 }
 
 /** Bring an archived artifact tree home, then drop the archive's copy. */
@@ -308,19 +309,21 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 	}
 	const archiveArtifacts = archiveFile.slice(0, -ARCHIVED_SESSION_SUFFIX.length);
 	const liveArtifacts = sessionPath.slice(0, -SESSION_SUFFIX.length);
-	let bytes: number;
-	if (await pathExists(sessionPath)) {
-		// The transcript is already live. Either another process restored it
-		// while this one waited for the lock, or an earlier attempt moved the
-		// transcript and failed on its artifact tree. Finishing that attempt is
-		// the only way the tree comes home, so a retry resumes rather than
-		// refusing — for this session, carried on or not, never another.
+	let bytes: number | undefined;
+	if (!(await pathExists(sessionPath))) {
+		try {
+			bytes = await inflateArchivedTranscript(archiveFile, sessionPath);
+		} catch (error) {
+			if (!isEexist(error)) throw error;
+		}
+	}
+	if (bytes === undefined) {
+		// A live transcript can include later entries, but its archived prefix
+		// must match before this restore can attach the archived artifact tree.
 		if ((await pathExists(archiveFile)) && !(await archiveIsPrefixOfLive(archiveFile, sessionPath))) {
 			throw new Error(`Refusing to restore over a different session file: ${sessionPath}`);
 		}
 		bytes = (await fs.stat(sessionPath)).size;
-	} else {
-		bytes = await inflateArchivedTranscript(archiveFile, sessionPath);
 	}
 
 	const notRestored: string[] = [];
