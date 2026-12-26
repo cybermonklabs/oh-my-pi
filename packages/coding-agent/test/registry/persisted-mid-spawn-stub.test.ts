@@ -4,6 +4,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const T = "2026-08-13T17:14:48.125Z";
@@ -48,6 +49,50 @@ describe("registerPersistedSubagents mid-spawn stubs", () => {
 
 		if (parked) expect(registry.get("Worker")).toMatchObject({ status: "parked", sessionFile: childFile });
 		else expect(registry.get("Worker")).toBeUndefined();
+	});
+
+	it("publishes no transcript when continuation ends in the final free-journal await", async () => {
+		using tempDir = TempDir.createSync("@omp-persisted-scan-cancel-");
+		const childFile = await writeChild(tempDir.path(), [header("worker"), INIT]);
+		const rootFile = path.join(tempDir.path(), "main.jsonl");
+		const registry = new AgentRegistry();
+		const published: Array<string | null> = [];
+		registry.onChange(event => {
+			if (event.type === "registered") published.push(event.ref.sessionFile);
+		});
+		const storage = new FileSessionStorage();
+		const statSync = storage.statSync.bind(storage);
+		let metadataStarted = false;
+		storage.statSync = file => {
+			const stat = statSync(file);
+			if (file === childFile) metadataStarted = true;
+			return stat;
+		};
+		let cancellationQueued = false;
+		let cancelled = false;
+
+		await registerPersistedSubagents(registry, rootFile, {
+			storage,
+			hydrateHistory: false,
+			shouldContinue: () => {
+				// Metadata does not poll continuation; its caller next polls before awaiting the free-journal answer.
+				if (metadataStarted && !cancellationQueued) {
+					cancellationQueued = true;
+					queueMicrotask(() => {
+						cancelled = true;
+					});
+				}
+				return !cancelled;
+			},
+		});
+
+		expect(cancelled).toBe(true);
+		expect(published).toEqual([]);
+		expect(registry.get("Worker")).toBeUndefined();
+
+		await registerPersistedSubagents(registry, rootFile, { storage, hydrateHistory: false });
+		expect(published).toEqual([childFile]);
+		expect(registry.get("Worker")).toMatchObject({ status: "parked", sessionFile: childFile, activity: "t" });
 	});
 
 	it("does not replace a live generation claimed while metadata is being read", async () => {

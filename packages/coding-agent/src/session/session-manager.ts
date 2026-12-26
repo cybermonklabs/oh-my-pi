@@ -423,6 +423,13 @@ export class SessionMoveRefusedError extends Error {
 	}
 }
 
+export class SessionForkSourceChangedError extends Error {
+	constructor() {
+		super("Cannot fork session: the source changed during preparation.");
+		this.name = "SessionForkSourceChangedError";
+	}
+}
+
 /**
  * A refusing rename's `EEXIST` as the refusal it is: a destination key the
  * move would replace is taken, by a row another client of the shared store
@@ -8830,11 +8837,18 @@ export class SessionManager {
 	 * fails, the fork rejects with the failure and changes nothing.
 	 * With `copyArtifacts`, the old session's artifacts are copied into the new one's once its file is written; a
 	 * reader of them waits from before the write until the copy ends.
+	 * `expectedSource` binds a caller's hydrated tree to the source after every preparation await; a mismatch throws
+	 * {@link SessionForkSourceChangedError} before replacement. `beforeCommit` synchronously supplies `subagentTree`
+	 * at that boundary, so caller admission checks and the tree's spend cannot become stale across another await.
 	 * @returns the old and new session file paths, and that copy (`artifactsCopied`), or undefined when not persisting.
 	 */
 	async fork(
 		subagentTree?: SubagentTreeSpend,
-		options?: { copyArtifacts?: boolean },
+		options?: {
+			copyArtifacts?: boolean;
+			expectedSource?: { sessionFile: string | undefined; sessionId: string };
+			beforeCommit?: () => SubagentTreeSpend;
+		},
 	): Promise<{ oldSessionFile: string; newSessionFile: string; artifactsCopied?: Promise<void> } | undefined> {
 		if (!this.#persist || !this.#sessionFile) return undefined;
 		// The fork's file holds every entry: those before the newest compaction's cut are read first.
@@ -8845,13 +8859,18 @@ export class SessionManager {
 		const loadFailure = await this.#writeEntriesWaitingForLoad();
 		if (loadFailure) throw loadFailure;
 		await this.#drainAndCloseWriter();
-		this.#clearDiskError();
-		this.#reconcileSessionDirForFallback();
 		// Read once the drain is over: a write it ran can move the session to a sibling, which is the session
 		// this fork leaves and copies.
 		const oldSessionFile = this.#sessionFile;
-		if (!oldSessionFile) return undefined;
 		const parentSessionId = this.#sessionId;
+		const expected = options?.expectedSource;
+		if (expected && (expected.sessionFile !== oldSessionFile || expected.sessionId !== parentSessionId)) {
+			throw new SessionForkSourceChangedError();
+		}
+		if (oldSessionFile && options?.beforeCommit) subagentTree = options.beforeCommit();
+		this.#clearDiskError();
+		this.#reconcileSessionDirForFallback();
+		if (!oldSessionFile) return undefined;
 		this.#recordLeftSession(parentSessionId, oldSessionFile);
 
 		const timestamp = nowIso();
@@ -12708,6 +12727,8 @@ export class SessionManager {
 	 * While entries of the source wait for a key-indexed store to load its
 	 * file ({@link #scopeLoad}), it throws and changes nothing: the load's
 	 * failure when that load failed, else an error that asks for the flush.
+	 * `onTranscriptReplaced` closes a caller's rollback scope at the in-memory replacement, even if publishing fails
+	 * afterward. Persistence moves do not reach that boundary.
 	 */
 	createBranchedSession(
 		leafId: string,
@@ -12716,6 +12737,7 @@ export class SessionManager {
 			origin?: SessionBranchOrigin;
 			copyArtifacts?: boolean;
 			subagentTree?: SubagentTreeSpend;
+			onTranscriptReplaced?: () => void;
 		},
 	): string | undefined {
 		this.#assertHistoryLoaded("copy a branch to a new session");
@@ -12825,6 +12847,7 @@ export class SessionManager {
 
 		this.#header = header;
 		this.#entries = [...entriesToKeep, ...labels];
+		options?.onTranscriptReplaced?.();
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}

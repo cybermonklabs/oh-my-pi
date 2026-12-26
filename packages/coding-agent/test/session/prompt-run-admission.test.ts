@@ -17,7 +17,11 @@ import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import { persistRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	type AgentSession,
+	PromptDroppedError,
+	SessionBusyError,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
@@ -29,11 +33,16 @@ import {
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { cfgSessionMaxCost } from "@oh-my-pi/pi-coding-agent/session/settings";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	answer,
 	copiesIn,
@@ -333,6 +342,7 @@ describe("prompt and triggered custom message run admission", () => {
 			toolNames?: string[];
 			planYoloTarget?: [provider: string, id: string];
 			storage?: SessionStorage;
+			sessionManager?: SessionManager;
 		},
 	): Promise<{ requests: MessagesRequest[] }> {
 		const { requests, restore } = mockGatewayFetch(turn => options.reply?.(turn) ?? answer(turn));
@@ -344,9 +354,11 @@ describe("prompt and triggered custom message run admission", () => {
 		const model = modelRegistry.find(provider, modelId);
 		if (!model) throw new Error(`Expected gateway model ${provider}/${modelId}`);
 		const planYoloTarget = options.planYoloTarget && modelRegistry.find(...options.planYoloTarget);
-		const sessionManager = sessionFile
-			? await SessionManager.open(sessionFile, undefined, options.storage)
-			: SessionManager.create(dir.path(), dir.join("sessions"), options.storage);
+		const sessionManager =
+			options.sessionManager ??
+			(sessionFile
+				? await SessionManager.open(sessionFile, undefined, options.storage)
+				: SessionManager.create(dir.path(), dir.join("sessions"), options.storage));
 		const { session } = await createAgentSession({
 			...gatewaySessionOptions(dir),
 			sessionManager,
@@ -2529,6 +2541,469 @@ describe("prompt and triggered custom message run admission", () => {
 		for (const prompt of prompts) expect(sent).not.toContain(prompt);
 		return sent;
 	}
+
+	it.each(["entry hydration", "whole inner drain"] as const)(
+		"refuses an idle-only fork when a real prompt starts during %s and preserves queued input order",
+		async boundary => {
+			using dir = TempDir.createSync("@pi-fork-preparation-busy-");
+			await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+			const seeded = await seedTwoExchangeSession(dir);
+			const requestStarted = Promise.withResolvers<void>();
+			const releaseResponse = Promise.withResolvers<void>();
+			const { requests } = await runSession(
+				dir,
+				seeded.sessionFile,
+				async (session, requests) => {
+					const manager = session.sessionManager;
+					const sourceId = manager.getSessionId();
+					session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+					const enqueue = (text: string) =>
+						session.sendCustomMessage(nextTurnNote(text), { deliverAs: "nextTurn", triggerTurn: true });
+					expect(await enqueue(QUEUED_NOTE)).toBe(false);
+					const reached = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					let restoreBoundary: () => void;
+					if (boundary === "entry hydration") {
+						const hydrate = session.hydratePersistedSubagents.bind(session);
+						const spy = vi.spyOn(session, "hydratePersistedSubagents").mockImplementation(async () => {
+							await hydrate();
+							reached.resolve();
+							await release.promise;
+						});
+						restoreBoundary = () => spy.mockRestore();
+					} else {
+						const storage = manager.getStorage();
+						const openWriter = storage.openWriter.bind(storage);
+						let inner = false;
+						let held = false;
+						const writerSpy = vi.spyOn(storage, "openWriter").mockImplementation((file, options) => {
+							const writer = openWriter(file, options);
+							const close = writer.close.bind(writer);
+							vi.spyOn(writer, "close").mockImplementation(async () => {
+								if (inner && !held) {
+									held = true;
+									reached.resolve();
+									await release.promise;
+								}
+								await close();
+							});
+							return writer;
+						});
+						manager.appendCustomEntry("open-fork-source-writer", {});
+						manager.appendCustomEntry("append-through-fork-source-writer", {});
+						await manager.flush();
+						const fork = manager.fork.bind(manager);
+						const forkSpy = vi.spyOn(manager, "fork").mockImplementation(async (tree, options) => {
+							inner = true;
+							try {
+								return await fork(tree, options);
+							} finally {
+								inner = false;
+							}
+						});
+						restoreBoundary = () => {
+							forkSpy.mockRestore();
+							writerSpy.mockRestore();
+						};
+					}
+					cleanups.push(restoreBoundary);
+					const forking = (
+						boundary === "entry hydration"
+							? session.fork(seeded.secondQuestionId)
+							: session.fork(undefined, { requireIdle: true })
+					).then(
+						value => value,
+						(error: unknown) => error,
+					);
+					let prompting: Promise<boolean> | undefined;
+					try {
+						await Promise.race([
+							reached.promise,
+							forking.then(() => {
+								throw new Error("Fork settled before reaching the held preparation boundary");
+							}),
+						]);
+						prompting = session.prompt("Prompt admitted while fork preparation waits.");
+						await requestStarted.promise;
+						expect(session.isBusyForSnapshot).toBe(true);
+						expect(await session.sendCustomMessage(nextTurnNote(GAP_NOTE), { deliverAs: "nextTurn" })).toBe(
+							false,
+						);
+						release.resolve();
+						expect(await forking).toBeInstanceOf(SessionBusyError);
+						expect(session.sessionFile).toBe(seeded.sessionFile);
+						expect(manager.getSessionId()).toBe(sourceId);
+						expect(requests).toHaveLength(1);
+					} finally {
+						release.resolve();
+						releaseResponse.resolve();
+						restoreBoundary();
+						await forking;
+						await prompting;
+					}
+					await session.waitForIdle();
+					await session.prompt(NEXT_PROMPT);
+					await session.waitForIdle();
+					const notes = (await loadEntriesFromFile(session.sessionFile!)).flatMap(entry =>
+						entry.type === "custom_message" && entry.customType === "taken-next-turn"
+							? [contentText(entry.content)]
+							: [],
+					);
+					expect(notes).toEqual([QUEUED_NOTE, GAP_NOTE]);
+					expect(copiesIn(requests[0]?.messages, QUEUED_NOTE)).toBe(boundary === "entry hydration" ? 0 : 1);
+					expect(copiesIn(requests[1]?.messages, QUEUED_NOTE)).toBe(1);
+					expect(copiesIn(requests[1]?.messages, GAP_NOTE)).toBe(1);
+					expect(JSON.stringify(requests[1]?.messages)).toContain("Abandoned answer.");
+				},
+				{
+					model: ["anthropic", "claude-opus-5-5"],
+					extensions: [],
+					reply: turn => {
+						if (turn !== 1) return answer(turn);
+						requestStarted.resolve();
+						return heldOpen(answer(turn), releaseResponse.promise);
+					},
+					settings: { "retry.enabled": false, "compaction.enabled": false },
+				},
+			);
+			expect(requests).toHaveLength(2);
+		},
+		60_000,
+	);
+
+	it("drops a direct image prompt whose preparation waits through a whole fork's final drain", async () => {
+		using dir = TempDir.createSync("@pi-fork-drain-image-prompt-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const seeded = await seedTwoExchangeSession(dir);
+		const PROMPT = "Image prompt admitted while the fork's final drain waits.";
+		const { requests } = await runSession(
+			dir,
+			seeded.sessionFile,
+			async (session, requests) => {
+				const manager = session.sessionManager;
+				const storage = manager.getStorage();
+				const draining = Promise.withResolvers<void>();
+				const releaseDrain = Promise.withResolvers<void>();
+				const normalizing = Promise.withResolvers<void>();
+				const releaseNormalization = Promise.withResolvers<void>();
+				let insideManagerFork = false;
+				let drainHeld = false;
+				const openWriter = storage.openWriter.bind(storage);
+				const writerSpy = vi.spyOn(storage, "openWriter").mockImplementation((file, options) => {
+					const writer = openWriter(file, options);
+					const close = writer.close.bind(writer);
+					vi.spyOn(writer, "close").mockImplementation(async () => {
+						if (insideManagerFork && !drainHeld) {
+							drainHeld = true;
+							draining.resolve();
+							await releaseDrain.promise;
+						}
+						await close();
+					});
+					return writer;
+				});
+				manager.appendCustomEntry("open-fork-source-writer", {});
+				manager.appendCustomEntry("append-through-fork-source-writer", {});
+				await manager.flush();
+				const fork = manager.fork.bind(manager);
+				const forkSpy = vi.spyOn(manager, "fork").mockImplementation(async (tree, options) => {
+					insideManagerFork = true;
+					try {
+						return await fork(tree, options);
+					} finally {
+						insideManagerFork = false;
+					}
+				});
+				const normalize = imageLoading.normalizeModelContextImages;
+				let normalizationHeld = false;
+				const normalizeSpy = vi
+					.spyOn(imageLoading, "normalizeModelContextImages")
+					.mockImplementation(async (images, options) => {
+						const normalized = await normalize(images, options);
+						if (images?.length && !normalizationHeld) {
+							normalizationHeld = true;
+							normalizing.resolve();
+							await releaseNormalization.promise;
+						}
+						return normalized;
+					});
+				const restore = () => {
+					normalizeSpy.mockRestore();
+					forkSpy.mockRestore();
+					writerSpy.mockRestore();
+				};
+				cleanups.push(restore);
+				const forking = session.fork(undefined, { requireIdle: true }).then(
+					value => value,
+					(error: unknown) => error,
+				);
+				let prompting: Promise<unknown> | undefined;
+				try {
+					await Promise.race([
+						draining.promise,
+						forking.then(() => {
+							throw new Error("Fork settled before reaching the held writer drain");
+						}),
+					]);
+					prompting = session
+						.prompt(PROMPT, {
+							throwOnDrop: true,
+							images: [
+								{
+									type: "image",
+									data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+									mimeType: "image/png",
+								},
+							],
+						})
+						.catch((error: unknown) => error);
+					await Promise.race([
+						normalizing.promise,
+						prompting.then(() => {
+							throw new Error("Prompt settled before its image preparation waited");
+						}),
+					]);
+					expect(session.isBusyForSnapshot).toBe(false);
+					releaseDrain.resolve();
+					expect(await forking).toBe(true);
+					expect(session.sessionFile).not.toBe(seeded.sessionFile);
+					releaseNormalization.resolve();
+					expect(await prompting).toBeInstanceOf(PromptDroppedError);
+					await session.waitForIdle();
+				} finally {
+					releaseDrain.resolve();
+					releaseNormalization.resolve();
+					restore();
+					await forking;
+					await prompting;
+				}
+				expect(requests).toHaveLength(0);
+				expect(JSON.stringify(manager.getEntries())).not.toContain(PROMPT);
+				expect(JSON.stringify(await loadEntriesFromFile(session.sessionFile!))).not.toContain(PROMPT);
+				expect(JSON.stringify(await loadEntriesFromFile(seeded.sessionFile))).not.toContain(PROMPT);
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [],
+				settings: { "retry.enabled": false, "compaction.enabled": false },
+			},
+		);
+		expect(requests).toHaveLength(0);
+	}, 60_000);
+
+	it("keeps nextTurn messages in enqueue order when a branch's post-discard flush fails", async () => {
+		using dir = TempDir.createSync("@pi-branch-flush-keeps-next-turn-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const storage = new MemorySessionStorage();
+		const failure = new Error("ENOSPC: branch preparation cannot be saved");
+		let storeDown = false;
+		const append = storage.appendSync.bind(storage);
+		const write = storage.writeTextSync.bind(storage);
+		vi.spyOn(storage, "appendSync").mockImplementation((file, chunk) => {
+			if (storeDown) throw failure;
+			append(file, chunk);
+		});
+		vi.spyOn(storage, "writeTextSync").mockImplementation((file, content, options) => {
+			if (storeDown) throw failure;
+			write(file, content, options);
+		});
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async (session, requests) => {
+				await session.prompt("Initial prompt");
+				await session.waitForIdle();
+				const manager = session.sessionManager;
+				const entryId = manager.appendMessage({ role: "user", content: "Branch before this", timestamp: 3 });
+				await manager.flush();
+				const sourceFile = session.sessionFile;
+				session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+				expect(
+					await session.sendCustomMessage(nextTurnNote(QUEUED_NOTE), { deliverAs: "nextTurn", triggerTurn: true }),
+				).toBe(false);
+				const flushing = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const flush = manager.flush.bind(manager);
+				let calls = 0;
+				const flushSpy = vi.spyOn(manager, "flush").mockImplementation(async () => {
+					if (++calls === 2) {
+						flushing.resolve();
+						await release.promise;
+					}
+					return flush();
+				});
+				const branching = session.branch(entryId).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				try {
+					await flushing.promise;
+					expect(
+						await session.sendCustomMessage(nextTurnNote(GAP_NOTE), { deliverAs: "nextTurn", triggerTurn: true }),
+					).toBe(false);
+					storeDown = true;
+					manager.appendCustomEntry("unsaved-branch-preparation");
+					release.resolve();
+					expect(await branching).toBe(failure);
+					expect(session.sessionFile).toBe(sourceFile);
+					expect(requests).toHaveLength(1);
+				} finally {
+					storeDown = false;
+					release.resolve();
+					await branching;
+					flushSpy.mockRestore();
+				}
+				await manager.recoverPersistenceFromCurrentState();
+				await session.prompt(NEXT_PROMPT);
+				await session.waitForIdle();
+				expect(copiesIn(requests[1]?.messages, QUEUED_NOTE)).toBe(1);
+				expect(copiesIn(requests[1]?.messages, GAP_NOTE)).toBe(1);
+				const entries = await loadEntriesFromFile(session.sessionFile!, storage);
+				const notes = entries.flatMap(entry =>
+					entry.type === "custom_message" && entry.customType === "taken-next-turn"
+						? [contentText(entry.content)]
+						: [],
+				);
+				expect(notes).toEqual([QUEUED_NOTE, GAP_NOTE]);
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [],
+				storage,
+				settings: { "retry.enabled": false, "compaction.enabled": false },
+			},
+		);
+		expect(requests).toHaveLength(2);
+	}, 60_000);
+
+	it.each(["pre-reset move rejection", "reset then move rejection", "in-memory reset"] as const)(
+		"keeps nextTurn input owned by the selected transcript across an empty branch: %s",
+		async outcome => {
+			using dir = TempDir.createSync("@pi-empty-branch-next-turn-");
+			await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+			const storage = new FileSessionStorage();
+			const owners: SessionManager[] = [];
+			const failure = new Error("Empty branch preparation failed");
+			const manager =
+				outcome === "in-memory reset"
+					? SessionManager.inMemory(dir.path())
+					: SessionManager.create(dir.path(), dir.join("sessions"), storage);
+			const firstId = manager.appendMessage({ role: "user", content: "Original first request", timestamp: 1 });
+			manager.appendMessage(createAssistantMessage("Original answer"));
+			await manager.flush();
+			const { requests } = await runSession(
+				dir,
+				undefined,
+				async (session, requests) => {
+					expect(manager.getEntry(firstId)?.parentId).toBeNull();
+					const originalHeader = manager.getHeader();
+					session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+					const enqueue = (text: string) =>
+						session.sendCustomMessage(nextTurnNote(text), { deliverAs: "nextTurn", triggerTurn: true });
+					expect(await enqueue(QUEUED_NOTE)).toBe(false);
+					const move = async () => {
+						const file = manager.getSessionFile();
+						if (!file) throw new Error("Expected a persisted source for the journal move");
+						const id = manager.getSessionId();
+						manager.giveUpSessionClaim(id);
+						const owner = await SessionManager.open(file, undefined, storage);
+						owners.push(owner);
+						owner.claimForWriting();
+						owner.appendCustomEntry("other-writer", {});
+						await owner.flush();
+						manager.appendCustomEntry("move-during-empty-branch", {});
+						await manager.flush();
+						expect(manager.getSessionFile()).not.toBe(file);
+						expect(manager.getHeader()?.parentSession).toBe(id);
+					};
+					const resolveOrigin = manager.resolveBranchOrigin.bind(manager);
+					const ensureOnDisk = manager.ensureOnDisk.bind(manager);
+					const resolveSpy = vi.spyOn(manager, "resolveBranchOrigin");
+					const ensureSpy = vi.spyOn(manager, "ensureOnDisk");
+					if (outcome === "pre-reset move rejection") {
+						resolveSpy.mockImplementationOnce(async leafId => {
+							await resolveOrigin(leafId);
+							expect(await enqueue(GAP_NOTE)).toBe(false);
+							await move();
+							throw failure;
+						});
+					} else if (outcome === "reset then move rejection") {
+						ensureSpy.mockImplementationOnce(async () => {
+							await ensureOnDisk();
+							expect(manager.getHeader()).not.toBe(originalHeader);
+							expect(await enqueue(GAP_NOTE)).toBe(false);
+							await move();
+							throw failure;
+						});
+					}
+					const subscribe = manager.onLocationChanged.bind(manager);
+					const subscriptions = new Set<() => void>();
+					let subscribed = 0;
+					const locationSpy = vi.spyOn(manager, "onLocationChanged").mockImplementation(callback => {
+						subscribed++;
+						subscriptions.add(callback);
+						const unsubscribe = subscribe(callback);
+						return () => {
+							subscriptions.delete(callback);
+							unsubscribe();
+						};
+					});
+					try {
+						const result = await session.branch(firstId).then(
+							value => {
+								expect(subscriptions.size).toBe(0);
+								return value;
+							},
+							(error: unknown) => {
+								expect(subscriptions.size).toBe(0);
+								return error;
+							},
+						);
+						if (outcome === "in-memory reset") {
+							expect(result).toMatchObject({ cancelled: false });
+							expect(session.sessionFile).toBeUndefined();
+							expect(manager.getHeader()?.parentSession).toBeUndefined();
+							expect(manager.getHeader()?.forkTrigger).toBeUndefined();
+							expect(await enqueue(GAP_NOTE)).toBe(false);
+						} else {
+							expect(result).toBe(failure);
+						}
+					} finally {
+						locationSpy.mockRestore();
+						resolveSpy.mockRestore();
+						ensureSpy.mockRestore();
+					}
+					await session.prompt(NEXT_PROMPT);
+					await session.waitForIdle();
+					const expected = outcome === "pre-reset move rejection" ? [QUEUED_NOTE, GAP_NOTE] : [GAP_NOTE];
+					const notes = manager
+						.getEntries()
+						.flatMap(entry =>
+							entry.type === "custom_message" && entry.customType === "taken-next-turn"
+								? [contentText(entry.content)]
+								: [],
+						);
+					expect(notes).toEqual(expected);
+					expect(copiesIn(requests[0]?.messages, QUEUED_NOTE)).toBe(
+						outcome === "pre-reset move rejection" ? 1 : 0,
+					);
+					expect(copiesIn(requests[0]?.messages, GAP_NOTE)).toBe(1);
+					expect(subscribed).toBe(1);
+				},
+				{
+					model: ["anthropic", "claude-opus-5-5"],
+					extensions: [],
+					storage,
+					sessionManager: manager,
+					settings: { "retry.enabled": false, "compaction.enabled": false },
+				},
+			).finally(async () => {
+				await Promise.all(owners.map(owner => owner.close()));
+			});
+			expect(requests).toHaveLength(1);
+		},
+		60_000,
+	);
 
 	it("puts none of the nextTurn messages a prompt took back on the transcript a branch that superseded the prompt left", async () => {
 		const PROMPT = "Prompt superseded by a branch.";

@@ -147,6 +147,12 @@
 
 ### Fixed
 
+- Focused subagent `/usage` keeps descendants in the main session's spend, and idle-only forks refuse work admitted during preparation without losing queued input.
+- Fork baselines include the copied journal's background-subagent spend when a save moves the source during final preparation.
+- Resumed sessions that move to a new journal now include their earlier background subagents in the displayed spend after the artifact copy completes, including on SQL storage before the first write. Vibe children remain assigned to Vibe.
+- `/usage`, `/session` and a fork's recorded baseline now count a resumed session's earlier background subagents on their first read, including when a pre-copy hook moves the source journal.
+- Queued next-turn input survives when branch preparation fails before the conversation is replaced.
+- A subagent scan stopped by disposal or a session switch no longer publishes transcripts from the session it left.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - An open tab keeps shared Chromium running after the connection omp used to open it drops, even when another tab is opened and closed afterward.
 - Importing memory-recall helpers no longer fails during session-module initialization.

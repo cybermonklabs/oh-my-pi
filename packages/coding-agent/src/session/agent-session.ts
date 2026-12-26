@@ -401,6 +401,7 @@ import {
 } from "../utils/title-card";
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
+import { persistedVibeChildIds } from "../vibe/lifecycle";
 import type { VibeModeState } from "../vibe/state";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
@@ -457,6 +458,7 @@ import type {
 } from "./agent-session-types";
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { AppendOnlyResponses } from "./append-only-responses";
+import { pendingArtifactCopyInto } from "./artifact-copies";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice } from "./attachment-source-notice";
@@ -713,9 +715,11 @@ import {
 	cleanupEmptyMoveSession,
 	extractSessionInit,
 	newestCopiedEntryId,
+	type SessionBranchOrigin,
 	type SessionClaimHandle,
 	type SessionContextBuildOptions,
 	SessionExclusiveStopError,
+	SessionForkSourceChangedError,
 	SessionManager,
 } from "./session-manager";
 import { movesConversation } from "./session-listing";
@@ -1318,7 +1322,7 @@ interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 
 /** Hidden context held by a prompt or drain until its own run claims it or its setup ends. */
 interface NextTurnTake {
-	readonly clear: symbol;
+	clear: symbol;
 	messages: CustomMessage[];
 	preserveAdvisors: boolean;
 }
@@ -1776,10 +1780,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
 	/** Rows kept out of context that arrived while a run was live; drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
-	/** The latest clear of {@link #pendingNextTurnMessages} ({@link #clearPendingNextTurnMessages}), a new token each time;
-	 *  a rolled-back switchSession() restores the one before its clear. */
+	/** The latest clear of {@link #pendingNextTurnMessages}, restored when a transcript transition fails before commit. */
 	#nextTurnQueueClear = Symbol("nextTurn queue clear");
-	/** The queues a switchSession() still in progress cleared, each with the clear before its own, for its rollback. */
+	/** Queues a transcript transition cleared but can still restore, including takes returned during preparation. */
 	readonly #nextTurnQueueRollbacks = new Set<{ clear: symbol; messages: CustomMessage[] }>();
 	/** Takes no run has claimed yet; a claim or the take's end removes them. */
 	readonly #nextTurnTakes = new Set<NextTurnTake>();
@@ -4786,7 +4789,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(
 			this.sessionManager.onPersistenceNotice(notice => {
 				const from = this.sessionManager.movedOffSessionId(notice);
-				if (from) this.#followSessionCopy(from);
+				if (!from) return;
+				this.#followSessionCopy(from);
+				this.#hydrateWhenCopyLands();
 			}),
 		);
 		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed. The gate is
@@ -19339,32 +19344,54 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Fork keeps the conversation, but still needs a quiet artifact boundary:
 			// stop and settle in-flight advisors before muting their feeds.
 			await this.#advisors.drainAndDetachRecorders();
-			const bashTransition = this.#bash.beginSessionTransition();
-
-			// Fork the session (creates new session file with same entries)
+			let sourceSessionId = this.sessionManager.getSessionId();
 			let forkResult:
 				| { oldSessionFile: string; newSessionFile: string; artifactsCopied?: Promise<void> }
 				| undefined;
-			try {
-				// No file means fork() is a no-op. Otherwise invalidate admitted
-				// prompt setup before the asynchronous identity rewrite begins.
-				if (previousSessionFile) this.#promptGeneration++;
-				forkResult = await this.sessionManager.fork(this.getSubagentTreeSpend(), { copyArtifacts: true });
-			} catch (error) {
-				this.#bash.finishSessionTransition(bashTransition, false);
-				throw error;
+			for (;;) {
+				let sourceSessionFile: string | undefined;
+				// Storage preparation can move the journal, so hydration and carry must name the source actually copied.
+				do {
+					await this.sessionManager.flush();
+					sourceSessionFile = this.sessionFile;
+					sourceSessionId = this.sessionManager.getSessionId();
+					if (this.#isMainSession()) await this.hydratePersistedSubagents();
+					await this.sessionManager.flush();
+				} while (this.sessionFile !== sourceSessionFile || this.sessionManager.getSessionId() !== sourceSessionId);
+				if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
+				const bashTransition = this.#bash.beginSessionTransition();
+				try {
+					// No file means fork() is a no-op; otherwise invalidate setup before its asynchronous preparation.
+					if (sourceSessionFile) this.#promptGeneration++;
+					forkResult = await this.sessionManager.fork(undefined, {
+						copyArtifacts: true,
+						expectedSource: { sessionFile: sourceSessionFile, sessionId: sourceSessionId },
+						beforeCommit: () => {
+							if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
+							// Setup admitted during the manager's drains is not busy until dispatch; drop it before the copy.
+							this.#promptGeneration++;
+							return this.getSubagentTreeSpend();
+						},
+					});
+				} catch (error) {
+					this.#bash.finishSessionTransition(bashTransition, false);
+					if (error instanceof SessionForkSourceChangedError) continue;
+					throw error;
+				}
+				if (!forkResult) {
+					this.#bash.finishSessionTransition(bashTransition, false);
+					return false;
+				}
+				this.#bash.markSessionTransition(bashTransition);
+				this.#bash.finishSessionTransition(bashTransition, true);
+				break;
 			}
-			if (!forkResult) {
-				this.#bash.finishSessionTransition(bashTransition, false);
-				return false;
-			}
-			this.#bash.markSessionTransition(bashTransition);
-			this.#bash.finishSessionTransition(bashTransition, true);
+			if (!forkResult) return false;
 			// The fork clones the transcript and keeps this recovery state running
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
-			this.#carrySubagentTree(previousSessionId);
-			this.#followSessionCopy(previousSessionId);
+			this.#carrySubagentTree(sourceSessionId);
+			this.#followSessionCopy(sourceSessionId);
 
 			await forkResult.artifactsCopied;
 
@@ -22066,7 +22093,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The new session copies the path from its root: the entries before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const previousSessionFile = this.sessionFile;
-		const previousSessionId = this.sessionManager.getSessionId();
+		let sourceSessionId = this.sessionManager.getSessionId();
 		const requireIdleFor = options.requireIdleFor;
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let skipConversationRestore = false;
@@ -22092,12 +22119,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#flushExcludedRows();
 		// Flush pending writes before branching
 		await this.sessionManager.flush();
-		// Last refusal point. Nothing below is rolled back when the transition stops, so an
-		// idle-only snapshot refuses here, after the flush awaits but before any state of the
-		// old session (pending messages, auto-learn capture) is discarded.
+		// Refuse busy snapshots before cancelling the outgoing autolearn capture.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 
-		// Clear pending messages (bound to old session state)
+		const previousNextTurnQueue = { clear: this.#nextTurnQueueClear, messages: [...this.#pendingNextTurnMessages] };
+		const previousExcludedRows = this.#pendingExcludedRows;
+		const previousScheduledHiddenNextTurnGeneration = this.#scheduledHiddenNextTurnGeneration;
+		const previousQueuedMessageDrainBlocked = this.#queuedMessageDrainBlocked;
+		const previousUsagePreflightReadyForNextModelCall = this.#usagePreflightReadyForNextModelCall;
+		using _pendingInput = {
+			[Symbol.dispose]: () => {
+				if (!this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue)) return;
+				// Takes admitted after the clear must still return to the queue that survives this failed copy.
+				for (const take of this.#nextTurnTakes) {
+					if (take.clear === this.#nextTurnQueueClear) take.clear = previousNextTurnQueue.clear;
+				}
+				this.#nextTurnQueueClear = previousNextTurnQueue.clear;
+				this.#pendingNextTurnMessages = this.#nextTurnMessagesInOrder([
+					...previousNextTurnQueue.messages,
+					...this.#pendingNextTurnMessages,
+				]);
+				this.#pendingExcludedRows = [...previousExcludedRows, ...this.#pendingExcludedRows];
+				// A generation bump invalidates the task too; restoring only its latch would strand the queue.
+				this.#scheduledHiddenNextTurnGeneration =
+					this.#scheduledHiddenNextTurnGeneration === this.#promptGeneration
+						? this.#scheduledHiddenNextTurnGeneration
+						: previousScheduledHiddenNextTurnGeneration === this.#promptGeneration
+							? previousScheduledHiddenNextTurnGeneration
+							: undefined;
+				this.#queuedMessageDrainBlocked ||= previousQueuedMessageDrainBlocked;
+				this.#usagePreflightReadyForNextModelCall ||= previousUsagePreflightReadyForNextModelCall;
+			},
+		};
+		this.#nextTurnQueueRollbacks.add(previousNextTurnQueue);
 		this.#clearPendingNextTurnMessages();
 		this.#pendingExcludedRows = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
@@ -22122,28 +22176,82 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
-					await this.sessionManager.newSession({
-						parentSession: previousSessionFile,
-						forkTrigger: options.trigger,
-						providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(
-							this.sessionManager.getHeader() ?? undefined,
-						),
-					});
+					const copyingFrom = this.sessionManager.getHeader();
+					const copyingFromId = this.sessionManager.getSessionId();
+					const resetTrigger = previousSessionFile === undefined ? undefined : options.trigger;
+					let reset = false;
+					const observeReset = () => {
+						const header = this.sessionManager.getHeader();
+						// A persistence move changes the id too, but names its parent by id, not this reset's path.
+						if (
+							header &&
+							header !== copyingFrom &&
+							header.id !== copyingFromId &&
+							header.parentSession === previousSessionFile &&
+							header.forkTrigger === resetTrigger
+						) {
+							reset = true;
+						}
+					};
+					const unsubscribe = this.sessionManager.onLocationChanged(observeReset);
+					try {
+						await this.sessionManager.newSession({
+							parentSession: previousSessionFile,
+							forkTrigger: options.trigger,
+							providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(
+								this.sessionManager.getHeader() ?? undefined,
+							),
+						});
+						reset = true;
+					} finally {
+						unsubscribe();
+						observeReset();
+						if (reset) {
+							this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
+						}
+					}
 					this.#restoreSamplingOverrides();
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
+					let sourceSessionFile: string | undefined;
+					let origin: SessionBranchOrigin | undefined;
+					// Origin resolution and hydration both await storage, where a pending write can move the root.
+					do {
+						await this.sessionManager.flush();
+						sourceSessionFile = this.sessionFile;
+						sourceSessionId = this.sessionManager.getSessionId();
+						origin = isAutomaticForkTrigger(options.trigger)
+							? await this.sessionManager.resolveBranchOrigin(leafId)
+							: undefined;
+						if (
+							this.sessionFile !== sourceSessionFile ||
+							this.sessionManager.getSessionId() !== sourceSessionId
+						) {
+							continue;
+						}
+						if (options.copyArtifacts && this.#isMainSession()) await this.hydratePersistedSubagents();
+						await this.sessionManager.flush();
+					} while (
+						this.sessionFile !== sourceSessionFile ||
+						this.sessionManager.getSessionId() !== sourceSessionId
+					);
+					if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
+					this.#promptGeneration++;
 					imageDrops = recordedImageDrops(this.sessionManager.getEntries());
 					const subagentTree = options.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
-					const origin = isAutomaticForkTrigger(options.trigger)
-						? await this.sessionManager.resolveBranchOrigin(leafId)
-						: undefined;
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
 						copyArtifacts: options.copyArtifacts,
 						subagentTree,
+						onTranscriptReplaced: () => {
+							this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
+						},
 					});
-					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
+					if (options.copyArtifacts) {
+						this.#carrySubagentTree(sourceSessionId);
+						this.#hydrateWhenCopyLands();
+					}
 				}
 				await this.#secrets.load(this.sessionManager.readReducer(secretIdsReducer));
 				this.#recordActivation();
@@ -22175,7 +22283,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId();
 			// A copy of the path goes on with the conversation, and so do the session's records that sat off it: those of
 			// a change its prompt withholds, and the image drops of the conversations it holds.
-			if (leafId) this.#followSessionCopy(previousSessionId, imageDrops);
+			if (leafId) this.#followSessionCopy(sourceSessionId, imageDrops);
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
 
@@ -22976,8 +23084,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * subagents count while the observers attached by {@link attachSubagentObservers} track them.
 	 */
 	getSubagentTreeSpend(): AgentTreeSpend {
-		const tools = this.#evalToolSession;
-		const isMain = (tools?.taskDepth ?? 0) === 0 && tools?.getRootSessionId?.() === undefined;
+		const isMain = this.#isMainSession();
 		return sumSubagentTreeCost({
 			refs: AgentRegistry.global().list(),
 			observers: this.#subagentObservers,
@@ -22985,6 +23092,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rootSessionId: isMain ? this.sessionManager.getSessionId() : undefined,
 			sessionCosts: this.#subagentSpend,
 		});
+	}
+
+	#isMainSession(): boolean {
+		const tools = this.#evalToolSession;
+		return (tools?.taskDepth ?? 0) === 0 && tools?.getRootSessionId?.() === undefined;
 	}
 
 	/**
@@ -23006,13 +23118,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Register the subagent and advisor transcripts persisted under this session's file (with their usage
-	 * history) as parked registry refs, so a resumed tree's spend counts before anything opens the Agent
-	 * Hub. Scans once per stay on a root: switching away and back scans again (another root's scan may have
-	 * re-targeted shared ids), and a scan cut short by the switch, or one that failed (a moved session whose
-	 * artifacts are still being copied in), is not kept as done, so the next call scans again. Never rejects.
+	 * A subagent scan would name it as the root and remove descendants from the owning main tree. A moved SQL root
+	 * may have no stored file until its first write, so use memory for its identity and Vibe ownership only once all
+	 * history is loaded; reading older entries would otherwise read a file another writer holds. Keep skipped,
+	 * failed and interrupted scans retryable, since a copy may land without another reader.
 	 */
 	hydratePersistedSubagents(): Promise<void> {
+		if (!this.#isMainSession()) return Promise.resolve();
 		const root = this.sessionFile;
 		if (!root) return Promise.resolve();
 		if (this.#subagentHydration?.root === root) return this.#subagentHydration.promise;
@@ -23021,11 +23133,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const promise: Promise<void> = this.sessionManager
 			.isSessionOnDisk()
 			.then(async onDisk => {
-				if (!onDisk || this.sessionFile !== root) return;
+				if (this.isDisposed || this.sessionFile !== root || (!onDisk && !this.sessionManager.isHistoryLoaded())) {
+					return;
+				}
 				scanned = true;
 				await registerPersistedSubagents(AgentRegistry.global(), root, {
-					shouldContinue: () => this.sessionFile === root,
+					shouldContinue: () => !this.isDisposed && this.sessionFile === root,
 					storage: this.sessionManager.getStorage(),
+					...(onDisk
+						? {}
+						: {
+								rootSessionId: this.sessionManager.getSessionId(),
+								vibeChildIds: () => persistedVibeChildIds(this.sessionManager.getEntriesView()),
+							}),
 				});
 			})
 			.catch(error => {
@@ -23039,6 +23159,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		this.#subagentHydration = { root, promise };
 		return promise;
+	}
+
+	/**
+	 * A bounded scan can give up while a copy still runs, with no later reader to retry. Only a main session may
+	 * rescan at landing: a subagent-local scan would remove its descendants from the owning main tree.
+	 */
+	#hydrateWhenCopyLands(): void {
+		const root = this.sessionFile;
+		const copied = root && this.#isMainSession() ? pendingArtifactCopyInto(root) : undefined;
+		if (!copied) return;
+		void copied.then(async () => {
+			await this.#subagentHydration?.promise;
+			if (!this.isDisposed && this.sessionFile === root) await this.hydratePersistedSubagents();
+		});
 	}
 
 	#goalUsage(): GoalTokenUsage {

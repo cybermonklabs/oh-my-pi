@@ -641,6 +641,8 @@ export class CommandController {
 				return;
 			}
 		}
+		// A collab guest reads the host's replica; only the host scans its persisted subagents.
+		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
 		const stats = this.ctx.session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
@@ -1007,6 +1009,7 @@ export class CommandController {
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as { fetchUsageReports?: () => Promise<UsageReport[] | null> };
