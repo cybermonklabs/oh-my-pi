@@ -11,9 +11,16 @@
 import { RedisClient, SQL } from "bun";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import {
+	ARCHIVED_SESSION_SUFFIX,
+	getArchivedSessionsDir,
+	liveSessionPathForArchive,
+	restoreArchivedSession,
+} from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import {
 	artifactsCopyPending,
 	copySessionArtifacts,
@@ -26,6 +33,7 @@ import {
 	MemorySessionStorage,
 	type SessionStorage,
 	markUncopiedJournals,
+	SESSION_STAGING_RE,
 	type SessionStorageWriter,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
@@ -1224,6 +1232,204 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			expect(await storage.readText(target)).toBe(body);
 			expect(await spendOf(storage, target)).toBe(1.5);
 			expect(artifactsCopyPending(destSession)).toBe(false);
+		},
+		TIMEOUT,
+	);
+
+	it.each(["truncate", "retitle", "unlink"])(
+		"does not %s a journal while another process publishes its replacement",
+		async operation => {
+			const store = await openStore("file", "file");
+			const { manager, file } = await writeJournal(store);
+			await manager.close();
+			const original = await store.storage.readText(file);
+			const replacement = original.replace("planned", "completed");
+			expect(replacement).not.toBe(original);
+			const module = new URL("../../src/session/session-storage.ts", import.meta.url).href;
+			const script = `
+				import { FileSessionStorage, SessionLockError } from ${JSON.stringify(module)};
+				const [operation, file] = process.argv.slice(-2);
+				const storage = new FileSessionStorage();
+				try {
+					if (operation === "truncate") await storage.openWriter(file, { flags: "w" }).close();
+					else if (operation === "retitle") {
+						await storage.updateSessionTitle(file, { title: "other", source: "user", updatedAt: new Date().toISOString() });
+					} else await storage.unlink(file);
+					console.log("published");
+				} catch (error) {
+					if (!(error instanceof SessionLockError)) throw error;
+					console.log("blocked");
+				}
+			`;
+			const rename = FileSessionStorage.prototype.renameSync;
+			let status: string | undefined;
+			let duringPublish: string | undefined;
+			const observer = spyOn(FileSessionStorage.prototype, "renameSync").mockImplementation(
+				function (this: FileSessionStorage, source, destination) {
+					if (destination === file) {
+						const child = Bun.spawnSync({
+							cmd: [process.execPath, "-e", script, operation, file],
+							stdout: "pipe",
+							stderr: "pipe",
+							timeout: 10_000,
+						});
+						if (child.exitCode !== 0) throw new Error(child.stderr.toString());
+						status = child.stdout.toString().trim();
+						duringPublish = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined;
+					}
+					rename.call(this, source, destination);
+				},
+			);
+			try {
+				await store.storage.writeTextAtomic(file, replacement, { expectedSize: Buffer.byteLength(original) });
+			} finally {
+				observer.mockRestore();
+			}
+			expect(duringPublish).toBe(original);
+			expect(status).toBe("blocked");
+			expect(await store.storage.readText(file)).toBe(replacement);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"reports a directory occupying the destination journal leaf as a failed copy",
+		async () => {
+			const { storage, dir } = await openStore("file", "file");
+			const from = path.join(dir, "src");
+			const to = path.join(dir, "dst");
+			const source = path.join(from, "Worker.jsonl");
+			const occupied = path.join(to, "Worker.jsonl");
+			const original = journalLine("srcwwwww", 1.5);
+			await storage.writeTextAtomic(source, original, { spendCost: 1.5 });
+			await fs.promises.mkdir(occupied, { recursive: true });
+
+			const { failed } = await copyTreeJournals(from, to, { replace: false });
+
+			expect(failed).toEqual([expect.stringContaining(source)]);
+			expect(fs.statSync(occupied).isDirectory()).toBe(true);
+			expect(await storage.readText(source)).toBe(original);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"preserves the bytes and spend of a child journal published during archive restore",
+		async () => {
+			const { storage, dir } = await openStore("file", "file");
+			const archive = path.join(getArchivedSessionsDir(dir), "--project--", `root${ARCHIVED_SESSION_SUFFIX}`);
+			const live = liveSessionPathForArchive(archive, dir)!;
+			const archivedChild = path.join(archive.slice(0, -ARCHIVED_SESSION_SUFFIX.length), "Worker.jsonl");
+			const target = path.join(live.slice(0, -".jsonl".length), "Worker.jsonl");
+			const winner = journalLine("dstwwwww", 3);
+			await Bun.write(archive, Bun.gzipSync(Buffer.from(journalLine("rootaaaa", 0.5))), { createPath: true });
+			await storage.writeTextAtomic(archivedChild, journalLine("srcwwwww", 2), { spendCost: 2 });
+			const copy = fsp.copyFile;
+			let published = false;
+			const observer = spyOn(fsp, "copyFile").mockImplementation(async (source, destination, mode) => {
+				await copy(source, destination, mode);
+				if (source === archivedChild) {
+					await storage.writeTextAtomic(target, winner, { spendCost: 3 });
+					expect(await storage.readText(target)).toBe(winner);
+					published = true;
+				}
+			});
+			try {
+				expect(await restoreArchivedSession(archive, dir)).toMatchObject({
+					artifactsRestored: true,
+					notRestored: [],
+				});
+			} finally {
+				observer.mockRestore();
+			}
+			expect(published).toBe(true);
+			expect(await storage.readText(target)).toBe(winner);
+			expect(await spendOf(storage, target)).toBe(3);
+			expect(await Bun.file(archive).exists()).toBe(false);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"preserves a live journal with newer entries published while its archive inflates",
+		async () => {
+			const { storage, dir } = await openStore("file", "file");
+			const archive = path.join(getArchivedSessionsDir(dir), "--project--", `root${ARCHIVED_SESSION_SUFFIX}`);
+			const live = liveSessionPathForArchive(archive, dir)!;
+			const original = journalLine("rootaaaa", 0.5);
+			const winner = original + journalLine("dstwwwww", 3);
+			await Bun.write(archive, Bun.gzipSync(Buffer.from(original)), { createPath: true });
+			const stat = fsp.stat;
+			let published = false;
+			const observer = spyOn(fsp, "stat").mockImplementation((async (...args: Parameters<typeof stat>) => {
+				const found = await stat(...args);
+				const candidate = String(args[0]);
+				if (
+					!published &&
+					path.dirname(candidate) === path.dirname(live) &&
+					SESSION_STAGING_RE.exec(path.basename(candidate))?.[1] === path.basename(live)
+				) {
+					await storage.writeTextAtomic(live, winner, { spendCost: 3.5 });
+					expect(await storage.readText(live)).toBe(winner);
+					published = true;
+				}
+				return found;
+			}) as typeof stat);
+			let bytes: number;
+			try {
+				({ bytes } = await restoreArchivedSession(archive, dir));
+			} finally {
+				observer.mockRestore();
+			}
+			expect(published).toBe(true);
+			expect(await storage.readText(live)).toBe(winner);
+			expect(await spendOf(storage, live)).toBe(3.5);
+			expect(bytes).toBe(Buffer.byteLength(winner));
+			expect(await Bun.file(archive).exists()).toBe(false);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"keeps the spend of a same-length journal that replaced an archive copy",
+		async () => {
+			const { storage, dir } = await openStore("file", "file");
+			const archive = path.join(getArchivedSessionsDir(dir), "--project--", `root${ARCHIVED_SESSION_SUFFIX}`);
+			const live = liveSessionPathForArchive(archive, dir)!;
+			const archivedChild = path.join(archive.slice(0, -ARCHIVED_SESSION_SUFFIX.length), "Worker.jsonl");
+			const target = path.join(live.slice(0, -".jsonl".length), "Worker.jsonl");
+			const original = journalLine("srcwwwww", 2);
+			const winner = journalLine("dstwwwww", 3);
+			expect(Buffer.byteLength(winner)).toBe(Buffer.byteLength(original));
+			await Bun.write(archive, Bun.gzipSync(Buffer.from(journalLine("rootaaaa", 0.5))), { createPath: true });
+			await storage.writeTextAtomic(archivedChild, original, { spendCost: 2 });
+
+			let published = false;
+			const replace = async (destination: fs.PathLike): Promise<void> => {
+				if (destination !== target || published) return;
+				expect(await storage.readText(target)).toBe(original);
+				await storage.writeTextAtomic(target, winner, { spendCost: 3 });
+				published = true;
+			};
+			const rename = fsp.rename;
+			const renameObserver = spyOn(fsp, "rename").mockImplementation(async (source, destination) => {
+				await rename(source, destination);
+				await replace(destination);
+			});
+			const link = fsp.link;
+			const linkObserver = spyOn(fsp, "link").mockImplementation(async (source, destination) => {
+				await link(source, destination);
+				await replace(destination);
+			});
+			try {
+				await restoreArchivedSession(archive, dir);
+			} finally {
+				linkObserver.mockRestore();
+				renameObserver.mockRestore();
+			}
+			expect(published).toBe(true);
+			expect(await storage.readText(target)).toBe(winner);
+			expect(await spendOf(storage, target)).toBe(3);
 		},
 		TIMEOUT,
 	);

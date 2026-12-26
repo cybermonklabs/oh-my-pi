@@ -1284,10 +1284,16 @@ export function spendSidecarBytes(journal: string): number {
  * never held it when the source was rewritten at the same length in between. Else `to` gets no valid summary (a
  * sidecar copied with it names `from`'s file and is removed). Only for `.jsonl` paths; best effort.
  */
-export function carrySpendSidecar(from: string, to: string, held: HeldSpend | undefined): void {
+export function carrySpendSidecar(
+	from: string,
+	to: string,
+	held: HeldSpend | undefined,
+	written?: SpendFileIdentity,
+): void {
 	if (!from.endsWith(".jsonl") || !to.endsWith(".jsonl")) return;
 	try {
 		const copied = fs.statSync(to, { bigint: true });
+		if (written && (!sameJournalLength(copied, written) || copied.mtimeNs !== written.mtimeNs)) return;
 		const text = held === undefined ? undefined : carriedSidecar(from, to, held, copied);
 		if (text === undefined) removeSpendSidecar(to);
 		else writeSpendSidecar(spendSidecarPath(to), text);
