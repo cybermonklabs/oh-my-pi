@@ -31,6 +31,60 @@ import { getLogPath } from "./dirs";
 const STDOUT_FILENO = 1;
 const STDERR_FILENO = 2;
 
+/**
+ * `O_NONBLOCK` where the platform has it, and nothing where it does not (Windows defines no such
+ * flag). On a regular file it has no effect on Linux, so the descriptor the check below accepts
+ * is the one fd 2 is pointed at.
+ */
+// `@types/node` declares every POSIX flag unconditionally; Windows's `fs.constants` has no
+// `O_NONBLOCK` at runtime, so it is read through a type that lets it be absent.
+const platformFlags: { O_NONBLOCK?: number } = fs.constants;
+const O_NONBLOCK: number = platformFlags.O_NONBLOCK ?? 0;
+
+/**
+ * Open `logPath` for appending, for a descriptor fd 2 will be pointed at, and give back nothing
+ * unless it is a REGULAR FILE.
+ *
+ * Both call sites open the log by NAME, and any local process with write or search permission on
+ * the log directory can put a FIFO under that name — the hazard the rotating sink is written
+ * around. A blocking append open of a FIFO nothing reads never returns, and this one runs inside
+ * the sink's own rotation callback (`logger.ts` passes {@link setStderrRedirectTarget} as the
+ * sink's `onRotate`), so the process would stop inside a log call. With something reading the
+ * FIFO the open succeeds instead, and fd 2 — this process's raw diagnostics and those of every
+ * child that inherits it — would be redirected into a sibling's pipe.
+ *
+ * The check must be of the descriptor just opened: a `stat` of the name before the open answers
+ * about whatever the name held then. AN `fstat` THAT COULD NOT BE TAKEN GIVES BACK NOTHING TOO:
+ * "I could not read what this is" is not "it is a file", and keeping the descriptor on that
+ * reading points fd 2 at a thing nothing checked. Giving back nothing is what both callers
+ * already do with an open they could not make, and what this file's own contract says — "if the
+ * new file cannot be opened, fd 2 keeps its current target".
+ */
+function openRegularForAppend(logPath: string): number | undefined {
+	const fd = fs.openSync(logPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | O_NONBLOCK);
+	let opened: fs.Stats;
+	try {
+		opened = fs.fstatSync(fd);
+	} catch {
+		closeBestEffort(fd);
+		return undefined;
+	}
+	if (!opened.isFile()) {
+		closeBestEffort(fd);
+		return undefined;
+	}
+	return fd;
+}
+
+/** Drop a descriptor this module opened and nothing else holds; a failed close decides nothing. */
+function closeBestEffort(fd: number): void {
+	try {
+		fs.closeSync(fd);
+	} catch {
+		// This module's own descriptor, and it is being given up either way.
+	}
+}
+
 interface LibcFdOps {
 	dup2(oldFd: number, newFd: number): number;
 }
@@ -107,6 +161,16 @@ export function suppressTerminalStderr(options?: SuppressTerminalStderrOptions):
 
 	// First, so a fd 2 that cannot be reopened (a socket: Linux refuses
 	// `/dev/fd/N` for those) leaves the guard inert with no redirect file made.
+	//
+	// `/dev/fd/N` is a SYMLINK TO THE OBJECT, not a dup of the descriptor, so this is a fresh
+	// `O_WRONLY` open and it BLOCKS when fd 2 is a FIFO nothing reads. It is left as it is: the
+	// one production caller (`packages/tui/src/terminal.ts`) passes no options, so the TTY gate
+	// above returns before this line unless `force` is set, which is marked tests only. Neither
+	// `O_NONBLOCK` nor a type check belongs here — `saved` only restores fd 2 to what it already
+	// was, so a FIFO is the right value for it, and the flag would hand back a nonblocking
+	// stderr the process never had. A true duplication is what this wants, and it needs an FFI
+	// symbol this file does not have (`fcntl` is avoided here for the arm64-darwin variadic ABI,
+	// and `dup3` is Linux-only).
 	let saved: number;
 	try {
 		saved = fs.openSync(`/dev/fd/${STDERR_FILENO}`, fs.constants.O_WRONLY);
@@ -121,7 +185,12 @@ export function suppressTerminalStderr(options?: SuppressTerminalStderrOptions):
 		// on a fresh profile ~/.omp/logs may not exist yet. Create it here so
 		// diagnostics land in the log instead of falling through to /dev/null.
 		fs.mkdirSync(path.dirname(redirectPath), { recursive: true });
-		redirectFd = fs.openSync(redirectPath, "a");
+		// Only the LOG-PATH open is held to being a regular file. The `/dev/null` fallback below
+		// must not be: it is a character device, and a check applied to it would turn this guard
+		// off in the course of hardening it.
+		const opened = openRegularForAppend(redirectPath);
+		if (opened === undefined) throw new Error(`${redirectPath} is not a regular file`);
+		redirectFd = opened;
 		redirectTarget = redirectPath;
 	} catch {
 		try {
@@ -161,12 +230,15 @@ export function setStderrRedirectTarget(logPath: string): void {
 	if (savedStderrFd === null) return;
 	const libc = libcFdOps();
 	if (!libc) return;
-	let redirectFd: number;
+	let redirectFd: number | undefined;
 	try {
-		redirectFd = fs.openSync(logPath, "a");
+		redirectFd = openRegularForAppend(logPath);
 	} catch {
 		return;
 	}
+	// A pathname that is not a regular file is one more reason the open did not succeed, and the
+	// answer to that is the one this function already gives: fd 2 keeps its current target.
+	if (redirectFd === undefined) return;
 	libc.dup2(redirectFd, STDERR_FILENO);
 	fs.closeSync(redirectFd);
 }

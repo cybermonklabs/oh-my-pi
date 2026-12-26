@@ -616,6 +616,15 @@ export interface TranscriptDirectorySnapshot {
 	isCurrent(): boolean;
 }
 
+/**
+ * What a synchronous presence check of a key found: `"present"` the store holds it, `"absent"`
+ * the store's own answer that it is empty, `"unknown"` a look that could not be made (no
+ * permission on the path, an I/O fault, a backend that cannot answer now). The third state is
+ * what {@link SessionStorage.presenceSync} keeps that {@link SessionStorage.existsSync}, a
+ * boolean, cannot.
+ */
+export type SessionStoragePresence = "present" | "absent" | "unknown";
+
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
@@ -644,6 +653,16 @@ export interface SessionStorage {
 	confirmWrites?(path: string): Promise<void>;
 	ensureDirSync(dir: string): void;
 	existsSync(path: string): boolean;
+	/**
+	 * What the store holds at `path`, keeping a look that found nothing apart from one that could
+	 * not be made: `"absent"` is the store's own answer that the key is empty, and `"unknown"` is
+	 * a look that failed (no permission on the path, an I/O fault, a backend that cannot answer
+	 * now). {@link existsSync} collapses the two into `false` — `fs.existsSync` answers `false`
+	 * for an `EACCES` on the path exactly as for a file that is not there — so a caller that
+	 * reports what a store holds, where "nothing there" and "could not look" send a reader to
+	 * different conclusions, asks this instead. Never throws.
+	 */
+	presenceSync(path: string): SessionStoragePresence;
 	/**
 	 * Whether the backing store has confirmed `path` exists. {@link existsSync}
 	 * on a deferring backend also reports queued, unconfirmed writes; a check
@@ -3050,6 +3069,18 @@ export class FileSessionStorage implements SessionStorage {
 		return fs.existsSync(path);
 	}
 
+	presenceSync(fpath: string): SessionStoragePresence {
+		try {
+			fs.statSync(fpath);
+			return "present";
+		} catch (err) {
+			// A path that is not there — and a path whose parent is not a directory — is the store's
+			// own "absent"; any other errno (EACCES, EIO, EMFILE) is a look that could not be made,
+			// which must not read as empty.
+			return isMissingDirectory(err) ? "absent" : "unknown";
+		}
+	}
+
 	writeTextSync(fpath: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#publishSync(fpath, tempPath => fs.writeFileSync(tempPath, content), options);
 	}
@@ -4305,6 +4336,11 @@ export class MemorySessionStorage implements SessionStorage {
 
 	existsSync(path: string): boolean {
 		return this.#files.has(path);
+	}
+
+	presenceSync(path: string): SessionStoragePresence {
+		// A map lookup cannot fail, so this store never has to say it could not look.
+		return this.#files.has(path) ? "present" : "absent";
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
