@@ -37,6 +37,94 @@ describe("writeBase64Json", () => {
 		expect(await streamed(session)).toBe(expected);
 	});
 
+	test("writes bounded chunks before reading later transcript bodies", async () => {
+		const chunkBytes = 96;
+		const chunks: string[] = [];
+		const writesAtRead: number[] = [];
+		const text = "😀é".repeat(256);
+		const entries = ["first", "second", "third"].map(id => ({
+			id,
+			get message() {
+				writesAtRead.push(chunks.length);
+				return { role: "user", content: [{ type: "text", text }] };
+			},
+		}));
+
+		await writeBase64Json(
+			{ header: null, entries, leafId: "third" },
+			{
+				write(chunk) {
+					expect(Buffer.from(chunk, "base64").byteLength).toBeLessThanOrEqual(chunkBytes);
+					expect(chunk.length).toBeLessThanOrEqual(128);
+					chunks.push(chunk);
+				},
+			},
+			chunkBytes,
+		);
+
+		expect(writesAtRead).toHaveLength(3);
+		expect(writesAtRead[1]!).toBeGreaterThan(writesAtRead[0]!);
+		expect(writesAtRead[2]!).toBeGreaterThan(writesAtRead[1]!);
+		expect(JSON.parse(Buffer.from(chunks.join(""), "base64").toString("utf8"))).toEqual({
+			header: null,
+			entries: ["first", "second", "third"].map(id => ({
+				id,
+				message: { role: "user", content: [{ type: "text", text }] },
+			})),
+			leafId: "third",
+		});
+	});
+
+	test("prepares each registered transcript entry only after earlier entries write chunks", async () => {
+		const chunkBytes = 96;
+		const chunks: string[] = [];
+		const writesAtPrepare: number[] = [];
+		const preparedIds: string[] = [];
+		const payload = "x".repeat(400);
+		const entries = [{ id: "e1" }, { id: "e2" }, { id: "e3" }];
+		const childEntries = [{ id: "c1" }, { id: "c2" }];
+		const unrelated = [{ id: "untouched" }];
+
+		await writeBase64Json(
+			{
+				header: null,
+				entries,
+				leafId: "e3",
+				details: { entries: unrelated },
+				subSessions: { Child: { entries: childEntries } },
+			},
+			{ write: chunk => chunks.push(chunk) },
+			chunkBytes,
+			{
+				arrays: new Set<readonly unknown[]>([entries, childEntries]),
+				async prepare(entry) {
+					const item = entry as { id: string };
+					writesAtPrepare.push(chunks.length);
+					preparedIds.push(item.id);
+					return { ...item, body: `${item.id}:${payload}` };
+				},
+			},
+		);
+
+		expect(preparedIds).toEqual(["e1", "e2", "e3", "c1", "c2"]);
+		for (let i = 1; i < writesAtPrepare.length; i++) {
+			expect(writesAtPrepare[i]!).toBeGreaterThan(writesAtPrepare[i - 1]!);
+		}
+		const decoded = JSON.parse(Buffer.from(chunks.join(""), "base64").toString("utf8")) as {
+			entries: Array<{ id: string; body: string }>;
+			details: { entries: Array<{ id: string; body?: string }> };
+			subSessions: { Child: { entries: Array<{ id: string; body: string }> } };
+		};
+		expect(decoded.entries.map(item => item.body)).toEqual([`e1:${payload}`, `e2:${payload}`, `e3:${payload}`]);
+		expect(decoded.subSessions.Child.entries.map(item => item.body)).toEqual([`c1:${payload}`, `c2:${payload}`]);
+		expect(decoded.details.entries).toEqual([{ id: "untouched" }]);
+		expect(entries).toEqual([{ id: "e1" }, { id: "e2" }, { id: "e3" }]);
+	});
+
+	test("rejects an unsupported JSON value instead of publishing a successful payload", async () => {
+		await expect(streamed({ entries: [{ value: 1n }] }, 96)).rejects.toThrow(TypeError);
+	});
+
 	// A tool returns any JSON, and a transcript line holds it as deep as `JSON.parse` reads (400,000 levels).
 	test("writes an entry nested 50,000 levels, past where JSON.stringify stops", async () => {
 		const details = nestedChain({ leaf: "bottom" });

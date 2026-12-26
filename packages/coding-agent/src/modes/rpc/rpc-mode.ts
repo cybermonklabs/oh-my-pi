@@ -66,7 +66,7 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { IdleSteerOptions, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
-import type { NewSessionOptions } from "../../session/session-entries";
+import type { NewSessionOptions, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
 	findMostRecentNonEmptySession,
@@ -103,7 +103,13 @@ import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { rpcBusyCode } from "./rpc-busy-code";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
-import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
+import {
+	resolveRpcMessagesPage,
+	RPC_MESSAGES_PAGE_BUSY_ERROR,
+	RPC_MESSAGES_PAGE_STALE_ERROR,
+	RpcMessagesPageError,
+	type RpcMessageSnapshot,
+} from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
@@ -2917,26 +2923,37 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_entries": {
+				let selected: { entries: SessionEntry[]; leafId: string | null };
 				try {
-					return success(
-						id,
-						"get_entries",
-						selectRpcEntries(
-							session.sessionManager.getEntries(),
-							session.sessionManager.getLeafId(),
-							command.since,
-						),
+					selected = selectRpcEntries(
+						session.sessionManager.getEntries(),
+						session.sessionManager.getLeafId(),
+						command.since,
 					);
 				} catch (err) {
 					return error(id, "get_entries", err instanceof Error ? err.message : String(err), "unknown_since");
 				}
+				const entries = await session.sessionManager.resolveReadOnlyImages(selected.entries);
+				return success(id, "get_entries", { entries, leafId: selected.leafId });
 			}
 
 			case "get_tree": {
-				return success(id, "get_tree", {
-					tree: session.sessionManager.getTree(),
-					leafId: session.sessionManager.getLeafId(),
-				});
+				const tree = session.sessionManager.getTree();
+				const leafId = session.sessionManager.getLeafId();
+				const nodes: SessionTreeNode[] = [];
+				const entries: SessionEntry[] = [];
+				const pending = tree.slice();
+				while (pending.length > 0) {
+					const node = pending.pop()!;
+					nodes.push(node);
+					entries.push(node.entry);
+					for (const child of node.children) pending.push(child);
+				}
+				const resolved = await session.sessionManager.resolveReadOnlyImages(entries);
+				if (resolved !== entries) {
+					for (let index = 0; index < nodes.length; index++) nodes[index]!.entry = resolved[index]!;
+				}
+				return success(id, "get_tree", { tree, leafId });
 			}
 
 			case "set_todos": {
@@ -3305,27 +3322,43 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_messages": {
-				return success(id, "get_messages", { messages: session.messages });
+				const messages = await session.sessionManager.resolveRequestImages(session.messages);
+				return success(id, "get_messages", { messages });
 			}
 
 			case "get_messages_page": {
 				if (session.isStreaming || session.isCompacting)
 					return error(id, "get_messages_page", RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
 				const messages = session.messages;
+				const snapshot: RpcMessageSnapshot = {
+					sessionId: session.sessionManager.getSessionId(),
+					leafId: session.sessionManager.getLeafId(),
+					messageCount: messages.length,
+				};
+				const assertSnapshot = () => {
+					if (session.isStreaming || session.isCompacting)
+						throw new RpcMessagesPageError(RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
+					if (
+						session.sessionManager.getSessionId() !== snapshot.sessionId ||
+						session.sessionManager.getLeafId() !== snapshot.leafId ||
+						session.messages.length !== snapshot.messageCount
+					)
+						throw new RpcMessagesPageError(RPC_MESSAGES_PAGE_STALE_ERROR, "stale_cursor");
+				};
 				try {
-					return success(
-						id,
-						"get_messages_page",
-						pageRpcMessages(
-							messages,
-							{
-								sessionId: session.sessionManager.getSessionId(),
-								leafId: session.sessionManager.getLeafId(),
-								messageCount: messages.length,
-							},
-							{ cursor: command.cursor, limit: command.limit },
-						),
+					const page = await resolveRpcMessagesPage(
+						messages,
+						snapshot,
+						async values => {
+							assertSnapshot();
+							const resolved = await session.sessionManager.resolveRequestImages(values);
+							assertSnapshot();
+							return resolved;
+						},
+						{ cursor: command.cursor, limit: command.limit },
 					);
+					assertSnapshot();
+					return success(id, "get_messages_page", page);
 				} catch (pageError) {
 					return error(
 						id,

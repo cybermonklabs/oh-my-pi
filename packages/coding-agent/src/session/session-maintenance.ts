@@ -4629,6 +4629,7 @@ export class SessionMaintenance {
 		return {
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
+			materializeRequestImages: values => this.#host.sessionManager.resolveRequestImages(values),
 			buildProviderContext: (summarized, retained, signal, model) =>
 				this.#host.buildLiveProviderContext(summarized, retained, signal, model),
 			isUserAuthored: isUserAuthoredMessage,

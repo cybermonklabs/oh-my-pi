@@ -69,6 +69,7 @@ function manager(data: SessionData): SessionManager {
 		getHeader: () => data.header,
 		getEntries: () => data.entries,
 		getLeafId: () => data.leafId,
+		resolveReadOnlyImages: async <T extends object>(values: T[]): Promise<T[]> => values,
 	} as SessionManager;
 }
 
@@ -673,6 +674,7 @@ describe("shareSession", () => {
 			getHeader: () => sessionData([], "x").header,
 			getEntries: () => entries,
 			getLeafId: () => "r1",
+			resolveReadOnlyImages: async <T extends object>(values: T[]): Promise<T[]> => values,
 		} as unknown as SessionManager;
 		let uploaded: Uint8Array<ArrayBuffer> | undefined;
 		const server = Bun.serve({

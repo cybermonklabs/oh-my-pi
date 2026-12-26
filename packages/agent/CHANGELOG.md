@@ -44,6 +44,7 @@
 - Replacing a queue from a pending-view snapshot (`replaceQueue`, `replaceQueues`, `moveFollowUpsToSteering`) keeps input parked for a continuation. `removePendingQueuedMessages` can remove parked records by identity, clearing a queue releases their claims, and `peekUndeliveredQueuedBatches` marks parked batches `handedOff`.
 - Clearing or replacing a queue, including on session reset, removes the priority of partially withdrawn handoff input; new steering and follow-ups keep their normal order. Parked handoff deliveries count as queued until accepted or removed.
 - Compaction summaries and native OpenAI history serialize tool arguments nested past the native JSON writer's stack.
+- Native V2 compaction retains file-backed user images in replacement history so main and advisor requests can replay them after reopen.
 - Image token estimates validate optional resolution hints on unchecked image blocks, while blocked images keep their placeholder-text charge.
 - Tool-free turns on Messages keep the tool inventory for cache reuse, decline every client tool call, start no argument previews or speculation, and make at most one hard-none continuation after a tool-call ending or an output-limit cut after a call
 - Handoff requests mirror live thinking settings, preserve cached tools, discard stray tool calls and use one hard-none continuation on Messages when a reply ends on a tool call; auto-only refusals keep their bounded retry behavior

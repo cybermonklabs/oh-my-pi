@@ -146,6 +146,8 @@
 - Session packing fails on an unreadable referenced blob instead of omitting it, and unpack checks the resolved sizes of aliased members before staging them.
 - A streamed session load cut short by a deletion retries from the beginning instead of returning the prefix as a complete session.
 - Patching a transcript line at or above the collaboration fetch cap rewrites the shortened line instead of leaving an unfetchable oversized line behind an appended patch record, including after resume.
+- File-backed session images remain usable in image descriptions, HTML and encrypted shares, RPC retrieval and native compaction replay without expanding the retained history into base64.
+- Corrupt cached session images are refused before description, preview or conversion for provider requests and exports, and mixed previewable and file-only tool images keep links to their own files.
 - Resuming a session of 8 MiB or more that another process replaced after its header was read now uses the replacement's working directory, or the launch directory when the replacement's project is gone, instead of the replaced session's project.
 - `/tan` report files served through `agent://` now mask secrets when the owner's `secrets.maskSessionStore` setting is enabled, while the live result keeps the original values.
 - Secret obfuscation no longer fails every model request when a `secrets.yml` entry or a secret environment variable is very long

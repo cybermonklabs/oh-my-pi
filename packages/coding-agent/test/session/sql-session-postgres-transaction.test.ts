@@ -1469,7 +1469,13 @@ describe("the client", () => {
 	});
 });
 
-type Operation = keyof SessionStorageBackend | keyof SessionBlobTier | "claim" | "acquire" | "heartbeat" | "release";
+type Operation =
+	| keyof SessionStorageBackend
+	| Exclude<keyof SessionBlobTier, "readToFile">
+	| "claim"
+	| "acquire"
+	| "heartbeat"
+	| "release";
 
 /** How the inventory drives the store to one operation's send sites. */
 interface Driver {

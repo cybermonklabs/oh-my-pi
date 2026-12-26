@@ -179,6 +179,8 @@ import {
 	readSessionHeaderId,
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
+	resolveSessionReadOnlyImages,
+	resolveSessionRequestImages,
 	type SessionFileVisit,
 	type SessionLoadResult,
 	sessionContentDigest,
@@ -4976,6 +4978,16 @@ export class SessionManager {
 	/** Synchronous variant of {@link putBlob} for rebuild-only render paths. */
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
 		return this.#blobs.putSync(data, options);
+	}
+
+	/** Materialize stored attachments without retaining their bytes in session history. */
+	resolveRequestImages<T extends object>(values: T[]): Promise<T[]> {
+		return resolveSessionRequestImages(values, this.#blobs);
+	}
+
+	/** Restore detached consumer images without writing blobs or references back to the tier. */
+	resolveReadOnlyImages<T extends object>(values: T[]): Promise<T[]> {
+		return resolveSessionReadOnlyImages(values, this.#blobs);
 	}
 
 	captureState(): SessionManagerStateSnapshot {

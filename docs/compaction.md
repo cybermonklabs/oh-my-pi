@@ -380,6 +380,10 @@ When a native remote compaction (V2, V1, or Anthropic) succeeds, local LLM summa
 
 When native compaction starts from an ordinary local summary, that summary is included as a context message alongside the prepared conversation. Later native passes reuse the provider payload instead of re-injecting its placeholder summary. Snapcompact source text keeps its separate archive migration path.
 
+With a file-capable blob tier, native V2 compaction materializes user-authored image bytes in detached copies before serializing the retained-user items.
+The persisted replacement history therefore retains those images for replay after reopen.
+Main-session maintenance and advisor maintenance use the same boundary; retained session messages keep their blob references.
+
 For speculative native compaction, `providerReplayThroughEntryId` records the snapshot's last entry, not the later commit position. Context rebuilding and the next compaction preparation both include messages appended between those positions, followed by post-commit messages. The native payload and uncovered interval are replayed once each; `/clear` discards both when it supersedes that compaction.
 
 Advisor runtimes retain native `preserveData` for subsequent maintenance and attach its provider payload to the in-memory compaction summary for the next model request. Native replay already contains the retained tail, so advisors do not also append that tail as raw messages. Local summaries still keep recent messages separately. Advisor requests use the shared message converter so both textual compaction summaries and native payloads reach the provider. An advisor's maintenance check floors its provider usage by a local estimate: its system prompt, the tool definitions its next request declares (a tool taken off its roster that a kept declaration still sends included, counted from its sent definition again only when that definition changes, not at every check), its stored messages and the incoming update.

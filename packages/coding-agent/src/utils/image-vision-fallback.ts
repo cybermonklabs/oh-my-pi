@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, Context, completeSimple, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import { isBlobRef, parseBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isEexist, isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -40,6 +41,7 @@ import {
 import type { Settings } from "../config/settings";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import { cfgImagesBlockImages } from "../modes/settings";
+import { cachedBlobDisplayPath } from "../session/blob-store";
 import type { CostGateApi } from "../session/cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
@@ -144,6 +146,20 @@ function extensionForMime(mimeType: string): string {
 function imageFileName(image: ImageContent): string {
 	const hash = Bun.hash(image.data).toString(16);
 	return `image-${hash}.${extensionForMime(image.mimeType)}`;
+}
+
+const imageDescriptionKeys = new WeakMap<ImageContent, { data: string; mimeType: string; key: string | undefined }>();
+
+/** Inline and retained owners must share a claim before asynchronous preparation starts. */
+function imageDescriptionKey(image: ImageContent): string | undefined {
+	const cached = imageDescriptionKeys.get(image);
+	if (cached?.data === image.data && cached.mimeType === image.mimeType) return cached.key;
+	const hash = isBlobRef(image.data)
+		? parseBlobRef(image.data)
+		: new Bun.SHA256().update(Buffer.from(image.data, "base64")).digest("hex");
+	const key = hash ? `${hash}.${extensionForMime(image.mimeType)}` : undefined;
+	imageDescriptionKeys.set(image, { data: image.data, mimeType: image.mimeType, key });
+	return key;
 }
 
 function readImageChunk(fd: number, buffer: Buffer, length: number, position: number): boolean {
@@ -522,6 +538,18 @@ async function createImageDescriber(
 		discardSignal = deps.discardSignal,
 	): Promise<ImageDescription> => {
 		signal?.throwIfAborted();
+		discardSignal?.throwIfAborted();
+		if (isBlobRef(image.data)) {
+			const cached = cachedBlobDisplayPath(image.data, undefined);
+			if (!cached) throw new Error("Image attachment has no cached bytes");
+			const bytes = await fs.promises.readFile(cached, { signal: signal ?? discardSignal });
+			signal?.throwIfAborted();
+			discardSignal?.throwIfAborted();
+			if (new Bun.SHA256().update(bytes).digest("hex") !== parseBlobRef(image.data)) {
+				throw new Error("Image attachment cached bytes do not match its reference");
+			}
+			image = { ...image, data: bytes.toString("base64") };
+		}
 		const files = await stageImageFile(image, deps, discardSignal);
 		let transferred = false;
 		try {
@@ -689,7 +717,9 @@ export class ImageDescriptions {
 		const root = resolveLocalRoot(this.#getDeps().localProtocolOptions);
 		const keys = new Set<string>();
 		for (const image of images) {
-			const key = `${root}\0${imageFileName(image)}`;
+			const identity = imageDescriptionKey(image);
+			if (identity === undefined) continue;
+			const key = `${root}\0${identity}`;
 			keys.add(key);
 			let owners = this.#imageOwners.get(key);
 			if (!owners) this.#imageOwners.set(key, (owners = new Set()));
@@ -862,7 +892,9 @@ export class ImageDescriptions {
 		const due: { key: string; image: ImageContent; entry: DescriptionEntry }[] = [];
 		const now = Date.now();
 		for (const image of images) {
-			const key = `${localRoot}\0${imageFileName(image)}`;
+			const identity = imageDescriptionKey(image);
+			if (identity === undefined) continue;
+			const key = `${localRoot}\0${identity}`;
 			let entry = this.#ownedEntries.get(key) ?? this.#entries.get(key);
 			if (entry && !this.#imageOwners.has(key)) entry.accepted = true;
 			if (entry?.pending) {
@@ -991,9 +1023,10 @@ export class ImageDescriptions {
 		let replaced = false;
 		const described = content.flatMap(block => {
 			if (block.type !== "image" || !block.data) return [block];
-			const entry =
-				this.#ownedEntries.get(`${localRoot}\0${imageFileName(block)}`) ??
-				this.#entries.get(`${localRoot}\0${imageFileName(block)}`);
+			const identity = imageDescriptionKey(block);
+			if (identity === undefined) return [block];
+			const key = `${localRoot}\0${identity}`;
+			const entry = this.#ownedEntries.get(key) ?? this.#entries.get(key);
 			if (entry?.excluded) {
 				replaced = true;
 				return [];

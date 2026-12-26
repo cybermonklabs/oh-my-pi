@@ -1,5 +1,5 @@
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
+import { imageBlob } from "../transcript/messages/image";
 
 /** An image the draft carries (base64 bytes). */
 export interface DraftImage {
@@ -19,9 +19,9 @@ interface DraftImageWithBlob extends DraftImage {
  * The blob id of a draft image, its bytes registered so a terminal can be sent them: what the
  * chip's token in the field and the picture on its card name.
  */
-export function draftImageBlob(image: DraftImage): string {
+export function draftImageBlob(image: DraftImage): string | undefined {
 	const tagged = image as DraftImageWithBlob;
-	tagged[kBlob] ??= registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
+	tagged[kBlob] ??= imageBlob(image);
 	return tagged[kBlob];
 }
 

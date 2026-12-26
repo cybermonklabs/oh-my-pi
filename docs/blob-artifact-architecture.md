@@ -110,12 +110,20 @@ This keeps session JSONL compact while preserving recoverability.
 
 When opening a session (`setSessionFile`), after migrations, `SessionManager` runs `resolveBlobRefsInEntries()`.
 
-For persisted image blocks/image payloads, generated-image results, and provider `image_url` fields with `blob:sha256:<hash>`:
+For persisted image blocks/image payloads, generated-image results, and provider `image_url` fields with `blob:sha256:<hash>`, the loader first restores missing mirrored blobs to the local content-addressed cache.
+A tier that implements optional `SessionBlobTier.readToFile` downloads to a staging file; the local store verifies the content hash before publishing that file.
+Normal and read-only display loads retain those image references instead of allocating base64 for the whole history.
+Tiers without `readToFile` retain the buffered behavior: image bytes become base64, and provider URL bytes become the original data URL in the loaded entries.
 
-- reads blob bytes from blob store,
-- converts image-block bytes back to base64,
-- converts provider `image_url` blobs back to the original string,
-- mutates in-memory entry fields for runtime consumers.
+Byte-consuming boundaries materialize detached copies, leaving retained history unchanged:
+
+- `SessionManager.resolveRequestImages<T>` resolves cached file-tier images for provider requests and native compaction.
+- `SessionManager.resolveReadOnlyImages<T>` also restores missing tier bytes without writing blobs or references back to the tier; HTML/share exports and RPC entry/tree retrieval use this boundary.
+- Image descriptions read verified cached bytes when their bounded worker prepares an image.
+
+Both manager methods preserve the array's element type.
+They verify each image or provider data URL buffer against its reference before conversion; a mismatch rejects the detached read without changing retained entries or repairing the cache.
+Read-only transcript display stays file-backed; it does not call the detached byte resolver for the whole transcript.
 
 Snapcompact preserved frames remain blob references on eager load. Context rebuilding checks stored byte sizes and resolves only frames retained by the frame budget; missing frames are dropped rather than sent to a provider as storage references.
 
@@ -154,7 +162,9 @@ Transcript rebuilds also read capture errors from historical per-job fields. A h
 
 ### `blob:` references
 
-`blob:sha256:<hash>` is a persistence reference inside session entry payloads, not an internal URL scheme handled by the router. `SessionManager` resolves it during load. Malformed suffixes are rejected by `parseBlobRef()` before any path join, logged, and left unchanged rather than being read from the blob directory.
+`blob:sha256:<hash>` is a persistence reference inside session entry payloads, not an internal URL scheme handled by the router.
+Buffered loads resolve it during load; file-capable tiers retain image references for display and resolve detached copies at byte-consuming boundaries.
+Malformed suffixes are rejected by `parseBlobRef()` before any path join, logged, and left unchanged rather than being read from the blob directory.
 
 ### `local://<id>.log` (spills)
 
@@ -202,7 +212,7 @@ Read tool integration:
 
 - `ArtifactManager` scans existing `{id}.log` files at the `local://` root once on first allocation and continues numbering.
 - `AgentOutputManager` scans existing `.md` and child `.jsonl` IDs and continues name suffixing.
-- `SessionManager` rehydrates blob refs to base64/data URLs on load.
+- `SessionManager` restores blob bytes to its cache; buffered tiers hydrate base64/data URLs on load, while file-capable tiers retain image references until a byte-consuming boundary.
 
 ### Fork
 

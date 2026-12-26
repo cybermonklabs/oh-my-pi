@@ -279,6 +279,10 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_messages" }`
 - `{ id?, type: "get_messages_page", cursor?: string, limit?: number }`
 
+These commands return image blocks with base64 `data` and provider images with their original data URLs, including when retained session messages use file-backed blob references.
+Resolution does not replace the retained messages.
+Paging measures the resolved, escaped JSON bytes and rechecks the snapshot after image I/O; streaming or a changed session, leaf, or message count refuses that page.
+
 `get_messages_page` returns a stable chronological page with `messages`, `totalMessages`, and an opaque `nextCursor` when more messages remain. Cursors are bound to the session ID, durable leaf, and message count. The server rejects stale cursors if the session changes between requests, and refuses to start a paging walk while the session is streaming or compacting. Failed page requests carry a machine-readable `code` on the error response — `session_busy` (session is streaming or compacting) or `stale_cursor` (the snapshot behind the cursor changed, e.g. a background bash appended a message between pages) — so clients can react without matching error-message text. Pages default to 100 messages; `limit` must be an integer from 1 through 256. The page builder normally caps serialized message content at 768 KiB, but always includes at least one message, so a single large message can exceed that budget. A v1 caller can page ordinary histories, but an individual message whose response exceeds the 1 MiB physical-frame ceiling produces an overflow error; retrieving it losslessly requires negotiated v2 framing.
 
 The bundled TypeScript `RpcClient.getMessages()` and Python `RpcClient.get_messages()` drain this paged endpoint automatically after negotiating v2. They retain the legacy monolithic command when connected to a v1 server, and on either `session_busy` or `stale_cursor` they discard partial pages and fall back to the legacy best-effort snapshot. Direct `getMessagesPage()` and `get_messages_page()` calls remain strict so incremental hosts never mix snapshots silently.
@@ -1127,8 +1131,9 @@ and returns `{ entries, leafId }`. Without `since` it returns all entries in
 append order; with `since` it returns entries strictly after the matching
 durable entry id. An unknown `since` fails explicitly with
 `code: "unknown_since"`. `get_tree` returns the raw session tree as
-`{ tree, leafId }` straight from `SessionManager`, not a UI projection. Each
-node lists its child nodes in `children`, two JSON levels under it, so the
+`{ tree, leafId }` with the structure from `SessionManager`, not a UI projection.
+Both commands resolve images in detached returned entries; `since` selection runs before resolution, and retained history stays unchanged.
+Each node lists its child nodes in `children`, two JSON levels under it, so the
 answer for a long session nests tens of thousands of levels deep: a chain of
 50,000 entries nests about 100,000 levels. Many JSON readers stop at a depth
 limit (Rust's `serde_json` at 127 levels, Go's `encoding/json` at 10,000,

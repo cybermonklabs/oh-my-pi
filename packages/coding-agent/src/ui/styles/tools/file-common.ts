@@ -13,6 +13,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { diagnosticOrder, type FileDiagnostics, type ParsedDiagnostic, parseDiagnostic } from "../../tools/file-common";
 import { fileUriForTerminal } from "../../../utils/file-links";
 import { imageLinkTarget, READ_IMAGE_ROLE, RESULT_IMAGE_ROLE } from "../../transcript/image-links";
+import type { ImagePlaceholderLink } from "../../transcript/tool-block";
 import { expandHint } from "./frame";
 import { toolProps } from "./look";
 
@@ -65,17 +66,24 @@ export function resultPictures(node: UiNode, cx: Pick<PaintContext, "images">): 
 	});
 }
 
-/** `text` without the placeholder lines of the first `drawn` images (`placeholders` in result order), each its last occurrence. */
 export function withoutDrawnPlaceholders(
+	cx: Pick<PaintContext, "hyperlinks">,
 	text: string,
-	placeholders: readonly { readonly text: string }[] | undefined,
+	placeholders: readonly ImagePlaceholderLink[] | undefined,
 	drawn: number,
 ): string {
-	if (drawn === 0 || !placeholders) return text;
+	if (!placeholders?.length || (drawn === 0 && !cx.hyperlinks)) return text;
 	const lines = text.split("\n");
-	for (let i = Math.min(drawn, placeholders.length) - 1; i >= 0; i--) {
-		const at = lines.lastIndexOf(placeholders[i]!.text);
-		if (at >= 0) lines.splice(at, 1);
+	const lineCount = lines.length;
+	let previewable = placeholders.reduce((count, link) => count + (link.blob ? 1 : 0), 0);
+	for (let i = placeholders.length - 1; i >= 0; i--) {
+		const link: ImagePlaceholderLink = placeholders[i]!;
+		const remove = link.blob && previewable-- <= drawn;
+		// Only content images own output rows; progress images must not borrow equal stdout.
+		const at = link.outputRow === undefined ? -1 : lineCount - link.outputRow;
+		if (at < 0 || lines[at] !== link.text) continue;
+		if (remove) lines.splice(at, 1);
+		else lines[at] = imageLink(cx, link.text, link.blob, link.source);
 	}
 	return lines.join("\n");
 }

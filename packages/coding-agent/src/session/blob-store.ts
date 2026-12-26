@@ -8,7 +8,7 @@ import {
 	isBlobRef,
 	parseBlobRef as parseCanonicalBlobRef,
 } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { isEexist, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, isEexist, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
 export { BLOB_HASH_RE, BLOB_PREFIX, isBlobRef };
@@ -57,6 +57,36 @@ export interface BlobPutResult {
 	get ref(): string;
 }
 
+function blobPutResult(dir: string, hash: string, extension?: string): BlobPutResult {
+	const blobPath = path.join(dir, hash);
+	const ext = normalizeBlobExtension(extension);
+	return {
+		hash,
+		path: blobPath,
+		displayPath: ext ? `${blobPath}.${ext}` : blobPath,
+		get ref() {
+			return `${BLOB_PREFIX}${hash}`;
+		},
+	};
+}
+
+/** Locate a cached attachment for display without decoding its content. */
+export function cachedBlobDisplayPath(
+	data: string,
+	mimeType: string | undefined,
+	dir = getBlobsDir(),
+): string | undefined {
+	const hash = parseCanonicalBlobRef(data);
+	if (!hash) return undefined;
+	const { displayPath } = blobPutResult(dir, hash, blobExtensionForImageMimeType(mimeType));
+	return fs.statSync(displayPath, { throwIfNoEntry: false })?.isFile() ? displayPath : undefined;
+}
+
+/** Prefer the typed file for opening an attachment; the canonical file also works. */
+export function cachedImageAttachment(data: string, mimeType?: string): string | undefined {
+	return cachedBlobDisplayPath(data, mimeType) ?? (mimeType ? cachedBlobDisplayPath(data, undefined) : undefined);
+}
+
 /**
  * Content-addressed blob store for externalizing large binary data (images) from session JSONL files.
  *
@@ -72,7 +102,8 @@ export interface BlobPutResult {
 /** Whether `file` already holds `size` bytes; a shorter file is a torn write. */
 async function hasCompleteFile(file: string, size: number): Promise<boolean> {
 	try {
-		return (await fsp.stat(file)).size === size;
+		const stored = await fsp.stat(file);
+		return stored.isFile() && stored.size === size;
 	} catch {
 		return false;
 	}
@@ -127,10 +158,11 @@ function writeFileAtomicSync(target: string, data: Buffer): void {
 	}
 }
 
-async function writeFileAtomic(target: string, data: Buffer): Promise<void> {
+async function writeFileAtomic(target: string, data: Buffer | string, size: number): Promise<void> {
 	const tempPath = blobStagingPath(target);
 	try {
-		await Bun.write(tempPath, data);
+		if (typeof data === "string") await fsp.copyFile(data, tempPath);
+		else await Bun.write(tempPath, data);
 		await fsp.rename(tempPath, target);
 	} catch (err) {
 		try {
@@ -138,17 +170,18 @@ async function writeFileAtomic(target: string, data: Buffer): Promise<void> {
 		} catch {
 			// Never staged, or already renamed away.
 		}
-		if (await hasCompleteFile(target, data.length)) return;
+		if (await hasCompleteFile(target, size)) return;
 		throw err;
 	}
 }
 
-async function ensureDisplayPath(blobPath: string, displayPath: string, data: Buffer): Promise<void> {
-	if (displayPath === blobPath) return;
-	if (await hasCompleteFile(displayPath, data.length)) return;
+async function ensureDisplayPath(blobPath: string, displayPath: string, data: Buffer | number): Promise<boolean> {
+	if (displayPath === blobPath) return false;
+	const size = typeof data === "number" ? data : data.length;
+	if (await hasCompleteFile(displayPath, size)) return false;
 	try {
 		await fsp.link(blobPath, displayPath);
-		return;
+		return true;
 	} catch (err) {
 		// EEXIST here is a torn sidecar or a racing writer: replace it.
 		if (!isEexist(err)) {
@@ -159,7 +192,8 @@ async function ensureDisplayPath(blobPath: string, displayPath: string, data: Bu
 			});
 		}
 	}
-	await writeFileAtomic(displayPath, data);
+	await writeFileAtomic(displayPath, typeof data === "number" ? blobPath : data, size);
+	return true;
 }
 
 function ensureDisplayPathSync(blobPath: string, displayPath: string, data: Buffer): void {
@@ -201,6 +235,8 @@ export interface SessionBlobTier {
 	 * blob to `visit` before the next batch is read.
 	 */
 	read(hashes: readonly string[], visit: (hash: string, data: Buffer) => Promise<void>): Promise<void>;
+	/** Write one blob to the caller's staging path without buffering it whole. Return the byte count. */
+	readToFile?(hash: string, destination: string): Promise<number>;
 	/**
 	 * Rewrite each of `hashes`' rows whose bytes do not hash to its key, from
 	 * `local`'s bytes when they do; answers how many it rewrote.
@@ -245,17 +281,8 @@ export class BlobStore {
 	 */
 	async put(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> {
 		const hash = blobHash(data, options?.hash);
-		const blobPath = path.join(this.dir, hash);
-		const extension = normalizeBlobExtension(options?.extension);
-		const displayPath = extension ? `${blobPath}.${extension}` : blobPath;
-		const result = {
-			hash,
-			path: blobPath,
-			displayPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
+		const result = blobPutResult(this.dir, hash, options?.extension);
+		const { path: blobPath, displayPath } = result;
 
 		// Content-addressed: a same-length file already holds these bytes. A
 		// shorter one is a torn write and is rewritten.
@@ -266,10 +293,43 @@ export class BlobStore {
 			if (!isEnoent(err)) throw err;
 		}
 		if (!stored || stored.size !== data.length || !(await touchReusedBlob(blobPath, stored.mtimeMs))) {
-			await writeFileAtomic(blobPath, data);
+			await writeFileAtomic(blobPath, data, data.length);
 		}
 		await ensureDisplayPath(blobPath, displayPath, data);
 		return result;
+	}
+
+	/** Verify and move a caller-owned staging file on the blob store's filesystem. */
+	async putFile(source: string, options: { hash: string; extension?: string }): Promise<BlobPutResult> {
+		const { hash, extension } = options;
+		if (!BLOB_HASH_RE.test(hash)) throw new Error("Invalid session blob hash");
+		const digest = new Bun.SHA256();
+		const buffer = Buffer.allocUnsafe(1024 * 1024);
+		let size = 0;
+		const file = await fsp.open(source, "r");
+		try {
+			for (;;) {
+				const { bytesRead } = await file.read(buffer);
+				if (bytesRead === 0) break;
+				digest.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+				size += bytesRead;
+			}
+		} finally {
+			await file.close();
+		}
+		if (digest.digest("hex") !== hash) throw new Error(`Session blob does not hash to ${hash}`);
+		const result = blobPutResult(this.dir, hash, extension);
+		await fsp.rename(source, result.path);
+		await ensureDisplayPath(result.path, result.displayPath, size);
+		return result;
+	}
+
+	/** Retry a typed sidecar from the verified canonical file without reading its bytes. */
+	async restoreDisplayPath(hash: string, extension: string): Promise<boolean> {
+		if (!BLOB_HASH_RE.test(hash)) return false;
+		const { path: blobPath, displayPath } = blobPutResult(this.dir, hash, extension);
+		const size = await this.size(hash);
+		return size !== null && (await ensureDisplayPath(blobPath, displayPath, size));
 	}
 
 	/**
@@ -279,17 +339,8 @@ export class BlobStore {
 	 */
 	putSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
 		const hash = blobHash(data, options?.hash);
-		const blobPath = path.join(this.dir, hash);
-		const extension = normalizeBlobExtension(options?.extension);
-		const displayPath = extension ? `${blobPath}.${extension}` : blobPath;
-		const result = {
-			hash,
-			path: blobPath,
-			displayPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
+		const result = blobPutResult(this.dir, hash, options?.extension);
+		const { path: blobPath, displayPath } = result;
 		const stored = fs.statSync(blobPath, { throwIfNoEntry: false });
 		if (!stored || stored.size !== data.length || !touchReusedBlobSync(blobPath, stored.mtimeMs)) {
 			try {
@@ -304,13 +355,17 @@ export class BlobStore {
 		return result;
 	}
 
-	/** Read blob by hash, returns Buffer or null if not found. */
-	async get(hash: string): Promise<Buffer | null> {
+	/** Detached consumers lose the retained digest when these bytes become inline image data. */
+	async get(hash: string, verifyHash = false): Promise<Buffer | null> {
 		const blobPath = path.join(this.dir, hash);
 		try {
 			const file = Bun.file(blobPath);
 			const ab = await file.arrayBuffer();
-			return Buffer.from(ab);
+			const buffer = Buffer.from(ab);
+			if (verifyHash && blobHash(buffer, undefined) !== hash) {
+				throw new Error(`Session blob does not hash to ${hash}`);
+			}
+			return buffer;
 		} catch (err) {
 			if (isEnoent(err)) return null;
 			throw err;
@@ -433,11 +488,11 @@ export function externalizeImageDataSync(
  * If the data is not a blob reference, returns it unchanged.
  * If the blob is missing, logs a warning and returns the reference as-is.
  */
-export async function resolveImageDataUrl(blobStore: BlobStore, data: string): Promise<string> {
+export async function resolveImageDataUrl(blobStore: BlobStore, data: string, verifyHash = false): Promise<string> {
 	const hash = parseBlobRef(data);
 	if (!hash) return data;
 
-	const buffer = await blobStore.get(hash);
+	const buffer = await blobStore.get(hash, verifyHash);
 	if (!buffer) {
 		logger.warn("Blob not found for persisted image data URL", { hash });
 		return data;
@@ -461,16 +516,15 @@ export function resolveImageDataUrlSync(blobStore: BlobStore, data: string): str
 /**
  * Resolve a blob reference back to base64 data.
  * If the data is not a blob reference, returns it unchanged.
- * If the blob is missing, logs a warning and returns a placeholder.
  */
-export async function resolveImageData(blobStore: BlobStore, data: string): Promise<string> {
+export async function resolveImageData(blobStore: BlobStore, data: string, verifyHash = false): Promise<string> {
 	const hash = parseBlobRef(data);
 	if (!hash) return data;
 
-	const buffer = await blobStore.get(hash);
+	const buffer = await blobStore.get(hash, verifyHash);
 	if (!buffer) {
 		logger.warn("Blob not found for image reference", { hash });
-		return data; // Return the ref as-is; downstream will see invalid base64 but won't crash
+		return data;
 	}
 	return buffer.toString("base64");
 }
