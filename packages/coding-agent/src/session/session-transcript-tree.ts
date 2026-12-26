@@ -115,29 +115,37 @@ export async function copyTranscriptTree(
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
 		const placed = (await storage.exists(to))
-			? to.endsWith(".jsonl") && (await copyIntoEmptyTranscript(storage, from, to))
-			: await copyTranscript(storage, from, to);
+			? to.endsWith(".jsonl") && (await copyTranscriptIfSize(storage, from, to, 0))
+			: storage instanceof FileSessionStorage
+				? await copyTranscriptIfSize(storage, from, to, null)
+				: await copyTranscript(storage, from, to);
 		if (!placed) continue;
 		copied.push({ from, to });
 	}
 	return copied;
 }
 
-async function copyIntoEmptyTranscript(storage: SessionStorage, from: string, to: string): Promise<boolean> {
+async function copyTranscriptIfSize(
+	storage: SessionStorage,
+	from: string,
+	to: string,
+	expectedSize: 0 | null,
+): Promise<boolean> {
 	try {
-		if (storage instanceof FileSessionStorage) return await storage.copyIntoEmptyJournal(from, to);
-		if (storage.statSync(to).size !== 0) return false;
-		// Stage the source before publishing, so a failed read leaves the marker in place. The
-		// atomic write checks the size on the shared store after the staged body is ready.
+		if (expectedSize === 0) {
+			if (storage instanceof FileSessionStorage) return await storage.copyIntoEmptyJournal(from, to);
+			if (storage.statSync(to).size !== 0) return false;
+		}
+		// A failed source read must leave the destination untouched.
 		await using temp = await TempDir.create();
 		const staged = temp.join("journal");
 		const before = (await storage.readSpend?.([from]))?.get(from);
 		await retryRacedRead(() => pipeline(transcriptByteChunks(from, storage), fs.createWriteStream(staged)));
 		const file = Bun.file(staged);
-		if (file.size === 0) return false;
+		if (expectedSize === 0 && file.size === 0) return false;
 		const after = before === undefined ? undefined : (await storage.readSpend?.([from]))?.get(from);
 		const spendCost = after === before ? after : undefined;
-		const options = { expectedSize: 0, spendCost };
+		const options = { expectedSize, spendCost };
 		if (storage.writeLinesAtomic) {
 			await storage.writeLinesAtomic(to, stagedTranscriptText(staged), options);
 		} else {

@@ -1439,24 +1439,41 @@ async function writeJournalCopy(
 	target: string,
 	replace: boolean,
 	slice: CopySlice,
+	publishStart?: (create: () => number) => number,
 ): Promise<fs.BigIntStats> {
 	const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (replace ? fs.constants.O_TRUNC : fs.constants.O_EXCL);
 	const from = fs.openSync(source, "r");
 	let to: number | undefined;
 	try {
-		to = fs.openSync(target, flags, fs.fstatSync(from).mode & 0o7777);
+		const mode = fs.fstatSync(from).mode & 0o7777;
 		const buffer = Buffer.allocUnsafe(COPY_CHUNK);
 		let at = 0;
-		for (;;) {
-			const read = fs.readSync(from, buffer, 0, buffer.length, at);
-			if (read === 0) break;
+		let read = 0;
+		const writeChunk = (fd: number): void => {
 			let written = 0;
-			while (written < read) written += fs.writeSync(to, buffer, written, read - written, at + written);
+			while (written < read) written += fs.writeSync(fd, buffer, written, read - written, at + written);
 			at += read;
+		};
+		// A retry must not see a newly opened destination as an empty marker while its first bytes are pending.
+		const create = (): number => {
+			const fd = fs.openSync(target, flags, mode);
+			try {
+				read = fs.readSync(from, buffer, 0, buffer.length, at);
+				writeChunk(fd);
+				return fd;
+			} catch (err) {
+				fs.closeSync(fd);
+				throw err;
+			}
+		};
+		to = publishStart ? publishStart(create) : create();
+		while (read > 0) {
 			await yieldSlice(slice);
+			read = fs.readSync(from, buffer, 0, buffer.length, at);
+			writeChunk(to);
 		}
 		// The mode the open could not set (an existing file a move truncates, or a umask narrower than the source).
-		fs.fchmodSync(to, fs.fstatSync(from).mode & 0o7777);
+		fs.fchmodSync(to, mode);
 		return fs.fstatSync(to, { bigint: true });
 	} finally {
 		fs.closeSync(from);
@@ -1532,6 +1549,7 @@ export async function copyTreeJournals(
 	// One clock for the whole tree: a per-journal clock never reaches the slice, because a small journal's copy,
 	// its summary read and its sidecar write are each far under it while five hundred of them are not.
 	const slice: CopySlice = { since: performance.now(), yields: 0 };
+	const storage = new FileSessionStorage();
 	await walkTreeJournals(from, "", (rel, file) => journals.push({ rel, file }), failed);
 	for (const { rel, file } of journals) {
 		const target = path.join(to, rel);
@@ -1543,10 +1561,11 @@ export async function copyTreeJournals(
 				fs.mkdirSync(path.dirname(target), { recursive: true });
 				let written: fs.BigIntStats | undefined;
 				try {
-					written = await writeJournalCopy(file, target, options.replace, slice);
+					written = await storage.copyJournal(file, target, options.replace, slice);
 				} catch (err) {
-					if (options.replace || !isEexist(err)) throw err;
-					const repaired = await new FileSessionStorage().copyIntoEmptyJournal(file, target, held, slice);
+					if (options.replace || !isEexist(err) || !fs.statSync(target, { throwIfNoEntry: false })?.isFile())
+						throw err;
+					const repaired = await storage.copyIntoEmptyJournal(file, target, held, slice);
 					if (!repaired) await repairMatchingCopy(file, target, slice);
 				}
 				if (written) publishCopiedSpend(file, target, held, written);
@@ -1740,6 +1759,11 @@ const UNREAD_MARK_TRIES = 64;
  * destination gets is written by the journal copy, for the bytes it put there.
  */
 export function notJournalOrSidecar(source: string): boolean {
+	const name = path.basename(source);
+	// A lockfile copied from a live source would make the destination wait for the source's process.
+	if (name.startsWith(".") && (name.endsWith(".jsonl.lock") || name.endsWith(".jsonl.lock.os"))) {
+		return !fs.lstatSync(source, { throwIfNoEntry: false })?.isFile();
+	}
 	return journalKind(source) === "other";
 }
 
@@ -1800,11 +1824,6 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#publishLock = options?.publishLock;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
-		// Ensure parent directory exists
-		const dir = path.dirname(fpath);
-		if (!fs.existsSync(dir)) {
-			fs.mkdirSync(dir, { recursive: true });
-		}
 		// Open file once, keep fd for lifetime
 		this.#fd = fs.openSync(
 			fpath,
@@ -2729,18 +2748,13 @@ export class FileSessionStorage implements SessionStorage {
 	 * first and released last, so the lockfile claim below only ever runs
 	 * while this process provably owns the name.
 	 */
-	#withPublishLock(fpath: string, task: () => void): void {
+	#withPublishLock<T>(fpath: string, task: () => T): T {
 		const lockPath = this.#publishLockPath(fpath);
-		// The lock lives beside the session file: the directory may not exist
-		// yet when the first publish creates it (writeTextSync creates it for
-		// the temp file, but the lock claim runs first). Match that behavior
-		// so a first publish to a new directory does not fail with ENOENT.
-		this.ensureDirSync(path.dirname(lockPath));
 		const osGate = this.#acquireOsPublishLock(fpath, this.#osGatePath(lockPath));
 		try {
 			this.#acquirePublishLock(fpath, lockPath);
 			try {
-				task();
+				return task();
 			} finally {
 				this.#releasePublishLock(fpath, lockPath);
 			}
@@ -3017,7 +3031,7 @@ export class FileSessionStorage implements SessionStorage {
 		// A symlinked transcript is rewritten through its referent: the rename
 		// below would otherwise replace the link and strand the transcript it
 		// points at.
-		const target = sessionPublishTarget(fpath);
+		const target = options?.expectedSize === null ? fpath : sessionPublishTarget(fpath);
 		const dir = path.dirname(target);
 		this.ensureDirSync(dir);
 		const tempPath = sessionStagingPath(target);
@@ -3036,13 +3050,7 @@ export class FileSessionStorage implements SessionStorage {
 		// rename and the spend summary that names what it renamed in.
 		try {
 			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
-				try {
-					this.renameSync(tempPath, target);
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
-				}
+				this.#publishStaged(tempPath, target, options);
 				if (staged && options?.spendCost !== undefined) stampWholeSpend(target, fpath, options.spendCost, staged);
 			});
 		} catch (err) {
@@ -3056,26 +3064,26 @@ export class FileSessionStorage implements SessionStorage {
 	 * file as the write leaves it ({@link restampSpendSidecar}): a title changes no spend.
 	 */
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
-		const fd = fs.openSync(fpath, "r+");
-		try {
-			const held = heldSpend(fpath, fd);
-			const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
-			let offset = 0;
-			while (offset < buf.length) {
-				const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-				if (written === 0) {
-					throw new Error("Short write");
+		const target = sessionPublishTarget(fpath);
+		this.#withPublishLock(target, () => {
+			const fd = fs.openSync(target, "r+");
+			try {
+				const held = heldSpend(fpath, fd);
+				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
+				let offset = 0;
+				while (offset < buf.length) {
+					const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+					if (written === 0) throw new Error("Short write");
+					offset += written;
 				}
-				offset += written;
+				noteOwnChange(fpath, fs.fstatSync(fd, { bigint: true }));
+				if (held) restampSpendSidecar(fpath, fd, held);
+			} catch (err) {
+				throw toError(err);
+			} finally {
+				fs.closeSync(fd);
 			}
-			// This process's own write: a writer of the journal meets no foreign change for it.
-			noteOwnChange(fpath, fs.fstatSync(fd, { bigint: true }));
-			if (held) restampSpendSidecar(fpath, fd, held);
-		} catch (err) {
-			throw toError(err);
-		} finally {
-			fs.closeSync(fd);
-		}
+		});
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -3252,6 +3260,7 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async writeText(path: string, content: string): Promise<void> {
+		if (path.endsWith(".jsonl")) return this.writeTextAtomic(path, content);
 		await Bun.write(path, content, { createPath: true });
 	}
 
@@ -3269,6 +3278,11 @@ export class FileSessionStorage implements SessionStorage {
 			return this.writeTextAtomic(fpath, Array.from(lines).join(""), options);
 		}
 		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
+	}
+
+	copyJournal(source: string, target: string, replace: boolean, slice: CopySlice): Promise<fs.BigIntStats> {
+		const lockTarget = replace ? sessionPublishTarget(target) : target;
+		return writeJournalCopy(source, target, replace, slice, create => this.#withPublishLock(lockTarget, create));
 	}
 
 	/** Recover a zero-byte journal without replacing a writer's publication at the same path. */
@@ -3311,7 +3325,7 @@ export class FileSessionStorage implements SessionStorage {
 		replaceEmpty = false,
 	): Promise<boolean> {
 		let published = false;
-		const target = replaceEmpty ? fpath : sessionPublishTarget(fpath);
+		const target = replaceEmpty || options?.expectedSize === null ? fpath : sessionPublishTarget(fpath);
 		const dir = path.resolve(target, "..");
 		const tempPath = sessionStagingPath(target);
 		await fs.promises.mkdir(dir, { recursive: true });
@@ -3328,20 +3342,13 @@ export class FileSessionStorage implements SessionStorage {
 				this.#discardTemp(tempPath, target);
 				return false;
 			}
-			// Appenders and rewrites share the lock across the guard and the publication.
+			// A replacement must hold the lock from the last check through publication.
 			this.#withPublishLock(target, () => {
 				if (options?.commitGuard && !options.commitGuard()) {
 					this.#discardTemp(tempPath, target);
 					return;
 				}
-				this.#assertExpectedSize(target, options?.expectedSize);
-				try {
-					this.renameSync(tempPath, target);
-				} catch (err) {
-					// Moving the empty file aside before replacing it would hide the marker from readers.
-					if (replaceEmpty || !hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
-				}
+				this.#publishStaged(tempPath, target, options, replaceEmpty);
 				if (staged && options?.spendCost !== undefined) stampWholeSpend(target, fpath, options.spendCost, staged);
 				published = true;
 			});
@@ -3352,11 +3359,34 @@ export class FileSessionStorage implements SessionStorage {
 		return published;
 	}
 
-	/**
-	 * Sync rename hook. Split from `rename` so `writeTextAtomic` can perform its
-	 * guard-then-publish step without a yield, and so tests can inject
-	 * Windows-style EPERM at the sync layer used by the atomic path.
-	 */
+	#publishStaged(
+		tempPath: string,
+		target: string,
+		options: WriteTextAtomicOptions | undefined,
+		replaceEmpty = false,
+	): void {
+		if (options?.expectedSize === null) {
+			// Even a writer outside this lock can take a free name. The kernel must test absence at publication.
+			try {
+				fs.linkSync(tempPath, target);
+			} catch (err) {
+				if (!isEexist(err)) throw err;
+				const actualSize = fs.lstatSync(target, { throwIfNoEntry: false })?.size ?? null;
+				throw new SessionWriteConflictError(target, null, actualSize);
+			}
+			this.#discardTemp(tempPath, target);
+			return;
+		}
+		this.#assertExpectedSize(target, options?.expectedSize);
+		try {
+			this.renameSync(tempPath, target);
+		} catch (err) {
+			// Moving the empty file aside before replacing it would hide the marker from readers.
+			if (replaceEmpty || !hasFsCode(err, "EPERM")) throw err;
+			this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+		}
+	}
+
 	renameSync(source: string, target: string): void {
 		fs.renameSync(source, target);
 	}
@@ -3447,19 +3477,20 @@ export class FileSessionStorage implements SessionStorage {
 	 * a rename moves the file's change time).
 	 */
 	async rename(path: string, nextPath: string): Promise<void> {
-		const held = heldJournalSpend(path);
-		try {
-			await fs.promises.rename(path, nextPath);
-		} catch (err) {
-			throw toError(err);
-		}
-		moveSpendSidecar(path, nextPath, held);
+		this.#withPublishLock(nextPath, () => {
+			const held = heldJournalSpend(path);
+			this.renameSync(path, nextPath);
+			moveSpendSidecar(path, nextPath, held);
+		});
 	}
 
 	/** Remove `path`; a journal's spend sidecar goes with it. */
 	async unlink(path: string): Promise<void> {
-		await fs.promises.unlink(path);
-		removeSpendSidecar(path);
+		if (!path.endsWith(".jsonl")) return fs.promises.unlink(path);
+		this.#withPublishLock(path, () => {
+			fs.unlinkSync(path);
+			removeSpendSidecar(path);
+		});
 	}
 
 	/**
@@ -3495,12 +3526,18 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	openWriter(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
-		const lockPath = this.#publishLockPath(fpath);
+		const target = sessionPublishTarget(fpath);
+		const lockPath = this.#publishLockPath(target);
 		const gatePath = this.#osGatePath(lockPath);
-		return new FileSessionStorageWriter(fpath, {
-			...options,
-			publishLock: (append, landed) => this.#withAppendLock(fpath, lockPath, gatePath, append, landed),
-		});
+		this.ensureDirSync(path.dirname(fpath));
+		return this.#withPublishLock(
+			target,
+			() =>
+				new FileSessionStorageWriter(fpath, {
+					...options,
+					publishLock: (append, landed) => this.#withAppendLock(fpath, lockPath, gatePath, append, landed),
+				}),
+		);
 	}
 
 	/** Run a synchronous session mutation under its cross-process lock. */
@@ -3515,6 +3552,7 @@ export class FileSessionStorage implements SessionStorage {
 	 * Throws {@link SessionLockError} while another writer holds the lock.
 	 */
 	replaceSessionFileSync(fpath: string, replacement: string, unchanged: () => boolean): boolean {
+		this.ensureDirSync(path.dirname(fpath));
 		let replaced = false;
 		this.#withPublishLock(fpath, () => {
 			if (!unchanged()) return;

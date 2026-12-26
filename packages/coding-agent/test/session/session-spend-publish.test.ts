@@ -28,7 +28,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { listTreeJournals } from "@oh-my-pi/pi-coding-agent/modes/subagent-spend-tracker";
-import { copyTranscript } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
+import {
+	copyTranscript,
+	copyTranscriptTree,
+	type TranscriptPlacement,
+} from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { MEMORY_STORES, memoryWindowStore } from "../helpers/memory-window-store";
 import { assistant, toolResult, usage, user } from "./resume-tail-fixture";
@@ -910,7 +914,12 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			if (kind === "file") {
 				const open = fs.openSync;
 				const openStage = spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
-					if (!raced && String(file).startsWith(path.join(path.dirname(target), ".Lost.jsonl."))) {
+					const candidate = String(file);
+					if (
+						!raced &&
+						candidate.startsWith(path.join(path.dirname(target), ".Lost.jsonl.")) &&
+						candidate.endsWith(".tmp")
+					) {
 						raced = true;
 						new FileSessionStorage().writeTextSync(target, winner, { spendCost: 3 });
 					}
@@ -939,6 +948,245 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			expect(raced).toBe(true);
 			expect(await storage.readText(target)).toBe(winner);
 			expect(await spendOf(storage, target)).toBe(3);
+		},
+		TIMEOUT,
+	);
+
+	it.each(["rename", "tree replacement", "raw write"])(
+		"preserves a real journal published by another process after the file guard (%s)",
+		async operation => {
+			const { storage, dir } = await openStore("file", "file");
+			const sourceSession = path.join(dir, "src.jsonl");
+			const destSession = path.join(dir, "dst.jsonl");
+			const target = path.join(dir, "dst", "Lost.jsonl");
+			const real = path.join(dir, "competing", "Lost.jsonl");
+			const winner = journalLine("dstwwwww", 3);
+			await storage.writeTextAtomic(sourceSession, "");
+			await storage.writeTextAtomic(destSession, "");
+			await storage.writeTextAtomic(path.join(dir, "src", "Lost.jsonl"), journalLine("lostlost", 1.5));
+			await storage.writeTextAtomic(target, "");
+			await storage.writeTextAtomic(real, winner, { spendCost: 3 });
+			const rename = FileSessionStorage.prototype.renameSync;
+			const module = new URL("../../src/session/session-storage.ts", import.meta.url).href;
+			const script = `
+				import * as path from "node:path";
+				import { copyTreeJournals, FileSessionStorage, SessionLockError } from ${JSON.stringify(module)};
+				const [operation, source, destination] = process.argv.slice(-3);
+				try {
+					const storage = new FileSessionStorage();
+					if (operation === "rename") {
+						await storage.rename(source, destination);
+					} else if (operation === "raw write") {
+						await storage.writeText(destination, await storage.readText(source));
+					} else {
+						const { failed } = await copyTreeJournals(path.dirname(source), path.dirname(destination), { replace: true });
+						if (failed.length > 0) {
+							if (!failed[0].includes("holds the publish lock")) throw new Error(failed.join("\\n"));
+							console.log("blocked");
+							process.exit(0);
+						}
+					}
+					console.log("published");
+				} catch (error) {
+					if (!(error instanceof SessionLockError)) throw error;
+					console.log("blocked");
+				}
+			`;
+			const publish = (): string => {
+				const child = Bun.spawnSync({
+					cmd: [process.execPath, "-e", script, operation, real, target],
+					stdout: "pipe",
+					stderr: "pipe",
+					timeout: 10_000,
+				});
+				if (child.exitCode !== 0) throw new Error(child.stderr.toString());
+				return child.stdout.toString().trim();
+			};
+			let first: string | undefined;
+			const observer = spyOn(FileSessionStorage.prototype, "renameSync").mockImplementation(
+				function (this: FileSessionStorage, from, to) {
+					if (to === target && first === undefined) {
+						first = publish();
+						if (first === "published") expect(fs.readFileSync(target, "utf8")).toBe(winner);
+					}
+					rename.call(this, from, to);
+				},
+			);
+			try {
+				await copySessionArtifacts(sourceSession, destSession, storage);
+			} finally {
+				observer.mockRestore();
+			}
+			if (first === "blocked") expect(publish()).toBe("published");
+			expect(await storage.readText(target)).toBe(winner);
+			expect(first).toBe("blocked");
+			expect(await spendOf(storage, target)).toBe(operation === "raw write" ? "unknown" : 3);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"keeps a journal and its spend when the exclusive tree copier publishes during marker creation",
+		async () => {
+			const { storage, dir } = await openStore("file", "file");
+			const from = path.join(dir, "src");
+			const competing = path.join(dir, "competing");
+			const to = path.join(dir, "dst");
+			const name = "Worker.jsonl";
+			const target = path.join(to, name);
+			const winner = journalLine("dstwwwww", 3);
+			await storage.writeTextAtomic(path.join(from, name), journalLine("lostlost", 1.5), { spendCost: 1.5 });
+			await storage.writeTextAtomic(path.join(competing, name), winner, { spendCost: 3 });
+			const rename = FileSessionStorage.prototype.renameSync;
+			const link = fs.linkSync;
+			const module = new URL("../../src/session/session-storage.ts", import.meta.url).href;
+			const script = `
+				import { copyTreeJournals, FileSessionStorage } from ${JSON.stringify(module)};
+				const [source, destination, target] = process.argv.slice(-3);
+				const copied = await copyTreeJournals(source, destination, { replace: false });
+				const storage = new FileSessionStorage();
+				const body = await storage.exists(target) ? await storage.readText(target) : undefined;
+				const spend = (await storage.readSpend([target])).get(target);
+				console.log(JSON.stringify({ failed: copied.failed, body, spend }));
+			`;
+			const publish = (): { failed: string[]; body?: string; spend?: number } => {
+				const child = Bun.spawnSync({
+					cmd: [process.execPath, "-e", script, competing, to, target],
+					stdout: "pipe",
+					stderr: "pipe",
+					timeout: 10_000,
+				});
+				if (child.exitCode !== 0) throw new Error(child.stderr.toString());
+				return JSON.parse(child.stdout.toString());
+			};
+			let first: { failed: string[]; body?: string; spend?: number } | undefined;
+			const race = (destination: fs.PathLike): void => {
+				if (destination === target && first === undefined) {
+					expect(fs.existsSync(target)).toBe(false);
+					first = publish();
+					if (first.failed.length === 0) expect(first).toEqual({ failed: [], body: winner, spend: 3 });
+				}
+			};
+			const renameObserver = spyOn(FileSessionStorage.prototype, "renameSync").mockImplementation(
+				function (this: FileSessionStorage, source, destination) {
+					race(destination);
+					rename.call(this, source, destination);
+				},
+			);
+			const linkObserver = spyOn(fs, "linkSync").mockImplementation((source, destination) => {
+				race(destination);
+				link(source, destination);
+			});
+			try {
+				await markUncopiedJournals(storage, from, to);
+			} finally {
+				linkObserver.mockRestore();
+				renameObserver.mockRestore();
+			}
+			expect(first).toBeDefined();
+			if (first?.failed.length) {
+				expect(first.failed[0]).toContain("holds the publish lock");
+				expect(publish()).toEqual({ failed: [], body: winner, spend: 3 });
+			}
+			expect(await storage.readText(target)).toBe(winner);
+			expect(await spendOf(storage, target)).toBe(3);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"refuses to publish a marker over a journal created without the file lock",
+		async () => {
+			const { storage, dir } = await openStore("file", "file");
+			const from = path.join(dir, "src");
+			const to = path.join(dir, "dst");
+			const name = "Worker.jsonl";
+			const target = path.join(to, name);
+			const winner = journalLine("dstwwwww", 3);
+			await storage.writeTextAtomic(path.join(from, name), journalLine("lostlost", 1.5));
+			const rename = FileSessionStorage.prototype.renameSync;
+			const link = fs.linkSync;
+			let injected = false;
+			const race = (destination: fs.PathLike): void => {
+				if (destination !== target || injected) return;
+				fs.writeFileSync(target, winner, { flag: "wx" });
+				injected = true;
+			};
+			const renameObserver = spyOn(FileSessionStorage.prototype, "renameSync").mockImplementation(
+				function (this: FileSessionStorage, source, destination) {
+					race(destination);
+					rename.call(this, source, destination);
+				},
+			);
+			const linkObserver = spyOn(fs, "linkSync").mockImplementation((source, destination) => {
+				race(destination);
+				link(source, destination);
+			});
+			try {
+				expect(await markUncopiedJournals(storage, from, to)).toEqual({ unmarked: [] });
+			} finally {
+				linkObserver.mockRestore();
+				renameObserver.mockRestore();
+			}
+			expect(injected).toBe(true);
+			expect(await storage.readText(target)).toBe(winner);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"keeps a journal published after the filesystem transcript copier checked absence",
+		async () => {
+			const { storage, dir } = await openStore("file", "file");
+			const from = path.join(dir, "src");
+			const to = path.join(dir, "dst");
+			const target = path.join(to, "Worker.jsonl");
+			const winner = journalLine("dstwwwww", 3);
+			await storage.writeTextAtomic(path.join(from, "Worker.jsonl"), journalLine("lostlost", 1.5));
+			const exists = storage.exists.bind(storage);
+			let injected = false;
+			const observer = spyOn(storage, "exists").mockImplementation(async file => {
+				const present = await exists(file);
+				if (file === target && !present && !injected) {
+					injected = true;
+					await new FileSessionStorage().writeTextAtomic(target, winner, { spendCost: 3 });
+				}
+				return present;
+			});
+			let copied: TranscriptPlacement[];
+			try {
+				copied = await copyTranscriptTree(storage, from, to);
+			} finally {
+				observer.mockRestore();
+			}
+			expect(injected).toBe(true);
+			expect(await storage.readText(target)).toBe(winner);
+			expect(await spendOf(storage, target)).toBe(3);
+			expect(copied).toEqual([]);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"copies a journal while its source has a live publication lock",
+		async () => {
+			const { storage, dir } = await openStore("file", "file");
+			const sourceSession = path.join(dir, "src.jsonl");
+			const destSession = path.join(dir, "dst.jsonl");
+			const body = journalLine("srcwwwww", 1.5);
+			await storage.writeTextAtomic(sourceSession, "");
+			await storage.writeTextAtomic(destSession, "");
+			await storage.writeTextAtomic(path.join(dir, "src", "Worker.jsonl"), body, { spendCost: 1.5 });
+			fs.writeFileSync(path.join(dir, "src", ".Worker.jsonl.lock"), `${process.pid}:${Date.now()}\n`, {
+				flag: "wx",
+			});
+
+			await copySessionArtifacts(sourceSession, destSession, storage);
+
+			const target = path.join(dir, "dst", "Worker.jsonl");
+			expect(await storage.readText(target)).toBe(body);
+			expect(await spendOf(storage, target)).toBe(1.5);
+			expect(artifactsCopyPending(destSession)).toBe(false);
 		},
 		TIMEOUT,
 	);
@@ -1112,18 +1360,16 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			const cp = spyOn(fs.promises, "cp").mockImplementation((async () => {
 				throw Object.assign(new Error("EIO: injected copy failure"), { code: "EIO" });
 			}) as typeof realCp);
-			const realOpen = fs.openSync;
-			const open = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof realOpen>) => {
-				if (String(args[0]) === two && (Number(args[1]) & fs.constants.O_EXCL) === 0) {
-					throw Object.assign(new Error("ENOSPC: injected create failure"), { code: "ENOSPC" });
-				}
-				return realOpen(...args);
-			}) as typeof realOpen);
+			const write = storage.writeLinesAtomic.bind(storage);
+			const writeSpy = spyOn(storage, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
+				if (file === two) throw Object.assign(new Error("ENOSPC: injected create failure"), { code: "ENOSPC" });
+				await write(file, lines, options);
+			});
 			try {
 				await copySessionArtifacts(sourceSession, destSession, storage);
 			} finally {
 				cp.mockRestore();
-				open.mockRestore();
+				writeSpy.mockRestore();
 			}
 			// Per journal: the one the second copier recovered is a real copy with its own bytes; the one no copier
 			// wrote is an empty journal that reads unknown, named by walking the source itself.
