@@ -370,6 +370,7 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	reportedPrefixDroppedThinking: Set<string>;
 	/** Account-scoped message-thread chains per routing session. */
 	threads: AnthropicThreadChains;
+	cachePrefixes: Map<string, AnthropicCachePrefix>;
 };
 
 function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
@@ -378,8 +379,10 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		prefixDroppedThinkingBlocks: new Set(),
 		reportedPrefixDroppedThinking: new Set(),
 		threads: new Map(),
+		cachePrefixes: new Map(),
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
+			state.cachePrefixes.delete(sessionId);
 			stopClaudeCacheKeepalive(sessionId);
 		},
 		close: () => {
@@ -387,6 +390,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			state.prefixDroppedThinkingBlocks.clear();
 			state.reportedPrefixDroppedThinking.clear();
 			state.threads.clear();
+			state.cachePrefixes.clear();
 		},
 	} as AnthropicProviderSessionState;
 	for (const flag of LEARNED_FLAGS) state[flag] = false;
@@ -449,6 +453,7 @@ function getAnthropicProviderSessionState(
 		existing.cacheControlUnsupported ??= false;
 		existing.cacheControlOptionsUnsupported ??= false;
 		existing.threads ??= new Map();
+		existing.cachePrefixes ??= new Map();
 	} else {
 		store.set(key, state);
 	}
@@ -1276,6 +1281,13 @@ function applyCompactionIterationUsage(usage: Usage, source: AnthropicWireUsage)
 	return true;
 }
 
+function isAnthropicCacheExtentAmbiguous(usage: AnthropicWireUsage): boolean {
+	return (
+		!!usage.iterations?.length ||
+		Object.values(usage.server_tool_use ?? {}).some(count => typeof count === "number" && count > 0)
+	);
+}
+
 /** The served-by-fallback model: the last `fallback_message` iteration (fallback cookbook §4). */
 function fallbackServedModelFromUsage(source: AnthropicWireUsage): string | undefined {
 	return (
@@ -1713,6 +1725,20 @@ const streamAnthropicOnce = (
 			let sentClaudeCodeVersion = getClaudeCodeVersion();
 			let requestExtraBetas: readonly string[] = [];
 			let clientDefaultHeaders: Record<string, string> | undefined;
+			let cacheClientHeaders: Record<string, string> | undefined;
+			const createStreamClient = (args: AnthropicClientOptionsArgs) => {
+				const created = createClient(model, args);
+				cacheClientHeaders = created.defaultHeaders;
+				if (created.isOAuthToken && args.claudeCodeTurn) {
+					// These provider-owned headers attribute a call, prompt, and accumulated tools,
+					// and rotate without a change of route or credential.
+					cacheClientHeaders = { ...cacheClientHeaders };
+					delete cacheClientHeaders["x-client-request-id"];
+					delete cacheClientHeaders["x-claude-code-prompt-id"];
+					delete cacheClientHeaders["x-claude-code-sandy-plover"];
+				}
+				return created;
+			};
 			// Claude Code attribution of this request; OAuth clients only.
 			let claudeCodeTurn: ClaudeCodeTurn | undefined;
 			// Agent-loop OAuth replies to the first-party API opt into resumption tokens.
@@ -1856,7 +1882,7 @@ const streamAnthropicOnce = (
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
 				};
 				sentClaudeCodeVersion = getClaudeCodeVersion();
-				const created = createClient(model, clientArgs);
+				const created = createStreamClient(clientArgs);
 				clientDefaultHeaders = created.defaultHeaders;
 				return created;
 			};
@@ -1884,6 +1910,24 @@ const streamAnthropicOnce = (
 				body,
 			});
 			const preparedContext = await prepareAnthropicImageContext(context, model);
+			const cachePrefixes =
+				!transport && !threadTurn && !options?.client && !options?.prewarm && providerSessionState?.cachePrefixes;
+			const cacheSessionId = cachePrefixes ? options?.sessionId : undefined;
+			const cacheRoute = (): string =>
+				Bun.SHA256.hash(
+					JSON.stringify([
+						model.provider,
+						apiKey,
+						options?.credentialId,
+						clientArgs?.sessionId,
+						options?.userProfileId,
+						cacheClientHeaders,
+						hasCopilotVisionInput(preparedContext.messages),
+					]),
+					"hex",
+				);
+			let rememberCachePrefix = false;
+			let cacheBillingHeader: string | undefined;
 			const prepareParams = async (): Promise<MessageCreateParamsStreaming> => {
 				if (transport) rawRequestDump = undefined;
 				const built = buildParams(model, preparedContext, isOAuthToken, options, {
@@ -1975,6 +2019,22 @@ const streamAnthropicOnce = (
 					nextParams.anthropic_beta = [...bodyBetas, THINKING_BINDING_CONTROLS_BETA];
 				}
 				nextParams = toWellFormedDeep(nextParams) as typeof nextParams;
+				const cacheMarkers =
+					cacheSessionId && built.cacheMarkers && Array.isArray(nextParams.messages)
+						? retainedAnthropicCacheMarkers(nextParams, built.cacheMarkers)
+						: undefined;
+				rememberCachePrefix = !!cacheMarkers?.length;
+				cacheBillingHeader = isOfficialAnthropicApiUrl(baseUrl) ? built.generatedBillingHeader : undefined;
+				if (cachePrefixes && cacheSessionId && cacheMarkers?.length) {
+					nextParams =
+						restoreAnthropicCachePrefix(
+							nextParams,
+							cacheMarkers,
+							cachePrefixes.get(cacheSessionId),
+							cacheRoute(),
+							cacheBillingHeader,
+						) ?? nextParams;
+				}
 				if (transport) {
 					const preparedRequest = await transport.prepareRequest(nextParams, requestExtraBetas);
 					transportPayload = preparedRequest.payload;
@@ -2307,6 +2367,8 @@ const streamAnthropicOnce = (
 					output.stopReason = "length";
 					break;
 				}
+				const cacheRequestStartedAt = cacheSessionId && rememberCachePrefix ? Date.now() : undefined;
+				const sentCacheRoute = cacheRequestStartedAt === undefined ? undefined : cacheRoute();
 				const anthropicRequest = createMessage({ ...wireParams, stream: true });
 				let streamedReplayUnsafeContent = false;
 
@@ -2356,8 +2418,10 @@ const streamAnthropicOnce = (
 					let sawEvent = false;
 					let sawMessageStart = false;
 					let sawTerminalEnvelope = false;
+					let sawCompletedStopReason = false;
 					let sawMessageStop = false;
 					let messageStopAtMs: number | undefined;
+					let cacheExtentIsAmbiguous = false;
 					// After a duplicate message_start splices a second envelope onto the
 					// stream, closed indexes refuse to reopen so replayed content cannot duplicate.
 					let sawSplicedEnvelope = false;
@@ -2487,6 +2551,7 @@ const streamAnthropicOnce = (
 								providerSessionState,
 							);
 							if (startMessage?.usage) {
+								cacheExtentIsAmbiguous = isAnthropicCacheExtentAmbiguous(startMessage.usage);
 								setAnthropicUsageCounts(output.usage, startMessage.usage);
 								applyWireUsage(startMessage.usage);
 							} else {
@@ -2575,6 +2640,7 @@ const streamAnthropicOnce = (
 										? contentBlock.name !== "web_search"
 										: contentBlock.type !== "web_search_tool_result"))
 							) {
+								cacheExtentIsAmbiguous = true;
 								openBlock(event.index, "anthropicServerTool", {
 									type: "anthropicServerTool",
 									block: { ...contentBlock },
@@ -2606,6 +2672,7 @@ const streamAnthropicOnce = (
 									blockType.endsWith("_tool_result")
 								) {
 									streamedReplayUnsafeContent = true;
+									cacheExtentIsAmbiguous = true;
 								}
 								openBlock(event.index, "ignored");
 							}
@@ -2710,6 +2777,11 @@ const streamAnthropicOnce = (
 							if (rawStopReason) {
 								output.stopReason = mapStopReason(rawStopReason);
 								sawTerminalEnvelope = true;
+								sawCompletedStopReason =
+									rawStopReason === "end_turn" ||
+									rawStopReason === "tool_use" ||
+									rawStopReason === "stop_sequence" ||
+									rawStopReason === "max_tokens";
 								// On-demand compaction ends with no ordinary assistant content.
 								if (rawStopReason === "compaction") {
 									output.stopDetails = { type: "compaction" };
@@ -2748,6 +2820,7 @@ const streamAnthropicOnce = (
 							}
 							const deltaUsage = event.usage;
 							if (deltaUsage) {
+								cacheExtentIsAmbiguous ||= isAnthropicCacheExtentAmbiguous(deltaUsage);
 								if (deltaUsage.input_tokens != null) output.usage.input = deltaUsage.input_tokens;
 								if (deltaUsage.output_tokens != null) output.usage.output = deltaUsage.output_tokens;
 								if (deltaUsage.cache_read_input_tokens != null) {
@@ -2776,6 +2849,8 @@ const streamAnthropicOnce = (
 					}
 					// A stop_reason arrived, only the trailing frame is missing: best-effort.
 					if (!sawMessageStop) reportAnthropicEnvelopeAnomaly("stream ended before message_stop");
+					const completeCacheResponse =
+						sawCompletedStopReason && sawMessageStop && !sawSplicedEnvelope && openBlocks.size === 0;
 					for (const [openIndex, open] of openBlocks) {
 						reportAnthropicEnvelopeAnomaly(
 							`stream ended with an unterminated ${open.kind} block at index ${openIndex}`,
@@ -2791,6 +2866,30 @@ const streamAnthropicOnce = (
 							provider: model.provider,
 							kind: "output",
 						});
+					}
+					if (
+						cachePrefixes &&
+						cacheSessionId &&
+						sentCacheRoute &&
+						cacheRequestStartedAt !== undefined &&
+						!usingFallbackCredit &&
+						!resumedReply &&
+						completeCacheResponse &&
+						(output.usage.cacheWrite > 0 || output.usage.cacheRead > 0) &&
+						output.model === sourceModel.id &&
+						!output.inputTransformations?.length &&
+						!output.content.some(block => block.type === "fallback")
+					) {
+						rememberAnthropicCachePrefix(
+							cachePrefixes,
+							cacheSessionId,
+							sentCacheRoute,
+							wireParams,
+							output.usage,
+							cacheRequestStartedAt,
+							cacheExtentIsAmbiguous,
+							cacheBillingHeader,
+						);
 					}
 					break;
 				} catch (streamError) {
@@ -2894,7 +2993,7 @@ const streamAnthropicOnce = (
 							model: model.id,
 							version: sentClaudeCodeVersion,
 						});
-						client = createClient(model, { ...clientArgs, disableStrictTools }).client;
+						client = createStreamClient({ ...clientArgs, disableStrictTools }).client;
 						// The version only changes client headers; a redemption keeps its frozen body.
 						if (!usingFallbackCredit) params = await prepareParams();
 						resetStreamOutputState("keepTransformations");
@@ -3249,6 +3348,13 @@ export function buildAnthropicSystemBlocks(
 	systemPrompt: readonly string[] | undefined,
 	options: SystemBlockOptions = {},
 ): AnthropicSystemBlock[] | undefined {
+	return buildSystemBlocks(systemPrompt, options).blocks;
+}
+
+function buildSystemBlocks(
+	systemPrompt: readonly string[] | undefined,
+	options: SystemBlockOptions,
+): { blocks: AnthropicSystemBlock[] | undefined; generatedBillingHeader: string | undefined } {
 	const {
 		includeClaudeCodeInstruction = false,
 		extraInstructions = [],
@@ -3259,13 +3365,12 @@ export function buildAnthropicSystemBlocks(
 	} = options;
 	const sanitizedPrompts = normalizeSystemPrompts(systemPrompt);
 	const blocks: AnthropicSystemBlock[] = [];
+	let generatedBillingHeader: string | undefined;
 	if (includeClaudeCodeInstruction && !sanitizedPrompts.some(prompt => prompt.startsWith(claudeBillingHeaderPrefix))) {
 		const identityBlock: AnthropicSystemBlock = { type: "text", text: claudeCodeSystemInstruction };
 		if (!dropCacheControl) identityBlock.cache_control = cacheControl ? { ...cacheControl } : { type: "ephemeral" };
-		blocks.push(
-			{ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "", claudeCodeTurn) },
-			identityBlock,
-		);
+		generatedBillingHeader = createClaudeBillingHeader(firstUserMessageText ?? "", claudeCodeTurn);
+		blocks.push({ type: "text", text: generatedBillingHeader }, identityBlock);
 	}
 	for (const text of [
 		...extraInstructions.map(instruction => instruction.trim()).filter(Boolean),
@@ -3273,7 +3378,7 @@ export function buildAnthropicSystemBlocks(
 	]) {
 		blocks.push({ type: "text", text });
 	}
-	return blocks.length > 0 ? blocks : undefined;
+	return { blocks: blocks.length > 0 ? blocks : undefined, generatedBillingHeader };
 }
 
 /** Inputs for {@link buildGitHubCopilotAnthropicHeaders}. */
@@ -3554,30 +3659,20 @@ function ensureMaxTokensForThinking(params: MessageCreateParamsStreaming, maxAll
 	thinking.budget_tokens = output.budgetTokens;
 }
 
-/** Put a breakpoint on `message`'s last cacheable block (not reasoning, fallback or tool controls). */
-function applyCacheControlToMessage(message: MessageParam, cacheControl: AnthropicCacheControl): boolean {
-	if (typeof message.content === "string") {
-		message.content = [{ type: "text", text: message.content, cache_control: { ...cacheControl } }];
-		return true;
-	}
-	const blocks = message.content;
-	if (!Array.isArray(blocks)) return false;
-	for (let index = blocks.length - 1; index >= 0; index--) {
-		const block = blocks[index];
-		if (
-			block.type === "thinking" ||
-			block.type === "redacted_thinking" ||
-			block.type === "fallback" ||
-			block.type === "tool_addition" ||
-			block.type === "tool_removal"
-		) {
-			continue;
-		}
-		if ("cache_control" in block && block.cache_control != null) return false;
-		blocks[index] = { ...block, cache_control: { ...cacheControl } };
-		return true;
-	}
-	return false;
+function lastAnthropicCacheableBlockIndex(blocks: readonly ContentBlockParam[]): number {
+	return blocks.findLastIndex(block => {
+		// Anthropic rejects cache_control on generated reasoning, fallback
+		// boundaries, and mid-conversation tool-control blocks. Preserve the
+		// requested trailing boundary on ordinary content, including tool use
+		// and tool results.
+		return (
+			block.type !== "thinking" &&
+			block.type !== "redacted_thinking" &&
+			block.type !== "fallback" &&
+			block.type !== "tool_addition" &&
+			block.type !== "tool_removal"
+		);
+	});
 }
 
 /** True for a mid-conversation tool-control message (`role: "system"`, tool-change blocks only). */
@@ -3593,19 +3688,287 @@ function isToolControlMessage(message: MessageParam): boolean {
 const ANTHROPIC_MAX_BREAKPOINTS = 4;
 const ANTHROPIC_DECIMATION_INTERVAL = 15;
 
+const ANTHROPIC_CACHE_LOOKBACK = 20;
+
+function countHeadBreakpoints(params: MessageCreateParamsStreaming): number {
+	let count = 0;
+	if (Array.isArray(params.system)) {
+		for (const block of params.system) {
+			if (typeof block !== "string" && block?.cache_control != null) count++;
+		}
+	}
+	if (Array.isArray(params.tools)) {
+		for (const tool of params.tools) {
+			if (tool?.cache_control != null) count++;
+		}
+	}
+	return count;
+}
+
+type AnthropicCacheBoundary = { messageIndex: number; blockIndex: number };
+type AnthropicCacheMarker = AnthropicCacheBoundary & { block: ContentBlockParam; wasString: boolean };
+type AnthropicCachePrefix = AnthropicCacheBoundary & {
+	digest: string;
+	route: string;
+	control: AnthropicCacheControl;
+	cachedTokens: number | undefined;
+	startedAt: number;
+	expiresAt: number;
+};
+
+function anthropicMessageBlocks(content: MessageParam["content"]): ContentBlockParam[] {
+	return typeof content === "string" ? [{ type: "text", text: content }] : content;
+}
+
+function applyCacheControlToMessage(
+	params: MessageCreateParamsStreaming,
+	messageIndex: number,
+	cacheControl: AnthropicCacheControl,
+): AnthropicCacheMarker | undefined {
+	const message = params.messages[messageIndex];
+	if (!message) return;
+	const wasString = typeof message.content === "string";
+	const blocks = anthropicMessageBlocks(message.content);
+	const blockIndex = lastAnthropicCacheableBlockIndex(blocks);
+	const original = blocks[blockIndex];
+	if (!original || ("cache_control" in original && original.cache_control != null)) return;
+	const block = { ...original, cache_control: { ...cacheControl } };
+	blocks[blockIndex] = block;
+	message.content = blocks;
+	return { messageIndex, blockIndex, block, wasString };
+}
+
+function retainedAnthropicCacheMarkers(
+	params: MessageCreateParamsStreaming,
+	selected: AnthropicCacheMarker[],
+): AnthropicCacheMarker[] {
+	return selected.flatMap(marker => {
+		const content = params.messages[marker.messageIndex]?.content;
+		const block = Array.isArray(content) ? content[marker.blockIndex] : undefined;
+		if (!block || !("cache_control" in block) || block.cache_control == null) return [];
+		if (block !== marker.block) {
+			// A payload hook may copy the message list or its blocks without changing the wire.
+			try {
+				const original = stringifyDeepJson(toWellFormedDeep(marker.block));
+				if (original === undefined || original !== stringifyDeepJson(block)) return [];
+			} catch {
+				return [];
+			}
+		}
+		return [{ ...marker, block }];
+	});
+}
+
+function anthropicCachePositions(params: MessageCreateParamsStreaming, boundary?: AnthropicCacheBoundary) {
+	const markers: (AnthropicCacheBoundary & { position: number; control: AnthropicCacheControl })[] = [];
+	let position = -1;
+	let boundaryPosition: number | undefined;
+	let previous: ContentBlockParam["type"] | undefined;
+	for (const [messageIndex, message] of params.messages.entries()) {
+		for (const [blockIndex, block] of anthropicMessageBlocks(message.content).entries()) {
+			if (previous !== block.type || (block.type !== "tool_use" && block.type !== "tool_result")) position++;
+			previous = block.type;
+			if (messageIndex === boundary?.messageIndex && blockIndex === boundary.blockIndex) boundaryPosition = position;
+			if ("cache_control" in block && block.cache_control) {
+				markers.push({ messageIndex, blockIndex, position, control: block.cache_control as AnthropicCacheControl });
+			}
+		}
+	}
+	return { markers, boundaryPosition };
+}
+
+function withoutAnthropicCacheControl(block: unknown): unknown {
+	if (!isRecord(block) || !("cache_control" in block)) return block;
+	const { cache_control: _control, ...content } = block;
+	return content;
+}
+
+function anthropicCachePrefixDigest(
+	params: MessageCreateParamsStreaming,
+	messageIndex: number,
+	generatedBillingHeader: string | undefined,
+): string | undefined {
+	// Adding a marker wraps plain text in a one-block array. Compare the text block
+	// in both forms while keeping message boundaries and nested tool inputs intact.
+	try {
+		let system = params.system;
+		// Anthropic reads its billing attribution separately from the fixed prompt.
+		// Only the unchanged leading block the encoder generated qualifies.
+		if (generatedBillingHeader !== undefined && Array.isArray(system)) {
+			const billing = system[0];
+			if (billing?.type === "text" && billing.text === generatedBillingHeader && Object.keys(billing).length === 2) {
+				system = system.slice(1);
+			}
+		}
+		const content = stringifyDeepJson([
+			params.model,
+			params.tools?.map(withoutAnthropicCacheControl),
+			Array.isArray(system) ? system.map(withoutAnthropicCacheControl) : system,
+			params.tool_choice,
+			params.thinking,
+			params.output_config?.effort,
+			params.context_management,
+			params.metadata,
+			params.messages.slice(0, messageIndex + 1).map(message => ({
+				...message,
+				content: anthropicMessageBlocks(message.content).map(withoutAnthropicCacheControl),
+			})),
+		]);
+		return content === undefined ? undefined : Bun.SHA256.hash(content, "hex");
+	} catch {
+		// Fingerprinting may see hook-owned objects with custom JSON serialization.
+		return undefined;
+	}
+}
+
+function rememberAnthropicCachePrefix(
+	prefixes: Map<string, AnthropicCachePrefix>,
+	sessionId: string,
+	route: string,
+	params: MessageCreateParamsStreaming,
+	usage: Pick<Usage, "cacheRead" | "cacheWrite">,
+	startedAt: number,
+	cacheExtentIsAmbiguous: boolean,
+	generatedBillingHeader: string | undefined,
+): void {
+	const prior = prefixes.get(sessionId);
+	if (prior && prior.startedAt > startedAt) return;
+	const tail = anthropicCachePositions(params).markers.at(-1);
+	if (!tail) return;
+	const { messageIndex, blockIndex, control } = tail;
+	// Automatic markers and multi-iteration usage can include cache activity outside the explicit prefix.
+	const tokenExtent = usage.cacheRead + usage.cacheWrite;
+	const cachedTokens =
+		!cacheExtentIsAmbiguous &&
+		!("cache_control" in params && params.cache_control != null) &&
+		usage.cacheRead >= 0 &&
+		Number.isSafeInteger(tokenExtent) &&
+		tokenExtent > 0
+			? tokenExtent
+			: undefined;
+	const wroteCache = usage.cacheWrite > 0;
+	if (
+		!wroteCache &&
+		(usage.cacheWrite !== 0 ||
+			!prior ||
+			prior.expiresAt <= startedAt ||
+			prior.route !== route ||
+			prior.messageIndex !== messageIndex ||
+			prior.blockIndex !== blockIndex ||
+			prior.control.ttl !== control.ttl ||
+			prior.control.scope !== control.scope ||
+			cachedTokens === undefined ||
+			prior.cachedTokens !== cachedTokens)
+	) {
+		return;
+	}
+	// The provider measures TTL from the beginning of the request, including streaming time.
+	const expiresAt = startedAt + (control.ttl === "1h" ? 3_600_000 : 300_000);
+	if (expiresAt <= Date.now()) return;
+	const digest = anthropicCachePrefixDigest(params, messageIndex, generatedBillingHeader);
+	if (!digest || (!wroteCache && digest !== prior?.digest)) return;
+	prefixes.set(sessionId, {
+		messageIndex,
+		blockIndex,
+		digest,
+		route,
+		control: { ...control },
+		cachedTokens,
+		startedAt,
+		expiresAt,
+	});
+}
+
+function restoreAnthropicCachePrefix(
+	params: MessageCreateParamsStreaming,
+	selected: AnthropicCacheMarker[],
+	prefix: AnthropicCachePrefix | undefined,
+	route: string,
+	generatedBillingHeader: string | undefined,
+): MessageCreateParamsStreaming | undefined {
+	if (!prefix || prefix.route !== route || prefix.expiresAt <= Date.now()) return;
+	const { markers, boundaryPosition } = anthropicCachePositions(params, prefix);
+	const tail = markers.at(-1);
+	if (!tail || boundaryPosition === undefined || boundaryPosition >= tail.position) return;
+	if (
+		markers.some(
+			marker => marker.position >= boundaryPosition && marker.position - boundaryPosition < ANTHROPIC_CACHE_LOOKBACK,
+		)
+	) {
+		return;
+	}
+	const { control } = tail;
+	if (prefix.control.ttl !== control.ttl || prefix.control.scope !== control.scope) return;
+	if (anthropicCachePrefixDigest(params, prefix.messageIndex, generatedBillingHeader) !== prefix.digest) return;
+
+	const count =
+		countHeadBreakpoints(params) + markers.length + ("cache_control" in params && params.cache_control ? 1 : 0);
+	if (count > ANTHROPIC_MAX_BREAKPOINTS) return;
+	const spare =
+		count === ANTHROPIC_MAX_BREAKPOINTS
+			? selected.findLast(marker => {
+					if (marker.messageIndex === tail.messageIndex && marker.blockIndex === tail.blockIndex) return false;
+					const content = params.messages[marker.messageIndex]?.content;
+					return (
+						Array.isArray(content) &&
+						content[marker.blockIndex] === marker.block &&
+						"cache_control" in marker.block &&
+						marker.block.cache_control != null
+					);
+				})
+			: undefined;
+	if (count === ANTHROPIC_MAX_BREAKPOINTS && !spare) return;
+	// A short breakpoint cannot precede a retained one-hour breakpoint.
+	if (
+		control.ttl !== "1h" &&
+		markers.some(
+			marker =>
+				marker.control.ttl === "1h" &&
+				(marker.messageIndex > prefix.messageIndex ||
+					(marker.messageIndex === prefix.messageIndex && marker.blockIndex > prefix.blockIndex)) &&
+				(marker.messageIndex !== spare?.messageIndex || marker.blockIndex !== spare.blockIndex),
+		)
+	) {
+		return;
+	}
+	const target = params.messages[prefix.messageIndex];
+	if (!target || lastAnthropicCacheableBlockIndex(anthropicMessageBlocks(target.content)) !== prefix.blockIndex)
+		return;
+
+	// Extension hooks can return shared or frozen wire objects.
+	const messages = params.messages.slice();
+	messages[prefix.messageIndex] = {
+		...target,
+		content: typeof target.content === "string" ? target.content : target.content.slice(),
+	};
+	const restored = { ...params, messages };
+	if (!applyCacheControlToMessage(restored, prefix.messageIndex, control)) return;
+	if (!spare) return restored;
+
+	const message = messages[spare.messageIndex]!;
+	const content = message.content;
+	if (!Array.isArray(content) || !("cache_control" in spare.block)) return;
+	const { cache_control: _control, ...block } = spare.block;
+	messages[spare.messageIndex] = {
+		...message,
+		content:
+			spare.wasString && content.length === 1 && spare.block.type === "text" && Object.keys(block).length === 2
+				? spare.block.text
+				: content.with(spare.blockIndex, block),
+	};
+	return restored;
+}
+
 /**
  * Spend the breakpoints the head left on the message tail: newest message, every
  * 15th conversational turn, the newest before a per-call/turn-scoped mark, then the second-newest.
  */
-function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?: AnthropicCacheControl): void {
+function applyPromptCaching(
+	params: MessageCreateParamsStreaming,
+	cacheControl?: AnthropicCacheControl,
+): AnthropicCacheMarker[] | undefined {
 	if (!cacheControl) return;
-	let headBreakpoints = 0;
-	for (const block of Array.isArray(params.system) ? params.system : []) {
-		if (typeof block !== "string" && block?.cache_control != null) headBreakpoints++;
-	}
-	for (const tool of Array.isArray(params.tools) ? params.tools : []) {
-		if (tool?.cache_control != null) headBreakpoints++;
-	}
+	const headBreakpoints = countHeadBreakpoints(params);
 	const messageBudget = Math.max(0, ANTHROPIC_MAX_BREAKPOINTS - headBreakpoints);
 	if (messageBudget <= 0 || params.messages.length === 0) return;
 	// The `Continue.` pad after a trailing assistant is absent from the next
@@ -3636,18 +3999,17 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 	}
 	const stableMessageEnd = markIndex === -1 ? messageEnd : markIndex - 1;
 
-	let appliedCount = 0;
+	const applied: AnthropicCacheMarker[] = [];
 	const decorate = (index: number): void => {
-		const message = params.messages[index];
-		if (appliedCount < messageBudget && message && applyCacheControlToMessage(message, cacheControl)) {
-			appliedCount++;
-		}
+		if (applied.length >= messageBudget) return;
+		const marker = applyCacheControlToMessage(params, index, cacheControl);
+		if (marker) applied.push(marker);
 	};
 	if (trailingCandidates.length > 0) decorate(trailingCandidates[0]);
 	// Checkpoints are generated newest-first on demand; re-decorating a message is a no-op.
 	if (stableUserTurns >= ANTHROPIC_DECIMATION_INTERVAL) {
 		let turnsSinceCheckpoint = stableUserTurns % ANTHROPIC_DECIMATION_INTERVAL;
-		for (let index = stableMessageEnd; index >= 0 && appliedCount < messageBudget; index--) {
+		for (let index = stableMessageEnd; index >= 0 && applied.length < messageBudget; index--) {
 			const message = params.messages[index];
 			if (!message || !isConversationalUser(message)) continue;
 			if (turnsSinceCheckpoint > 0) {
@@ -3660,6 +4022,7 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 	}
 	if (stableMessageEnd < messageEnd && stableMessageEnd >= 0) decorate(stableMessageEnd);
 	for (const index of trailingCandidates) decorate(index);
+	return applied;
 }
 
 /** Leading tags of per-session/per-turn system segments; the head breakpoint anchors before them. */
@@ -4019,6 +4382,8 @@ type AnthropicResponseReplay = (message: AssistantMessage) => MessageParam | und
 /** A built request body plus what its turn needs after the response. */
 type AnthropicBuiltParams = {
 	params: MessageCreateParamsStreaming;
+	cacheMarkers: AnthropicCacheMarker[] | undefined;
+	generatedBillingHeader: string | undefined;
 	requestControls: AnthropicRequestControls | undefined;
 	/** Other models' reasoning blocks the history replays as text, reported on a refusal. */
 	demotedReasoningBlocks: number;
@@ -4201,7 +4566,7 @@ function buildParams(
 		dropCacheControlOptions && resolvedCacheControl ? { type: resolvedCacheControl.type } : resolvedCacheControl;
 
 	const shouldInjectClaudeCodeInstruction = isOAuthToken && model.compat.injectClaudeCodeInstruction !== false;
-	const systemBlocks = buildAnthropicSystemBlocks(context.systemPrompt, {
+	const { blocks: systemBlocks, generatedBillingHeader } = buildSystemBlocks(context.systemPrompt, {
 		includeClaudeCodeInstruction: shouldInjectClaudeCodeInstruction,
 		firstUserMessageText: shouldInjectClaudeCodeInstruction
 			? extractClaudeCodeFirstWireUserMessageText(context.messages)
@@ -4453,10 +4818,12 @@ function buildParams(
 
 	disableThinkingIfToolChoiceForced(params, model);
 	ensureMaxTokensForThinking(params, maxOutputTokens);
-	applyPromptCaching(params, cacheControl);
+	const cacheMarkers = applyPromptCaching(params, cacheControl);
 
 	return {
 		params,
+		cacheMarkers,
+		generatedBillingHeader,
 		requestControls,
 		demotedReasoningBlocks,
 		replayResponse: message =>
