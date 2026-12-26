@@ -46,6 +46,8 @@ import {
 	enabledProviderModels,
 	formatModelStringWithRouting,
 	formatUnauthenticatedNamedModelsError,
+	type RequestedModelRoute,
+	type RequestedModelRouting,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
@@ -54,6 +56,7 @@ import {
 	resolveModelOverride,
 	type ModelOverrideAuthResolution,
 	resolveModelOverrideWithAuthFallback,
+	resolveSpawnModelIdentity,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import { resolveAgentServiceTierOverride, type ServiceTierInheritSettingValue } from "../config/service-tier";
@@ -357,59 +360,84 @@ function resolveSubagentRetryFallbackCandidates(
 	return candidates;
 }
 
+interface SubagentRetryFallback {
+	chain: string[];
+	fromParent?: true;
+}
+
 /**
- * Chain a single-model subagent inherits when its own model patterns supply no
- * fallbacks of their own. The child is pinned to a `subagent:<id>` role whose
- * chain shadows every configured role chain (see
- * {@link installSubagentRetryFallbackChain}), so a role-alias request (`@smol`,
- * the bundled `task` agent's `@task`) MUST inherit that role's chain —
- * otherwise the pin silently re-routes the child onto the `default` role's
- * chain. Explicit model selectors keep inheriting `default`: they carry no role
- * identity, and a role that happens to be assigned the same model must not
- * capture the child's fallback routing. With `task.namedModelFallback` off they
- * inherit nothing instead (see `namedModelsOnly` in the spawn).
- *
- * Spawn paths preserve the pre-expansion alias as `modelRole` because their
- * model patterns are already expanded. Direct callers may still supply an
- * unexpanded alias through `modelOverride` or `agent.model`; retain that
- * existing path by deriving the role only when no preserved role was supplied.
+ * Use the parent's routed list after the child model, including an empty
+ * suffix. When no route matches, a single selector takes the configured
+ * alias or default fallback entries.
  */
-function resolveSubagentInheritedRetryFallbackChain(
-	settings: Settings,
-	modelRegistry: ModelRegistry,
-	role: string | undefined,
-): string[] | undefined {
+function resolveSubagentInheritedRetryFallbackChain(args: {
+	settings: Settings;
+	modelRegistry: ModelRegistry;
+	role: string | undefined;
+	configuredPatterns: string[];
+	model: Model<Api> | undefined;
+	parentRoutes?: readonly RequestedModelRoute[];
+}): SubagentRetryFallback | undefined {
+	const { settings, modelRegistry, role, configuredPatterns, model, parentRoutes } = args;
+	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+	const requestedSelector = configuredPatterns[0];
+	if (parentRoutes && requestedSelector) {
+		// A deferred startup still asks for its first selector. Match it in the
+		// child's catalog before moving any inherited routes into the startup list.
+		const current =
+			model ??
+			resolveModelOverride([requestedSelector], modelRegistry, settings).model ??
+			resolveSpawnModelIdentity(requestedSelector, modelRegistry);
+		if (current) {
+			const identity = formatModelStringWithRouting(current);
+			const currentIndex = parentRoutes.findIndex(route => route.identity === identity);
+			const start =
+				currentIndex >= 0
+					? currentIndex
+					: parentRoutes.findIndex(
+							route =>
+								route.identity === requestedSelector &&
+								route.provider === current.provider &&
+								route.modelId === current.id,
+						);
+			if (start >= 0) {
+				const chain = parentRoutes
+					.slice(start + 1)
+					.filter(route => !disabledProviders.has(route.provider))
+					.map(route => route.selector);
+				return { chain, fromParent: true };
+			}
+		}
+	}
+	if (configuredPatterns.length !== 1) return undefined;
 	const configuredChains = cfgRetryFallbackChains.get(settings);
-	// An explicitly emptied role chain means "no fallbacks", not "inherit
-	// default" — mirrors expandDefaultRetryFallbackChains.
 	const fallbackChain = (role !== undefined ? configuredChains?.[role] : undefined) ?? configuredChains?.default;
 	if (!Array.isArray(fallbackChain) || !fallbackChain.every(entry => typeof entry === "string")) {
 		return undefined;
 	}
-	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
-	return fallbackChain.filter(entry => {
-		const resolved = resolveModelOverride([entry], modelRegistry, settings);
-		return !resolved.model || !disabledProviders.has(resolved.model.provider);
-	});
+	return {
+		chain: fallbackChain.filter(entry => {
+			const resolved = resolveModelOverride([entry], modelRegistry, settings);
+			return !resolved.model || !disabledProviders.has(resolved.model.provider);
+		}),
+	};
 }
 
 function installSubagentRetryFallbackChain(args: {
 	settings: Settings;
 	id: string;
 	candidates: SubagentRetryFallbackCandidate[];
-	inheritedFallbackChain: string[] | undefined;
+	fallback?: SubagentRetryFallback;
 	model: Model<Api> | undefined;
 }): string | undefined {
-	const { settings, id, candidates, inheritedFallbackChain, model } = args;
+	const { settings, id, candidates, fallback, model } = args;
 	if (!model || candidates.length === 0) return undefined;
 
-	const selectedIndex = candidates.findIndex(
-		candidate => candidate.model.provider === model.provider && candidate.model.id === model.id,
-	);
+	const identity = formatModelStringWithRouting(model);
+	const selectedIndex = candidates.findIndex(candidate => formatModelStringWithRouting(candidate.model) === identity);
 	if (selectedIndex < 0) return undefined;
 	const fallbackSelectors = candidates.slice(selectedIndex + 1).map(candidate => candidate.selector);
-	// A single configured model may reuse its role's (or the default) configured chain, but never an implicit parent fallback.
-	const fallbackChain = fallbackSelectors.length > 0 ? fallbackSelectors : inheritedFallbackChain;
+	const fallbackChain = fallback?.fromParent || fallbackSelectors.length === 0 ? fallback?.chain : fallbackSelectors;
 	if (!Array.isArray(fallbackChain) || !fallbackChain.every(entry => typeof entry === "string")) {
 		return undefined;
 	}
@@ -475,6 +503,8 @@ export interface ExecutorOptions {
 	modelRole?: string;
 	/** {@link modelOverride} is the parent session's model: no request, override or agent definition named one. */
 	modelInherited?: true;
+	/** The parent's ordered model routes and the policy that bounds their use. */
+	inheritedModelRouting?: RequestedModelRouting;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -4558,16 +4588,23 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		isIrcEnabled(subagentSettings, childDepth) &&
 		(toolNames === undefined || toolNames.includes("write"));
 
-	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
-	// `task.namedModelFallback` off: a model a selector named walks only the later entries of its own
-	// list. A role alias keeps its role's chain, an inherited parent model keeps the parent's routing,
-	// and a per-call `model` never falls back at all.
+	const inheritedModelRouting = options.modelInherited ? options.inheritedModelRouting : undefined;
+	const inheritedRouteLimit = inheritedModelRouting?.exclusive || inheritedModelRouting?.disableModelFallback;
+	// A bounded parent has already selected the allowed routes. Raw request
+	// patterns may contain models the parent can no longer use.
+	const modelPatterns =
+		inheritedModelRouting && inheritedRouteLimit
+			? inheritedModelRouting.routes.map((route, index) => (index === 0 ? route.identity : route.selector))
+			: normalizeModelPatterns(modelOverride ?? agent.model);
+	// Use the same startup and revive restriction for an inherited limit and
+	// for a model the caller named with task.namedModelFallback off.
 	const namedModelsOnly =
-		!cfgTaskNamedModelFallback.get(settings) &&
-		modelPatterns.length > 0 &&
-		!options.perCallModelGrants &&
-		!options.modelInherited &&
-		(modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings)) === undefined;
+		inheritedRouteLimit === true ||
+		(!cfgTaskNamedModelFallback.get(settings) &&
+			modelPatterns.length > 0 &&
+			!options.perCallModelGrants &&
+			!options.modelInherited &&
+			(modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings)) === undefined);
 	const sessionFile = subtaskSessionFile ?? null;
 	const spawnsEnv = atMaxDepth
 		? ""
@@ -4727,16 +4764,6 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			if (options.perCallModelGrants) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 			}
-			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
-			const inheritedRetryFallbackChain = namedModelsOnly
-				? []
-				: configuredModelPatterns.length === 1
-					? resolveSubagentInheritedRetryFallbackChain(
-							subagentSettings,
-							modelRegistry,
-							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
-						)
-					: undefined;
 			// The preflight decides whether the child's requested model can serve, so
 			// it must ask under the accounts the child may use. An exact
 			// `task.agentAccountPools` entry reaches the child's own session only in
@@ -4844,17 +4871,31 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
+			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
+			const retryFallback: SubagentRetryFallback | undefined = namedModelsOnly
+				? { chain: [] }
+				: resolveSubagentInheritedRetryFallbackChain({
+						settings: subagentSettings,
+						modelRegistry,
+						role: modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
+						configuredPatterns: configuredModelPatterns,
+						model,
+						parentRoutes: inheritedModelRouting?.routes,
+					});
+			// A Task's own effort can change how it reasons on the inherited routes, but cannot add routes.
+			const holdRetryFallback = namedModelsOnly || retryFallback?.fromParent === true;
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
 				id,
 				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings),
-				inheritedFallbackChain: inheritedRetryFallbackChain,
+				fallback: retryFallback,
 				model,
 			});
 			if (retryFallbackRole) {
 				logger.debug("Configured subagent runtime model fallback chain", {
 					role: retryFallbackRole,
 					requested: modelPatterns,
+					installed: getRetryFallbackRole(subagentSettings, retryFallbackRole),
 				});
 			}
 			if (model?.contextWindow && model.contextWindow > 0) {
@@ -5057,7 +5098,11 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					thinkingLevel: prewalk.thinkingLevel,
 				},
 				perCallModel: perCallModelGrants !== undefined,
-				exclusiveRetryFallbackRole: namedModelsOnly ? subagentRetryFallbackRole(id) : undefined,
+				disableModelFallback: inheritedModelRouting?.disableModelFallback || undefined,
+				disableServerSideFallback:
+					inheritedModelRouting?.disableServerSideFallback ||
+					(holdRetryFallback && inheritedModelRouting ? false : undefined),
+				exclusiveRetryFallbackRole: holdRetryFallback ? subagentRetryFallbackRole(id) : undefined,
 				keepTodo: prewalk !== undefined,
 				settings: withoutCredentialSettings(captureSubagentSettings(subagentSettings)),
 				mountedToolNames: [],
@@ -5069,11 +5114,14 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const buildModel: SubagentBuildModel = deferModelPatterns
 				? {
 						kind: "deferred",
-						modelPattern: modelPatterns,
+						// Keep the inherited order when the primary is known but has no usable key.
+						modelPattern: retryFallback?.fromParent
+							? [configuredModelPatterns[0], ...retryFallback.chain]
+							: modelPatterns,
 						// A model held to its own list is never replaced by the parent's.
-						modelPatternAuthFallback: namedModelsOnly ? undefined : options.parentActiveModelPattern,
+						modelPatternAuthFallback: holdRetryFallback ? undefined : options.parentActiveModelPattern,
 						modelPatternFallbackRole: subagentRetryFallbackRole(id),
-						modelPatternDefaultFallbackChain: inheritedRetryFallbackChain,
+						modelPatternDefaultFallbackChain: retryFallback?.chain,
 					}
 				: { kind: "model", model, thinkingLevel: effectiveThinkingLevel };
 			// Where the spawn starts on no model, session creation maps its effort onto the model it settles on.
@@ -5254,9 +5302,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 										perCallThinkingLevel,
 									}
 								: {}),
-							// A named model held to its own list stays held at a cold revive of a record without a spec.
+							// Keep the route restriction even on a cold revive of a record without a spec.
 							retryFallback:
-								retryFallback && namedModelsOnly ? { ...retryFallback, exclusive: true } : retryFallback,
+								retryFallback && holdRetryFallback ? { ...retryFallback, exclusive: true } : retryFallback,
 							readOnly: isReadOnlyAgent(agent),
 							spawns: spawnsEnv,
 							readSummarize: agent.readSummarize,

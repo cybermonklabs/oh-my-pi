@@ -232,6 +232,11 @@ export interface RetryFallbackRole {
 	 * cannot hold it, so installing the role ignores it; `session_init` stores it for cold revival.
 	 */
 	exclusive?: true;
+	/** Inherited session options for /tan, whose transcript has no Task spawn spec. */
+	inheritedRouting?: {
+		disableModelFallback: boolean;
+		disableServerSideFallback: boolean;
+	};
 }
 
 /** Reads the primary and chain installed for `role`, including an explicitly empty chain. */

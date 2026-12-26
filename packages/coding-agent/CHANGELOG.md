@@ -133,6 +133,7 @@
 ### Fixed
 
 - A subagent whose first transcript write to PostgreSQL session storage fails (the server ending the transaction for idleness, SQLSTATE 25P03, or any other error of the store's database or client) now starts and runs, told that its writes failed, instead of ending with only `PostgresError: terminating connection due to idle-in-transaction timeout`; a transaction the server ended for idleness runs once more on a new connection (INFRA-9126)
+- A subagent that inherits its parent's model, including a `/tan` clone, inherits its ordered fallback routes and restrictions. An explicitly empty exact-model chain overrides the default chain.
 - Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).
 - PostgreSQL-backed sessions keep their ID when a write's lease check times out. The next persistence attempt checks ownership again before saving pending entries or edits.
 - `omp --restore` and `/restart` go on only with the subagents that were active in the session's last run, not with ones an earlier run cut off and later runs left alone; a session last run by an older omp, which records no run boundary, has no subagent restored ([#16868](https://github.com/can1357/oh-my-pi/issues/16868))

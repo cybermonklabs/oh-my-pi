@@ -725,6 +725,8 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 	// the SDK turns IRC off for it. A stored LSP, IRC or MCP value never turns on what the live process has off.
 	const restricted = tools.restrictToolNames === true;
 	const enableMCP = restricted ? false : narrowedToLive(policy.enableMCP, live.policy.enableMCP);
+	const disableServerSideFallback =
+		spec.perCallModel || (spec.disableServerSideFallback ?? spec.exclusiveRetryFallbackRole !== undefined);
 	return {
 		cwd: policy.cwd,
 		// Set by a cold revive only: the cwd of the session its live inputs came from, where it is not the stored one.
@@ -744,13 +746,13 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 			? {
 					// Every request stays on an approved model that can run at or below the spawn's effort ceiling.
 					assertDispatchModel: live.assertDispatchModel,
-					disableModelFallback: true,
-					disableServerSideFallback: true,
 				}
 			: {}),
-		// A named model held to its own list: no configured chain, promotion target or server-side chain.
+		...(spec.perCallModel || spec.disableModelFallback ? { disableModelFallback: true } : {}),
+		...(disableServerSideFallback ? { disableServerSideFallback: true } : {}),
+		// An exclusive list rules out all other client-side routes and context promotion.
 		...(spec.exclusiveRetryFallbackRole !== undefined
-			? { exclusiveRetryFallbackRole: spec.exclusiveRetryFallbackRole, disableServerSideFallback: true }
+			? { exclusiveRetryFallbackRole: spec.exclusiveRetryFallbackRole }
 			: {}),
 		thinkingLevelCeiling: liveEffortCeiling(spec.thinkingLevelCeiling, live.settingsParent),
 		cacheWarming: policy.cacheWarming,

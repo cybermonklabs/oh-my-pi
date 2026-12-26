@@ -135,7 +135,7 @@ const OPTION_COMPARES = {
 	modelPatternDefaultFallbackChain: "data",
 	modelPatternChainFallback: "flag",
 	taskEffort: "data",
-	// Derived from the stored per-call flag, and server-side fallback from the stored hold too.
+	// A per-call spawn derives these flags. A child can also inherit a stored fallback restriction.
 	disableModelFallback: "flag",
 	disableServerSideFallback: "flag",
 	// Set at a cold revive only, to the cwd of the session its live inputs come from (the live parent, else the root)

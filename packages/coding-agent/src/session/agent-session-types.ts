@@ -266,6 +266,8 @@ export interface AgentSessionConfig {
 	 * startup fallback, are not affected.
 	 */
 	disableModelFallback?: boolean;
+	/** Disable a provider's optional server-side model fallback. */
+	disableServerSideFallback?: boolean;
 	/**
 	 * The one `retry.fallbackChains` key the session's own model walks; no other chain applies to it,
 	 * and context promotion is off. A hinted role (the advisor's) keeps its own chain.
