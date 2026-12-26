@@ -41,6 +41,8 @@ export class AgentOutputManager {
 	 * and one folder, so ids compare without regard to case.
 	 */
 	readonly #taken = new Set<string>();
+	/** The ids this manager handed out ({@link allocate}) that no spawn has claimed yet ({@link claimAllocation}). */
+	readonly #allocated = new Set<string>();
 	readonly #getArtifactsDir: () => string | null;
 	readonly #getSessionFile: (() => string | undefined) | undefined;
 	readonly #parentPrefix: string | undefined;
@@ -142,7 +144,20 @@ export class AgentOutputManager {
 			candidate = `${id}-${n}`;
 		}
 		this.#taken.add(candidate.toLowerCase());
-		return this.#parentPrefix ? `${this.#parentPrefix}.${candidate}` : candidate;
+		const allocated = this.#parentPrefix ? `${this.#parentPrefix}.${candidate}` : candidate;
+		this.#allocated.add(allocated);
+		return allocated;
+	}
+
+	/**
+	 * Take the allocation this manager made for `id`, if it still holds one: `true` once for an id {@link allocate}
+	 * handed out and no spawn has claimed yet, and `false` for every later call, for an id this manager never
+	 * allocated, and for one a caller named itself. The first spawn under an allocated id is the one it was
+	 * allocated for — the scan that allocated it had taken every id already in the directory, so nothing is stored
+	 * at its transcript path — and a second spawn under the same id is not, whatever the caller says.
+	 */
+	claimAllocation(id: string): boolean {
+		return this.#allocated.delete(id);
 	}
 
 	/** Reserve final IDs discovered outside the output directory scan. */

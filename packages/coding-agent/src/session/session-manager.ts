@@ -262,6 +262,7 @@ import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	artifactKey,
 	artifactsKeyPrefix,
+	artifactsTreeKeys,
 	artifactsTreeScope,
 	defaultSessionStorage,
 	DRAFT_ONLY_SESSION_MARKER,
@@ -290,8 +291,14 @@ import {
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
+	artifactsDirectoryFor,
+	CarriedDestination,
+	carriedJournalStamp,
+	type CarriedVersion,
 	copyTranscriptTree,
+	listTranscriptTree,
 	moveTranscriptTree,
+	readCarriedBody,
 	restoreTranscripts,
 	type TranscriptPlacement,
 } from "./session-transcript-tree";
@@ -424,11 +431,6 @@ function fileSafeTimestamp(iso: string): string {
 	return iso.replace(/[:.]/g, "-");
 }
 
-function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
-	if (!sessionFile?.endsWith(".jsonl")) return null;
-	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
-}
-
 /**
  * Whether `a` and `b` name one stored path in `storage` (a session file, or the artifacts directory its stored tree
  * goes by): on file storage, where every path resolves against cwd to one file, when they resolve alike; on a store
@@ -447,6 +449,8 @@ function sameJournal(storage: SessionStorage, a: string, b: string): boolean {
 	return storage instanceof FileSessionStorage ? isSameJournalFile(a, b) : a === b;
 }
 
+const TRANSCRIPT_ARTIFACT = /\.jsonl(?:\.gz)?$/;
+
 /**
  * Copy a session's artifact directory to another session, matching interactive
  * `/fork`. Never overwrites: a destination file written while the copy runs
@@ -454,18 +458,19 @@ function sameJournal(storage: SessionStorage, a: string, b: string): boolean {
  * The directory on disk holds tool artifacts; the subagent transcripts nested
  * in it are copied through `storage`, which holds them as rows under
  * `session.storage: sql` (under file storage the directory copy already
- * placed them, and the storage pass finds nothing left to do). Failures are
- * logged, never thrown.
+ * placed them). A collision continuation copies tool artifacts and drafts here and leaves transcripts to its
+ * fenced carry. Failures are logged.
  */
 export async function copySessionArtifacts(
 	sourceSessionFile: string,
 	destinationSessionFile: string,
 	storage: SessionStorage = defaultSessionStorage(),
+	transcripts: "include" | "carry separately" = "include",
 ): Promise<void> {
 	const destination = path.resolve(destinationSessionFile);
 	artifactsCopiesInFlight.set(destination, (artifactsCopiesInFlight.get(destination) ?? 0) + 1);
 	try {
-		await copySessionArtifactsNow(sourceSessionFile, destinationSessionFile, storage);
+		await copySessionArtifactsNow(sourceSessionFile, destinationSessionFile, storage, transcripts);
 	} finally {
 		const left = (artifactsCopiesInFlight.get(destination) ?? 1) - 1;
 		if (left > 0) artifactsCopiesInFlight.set(destination, left);
@@ -526,6 +531,7 @@ async function copySessionArtifactsNow(
 	sourceSessionFile: string,
 	destinationSessionFile: string,
 	storage: SessionStorage,
+	transcripts: "include" | "carry separately",
 ): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
@@ -576,15 +582,22 @@ async function copySessionArtifactsNow(
 				recursive: true,
 				force: false,
 				errorOnExist: false,
-				filter: notJournalOrSidecar,
+				// A collision continuation's transcripts go by its fenced carry, never by this copy.
+				filter:
+					transcripts === "include"
+						? notJournalOrSidecar
+						: source => notJournalOrSidecar(source) && !TRANSCRIPT_ARTIFACT.test(source),
 			});
 			// A fork keeps its source, so a journal it could not copy costs that journal rather than the copy. It
 			// is not nothing, though: the tree then holds less than the fork asked for, and a listing of it would
 			// otherwise read as a complete inventory of a tree whose every journal has a valid summary, clearing
 			// the `partial` label over a total that quietly lost spend. The failure is warned, as it was when
 			// `fs.cp` carried the journals and threw, and the destination is marked incomplete so no reader takes
-			// its tree for the whole of it.
-			const { failed } = await copyTreeJournals(sourceArtifactsDir, destinationArtifactsDir, { replace: false });
+			// its tree for the whole of it. A collision continuation copies no journal here: its carry does.
+			const { failed } =
+				transcripts === "include"
+					? await copyTreeJournals(sourceArtifactsDir, destinationArtifactsDir, { replace: false })
+					: { failed: [] };
 			if (failed.length > 0) {
 				incomplete = true;
 				logger.warn("Some session journals were not copied", {
@@ -607,12 +620,18 @@ async function copySessionArtifactsNow(
 	try {
 		// A key-indexed storage keeps the session's draft as a row beside the
 		// transcripts; under file storage the directory copy above carried it.
-		await copyTranscriptTree(
-			storage,
-			sourceStoredDir,
-			destinationArtifactsDir,
-			storage instanceof FileSessionStorage ? "*.jsonl" : "*",
-		);
+		if (transcripts === "include") {
+			await copyTranscriptTree(
+				storage,
+				sourceStoredDir,
+				destinationArtifactsDir,
+				storage instanceof FileSessionStorage ? "*.jsonl" : "*",
+			);
+		} else if (!(storage instanceof FileSessionStorage)) {
+			for (const draft of [SESSION_DRAFT_NAME, DRAFT_ONLY_SESSION_MARKER]) {
+				await copyTranscriptTree(storage, sourceStoredDir, destinationArtifactsDir, draft);
+			}
+		}
 	} catch (error) {
 		incomplete = true;
 		logger.warn("Failed to copy subagent transcripts", {
@@ -628,7 +647,9 @@ async function copySessionArtifactsNow(
 	// already at its destination — a mark that caused the loss it reports.
 	// Through the storage, from the tree the storage copy read: on a key-indexed store the journals are keys, and
 	// only a mark written as one is something its listing — the status line's — can see.
-	if (incomplete) {
+	// A collision continuation marks nothing: its journals are its fenced carry's to place, and that carry
+	// publishes only where the destination holds nothing, so an empty mark there would stop the journal it stands for.
+	if (incomplete && transcripts === "include") {
 		const unmarked = await markUncopiedJournals(storage, sourceStoredDir, destinationArtifactsDir)
 			.then(result => result.unmarked)
 			.catch(err => {
@@ -648,6 +669,191 @@ async function copySessionArtifactsNow(
 			});
 		}
 	}
+}
+
+/**
+ * Copy into `destinationSessionFile`'s tree the transcripts of the session at `sourceSessionFile`'s own subtree:
+ * the keys stored under it whose chain of `parentSession` headers reaches that path — its children, their
+ * children, and so on. For a session that moves off a path it published nothing at, where the tree holds whatever
+ * the session that owns the path stored as well: a transcript belongs to the session that wrote it, so only this
+ * session's own subtree is carried, and every other key — the other session's transcript, its tool artifacts, a
+ * transcript naming another parent — stays where it is.
+ *
+ * Each copy creates its destination or leaves it alone: a transcript another writer published there, before this
+ * copy looked or while it ran, is never replaced ({@link copyTranscript}'s `createOnly`).
+ *
+ * A transcript another session wrote as a child of that same path cannot be told from this session's by anything
+ * stored, so it is carried too; the copy replaces nothing and leaves the original, so the other session keeps its
+ * own bytes either way. Failures are logged, never thrown.
+ */
+async function copyOwnChildTranscripts(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	root: CarriedDestination,
+	storage: SessionStorage,
+	carried: Map<string, CarriedVersion>,
+): Promise<"carried" | "gone"> {
+	const sourceDir = artifactsDirectoryFor(sourceSessionFile);
+	const destinationDir = artifactsDirectoryFor(destinationSessionFile);
+	if (!sourceDir || !destinationDir) return "gone";
+	if (sameSessionKey(storage, sourceDir, destinationDir)) return "carried";
+	try {
+		await storage.refresh?.({ dirs: [sourceDir] });
+		const destinationPrefix = artifactsKeyPrefix(destinationDir);
+		// Where each key goes: the tree's own mapping, which knows the several spellings one directory has, rather
+		// than a prefix this function cuts off itself (see artifactsTreeKeys).
+		const places = new Map(
+			artifactsTreeKeys(storage, sourceDir, prefix => listTranscriptTree(storage, prefix))
+				// `rest` is a key's tail under the stem's prefix, which only holds for a key the prefix starts; a
+				// lister that resolves a key to another spelling gives one it does not, and no place under the
+				// destination can be made from that (see artifactsTreeKeys, session-storage.ts).
+				.filter(({ key, rest }) => rest !== "" && key.endsWith(rest))
+				.map(({ key, rest }) => [key, rest]),
+		);
+		// Every transcript stored under the path, with the session its header names as its parent.
+		const parents = new Map<string, string | undefined>();
+		for (const key of places.keys()) {
+			// A copy published at a previous sibling retained its original parent header.
+			if (carried.has(key)) {
+				parents.set(key, `${path.dirname(key)}.jsonl`);
+				continue;
+			}
+			try {
+				parents.set(key, (await probeSessionFile(key, storage, {})).header?.parentSession);
+			} catch (error) {
+				// One transcript this pass cannot read is one branch, not the pass: it names no parent here, so it
+				// is no part of the subtree this time, and the pass after this one looks again.
+				logger.warn("Failed to read the header of a transcript under a path a session left", {
+					key,
+					error: toError(error).message,
+				});
+			}
+		}
+		// This session's own subtree, breadth first: the children of the path, then the children of each of those.
+		const own = new Set<string>();
+		for (let frontier = [sourceSessionFile]; frontier.length > 0;) {
+			const next: string[] = [];
+			for (const [key, parent] of parents) {
+				if (own.has(key) || !parent) continue;
+				if (!frontier.some(file => sameSessionKey(storage, parent, file))) continue;
+				own.add(key);
+				next.push(key);
+			}
+			frontier = next;
+		}
+		// The root and each successful publish authorize only their direct destination children.
+		const keyOf = (key: string) => (storage instanceof FileSessionStorage ? path.resolve(key) : key);
+		const branches = new Map([[keyOf(sourceSessionFile), root]]);
+		for (const key of own) {
+			const rest = places.get(key);
+			const parent = parents.get(key);
+			if (rest === undefined || parent === undefined) continue;
+			const destinationParent = branches.get(keyOf(parent));
+			if (!destinationParent) continue;
+			const hasChildren = [...parents.values()].some(
+				other => other !== undefined && sameSessionKey(storage, other, key),
+			);
+			try {
+				const to = `${destinationPrefix}${rest}`;
+				const placed = await placeCarriedTranscript(
+					storage,
+					key,
+					to,
+					carried,
+					hasChildren,
+					parent,
+					destinationParent,
+				);
+				if (placed && hasChildren) branches.set(keyOf(key), placed);
+			} catch (error) {
+				// One unreadable transcript is one branch, not the pass: the rest of the subtree is still carried,
+				// and this key is retried by the pass after this one.
+				logger.warn("Failed to carry one of a session's own nested transcripts", {
+					key,
+					error: toError(error).message,
+				});
+			}
+		}
+		// Nothing is stored at that path any more, neither the session that holds it nor a transcript under it: its
+		// owner removed the tree, so there is nothing to look at here, now or ever, and this pair retires (see
+		// #carryChildrenOfUnpublishedMoves). A tree that is merely empty keeps the pair: a child of it may still
+		// publish, which is why the carry runs again at all.
+		return places.size === 0 && !storage.existsSync(sourceSessionFile) ? "gone" : "carried";
+	} catch (error) {
+		logger.warn("Failed to copy a session's own nested transcripts", {
+			sourceSessionFile,
+			destinationSessionFile,
+			error: toError(error).message,
+		});
+		return "carried";
+	}
+}
+
+/**
+ * Put the transcript at `from` at `to` for {@link copyOwnChildTranscripts}, and say whether `to` holds this
+ * session's copy of it afterwards.
+ *
+ * {@link CarriedDestination.publishChild} requires a missing target or the last body this carry installed there,
+ * and verifies the ancestor chain inside the same publish. When any of those conditions fails, the branch's
+ * descendants stay where they are.
+ *
+ * No hint stands between a key something hangs from and its publish. The return value is not only "was there
+ * something to write": it is what lets the caller descend into this key's children, so it has to come from the
+ * publish that proves whose the destination is, which is why a pass over an unchanged source still republishes the
+ * same bytes under the same condition. The one exception decides nothing a store would: a key with nothing under
+ * it, whose source is byte for byte what this carry last read from it, is skipped whole — writing nowhere and
+ * reaching nothing — which is what makes a pending pair cost a stat per leaf rather than a read of every
+ * descendant.
+ *
+ * What the carry promises about the body it publishes: every published body is a whole-record prefix of the source
+ * as the pass read it, and a source that changes after that read is caught by a later pass — the carry converges
+ * through repeated passes (every flush and the close) rather than taking one consistent snapshot. Against a
+ * destination another writer owns it promises nothing, by design: that transcript is not this session's to write.
+ */
+async function placeCarriedTranscript(
+	storage: SessionStorage,
+	from: string,
+	to: string,
+	carried: Map<string, CarriedVersion>,
+	hasChildren: boolean,
+	expectedParent: string,
+	destinationParent: CarriedDestination,
+): Promise<CarriedDestination | undefined> {
+	const owned = carried.get(to);
+	let stat: { size: number; mtimeMs: number } | undefined;
+	try {
+		stat = storage.statSync(from);
+	} catch {
+		// Unreadable here: the read below applies its own rules.
+	}
+	// A transcript with nothing under it, whose source is byte for byte what this carry last read from it, has
+	// nothing to place and nothing to reach: skipping it writes nowhere and authorises nothing, which is the only
+	// reason a hint is allowed to decide anything here. A key that has children is never skipped, because reaching
+	// them is what the publish below authorises, and only the store can authorise it.
+	if (
+		!hasChildren &&
+		owned?.source !== undefined &&
+		stat !== undefined &&
+		owned.source.size === stat.size &&
+		owned.source.mtimeMs === stat.mtimeMs
+	) {
+		return undefined;
+	}
+	const source = await readCarriedBody(storage, from);
+	// The header discovered in the scan can be stale. Validate the bytes that will actually be published.
+	if (!source) return undefined;
+	const priorCopy = carried.get(from);
+	if (priorCopy) {
+		// A later carry can use the physical parent only while this is the exact copy we installed there.
+		if (source.size !== priorCopy.size || source.fingerprint.digest !== priorCopy.fingerprint.digest)
+			return undefined;
+	} else if (!source.parentSession || !sameSessionKey(storage, source.parentSession, expectedParent)) {
+		return undefined;
+	}
+	const placed = await destinationParent.publishChild(to, source, owned ?? null);
+	if (placed)
+		carried.set(to, { size: source.size, fingerprint: source.fingerprint, journal: source.journal, source: stat });
+	return placed;
 }
 
 /** The numeric id an artifact file name (`<id>.<tool>.log`) carries, if any. */
@@ -725,12 +931,14 @@ async function destinationOccupancy(
 async function mergeDirectoryInto(
 	source: string,
 	destination: string,
+	includeTranscripts: boolean,
 	stranded: string[] = [],
 	prefix = "",
 ): Promise<string[]> {
 	let { occupants, takenIds } = await destinationOccupancy(destination);
 	const strandedBefore = stranded.length;
 	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
+		if (!includeTranscripts && !entry.isDirectory() && TRANSCRIPT_ARTIFACT.test(entry.name)) continue;
 		const from = path.join(source, entry.name);
 		const to = path.join(destination, entry.name);
 		const label = prefix + entry.name;
@@ -744,19 +952,22 @@ async function mergeDirectoryInto(
 			if (id !== undefined) ({ occupants, takenIds } = await destinationOccupancy(destination));
 			const occupant = occupants.get(entry.name);
 			if (occupant === undefined && (id === undefined || !takenIds.has(id))) {
-				if (entry.isDirectory()) {
+				if (entry.isDirectory() && !includeTranscripts) {
+					await fs.promises.mkdir(to);
+					await mergeDirectoryInto(from, to, includeTranscripts, stranded, `${label}/`);
+				} else if (entry.isDirectory()) {
 					try {
 						await moveEntryWithoutReplacing(from, to, true);
 					} catch (err) {
 						if (!isFsError(err) || err.code !== "EXDEV") throw err;
 						await fs.promises.mkdir(to);
-						await mergeDirectoryInto(from, to, stranded, `${label}/`);
+						await mergeDirectoryInto(from, to, includeTranscripts, stranded, `${label}/`);
 					}
 				} else {
 					await moveEntryWithoutReplacing(from, to, false);
 				}
 			} else if (occupant?.isDirectory() && entry.isDirectory()) {
-				await mergeDirectoryInto(from, to, stranded, `${label}/`);
+				await mergeDirectoryInto(from, to, includeTranscripts, stranded, `${label}/`);
 			} else {
 				stranded.push(`${label} (${occupant === undefined ? "id" : "name"} taken)`);
 			}
@@ -770,7 +981,7 @@ async function mergeDirectoryInto(
 	} catch (err) {
 		// Still occupied by a collision recorded above, by an entry a writer landed
 		// mid-merge, or held open (EBUSY): the directory stays behind.
-		if (!isEnoent(err) && (stranded.length === strandedBefore || !isEnotempty(err))) {
+		if (!isEnoent(err) && (!isEnotempty(err) || (includeTranscripts && stranded.length === strandedBefore))) {
 			stranded.push(`${prefix || "."} (${isFsError(err) ? err.code : String(err)})`);
 		}
 	}
@@ -797,7 +1008,19 @@ async function mergeDirectoryInto(
  * but not reachable through `artifact://` — two writers that shared one id
  * space cannot both be.
  */
-async function relocateArtifactsDirectory(source: string, destination: string): Promise<"renamed" | "merged"> {
+async function relocateArtifactsDirectory(
+	source: string,
+	destination: string,
+	includeTranscripts = true,
+): Promise<"renamed" | "merged"> {
+	if (!includeTranscripts) {
+		await fs.promises.mkdir(destination, { recursive: true });
+		const [origin, occupant] = await Promise.all([fs.promises.lstat(source), fs.promises.lstat(destination)]);
+		if (!origin.isDirectory() || !occupant.isDirectory()) throw new Error("Cannot merge symlinked session artifacts");
+		const stranded = await mergeDirectoryInto(source, destination, false);
+		if (stranded.length) logger.warn("Session artifacts stayed at the source", { source, destination, stranded });
+		return "merged";
+	}
 	try {
 		await fs.promises.rename(source, destination);
 		return "renamed";
@@ -819,7 +1042,7 @@ async function relocateArtifactsDirectory(source: string, destination: string): 
 			throw err;
 		}
 	}
-	const stranded = await mergeDirectoryInto(source, destination);
+	const stranded = await mergeDirectoryInto(source, destination, true);
 	if (stranded.length > 0) {
 		logger.warn("Merged session artifacts into an existing directory; some entries left at source", {
 			source,
@@ -1715,6 +1938,8 @@ interface SessionBodyStamp {
 	generation: number;
 	entryCount: number;
 	revision: number;
+	/** The header revision the serialized header carried (see `SessionManager.#headerRevision`). */
+	headerRevision: number;
 	/** Serialized title slot and header lines. */
 	prefix: string;
 	layout: SessionLineLayout;
@@ -3057,6 +3282,58 @@ export class SessionManager {
 	 * {@link #moveOffSessionFile}, {@link createBranchedSession}). Never rejects.
 	 */
 	#pendingArtifactCopy: { sessionFile: string; done: Promise<void> } | undefined;
+	/**
+	 * The path of a session {@link open} started fresh there ({@link SessionManager.openFresh}), while no publish of
+	 * it has landed: the store was asked for no transcript there and its first write states that it must hold none
+	 * ({@link #expectedDiskSize} `null`). Until a publish lands ({@link #recordPublish}), a refused write of it says
+	 * another session's transcript is there, and this session goes on in a sibling
+	 * ({@link #moveOffUnpublishedFresh}); no size the store's view reports is adopted for it; and a close publishes
+	 * it, since a seal can have skipped its queued write.
+	 */
+	#unpublishedFreshPath: string | undefined;
+	/** Moves {@link #moveOffUnpublishedFresh} made, bounded as a write conflict's recoveries are. */
+	#freshCollisions = 0;
+	/**
+	 * Counts the changes to what a body's prefix carries — the header and the title slot — that no body published
+	 * since: a change a session with an unpublished first write kept for that write ({@link #queuedHeaderRewrite}),
+	 * and a title change whose own write leaves the stored prefix behind ({@link #persistTitleChangeEntry}). A
+	 * publish records the revision its body held, so a change the publish predates is still owed
+	 * ({@link #owesHeaderPublish}) and {@link close} writes it.
+	 */
+	#headerRevision = 0;
+	/** The header revision the last body published at the session file carried. */
+	#publishedHeaderRevision = 0;
+	/**
+	 * Former paths to revisit after a first-write collision, even if this journal moved again after publishing.
+	 * A child may publish later than its parent's move, so flush and close repeat the carry.
+	 */
+	readonly #unpublishedMoves: Array<{ from: string; to: string }> = [];
+	/**
+	 * The journal the pending carries belong to: the session id this manager held when it left those paths, and the
+	 * file it held them under. Both are required again before a carry runs, which is the identity
+	 * `sameAsPriorJournal` compares for a reload ({@link #setSessionFile}): an id alone accepts an independent copy
+	 * of this journal, which is another session's transcript and owes nothing to the paths this one left. A reload
+	 * of the same journal keeps the carries, a later move carries them under the sibling, and a `/new` or a switch
+	 * to another stored journal drops them (see {@link #carryChildrenOfUnpublishedMoves}).
+	 *
+	 * `stamp` is the rest of the header this journal was stamped with ({@link carriedJournalStamp}), because the file
+	 * comparator answers path equality first and so cannot tell this journal from a transcript another writer
+	 * published at the same pathname (`isSameJournalFile`, session-storage.ts: "path equality answers the usual
+	 * case"). An inode is no help either, because this session's own publish renames a new file over its path.
+	 */
+	#carryJournal: { id: string; file: string; stamp: string } | undefined;
+	/**
+	 * The body this carry last published at each destination, recorded by size, digest and title metadata.
+	 * A refresh supplies that comparison under the store's write fence (see {@link placeCarriedTranscript}).
+	 */
+	readonly #carriedVersions = new Map<string, CarriedVersion>();
+	/**
+	 * The carry running now, if any. {@link flush} and {@link close} both carry, and a close that overlapped a
+	 * flush had its own publish refused by its sibling's — each holding the length the other had just replaced —
+	 * and resolved as done, which drops the records between them with nothing left to retry. The carries of one
+	 * manager therefore run one after another, and the later one reads the source the earlier one left.
+	 */
+	#carryInFlight: Promise<void> | undefined;
 
 	private constructor(
 		cwd: string,
@@ -3808,7 +4085,12 @@ export class SessionManager {
 		const nextSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
 		const header = destination.header;
 		const own = this.#header;
+		// A transcript that published nothing has no copy at `next`, whatever the parent's copy holds at that key: its
+		// publish states that the key must hold nothing, and a refusal moves it on (see #moveOffUnpublishedFresh). So
+		// only a transcript that published needs the journal there to be its own before it adopts that key's size.
+		const neverPublished = this.#unpublishedFreshPath === childFile;
 		if (
+			!neverPublished &&
 			nextSize !== null &&
 			(!header ||
 				header.id !== own.id ||
@@ -3826,7 +4108,9 @@ export class SessionManager {
 		this.#journal = { copiedFrom: this.#journal };
 		this.#heldAdoptionFile = undefined;
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: next };
-		this.#expectedDiskSize = nextSize;
+		if (neverPublished) this.#unpublishedFreshPath = next;
+		// The parent's copy holds this transcript's durable bytes; the publish replaces them.
+		this.#expectedDiskSize = neverPublished ? null : nextSize;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
@@ -4247,6 +4531,48 @@ export class SessionManager {
 	}
 
 	/**
+	 * The sibling this session goes on in when the first write of a path it started fresh at
+	 * ({@link #unpublishedFreshPath}) is refused because a transcript is there: another session's, since this one
+	 * has published nothing. Its entries are kept and published whole in the sibling, beside the path it was given,
+	 * under the same parent session; the path it was given is not read and not written. `undefined` for every other
+	 * error, and once {@link MAX_WRITE_CONFLICT_RECOVERIES} moves did not hold, when the conflict is reported as any
+	 * other is.
+	 *
+	 * The move names its destination, so it is a fork of this session's own journal rather than a session another
+	 * process owns: under `OMP_SESSION_EXCLUSIVE=1` it moves as everywhere else instead of stopping the process
+	 * (see {@link #moveOffSessionFile}). The sibling has published nothing either, so the mark follows it.
+	 */
+	#moveOffUnpublishedFresh(error: unknown): string | undefined {
+		const file = this.#unpublishedFreshPath;
+		if (
+			file === undefined ||
+			file !== this.#sessionFile ||
+			!(error instanceof SessionWriteConflictError) ||
+			error.expectedSize !== null ||
+			path.resolve(error.path) !== path.resolve(file) ||
+			// A sealed manager still moves: nothing of this session is at the path it was given, and its close
+			// publishes the transcript in the sibling (see #closeLocked's terminal publish).
+			!!this.#sessionFileRelocating ||
+			this.#freshCollisions >= MAX_WRITE_CONFLICT_RECOVERIES
+		) {
+			return undefined;
+		}
+		this.#freshCollisions++;
+		this.#takenOverConflicts.add(error);
+		// Nothing of this session was ever stored at that path, so it is not a session this manager left
+		// (`recordLeft`). The move is still recorded in `sessionMoveOffs` under that path: this session's own
+		// children name it as their parent, and that record is how they follow their parent to the sibling.
+		const sibling = this.#moveOffSessionFile(
+			"replaced",
+			{ why: "another session's transcript is at the path this session was given" },
+			{ dir: path.dirname(file), parentSession: this.#header.parentSession ?? this.#sessionId },
+			{ recordLeft: false },
+		);
+		this.#unpublishedFreshPath = sibling;
+		return sibling;
+	}
+
+	/**
 	 * A synchronous full rewrite of `#sessionFile` met bytes this manager did
 	 * not write: usually a writer without the ownership lease (an older omp,
 	 * an external tool) appending to the file this process owns. Overwriting
@@ -4272,6 +4598,8 @@ export class SessionManager {
 	 * Returns the path to retry, or `undefined` to report the conflict as before.
 	 */
 	#recoverFromWriteConflictSync(error: unknown, recoveries: number): string | undefined {
+		const sibling = this.#moveOffUnpublishedFresh(error);
+		if (sibling) return sibling;
 		const contested = this.#conflictedSessionFile(error);
 		// The file's entries before the newest compaction's cut are not loaded, so all of them would read as another
 		// writer's: the conflict is reported, and an asynchronous recovery reads them first.
@@ -4327,6 +4655,8 @@ export class SessionManager {
 	 * session read from it on are read: the sibling is published whole.
 	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number, queued = false): Promise<string | undefined> {
+		const fresh = this.#moveOffUnpublishedFresh(error);
+		if (fresh) return fresh;
 		if (
 			queued &&
 			error instanceof SessionWriteConflictError &&
@@ -4491,11 +4821,19 @@ export class SessionManager {
 	): string | undefined {
 		const from = this.#sessionFile as string;
 		this.#dropStartedSessionFile();
-		if (isSessionExclusive() && !place) {
+		// A session that has published nothing at the path it started fresh at (#unpublishedFreshPath) holds no id
+		// anywhere: nothing of it is stored there, so there is no second live session under one id to stop for, and
+		// it goes on in a sibling under `OMP_SESSION_EXCLUSIVE=1` as it does everywhere else.
+		const neverPublished = this.#unpublishedFreshPath !== undefined && this.#unpublishedFreshPath === from;
+		if (isSessionExclusive() && !place && !neverPublished) {
 			this.#stopExclusive(reason, detail);
 			return undefined;
 		}
 		const previousSessionId = this.#sessionId;
+		const continuingCarry =
+			this.#carryJournal?.id === previousSessionId &&
+			this.#carryJournal.stamp === carriedJournalStamp(this.#header) &&
+			sameJournal(this.#storage, this.#carryJournal.file, from);
 		if (recordLeft) this.#recordLeftSession(previousSessionId, from);
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -4535,9 +4873,22 @@ export class SessionManager {
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
-		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
-		this.#pendingArtifactCopy = { sessionFile: to, done: copySessionArtifacts(from, to, this.#storage) };
-		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
+		const owesCarries = neverPublished || continuingCarry;
+		if (owesCarries) {
+			// The next root is still uncommitted, even when this journal published at an earlier sibling.
+			this.#unpublishedFreshPath = to;
+			this.#unpublishedMoves.push({ from, to });
+			this.#carryJournal = { id: this.#sessionId, file: to, stamp: carriedJournalStamp(this.#header) };
+		} else if (this.#carryJournal) {
+			this.#unpublishedMoves.length = 0;
+			this.#carriedVersions.clear();
+			this.#carryJournal = undefined;
+		}
+		const copied = neverPublished
+			? this.#carryChildrenOfUnpublishedMoves()
+			: copySessionArtifacts(from, to, this.#storage, continuingCarry ? "carry separately" : "include");
+		this.#pendingArtifactCopy = { sessionFile: to, done: copied };
+		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied });
 		this.#movedOffFrom.add(path.resolve(from));
 		this.#rememberBreadcrumb(this.#cwd, to, this.#breadcrumbFresh);
 		this.#claimSession();
@@ -5427,6 +5778,11 @@ export class SessionManager {
 		writeToken: WholeWriteToken,
 	): void {
 		this.#expectedDiskSize = bytes;
+		// A body the store holds: the path is this session's, and later writes are ordinary ones.
+		if (atSessionFile) {
+			this.#unpublishedFreshPath = undefined;
+			this.#publishedHeaderRevision = stamp.headerRevision;
+		}
 		SessionManager.#storeAccepted(this.#storage, this);
 		this.#oversizedLines = new Set(oversizedLines);
 		if (!atSessionFile || stamp.generation !== this.#entriesGeneration) {
@@ -5610,15 +5966,29 @@ export class SessionManager {
 				// none of the current session's state; it is only reported.
 				if (sessionFile === this.#sessionFile) {
 					if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
+					// Another session's transcript is at the path this session started fresh at: it goes on in a
+					// sibling, which it publishes whole, and never writes the path it was given.
+					if (this.#moveOffUnpublishedFresh(err)) {
+						this.#fileIsCurrent = false;
+						this.#rewriteRequired = true;
+						if (this.#released) this.#closeOwesPublish = true;
+						else this.#queueWholeRewrite();
+						return;
+					}
 					// Another writer changed the file: recover as a write-time conflict does.
 					if (generation === this.#deferredPublishGen && this.#recoverQueuedConflict(err, sessionFile)) return;
 					this.#fileIsCurrent = false;
-					try {
-						this.#expectedDiskSize = this.#storage.existsSync(sessionFile)
-							? this.#storage.statSync(sessionFile).size
-							: null;
-					} catch {
-						// Backend unreadable: leave the record for the next write to re-establish.
+					// Nothing of this session is stored at a path it started fresh at, whatever the view says: its
+					// next write states that the path must hold nothing, as its first did.
+					if (this.#unpublishedFreshPath === sessionFile) this.#expectedDiskSize = null;
+					else {
+						try {
+							this.#expectedDiskSize = this.#storage.existsSync(sessionFile)
+								? this.#storage.statSync(sessionFile).size
+								: null;
+						} catch {
+							// Backend unreadable: leave the record for the next write to re-establish.
+						}
 					}
 				}
 				this.#noteDiskFailure(err);
@@ -5700,6 +6070,7 @@ export class SessionManager {
 			generation: this.#entriesGeneration,
 			entryCount,
 			revision: this.#bodyRevision,
+			headerRevision: this.#headerRevision,
 			prefix: titleLine + headerLine,
 			layout,
 		};
@@ -6516,16 +6887,22 @@ export class SessionManager {
 			return;
 		}
 		// A batch's or a move's own full rewrite publishes the slot, and while an
-		// entry is missing from storage a full rewrite would only fail again.
+		// entry is missing from storage a full rewrite would only fail again. The title the stored body carries is
+		// then behind this session's, so the body is owed (see #owesHeaderPublish): a flush, the next write, or the
+		// close publishes it, and a close that could not says so.
 		if (this.#atomicEntryBatch || this.#sessionFileRelocating || this.#hasUnsavedEntries()) {
+			this.#noteHeaderChangeOwed();
 			this.#rewriteRequired = true;
 			return;
 		}
 		if (!this.#hasTitleSlot) {
+			this.#noteHeaderChangeOwed();
 			this.#rewriteRequired = true;
 			await this.#rewriteAtomically();
 			return;
 		}
+		// The slot alone leaves the stored header's own title behind, which only a body carries. A slot write that
+		// fails sets `#rewriteRequired` itself and rewrites (see #writeTitleSlot), so nothing is owed here.
 		await this.#writeTitleSlot(update);
 	}
 
@@ -6624,6 +7001,15 @@ export class SessionManager {
 		this.#rewriteRequired = false;
 		this.#loadedMalformedRecords = 0;
 		this.#forceFileCreation = false;
+		this.#unpublishedFreshPath = undefined;
+		this.#freshCollisions = 0;
+		this.#headerRevision = 0;
+		this.#publishedHeaderRevision = 0;
+		// A new session is a new journal: the descendants of a path the session before it left are that journal's
+		// (see #carryChildrenOfUnpublishedMoves, which drops them by id as well).
+		this.#unpublishedMoves.length = 0;
+		this.#carriedVersions.clear();
+		this.#carryJournal = undefined;
 		this.#draftOnlySessionCleanupArmed = false;
 		this.#turnBudgetTotal = null;
 		this.#turnBudgetHard = false;
@@ -7614,6 +8000,12 @@ export class SessionManager {
 				this.#sessionDir = path.dirname(resolvedSessionFile);
 			}
 			this.#sessionFile = resolvedSessionFile;
+			// The file this manager started fresh at is the session it leaves: the file set here is loaded from
+			// storage, or reset as a new session below, so nothing of this manager is unpublished at it any more.
+			// Keeping the mark would let a switch back to that path claim it published nothing there, skipping the
+			// `OMP_SESSION_EXCLUSIVE=1` stop a move off it owes (see #moveOffSessionFile).
+			this.#unpublishedFreshPath = undefined;
+			this.#freshCollisions = 0;
 			// A move owed off the file it had is the session left's: the load below is judged afresh.
 			this.#moveOffOwed = undefined;
 			if (switching) {
@@ -9007,15 +9399,21 @@ export class SessionManager {
 
 		let relocationToken: WholeWriteToken | undefined;
 		let moveSucceeded = false;
+		let movedCarryJournal = false;
 		try {
 			if (this.#persist && this.#sessionFile) {
 				this.#storage.ensureDirSync(nextSessionDir);
+				await this.#carryInFlight;
 				await this.#drainAndCloseWriter();
 				this.#clearDiskError();
 				relocationToken = this.#beginWholeWrite();
 				this.#relocationWriteToken = relocationToken;
 
 				const oldSessionFile = this.#sessionFile;
+				movedCarryJournal =
+					this.#carryJournal?.id === this.#sessionId &&
+					this.#carryJournal.stamp === carriedJournalStamp(this.#header) &&
+					sameJournal(this.#storage, this.#carryJournal.file, oldSessionFile);
 				const newSessionFile = destinationOf(oldSessionFile);
 				const oldArtifactsDir = artifactsDirectoryFor(oldSessionFile);
 				const newArtifactsDir = artifactsDirectoryFor(newSessionFile);
@@ -9080,7 +9478,8 @@ export class SessionManager {
 							// Only a whole-directory rename can be undone by renaming back;
 							// a merge leaves the rollback below to the session file alone.
 							artifactsRenamed =
-								(await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir)) === "renamed";
+								(await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir, !movedCarryJournal)) ===
+								"renamed";
 						}
 					}
 					if (storedTreeChanged) {
@@ -9089,12 +9488,20 @@ export class SessionManager {
 						// under the old directory, whatever the disk holds. Under file
 						// storage the directory move placed everything but transcripts
 						// whose name was taken, and it decides which tool artifacts stay.
-						movedTranscripts = await moveTranscriptTree(
-							this.#storage,
-							oldArtifactsDir,
-							newArtifactsDir,
-							this.#storage instanceof FileSessionStorage ? "*.jsonl" : "*",
-						);
+						if (!movedCarryJournal) {
+							movedTranscripts = await moveTranscriptTree(
+								this.#storage,
+								oldArtifactsDir,
+								newArtifactsDir,
+								this.#storage instanceof FileSessionStorage ? "*.jsonl" : "*",
+							);
+						} else if (!(this.#storage instanceof FileSessionStorage)) {
+							for (const draft of [SESSION_DRAFT_NAME, DRAFT_ONLY_SESSION_MARKER]) {
+								movedTranscripts.push(
+									...(await moveTranscriptTree(this.#storage, oldArtifactsDir, newArtifactsDir, draft)),
+								);
+							}
+						}
 					}
 				} catch (err) {
 					if (movedTranscripts.length > 0) {
@@ -9139,6 +9546,12 @@ export class SessionManager {
 				}
 
 				this.#sessionFile = newSessionFile;
+				if (this.#unpublishedFreshPath === oldSessionFile) this.#unpublishedFreshPath = newSessionFile;
+				if (movedCarryJournal && storedTreeChanged) {
+					// Revisit the old tree only after the new root is confirmed. In particular, a file already under
+					// the workspace destination cannot acquire children through a directory move.
+					this.#unpublishedMoves.push({ from: oldSessionFile, to: newSessionFile });
+				}
 				// The freshness expectation must describe the NEW path. A successful
 				// rename carried this manager's tracked bytes to `newSessionFile`, so
 				// #expectedDiskSize still applies; without a rename the destination
@@ -9164,6 +9577,13 @@ export class SessionManager {
 			this.#cwd = resolvedCwd;
 			this.#sessionDir = nextSessionDir;
 			this.#header.cwd = resolvedCwd;
+			if (movedCarryJournal && this.#sessionFile) {
+				this.#carryJournal = {
+					id: this.#sessionId,
+					file: this.#sessionFile,
+					stamp: carriedJournalStamp(this.#header),
+				};
+			}
 			// The stash is scoped to the conversation's pre-move state: a completed
 			// move must not let a later opted-in request promote it. Refusals and
 			// the internal rollback rethrow above, and the no-op early return never
@@ -9433,6 +9853,10 @@ export class SessionManager {
 	 * `OMP_SESSION_EXCLUSIVE=1` stop it rejects with the stop
 	 * ({@link SessionExclusiveStopError}) while storage does not hold every entry.
 	 * A queued whole rewrite settles first along with any sibling's artifact copy.
+	 *
+	 * A resolved flush confirms that storage holds the first header of a fresh spawn and its recorded entries.
+	 * A later header or title edit the store refused stays owed ({@link #owesHeaderPublish}) for the next write
+	 * or the close, which reports a failure to store it.
 	 */
 	async flush(): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
@@ -9457,12 +9881,16 @@ export class SessionManager {
 			}).catch(() => undefined);
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
+			await this.#carryChildrenOfUnpublishedMoves();
 			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle();
 			if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) break;
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
+		if (this.#owesFirstFreshPublish()) {
+			throw this.#diskFailure ?? new Error("The fresh session header has not been stored");
+		}
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
 	}
 
@@ -10362,8 +10790,13 @@ export class SessionManager {
 				() => undefined,
 			);
 		}
+		// A session that published nothing at the path it started fresh at owes that publish here too: its queued
+		// first write is skipped by the seal's epoch (see #scheduleDiskWork), on every store.
 		const owesTerminalWrite =
-			((this.#diskFailure || this.#closeOwesPublish) && this.#storage.defersSyncPublish) || this.#owesMoveOff();
+			((this.#diskFailure || this.#closeOwesPublish) && this.#storage.defersSyncPublish) ||
+			this.#owesMoveOff() ||
+			this.#owesFirstFreshPublish() ||
+			this.#owesHeaderPublish();
 		if (
 			owesTerminalWrite &&
 			this.#sessionFile &&
@@ -10371,7 +10804,9 @@ export class SessionManager {
 			// A session that stopped under OMP_SESSION_EXCLUSIVE=1 writes nothing more: another process holds its
 			// file, and a signal's teardown may close it during the stop's wait.
 			!this.#exclusiveStop &&
-			this.#hasUnsavedEntries()
+			// A first write a seal cancelled, and a header change its body was to carry, are owed with no entry
+			// unsaved: the body carries the header, and the entries it holds are already stored.
+			(this.#hasUnsavedEntries() || this.#owesFirstFreshPublish() || this.#owesHeaderPublish())
 		) {
 			// Deferred-publish only: a synchronous backend's drain() is a
 			// no-op, so any failure there is a genuine external conflict or a
@@ -10393,10 +10828,24 @@ export class SessionManager {
 		}
 		// A move the terminal publish made copies the artifacts to the sibling in the background: let it land.
 		await this.#pendingArtifactCopy?.done;
+		// A child of a path this session left unpublished may have published after that move's carry ran: this is
+		// the last moment this session can see it, so the carry runs once more.
+		await this.#carryChildrenOfUnpublishedMoves();
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		// After a terminal release the entries are gone, so a latched failure
 		// cannot be shown harmless.
-		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
+		// A failure the close could not settle: entries storage does not hold, or a body it holds none of — a first
+		// write of a path this session started fresh at, or a header change that write was to carry. Reporting the
+		// entries alone would call a close that lost the header a success.
+		if (
+			this.#diskFailure &&
+			(this.#entriesReleased ||
+				!this.#allEntriesHandedToStorage() ||
+				this.#owesFirstFreshPublish() ||
+				this.#owesHeaderPublish())
+		) {
+			throw this.#diskFailure;
+		}
 	}
 
 	/** Drop this manager's hold on its cold store, closing the store when no other manager holds it. */
@@ -10519,6 +10968,129 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether a header change of a session whose first write at a path it started fresh at
+	 * ({@link #unpublishedFreshPath}) is carried by that write rather than by one of its own: the write is queued
+	 * or in flight, and nothing durable holds the header yet, so a caller that would wait for storage returns at
+	 * once and the change still lands in the transcript's first body.
+	 *
+	 * A write in flight has serialized its body already, so it is marked to run again
+	 * ({@link #runFencedAtomicRewrite} loops on `#atomicRewriteDirty`), which serializes the header as it is then;
+	 * one only queued serializes once it runs. A write that has landed clears the mark, and the caller writes as
+	 * before.
+	 */
+	#queuedHeaderRewrite(): boolean {
+		if (!this.#owesFirstFreshPublish()) return false;
+		this.#noteHeaderChangeOwed();
+		this.#rewriteRequired = true;
+		if (this.#atomicRewriteFenceEpoch !== null) this.#atomicRewriteDirty = true;
+		else this.#queueWholeRewrite();
+		return true;
+	}
+
+	/**
+	 * Carry again, from every path this session left while it had published nothing there
+	 * ({@link #unpublishedMoves}), the transcripts of its own subtree. A child's or a grandchild's first write can
+	 * land after the move that left the path, which the carry of that move could not see; each copy states that its
+	 * destination holds nothing, so a transcript carried already, and one the session at the old path wrote since,
+	 * are both left where they are. Never rejects: failures are logged by the carry itself.
+	 *
+	 * The parent re-scans rather than the child following its parent: a child that has closed can learn nothing,
+	 * and a child in another thread or process may publish and close before any write of this session, while the
+	 * old path's tree stays readable to the parent for as long as the parent lives. The follow a live child does
+	 * make ({@link #runParentMoveFollow}) is no help here whether the child still writes or not: it looks up the
+	 * stem of the top-level session, never the path a collided subagent was given.
+	 */
+	async #carryChildrenOfUnpublishedMoves(): Promise<void> {
+		// Another waiter may start its own carry as soon as the active one settles. Recheck before taking its slot.
+		while (this.#carryInFlight) await this.#carryInFlight.catch(() => undefined);
+		const carry = this.#carryUnpublishedMovesOnce();
+		this.#carryInFlight = carry;
+		try {
+			await carry;
+		} finally {
+			if (this.#carryInFlight === carry) this.#carryInFlight = undefined;
+		}
+	}
+
+	/** One pass of {@link #carryChildrenOfUnpublishedMoves}, which serialises these. */
+	async #carryUnpublishedMovesOnce(): Promise<void> {
+		const current = this.#sessionFile;
+		if (this.#unpublishedMoves.length === 0 || this.#sessionFileRelocating) return;
+		// A carry belongs to the journal that incurred it, whatever file that journal is read from: a reload of the
+		// same journal keeps it, and a `/new` or a switch to another stored journal, which gives this manager
+		// another id, drops it — those descendants are this journal's, not that one's.
+		const journal = this.#carryJournal;
+		if (
+			journal === undefined ||
+			journal.id !== this.#sessionId ||
+			current === undefined ||
+			!sameJournal(this.#storage, journal.file, current) ||
+			journal.stamp !== carriedJournalStamp(this.#header)
+		) {
+			this.#unpublishedMoves.length = 0;
+			this.#carriedVersions.clear();
+			this.#carryJournal = undefined;
+			return;
+		}
+		// Relocation can start this pass before the first write. Flush and close retry once that write has settled.
+		if (this.#owesFirstFreshPublish()) return;
+		// Replay former destinations before their originals so a newer source body wins over an older copy.
+		const moves = this.#unpublishedMoves.toReversed();
+		let root: CarriedDestination | undefined;
+		try {
+			root = await CarriedDestination.readRoot(this.#storage, current, journal);
+		} catch (error) {
+			logger.warn("Failed to verify the destination of a transcript carry", {
+				current,
+				error: toError(error).message,
+			});
+			return;
+		}
+		if (!root) return;
+		// Each carry goes straight to the file this session holds now, never to a sibling it left in between: a
+		// path left after a second conflict is another session's too, and nothing of this session belongs there.
+		// The relative place of a child under a stem is its id, which a move does not change, so one hop is enough.
+		for (const move of moves) {
+			// A move or switch during a read can give the manager a different carry.
+			if (this.#carryJournal !== journal || this.#sessionFile !== current) return;
+			if (sameSessionKey(this.#storage, move.from, current)) continue;
+			if (
+				(await copyOwnChildTranscripts(move.from, current, root, this.#storage, this.#carriedVersions)) === "gone"
+			) {
+				const index = this.#unpublishedMoves.indexOf(move);
+				if (index !== -1) this.#unpublishedMoves.splice(index, 1);
+			}
+		}
+		// Gone pairs have been removed. A merely empty tree remains eligible for a late child.
+	}
+
+	/** Whether the first write of a path this session started fresh at ({@link #unpublishedFreshPath}) is still owed. */
+	#owesFirstFreshPublish(): boolean {
+		return this.#unpublishedFreshPath !== undefined && this.#unpublishedFreshPath === this.#sessionFile;
+	}
+
+	/**
+	 * Record that the header or the title slot a body carries has changed and no body published since — but only
+	 * while the first publish of a path this session started fresh at is itself owed, which is the window where a
+	 * change is acknowledged and nothing else will write it ({@link #queuedHeaderRewrite}). Outside that window a
+	 * session writes its header as it always has: an ordinary title change marks `#rewriteRequired` and waits for
+	 * the next write, and its close publishes nothing extra.
+	 */
+	#noteHeaderChangeOwed(): void {
+		if (this.#owesFirstFreshPublish()) this.#headerRevision++;
+	}
+
+	/** Whether a header change this session kept for its first write to carry is not in the stored body yet. */
+	#owesHeaderPublish(): boolean {
+		return (
+			this.#persist &&
+			this.#sessionFile !== undefined &&
+			this.#headerRevision !== this.#publishedHeaderRevision &&
+			!this.#entriesReleased
+		);
+	}
+
+	/**
 	 * Persist a workspace-directory change to the session header. Respects the
 	 * lazy-persistence gate: a session with no durable output yet keeps the
 	 * change in memory (the header lands with the first real write), so seeding
@@ -10526,6 +11098,7 @@ export class SessionManager {
 	 */
 	async #persistWorkspaceDirectoriesChange(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		if (this.#queuedHeaderRewrite()) return;
 		this.#rewriteRequired = true;
 		await this.#rewriteAtomically();
 	}
@@ -12615,6 +13188,7 @@ export class SessionManager {
 		this.#header.taskPromptCacheKey = key;
 		this.#header.providerPromptCacheKey = undefined;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		if (this.#queuedHeaderRewrite()) return;
 		this.#rewriteRequired = true;
 		await this.#rewriteAtomically();
 	}
@@ -13354,6 +13928,10 @@ export class SessionManager {
 	/**
 	 * Open a specific session file.
 	 * @param sessionDir Optional dir for /new or /branch; defaults to the file's parent.
+	 * @param options.fresh `@internal` Open a newly allocated subagent transcript without reading it or awaiting
+	 *   its first write when the store already knows the key is absent. A successful flush confirms the first
+	 *   header is stored. Close can publish it if a seal skipped the queued write. A hard kill before the first
+	 *   commit can leave no transcript. A resume with `throwIfMissing` uses the normal read.
 	 * @param options.initialCwd Cwd to use when the file is empty or missing.
 	 * @param options.throwIfMissing Propagate ENOENT instead of creating a new session at a missing path.
 	 * @param options.parentSession Parent session file recorded when the file is empty or missing.
@@ -13365,6 +13943,7 @@ export class SessionManager {
 		storage: SessionStorage = defaultSessionStorage(),
 		options?: {
 			initialCwd?: string;
+			fresh?: boolean;
 			parentSession?: string;
 			suppressBreadcrumb?: boolean;
 			throwIfMissing?: boolean;
@@ -13374,6 +13953,59 @@ export class SessionManager {
 		},
 	): Promise<SessionManager> {
 		return SessionManager.#open(filePath, sessionDir, storage, options, { awaitPendingAppends: true });
+	}
+
+	/**
+	 * How many opens of a path a caller made for a new session ({@link open}'s `fresh`) started the session there
+	 * without reading the path (`fresh`), and how many read it instead (`read`: the store holds a session there, or
+	 * answers only by reading). Counted for the measurements and the tests of the fast path; never reset in
+	 * production.
+	 */
+	static readonly freshOpens = { fresh: 0, read: 0 };
+
+	/**
+	 * {@link open} of a path its caller made for a session that starts now, where the store answers, without
+	 * reading the path, that it holds no session there: the session starts there and its header is queued as its
+	 * later entries are ({@link #queueWholeRewrite}), so nothing of the open waits for storage. `undefined` where
+	 * that cannot be decided or the store holds a session there, and the caller opens the path as it always has.
+	 *
+	 * The key is the one the store keeps the session under, as {@link #sessionKey} chooses it without its read: the
+	 * resolved path for file storage or a path already resolved, and a new subagent transcript in its parent's own
+	 * tree as given. Any other spelling needs that read, so it falls back. The store's own view then answers: a
+	 * key it has not loaded falls back, and a key it holds a session at is read and resumed by the caller.
+	 *
+	 * The first write states that the path must hold nothing ({@link #expectedDiskSize} `null`), so a transcript
+	 * another session wrote there meanwhile is never written over: that write is refused and this session goes on
+	 * in a sibling ({@link #moveOffUnpublishedFresh}).
+	 */
+	static #openFresh(
+		filePath: string,
+		sessionDir: string | undefined,
+		storage: SessionStorage,
+		options: { initialCwd?: string; parentSession?: string; suppressBreadcrumb?: boolean; coldStore?: boolean },
+	): SessionManager | undefined {
+		// Only a path that already names its own key: file storage resolves every path, and another store keeps a
+		// key as given, so a spelling that resolves to another string is the key only after the read #sessionKey
+		// makes. Such a path opens as it always has.
+		const resolved = path.resolve(filePath);
+		if (!(storage instanceof FileSessionStorage) && resolved !== filePath) return undefined;
+		const key = resolved;
+		if (storage.isLoaded?.(key) === false) return undefined;
+		try {
+			if (storage.existsSync(key)) return undefined;
+		} catch {
+			// A store that cannot answer for the path (an unloaded key scope, an unreadable directory): read it.
+			return undefined;
+		}
+		const workspace = SessionManager.#openWorkspace(undefined, false, key, sessionDir, options.initialCwd, storage);
+		const manager = new SessionManager(workspace.cwd, workspace.sessionDir, true, storage, options.coldStore);
+		manager.#suppressBreadcrumb = options.suppressBreadcrumb === true;
+		manager.#resetToNewSession({ parentSession: options.parentSession }, key);
+		manager.#unpublishedFreshPath = key;
+		manager.#forceFileCreation = true;
+		manager.#rewriteRequired = true;
+		manager.#queueWholeRewrite();
+		return manager;
 	}
 
 	/**
@@ -13387,6 +14019,7 @@ export class SessionManager {
 		options:
 			| {
 					initialCwd?: string;
+					fresh?: boolean;
 					parentSession?: string;
 					suppressBreadcrumb?: boolean;
 					throwIfMissing?: boolean;
@@ -13397,6 +14030,14 @@ export class SessionManager {
 		internal: { awaitPendingAppends: boolean },
 	): Promise<SessionManager> {
 		if (internal.awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
+		if (options?.fresh === true && options.throwIfMissing !== true) {
+			const started = SessionManager.#openFresh(filePath, sessionDir, storage, options);
+			if (started) {
+				SessionManager.freshOpens.fresh++;
+				return started;
+			}
+			SessionManager.freshOpens.read++;
+		}
 		// The probe, the freshness check and the load all read the key the load adopts (#sessionKey).
 		const key = await SessionManager.#sessionKey(filePath, storage, options?.parentSession);
 		// Redis reads the header, transcript and point metadata together at #setSessionFile's fresh-read stage.

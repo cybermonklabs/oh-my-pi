@@ -8,6 +8,8 @@ import {
 	byteLimit,
 	byteOffset,
 	byteWindow,
+	type SessionAncestorCondition,
+	type SessionBodyFingerprint,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
@@ -238,6 +240,8 @@ export interface SessionStorageBackend {
 	 * storage has no readChunks, and its callers read the whole text.
 	 */
 	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
+	/** Whether {@link writeFull} checks the destination and ancestor bodies inside its write fence. */
+	readonly comparesSessionBody?: boolean;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`. With `spend`, the writer's
@@ -253,6 +257,8 @@ export interface SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
 	): Promise<void>;
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
@@ -890,6 +896,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * caller tracking a durable byte size must wait for {@link drain}.
 	 */
 	readonly defersSyncPublish = true;
+	get comparesSessionBody(): boolean {
+		return this.#backend.comparesSessionBody === true;
+	}
 	/**
 	 * The bytes from byte `fromByte`, read from the backend in chunks. Set only
 	 * when the backend has its own {@link SessionStorageBackend.readChunks}, so a
@@ -2155,7 +2164,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		await this.#publishAtomic(path, options, () => this.#bodies.text(path, content));
+		if ((options?.expectedBody || options?.expectedAncestors?.length) && !this.comparesSessionBody) {
+			throw new Error("This session storage cannot compare bodies when publishing a replacement");
+		}
+		await this.#publishAtomic(path, options, () =>
+			this.#bodies.text(path, content, options?.expectedBody, options?.expectedAncestors),
+		);
 	}
 
 	/**
@@ -2167,6 +2181,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * the joined lines (see {@link FullBodies.lines}).
 	 */
 	async writeLinesAtomic(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
+		if (options?.expectedBody || options?.expectedAncestors?.length) {
+			return this.writeTextAtomic(path, Array.from(lines).join(""), options);
+		}
 		await this.#publishAtomic(path, options, () => this.#bodies.lines(path, lines));
 	}
 
@@ -2238,7 +2255,17 @@ export class IndexedSessionStorage implements SessionStorage {
 			} catch (err) {
 				const error = toError(err);
 				try {
-					if (await ready.isStored()) {
+					// A write that landed and lost only its acknowledgement is not a failure: the stored text is
+					// this body. But a publish that stated a condition (`expectedSize`, `null` for "must hold
+					// nothing") asked whether *this* write is the one that stored it, and another client whose body
+					// happens to match is not that: the condition was not met, and the caller is told so. A carry
+					// rests its ownership of a destination on this answer (`placeCarriedTranscript`).
+					if (
+						options?.expectedSize === undefined &&
+						options?.expectedBody === undefined &&
+						!options?.expectedAncestors?.length &&
+						(await ready.isStored())
+					) {
 						this.#dropFrame(path, mtimeMs);
 						return;
 					}
