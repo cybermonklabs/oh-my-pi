@@ -285,3 +285,53 @@ it.each(["close", "unlink"] as const)(
 		expect(warn.mock.calls.some(([, data]) => data?.error === cleanupError.message)).toBe(true);
 	},
 );
+
+it.each([
+	["memory", "before repair"],
+	["file", "before repair"],
+	["memory", "during publication"],
+] as const)("marks a missing journal on %s storage when its destination vanishes %s", async (kind, timing) => {
+	using temp = TempDir.createSync("@omp-spend-marker-vanishes-");
+	const storage = kind === "memory" ? new MemorySessionStorage() : new FileSessionStorage();
+	const from = temp.join("src");
+	const to = temp.join("dst");
+	const source = `${from}/Lost.jsonl`;
+	const target = `${to}/Lost.jsonl`;
+	await storage.writeTextAtomic(`${from}.jsonl`, "source\n");
+	await storage.writeTextAtomic(source, "lost\n", { spendCost: 1.5 });
+	await storage.writeTextAtomic(`${to}/Kept.jsonl`, "kept\n", { spendCost: 3 });
+	// An occupied file reaches the repair pass because the first filesystem copy leaves it in place.
+	await storage.writeTextAtomic(target, kind === "memory" ? "" : "occupied\n");
+
+	let removed = false;
+	if (timing === "before repair") {
+		const exists = storage.exists.bind(storage);
+		spyOn(storage, "exists").mockImplementation(async file => {
+			const wasPresent = await exists(file);
+			if (file === target && wasPresent && !removed) {
+				await storage.unlink(target);
+				removed = true;
+			}
+			return wasPresent;
+		});
+	} else {
+		const write = storage.writeTextAtomic.bind(storage);
+		spyOn(storage, "writeTextAtomic").mockImplementation(async (file, text, options) => {
+			if (file === target && options?.expectedSize === 0 && !removed) {
+				await storage.unlink(target);
+				removed = true;
+			}
+			return write(file, text, options);
+		});
+	}
+
+	await copySessionArtifacts(`${from}.jsonl`, `${to}.jsonl`, storage);
+
+	expect(removed).toBe(true);
+	expect(await storage.readText(source)).toBe("lost\n");
+	const journals = await listTreeJournals(storage, `${to}.jsonl`);
+	expect(journals.sort()).toEqual([`${to}/Kept.jsonl`, target]);
+	const spend = await storage.readSpend([target]);
+	expect(spend.has(target)).toBe(true);
+	expect(spend.get(target)).toBeUndefined();
+});

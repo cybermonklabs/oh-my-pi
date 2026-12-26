@@ -131,13 +131,20 @@ async function copyTranscriptIfSize(
 ): Promise<boolean> {
 	try {
 		if (expectedSize === 0) {
-			try {
-				if (storage instanceof FileSessionStorage) return await storage.copyIntoEmptyJournal(from, to);
-				if (storage.statSync(to).size !== 0) return false;
-			} catch (err) {
-				if (isEnoent(err)) return false;
-				throw err;
+			if (storage instanceof FileSessionStorage) {
+				let repaired: boolean;
+				try {
+					repaired = await storage.copyIntoEmptyJournal(from, to);
+				} catch (err) {
+					if (isEnoent(err) && err.path === from) return false;
+					throw err;
+				}
+				if (!repaired && !(await fs.promises.stat(to)).isFile()) {
+					throw new Error(`Destination transcript is not a regular file: ${to}`);
+				}
+				return repaired;
 			}
+			if (storage.statSync(to).size !== 0) return false;
 		}
 		// A failed source read must leave the destination untouched.
 		await using temp = await TempDir.create();
@@ -156,7 +163,8 @@ async function copyTranscriptIfSize(
 		}
 		return true;
 	} catch (err) {
-		if (err instanceof SessionWriteConflictError || err instanceof MissingTranscriptSource) return false;
+		if (err instanceof MissingTranscriptSource) return false;
+		if (err instanceof SessionWriteConflictError && err.actualSize !== null) return false;
 		throw err;
 	}
 }
