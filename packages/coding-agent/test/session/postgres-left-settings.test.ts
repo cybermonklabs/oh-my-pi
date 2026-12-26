@@ -303,8 +303,8 @@ async function dropTables(tables: CaseTables): Promise<void> {
 	const { table, leaseTable } = tables;
 	await admin
 		?.unsafe(
-			`DROP TABLE IF EXISTS public.${table}_refs, public.${table}_blobs, public.${table}_parts, public.${table}, ` +
-				`public.${table}_ids, public.${table}_spend, public.${leaseTable}`,
+			`DROP TABLE IF EXISTS public.${table}_refs, public.${table}_blobs, public.${table}_kept, ` +
+				`public.${table}_parts, public.${table}, public.${table}_ids, public.${table}_spend, public.${leaseTable}`,
 		)
 		.catch(() => undefined);
 }

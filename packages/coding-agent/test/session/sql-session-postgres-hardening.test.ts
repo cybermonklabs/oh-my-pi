@@ -762,7 +762,7 @@ function startUpLocks(sent: readonly SentStatement[]): { locks: number; creates:
 
 describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 	// Every store start-up on a database queues on one advisory lock; a busy database makes each turn there slow.
-	it("takes the database-wide start-up lock once to make missing tables, and not at all on tables that exist", async () => {
+	it("takes the database-wide start-up lock twice to make missing tables, and not at all on tables that exist", async () => {
 		await using db = await openLeaseDb("postgres", pgUrl ?? "");
 		const first: SentStatement[] = [];
 		await db.open({ wrap: client => recordingClient(client, first) });
@@ -771,8 +771,11 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 
 		expect({ first: startUpLocks(first), again: startUpLocks(again) }).toEqual({
 			// Seven tables (the spend table among them), the session and parts path indexes, the reference and lease
-			// indexes, and the id table's two indexes (on session_id and on path COLLATE "C").
-			first: { locks: 1, creates: 13 },
+			// indexes, and the id table's two indexes (on session_id and on path COLLATE "C"), in one locked
+			// transaction; then the kept table's own CREATE in a second, carrying its own `SET LOCAL` bounds and not
+			// taking the other tables' DDL down with it (see #makeKeptTable). PostgreSQL does not reserve a connection
+			// for the kept open; MySQL does. A database that has them all takes neither lock.
+			first: { locks: 2, creates: 14 },
 			again: { locks: 0, creates: 0 },
 		});
 	});
@@ -902,6 +905,48 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			}
 		});
 	}
+
+	// The audit reads every index entry's operator class and collation, over the six required tables as over the
+	// kept one, and refuses an entry whose class is in another schema — a planter cannot make one in
+	// `pg_catalog`. The namespace alone is the test, so a built-in non-default class a DBA might add, like
+	// `text_pattern_ops` for `LIKE 'prefix%'` on `path`, runs PostgreSQL's own code and is accepted: the store
+	// still opens. An earlier shape refused `text_pattern_ops` too and hard-failed a legitimate deployment.
+	it("opens with a built-in text_pattern_ops index on a store table, and refuses one of another schema's class", async () => {
+		await using db = await openLeaseDb("postgres", pgUrl ?? "");
+		await db.open({ claims: false });
+		const opens = async (): Promise<string> => {
+			const client = new SQL(db.dsn);
+			try {
+				return await SqlSessionStorage.create({
+					client,
+					table: db.table,
+					leaseTable: db.leaseTable,
+					claims: false,
+				}).then(
+					() => "opened",
+					(err: unknown) => String(err),
+				);
+			} finally {
+				await client.end();
+			}
+		};
+		try {
+			await db.sql(`CREATE INDEX ${db.table}_tpo ON ${db.table} (path text_pattern_ops)`);
+			expect(await opens()).toBe("opened");
+
+			await db.sql(
+				`CREATE OPERATOR CLASS ${db.table}_ops FOR TYPE text USING btree AS ` +
+					"OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, " +
+					"FUNCTION 1 bttextcmp(text, text)",
+			);
+			await db.sql(`CREATE INDEX ${db.table}_plant ON ${db.table} (path ${db.table}_ops)`);
+			expect(await opens()).toContain(`${db.table}_plant on an operator class`);
+		} finally {
+			await db.sql(`DROP INDEX IF EXISTS ${db.table}_plant`);
+			await db.sql(`DROP OPERATOR CLASS IF EXISTS ${db.table}_ops USING btree`);
+			await db.sql(`DROP INDEX IF EXISTS ${db.table}_tpo`);
+		}
+	});
 
 	it("reads a session whose path holds quotes, backslashes, dollar quotes and placeholders", async () => {
 		await using db = await openLeaseDb("postgres", pgUrl ?? "");

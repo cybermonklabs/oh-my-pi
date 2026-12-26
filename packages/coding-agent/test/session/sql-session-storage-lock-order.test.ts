@@ -75,7 +75,7 @@ function lockOf(sql: string, values: unknown[], table: string, leaseTable: strin
 	const writes = /^\s*(INSERT|UPDATE|DELETE|REPLACE|WITH)\b/i.test(text);
 	const locks = /\b(FOR UPDATE|FOR (?:KEY )?SHARE|LOCK IN SHARE MODE|pg_advisory_xact_lock_shared)\b/i.test(text);
 	if (!writes && !locks) return undefined;
-	const found = new RegExp(`\\b(${leaseTable}|${table}(?:_parts|_blobs|_refs)?)\\b`).exec(text)?.[1];
+	const found = new RegExp(`\\b(${leaseTable}|${table}(?:_parts|_blobs|_refs|_kept)?)\\b`).exec(text)?.[1];
 	if (!found) return undefined;
 	const strings = values.filter((value): value is string => typeof value === "string");
 	if (found === leaseTable) return { step: 1, table: found, keys: [], sql: text };

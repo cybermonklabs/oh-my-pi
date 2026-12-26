@@ -1654,6 +1654,9 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	// MySQL and MariaDB: the lock form the version picked, once, matching no row (a read a row grant allows).
 	/^SELECT holder FROM \S+ WHERE session_id = \? AND holder = \? (FOR SHARE NOWAIT|LOCK IN SHARE MODE NOWAIT)$/,
 	/^SET STATEMENT innodb_lock_wait_timeout = 1 FOR SELECT holder FROM \S+ WHERE false$/,
+	// MySQL and MariaDB: the kept table's own lock-wait bounds, session settings any login may set, on the
+	// connection its optional open reserves and then closes (see #openKeptTable).
+	/^SET SESSION (?:innodb_)?lock_wait_timeout = \d+$/,
 ];
 
 describe("SqlSessionStorage start-up on tables another login made", () => {

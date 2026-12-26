@@ -636,6 +636,45 @@ interface DialectQueries {
 	/** PostgreSQL and SQLite: drop the reference of `@path` to `@sha256` while `@path` has no session row. */
 	deleteDanglingRef: Statement;
 	/**
+	 * The kept table, `<table>_kept`: one row per blob hash a session delete
+	 * kept because no reference row named it any more, for a later collection
+	 * that reads transcript content (`#keepOrphans`). Keyed by hash and tied
+	 * to no session row, so the dangling-reference sweep
+	 * ({@link danglingRefs}) cannot take the record with a session that goes.
+	 * The table is optional: a store that cannot make it, finds another
+	 * relation under the name, or lacks a privilege or the key its insert
+	 * needs, keeps the blobs and records nothing.
+	 */
+	createKeptTable: string;
+	/**
+	 * Record `@sha256` as kept at `@kept` (epoch ms), unless the table has it:
+	 * `kept_ms` is when the hash was FIRST recorded and is never moved
+	 * forward, so a collection must not read it as the last time a delete
+	 * kept that blob. It is a note for a reader, not a clock to collect by;
+	 * what decides a collection is transcript content.
+	 */
+	insertKept: Statement;
+	/** Drop the kept records of `count` hashes, bound as `@h0` to `@h<count - 1>`. */
+	deleteKept(count: number): Statement;
+	/** PostgreSQL and MySQL: statements that change no row and need, each, one privilege the kept table's insert needs. */
+	keptProbes: Array<{ table: string; privilege: string; probe: Statement }>;
+	/**
+	 * How the kept table's own statements bound a lock they meet, in the two
+	 * places a dialect can carry one.
+	 * - `inTransaction`: `SET LOCAL`s a probe's own transaction runs first
+	 *   (PostgreSQL), which end with it and reach no other caller.
+	 * - `onOwn`: session `SET`s for the connection a MySQL open reserves for
+	 *   itself and closes afterwards. There the kept table's statements take a
+	 *   METADATA lock, whose wait is `lock_wait_timeout` (a day on MariaDB and
+	 *   a year on MySQL by default, whatever a deployment configures) and not
+	 *   `innodb_lock_wait_timeout`, so both are set; on a pooled
+	 *   connection these would reach the next caller, which is why that open
+	 *   reserves one. See {@link SqlSessionStorageBackend.#openKeptTable}.
+	 *
+	 * SQLite has neither.
+	 */
+	keptProbeWaits: { inTransaction: readonly string[]; onOwn: readonly string[] };
+	/**
 	 * PostgreSQL and MySQL: lock exclusive, in path order, the session rows of
 	 * `count` paths, with `under` every row under `@dir` too, by the
 	 * directory's range with the prefix compared exactly, as
@@ -1627,6 +1666,22 @@ const SQLITE_BUSY_TIMEOUT_MS = 5000;
 /** Attempts per write the database rolls back so that it can run again (see {@link isRetryableConflict}). */
 const WRITE_ATTEMPTS = 5;
 /**
+ * Keeping deletes a store skips the record of the blobs it kept after one
+ * failed, before it tries again (see `#recordKept`): a fault that passes
+ * costs a bounded number of records, and one that lasts is retried rarely.
+ */
+const KEPT_PAUSE_DELETES = 64;
+/**
+ * How long a start-up waits for the kept table's own statements before it
+ * runs without the record (see `#openKeptTable`). The statements they bound
+ * on the server end themselves; this bounds the client's wait for an answer,
+ * which a stalled transport, or a reply lost after the server finished, can
+ * leave outstanding. It does not cancel a statement: it stops a store that is
+ * otherwise ready from waiting on an optional table.
+ */
+const KEPT_OPEN_BOUND_MS = 10_000;
+
+/**
  * Key of the PostgreSQL advisory lock every start-up statement takes (see
  * `#setup`): the ASCII bytes of "omp_sess" read as one big-endian 64-bit
  * integer, a value other users of advisory locks are unlikely to pick.
@@ -2480,6 +2535,21 @@ const PG_TABLE_OBJECTS = statement(
 		"WHERE k.conrelid = pg_catalog.to_regclass(@table) AND k.contype NOT IN ('p', 'u', 'n') " +
 		"UNION ALL SELECT 'index', i.indexrelid::pg_catalog.regclass::text FROM pg_catalog.pg_index i " +
 		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL) " +
+		// An ordinary btree index whose operator class is the planter's runs that class's functions on every row
+		// the store inserts, and has neither an expression nor a predicate. A planter cannot make an operator class
+		// or a collation in `pg_catalog`, so the namespace alone is the test: PostgreSQL's own non-default classes
+		// (`text_pattern_ops`, the standard remedy for `LIKE 'prefix%'` on a non-C database, and `pg_trgm`'s once
+		// installed there) run PostgreSQL's code and stay accepted, as its own collations do.
+		"UNION ALL SELECT 'index class', i.indexrelid::pg_catalog.regclass::text FROM pg_catalog.pg_index i " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (" +
+		"EXISTS (SELECT FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS u(oid) " +
+		"JOIN pg_catalog.pg_opclass o ON o.oid = u.oid " +
+		"JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace " +
+		"WHERE n.nspname <> 'pg_catalog') " +
+		"OR EXISTS (SELECT FROM pg_catalog.unnest(i.indcollation::pg_catalog.oid[]) AS v(oid) " +
+		"JOIN pg_catalog.pg_collation l ON l.oid = v.oid " +
+		"JOIN pg_catalog.pg_namespace m ON m.oid = l.collnamespace " +
+		"WHERE m.nspname <> 'pg_catalog')) " +
 		"UNION ALL SELECT 'inheritance', h.inhrelid::pg_catalog.regclass::text FROM pg_catalog.pg_inherits h " +
 		"WHERE h.inhparent = pg_catalog.to_regclass(@table) " +
 		"UNION ALL SELECT CASE WHEN c.relispartition THEN 'partition of' ELSE 'inherits from' END, " +
@@ -2554,6 +2624,7 @@ const PG_DECLARED_COLUMNS = {
 	refs: { path: "text", sha256: "text" },
 	ids: { path: "text", session_id: "text" },
 	spend: { path: "text", summary: "text", mtime: "bigint" },
+	kept: { sha256: "text", kept_ms: "bigint" },
 	lease: {
 		session_id: "text",
 		holder: "text",
@@ -2605,6 +2676,7 @@ function buildQueries(
 	const refs = relation(`${name}_refs`);
 	const ids = relation(`${name}_ids`);
 	const spends = relation(`${name}_spend`);
+	const kept = relation(`${name}_kept`);
 	const sql = (template: string): Statement => statement(adapter, template);
 	const blobByteLength = adapter === "postgres" ? "octet_length(content)" : "length(content)";
 	const mysql = adapter === "mysql";
@@ -3169,6 +3241,68 @@ function buildQueries(
 			`DELETE FROM ${refs} WHERE path = @path AND sha256 = @sha256 ` +
 				`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = @path)`,
 		),
+		createKeptTable: mysql
+			? `CREATE TABLE IF NOT EXISTS ${kept} (` +
+				`sha256 CHAR(64) NOT NULL PRIMARY KEY, ` +
+				`kept_ms BIGINT NOT NULL` +
+				mysqlTable
+			: `CREATE TABLE IF NOT EXISTS ${kept} (sha256 TEXT PRIMARY KEY, kept_ms ${integer} NOT NULL)`,
+		insertKept: sql(
+			`INSERT INTO ${kept} (sha256, kept_ms) VALUES (@sha256, @kept) ` +
+				(mysql ? "ON DUPLICATE KEY UPDATE sha256 = sha256" : "ON CONFLICT (sha256) DO NOTHING"),
+		),
+		deleteKept: count => sql(`DELETE FROM ${kept} WHERE sha256 IN (${inList("h", count)})`),
+		// On PostgreSQL as well as MySQL, not MySQL alone: the record's insert runs inside a session delete's own
+		// transaction, so a privilege it lacks is found at start-up, where it only turns the record off. Each
+		// probe is the shape of the real statement so it needs what the statement needs: PostgreSQL's insert ends
+		// `ON CONFLICT (sha256) DO NOTHING`, whose conflict check reads the table, so it needs SELECT as well as
+		// INSERT; MySQL's ends `ON DUPLICATE KEY UPDATE`, which needs UPDATE. SQLite has no privileges and takes
+		// no probe: a probe's transaction would wait in the store's own per-file call queue, which start-up holds,
+		// before it sent any statement, so it would never run.
+		keptProbes:
+			adapter === "sqlite"
+				? []
+				: [
+						{
+							table: `${name}_kept`,
+							// Values from a derived table, not a read of real rows; the `ON CONFLICT`/`ON DUPLICATE
+							// KEY` is what the real insert carries, so the probe needs exactly its privileges.
+							privilege: mysql ? "INSERT" : "INSERT or SELECT",
+							probe: sql(
+								`INSERT INTO ${kept} (sha256, kept_ms) ` +
+									"SELECT s, m FROM (SELECT '' AS s, 0 AS m) AS probe WHERE 1 = 0 " +
+									(mysql ? "ON DUPLICATE KEY UPDATE sha256 = sha256" : "ON CONFLICT (sha256) DO NOTHING"),
+							),
+						},
+						...(mysql
+							? [
+									{
+										table: `${name}_kept`,
+										privilege: "UPDATE",
+										probe: sql(`UPDATE ${kept} SET kept_ms = 0 WHERE 1 = 0`),
+									},
+								]
+							: []),
+						{ table: `${name}_kept`, privilege: "DELETE", probe: sql(`DELETE FROM ${kept} WHERE 1 = 0`) },
+					],
+		// How the kept table's own statements bound a lock they meet. PostgreSQL's go inside the probe's own
+		// transaction as `SET LOCAL`, which ends with it and touches no other caller. MySQL's and MariaDB's are the
+		// connection's, so they go on the connection the kept open reserves for itself and closes afterwards (see
+		// #openKeptTable): there the kept table's statements take a METADATA lock, bounded by `lock_wait_timeout`
+		// (a day on MariaDB and a year on MySQL by default), not by `innodb_lock_wait_timeout`, so both are set.
+		// Measured with the table locked: the probe shows as `Waiting for table metadata lock` and this 2 s ends
+		// it. SQLite has no such knob.
+		keptProbeWaits: {
+			postgres: {
+				inTransaction: ["SET LOCAL lock_timeout = '2s'", "SET LOCAL statement_timeout = '5s'"],
+				onOwn: [],
+			},
+			mysql: {
+				inTransaction: [],
+				onOwn: ["SET SESSION innodb_lock_wait_timeout = 2", "SET SESSION lock_wait_timeout = 2"],
+			},
+			sqlite: { inTransaction: [], onOwn: [] },
+		}[adapter],
 		lockSessionRowsForWrite:
 			adapter === "sqlite"
 				? undefined
@@ -4462,6 +4596,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#spend = false;
 	/**
+	 * Whether this store records, in `<table>_kept`, the blobs a delete keeps
+	 * ({@link #keepOrphans}): set at start-up, once the table is found or made
+	 * with its columns. Unset, a delete keeps those blobs all the same and
+	 * says so in its log line — keeping is the safety property and the record
+	 * is bookkeeping for the collection that comes later. Nothing about this
+	 * table refuses a start-up: a login that may not make it, another
+	 * relation under its name, a refused grant or a failed statement leaves
+	 * this unset, and the store runs as it did before the table existed.
+	 */
+	#kept = false;
+	/**
+	 * Keeping deletes this store still skips the record for, after one failed
+	 * ({@link #recordKept}): a transient fault (a lock wait on a hash two
+	 * deletes share, a server blip) must not cost the record for the life of
+	 * the process, and a lasting one (the table dropped) must not be tried on
+	 * every delete. It counts down one per keeping delete, and a new store on
+	 * the same database probes afresh. The sweep's drop of the records it
+	 * collected does not wait for it: that is a DELETE, and what failed was
+	 * an INSERT.
+	 */
+	#keptPause = 0;
+	/**
 	 * How a scoped `loadIndex` reads a directory ({@link scopeReads}): by a key
 	 * range, or, on PostgreSQL where the session table has no index on
 	 * `path COLLATE "C"` ({@link PG_CPATH_INDEXES}, read at start-up by
@@ -4607,6 +4763,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#ids = await this.#hasTable(`${this.#table}_ids`);
 				await this.#checkTables();
 				await this.#checkLockSyntax();
+				// Last, and on a connection of its own: the kept table is optional, so nothing a store needs may
+				// queue behind it (see #openKeptTable).
+				await this.#openKeptTable();
 				return;
 			}
 			// Every table first, in one step (see #createTables). The lease table
@@ -4650,6 +4809,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (createIndex && holder && !holder.indexed && !holder.nameTakenBy) await this.#setup(createIndex);
 			await this.#checkTables();
 			await this.#checkLockSyntax();
+			// Last, and on a connection of its own, so nothing a store needs queues behind the optional kept table
+			// (see #openKeptTable).
+			await this.#openKeptTable();
 		});
 	}
 
@@ -5866,6 +6028,209 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return { statements: undefined, canCreate };
 	}
 
+	/**
+	 * Find or make `<table>_kept` and set {@link #kept}: the table a delete
+	 * records a kept blob in ({@link #keepOrphans}). The table is optional in
+	 * every direction, so no part of this refuses a start-up, and a store that
+	 * starts today still starts.
+	 *
+	 * The order matters, and is: read the columns; make the table where this
+	 * store may ({@link #makeKeptTable}); read the columns again; check the
+	 * shape of what is there, by catalog alone — the key, and on PostgreSQL
+	 * the planted-object audit; and only then send a statement to it. Nothing
+	 * this store writes reaches the table before the audit has accepted it,
+	 * since the audit exists to stop another login's code running as this
+	 * one: a statement-level trigger fires for a statement that changes no
+	 * row, so a probe sent first would run it.
+	 *
+	 * A refusal at any step leaves the record off with a warning: a store
+	 * that makes no tables (`createTable: false`) takes the table only where
+	 * the database already has it, as it takes the id table; on PostgreSQL
+	 * the statement runs only where the login may create in the schema
+	 * ({@link PG_ID_TABLE_RIGHTS}, `can_create`), since a refusal there
+	 * (42501) closes the connection it meets (see {@link #postgres}); another
+	 * relation under the name leaves this unset instead of failing a delete's
+	 * transaction later; and the privileges are proved by statements that
+	 * change no row ({@link DialectQueries.keptProbes}), where the blob and
+	 * reference tables' probes refuse the start-up. The whole of it is
+	 * bounded by {@link KEPT_OPEN_BOUND_MS} as well as by each statement's own
+	 * wait, so neither a lock on the table nor a reply that never comes keeps
+	 * a store that is otherwise ready from running.
+	 */
+	async #openKeptTable(): Promise<void> {
+		const name = `${this.#table}_kept`;
+		this.#kept = false;
+		const without = (reason: string, level: "debug" | "warn" = "warn"): void => {
+			// A table that is simply not there is the documented optional case, and says so quietly; a table that is
+			// there and cannot take the record is a deployment that meant to have one, so it is said out loud.
+			logger[level]("SqlSessionStorage records no blobs a delete keeps", { table: name, reason });
+		};
+		// MySQL and MariaDB alone reserve a connection for this. There the kept table's statements take a METADATA
+		// lock, whose wait is `lock_wait_timeout` and not `innodb_lock_wait_timeout`, and the settings that bound
+		// it are the connection's. That wait is long: the servers' own defaults are 31,536,000 s on MySQL (a year)
+		// and 86,400 s on MariaDB (a day), and a deployment may configure anything. On a pooled connection a
+		// blocked statement of this optional step held the pool for that whole wait, and every required check
+		// queued behind it, so at a one-connection pool a start-up took the configured wait where the step's own
+		// bound says 10 s. Reserved, the step's bound means what it says at any pool size: the store closes that
+		// connection, which ends the statement on the server and frees the slot, and the settings go with it
+		// rather than onto the next caller. Measured at a one-connection pool with the table locked: a signed
+		// start-up takes 2.013 s on MySQL 8.4.13 and 2.009 s on MariaDB 11.8.10, against 15.011 s and 15.008 s
+		// for the pooled shape under a 15 s configured wait.
+		//
+		// PostgreSQL does not reserve: its statements go through the store's own read and transaction helpers, so
+		// each keeps the `pg_catalog` search_path lock every statement of this store runs under, and its bounds
+		// are `SET LOCAL` inside the probe's own transaction, which frees its connection in 2 s on its own.
+		// SQLite has no pool: its start-up holds the database's one call queue whatever this does.
+		const reserved =
+			this.#adapter === "mysql"
+				? await (this.#client.reserve?.() ?? Promise.resolve(undefined)).catch(() => undefined)
+				: undefined;
+		let dropped = false;
+		const drop = async (): Promise<void> => {
+			if (!reserved || dropped) return;
+			dropped = true;
+			// Closed, never released: its wait settings are tightened, and the next caller of a pooled connection
+			// must not inherit them.
+			await Promise.resolve(reserved.close()).catch(() => undefined);
+		};
+		const bound = Promise.withResolvers<"unanswered">();
+		const timer = setTimeout(() => bound.resolve("unanswered"), KEPT_OPEN_BOUND_MS);
+		try {
+			if (reserved) for (const set of this.#q.keptProbeWaits.onOwn) await reserved.unsafe(set);
+			const opening = this.#keptTableUsable(name, reserved, without).catch(err => {
+				without(toError(err).message);
+				return false;
+			});
+			const answer = await Promise.race([opening, bound.promise]);
+			if (answer === "unanswered") {
+				// Closed first, so the slot the orphaned statement holds is freed at this bound and not at the
+				// server's lock wait; then that statement settles on a dead connection.
+				await drop();
+				void opening.catch(() => undefined);
+				without(`it did not answer within ${KEPT_OPEN_BOUND_MS} ms`);
+				return;
+			}
+			this.#kept = answer;
+		} finally {
+			clearTimeout(timer);
+			await drop();
+		}
+	}
+
+	/**
+	 * Whether `<table>_kept` is there, shaped as the store declares it, and
+	 * writable by this login; see {@link #openKeptTable}. `reserved` is the
+	 * connection of its own a MySQL open takes, and nothing elsewhere: a
+	 * PostgreSQL open reads through the store's own helpers, which keep its
+	 * search_path lock.
+	 */
+	async #keptTableUsable(
+		name: string,
+		reserved: SqlSessionStorageTransaction | undefined,
+		without: (reason: string, level?: "debug" | "warn") => void,
+	): Promise<boolean> {
+		const columnsOf = async (): Promise<Set<string>> => {
+			if (!reserved) return this.#columns(name);
+			const rows = (await run(reserved, this.#q.columns, { table: this.#relation(name) })) as ColumnRow[];
+			return new Set(rows.map(row => row.column_name.toLowerCase()));
+		};
+		let columns = await columnsOf();
+		if (columns.size === 0 && this.#createTable && (await this.#mayCreateKept(name))) {
+			if (reserved) await reserved.unsafe(this.#q.createKeptTable);
+			else await this.#makeKeptTable();
+			columns = await columnsOf();
+		}
+		if (columns.size === 0) {
+			without("the database has no such table", "debug");
+			return false;
+		}
+		if (!columns.has("sha256") || !columns.has("kept_ms")) {
+			without("another relation holds the name");
+			return false;
+		}
+		// The shape first, by catalog, before this store sends the table a write: the key the insert's
+		// `ON CONFLICT`/`ON DUPLICATE KEY` names, so a table without it refuses the statement (PostgreSQL and
+		// SQLite) or takes duplicate rows (MySQL and MariaDB).
+		const keyQuery = this.#adapter === "postgres" ? PG_PRIMARY_KEY : this.#q.primaryKey;
+		if (keyQuery) {
+			const table = this.#adapter === "postgres" ? this.#relation(name) : name;
+			const rows = (
+				reserved ? await run(reserved, keyQuery, { table }) : await this.#readOne("open", keyQuery, { table })
+			) as Array<{ name: unknown }>;
+			const keyProblem = primaryKeyProblem(
+				rows.map(row => String(row.name).toLowerCase()),
+				["sha256"],
+			);
+			if (keyProblem) {
+				without(`it has ${keyProblem}`);
+				return false;
+			}
+		}
+		// PostgreSQL only: the same audit the other tables get at start-up ({@link #checkTables}), answered by
+		// recording nothing rather than by refusing the start-up, since this table is optional. A login that owns
+		// none of the tables is exactly the deployment this audit exists for, and another login can make
+		// `<table>_kept` and grant the store its rights; a trigger of theirs would then run as this login, a
+		// statement-level one on the very first write sent, so no probe goes until this has passed. MySQL and
+		// MariaDB are not exposed, since a trigger there runs as its definer.
+		if (this.#adapter === "postgres") {
+			const relation = this.#relation(name);
+			const { found, parents } = await this.#read("open", executor =>
+				this.#pgTableShape(executor, relation, PG_DECLARED_COLUMNS.kept),
+			);
+			const problems = [...parents, ...found];
+			if (problems.length > 0) {
+				without(`it has ${problems.join(", ")}`);
+				return false;
+			}
+		}
+		// Then, and only then, the privileges: each by a statement of the real insert's shape, so it needs what
+		// the insert needs, bounded where its engine can bound it.
+		for (const { privilege, probe } of this.#q.keptProbes) {
+			try {
+				if (reserved) await run(reserved, probe, {});
+				else {
+					await this.#fencedTransaction("open", [], transaction =>
+						this.#inKeptWaits(transaction, async () => {
+							await run(transaction, probe, {});
+						}),
+					);
+				}
+			} catch (err) {
+				without(`the store's login cannot ${privilege} on it (${toError(err).message})`);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Make the kept table where this open holds no connection of its own
+	 * (PostgreSQL and SQLite). PostgreSQL carries the bounds as `SET LOCAL` in
+	 * the start-up transaction that runs the DDL, so a client creating the
+	 * same name cannot hold this start-up for as long as it likes; SQLite has
+	 * no such knob.
+	 */
+	async #makeKeptTable(): Promise<void> {
+		const waits = this.#q.keptProbeWaits.inTransaction;
+		await this.#setup(waits.length > 0 ? [...waits, this.#q.createKeptTable].join("; ") : this.#q.createKeptTable);
+	}
+
+	/** Run `work` with the kept table's waits bound for the transaction it runs in ({@link DialectQueries.keptProbeWaits}). */
+	async #inKeptWaits(transaction: SqlSessionStorageTransaction, work: () => Promise<void>): Promise<void> {
+		for (const set of this.#q.keptProbeWaits.inTransaction) await transaction.unsafe(set);
+		await work();
+	}
+
+	/** Whether this login may make `name`: on PostgreSQL `CREATE` on the store's schema; elsewhere the statement itself says. */
+	async #mayCreateKept(name: string): Promise<boolean> {
+		if (this.#adapter !== "postgres") return true;
+		const [rights] = (await this.#readOne("open", PG_ID_TABLE_RIGHTS, {
+			schema: this.#schema ?? PG_SCHEMA,
+			table: this.#relation(name),
+		})) as IdTableRightsRow[];
+		return rights?.can_create === true;
+	}
+
 	/** Whether `name`, one of the store's tables, exists: it has columns. */
 	async #hasTable(name: string): Promise<boolean> {
 		return (await this.#columns(name)).size > 0;
@@ -6510,6 +6875,65 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * PostgreSQL: what one table's columns and objects say against the
+	 * columns the store declares for it, as {@link #checkTables} reports them
+	 * and {@link #openKeptTable} reads them for the kept table. `found` holds
+	 * every problem of the table itself (an undeclared or mistyped column, a
+	 * default, a generated or identity column, a trigger, a rule, row-level
+	 * security, a relation that is no ordinary table, a constraint, an
+	 * expression index, a child table, a foreign key referencing it);
+	 * `parents` the ones about the table's place (a partition of, or
+	 * inheriting from, another table), which read as the table's own problem.
+	 * `columns` is empty for a relation that does not exist.
+	 */
+	async #pgTableShape(
+		executor: SqlSessionStorageTransaction,
+		relation: string,
+		declared: Record<string, PgDeclaredType>,
+	): Promise<{ columns: TableColumnRow[]; found: string[]; parents: string[] }> {
+		const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
+		const found: string[] = [];
+		const parents: string[] = [];
+		if (columns.length === 0) return { columns, found, parents };
+		for (const [column, type] of Object.entries(declared)) {
+			const row = columns.find(candidate => candidate.name === column);
+			if (!row) found.push(`no column ${column}`);
+			else if (row.type_oid !== row[`${type}_oid` as const] || Number(row.type_mod) !== -1) {
+				found.push(`column ${column} of type ${row.type}, not ${type}`);
+			}
+		}
+		for (const row of columns) {
+			if (!(row.name in declared)) found.push(`column ${row.name}, which the store does not declare`);
+			if (row.has_default) found.push(`a default on column ${row.name}`);
+			if (row.generated !== "") found.push(`column ${row.name} generated from an expression`);
+			if (row.identity !== "") found.push(`identity column ${row.name}`);
+		}
+		for (const object of (await run(executor, PG_TABLE_OBJECTS, { table: relation })) as TableObjectRow[]) {
+			// A parent is not on the table: say what the table is, as its own problem.
+			if (object.kind === "partition of" || object.kind === "inherits from") {
+				const is = object.kind === "partition of" ? "is a partition of" : "inherits from";
+				parents.push(`table ${relation} ${is} ${object.name}`);
+				continue;
+			}
+			found.push(
+				{
+					trigger: `trigger ${object.name}`,
+					rule: `rule ${object.name}`,
+					policy: `row-level security policy ${object.name}`,
+					"row-level security": "row-level security enabled",
+					"relation kind": `relation kind ${object.name}, not an ordinary table`,
+					constraint: `constraint ${object.name}, not a primary key, unique or not-null constraint`,
+					index: `index ${object.name} on an expression or with a predicate`,
+					"index class": `index ${object.name} on an operator class or collation the store does not declare`,
+					inheritance: `table ${object.name} inheriting from it`,
+					"referenced by": `a foreign key of table ${object.name} referencing it`,
+				}[object.kind] ?? `${object.kind} ${object.name}`,
+			);
+		}
+		return { columns, found, parents };
+	}
+
+	/**
 	 * PostgreSQL: refuse to start on tables that would run code the store did
 	 * not declare on its writes. A login that owned a table (before an
 	 * external migration moved it to its owner) can give a column a type of its
@@ -6565,47 +6989,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			pathIndexed = cpath?.indexed === true;
 			for (const [name, declared] of tables) {
 				const relation = this.#relation(name);
-				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
+				const { columns, found, parents } = await this.#pgTableShape(executor, relation, declared);
 				if (columns.length === 0) continue;
 				const spendTable = declared === PG_DECLARED_COLUMNS.spend;
 				if (spendTable) spendFound = true;
 				// What is wrong with the spend table only turns summaries off.
 				const sink = spendTable ? spendProblems : problems;
-				const found: string[] = [];
-				for (const [column, type] of Object.entries(declared)) {
-					const row = columns.find(candidate => candidate.name === column);
-					if (!row) found.push(`no column ${column}`);
-					else if (row.type_oid !== row[`${type}_oid` as const] || Number(row.type_mod) !== -1) {
-						found.push(`column ${column} of type ${row.type}, not ${type}`);
-					}
-				}
-				for (const row of columns) {
-					if (!(row.name in declared)) found.push(`column ${row.name}, which the store does not declare`);
-					if (row.has_default) found.push(`a default on column ${row.name}`);
-					if (row.generated !== "") found.push(`column ${row.name} generated from an expression`);
-					if (row.identity !== "") found.push(`identity column ${row.name}`);
-				}
-				for (const object of (await run(executor, PG_TABLE_OBJECTS, { table: relation })) as TableObjectRow[]) {
-					// A parent is not on the table: say what the table is, as its own problem.
-					if (object.kind === "partition of" || object.kind === "inherits from") {
-						const is = object.kind === "partition of" ? "is a partition of" : "inherits from";
-						sink.push(`table ${relation} ${is} ${object.name}`);
-						continue;
-					}
-					found.push(
-						{
-							trigger: `trigger ${object.name}`,
-							rule: `rule ${object.name}`,
-							policy: `row-level security policy ${object.name}`,
-							"row-level security": "row-level security enabled",
-							"relation kind": `relation kind ${object.name}, not an ordinary table`,
-							constraint: `constraint ${object.name}, not a primary key, unique or not-null constraint`,
-							index: `index ${object.name} on an expression or with a predicate`,
-							inheritance: `table ${object.name} inheriting from it`,
-							"referenced by": `a foreign key of table ${object.name} referencing it`,
-						}[object.kind] ?? `${object.kind} ${object.name}`,
-					);
-				}
+				sink.push(...parents);
 				const needs =
 					declared === PG_DECLARED_COLUMNS.blobs
 						? BLOB_TABLE_NEEDS.blobs
@@ -8734,9 +9124,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present);
 			// The spend rows of the paths whose session rows this delete took, by their keys.
 			if (this.#spend) await this.#deleteSpendRows(transaction, [...owned, ...lockedUnder]);
-			// Then the blobs only the deleted sessions named: their rows are locked before their references go. The
-			// references read are those of the paths whose rows this delete took, and no other path's.
-			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
+			// Then the blobs the deleted sessions left with no reference: their rows are locked before their
+			// references go. The references read are those of the paths whose rows this delete took, and no other
+			// path's. They are kept and recorded, never deleted here: this transaction can read the index, not the
+			// transcripts a hash may still be named in (see #keepOrphans).
+			await this.#keepOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
 		});
 	}
 
@@ -8959,7 +9351,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await run(transaction, this.#q.deleteRef, { path: src, sha256 });
 				await run(transaction, this.#q.insertRef, { path: dst, sha256 });
 			}
-			await this.#deleteOrphans(transaction, replaced);
+			// A rename over a destination takes that session's references, and the blobs they named are kept and
+			// recorded, as a delete's are: the same door onto the same hazard (see #keepOrphans).
+			await this.#keepOrphans(transaction, replaced);
 		});
 	}
 
@@ -9224,6 +9618,44 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async #deleteOrphans(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
 		if (locked.length === 0) return [];
+		const orphans = await this.#unreferenced(transaction, locked);
+		if (orphans.length === 0) return [];
+		const partPaths = orphans.map(hash => `${BLOB_PARTS_PATH}${hash}`);
+		const parts = await this.#takeRefs(transaction, partPaths);
+		for (const batch of batches(orphans, BLOB_READ_BATCH)) {
+			await run(transaction, this.#q.deleteBlobs(batch.length), listValues("h", batch));
+		}
+		if (this.#kept) {
+			// The records of the rows this collected: a kept hash whose row goes keeps no record of it.
+			for (const batch of batches(orphans, BLOB_READ_BATCH)) {
+				await run(transaction, this.#q.deleteKept(batch.length), listValues("h", batch));
+			}
+		}
+		this.blobs.forget(orphans);
+		logger.info("Deleted session blobs no session names any more", { blobs: orphans.length });
+		return [...orphans, ...(await this.#deleteOrphans(transaction, parts))];
+	}
+
+	/**
+	 * Of `locked` (blob rows {@link #lockBlobRows} locked in this
+	 * transaction), the hashes no reference row names. Every write that adds
+	 * a reference to one of them has committed before the lock was granted,
+	 * or locks it after this commits, so this read sees each one that
+	 * committed (PostgreSQL reads at each statement's start; MySQL reads the
+	 * references with a shared lock, so it sees the latest). MySQL reads one
+	 * hash per statement, its first entry in the `sha256` index: a read of
+	 * several hashes, or of all of one hash's entries, locks next-key ranges
+	 * (or, on a small table, scans the primary key) into other blobs' entries,
+	 * which other transactions change under their own blob locks. This one's
+	 * row lock alone keeps every reference to it from changing.
+	 *
+	 * The answer is about the reference index alone, and the index is not
+	 * known to be complete: a transcript that names a hash in its bytes with
+	 * no reference row of its own is invisible here. Only a reader of
+	 * transcript content can say a blob is unused, and that read cannot
+	 * happen under these locks (see {@link #keepOrphans}).
+	 */
+	async #unreferenced(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
 		const referenced = new Set<string>();
 		const one = this.#q.referencedOne;
 		if (one) {
@@ -9240,16 +9672,173 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				for (const row of rows) referenced.add(row.sha256);
 			}
 		}
-		const orphans = locked.filter(hash => !referenced.has(hash));
+		return locked.filter(hash => !referenced.has(hash));
+	}
+
+	/**
+	 * What a session delete does with the blobs it leaves with no reference
+	 * ({@link remove}, and the destination a rename overwrites, see
+	 * {@link #moveOnce}): keep every one of them, and record it in
+	 * `<table>_kept` in this same transaction, for a collection that runs
+	 * later and outside it.
+	 *
+	 * The decision a delete can make here is about the reference index alone
+	 * (see {@link #unreferenced}), and that index is not known to be
+	 * complete. Deleting on it took a blob whose only reference rows belonged
+	 * to the deleted session while a surviving transcript still named the
+	 * hash in its bytes: removing one session's files harmed another
+	 * session's attachment. Ruling that out means reading every surviving
+	 * transcript, with this delete's exclusive locks held for the whole scan
+	 * (611.62 GB, about 231 hours, on the store this was measured on), so the
+	 * content check is not available at this point. A collection that runs
+	 * outside the transaction can afford exactly that read — and must make
+	 * it: whoever builds it answers the same question by reading content, not
+	 * by trusting the index, or the defect comes back on a longer timer.
+	 *
+	 * What is kept is the closure through `blob:sha256:<hash>`: a parted
+	 * blob's parts go with their parent, so a parent kept without its parts
+	 * would be a row whose content cannot be read. The parts' reference rows
+	 * are left in place, which is what keeps them from any later pass by the
+	 * index, and they are recorded too.
+	 *
+	 * The record is bookkeeping, not the guard: a store with no kept table
+	 * ({@link #kept}) keeps the blobs all the same. The record is keyed by
+	 * hash and tied to no session row, so the dangling-reference sweep
+	 * ({@link DialectQueries.danglingRefs}) cannot take it with a session that
+	 * goes. A kept blob stays in this store's memory of the blobs it holds:
+	 * {@link SqlBlobTier.forget} is for a row that went, and a write that
+	 * names a kept blob finds its row where it left it.
+	 */
+	async #keepOrphans(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
+		if (locked.length === 0) return [];
+		const orphans = await this.#unreferenced(transaction, locked);
 		if (orphans.length === 0) return [];
-		const partPaths = orphans.map(hash => `${BLOB_PARTS_PATH}${hash}`);
-		const parts = await this.#takeRefs(transaction, partPaths);
-		for (const batch of batches(orphans, BLOB_READ_BATCH)) {
-			await run(transaction, this.#q.deleteBlobs(batch.length), listValues("h", batch));
+		const closure = new Set(orphans);
+		let frontier: readonly string[] = orphans;
+		while (frontier.length > 0) {
+			const next: string[] = [];
+			// The parts of each kept blob, read from their references, which this keeps: the parent's row is locked,
+			// so its list cannot change (see #partsOf). A part is stored whole, so one pass answers; the loop makes
+			// the closure transitive whatever a later layout does, and a hash it has reaches it only once.
+			for (const hash of await this.#partsOf(transaction, frontier)) {
+				if (closure.has(hash)) continue;
+				closure.add(hash);
+				next.push(hash);
+			}
+			frontier = next;
 		}
-		this.blobs.forget(orphans);
-		logger.info("Deleted session blobs no session names any more", { blobs: orphans.length });
-		return [...orphans, ...(await this.#deleteOrphans(transaction, parts))];
+		const kept = [...closure].sort();
+		// After a failed record the store skips a bounded run of keep attempts before it tries again (see
+		// #keptPause), so a transient fault does not cost the record for the whole process and a lasting one is
+		// retried rarely. The line says which of the three silences this is, since `recorded: false` reads the
+		// same for a store with no usable table, one that is paused, and an attempt that failed just now: a reader
+		// of one line would otherwise have to find a warning up to a pause's length behind it.
+		const paused = this.#keptPause > 0;
+		if (paused) this.#keptPause--;
+		const recorded = this.#kept && !paused && (await this.#recordKept(transaction, kept));
+		logger.info("Kept session blobs no reference names any more, for a collection that reads transcripts", {
+			blobs: kept.length,
+			recorded,
+			...(recorded
+				? {}
+				: {
+						why: !this.#kept ? "no usable kept table" : paused ? "the record is paused" : "the record failed",
+						keptPause: this.#keptPause,
+					}),
+		});
+		return kept;
+	}
+
+	/**
+	 * Record `kept` in `<table>_kept` inside the delete's transaction, behind
+	 * a savepoint, and answer whether the records went in. The record is a
+	 * candidate list for a later collection, never the guard: the blobs are
+	 * kept whatever happens here, and a row of bookkeeping that could fail an
+	 * unlink would be worse than no bookkeeping at all.
+	 *
+	 * What a failure does, in the shapes it comes in. Any of them pauses the
+	 * record for the next {@link KEPT_PAUSE_DELETES} keep attempts, so a fault
+	 * that passes costs a few records and one that lasts is tried again
+	 * rarely; a new store on the same database probes afresh. The count is of
+	 * attempts, not of deletes: a delete the store runs again decrements it
+	 * once per attempt, so 64 attempts bound 64 deletes from above and can be
+	 * as few as 13 (five attempts each) — the error is towards recording less,
+	 * never towards recording a row that is not there.
+	 * - A lock timeout or a conflict the store runs a write again for
+	 *   ({@link isLockTimeoutError}, {@link isRetryableConflict}) is thrown as
+	 *   it is. MySQL and MariaDB with `innodb_rollback_on_timeout` roll the
+	 *   whole transaction back on a timeout, so the delete's own statements
+	 *   may be gone with it: committing then would report a delete that did
+	 *   not happen. A retryable conflict the store runs again itself
+	 *   ({@link #retryConflicts}); a lock timeout it does not, so that delete
+	 *   fails and its CALLER must call again, which then runs without a
+	 *   record.
+	 * - Any other failure rolls back to the savepoint, which leaves the
+	 *   delete's own statements as they were (PostgreSQL would otherwise
+	 *   refuse every later statement of the transaction), and the delete
+	 *   commits as it would have.
+	 * - A rollback to the savepoint that itself fails leaves a transaction
+	 *   whose state cannot be reasoned about, so the original error is thrown
+	 *   with both failures logged: the delete fails loudly rather than
+	 *   committing something unknown, and the attempt after it, with the
+	 *   record off, is an ordinary delete.
+	 *
+	 * So the guarantee is bounded, and {@link #openKeptTable} exists to keep
+	 * the common cases out of here: a table that is hostile or misconfigured
+	 * in ways no start-up check can see (a trigger that rolls back, a
+	 * deferred constraint that fails at COMMIT after the savepoint was
+	 * released) can still fail a delete.
+	 */
+	async #recordKept(transaction: SqlSessionStorageTransaction, kept: readonly string[]): Promise<boolean> {
+		const table = `${this.#table}_kept`;
+		try {
+			// The one statement of the record that is not behind the savepoint, since it makes it. It changes
+			// nothing, so a transaction that refuses it is already lost and its own COMMIT will say so; this adds
+			// no failure of its own to the delete.
+			await transaction.unsafe("SAVEPOINT omp_session_kept");
+		} catch (err) {
+			this.#keptPause = KEPT_PAUSE_DELETES;
+			logger.warn("SqlSessionStorage could not open a savepoint to record the blobs a delete kept", {
+				table,
+				blobs: kept.length,
+				reason: toError(err).message,
+			});
+			return false;
+		}
+		try {
+			const keptMs = Date.now();
+			for (const sha256 of kept) await run(transaction, this.#q.insertKept, { sha256, kept: keptMs });
+			await transaction.unsafe("RELEASE SAVEPOINT omp_session_kept");
+			return true;
+		} catch (err) {
+			this.#keptPause = KEPT_PAUSE_DELETES;
+			const reason = toError(err).message;
+			if (isLockTimeoutError(err) || isRetryableConflict(err)) {
+				logger.warn("SqlSessionStorage stops recording the blobs a delete keeps; this delete did not happen", {
+					table,
+					blobs: kept.length,
+					reason,
+				});
+				throw err;
+			}
+			try {
+				await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_kept");
+			} catch (rollbackErr) {
+				logger.warn("SqlSessionStorage could not undo its record of the blobs a delete kept; the delete fails", {
+					table,
+					blobs: kept.length,
+					reason,
+					rollback: toError(rollbackErr).message,
+				});
+				throw err;
+			}
+			logger.warn("SqlSessionStorage could not record the blobs a delete kept; the blobs are kept all the same", {
+				table,
+				blobs: kept.length,
+				reason,
+			});
+			return false;
+		}
 	}
 
 	/**
