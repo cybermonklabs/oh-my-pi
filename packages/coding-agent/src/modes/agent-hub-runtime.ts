@@ -32,7 +32,13 @@ import {
  */
 function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource {
 	return {
-		stat: file => storage().statSync(file),
+		stat: file => {
+			const current = storage();
+			// The viewer polls, and a stat that throws reads as no transcript yet: a key-indexed store that has not
+			// loaded `file` reads it by its key now, so the next poll's stat answers.
+			if (current.isLoaded?.(file) === false) void current.load?.({ paths: [file] }).catch(() => undefined);
+			return current.statSync(file);
+		},
 		// A read the viewer does not cap is a window of complete lines, so a long transcript is never read whole.
 		readFrom: async (file, offset, maxBytes) =>
 			(maxBytes === undefined

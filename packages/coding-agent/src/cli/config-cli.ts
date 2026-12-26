@@ -205,9 +205,10 @@ async function handleSet(key: string | undefined, value: string | undefined, jso
 	if (shadow) console.log(chalk.yellow(`${symbols.symbol("status.warning")} ${shadow.message}`));
 }
 
-/** Where the effective value comes from when it is not the global config (or the default), if anywhere. */
+/** The environment variable or the layer above the global config (a `null` there included) that decides the value, if any. */
 function shadowingSource(setting: AnySetting): { json: Record<string, string>; message: string } | undefined {
-	const provenance = setting.provenance(settings);
+	const effective = setting.provenance(settings);
+	const provenance = effective === "default" ? (settings.globalShadowedBy(setting) ?? effective) : effective;
 	if (provenance === "env") {
 		const name = setting.envName;
 		if (!name) return undefined;

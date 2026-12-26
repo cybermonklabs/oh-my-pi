@@ -117,6 +117,11 @@ describe("SessionManager seal()+close() lands a transcript whose publish raced d
 		backend.writeFull = (): Promise<void> => {
 			throw new Error("connection reset");
 		};
+		// Every write path is gone, appends included: close() may land the exit
+		// record by appending it past the confirmed body instead of republishing.
+		backend.append = (): Promise<void> => {
+			throw new Error("connection reset");
+		};
 		await expect(manager.close()).rejects.toThrow();
 	});
 

@@ -6,14 +6,45 @@
  * without reporting a persistence failure.
  */
 
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { readTerminalBreadcrumbEntry } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	type SessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { restoreEnvValue, useAgentDir } from "../helpers/settings-test-state";
 import { readStoredSession } from "../helpers/sql-session-storage";
+
+let cleanup: AsyncDisposableStack;
+let testDir: TempDir;
+
+beforeEach(() => {
+	cleanup = new AsyncDisposableStack();
+	testDir = cleanup.adopt(TempDir.createSync("@omp-unconfirmed-publish-"), dir => dir.removeSync());
+	useAgentDir(cleanup, testDir.join("agent"));
+	const previousStorage = defaultSessionStorage();
+	cleanup.defer(() => setDefaultSessionStorage(previousStorage));
+	for (const key of ["TMUX_PANE", "ZELLIJ_PANE_ID", "OMP_SESSION_EXCLUSIVE"]) {
+		const value = process.env[key];
+		cleanup.defer(() => restoreEnvValue(key, value));
+	}
+	process.env.TMUX_PANE = "%unconfirmed-publish-test";
+	delete process.env.ZELLIJ_PANE_ID;
+	delete process.env.OMP_SESSION_EXCLUSIVE;
+	cleanup.defer(() => vi.restoreAllMocks());
+});
+
+afterEach(async () => {
+	await cleanup.disposeAsync();
+});
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -74,8 +105,8 @@ async function withSqliteStorage(run: (storage: SqlSessionStorage, client: SqlCl
 	}
 }
 
-function createWatchedSession(storage: SessionStorage, sessionDir: string) {
-	const manager = SessionManager.create("/cwd", sessionDir, storage);
+function createWatchedSession(storage: SessionStorage, sessionDir: string, cwd = "/cwd") {
+	const manager = SessionManager.create(cwd, sessionDir, storage);
 	const sessionFile = manager.getSessionFile();
 	if (!sessionFile) throw new Error("expected a session file");
 	/** Everything `SessionManager.onPersistenceError` delivered, which every mode shows as a warning. */
@@ -156,6 +187,205 @@ describe("a print-mode session's first write", () => {
 		expect(run.failures).toEqual([]);
 		expect(run.exitRecordError).toBeUndefined();
 		expect(storedRecords(await Bun.file(run.sessionFile).text())).toEqual(run.expected);
+	});
+
+	for (const acknowledgment of ["success", "lost reply"] as const) {
+		it(`drops a deleted --continue target after a sealed first SQL save (${acknowledgment})`, async () => {
+			await withSqliteStorage(async (storage, client) => {
+				setDefaultSessionStorage(storage);
+				const cwd = testDir.join("project");
+				fs.mkdirSync(cwd, { recursive: true });
+				const sessionDir = testDir.join("sessions");
+				const older = SessionManager.create(cwd, sessionDir, storage);
+				older.appendMessage(userMessage("the older conversation"));
+				older.appendMessage(assistantMessage("the older answer"));
+				await older.close();
+				const olderFile = older.getSessionFile();
+
+				const releaseLoad = Promise.withResolvers<void>();
+				const load = storage.load.bind(storage);
+				vi.spyOn(storage, "load").mockImplementationOnce(async scope => {
+					await releaseLoad.promise;
+					await load(scope);
+				});
+				const { manager, sessionFile, failures } = createWatchedSession(storage, sessionDir, cwd);
+				try {
+					manager.appendMessage(userMessage("the new conversation"));
+					manager.appendMessage(assistantMessage("the new answer"));
+					const expected = transcript(manager);
+					expect(await readStoredSession(client, SESSION_TABLE, sessionFile)).toBeNull();
+					if (acknowledgment === "lost reply") {
+						const publish = storage.writeLinesAtomic.bind(storage);
+						vi.spyOn(storage, "writeLinesAtomic").mockImplementationOnce(async (file, lines, options) => {
+							await publish(file, lines, options);
+							throw new Error("The first publication's acknowledgment was lost.");
+						});
+					}
+
+					// The load cannot finish until seal has raised the terminal write barrier.
+					manager.seal();
+					releaseLoad.resolve();
+					await manager.close();
+					expect(failures).toEqual([]);
+					expect(storedRecords(await readStoredSession(client, SESSION_TABLE, sessionFile))).toEqual(expected);
+
+					await storage.deleteSessionWithArtifacts(sessionFile);
+					await storage.drain();
+					expect(await readTerminalBreadcrumbEntry()).toBeNull();
+					const resumed = await SessionManager.continueRecent(cwd, sessionDir, storage);
+					try {
+						expect(resumed.getSessionFile()).toBe(olderFile);
+						const dump = JSON.stringify(resumed.getEntries());
+						expect(dump).toContain("the older conversation");
+						expect(dump).not.toContain("the new conversation");
+					} finally {
+						await resumed.close();
+					}
+				} finally {
+					releaseLoad.resolve();
+					manager.seal();
+					await manager.close().catch(() => undefined);
+				}
+			});
+		});
+	}
+
+	it("keeps --continue on a newer conversation when a sealed first SQL save finishes later", async () => {
+		await withSqliteStorage(async (storage, client) => {
+			setDefaultSessionStorage(storage);
+			const cwd = testDir.join("project");
+			fs.mkdirSync(cwd, { recursive: true });
+			const sessionDir = testDir.join("sessions");
+			const releaseLoad = Promise.withResolvers<void>();
+			const load = storage.load.bind(storage);
+			vi.spyOn(storage, "load").mockImplementationOnce(async scope => {
+				await releaseLoad.promise;
+				await load(scope);
+			});
+			const { manager, sessionFile, failures } = createWatchedSession(storage, sessionDir, cwd);
+			try {
+				manager.appendMessage(userMessage("the sealed conversation"));
+				manager.appendMessage(assistantMessage("the sealed answer"));
+				const expected = transcript(manager);
+				expect(await readStoredSession(client, SESSION_TABLE, sessionFile)).toBeNull();
+				manager.seal();
+
+				const newer = SessionManager.create(cwd, sessionDir, storage);
+				const newerFile = newer.getSessionFile();
+				if (!newerFile) throw new Error("Expected the newer session file");
+				try {
+					newer.appendMessage(userMessage("the newer conversation"));
+					newer.appendMessage(assistantMessage("the newer answer"));
+				} finally {
+					await newer.close();
+				}
+				expect(storedRecords(await readStoredSession(client, SESSION_TABLE, newerFile))).toEqual(transcript(newer));
+				expect(await readTerminalBreadcrumbEntry()).toMatchObject({
+					cwd,
+					sessionFile: newerFile,
+					exists: true,
+					fresh: false,
+				});
+
+				releaseLoad.resolve();
+				await manager.close();
+				expect(failures).toEqual([]);
+				expect(storedRecords(await readStoredSession(client, SESSION_TABLE, sessionFile))).toEqual(expected);
+				expect(await readTerminalBreadcrumbEntry()).toMatchObject({
+					cwd,
+					sessionFile: newerFile,
+					exists: true,
+					fresh: false,
+				});
+				const resumed = await SessionManager.continueRecent(cwd, sessionDir, storage);
+				try {
+					expect(resumed.getSessionFile()).toBe(newerFile);
+					const dump = JSON.stringify(resumed.getEntries());
+					expect(dump).toContain("the newer conversation");
+					expect(dump).not.toContain("the sealed conversation");
+				} finally {
+					await resumed.close();
+				}
+			} finally {
+				releaseLoad.resolve();
+				manager.seal();
+				await manager.close().catch(() => undefined);
+			}
+		});
+	});
+
+	it("drops a deleted --continue target when seal overtakes the first SQL save's committed reply", async () => {
+		await withSqliteStorage(async (storage, client) => {
+			setDefaultSessionStorage(storage);
+			const cwd = testDir.join("project");
+			fs.mkdirSync(cwd, { recursive: true });
+			const sessionDir = testDir.join("sessions");
+			const older = SessionManager.create(cwd, sessionDir, storage);
+			older.appendMessage(userMessage("the older conversation"));
+			older.appendMessage(assistantMessage("the older answer"));
+			await older.close();
+			const olderFile = older.getSessionFile();
+			await storage.load({ dirs: [sessionDir] });
+
+			const { manager, sessionFile, failures } = createWatchedSession(storage, sessionDir, cwd);
+			manager.appendMessage(userMessage("the epoch-confirmed conversation"));
+			const expected = transcript(manager);
+			const committed = Promise.withResolvers<void>();
+			const releaseReply = Promise.withResolvers<void>();
+			const publish = storage.writeLinesAtomic.bind(storage);
+			const publication = vi
+				.spyOn(storage, "writeLinesAtomic")
+				.mockImplementationOnce(async (file, lines, options) => {
+					// The real store has passed its final commit guard and committed before the reply is held.
+					await publish(file, lines, options);
+					committed.resolve();
+					await releaseReply.promise;
+				});
+			const saving = rejectionOf(manager.ensureOnDisk());
+			try {
+				expect(await Promise.race([committed.promise.then(() => true), saving.then(() => false)])).toBe(true);
+				expect(storedRecords(await readStoredSession(client, SESSION_TABLE, sessionFile))).toEqual(expected);
+				expect(await readTerminalBreadcrumbEntry()).toMatchObject({
+					cwd,
+					sessionFile,
+					exists: true,
+					fresh: true,
+				});
+
+				manager.seal();
+				releaseReply.resolve();
+				expect(await saving).toBeUndefined();
+				await manager.close();
+				expect(failures).toEqual([]);
+				expect(storedRecords(await readStoredSession(client, SESSION_TABLE, sessionFile))).toEqual(expected);
+				// No terminal rewrite can hide a missing freshness transition in the epoch-confirmed branch.
+				expect(publication.mock.calls.filter(([file]) => file === sessionFile)).toHaveLength(1);
+				expect(await readTerminalBreadcrumbEntry()).toMatchObject({
+					cwd,
+					sessionFile,
+					exists: true,
+					fresh: false,
+				});
+
+				await storage.deleteSessionWithArtifacts(sessionFile);
+				await storage.drain();
+				expect(await readTerminalBreadcrumbEntry()).toBeNull();
+				const resumed = await SessionManager.continueRecent(cwd, sessionDir, storage);
+				try {
+					expect(resumed.getSessionFile()).toBe(olderFile);
+					const dump = JSON.stringify(resumed.getEntries());
+					expect(dump).toContain("the older conversation");
+					expect(dump).not.toContain("the epoch-confirmed conversation");
+				} finally {
+					await resumed.close();
+				}
+			} finally {
+				releaseReply.resolve();
+				await saving;
+				manager.seal();
+				await manager.close().catch(() => undefined);
+			}
+		});
 	});
 });
 

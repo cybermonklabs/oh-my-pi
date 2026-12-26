@@ -1,6 +1,8 @@
-import { afterAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, describe, expect, it, type Mock, spyOn } from "bun:test";
+import * as path from "node:path";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import * as toolBridge from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
@@ -14,10 +16,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { WorkerInbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import * as utils from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
+const DISCONNECTED_OWNER_TEST = "keeps a live tab usable after its supervisor disconnects and another tab closes";
 const session: ToolSession = {
 	cwd: process.cwd(),
 	hasUI: false,
@@ -170,6 +176,125 @@ afterAll(async () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
+	it(
+		DISCONNECTED_OWNER_TEST,
+		async () => {
+			if (process.env.OMP_TEST_BROWSER_OWNER_PROBE !== "1") {
+				// Headless registry keys are process-global, not cwd-scoped. Other files and this
+				// suite's earlier tabs must not supply a handle or an extra lease to this case.
+				const childDeadlineMs = 80_000;
+				const child = Bun.spawn(
+					[process.execPath, "test", import.meta.path, "--test-name-pattern", DISCONNECTED_OWNER_TEST],
+					{
+						cwd: path.resolve(import.meta.dir, "../.."),
+						env: { ...process.env, OMP_TEST_BROWSER_OWNER_PROBE: "1" },
+						stdin: "ignore",
+						stdout: "pipe",
+						stderr: "pipe",
+						detached: true,
+						timeout: childDeadlineMs,
+						killSignal: "SIGKILL",
+					},
+				);
+				const captured = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]).then(
+					([stdout, stderr]) => `${stdout}\n${stderr}`,
+				);
+				const exitCode = await child.exited;
+				try {
+					// Only this detached child's process group, including any descendants retaining its pipes.
+					process.kill(-child.pid, "SIGKILL");
+				} catch {
+					// The group is already empty.
+				}
+				// Bound the wait on pipes a surviving descendant may still hold.
+				const output = await Promise.race([
+					captured,
+					Bun.sleep(5_000).then(() => "<the test process's output stayed open>"),
+				]);
+				if (child.signalCode === "SIGKILL")
+					throw new Error(`the test process was SIGKILLed (configured deadline ${childDeadlineMs} ms): ${output}`);
+				expect(exitCode, output).toBe(0);
+				// Exactly this test ran and passed: a child that skipped Chromium or matched no test exits 0 too.
+				expect(output).toMatch(/^\s*1 pass$/m);
+				expect(output).toMatch(/^\s*0 fail$/m);
+				return;
+			}
+
+			const daemon = await IsolatedDaemon.create();
+			let shared: Mock<typeof utils.isCompiledBinary> | undefined;
+			try {
+				// The client starts the daemon with the command resolveWorkerSpawnCmd builds, so it runs before the spy:
+				// with isCompiledBinary true that command is the bun running this test plus the daemon's worker argument,
+				// which never serves the socket.
+				const client = await daemonClient();
+				await client.request({ op: "ping" });
+				// Select the real shared-browser path without declaring this test file a CLI
+				// worker host. Chromium discovery, launch, CDP, and tab workers stay real.
+				shared = spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+				const nameA = "disconnected-owner-a";
+				const nameB = "disconnected-owner-b";
+				const readMarker = "return await tab.evaluate(() => document.body.dataset.mark);";
+				await open(nameA, "surviving tab");
+				await run(nameA, `await tab.evaluate(() => { document.body.dataset.mark = "kept"; });`);
+				expect(await run(nameA, readMarker)).toBe("kept");
+				const a = getTab(nameA);
+				if (a?.backend !== "worker" || !a.browser.daemonLease) throw new Error("expected a shared worker tab");
+				const original = a.browser;
+				const worker = a.worker;
+				expect(worker.mode).toBe("worker");
+				const lease = a.browser.daemonLease;
+				const unit = lease.unit;
+				const pid = unit.pids[0];
+				if (pid === undefined) throw new Error("expected a daemon-owned Chromium process");
+				daemon.track(pid);
+				const browserProcess = Process.fromPid(pid);
+				if (!browserProcess) throw new Error("Chromium exited before the disconnect");
+
+				// Disconnect only the supervisor: A's worker keeps its own CDP connection.
+				original.browser.disconnect();
+				expect(original.browser.connected).toBe(false);
+				expect(await run(nameA, readMarker)).toBe("kept");
+				expect(a.worker).toBe(worker);
+
+				// A is never reopened or transferred to the new handle.
+				await open(nameB, "replacement handle");
+				const b = getTab(nameB);
+				if (b?.backend !== "worker" || !b.browser.daemonLease)
+					throw new Error("expected a second shared worker tab");
+				expect(b.browser).not.toBe(original);
+				expect(b.targetId).not.toBe(a.targetId);
+				expect(b.browser.wsEndpoint).toBe(original.wsEndpoint);
+				expect(b.browser.daemonLease.unit.id).toBe(unit.id);
+				expect(b.browser.daemonLease.unit.startedAt).toBe(unit.startedAt);
+				expect(b.browser.daemonLease.unit.generation).toBe(unit.generation);
+				await prelude.invoke({ action: "close", name: nameB }, context);
+
+				// Outwait the 3,000 ms idle policy and the daemon's stop, so a premature stop cannot pass while
+				// Chromium is still exiting. A wait that ends without the exit is not matched.
+				const held = await client.request({ op: "wait", unit: unit.id, for: "exit", timeoutMs: 6_000 });
+				expect(held.matched, "A must keep Chromium alive after B closes").toBe(false);
+				expect(browserProcess.status()).toBe(ProcessStatus.Running);
+				expect(await run(nameA, readMarker)).toBe("kept");
+				expect(getTab(nameA)).toBe(a);
+				expect(a.browser).toBe(original);
+				expect(a.worker).toBe(worker);
+				expect(listTabs().map(tab => tab.name)).toEqual([nameA]);
+
+				await prelude.invoke({ action: "close", name: nameA }, context);
+				const exited = await client.request({ op: "wait", unit: unit.id, for: "exit", timeoutMs: 8_000 });
+				expect(exited.matched).toBe(true);
+				expect(exited.unit.id).toBe(unit.id);
+				expect(["exited", "failed"]).toContain(exited.unit.state);
+				expect(await browserProcess.waitForExit({ timeoutMs: 2_000 })).toBe(true);
+			} finally {
+				await releaseAllTabs({ kill: false }).catch(() => undefined);
+				shared?.mockRestore();
+				await daemon.dispose();
+			}
+		},
+		105_000,
+	);
+
 	it("fails the call at once and continues on the same page with a new worker", async () => {
 		const name = "worker-exit-reattach";
 		await open(name, "alive");
@@ -282,6 +407,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 			release();
 		}
 		expect(await run(name, "return 2;")).toBe(2);
+	}, 30_000);
+
+	it("reports the timeout a call asked for when it waited on the reattach and then timed out", async () => {
+		const name = "worker-exit-timeout";
+		await open(name, "original");
+		const { release } = await crashAndHoldRecovery(name);
+		// The reattach spends part of the call's budget, so the code gets less than 3000 ms.
+		const timedOut = messageOf(runInTab(name, { code: "await new Promise(() => {});", timeoutMs: 3_000, session }));
+		release();
+		expect(await timedOut).toStartWith("Browser code execution timed out after 3000ms");
 	}, 30_000);
 
 	it("does not run a call waiting on the reattach on a tab reopened under the same name", async () => {

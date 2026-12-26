@@ -7,7 +7,7 @@ import {
 	type RawHttpRequestDump,
 } from "../utils/http-inspector";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
-import { addFlag, classify, classifyMessage, Flag, isCyberPolicyRefusal, status } from "./flags";
+import { addFlag, classify, classifyMessage, Flag, isCyberPolicyRefusal, isHeldModelCall, status } from "./flags";
 import { formatDisplayMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
@@ -49,6 +49,8 @@ export interface FinalizeResult {
 	displayMessage?: string;
 	/** Delay the error response's headers asked for, in ms. */
 	retryAfterMs?: number;
+	/** The failure is a model call a guard held: no request went out. Marks the output ({@link isHeldModelCall}). */
+	held?: true;
 }
 
 /**
@@ -111,7 +113,8 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	const classificationError =
 		errorStatus === undefined && currentStatus !== undefined ? { status: currentStatus, cause: error } : error;
 
-	const id = classifyMessage({
+	const held = isHeldModelCall(error);
+	let id = classifyMessage({
 		api: opts.api,
 		provider: opts.provider,
 		model: opts.model,
@@ -120,6 +123,8 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		errorStatus: currentStatus,
 		errorRetryAfterMs: retryAfterMs,
 	});
+	// A held call sent nothing, so no provider judged its content, whatever its reason's text reads as.
+	if (held) id &= ~Flag.ContentBlocked;
 
 	return {
 		id: blankUsageLimit ? addFlag(id, Flag.UsageLimit) : id,
@@ -129,6 +134,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		modelScoped: isModelScopedLimit(error),
 		...(displayMessage === undefined ? {} : { displayMessage }),
 		...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+		...(held ? { held: true as const } : {}),
 	};
 }
 

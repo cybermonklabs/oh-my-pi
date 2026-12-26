@@ -89,12 +89,11 @@ function sameSnapshot(cursor: RpcMessageCursorPayload, snapshot: RpcMessageSnaps
 	);
 }
 
-/** Page one stable in-memory message snapshot without crossing the v1 frame budget. */
-export function pageRpcMessages(
+function rpcMessagePageWindow(
 	messages: readonly AgentMessage[],
 	snapshot: RpcMessageSnapshot,
-	options: RpcMessagesPageOptions = {},
-): RpcMessagesPage {
+	options: RpcMessagesPageOptions,
+): { offset: number; limit: number } {
 	if (snapshot.messageCount !== messages.length)
 		throw new Error("RPC message snapshot does not match current messages");
 	const limit = options.limit ?? DEFAULT_RPC_MESSAGE_PAGE_LIMIT;
@@ -108,15 +107,25 @@ export function pageRpcMessages(
 		offset = cursor.offset;
 	}
 
+	return { offset, limit };
+}
+
+function rpcMessageBytes(message: AgentMessage): number {
+	return Buffer.byteLength(escapeJsonLineBreakers(stringifyDeepJson(message, { probeDepth: true })!), "utf8");
+}
+
+/** Page the escaped wire representation, allowing one individually oversized message. */
+export function pageRpcMessages(
+	messages: readonly AgentMessage[],
+	snapshot: RpcMessageSnapshot,
+	options: RpcMessagesPageOptions = {},
+): RpcMessagesPage {
+	const { offset, limit } = rpcMessagePageWindow(messages, snapshot, options);
 	const page: AgentMessage[] = [];
 	let pageBytes = 2;
 	while (offset + page.length < messages.length && page.length < limit) {
 		const message = messages[offset + page.length];
-		// Every page request measures its messages again: a deep one skips the JSON.stringify that would fail on it.
-		// The size is the line the page sends, line breakers escaped as `stringifyJsonLine` writes them.
-		const messageBytes =
-			Buffer.byteLength(escapeJsonLineBreakers(stringifyDeepJson(message, { probeDepth: true })!), "utf8") +
-			(page.length === 0 ? 0 : 1);
+		const messageBytes = rpcMessageBytes(message) + (page.length === 0 ? 0 : 1);
 		if (page.length > 0 && pageBytes + messageBytes > MAX_RPC_MESSAGE_PAGE_BYTES) break;
 		page.push(message);
 		pageBytes += messageBytes;
@@ -127,5 +136,32 @@ export function pageRpcMessages(
 		messages: page,
 		...(nextOffset < messages.length ? { nextCursor: encodeCursor(snapshot, nextOffset) } : {}),
 		totalMessages: messages.length,
+	};
+}
+
+/** Resolve only the next page and its size-boundary candidate, rather than the complete image history. */
+export async function resolveRpcMessagesPage(
+	messages: readonly AgentMessage[],
+	snapshot: RpcMessageSnapshot,
+	resolveImages: (values: AgentMessage[]) => Promise<AgentMessage[]>,
+	options: RpcMessagesPageOptions = {},
+): Promise<RpcMessagesPage> {
+	const { offset, limit } = rpcMessagePageWindow(messages, snapshot, options);
+	const page: AgentMessage[] = [];
+	let pageBytes = 2;
+	while (offset + page.length < snapshot.messageCount && page.length < limit) {
+		const [message] = await resolveImages([messages[offset + page.length]!]);
+		const messageBytes = rpcMessageBytes(message!) + (page.length === 0 ? 0 : 1);
+		if (page.length > 0 && pageBytes + messageBytes > MAX_RPC_MESSAGE_PAGE_BYTES) break;
+		page.push(message!);
+		pageBytes += messageBytes;
+		if (pageBytes >= MAX_RPC_MESSAGE_PAGE_BYTES) break;
+	}
+
+	const nextOffset = offset + page.length;
+	return {
+		messages: page,
+		...(nextOffset < snapshot.messageCount ? { nextCursor: encodeCursor(snapshot, nextOffset) } : {}),
+		totalMessages: snapshot.messageCount,
 	};
 }

@@ -70,6 +70,21 @@ const CYBER_POLICY_FAILURE: MockResponse = {
 };
 const MODEL_DENIAL =
 	"Codex error event: The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)";
+const GEMINI_QUOTA_ERROR = `Google API error (429): ${JSON.stringify({
+	error: {
+		code: 429,
+		status: "RESOURCE_EXHAUSTED",
+		message: "Resets in 2s.",
+		details: [
+			{
+				"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+				reason: "RATE_LIMIT_EXCEEDED",
+				domain: "generativelanguage.googleapis.com",
+				metadata: { quotaResetDelay: "30m" },
+			},
+		],
+	},
+})}`;
 
 /** Retry knobs shared by the delay-cap cases. */
 const CAP = { "retry.baseDelayMs": 5, "retry.maxDelayMs": 100 };
@@ -667,24 +682,9 @@ describe("AgentSession retry delay cap", () => {
 		},
 	])("Gemini quota $name", async ({ maxDelayMs, outcome }) => {
 		authStorage.keys.setRuntime("openai", "openai-test-key");
-		const quotaError = `Google API error (429): ${JSON.stringify({
-			error: {
-				code: 429,
-				status: "RESOURCE_EXHAUSTED",
-				message: "Resets in 2s.",
-				details: [
-					{
-						"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-						reason: "RATE_LIMIT_EXCEEDED",
-						domain: "generativelanguage.googleapis.com",
-						metadata: { quotaResetDelay: "30m" },
-					},
-				],
-			},
-		})}`;
 		const { session, requested, times, events } = await run({
 			model: GEMINI,
-			replies: [{ throw: quotaError }, { content: ["Recovered"] }],
+			replies: [{ throw: GEMINI_QUOTA_ERROR }, { content: ["Recovered"] }],
 			settings: {
 				"retry.maxDelayMs": maxDelayMs,
 				"retry.maxRetries": 1,
@@ -701,7 +701,7 @@ describe("AgentSession retry delay cap", () => {
 			expect(events("auto_retry_end")).toEqual([
 				expect.objectContaining({
 					success: false,
-					finalError: `Provider requested 1800000ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${quotaError}`,
+					finalError: `Provider requested 1800000ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${GEMINI_QUOTA_ERROR}`,
 				}),
 			]);
 			return;
@@ -713,6 +713,31 @@ describe("AgentSession retry delay cap", () => {
 		if (outcome !== "fallback") expect(times[1] - times[0]).toBeGreaterThanOrEqual(1_800_000);
 		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered" });
+	});
+
+	it("gives auto_retry_end the cooldown's end when every route of the chain cools past retry.maxDelayMs", async () => {
+		authStorage.keys.setRuntime("openai", "openai-test-key");
+		const miniCoolsUntil = Date.now() + 3_600_000;
+		modelRegistry.suppressSelector(MINI, miniCoolsUntil);
+		// Gemini's 30-minute quota and Mini's hour both outlast the 25-minute bound, so the retry's run sends nothing.
+		const { session, requested, events } = await run({
+			model: GEMINI,
+			replies: [{ throw: GEMINI_QUOTA_ERROR }],
+			settings: {
+				"retry.maxDelayMs": 1_500_000,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": true,
+				"retry.fallbackOn": "usage-limit",
+				"retry.fallbackChains": { [GEMINI]: [MINI] },
+			},
+		});
+
+		expect(requested).toEqual([GEMINI]);
+		const stop = session.lastRouteStop;
+		expect(stop).toMatchObject({ code: "model_cooldown", retryable: true, route: MINI, retryAtMs: miniCoolsUntil });
+		expect(events("auto_retry_end")).toEqual([
+			{ type: "auto_retry_end", success: false, attempt: 1, finalError: stop?.reason, resetAtMs: stop?.retryAtMs },
+		]);
 	});
 
 	it("continues a quota-blocked turn after sleep passes the wall deadline but not the uptime deadline", async () => {
@@ -910,6 +935,10 @@ describe("AgentSession retry delay cap", () => {
 	});
 
 	it("waits for a short OpenCode Go sibling credential before model fallback", async () => {
+		// This scenario gets its reset from the 429, not from a live usage endpoint.
+		vi.spyOn(opencodeGoUsageProvider, "fetchUsage").mockResolvedValue(null);
+		// Keep the sibling blocked until the session actually waits for it.
+		const waitSpy = mockSchedulerWaitWithClock({ freeze: true });
 		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key-1", "opencode-go-key-2"]));
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		await modelRegistry.getApiKeyForProvider("opencode-go", "other-session");
@@ -917,9 +946,11 @@ describe("AgentSession retry delay cap", () => {
 		expect(blocked.switched).toBe(true);
 		const markSpy = vi.spyOn(authStorage.limits, "markReached");
 
-		const { session, requested, events, waits } = await run({
+		const { session, requested, events } = await run({
 			model: GO_FLASH,
 			pool: true,
+			// The frozen clock above already advances with the scheduler.
+			clock: false,
 			replies: [
 				{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=3242000" },
 				{ content: ["recovered after sibling unblock"] },
@@ -936,7 +967,7 @@ describe("AgentSession retry delay cap", () => {
 		expect(await markSpy.mock.results[0]?.value).toMatchObject({ retryAtMs: expect.any(Number), switched: false });
 		expect(requested).toEqual([GO_FLASH, GO_FLASH]);
 		expect(events("retry_fallback_applied")).toEqual([]);
-		expect(waits().some(ms => ms >= 1_000 && ms <= 3_000)).toBe(true);
+		expect(waitSpy.mock.calls.some(([ms]) => ms >= 1_000 && ms <= 3_000)).toBe(true);
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered after sibling unblock" });
 	});
 
@@ -1180,13 +1211,14 @@ describe("AgentSession retry delay cap", () => {
 			},
 		});
 
-		// No sibling account (transport or turn), same-route retry, or OpenAI fallback receives another copy.
+		// One request: no sibling account (transport or turn), no same-route retry, and no walk — a
+		// cyber_policy refusal never walks, even to another OpenAI route. The turn ends with the refusal surfaced.
 		expect(requested).toEqual([CODEX]);
 		expect(keys).toHaveLength(1);
 		expect(events("retry_fallback_applied")).toEqual([]);
 		expect(session.isRetrying).toBe(false);
-		expect(session.lastRouteStop).toMatchObject({ code: "model_cooldown", retryable: true });
-		expect(session.lastRouteStop?.reason).toContain("cyber_policy");
+		expect(lastAssistant(session).stopReason).toBe("error");
+		expect(lastAssistant(session).errorMessage).toContain("cyber_policy");
 	});
 
 	it.each([false, true])(
@@ -1387,35 +1419,32 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).stopReason).toBe("stop");
 	});
 
-	it("moves an advisor refused for cyber policy to another family, past every OpenAI account and route", async () => {
+	it("walks an advisor batch past the OpenAI chain route to the Anthropic model after a cyber_policy refusal", async () => {
 		registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
 		authStorage.keys.setRuntime("openai", "openai-fallback-key");
-		await authStorage.credentials.set("openai-codex", apiKeys(["A", "B", "C"].map(id => `advisor-codex-key-${id}`)));
-		const advisorKeys: string[] = [];
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		await authStorage.credentials.set("openai-codex", apiKeys(["advisor-codex-key-A"]));
 		const advisorModels: string[] = [];
 		const otherFamily = "anthropic/claude-haiku-4-5";
-		const advisorRecovered = Promise.withResolvers<void>();
-		const refusingMock = (model: Model) =>
-			createMockModel({
-				id: model.id,
-				provider: model.provider,
-				handler: (_context, options) => {
-					advisorKeys.push(keyOf(options));
-					return CYBER_POLICY_FAILURE;
-				},
-			});
-		const advisorMock = refusingMock(bundled(CODEX));
-		const openaiMock = refusingMock(bundled(GPT55));
-		const otherFamilyMock = createMockModel({
-			id: "claude-haiku-4-5",
-			provider: "anthropic",
-			handler: () => {
-				advisorRecovered.resolve();
-				return { content: ["Advisor answered from another family"] };
-			},
-		});
-		const { session, events } = retrySession({
-			// Primary reasoning must not cause a stripped replay to the refusing model either.
+		const advisorReviewed = Promise.withResolvers<void>();
+		// One mock per requested model: the OpenAI advisor refuses cyber_policy; the Anthropic fallback answers.
+		const advisorMocks = new Map<string, MockModel>();
+		const advisorMockFor = (model: Model): MockModel => {
+			const key = sel(model);
+			let mock = advisorMocks.get(key);
+			if (!mock) {
+				mock = createMockModel({
+					id: model.id,
+					provider: model.provider,
+					handler: () =>
+						model.identity.class === "anthropic" ? { content: ["advisor review"] } : CYBER_POLICY_FAILURE,
+				});
+				expect(mock.identity.class).toBe(model.identity.class);
+				advisorMocks.set(key, mock);
+			}
+			return mock;
+		};
+		const { session } = retrySession({
 			replies: [
 				{ content: [{ type: "thinking", thinking: "Primary reasoning about the change." }, "Primary complete"] },
 			],
@@ -1429,169 +1458,34 @@ describe("AgentSession retry delay cap", () => {
 			session: {
 				advisorConfigs: [{ name: "cyber-policy", model: CODEX }],
 				advisorStreamFn: (target, context, options) => {
-					const requested = sel(target);
-					advisorModels.push(requested);
-					const mock = requested === CODEX ? advisorMock : requested === GPT55 ? openaiMock : otherFamilyMock;
-					return aiStream.streamSimple(mock, context, options);
+					advisorModels.push(sel(target));
+					if (target.identity.class === "anthropic") advisorReviewed.resolve();
+					return aiStream.streamSimple(advisorMockFor(target), context, options);
 				},
 			},
 		});
 
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		await session.prompt("Complete one primary turn");
-		await advisorRecovered.promise;
+		await advisorReviewed.promise;
 		await session.waitForIdle();
 
+		// The refused OpenAI advisor's batch skipped the OpenAI chain route and reviewed on the Anthropic model.
 		expect(advisorModels).toEqual([CODEX, otherFamily]);
-		expect(advisorKeys).toHaveLength(1);
-		expect(advisorKeys[0]).toStartWith("advisor-codex-key-");
-		expect(events("retry_fallback_applied")).toEqual([expect.objectContaining({ to: otherFamily })]);
+		expect(advisorModels).not.toContain(GPT55);
 		expect(session.getAdvisorAgent()?.state.model).toMatchObject({
 			provider: "anthropic",
 			id: "claude-haiku-4-5",
 		});
+		// Nothing outlives the batch: the refused OpenAI route takes no cooldown in the shared registry.
+		expect(modelRegistry.isSelectorSuppressed(CODEX)).toBe(false);
+		expect(modelRegistry.selectorSuppressedUntil(CODEX)).toBeUndefined();
 	});
 
-	// The advisor's next batch carries the primary's transcript. While a cyber-policy refusal holds
-	// OpenAI's routes closed, an advisor on one must not receive it: it walks to another family or
-	// holds the batch until a person's next prompt. Synthetic refusals only.
-	describe("an advisor while a cyber_policy refusal holds", () => {
-		const advisorSelector = "openai/gpt-5.5";
-
-		/** A session whose primary answers per `primary`; returns the routes main and advisor asked. */
-		function startAdvisedSession(options: {
-			primary: Model;
-			answerPrimary: (model: Model) => MockResponse;
-			chains: Record<string, string[]>;
-			advisor: string;
-		}): { mainRequests: string[]; advisorRequests: string[]; answered: Promise<void> } {
-			registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
-			authStorage.keys.setRuntime("openai", "openai-advisor-key");
-			authStorage.keys.setRuntime("openai-codex", "codex-test-key");
-			const mainRequests: string[] = [];
-			const agent = new Agent({
-				getApiKey: model => `${model.provider}-test-key`,
-				initialState: { model: options.primary, systemPrompt: ["Test"], tools: [], messages: [] },
-				streamFn: (requestedModel, context, streamOptions) => {
-					mainRequests.push(`${requestedModel.provider}/${requestedModel.id}`);
-					const mock = createMockModel({
-						id: requestedModel.id,
-						provider: requestedModel.provider,
-						handler: () => options.answerPrimary(requestedModel),
-					});
-					return aiStream.streamSimple(mock, context, streamOptions);
-				},
-			});
-			const advisorRequests: string[] = [];
-			const answered = Promise.withResolvers<void>();
-			const settings = Settings.isolated({
-				"advisor.syncBacklog": "1",
-				"compaction.enabled": false,
-				"retry.maxRetries": 0,
-				"retry.modelFallback": true,
-				"retry.fallbackChains": options.chains,
-			});
-			settings.setModelRole("default", `${options.primary.provider}/${options.primary.id}`);
-			settings.setModelRole("advisor", options.advisor);
-			session = new AgentSession({
-				agent,
-				sessionManager: SessionManager.inMemory(),
-				settings,
-				modelRegistry,
-				advisorTools: fixedAdvisorTools(),
-				advisorConfigs: [{ name: "reviewer", model: options.advisor }],
-				advisorStreamFn: (requestedModel, context, streamOptions) => {
-					advisorRequests.push(`${requestedModel.provider}/${requestedModel.id}`);
-					answered.resolve();
-					const mock = createMockModel({
-						id: requestedModel.id,
-						provider: requestedModel.provider,
-						handler: () => ({ content: ["Advice"], stopReason: "stop" }),
-					});
-					return aiStream.streamSimple(mock, context, streamOptions);
-				},
-			});
-			expect(session.setAdvisorEnabled(true)).toBe(true);
-			return { mainRequests, advisorRequests, answered: answered.promise };
-		}
-
-		it("walks an OpenAI advisor to another family after the primary's refusal", async () => {
-			const codex = getBundledModel("openai-codex", "gpt-5.6-sol");
-			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!codex || !sonnet) throw new Error("Expected bundled test models to exist");
-			const run = startAdvisedSession({
-				primary: codex,
-				answerPrimary: model =>
-					model.provider === codex.provider
-						? CYBER_POLICY_FAILURE
-						: { content: ["Primary answered from Claude"], stopReason: "stop" },
-				chains: {
-					[`${codex.provider}/${codex.id}`]: [`${sonnet.provider}/${sonnet.id}`],
-					[advisorSelector]: ["anthropic/claude-haiku-4-5"],
-				},
-				advisor: advisorSelector,
-			});
-
-			await session?.prompt("Review this change");
-			await run.answered;
-			await session?.waitForIdle();
-
-			expect(run.mainRequests).toEqual([`${codex.provider}/${codex.id}`, `${sonnet.provider}/${sonnet.id}`]);
-			expect(run.advisorRequests).toHaveLength(1);
-			expect(run.advisorRequests[0]).toStartWith("anthropic/");
-		});
-
-		it("sends nothing from an OpenAI advisor while the hold runs and no other family is reachable, a person's next prompt included", async () => {
-			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!sonnet) throw new Error("Expected bundled test models to exist");
-			// A refusal elsewhere in the session tree (a subagent's, say) during the primary's first turn.
-			let turns = 0;
-			const run = startAdvisedSession({
-				primary: sonnet,
-				answerPrimary: () => {
-					if (++turns === 1) session?.cyberPolicyClosure.record();
-					return { content: ["Primary complete"], stopReason: "stop" };
-				},
-				chains: { [advisorSelector]: [] },
-				advisor: advisorSelector,
-			});
-
-			await session?.prompt("Review this change");
-			await session?.waitForIdle();
-
-			expect(run.mainRequests).toEqual([`${sonnet.provider}/${sonnet.id}`]);
-			expect(run.advisorRequests).toEqual([]);
-
-			// A person's next prompt does not end the hold: the advisor still sends nothing.
-			await session?.prompt("Carry on", { origin: "outside" });
-			await session?.waitForIdle();
-			expect(run.advisorRequests).toEqual([]);
-		});
-
-		it("still reviews on a Claude advisor after the primary's refusal, as before", async () => {
-			const codex = getBundledModel("openai-codex", "gpt-5.6-sol");
-			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!codex || !sonnet) throw new Error("Expected bundled test models to exist");
-			const run = startAdvisedSession({
-				primary: codex,
-				answerPrimary: model =>
-					model.provider === codex.provider
-						? CYBER_POLICY_FAILURE
-						: { content: ["Primary answered from Claude"], stopReason: "stop" },
-				chains: { [`${codex.provider}/${codex.id}`]: [`${sonnet.provider}/${sonnet.id}`] },
-				advisor: "anthropic/claude-haiku-4-5",
-			});
-
-			await session?.prompt("Review this change");
-			await run.answered;
-			await session?.waitForIdle();
-
-			expect(run.advisorRequests).toEqual(["anthropic/claude-haiku-4-5"]);
-		});
-
-		// With `advisor.enabled` on, the session builds its advisors in its constructor. Their runs are this tree's
-		// model calls, so each advisor must carry the session's closure as its scope from the start: copied after
-		// the primary agent's scope was set, never before it.
+	describe("an advisor after a cyber_policy refusal", () => {
+		// With `advisor.enabled` on, the session builds its advisors in its constructor. Their runs are this session's
+		// model calls, so each advisor must carry the session's model-call scope from the start: copied after the
+		// primary agent's scope was set, never before it.
 		it("an advisor built when the session starts runs in the session's model-call scope", () => {
 			const codex = getBundledModel("openai-codex", "gpt-5.6-sol");
 			if (!codex) throw new Error("Expected bundled test models to exist");
@@ -1614,7 +1508,6 @@ describe("AgentSession retry delay cap", () => {
 			if (!advisor) throw new Error("Expected an advisor built at construction");
 			expect(advisor.modelCallScope).toBeDefined();
 			expect(advisor.modelCallScope).toBe(session.agent.modelCallScope);
-			expect(advisor.modelCallScope).toBe(session.cyberPolicyClosure);
 		});
 	});
 
@@ -1916,9 +1809,22 @@ describe("AgentSession retry delay cap", () => {
 			],
 			settings: TRANSIENT,
 		});
+		// Whether the session was disposing when each model reply began: the turn under test must run on a
+		// disposing session, not be dropped.
+		const disposingAtReply: boolean[] = [];
+		session.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "assistant") {
+				disposingAtReply.push(session.isDisposed);
+			}
+		});
+		// The prompt is admitted first, as a prompt made after disposal began is dropped; its turn still runs on the
+		// disposing session.
+		const prompting = session.prompt("Trigger empty aborted turn while disposing");
 		session.beginDispose();
-		await turn(session, "Trigger empty aborted turn while disposing");
+		await prompting;
+		await session.waitForIdle();
 
+		expect(disposingAtReply).toEqual([true]);
 		expect(events("auto_retry_start")).toHaveLength(0);
 		expect(requested).toHaveLength(1);
 		expect(lastAssistant(session).stopReason).toBe("aborted");

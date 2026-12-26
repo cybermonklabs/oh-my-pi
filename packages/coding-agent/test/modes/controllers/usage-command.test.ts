@@ -6,11 +6,14 @@ import { CommandController, renderUsageReports } from "@oh-my-pi/pi-coding-agent
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { UnavailableUsageAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-dashboard";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import { type JSXNode, type KeyEvent, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { printRows } from "../../../src/ui/print-rows";
 import { Overlays } from "../../../src/ui/shell/overlays";
 import { initTheme } from "../../../src/ui/theme/service";
@@ -335,11 +338,18 @@ describe("interactive /usage account visibility", () => {
 	const now = 1_790_424_000_000;
 	const email = "shared@example.test";
 	const sessionId = "usage-visibility-test";
+	let tempDir: TempDir;
+	let sessionManager: SessionManager;
 	let authStorage: AuthStorage;
 	let overlays: Overlays;
 	let terminalRows: PropertyDescriptor | undefined;
 
 	beforeEach(async () => {
+		tempDir = TempDir.createSync("@omp-usage-command-");
+		// The dashboard's activity heatmap runs only on file-backed sessions, so this storage is explicit rather than the process default.
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
 		terminalRows = Object.getOwnPropertyDescriptor(process.stdout, "rows");
 		Object.defineProperty(process.stdout, "rows", { configurable: true, value: 40 });
 		vi.spyOn(Date, "now").mockReturnValue(now);
@@ -364,12 +374,14 @@ describe("interactive /usage account visibility", () => {
 		}
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		overlays?.closeAll();
 		authStorage?.close();
 		if (terminalRows) Object.defineProperty(process.stdout, "rows", terminalRows);
 		else Reflect.deleteProperty(process.stdout, "rows");
 		vi.restoreAllMocks();
+		await sessionManager?.close();
+		tempDir?.removeSync();
 	});
 
 	function rowsShell() {
@@ -397,7 +409,9 @@ describe("interactive /usage account visibility", () => {
 				fetchUsageReports,
 				getUsageReportingModelSelectors: () => [],
 				getSessionStats: () => ({}),
+				hydratePersistedSubagents: async () => {},
 			},
+			sessionManager,
 			shell,
 			showWarning: (message: string) => warnings.push(message),
 			showError: () => {},

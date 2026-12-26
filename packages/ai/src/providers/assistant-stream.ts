@@ -3,6 +3,7 @@
  * the empty message they accumulate into, the timing stamps, and the terminal
  * `done` / `error` events that close the stream.
  */
+import { markHeldModelCall } from "../error/flags";
 import { ProviderResponseError, type ProviderResponseErrorKind } from "../error/provider";
 import type { FinalizeResult } from "../error/finalize";
 import type { Api, AssistantMessage, StopReason } from "../types";
@@ -54,6 +55,7 @@ export function applyFinalizeResult(
 	if (result.retryAfterMs === undefined) delete output.errorRetryAfterMs;
 	else output.errorRetryAfterMs = result.retryAfterMs;
 	if (result.modelScoped) output.errorModelScoped = true;
+	if (result.held) markHeldModelCall(output);
 }
 
 /**

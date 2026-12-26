@@ -12,7 +12,8 @@ import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import type { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
 const ID = "01a1f000-0000-7000-8000-0000000000e1";
@@ -49,7 +50,7 @@ function sqliteDb(): SqliteDb {
 		sessionDir: path.dirname(file),
 		dsn,
 		async open(wrap) {
-			const client = new SQL(dsn);
+			const client = openTestSqlClient(dsn);
 			clients.push(client);
 			return SqlSessionStorage.create({ client: wrap ? wrap(client) : client });
 		},
@@ -73,7 +74,7 @@ async function rewrite(store: SqlSessionStorage, file: string, content: string):
  * SQLite calls behind each other, so this writer cannot be one of them.
  */
 async function rewritePartsElsewhere(dsn: string, file: string, content: string): Promise<void> {
-	const client = new SQL(dsn);
+	const client = openTestSqlClient(dsn);
 	try {
 		await client.unsafe("PRAGMA busy_timeout = 5000");
 		await client.transaction(async transaction => {
@@ -112,11 +113,12 @@ async function seeded(db: SqliteDb, content: string) {
 function raceAfterFirstChunk(reader: SqlSessionStorage, race: () => Promise<void>): () => boolean {
 	const readChunks = reader.readChunks.bind(reader);
 	let raced = false;
-	spyOn(reader, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+	spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 		(async function* () {
-			for await (const chunk of readChunks(chunkPath, fromByte)) {
+			for await (const chunk of Reflect.apply(readChunks, reader, [chunkPath, ...rest])) {
 				yield chunk;
-				if (raced) continue;
+				// After the first chunk of bytes: a stored read's start record holds none.
+				if (raced || !(chunk instanceof Uint8Array)) continue;
 				raced = true;
 				await race();
 			}
@@ -223,13 +225,13 @@ describe("streamed loads of a SQL session that another store rewrites", () => {
 		// The check reads the whole transcript: the first read that ends; the rewrite lands before the next.
 		let wholeReads = 0;
 		let raced = false;
-		spyOn(reader, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+		spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 			(async function* () {
 				if (wholeReads > 0 && !raced) {
 					raced = true;
 					await rewrite(holder, db.file, padBody("i"));
 				}
-				yield* readChunks(chunkPath, fromByte);
+				yield* Reflect.apply(readChunks, reader, [chunkPath, ...rest]);
 				wholeReads++;
 			})(),
 		);

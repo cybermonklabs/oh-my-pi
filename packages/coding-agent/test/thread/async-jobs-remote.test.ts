@@ -312,3 +312,20 @@ describe("this file's worker fixture", () => {
 		});
 	}, 30_000);
 });
+
+it("keeps a silent result from a worker available without pushing it to its owner", async () => {
+	const manager = workers.newManager();
+	const probe = await workers.start();
+	const notices: string[] = [];
+	manager.registerDeliverySink("Worker", (_id, text) => {
+		notices.push(text);
+	});
+	const silent = await registerJob(probe, manager, { id: "silent" });
+	const normal = await registerJob(probe, manager, { id: "normal" });
+	await probe("finishResult", silent, { text: "silent result", silent: true });
+	await probe("finishResult", normal, { text: "normal result" });
+	await manager.waitForAll();
+	await manager.drainDeliveries();
+	expect(manager.getJob(silent)).toMatchObject({ status: "completed", resultText: "silent result" });
+	expect(notices).toEqual(["normal result"]);
+}, 30_000);

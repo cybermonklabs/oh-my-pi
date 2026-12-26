@@ -88,7 +88,7 @@ fn pcre_match_sets_match_and_captures() {
 	);
 	assert_eq!(
 		zsh(
-			r#"zmodload zsh/pcre; pcre_compile 'o(x)?'; pcre_match -v m -a arr foo; echo $? $m ${#arr} ${+MATCH} ${+match}"#
+			r"zmodload zsh/pcre; pcre_compile 'o(x)?'; pcre_match -v m -a arr foo; echo $? $m ${#arr} ${+MATCH} ${+match}"
 		),
 		ok("0 o 0 0 0\n")
 	);

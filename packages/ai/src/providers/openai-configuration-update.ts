@@ -225,6 +225,18 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 		}
 		state.currentEffort = effort;
 	}
+	spliceOpenAIEffortTransitions(state, input);
+	return state.baseEffort;
+}
+
+/**
+ * Splice the `configuration_update` items of the transitions `state` holds into `input` (mutated in place), and
+ * plan none: a request that keeps no append-only prefix replays the kept items this way.
+ */
+export function spliceOpenAIEffortTransitions<TItem, TEffort extends string>(
+	state: OpenAIEffortControlState<TEffort>,
+	input: Array<TItem | ConfigurationUpdateItem>,
+): void {
 	// Splice in ascending order so each insertion offsets only the ones after it.
 	state.transitions.sort((a, b) => a.index - b.index);
 	let offset = 0;
@@ -235,5 +247,4 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 		});
 		offset++;
 	}
-	return state.baseEffort;
 }

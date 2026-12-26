@@ -42,6 +42,13 @@ name: sami rust tests
 on:
   workflow_call:
     inputs:
+      # The calling job's call path, which each job of this file states as its first step
+      # (.github/sami-checks/job-identity.py); a dispatch leaves it empty.
+      sc_call:
+        description: "Leave it empty: the calling job's call path, which a caller sets"
+        required: false
+        default: ""
+        type: string
       # Which job this call runs: linux (rust_test) or macos (rust_test_macos).
       job:
         description: "linux (rust_test) or macos (rust_test_macos)"
@@ -153,6 +160,15 @@ jobs:
       contents: read
       actions: read
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        working-directory: ${{ github.workspace }}
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}sami-rust-test.yml:rust_test"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - name: Check out the gate's scripts and actions
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -377,14 +393,20 @@ jobs:
       # pinned here (ftp.gnu.org and its mirror network gave the same bytes,
       # signed by its maintainer's key 7C0135FB088AAF6C66C650B9BB5869F064EA74AB),
       # into ~/bash-ref, and the tests get it as PI_TEST_REAL_BASH; the
-      # runner's own bash, which runs every step, stays as it is.
+      # runner's own bash, which runs every step, stays as it is. The tarball
+      # comes from the fork's own copy first (fetch-verified.sh), then from
+      # gnu.org, then from two mirrors of the GNU network: ftpmirror.gnu.org
+      # and ftp.gnu.org both timed out in run 50081658008, and this job failed
+      # before its first test.
       - name: Build bash 5.2.21
         shell: bash
         run: |
           bash .github/sami/fetch-verified.sh "bash 5.2.21" "$RUNNER_TEMP/bash-5.2.21.tar.gz" \
             c8e31bdc59b69aaffc5b36509905ba3e5cbb12747091d27b4b977f078560d5b8 \
             https://ftpmirror.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
-            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz
+            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirrors.ocf.berkeley.edu/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirror.csclub.uwaterloo.ca/gnu/bash/bash-5.2.21.tar.gz
           mkdir -p "$RUNNER_TEMP/bash-build"
           tar -xzf "$RUNNER_TEMP/bash-5.2.21.tar.gz" -C "$RUNNER_TEMP/bash-build"
           cd "$RUNNER_TEMP/bash-build/bash-5.2.21" || exit 1
@@ -543,10 +565,9 @@ jobs:
       # omp server (`bun packages/coding-agent/src/cli.ts --mode rpc`), so the
       # test step runs them alone with --ignored (rust-test-ignored.txt), with
       # the dependencies and the native addon in place. package.json's
-      # packageManager names only a floor (bun@>=1.4.4), with which
-      # .github/actions/bun-install runs bun.sh's installer for whatever bun
-      # is latest. Test code runs in this job, so it gets one exact bun
-      # instead: the release zip whose sha256 is pinned here (the release's
+      # packageManager pins bun@1.4.5 exactly, which .github/actions/bun-install
+      # installs by its release tag. Test code runs in this job, so it also
+      # checks that bun's bytes: the release zip whose sha256 is pinned here (the release's
       # own digest and its SHASUMS256.txt give the same), and the addon step
       # checks the version it runs. The packages, which run in this job
       # before the test step, come from the registry, not from a GitHub
@@ -726,6 +747,15 @@ jobs:
       contents: read
       actions: read
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        working-directory: ${{ github.workspace }}
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}sami-rust-test.yml:rust_test_macos"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - name: Check out the gate's scripts and actions
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -763,7 +793,9 @@ jobs:
           bash .github/sami/fetch-verified.sh "bash 5.2.21" "$RUNNER_TEMP/bash-5.2.21.tar.gz" \
             c8e31bdc59b69aaffc5b36509905ba3e5cbb12747091d27b4b977f078560d5b8 \
             https://ftpmirror.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
-            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz
+            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirrors.ocf.berkeley.edu/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirror.csclub.uwaterloo.ca/gnu/bash/bash-5.2.21.tar.gz
           mkdir -p "$RUNNER_TEMP/bash-build"
           tar -xzf "$RUNNER_TEMP/bash-5.2.21.tar.gz" -C "$RUNNER_TEMP/bash-build"
           cd "$RUNNER_TEMP/bash-build/bash-5.2.21" || exit 1

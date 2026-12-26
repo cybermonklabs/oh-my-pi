@@ -17,8 +17,11 @@ const METHOD: &str = "discogs";
 static RELEASE_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/release/(\d+)").unwrap());
 static MASTER_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/master/(\d+)").unwrap());
 
-fn open(url: &Url, _: &Context) -> Option<Action> {
-	if !url.host_str()?.contains("discogs.com") {
+fn open(url: &Url, context: &Context) -> Option<Action> {
+	// discogs.com and its subdomains only: the API answers for that site, not a
+	// look-alike host.
+	let host = url.host_str()?;
+	if host != "discogs.com" && !host.ends_with(".discogs.com") {
 		return None;
 	}
 	let path = url.path();
@@ -32,9 +35,16 @@ fn open(url: &Url, _: &Context) -> Option<Action> {
 		.map(|id| id.as_str().to_owned());
 	let is_release = release.is_some();
 	let id = release.or(master)?;
+	// Discogs answers 401 to every API request without credentials since
+	// 2026-12-01. A personal access token (discogs.com/settings/developers)
+	// authenticates; without one the API cannot be read, so the URL goes to the
+	// generic fetch.
+	let token = context.credential("discogs")?;
 	let kind = if is_release { "release" } else { "master" };
 	fetch(
-		Fetch::get(format!("https://api.discogs.com/{kind}s/{id}")).accept_json(),
+		Fetch::get(format!("https://api.discogs.com/{kind}s/{id}"))
+			.accept_json()
+			.header("Authorization", format!("Discogs token={token}")),
 		move |reply, _| {
 			let record = reply.json_value()?;
 			let md = if is_release {
@@ -258,7 +268,18 @@ fn build_master(master: &Value) -> String {
 mod tests {
 	use serde_json::json;
 
-	use super::super::{Fetched, testing::run};
+	use super::super::{
+		Fetched,
+		testing::{Setup, run, run_with},
+	};
+
+	/// A Discogs personal access token, as `DISCOGS_TOKEN` hands it to the
+	/// reader.
+	fn with_token(setup: &mut Setup) {
+		setup
+			.credentials
+			.push(("discogs".into(), "discogs-token".into()));
+	}
 
 	#[test]
 	fn a_release_renders_tracks_and_credits() {
@@ -281,12 +302,24 @@ mod tests {
 			"notes": "Recorded in Paris."
 		});
 		let mut requests = Vec::new();
-		let done = run("https://www.discogs.com/release/249504-Daft-Punk-Discovery", |request| {
-			requests.push(request.url.clone());
-			Fetched::json(&release)
-		})
+		let done = run_with(
+			"https://www.discogs.com/release/249504-Daft-Punk-Discovery",
+			with_token,
+			|request| {
+				let authorization = request
+					.headers
+					.iter()
+					.find(|(name, _)| name == "Authorization")
+					.map(|(_, value)| value.clone());
+				requests.push((request.url.clone(), authorization));
+				Fetched::json(&release)
+			},
+		)
 		.unwrap();
-		assert_eq!(requests, ["https://api.discogs.com/releases/249504"]);
+		assert_eq!(requests, [(
+			"https://api.discogs.com/releases/249504".to_owned(),
+			Some("Discogs token=discogs-token".to_owned())
+		)]);
 		assert_eq!((done.method, done.title.as_deref()), ("discogs", Some("Discovery")));
 		let md = &done.markdown;
 		assert!(md.starts_with("# Daft Punk - Discovery\n\n**Year**: 2001\n**Country**: France\n**Format**: 2× LP Album, Reissue\n**Label**: Parlophone (0190296617164)\n**Genre**: Electronic\n**Style**: House\n**Master Release**: [96559](https://www.discogs.com/master/96559)\n\n## Tracklist\n\nA1. One More Time (5:20) - Daft Punk\n- Aerodynamic\n"));
@@ -302,16 +335,74 @@ mod tests {
 			"artists": [{ "name": "Rick Astley", "join": "&" }, { "name": "Stock Aitken Waterman" }],
 			"year": 1987, "main_release": 12345, "num_for_sale": 7, "lowest_price": 3.5
 		});
-		let done = run("https://www.discogs.com/master/96559", |_| Fetched::json(&master)).unwrap();
+		let done =
+			run_with("https://www.discogs.com/master/96559", with_token, |_| Fetched::json(&master))
+				.unwrap();
 		let md = &done.markdown;
 		assert!(md.starts_with("# Rick Astley & Stock Aitken Waterman - Never Gonna Give You Up\n\n*Master Release*\n\n**Year**: 1987\n**Main Release**: [12345](https://www.discogs.com/release/12345)\n**For Sale**: 7 copies\n**Lowest Price**: $3.50\n"));
 		assert_eq!(done.notes, ["Fetched via Discogs API (master)"]);
 	}
 
 	#[test]
+	fn a_release_link_that_names_only_the_id_renders() {
+		let release = json!({ "title": "Discovery", "artists": [{ "name": "Daft Punk" }] });
+		let mut urls = Vec::new();
+		let done = run_with("https://www.discogs.com/release/249504", with_token, |request| {
+			urls.push(request.url.clone());
+			Fetched::json(&release)
+		})
+		.unwrap();
+		assert_eq!(urls, ["https://api.discogs.com/releases/249504"]);
+		assert_eq!(done.method, "discogs");
+		assert!(done.markdown.starts_with("# Daft Punk - Discovery\n"));
+	}
+
+	#[test]
+	fn a_transport_failure_falls_through() {
+		let mut urls = Vec::new();
+		let done = run_with("https://www.discogs.com/release/249504", with_token, |request| {
+			urls.push(request.url.clone());
+			Fetched::status(0)
+		});
+		assert_eq!(done, None);
+		assert_eq!(urls, ["https://api.discogs.com/releases/249504"]);
+	}
+
+	#[test]
 	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://www.discogs.com/search/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.test/release/1", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://www.discogs.com/release/249504", |_| Fetched::status(500)), None);
+		assert_eq!(
+			run_with("https://www.discogs.com/search/", with_token, |_| panic!("no fetch expected")),
+			None
+		);
+		assert_eq!(
+			run_with("https://example.test/release/1", with_token, |_| panic!("no fetch expected")),
+			None
+		);
+		assert_eq!(
+			run_with("https://www.discogs.com/release/249504", with_token, |_| Fetched::status(500)),
+			None
+		);
+		assert_eq!(
+			run_with("https://www.discogs.com/master/96559", with_token, |_| Fetched::status(401)),
+			None
+		);
+	}
+
+	#[test]
+	fn without_a_token_the_generic_fetch_takes_the_link() {
+		assert_eq!(
+			run("https://www.discogs.com/release/249504", |_| panic!("no fetch expected")),
+			None
+		);
+	}
+
+	#[test]
+	fn a_look_alike_host_is_left_alone() {
+		for url in [
+			"https://discogs.com.example.test/release/249504",
+			"https://notdiscogs.com/release/249504",
+		] {
+			assert_eq!(run_with(url, with_token, |_| panic!("no fetch expected")), None);
+		}
 	}
 }

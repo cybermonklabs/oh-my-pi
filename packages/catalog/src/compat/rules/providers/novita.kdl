@@ -3,6 +3,8 @@
 provider "novita" {
 	default-model "moonshotai/kimi-k2.7-code"
 	env "NOVITA_API_KEY"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.novita.ai"
 	dynamic-models-authoritative #true
 	discovery label="Novita" allow-unauthenticated=#true
 

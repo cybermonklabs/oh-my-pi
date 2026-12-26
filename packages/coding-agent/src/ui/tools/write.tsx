@@ -56,6 +56,7 @@ export interface WriteDetails {
 		readonly to?: string;
 		/** Session title of a recipient in another omp instance, shown in place of its pid `to`. */
 		readonly toLabel?: string;
+		readonly jobId?: string;
 		readonly receipts?: readonly Receipt[];
 	};
 	readonly proc?: unknown;
@@ -172,6 +173,7 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 	const failed = receipts.length - delivered;
 	const meta: TspSpan[] = [];
 	if (recipient === "all") meta.push({ s: "muted", t: "broadcast" });
+	if (details?.jobId) meta.push({ s: "muted", t: "queued" });
 	const tone = (outcome: string): TspTone => RECEIPT_TONE[outcome] ?? "success";
 	if (receipts.length === 1) meta.push({ s: tone(receipts[0]!.outcome), t: receipts[0]!.outcome });
 	else if (receipts.length > 1) {

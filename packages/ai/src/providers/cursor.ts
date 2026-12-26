@@ -1139,8 +1139,9 @@ function streamCursorWithWireMode(
 				runTransport = await stream.trackLocalWork(
 					dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
 						assertModelCallAllowed(model);
+						const sentAt = Date.now();
 						const request = client.request(requestHeaders);
-						notifyRequestDispatched(options?.beforeDispatch);
+						notifyRequestDispatched(options?.beforeDispatch, sentAt);
 						return wrapHttp2RunTransport(request);
 					}),
 				);

@@ -5,14 +5,17 @@
  *
  * State lives in `scheduled_prompts` custom entries, each a full snapshot; the
  * newest one in the session file wins, whatever branch it sits on, so a
- * scheduled prompt follows the session rather than one branch of it.
+ * scheduled prompt follows the session rather than one branch of it. The
+ * scheduler reads it through {@link scheduledPromptsReducer}, so a resume that
+ * reads the session from its newest compaction on still finds a snapshot
+ * written before that compaction's cut.
  */
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveUsedFraction, type UsageLimit } from "@oh-my-pi/pi-ai";
 import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { singleLine, truncateToWidth } from "../utils/text-width";
 import { formatSlowModeResetClock } from "./anthropic-slow-mode";
-import type { SessionEntry } from "./session-entries";
+import type { SessionReducer } from "./session-reducers";
 
 export const SCHEDULED_PROMPTS_CUSTOM_TYPE = "scheduled_prompts";
 
@@ -52,8 +55,8 @@ export interface SchedulerClock {
 }
 
 export interface PromptSchedulerHost {
-	/** Every entry of the session file, oldest first. */
-	entries(): readonly SessionEntry[];
+	/** The newest snapshot in the session file ({@link scheduledPromptsReducer}'s answer). */
+	stored(): ScheduledPromptsEntryData;
 	persist(data: ScheduledPromptsEntryData): void;
 	deliver(prompt: ScheduledPrompt): Promise<ScheduledPromptDelivery>;
 	clock?: SchedulerClock;
@@ -79,19 +82,54 @@ function isScheduledPrompt(value: unknown): value is ScheduledPrompt {
 	);
 }
 
-/** The newest scheduled-prompt snapshot among `entries`; malformed prompts are dropped. */
-export function readScheduledPrompts(entries: readonly SessionEntry[]): ScheduledPromptsEntryData {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type !== "custom" || entry.customType !== SCHEDULED_PROMPTS_CUSTOM_TYPE) continue;
-		const data = entry.data as { nextId?: unknown; prompts?: unknown } | undefined;
-		const prompts = Array.isArray(data?.prompts) ? data.prompts.filter(isScheduledPrompt) : [];
-		const highest = prompts.reduce((max, prompt) => Math.max(max, prompt.id), 0);
-		const nextId = Number.isSafeInteger(data?.nextId) ? Math.max(data?.nextId as number, highest + 1) : highest + 1;
-		return { nextId, prompts };
-	}
-	return { nextId: 1, prompts: [] };
+/** The snapshot a {@link SCHEDULED_PROMPTS_CUSTOM_TYPE} entry's `data` holds; malformed prompts are dropped. */
+export function scheduledPromptsOf(data: unknown): ScheduledPromptsEntryData {
+	const stored = data as { nextId?: unknown; prompts?: unknown } | undefined;
+	const prompts = Array.isArray(stored?.prompts) ? stored.prompts.filter(isScheduledPrompt) : [];
+	const highest = prompts.reduce((max, prompt) => Math.max(max, prompt.id), 0);
+	const nextId = Number.isSafeInteger(stored?.nextId) ? Math.max(stored?.nextId as number, highest + 1) : highest + 1;
+	return { nextId, prompts };
 }
+
+const NO_SCHEDULED_PROMPTS: ScheduledPromptsEntryData = { nextId: 1, prompts: [] };
+
+/** State of {@link scheduledPromptsReducer}: the newest snapshot in file order, or null before the first. */
+interface ScheduledPromptsState {
+	newest: ScheduledPromptsEntryData | null;
+}
+
+function isScheduledPromptsSnapshot(value: unknown): value is ScheduledPromptsEntryData {
+	if (!value || typeof value !== "object") return false;
+	const snapshot = value as Record<string, unknown>;
+	return (
+		Number.isSafeInteger(snapshot.nextId) &&
+		Array.isArray(snapshot.prompts) &&
+		snapshot.prompts.every(isScheduledPrompt)
+	);
+}
+
+/**
+ * The session's scheduled prompts: the newest snapshot in the file, on any branch. File scope, so a branch move
+ * changes nothing, and a record keeps the newest snapshot written before its cut.
+ */
+export const scheduledPromptsReducer: SessionReducer<ScheduledPromptsState, ScheduledPromptsEntryData> = {
+	id: "core.scheduled-prompts",
+	version: 1,
+	scope: "file",
+	retains: "the newest scheduled-prompt snapshot in the session file, whatever branch it lies on",
+	init: () => ({ newest: null }),
+	step(state, entry) {
+		if (entry.type === "custom" && entry.customType === SCHEDULED_PROMPTS_CUSTOM_TYPE) {
+			state.newest = scheduledPromptsOf(entry.data);
+		}
+	},
+	read: state => state.newest ?? NO_SCHEDULED_PROMPTS,
+	validate: (state): state is ScheduledPromptsState => {
+		if (!state || typeof state !== "object") return false;
+		const newest = (state as Record<string, unknown>).newest;
+		return newest === null || isScheduledPromptsSnapshot(newest);
+	},
+};
 
 /**
  * Sends scheduled prompts when due. Inert until {@link start}: only a host that
@@ -124,7 +162,7 @@ export class PromptScheduler {
 
 	/** Re-read the session's snapshot (after a resume, `/new` or a fork). */
 	reload(): void {
-		const data = readScheduledPrompts(this.#host.entries());
+		const data = this.#host.stored();
 		this.#generation++;
 		this.#retryAt = 0;
 		this.#prompts = [...data.prompts].sort(bySoonest);

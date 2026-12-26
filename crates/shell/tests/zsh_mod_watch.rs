@@ -1,23 +1,26 @@
-//! zsh/watch on a login database (utmpx) of the test's own, through the
-//! obash binary run as `zsh -f -c SCRIPT`, compared with the real zsh 5.9
-//! ([`zsh_oracle`]) run the same way.
+//! zsh/watch on a login database (utmpx), through the obash binary run as
+//! `zsh -f -c SCRIPT`, compared with the real zsh 5.9 ([`zsh_oracle`]) run
+//! the same way.
 //!
-//! Both shells read the database with glibc's `getutxent`, whose file is
-//! `_PATH_UTMPX` (`/var/run/utmp`) and no other. So each runs in a user and
+//! Both shells read the database with the C library's `getutxent`, whose
+//! file is `_PATH_UTMPX` and no other. On Linux each runs in a user and
 //! mount namespace of its own (`unshare`), where a tmpfs on `/var/run` holds
-//! the test's file: the sessions are the same on every machine, a runner
-//! without any (a container) too. Where the namespace cannot be made, or
-//! there is no real zsh, nothing is compared, and the test says so.
+//! the test's own file (glibc's utmpx): the sessions are the same on every
+//! machine, a runner without any (a container) too. macOS has no namespaces
+//! and its `/var/run/utmpx` is root's: both shells read the machine's own
+//! database, which is compared when it holds a session (a CI runner's
+//! console login). Where none of this can be had, or there is no real zsh,
+//! nothing is compared, and the test says so.
 
 #![cfg(unix)]
 
 mod obash_support;
 mod zsh_oracle;
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 use std::{path::Path, process::Command};
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 use crate::obash_support::{command, output};
 
 /// The sessions of the fixture: user, terminal line, host (empty: local),
@@ -101,7 +104,7 @@ fn in_namespace(shell: &Path, db: &Path) -> Command {
 }
 
 /// Run `script` as `zsh -f -c script` with `cmd`: stdout, stderr, status.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn run(mut cmd: Command, script: &str) -> (String, String, i32) {
 	let out = output(cmd.args(["-f", "-c", script]));
 	(
@@ -190,12 +193,146 @@ fn zsh_mod_watch_log_matches_zsh() {
 	);
 }
 
-/// The fixture is glibc's utmpx layout on Linux; elsewhere nothing is
-/// compared, and the test says so.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+/// The shell at `shell` started as zsh, as the Linux test starts it, with
+/// the machine's own login database.
+#[cfg(target_os = "macos")]
+fn on_this_machine(shell: &Path) -> Command {
+	let mut cmd = command(shell);
+	cmd.args(["--emulate", "zsh"]).env("TZ", "UTC");
+	cmd
+}
+
+/// The machine's login database: the users of its sessions as `who -q`
+/// lists them, the sessions obash's own `log` lists (`zsh/watch` over
+/// `getutxent`), and the database file's modification time. Two readings
+/// that differ saw a login or a logout. `who -q` lists every
+/// `USER_PROCESS` entry, as obash reads them, where plain `who` drops one
+/// whose `/dev/<line>` it cannot stat (`shell_cmds` `who.c`: `quick` against
+/// `ttystat`). A `who -q` that cannot start, does not end with success or
+/// does not count its users (`# users = N`), an obash `log` that does not
+/// end with success and nothing on stderr, or a file whose metadata cannot
+/// be read, read nothing: an error, never an empty database.
+#[cfg(target_os = "macos")]
+fn database() -> Result<(Vec<String>, String, std::time::SystemTime), String> {
+	let out = command("/usr/bin/who")
+		.arg("-q")
+		.output()
+		.map_err(|err| format!("`who -q` could not start here ({err})"))?;
+	let text = String::from_utf8_lossy(&out.stdout);
+	if !out.status.success() {
+		return Err(format!(
+			"`who -q` ended {}: {}",
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
+	let users: Vec<String> = text
+		.lines()
+		.filter(|l| !l.starts_with('#'))
+		.flat_map(str::split_whitespace)
+		.map(str::to_owned)
+		.collect();
+	if !text
+		.lines()
+		.any(|l| l == format!("# users = {}", users.len()))
+	{
+		return Err(format!(
+			"`who -q` does not count the {} user(s) it lists: {text:?}",
+			users.len()
+		));
+	}
+	let (logged, stderr, code) = run(
+		on_this_machine(Path::new(obash_support::obash_path())),
+		"zmodload zsh/watch; watch=(all); log",
+	);
+	if code != 0 || !stderr.is_empty() {
+		return Err(format!("obash's `log` ended {code}: {stderr:?}"));
+	}
+	let changed = std::fs::metadata("/var/run/utmpx")
+		.and_then(|m| m.modified())
+		.map_err(|err| format!("/var/run/utmpx could not be read ({err})"))?;
+	Ok((users, logged, changed))
+}
+
+/// macOS: the machine's own sessions, which the scripts of the Linux test
+/// compare where a session's user is in obash's output (an empty database
+/// would compare equal too). obash and the real zsh read the database one
+/// after the other, between two readings of it: where a login or logout
+/// came between those, both shells may be right and differ, so the script
+/// runs again, at most three times. Whether the database is empty is
+/// decided the same way, only by two readings that agree, so a login
+/// between `who -q` and obash's own reading is retried, not taken for a
+/// disagreement. A reading that fails, or a database that never held still,
+/// is a broken fixture and fails the test; only a machine whose database
+/// holds no session in two agreeing readings compares nothing, and says so.
+#[cfg(target_os = "macos")]
 #[test]
 fn zsh_mod_watch_log_matches_zsh() {
-	zsh_oracle::uncompared(
-		"the login-database fixture is glibc's utmpx on Linux, so no `log` was compared here",
-	);
+	if !zsh_oracle::exists() {
+		return;
+	}
+	let scripts = |user: &str| {
+		[
+			(
+				"zmodload zsh/watch; log; echo $?; watch=(all); log; echo $?".to_owned(),
+				format!("{user} has logged on "),
+			),
+			(
+				"zmodload zsh/watch; watch=(all); WATCHFMT='%n|%a|%l|%m|%M|%T|%t|%W|%D|%w|%D{%Y \
+				 %H:%M:%S}|%(m.remote.local)|%F{red}%f'; log"
+					.to_owned(),
+				format!("{user}|logged on|"),
+			),
+			(
+				format!(
+					"zmodload zsh/watch; watch=(notme); log; watch=({user}); log; watch=(nosuchuser); \
+					 log; print end"
+				),
+				"end".to_owned(),
+			),
+		]
+	};
+	'script: for i in 0..3 {
+		for _ in 0..3 {
+			let before = database().unwrap_or_else(|why| panic!("{why}"));
+			let Some(user) = before.0.first().cloned() else {
+				let after = database()
+					.unwrap_or_else(|why| panic!("the second reading of the login database: {why}"));
+				if after != before {
+					continue;
+				}
+				// Only where obash sees no session either is the database empty.
+				assert!(
+					before.1.trim().is_empty(),
+					"`who -q` lists no session where obash's own `log` lists, twice: {:?}",
+					before.1
+				);
+				zsh_oracle::uncompared(
+					"the machine's login database holds no session, so no `log` of a login database \
+					 was compared",
+				);
+				return;
+			};
+			let (script, sees) = &scripts(&user)[i];
+			let ours = run(on_this_machine(Path::new(obash_support::obash_path())), script);
+			let want = run(on_this_machine(&zsh_oracle::path()), script);
+			let after = database()
+				.unwrap_or_else(|why| panic!("the second reading of the login database: {why}"));
+			if after != before {
+				continue;
+			}
+			assert!(ours.0.contains(sees.as_str()), "{script}: no {sees:?} in {ours:?}");
+			assert_eq!(ours, want, "{script}");
+			continue 'script;
+		}
+		panic!("the machine's login database changed during each of three runs of script {i}");
+	}
+}
+
+/// The fixture is glibc's utmpx layout on Linux, and macOS reads its own
+/// database; elsewhere nothing is compared, and the test says so.
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+#[test]
+fn zsh_mod_watch_log_matches_zsh() {
+	zsh_oracle::uncompared("no login database to compare `log` on here");
 }

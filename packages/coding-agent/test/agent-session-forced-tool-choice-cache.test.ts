@@ -73,7 +73,7 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 				sentAt.push(now);
 				now += MINUTE_MS;
 				const usage = { cacheWriteTokens: 100 };
-				// The model calls `read` instead of resolving the preview, which forces `write` on the next turn.
+				// The model calls `read` instead of resolving the preview, which forces `bash` on the next turn.
 				if (turn === 1) return toolCallAnswer(turn, "read", { path: "README.md" }, usage);
 				// The forced turn: the preview is resolved meanwhile, so the turn after it is back on the default choice.
 				if (turn === 2) session?.toolChoiceQueue.clearPendingInvokers();

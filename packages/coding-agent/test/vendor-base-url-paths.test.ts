@@ -9,7 +9,8 @@
  * `init.tls.ca`. A request a variable redirects carries the CA, as chat's
  * requests do (`ca`); the same request to the vendor's own address (`ca-unset`),
  * and a request of another provider on a shared path (the `X` rows), carry no
- * CA of this change. No row opens a socket.
+ * CA of this change. Only the O2 rows open a socket, a Responses WebSocket to a
+ * local fixture.
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
@@ -28,6 +29,7 @@ import type {
 	Context,
 	FetchImpl,
 	Model,
+	ProviderSessionState,
 	Tool,
 	ToolResultMessage,
 	Usage,
@@ -57,6 +59,7 @@ import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/
 import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { endpoint as responsesEndpoint, send, textEvents } from "../../ai/test/fixtures/openai-responses-server";
 import { withEnv } from "../../ai/test/helpers";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -1171,6 +1174,55 @@ const PATHS: readonly PathCase[] = [
 // Rows outside the state table
 // ---------------------------------------------------------------------------
 
+/**
+ * One Responses turn over a WebSocket (`preferWebsockets: true`) to a local
+ * Responses server. `set`: the built-in model at OpenAI's address, with
+ * `OPENAI_BASE_URL` at the server. `unset`: the variable deleted and the model
+ * a provider file builds at the server's address, the path that opens the
+ * socket today. Either way the server gets one upgrade on `/v1/responses` that
+ * carries the key, and the turn goes over that socket.
+ */
+async function responsesWebSocket(state: "set" | "unset"): Promise<void> {
+	const wire = responsesEndpoint((socket, _body, index) => send(socket, textEvents("WS", `resp_ws_${index}`)));
+	const providerSessionState = new Map<string, ProviderSessionState>();
+	try {
+		const serverUrl = `http://127.0.0.1:${wire.server.port}/v1`;
+		const model =
+			state === "set" ? catalogModel("openai", OPENAI_CHAT_ID) : catalogModel("openai", OPENAI_CHAT_ID, serverUrl);
+		const variables: Variables = state === "set" ? { OPENAI_BASE_URL: serverUrl } : {};
+		let result: AssistantMessage | undefined;
+		await withEnv(exactly(variables), async () => {
+			result = await stream(model, chatContext(), {
+				apiKey: OPENAI_KEY,
+				sessionId: `vendor-base-url-websocket-${state}`,
+				providerSessionState,
+				preferWebsockets: true,
+			}).result();
+		});
+		expect({
+			modelBaseUrl: model.baseUrl,
+			upgrades: wire.upgrades.map(upgrade => ({
+				path: upgrade.path,
+				authorization: upgrade.headers.get("authorization"),
+			})),
+			frames: wire.requests.length,
+			httpRequests: wire.httpRequests.length,
+			stopReason: result?.stopReason,
+			errorMessage: result?.errorMessage,
+		}).toEqual({
+			modelBaseUrl: state === "set" ? OPENAI_VENDOR_URL : serverUrl,
+			upgrades: [{ path: "/v1/responses", authorization: `Bearer ${OPENAI_KEY}` }],
+			frames: 1,
+			httpRequests: 0,
+			stopReason: "stop",
+			errorMessage: undefined,
+		});
+	} finally {
+		for (const entry of providerSessionState.values()) entry.close();
+		await wire.server.stop(true);
+	}
+}
+
 // `ModelSpec` types `baseUrl` as a string; a custom provider entry that names no address leaves it unset.
 const NO_ADDRESS = undefined as unknown as string;
 
@@ -1467,6 +1519,8 @@ const ROWS: Array<[string, () => Promise<void>]> = [
 			() => checkState(pathCase, state),
 		]),
 	),
+	["O2 responses websocket: set", () => responsesWebSocket("set")],
+	["O2 responses websocket: unset", () => responsesWebSocket("unset")],
 	["O16 generic fallback: set", () => genericFallback("set")],
 	["O16 generic fallback: unset", () => genericFallback("unset")],
 	["C1 cache: discovery with the variable set writes the built-in address", discoveryWritesBuiltInAddress],

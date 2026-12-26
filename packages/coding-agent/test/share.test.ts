@@ -13,6 +13,7 @@ import {
 	shareSession,
 } from "../src/export/share";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
+import { SYSTEM_PROMPT_CUSTOM_TYPE, systemPromptDigest } from "../src/session/append-only-system-prompt";
 import { isColdEntry } from "../src/session/cold-entries";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "../src/session/exit-diagnostics";
 import {
@@ -69,6 +70,7 @@ function manager(data: SessionData): SessionManager {
 		getHeader: () => data.header,
 		getEntries: () => data.entries,
 		getLeafId: () => data.leafId,
+		resolveReadOnlyImages: async <T extends object>(values: T[]): Promise<T[]> => values,
 	} as SessionManager;
 }
 
@@ -215,9 +217,131 @@ describe("sealToFit", () => {
 		]);
 		expect(nestingOf(source.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
 	}, 20_000);
+
+	// A tool result's `details` can be an object that writes itself through `toJSON` (a class instance a tool
+	// returned); the depth check reads no `toJSON`, so the seal must still write what one returns past
+	// `JSON.stringify`'s 40,000 levels.
+	test("seals a tool result whose details write a value nested 50,000 levels through toJSON", async () => {
+		const key = await makeKey();
+		const entry = {
+			type: "message",
+			id: "r1",
+			parentId: null,
+			timestamp: "2026-06-12T00:00:00.000Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "inspect",
+				content: [{ type: "text", text: "ok" }],
+				details: { toJSON: () => nestedChain({ leaf: "bottom" }) },
+				isError: false,
+				timestamp: 1,
+			},
+		} as unknown as SessionEntry;
+
+		const { sealed, truncated } = await sealToFit(key, sessionData([entry], "r1"), SERVER_MAX_SEALED_BYTES);
+
+		expect(truncated).toBe(false);
+		const opened = (await open(key, sealed)).entries[0] as Extract<SessionEntry, { type: "message" }>;
+		expect(nestingOf((opened.message as ToolResultMessage).details)).toEqual({
+			levels: DEEP_LEVELS,
+			bottom: { leaf: "bottom" },
+		});
+	}, 30_000);
 });
 
 describe("buildShareSnapshot", () => {
+	test.each(["plain", "obfuscated"])(
+		"omits persisted Responses reasoning provenance from the %s snapshot and sealed upload",
+		async mode => {
+			using dir = TempDir.createSync("@omp-share-reasoning-epoch-");
+			const file = path.join(dir.path(), "session.jsonl");
+			const timestamp = "2026-06-12T00:00:00.000Z";
+			const epoch = "sk-test-local-reasoning-epoch-DO-NOT-SHARE";
+			const boundaryEpoch = "sk-test-local-reasoning-boundary-DO-NOT-SHARE";
+			const header: SessionHeader = {
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "reasoning-epoch",
+				timestamp,
+				cwd: dir.path(),
+			};
+			const entry: SessionEntry = {
+				type: "message",
+				id: "e1",
+				parentId: null,
+				timestamp,
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "visible answer" }],
+					api: "openai-responses",
+					provider: "openai",
+					model: "gpt-test",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					responsesReasoningEpoch: epoch,
+					timestamp: 1,
+				},
+			};
+			const blocks = ["saved system prompt"];
+			const promptData = { modelKey: "openai/gpt-test", blocks, digest: systemPromptDigest(blocks) };
+			const promptEntry: SessionEntry = {
+				type: "custom",
+				customType: SYSTEM_PROMPT_CUSTOM_TYPE,
+				id: "e2",
+				parentId: entry.id,
+				timestamp,
+				data: { ...promptData, reasoningBoundary: { through: 1, epoch: boundaryEpoch } },
+			};
+			await Bun.write(file, `${[header, entry, promptEntry].map(record => JSON.stringify(record)).join("\n")}\n`);
+			const sm = await SessionManager.open(file);
+			const { server, uploads, base } = shareServer();
+			try {
+				const persisted = await Bun.file(file).text();
+				expect(persisted).toContain(epoch);
+				expect(persisted).toContain(boundaryEpoch);
+				expect(sm.getEntries()).toMatchObject([entry, promptEntry]);
+				const obfuscator =
+					mode === "obfuscated"
+						? new SecretObfuscator([{ type: "plain", content: "unrelated-secret" }])
+						: undefined;
+				const snapshot = buildShareSnapshot(sm, { obfuscator });
+				expect(sm.getEntries()).toMatchObject([entry, promptEntry]);
+				const result = await shareSession(sm, { serverUrl: base, obfuscator });
+				expect(uploads).toHaveLength(1);
+				const uploaded = await decodeUpload(result.url, uploads[0]!);
+				expect(result.truncated).toBe(false);
+				for (const shared of [snapshot, uploaded]) {
+					const serialized = JSON.stringify(shared);
+					expect(serialized).not.toContain(epoch);
+					expect(serialized).not.toContain("responsesReasoningEpoch");
+					expect(serialized).not.toContain(boundaryEpoch);
+					expect(serialized).not.toContain("reasoningBoundary");
+					expect(shared.entries).toMatchObject([
+						{ id: entry.id, message: { role: "assistant", content: [{ type: "text", text: "visible answer" }] } },
+						{
+							id: promptEntry.id,
+							customType: SYSTEM_PROMPT_CUSTOM_TYPE,
+							...(mode === "plain" ? { data: promptData } : {}),
+						},
+					]);
+				}
+				expect(sm.getEntries()).toMatchObject([entry, promptEntry]);
+				expect(await Bun.file(file).text()).toBe(persisted);
+			} finally {
+				server.stop(true);
+				await sm.close();
+			}
+		},
+	);
+
 	test("redacts text, header paths, bookmark labels and file mentions without editing the source", () => {
 		const secret = "shareleak-ABCDE";
 		const entries = [
@@ -673,6 +797,7 @@ describe("shareSession", () => {
 			getHeader: () => sessionData([], "x").header,
 			getEntries: () => entries,
 			getLeafId: () => "r1",
+			resolveReadOnlyImages: async <T extends object>(values: T[]): Promise<T[]> => values,
 		} as unknown as SessionManager;
 		let uploaded: Uint8Array<ArrayBuffer> | undefined;
 		const server = Bun.serve({

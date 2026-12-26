@@ -3148,6 +3148,76 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(finalError).toContain("reserve policy is fail-closed");
 	}, 60_000);
 
+	it("O1: step 4 of the next IRC-wake run does not reuse a ready flag from an IRC-wake run that ended before the request it checked", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-failed-wake-ready-flag-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const health = { armed: false };
+		let firstWake: { failedAdmission: boolean; requests: number; steers: number } | undefined;
+		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async (session, _nextRequest, sent) => {
+				const manager = session.sessionManager;
+				const admit = manager.waitForAppendAdmission.bind(manager);
+				let failNext = true;
+				vi.spyOn(manager, "waitForAppendAdmission").mockImplementation(signal => {
+					if (!failNext) return admit(signal);
+					failNext = false;
+					return Promise.reject(new Error("append admission failed"));
+				});
+				// The wake's run checks the steer's batch before it takes it, and the request that check was for
+				// never goes out: the storage's append admission fails first.
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "a steer the failing wake takes" }],
+					timestamp: Date.now(),
+				});
+				await session.deliverIrcMessage({
+					id: "irc-ends-before-request",
+					from: "Peer",
+					to: session.getAgentId() ?? MAIN_AGENT_ID,
+					body: "ping",
+					ts: Date.now(),
+				});
+				await session.waitForIdle();
+				firstWake = {
+					failedAdmission: !failNext,
+					requests: sent.length,
+					steers: session.agent.peekSteeringQueue().length,
+				};
+				// The next wake's route choice finds the model healthy and its step 4 in reserve: that step must check
+				// afresh, not reuse the check of the run that ended.
+				health.armed = true;
+				await session.deliverIrcMessage({
+					id: "irc-after-ended-wake",
+					from: "Peer",
+					to: session.getAgentId() ?? MAIN_AGENT_ID,
+					body: "ping again",
+					ts: Date.now(),
+				});
+				await session.waitForIdle();
+				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
+			},
+			{
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => healthReserveAfterNextRouteChoice(authStorage, health),
+			},
+		);
+
+		expect(firstWake).toEqual({ failedAdmission: true, requests: 0, steers: 0 });
+		expect(requests).toHaveLength(0);
+		expect(routeStop).toBeUndefined();
+		expect(finalError).toContain("reserve policy is fail-closed");
+	}, 60_000);
+
 	it("O1: step 4 of the next IRC-wake run does not reuse a ready flag from a steer cleared while the dequeue hooks awaited, in a stream-guard run", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-cleared-steer-stream-guard-next-wake-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -6611,8 +6681,8 @@ async function withMaintenanceSession(
 }
 
 // A client's background handoff generates its document while the session is idle, and a card that
-// asks for a turn arrives meanwhile. The card's run must start from the conversation the handoff commits, as a prompt
-// does: a run that starts before the commit copies the old history, keeps sending it after the commit until it ends,
+// asks for a turn arrives meanwhile. The card's run must start from the conversation the handoff commits:
+// a run that starts before the commit copies the old history, keeps sending it after the commit until it ends,
 // and the next process, which rebuilds the compacted conversation, writes all of it to the provider's cache again.
 it("O14: a card that arrives while a handoff generates runs on the compacted context, and a resume continues it", async () => {
 	const old = "ARCHIVED HISTORY";
@@ -10224,10 +10294,8 @@ function gatewayModelsWithOpus48Yml(): string {
 	return `${gatewayModelsYml()}      - {id: ${MODEL_WITHOUT_PER_MESSAGE_EFFORT}, name: Claude Opus 4.8, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25}}\n`;
 }
 
-// A context handler's requested-model write cannot move sami's serving route within a run (7aa98165/ff99dfd9).
-// The call already being built keeps its model and settings together; a later call of the run keeps its route,
-// and the next run adopts the requested model and effort together.
-it("N3: a model and thinking change made in a context handler keeps the run's route and applies to the next run", async () => {
+// The call already being built keeps its model and settings together; the next turn runs on the selected model.
+it("N3: a context handler's model and thinking change applies at the next turn without changing the current request", async () => {
 	using dir = TempDir.createSync("@pi-prefix-causes-context-switch-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsWithOpus48Yml());
 	const { requests, restore } = mockGatewayFetch(turn =>
@@ -10296,9 +10364,9 @@ it("N3: a model and thinking change made in a context handler keeps the run's ro
 	// The request the handler ran for stays on the initial model with the initial thinking settings.
 	expect(second?.model).toBe(MODEL_WITHOUT_PER_MESSAGE_EFFORT);
 	expectEachContinuesWithSettings([first!, second!]);
-	// The continuation stays on the run's route; only the following run installs the new model.
-	expect(third?.model).toBe(MODEL_WITHOUT_PER_MESSAGE_EFFORT);
-	expect(third).toHaveProperty("output_config.effort", "high");
+	// The next turn starts a new run on the requested model.
+	expect(third?.model).toBe("claude-opus-5-5");
+	expect(third).toHaveProperty("output_config.effort", "low");
 	expect(fourth?.model).toBe("claude-opus-5-5");
 	expect(fourth).toHaveProperty("output_config.effort", "low");
 }, 60_000);

@@ -178,6 +178,76 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		expect(await fs.readFile(filePath, "utf8")).toBe(original);
 	});
 
+	// A new session holds no read of the file, so only the display caps say which
+	// lines can have been shown cut.
+	async function editAfterRestart(
+		name: string,
+		line: string,
+		caps: { grep: number; read: number },
+	): Promise<{ original: string; replyText: string; filePath: string }> {
+		const filePath = path.join(tmpDir, name);
+		const original = `${line}\n`;
+		await fs.writeFile(filePath, original);
+		const open = (): ToolSession =>
+			fileToolSession(tmpDir, {
+				settings: Settings.isolated({
+					"tools.outputMaxColumns": caps.read,
+					"read.summarize.enabled": false,
+					"grep.maxColumns": caps.grep,
+				}),
+			});
+		const before = open();
+		await new GrepTool(before).execute("grep-before-restart", { pattern: "note:", path: filePath });
+		const tag = getEditStore(before).headHash(filePath);
+		expect(tag).not.toBeNull();
+		const result = await new EditTool(open(), "hashline").execute("edit-after-restart", {
+			input: `[${filePath}#${tag}]\nPUT 1.=1:\n+NOTE: edited\n`,
+		});
+		return { original, replyText: textOutput(result), filePath };
+	}
+
+	it("after a restart, rejects an anchor on a line wider than a grep.maxColumns below 512", async () => {
+		const line = `note: ${"abcdefghij".repeat(30)} END-OF-LINE-TAIL`;
+		expect(Buffer.byteLength(line)).toBeGreaterThan(100);
+		expect(Buffer.byteLength(line)).toBeLessThan(512);
+		const { original, replyText, filePath } = await editAfterRestart("grep-narrow.txt", line, {
+			grep: 100,
+			read: 768,
+		});
+		expect(replyText).toContain("grep-narrow.txt:1:raw");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
+	it("after a restart, keeps 512 as the ceiling when no cap in force is lower", async () => {
+		const line = `note: ${"abcdefghij".repeat(60)} END-OF-LINE-TAIL`;
+		expect(Buffer.byteLength(line)).toBeGreaterThan(512);
+		const { original, replyText, filePath } = await editAfterRestart("grep-ceiling.txt", line, {
+			grep: 0,
+			read: 100_000,
+		});
+		expect(replyText).toContain("grep-ceiling.txt:1:raw");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
+	it("after a restart, follows a read cap below 512 when grep sets none", async () => {
+		const line = `note: ${"abcdefghij".repeat(30)} END-OF-LINE-TAIL`;
+		expect(Buffer.byteLength(line)).toBeGreaterThan(100);
+		expect(Buffer.byteLength(line)).toBeLessThan(512);
+		const { original, replyText, filePath } = await editAfterRestart("grep-read-cap.txt", line, {
+			grep: 0,
+			read: 100,
+		});
+		expect(replyText).toContain("grep-read-cap.txt:1:raw");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
+	it("after a restart with no column cap at all, still rejects an anchor on a line wider than 512", async () => {
+		const line = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
+		const { original, replyText, filePath } = await editAfterRestart("grep-nocap.txt", line, { grep: 0, read: 0 });
+		expect(replyText).toContain("grep-nocap.txt:1:raw");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
 	it("keeps a genuine blank line editable without exposing the EOF sentinel", async () => {
 		const filePath = path.join(tmpDir, "eof-blank.txt");
 		await fs.writeFile(filePath, "first\n\nlast\n");

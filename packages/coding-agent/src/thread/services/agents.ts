@@ -9,8 +9,8 @@
  *   a worker opens are tracked and dropped when it dies.
  * - exports a session bridge: the worker's publishers report sessions homed
  *   there (main keeps one `RemoteAgentSession` per open session, strongly,
- *   and retains the worker while any is open), and the worker's peer handles
- *   read and command sessions homed elsewhere through it.
+ *   and retains the worker while an open session or a pending command needs it), and
+ *   the worker's peer handles read and command sessions homed elsewhere through it.
  * - keeps worker-homed adoptions as plain data naming the worker and its
  *   token-keyed revive-table entry; shared functions revive and drop entries.
  * - on worker death: adoptions carrying that worker's revivers are dropped
@@ -35,13 +35,21 @@ import {
 	WarmReviveInputsMissingError,
 } from "../../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type RegisterInput, type RegistryListener } from "../../registry/agent-registry";
+import {
+	ensurePersistedRoster,
+	noteRemoteWriterChange,
+	rosterLookupMark,
+	rosterLookupWait,
+	rosterRestorePending,
+	settledRosterRevision,
+} from "../../registry/persisted-agents";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { FileSessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { isRpcProxy, registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import {
 	holdRemoteSession,
@@ -80,6 +88,21 @@ export interface AgentsThreadGlobals {
 	readonly bridge: MainSessionBridge;
 }
 
+/** Retain a worker for a lifecycle call until its reply or the lifecycle's deadline. */
+async function holdingWorker<T>(peer: WorkerPeer, call: () => Promise<T>, wait?: AbortSignal): Promise<T> {
+	const release = peer.retain?.();
+	if (release && wait) {
+		if (wait.aborted) release();
+		else wait.addEventListener("abort", release, { once: true });
+	}
+	try {
+		return await call();
+	} finally {
+		if (release) wait?.removeEventListener("abort", release);
+		release?.();
+	}
+}
+
 function registerSessionErrors(): void {
 	registerRpcError("PromptDroppedError", message => Object.assign(new PromptDroppedError(), { message }));
 	registerRpcError("SessionBusyError", message => Object.assign(new SessionBusyError("continue"), { message }));
@@ -111,12 +134,16 @@ function isParkedReviveEntry(value: unknown): value is ParkedReviveEntry {
 }
 
 /** Shared reviver for worker-homed adoptions; a dead worker leaves only a cold-revivable transcript. */
-async function reviveOnWorker(expected: AgentRef, adoption: WorkerAdoption): Promise<AgentSessionHandle> {
+async function reviveOnWorker(
+	expected: AgentRef,
+	adoption: WorkerAdoption,
+	wait?: AbortSignal,
+): Promise<AgentSessionHandle> {
 	const bridge = bridges.get(adoption.threadId);
 	if (!bridge) {
 		throw new WarmReviveInputsMissingError(`Subagent worker ${adoption.threadId} exited with ${adoption.agentId}`);
 	}
-	return bridge.revive(expected, adoption);
+	return bridge.revive(expected, adoption, wait);
 }
 
 function dropOnWorker(adoption: WorkerAdoption): void {
@@ -134,7 +161,7 @@ export class MainSessionBridge {
 	readonly #subscriptions = new Set<() => void>();
 	/** Lifecycles whose worker-homed warm revives must be forgotten at exit. */
 	readonly #lifecycles = new Set<AgentLifecycleManager>();
-	#reviveParked: ((expected: AgentRef, entry: ParkedReviveEntry) => Promise<AgentSessionHandle>) | undefined;
+	#reviveParked: AgentReviveState<ParkedReviveEntry>["reviver"] | undefined;
 	#dropParked: ((entry: ParkedReviveEntry) => unknown) | undefined;
 	/** Launch reservations this worker took and has not released, by id. */
 	readonly #launches = new Map<string, { registry: AgentRegistry; token: string }>();
@@ -170,6 +197,7 @@ export class MainSessionBridge {
 			messages: opened.messages,
 			modelRegistry: opened.modelRegistry,
 			asyncJobManager: opened.asyncJobManager,
+			retainHome: this.#peer.retain?.bind(this.#peer),
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
@@ -210,10 +238,16 @@ export class MainSessionBridge {
 		return stop;
 	}
 
-	/** Replace the worker's table functions with shared main-side functions and plain-data identity. */
+	/** Route the adoption's revive and release work to its home worker for as long as main awaits it. */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
-		const sent = opts.revive;
-		if (!sent) return opts;
+		const peer = this.#peer;
+		const onRelease = opts.onRelease;
+		const held =
+			onRelease && isRpcProxy(onRelease)
+				? { ...opts, onRelease: (wait?: AbortSignal) => holdingWorker(peer, () => onRelease(wait), wait) }
+				: opts;
+		const sent = held.revive;
+		if (!sent) return held;
 		if (typeof sent === "function" || !sent.dropped || !isParkedReviveEntry(sent.state)) {
 			throw new Error(`Subagent worker ${this.#peer.threadId} adopted ${id} without an entry of its revive table`);
 		}
@@ -225,19 +259,14 @@ export class MainSessionBridge {
 			dropped: dropOnWorker,
 			state: { threadId: this.#peer.threadId, agentId: id, token: sent.state.token },
 		};
-		return { ...opts, revive };
+		return { ...held, revive };
 	}
 
 	/** Keep the worker alive while its table revives the named adoption. */
-	async revive(expected: AgentRef, adoption: WorkerAdoption): Promise<AgentSessionHandle> {
+	async revive(expected: AgentRef, adoption: WorkerAdoption, wait?: AbortSignal): Promise<AgentSessionHandle> {
 		const revive = this.#reviveParked;
 		if (!revive) throw new WarmReviveInputsMissingError(`Subagent worker ${this.#peer.threadId} parked no agent`);
-		const release = this.#peer.retain?.();
-		try {
-			return await revive(expected, adoption);
-		} finally {
-			release?.();
-		}
+		return holdingWorker(this.#peer, () => revive(expected, adoption, wait), wait);
 	}
 
 	/** Tell the worker to drop only this adoption's entry. */
@@ -296,6 +325,11 @@ export class MainSessionBridge {
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
 		}
+		// Every journal the worker held is free once the thread has stopped, also
+		// one it took and never reported: the main thread's roster is old then.
+		const rosterOld = () => noteRemoteWriterChange(registry);
+		if (ended) void ended.then(rosterOld, rosterOld);
+		else rosterOld();
 		const why = `worker ${this.#peer.threadId} exited: ${reason}`;
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove open channels
 		for (const key of [...this.#open.keys()]) this.closed(key, why);
@@ -386,6 +420,17 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		awaitsBlockedVia: (registry, agent, target, sentAt) => registry.awaits.blockedVia(agent, target, sentAt),
 		awaitsWaitersOn: (registry, target) => registry.awaits.waitersOn(target),
 		awaitsSubscribe: (registry, listener) => bridge.forward(listener, forward => registry.awaits.onChange(forward)),
+		// A worker's transcripts are files: main reads its roster calls through
+		// the storage it records for every ref a worker registers.
+		rosterEnsure: (registry, sessionFileHint, reuse) =>
+			ensurePersistedRoster(registry, sessionFileHint, workerTranscriptStorage, reuse),
+		rosterLookupMark: registry => rosterLookupMark(registry),
+		rosterLookupWait: (registry, scope, mark, waitMs) =>
+			rosterLookupWait(registry, { ...scope, storage: workerTranscriptStorage }, mark, waitMs),
+		rosterSettledRevision: (registry, rootSessionFile, verify) =>
+			settledRosterRevision(registry, rootSessionFile, verify ? workerTranscriptStorage : undefined),
+		rosterRestorePending: (registry, rootSessionFile, id) => rosterRestorePending(registry, rootSessionFile, id),
+		rosterWriterChanged: (registry, before, after) => noteRemoteWriterChange(registry, before, after),
 	};
 }
 
@@ -408,9 +453,12 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
-		send: (bus, msg) => bus.send(msg),
+		send: (bus, msg, signal) => bus.send(msg, signal ? AbortSignal.any([signal, bridge.exited.signal]) : undefined),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
+		trackQueuedSend: (bus, from, targets, settled, broadcast, lookupRoot) =>
+			bus.trackQueuedSend(from, targets, settled, broadcast, lookupRoot),
+		onQueuedSendSettled: (bus, to, listener) => bridge.track(bus.onQueuedSendSettled(to, listener)),
 		lastMessageAt: (bus, from, to) => bus.lastMessageAt(from, to),
 		// A wait parked by a dead worker must not swallow the next message for its agent.
 		wait: (bus, agentId, filter, timeoutMs, signal, options) =>

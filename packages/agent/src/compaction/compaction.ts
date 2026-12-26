@@ -746,6 +746,8 @@ export interface SummaryOptions {
 	initiatorOverride?: MessageAttribution;
 	metadata?: Record<string, unknown>;
 	convertToLlm?: ConvertToLlm;
+	/** Native serialization needs image bytes in detached copies, never in retained session messages. */
+	materializeRequestImages?: <T extends object>(values: T[]) => Promise<T[]>;
 	/**
 	 * The provider context a live turn sends for `summarized` + `retained`, cut to
 	 * `summarized`, as read by the summarizer `model`. Native compaction sends it:
@@ -851,6 +853,13 @@ export interface SummaryOptions {
 	 * the caller owns retries for the whole compaction attempt.
 	 */
 	oneshotRetry?: OneshotRetryOptions | false;
+	/**
+	 * Whether the provider may send a summarization request again after a rate
+	 * limit (HTTP 429) refused it; see `StreamOptions.retryRateLimits`. A caller
+	 * that answers a refusal by compacting on another model sets `false`, so the
+	 * refusal reaches its candidate walk after one request.
+	 */
+	retryRateLimits?: boolean;
 }
 
 /**
@@ -893,11 +902,15 @@ function remoteCompactionUsageMessage(
  * Resolve the oneshot retry policy for a summarization call. Enabled by default
  * so a lone transient blip cannot abort compaction; `false` opts out for callers
  * that already retry the whole attempt (see `SummaryOptions.oneshotRetry`).
+ * `retryRateLimits` reaches it too, so a caller that can compact on another
+ * model does not wait out a rate limit here either.
  */
 function summaryOneshotRetry(options: SummaryOptions | undefined): OneshotRetryOptions | undefined {
 	const configured = options?.oneshotRetry;
 	if (configured === false) return undefined;
-	return configured ?? {};
+	return options?.retryRateLimits === undefined
+		? (configured ?? {})
+		: { ...configured, retryRateLimits: options.retryRateLimits };
 }
 
 function localCodexCompaction(options: SummaryOptions | undefined) {
@@ -1128,6 +1141,7 @@ function completeSummaryPrompt(
 			promptCacheKey: options?.promptCacheKey,
 			providerSessionState: options?.providerSessionState,
 			codexCompaction: localCodexCompaction(options),
+			retryRateLimits: options?.retryRateLimits,
 			beforeDispatch: options?.beforeDispatch,
 		},
 		{
@@ -1447,13 +1461,16 @@ async function generateShortSummary(
 					promptCacheKey: options?.promptCacheKey,
 					providerSessionState: options?.providerSessionState,
 					codexCompaction: localCodexCompaction(options),
+					// This optional request never reaches the caller's candidate walk.
 					beforeDispatch: options?.beforeDispatch,
 				},
 				{
 					telemetry: options?.telemetry,
 					oneshotKind: "compaction_short_summary",
 					completeImpl: options?.completeImpl,
-					retry: summaryOneshotRetry(options),
+					// Unlike the summary above, a failure here is swallowed and never
+					// reaches the candidate walk, so this request keeps provider retries.
+					retry: options?.oneshotRetry === false ? undefined : (options?.oneshotRetry ?? {}),
 				},
 			);
 			switch (response.stopReason) {
@@ -1977,6 +1994,7 @@ export async function compact(
 		initiatorOverride: options?.initiatorOverride,
 		metadata: options?.metadata,
 		convertToLlm: messages => filterAppendOnlyMessages(convert(messages), model),
+		materializeRequestImages: options?.materializeRequestImages,
 		buildProviderContext: options?.buildProviderContext,
 		isUserAuthored: options?.isUserAuthored,
 		telemetry: options?.telemetry,
@@ -2006,6 +2024,7 @@ export async function compact(
 		// The caller's opt-out must reach every summarization oneshot, otherwise
 		// an outer retry loop multiplies with the inner one (see SummaryOptions).
 		oneshotRetry: options?.oneshotRetry,
+		retryRateLimits: options?.retryRateLimits,
 	};
 	let extraContextLoaded = false;
 	const ensureExtraContext = async (): Promise<void> => {
@@ -2139,6 +2158,8 @@ export async function compact(
 			if (
 				signal?.aborted ||
 				!canCompactBeforeTail ||
+				// OpenAI's `cyber_policy` refusal ends the request it answers, whatever else its text reads as.
+				AIError.isCyberPolicyRefusal(err) ||
 				!AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)
 			) {
 				throw err;
@@ -2170,8 +2191,21 @@ export async function compact(
 		// then serialize each one exactly as the request does.
 		const isUserAuthored = summaryOptions.isUserAuthored ?? ((message: AgentMessage) => message.role === "user");
 		const remoteSystemPrompt = summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT];
+		const materializeRequestImages = summaryOptions.materializeRequestImages;
 		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
+			const sourceMessages = includeTail ? remoteMessages : remotePrefixMessages;
+			const firstOriginalIndex =
+				remotePrefixMessages.length - messagesToSummarize.length - turnPrefixMessages.length;
+			const authoredIndices: number[] = [];
+			for (let index = firstOriginalIndex; index < sourceMessages.length; index++) {
+				if (isUserAuthored(sourceMessages[index])) authoredIndices.push(index);
+			}
 			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
+			let outboundMessages = sourceMessages;
+			if (!live && materializeRequestImages) {
+				outboundMessages = await materializeRequestImages(sourceMessages);
+				signal?.throwIfAborted();
+			}
 			const isCodex = isCodexResponsesModel(model);
 			// The live history carries the replacement history in its summary.
 			const historyBase = live ? undefined : previousReplacementHistory;
@@ -2193,19 +2227,16 @@ export async function compact(
 						)
 					: undefined;
 			const messages =
-				live?.messages ??
-				convertToLlm([
-					...(historySummary ? [historySummary] : []),
-					...(includeTail ? remoteMessages : remotePrefixMessages),
-				]);
+				live?.messages ?? convertToLlm([...(historySummary ? [historySummary] : []), ...outboundMessages]);
 			const systemPrompt = live?.systemPrompt ?? remoteSystemPrompt;
 			const requestTools = live ? live.tools : summaryOptions.tools;
 			const hasHistory = messages.length > 0 || (historyBase?.length ?? 0) > 0;
-			const userMessages = convertToLlm(
-				[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
-					isUserAuthored,
-				),
-			);
+			let authored = authoredIndices.map(index => outboundMessages[index]);
+			if (live && materializeRequestImages && authored.length > 0) {
+				authored = await materializeRequestImages(authored);
+				signal?.throwIfAborted();
+			}
+			const userMessages = convertToLlm(authored);
 			const retainedUserItems: unknown[] = [...(previousReplacementHistory ?? [])];
 			if (isCodex) {
 				// Load the serializer only when building a Codex compaction request, not session policy setup.
@@ -2347,6 +2378,10 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
+			// OpenAI's `cyber_policy` refusal ends the request it answers: the same history goes over no other
+			// protocol, to no configured summary endpoint and to no local summary. The caller's own walk reads
+			// the refusal as this failure's cause.
+			if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err, true);
 			// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
 			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
 				error: err,
@@ -2436,6 +2471,8 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
+			// As for V2: a refusal ends the request, before any other send.
+			if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err);
 			// V1 `/responses/compact` is a single fetch with no retry of its own.
 			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
 				error: err,
@@ -2560,6 +2597,7 @@ export async function compact(
 					sessionId: summaryOptions.sessionId,
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
+					retryRateLimits: summaryOptions.retryRateLimits,
 					completeImpl: summaryOptions.completeImpl,
 					beforeDispatch: summaryOptions.beforeDispatch,
 					telemetry: summaryOptions.telemetry,

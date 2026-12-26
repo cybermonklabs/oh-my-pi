@@ -1,4 +1,4 @@
-import { readSessionTextFrom, type SessionStorage } from "../session/session-storage";
+import { readSessionTextFrom, SessionReadConflictError, type SessionStorage } from "../session/session-storage";
 
 /** Feed one record at a time so the parser cannot run ahead of the visitor. */
 export async function* metadataPrefixChunks(
@@ -16,21 +16,6 @@ export async function* metadataPrefixChunks(
 }
 
 /**
- * A {@link metadataWindowChunks} read met a transcript whose size changed
- * since its first window, so the records it read and the rest would mix two
- * bodies. Reading it again from its start sees one.
- */
-export class MetadataWindowConflictError extends Error {
-	readonly sessionFile: string;
-
-	constructor(sessionFile: string) {
-		super(`Session file ${JSON.stringify(sessionFile)} changed while its roster metadata was read; read it again.`);
-		this.name = "MetadataWindowConflictError";
-		this.sessionFile = sessionFile;
-	}
-}
-
-/**
  * The transcript's lines from its start, one record at a time as
  * {@link metadataPrefixChunks} feeds them. Each read starts where the last one
  * ended, so each byte is read once: a read that ends inside a line keeps the
@@ -39,8 +24,7 @@ export class MetadataWindowConflictError extends Error {
  * inside a character leaves it to the next read. No read holds more than its
  * window besides the start of the line it continues, where `readText` holds
  * the whole transcript. A size that changes between two reads is a rewrite:
- * the read fails with {@link MetadataWindowConflictError}, and the caller
- * reads again.
+ * the read fails, and the caller reads again.
  */
 export async function* metadataWindowChunks(
 	storage: SessionStorage,
@@ -55,7 +39,7 @@ export async function* metadataWindowChunks(
 	let pending = "";
 	for (;;) {
 		const { text, size } = await readSessionTextFrom(storage, sessionFile, offset, window);
-		if (firstSize !== undefined && size !== firstSize) throw new MetadataWindowConflictError(sessionFile);
+		if (firstSize !== undefined && size !== firstSize) throw new SessionReadConflictError(sessionFile);
 		firstSize = size;
 		// A read short of the end may stop inside a character, which decodes as U+FFFD: read it again next.
 		const read = offset + window < size && text.endsWith("\uFFFD") ? text.slice(0, -1) : text;

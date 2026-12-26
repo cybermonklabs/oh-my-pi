@@ -415,10 +415,16 @@ const fn id_of(stamp: &Stamp) -> FileId {
 static STABLE: RwLock<Vec<(u64, bool)>> = RwLock::new(Vec::new());
 
 pub(crate) fn stable_stamps(h: &Handle, stamp: &Stamp) -> bool {
+	stable_stamps_fd(h.as_raw_fd(), stamp)
+}
+
+/// [`stable_stamps`] for any open descriptor on the filesystem: a regular
+/// file's as well as a directory's.
+pub(crate) fn stable_stamps_fd(fd: RawFd, stamp: &Stamp) -> bool {
 	if let Some(&(_, ok)) = STABLE.read().iter().find(|(dev, _)| *dev == stamp.dev) {
 		return ok;
 	}
-	let ok = sys::fine_timestamps(h.as_raw_fd());
+	let ok = sys::fine_timestamps(fd);
 	let mut memo = STABLE.write();
 	if !memo.iter().any(|(dev, _)| *dev == stamp.dev) {
 		memo.push((stamp.dev, ok));

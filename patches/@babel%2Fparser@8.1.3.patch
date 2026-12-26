@@ -1,0 +1,33 @@
+diff --git a/lib/index.js b/lib/index.js
+index 697bbd8b87febbc1a9af09e8ee10d14ed3396a78..3cc9980cb291f49c52a4596617695f707ebd31cb 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -5555,6 +5555,9 @@ class Token {
+   }
+ }
+ let locDataCache;
++// A larger location buffer is not cached: the cache would hold the largest
++// buffer any parse needed until the process exits.
++const maxCachedLocDataLength = 1 << 18;
+ const asciiIdentifierChar = new Uint8Array(128);
+ for (let i = 0; i < 128; i++) {
+   asciiIdentifierChar[i] = isIdentifierChar(i) ? 1 : 0;
+@@ -5590,10 +5593,15 @@ class Tokenizer extends CommentsParser {
+     this.length = input.length;
+     this.comments = [];
+     this.isLookahead = false;
+-    if (!locDataCache || locDataCache.length < (this.length + 1) * 2) {
+-      locDataCache = new Uint32Array((this.length + 1) * 2);
++    const locDataLength = (this.length + 1) * 2;
++    if (locDataLength > maxCachedLocDataLength) {
++      this.locData = new Uint32Array(locDataLength);
++    } else {
++      if (!locDataCache || locDataCache.length < locDataLength) {
++        locDataCache = new Uint32Array(locDataLength);
++      }
++      this.locData = locDataCache;
+     }
+-    this.locData = locDataCache;
+   }
+   setLoc(loc) {
+     const dataIndex = this.offsetToSourcePos(loc.index);

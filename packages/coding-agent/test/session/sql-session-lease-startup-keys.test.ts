@@ -148,17 +148,23 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						throw new Error(`setup failed: ${setup.stderr.toString()}`);
 					// Counts the lease rows and writes the marker: at its module top level, then sleeps 15 s, so the
 					// extension-load guard is open (`loading`); or when `session_start` runs, after the guard (`running`).
+					// The test reads the marker as soon as it exists, and Bun.write creates the file before it writes
+					// the bytes, so the probe writes a file beside it and renames that onto the marker: the marker
+					// exists only whole.
 					const marker = dir.join("loaded");
+					const partial = `${marker}.partial`;
 					const count =
 						`const sql = new SQL(${JSON.stringify(db.dsn)});\n` +
 						`const rows = await sql.unsafe(${JSON.stringify(LEASE_ROWS)}, [${JSON.stringify(ID)}]);\n` +
 						`await sql.end();\n` +
-						`await Bun.write(${JSON.stringify(marker)}, JSON.stringify({ pid: process.pid, rows: rows.length }));\n`;
+						`await Bun.write(${JSON.stringify(partial)}, JSON.stringify({ pid: process.pid, rows: rows.length }));\n` +
+						`renameSync(${JSON.stringify(partial)}, ${JSON.stringify(marker)});\n`;
+					const imports = `import { SQL } from "bun";\nimport { renameSync } from "node:fs";\n`;
 					await Bun.write(
 						path.join(agentDir, "extensions", "probe.ts"),
 						when === "loading"
-							? `import { SQL } from "bun";\n${count}await Bun.sleep(15000);\nexport default function (pi) {}\n`
-							: `import { SQL } from "bun";\nexport default function (pi) {\n\tpi.on("session_start", async () => {\n${count}\t});\n}\n`,
+							? `${imports}${count}await Bun.sleep(15000);\nexport default function (pi) {}\n`
+							: `${imports}export default function (pi) {\n\tpi.on("session_start", async () => {\n${count}\t});\n}\n`,
 					);
 					const closed = Promise.withResolvers<void>();
 					const decoder = new TextDecoder();

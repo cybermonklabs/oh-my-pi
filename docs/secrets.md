@@ -1,6 +1,6 @@
 # Secret Obfuscation
 
-Redacts sensitive values (API keys, tokens, passwords) in conversation messages sent to LLM providers. With `on`, configured secrets and built-in credential-shaped token patterns are replaced in supported message and replay text fields. Static system prompts, static tool definitions, and binary payloads are not redacted by this subsystem. Reversible placeholders are restored in model-authored tool arguments before execution and when local session context is rebuilt for display or resume.
+Redacts sensitive values (API keys, tokens, passwords) in conversation messages sent to LLM providers. With `on`, configured secrets and built-in credential-shaped token patterns are replaced in supported message and replay text fields. Static system prompts, static tool definitions, and binary payloads are not redacted by this subsystem. Reversible placeholders are restored only in model-authored tool arguments, before the tool executes.
 
 ## Modes
 
@@ -29,7 +29,7 @@ Legacy boolean values still load: `true` maps to `on`, `false` to `off`.
 
 2. Provider-visible text has matching values replaced with deterministic placeholders such as `$$3P8W5JH1TK2Q$$`, `$$3P8W5JH1TK2Q:L$$`, or `$$GITHUBTOKEN_3P8W5JH1TK2Q:L$$`.
 
-3. Live model-authored tool arguments are deep-walked and placeholders are restored before the tool executes. Session context restores placeholders for local display/resume and re-obfuscates it before provider replay. Replace-mode substitutions are one-way and are not restored.
+3. Live model-authored tool arguments are deep-walked and placeholders are restored before the tool executes. Nothing else restores them: text the model wrote keeps its placeholders when the session is displayed or resumed, and extension `context` hooks and `/context` see those placeholders, not the secrets. Replace-mode substitutions are one-way and are not restored.
 
 Two modes control what happens to each secret:
 

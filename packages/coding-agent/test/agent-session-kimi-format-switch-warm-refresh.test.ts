@@ -160,8 +160,13 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 			skipPythonPreflight: true,
 		});
 		cleanups.push(() => session.dispose());
+		const realNow = Date.now.bind(Date);
 
 		await session.prompt("first");
+		// The warmer decides a second after the send, exactly at its ten-second expiry margin on this 11-second
+		// lifetime: a timer that fires a millisecond late would find the margin passed. Rewinding the clock a minute
+		// after the prompt keeps the decision inside it.
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() - 60_000);
 		if (switchTo) cfgProvidersKimiApiFormat.set(settings, switchTo);
 		await Promise.race([refreshed.promise, Bun.sleep(REFRESH_WINDOW_MS)]);
 		await session.dispose();

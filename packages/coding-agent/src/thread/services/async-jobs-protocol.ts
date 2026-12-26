@@ -77,6 +77,8 @@ export interface JobFeedDelta {
 	readonly pids?: readonly number[];
 	readonly brief?: JobWidgetBrief;
 	readonly sources?: readonly JobFeedSource[];
+	/** Sources the worker's job no longer offers (a child job the root evicted): drop the text kept for them. */
+	readonly gone?: readonly string[];
 }
 
 /** Data stand-in for `process` / `widgetInputs` of a job registered from a worker. */
@@ -93,6 +95,7 @@ export interface WireRegisterOptions {
 	readonly id?: string;
 	readonly slug?: string;
 	readonly ownerId?: string;
+	readonly messageFailureOwners?: readonly string[];
 	readonly agentId?: string;
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;

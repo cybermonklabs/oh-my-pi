@@ -25,9 +25,21 @@ export async function runToolExecution<T>(execution: ToolExecution, run: () => P
 	try {
 		return await executingToolCall.run(scope, run);
 	} finally {
-		scope.finished = true;
-		scope.acceptedSteering = undefined;
+		retireToolExecution(scope);
 	}
+}
+
+/**
+ * Retire a run whose executor stopped waiting for it at its deadline while its body still runs: the
+ * call is over for every holder, so work the body does later answers for no live call.
+ */
+export function expireToolExecution(execution: ToolExecution): void {
+	retireToolExecution(execution as MutableToolExecution);
+}
+
+function retireToolExecution(scope: MutableToolExecution): void {
+	scope.finished = true;
+	scope.acceptedSteering = undefined;
 }
 
 /** The live invocation on this async chain, restricted to its owning agent when requested. */

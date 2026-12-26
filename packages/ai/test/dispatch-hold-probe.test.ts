@@ -464,7 +464,7 @@ describe("actual inference dispatch observation", () => {
 		expect(observed).toBe(0);
 	});
 
-	test("notifies after the HTTP send invocation and does not change the returned response", async () => {
+	test("notifies as the HTTP send is handed to the fetch and does not change the returned response", async () => {
 		const events: string[] = [];
 		const hold: DispatchHold = () => {};
 		hold.onDispatch = () => {
@@ -476,7 +476,7 @@ describe("actual inference dispatch observation", () => {
 			return response;
 		};
 		const received = await transportFetch(model(), base, hold)(ENDPOINT, { method: "POST" });
-		expect(events).toEqual(["send", "observed"]);
+		expect(events).toEqual(["observed", "send"]);
 		expect(received).toBe(response);
 		expect(received.status).toBe(503);
 	});
@@ -530,7 +530,7 @@ describe("actual inference dispatch observation", () => {
 		expect({ sent, observed }).toEqual({ sent: 1, observed: 1 });
 	});
 
-	test("does not notify for a synchronous send failure but preserves an asynchronous HTTP failure after notifying", async () => {
+	test("notifies before the send invocation and preserves its synchronous or asynchronous failure", async () => {
 		const failure = new Error("wire operation failed");
 		let observed = 0;
 		const hold: DispatchHold = () => {};
@@ -539,12 +539,12 @@ describe("actual inference dispatch observation", () => {
 			throw failure;
 		};
 		await expect(transportFetch(model(), sync, hold)(ENDPOINT, { method: "POST" })).rejects.toBe(failure);
-		expect(observed).toBe(0);
+		expect(observed).toBe(1);
 		const asyncFailure: FetchImpl = async () => {
 			throw failure;
 		};
 		await expect(transportFetch(model(), asyncFailure, hold)(ENDPOINT, { method: "POST" })).rejects.toBe(failure);
-		expect(observed).toBe(1);
+		expect(observed).toBe(2);
 	});
 
 	test("keeps a submitted response when its dispatch observer throws", async () => {

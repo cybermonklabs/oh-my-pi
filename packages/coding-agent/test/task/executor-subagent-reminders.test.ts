@@ -239,6 +239,7 @@ describe("runSubprocess", () => {
 			extensionRunner: NonNullable<AgentSession["extensionRunner"]>;
 		};
 		mutableSession.extensionRunner = {
+			sends: new ExtensionSendQueue(),
 			initialize: (actions: ExtensionActions) => {
 				extensionSendUserInput = actions.sendUserInput;
 			},

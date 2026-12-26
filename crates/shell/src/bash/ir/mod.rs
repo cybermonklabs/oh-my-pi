@@ -97,7 +97,7 @@ use crate::bash::{
 
 /// IR version; part of the frames header. Raised with every change to a
 /// serialized IR type.
-pub const IR_VERSION: u32 = 21;
+pub const IR_VERSION: u32 = 27;
 
 /// Opcodes.
 #[derive(

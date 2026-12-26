@@ -42,7 +42,7 @@ import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSessionEvent, UsageFallbackConfirmation } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
 	SILENT_ABORT_MARKER,
@@ -200,7 +200,13 @@ class FakeAgentSession {
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
 	customMessageOptions: Array<
-		{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" } | undefined
+		| {
+				streamingBehavior?: "steer" | "followUp";
+				queueChipText?: string;
+				origin?: "outside" | "inside";
+				throwOnDrop?: boolean;
+		  }
+		| undefined
 	> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
@@ -279,7 +285,12 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" },
+		options?: {
+			streamingBehavior?: "steer" | "followUp";
+			queueChipText?: string;
+			origin?: "outside" | "inside";
+			throwOnDrop?: boolean;
+		},
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -918,6 +929,44 @@ describe("ACP agent", () => {
 		expect(fs.existsSync(sessionFile)).toBe(true);
 		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
 		expect(listed.sessions.map(info => info.sessionId)).toContain(sessionId);
+	});
+
+	it("fills each session/list page with conversations past more unprompted stubs than a page holds", async () => {
+		// If this regresses, stubs newer than every conversation take a page's places before session/list drops them,
+		// so a client gets a short or empty page and a cursor to the conversations behind them.
+		const harness = await createHarness();
+		const dir = SessionManager.getDefaultSessionDir(harness.cwdA);
+		await fs.promises.mkdir(dir, { recursive: true });
+		const store = async (minute: number, prompted: boolean): Promise<string> => {
+			const id = Bun.randomUUIDv7();
+			const at = new Date(Date.UTC(2026, 0, 1, 0, minute));
+			const stamp = at.toISOString();
+			const entries: object[] = [{ type: "session", version: 3, id, cwd: harness.cwdA, timestamp: stamp }];
+			if (prompted) {
+				const prompt = { ...userMessage(`prompt ${minute}`), timestamp: at.getTime() };
+				const reply = { ...makeAssistantMessage(`reply ${minute}`), timestamp: at.getTime() };
+				entries.push(
+					{ type: "message", id: "u1", parentId: null, timestamp: stamp, message: prompt },
+					{ type: "message", id: "a1", parentId: "u1", timestamp: stamp, message: reply },
+				);
+			}
+			const file = path.join(dir, `${stamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+			await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+			await fs.promises.utimes(file, at, at);
+			return id;
+		};
+		const conversations: string[] = [];
+		for (let minute = 0; minute < 55; minute++) conversations.push(await store(minute, true));
+		// Newer than every conversation, and more of them than one page holds.
+		for (let minute = 55; minute < 115; minute++) await store(minute, false);
+		const newestFirst = conversations.toReversed();
+
+		const first = await harness.agent.listSessions({ cwd: harness.cwdA });
+		expect(first.sessions.map(info => info.sessionId)).toEqual(newestFirst.slice(0, 50));
+		expect(first.nextCursor).toBeDefined();
+		const second = await harness.agent.listSessions({ cwd: harness.cwdA, cursor: first.nextCursor });
+		expect(second.sessions.map(info => info.sessionId)).toEqual(newestFirst.slice(50));
+		expect(second.nextCursor).toBeUndefined();
 	});
 
 	it("stops the jobs of a session it closes while it serves others, and lets its exit cut them off", async () => {
@@ -2112,8 +2161,32 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer", origin: "outside" });
+		expect(session.customMessageOptions[0]).toEqual({
+			streamingBehavior: "steer",
+			origin: "outside",
+			throwOnDrop: true,
+		});
 	});
+
+	it("fails a skill command's session/prompt request when the session drops its message", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
+		// The session drops the skill's message with no turn, as a disposing session or a cost-cap refusal does: under
+		// `throwOnDrop` the call rejects; without it, it resolves and no `agent_end` follows.
+		session.promptCustomMessage = async (message, options) => {
+			session.customMessages.push(message);
+			session.customMessageOptions.push(options);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+		};
+
+		// A request still waiting for the turn never settles: the test then fails on its timeout.
+		await expect(
+			harness.agent.prompt({
+				sessionId,
+				prompt: [{ type: "text", text: "/skill:sample extra context" }],
+			} as PromptRequest),
+		).rejects.toThrow("Prompt dropped before provider dispatch.");
+	}, 30_000);
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {
 		const { harness, sessionId, session } = await openSession();
@@ -2688,7 +2761,7 @@ describe("ACP agent", () => {
 	});
 
 	// An ACP client's built-in command is input from outside the session: the runtime the ACP agent builds for
-	// it carries `origin: "outside"`, so the client's `/compact` ends a cyber-policy hold as a person's does.
+	// it carries `origin: "outside"`, as a person's `/compact` does.
 	it("runs an ACP client's /compact with the origin of input from outside", async () => {
 		const { harness, sessionId, session } = await openSession();
 		await promptText(harness, sessionId, "/compact");

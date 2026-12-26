@@ -6,8 +6,8 @@ import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 // A built-in command an RPC client sends in a `prompt` frame is input from outside the session: the runtime
-// RPC mode builds for it carries `origin: "outside"`, so the client's `/compact` ends a cyber-policy hold as a
-// person's does. The fixture records the options its session's compaction received.
+// RPC mode builds for it carries `origin: "outside"`, as a person's `/compact` does. The fixture records the
+// options its session's compaction received.
 describe("RPC built-in command origin", () => {
 	let client: RpcClient;
 	let directory: string;

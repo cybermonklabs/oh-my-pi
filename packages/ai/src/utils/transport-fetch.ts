@@ -3,7 +3,7 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
-import { dispatchWhenOpen, notifyRequestDispatched } from "./dispatch-hold";
+import { dispatchWhenOpen, notifyRequestDispatched, observeWireRequest } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
@@ -69,7 +69,8 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * are awaited in order and then probed together in the same synchronous step
  * that calls `fetchImpl` ({@link dispatchWhenOpen}): a request never goes out
  * while a hold that carries a probe reads closed. A hold without one is only
- * awaited.
+ * awaited. As the POST is handed to `fetchImpl`, in that same step, each hold
+ * is told it goes out ({@link DispatchHold.onDispatch}).
  *
  * `wrap` is the caller's `wrapTransport`: a wrapper around the built fetch,
  * for a caller that must *see* each attempt and its response — the only way
@@ -220,7 +221,8 @@ function buildTransportFetch(
 
 	const inner: FetchImpl = async (input, init) => {
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+		// As in fetch, an explicit init.signal replaces the Request's own, even when it is null.
+		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
 		const authorize = (init as AuthorizedRequestInit | undefined)?.[WIRE_AUTHORIZATION];
 		const observeDispatch = (init as AuxiliaryRequestInit | undefined)?.[SKIP_DISPATCH_OBSERVATION] !== true;
@@ -263,10 +265,18 @@ function buildTransportFetch(
 				// hold still gates or an abort cancelled.
 				if (method === "POST") recordDispatchOrigin(model, input);
 				deadline?.resume();
+				// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
+				// the step above stopped: nothing between this and the call can still stop it. Told as the
+				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
+				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
+				// after the send, not ours.
+				const sentAt = Date.now();
 				const holdCount = holds.length;
+				if (method === "POST" && observeDispatch) notifyRequestDispatched(holds, sentAt);
 				const pending = wireFetch(input, wireInit);
-				if (method === "POST" && observeDispatch) {
-					notifyRequestDispatched(holds.length === holdCount ? holds : holds.slice(0, holdCount));
+				if (method === "POST" && observeDispatch && holdCount > 0) {
+					const dispatched = holds.length === holdCount ? holds : holds.slice(0, holdCount);
+					observeWireRequest(dispatched, "http", model, input, wireInit?.headers, wireInit?.body);
 				}
 				return pending;
 			},

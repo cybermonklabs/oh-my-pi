@@ -14,8 +14,10 @@ export interface EmbeddedAddonFile {
 export interface EmbeddedAddon {
 	platformTag: string;
 	version: string;
-	/** The one addon this binary embeds. */
+	/** The x86-64-v2 or only addon this binary embeds, loaded unless the modern one is chosen. */
 	file: EmbeddedAddonFile;
+	/** The x86-64-v3 addon a linux-x64 release also embeds, chosen where the CPU lists avx2. */
+	modern?: EmbeddedAddonFile;
 }
 
 export interface DetectCompiledBinaryInput {
@@ -46,6 +48,53 @@ export interface ResolveLoaderCandidatesInput {
 }
 
 export function resolveLoaderCandidates(input: ResolveLoaderCandidatesInput): string[];
+
+/** Whether `/proc/cpuinfo` text lists the `avx2` flag, which the x86-64-v3 addon needs. */
+export function cpuinfoHasAvx2(text: string): boolean;
+
+/** The x64 addon variants: `modern` is x86-64-v3 (AVX2), `baseline` is x86-64-v2. */
+export type CpuVariant = "modern" | "baseline";
+
+export interface SelectCpuVariantInput {
+	arch: string;
+	/**
+	 * The variant of the thread that started this worker thread (its worker environment data). It wins, so a
+	 * worker given an environment of its own does not select the other variant. Values other than `modern` and
+	 * `baseline` are ignored.
+	 */
+	inherited?: unknown;
+	/** `PI_NATIVE_VARIANT`; values other than `modern` and `baseline` are ignored. */
+	override: string | null | undefined;
+	/** Read for the cached verdict, `__PI_NATIVE_VARIANT_CACHE`. */
+	env: Record<string, string | undefined>;
+	detectAvx2: () => boolean;
+}
+
+export interface SelectCpuVariantResult {
+	/** Null on a non-x64 architecture. */
+	variant: CpuVariant | null;
+	source: "non-x64" | "thread" | "override" | "cache" | "detect";
+	/** Set after a fresh detection: the env entry the caller writes for its children. */
+	cacheEnvKey?: string;
+	cacheEnvValue?: CpuVariant;
+}
+
+export function selectCpuVariant(input: SelectCpuVariantInput): SelectCpuVariantResult;
+
+export interface SelectEmbeddedAddonFilesInput {
+	embeddedAddon: EmbeddedAddon;
+	variant: CpuVariant | null;
+}
+
+export interface EmbeddedAddonProbeFiles {
+	/** Tried first, extracted at the start. */
+	primary: EmbeddedAddonFile;
+	/** The x86-64-v2 addon behind a modern primary, extracted only once the primary fails; else null. */
+	fallback: EmbeddedAddonFile | null;
+}
+
+/** A binary's embedded addons in the order its loader tries them for `variant`. */
+export function selectEmbeddedAddonFiles(input: SelectEmbeddedAddonFilesInput): EmbeddedAddonProbeFiles;
 
 export interface InitLoaderContextOverrides {
 	nativeDir?: string;
@@ -80,6 +129,8 @@ export interface NativeLoaderContext {
 	addonFilename: string;
 	/** The leaf's build-time addon records, or null when nothing is staged. */
 	stagedAddons: PackageAddons | null;
+	/** The variant a compiled binary that embeds a modern addon chose; null for every other load. */
+	selectedVariant: CpuVariant | null;
 	candidates: string[];
 	isWorkspaceLoad: boolean;
 	nativesDir: string;
@@ -136,8 +187,8 @@ export function maybeStageNodeModulesAddon(ctx: NativeLoaderContext, errors: str
 
 export interface PruneStaleEmbeddedAddonsInput {
 	targetDir: string;
-	/** SHA-256 of the current addon, whose directory is kept. */
-	keepHash: string;
+	/** SHA-256 of each addon this build embeds; their directories are kept. */
+	keepHashes: string[];
 	inUse?: NativeCacheInUse;
 }
 
@@ -149,8 +200,8 @@ export interface ResolveRuntimeCandidatesInput {
 	versionedDir: string;
 	/** True when the binary embeds an addon for this platform and version. */
 	hasEmbedded: boolean;
-	/** This build's extracted hash-path candidate, probed first. */
-	embedded: string | null;
+	/** This build's extracted hash-path candidates, probed first and in order: the primary, then its fallback. */
+	embedded: string[];
 	staged: string | null;
 }
 

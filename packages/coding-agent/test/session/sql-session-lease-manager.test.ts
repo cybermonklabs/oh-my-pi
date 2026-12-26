@@ -3,14 +3,18 @@
  * when it opens it, keeps writing through a stall of the database it cannot
  * confirm its claim through, and moves to a sibling at once when another
  * holder took the session over — unless the launcher named the session, which
- * then stops instead of writing a sibling. The exit record a session writes
- * as it ends is logged as recorded only where the store holds it. SQLite
- * always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
- * `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * then stops instead of writing a sibling. A session it read from its newest
+ * compaction on reads the entries before the cut before such a move, so the
+ * sibling holds every entry. On PostgreSQL a write whose lease check times out
+ * keeps the session and its id, and a later write sends what it refused. The
+ * exit record a session writes as it ends is logged as recorded only where the
+ * store holds it. SQLite always; PostgreSQL and MySQL when
+ * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -24,7 +28,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
-	SessionLeaseLostError,
+	isSessionStoreOutage,
 	SessionWriteConflictError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -35,7 +39,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { collectGarbage, countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
+import { nextTurn as eventLoopTurn } from "../helpers/refusing-session-stores";
 import {
 	appendAsOlderBuild,
 	type GatedClient,
@@ -45,6 +49,7 @@ import {
 	LeaseProcess,
 	openLeaseDb,
 	ROW_LEASE_BACKENDS,
+	rejection,
 	reserveWrapped,
 	STILL,
 	TcpProxy,
@@ -52,6 +57,7 @@ import {
 	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
+import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
 // runs on the database clock and the store's own interval timer, which no
@@ -127,6 +133,49 @@ function retriesOfAStaleSize(writes: readonly FullWrite[]): FullWrite[] {
 }
 
 /**
+ * A session a resume reads from its newest compaction's cut on: about 1.25 MiB with that compaction 300 KiB before
+ * its end, generated through `SessionManager` on file storage under `db`'s directory, then stored in `db` as a long
+ * session is, its first two lines whole and the rest in appends of about 64 KiB, by a store that claims nothing.
+ * Returns where it is stored.
+ */
+async function storeCompactedSession(db: LeaseDb): Promise<string> {
+	const generated = await generateSession(db.dir.join("generated"), 1.25 * MiB, { lastBefore: 300 * KiB });
+	const file = path.join(db.dir.path(), "sessions", "-project-", path.basename(generated.file));
+	const lines = (await Bun.file(generated.file).text()).split("\n");
+	const seeder = await db.open({ claims: false });
+	await seeder.writeText(file, `${lines.splice(0, 2).join("\n")}\n`);
+	const writer = seeder.openWriter(file);
+	let batch = "";
+	for (const line of lines) {
+		if (!line) continue;
+		batch += `${line}\n`;
+		if (batch.length < 64 * KiB) continue;
+		await writer.append(batch);
+		batch = "";
+	}
+	if (batch) await writer.append(batch);
+	await writer.close();
+	await seeder.drain();
+	return file;
+}
+
+/** The session at `file` in `db` as a read of it whole gives it: its id, the session its header names, its entries' ids. */
+async function readWhole(db: LeaseDb, file: string): Promise<{ id: string; parentSession?: string; ids: string[] }> {
+	const storage = await db.open({ claims: false });
+	Object.defineProperty(storage, "readChunks", { value: undefined });
+	const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+	try {
+		return {
+			id: manager.getSessionId(),
+			parentSession: manager.getHeader()?.parentSession,
+			ids: manager.getEntries().map(entry => entry.id),
+		};
+	} finally {
+		await manager.close();
+	}
+}
+
+/**
  * `client`, whose statements, its transactions' and a SQLite store's (which
  * runs its own BEGIN on the client), wait right before the first one `pause`
  * matches once the gate is closed, until the test opens it.
@@ -165,141 +214,6 @@ function holdBefore(client: SqlSessionStorageClient, pause: RegExp): GatedClient
 			open = undefined;
 		},
 	};
-}
-
-/** A path's name for a heap count: its two halves, joined only where a path is made, so no frame of a test holds the whole. */
-type PathMarker = readonly [head: string, tag: string];
-
-const randomTag = (): string => Math.random().toString(36).slice(2, 12);
-
-/**
- * How long a heap count of a path waits for a transient holder of its string to let it go: JSC can keep a string past
- * a few full collections (a database client holds its last query's parameters until its next query), while a path
- * the store's claim records still hold stays counted for the whole wait.
- */
-const SETTLE_MS = 5_000;
-
-/** Whether `text` holds the path part `marker` names, found without joining its halves: a joined copy would be counted. */
-function namesPath(text: string, [head, tag]: PathMarker): boolean {
-	for (let at = text.indexOf(tag, head.length); at >= 0; at = text.indexOf(tag, at + 1)) {
-		if (text.startsWith(head, at - head.length)) return true;
-	}
-	return false;
-}
-
-/**
- * How many strings of the heap name each marker's path, after full collections: once each count is at most its
- * `atMost`, or {@link SETTLE_MS} passed.
- */
-async function settledPathCounts(bounds: ReadonlyArray<{ marker: PathMarker; atMost: number }>): Promise<number[]> {
-	for (const deadline = Date.now() + SETTLE_MS; ;) {
-		await collectGarbage();
-		const heap = takeV8HeapSnapshot();
-		const counts = bounds.map(({ marker, atMost }) => ({
-			count: countHeapStringsMatching(heap, text => namesPath(text, marker)),
-			atMost,
-		}));
-		if (counts.every(({ count, atMost }) => count <= atMost) || Date.now() >= deadline) {
-			return counts.map(({ count }) => count);
-		}
-		await Bun.sleep(100);
-	}
-}
-
-/** The row of `target` and its parts, removed straight from the database. */
-async function removeRows(db: LeaseDb, target: string): Promise<void> {
-	await db.sql(`DELETE FROM ${db.table}_parts WHERE path = @1`, [target]);
-	await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [target]);
-}
-
-/**
- * Opens, writes and closes `count` subagent sessions under the artifacts directory `stem` of a session that stays
- * open, then removes their rows from the database and the store's index, so that only the store's claim records can
- * still name their paths.
- */
-async function runClosedSubagents(
-	db: LeaseDb,
-	storage: SqlSessionStorage,
-	stem: string,
-	marker: PathMarker,
-	count: number,
-): Promise<void> {
-	for (let index = 0; index < count; index++) {
-		const target = path.join(stem, `${marker[0]}${marker[1]}-${index}.jsonl`);
-		await storage.writeText(target, transcript(`closed-subagent-${index}`, "its task"));
-		await storage.drain();
-		const child = await SessionManager.open(target, undefined, storage, { suppressBreadcrumb: true });
-		child.appendMessage(userTurn(`its turn ${index}`));
-		await child.flush();
-		await child.close();
-		await removeRows(db, target);
-	}
-	await storage.refresh();
-	await storage.drain();
-}
-
-/** What a write of a transcript came to once the database no longer holds the lease row of session {@link ID}. */
-type FencedWrite = "stored" | "lease lost";
-
-/** Writes a transcript of session `sessionId` at `target`: the session a later claim of the path finds there. */
-async function writeFenced(
-	storage: SqlSessionStorage,
-	target: string,
-	sessionId = "moved-subagent",
-): Promise<FencedWrite> {
-	return storage.writeText(target, transcript(sessionId, "after the move")).then(
-		() => "stored" as const,
-		(err: unknown) => {
-			if (err instanceof SessionLeaseLostError) return "lease lost" as const;
-			throw err;
-		},
-	);
-}
-
-/**
- * Moves one closed and one still held subagent transcript of the session at `stem` to paths outside any session's
- * artifacts directory, so that only the parent's claim can fence a write there. Where the claim is a lease row it
- * then deletes the parent's row and writes each moved path: the write the claim still fences is refused. Removes the
- * moved rows and refreshes the index afterwards, as {@link runClosedSubagents} does.
- */
-async function moveSubagentPaths(
-	db: LeaseDb,
-	storage: SqlSessionStorage,
-	stem: string,
-	closedTo: PathMarker,
-	heldTo: PathMarker,
-): Promise<{ release: () => void; writes: { closed: FencedWrite; held: FencedWrite } | undefined }> {
-	const closedFrom = path.join(stem, "closed-before-move.jsonl");
-	await storage.writeText(closedFrom, transcript("closed-before-move", "its task"));
-	await storage.drain();
-	const closed = await SessionManager.open(closedFrom, undefined, storage, { suppressBreadcrumb: true });
-	closed.appendMessage(userTurn("its turn"));
-	await closed.flush();
-	await closed.close();
-
-	const heldFrom = path.join(stem, "held-through-move.jsonl");
-	await storage.writeText(heldFrom, transcript("held-through-move", "its task"));
-	await storage.drain();
-	// A subagent session still open: the claim it holds on its transcript, as its manager takes it.
-	const release = await storage.acquireSessionClaim?.("held-through-move", heldFrom);
-	if (!release) throw new Error("the store refused the claim of a subagent transcript");
-
-	const closedDst = db.dir.join("outside", `${closedTo[0]}${closedTo[1]}.jsonl`);
-	const heldDst = db.dir.join("outside", `${heldTo[0]}${heldTo[1]}.jsonl`);
-	await storage.rename(closedFrom, closedDst);
-	await storage.rename(heldFrom, heldDst);
-	await storage.drain();
-
-	let writes: { closed: FencedWrite; held: FencedWrite } | undefined;
-	if (db.adapter !== "sqlite") {
-		await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-		writes = { closed: await writeFenced(storage, closedDst), held: await writeFenced(storage, heldDst) };
-	}
-	await removeRows(db, closedDst);
-	await removeRows(db, heldDst);
-	await storage.refresh();
-	await storage.drain();
-	return { release, writes };
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
@@ -378,7 +292,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.close();
 		});
 
-		it("releases the claim a switch took when the session's file is emptied between the header read and the load", async () => {
+		it("releases the claim and the writer slot a switch took when the session's file is emptied between the header read and the load", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -410,13 +324,22 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const newSession = manager.getSessionId() !== ID;
 			await manager.close();
 			await storage.drain();
+			// The writer slot: another writer of this store takes the old id at the copy only once the switch gave it back.
+			const writer = await storage.acquireSessionClaim?.(ID, copy, { writer: true, waitMs: 0 });
+			const writerSlotFree = typeof writer === "function";
+			writer?.();
+			await storage.drain();
 			await using other = await LeaseProcess.start(
 				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
 				db.dir.join("other"),
 			);
 			// The first store still lives: a claim it leaked would refuse this one for the life of the process.
 			const claimed = await other.run({ op: "claim", sessionId: ID, path: copy });
-			expect({ newSession, otherProcessHolds: claimed.held }).toEqual({ newSession: true, otherProcessHolds: true });
+			expect({ newSession, writerSlotFree, otherProcessHolds: claimed.held }).toEqual({
+				newSession: true,
+				writerSlotFree: true,
+				otherProcessHolds: true,
+			});
 		}, 30_000);
 
 		for (const transition of ["switch", "reload"] as const) {
@@ -625,7 +548,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			manager.onPersistenceError(error => failures.push(error.message));
 			const turn = manager.getEntries().findLast(entry => entry.type === "message");
 			if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected the user turn");
-			turn.message.content = "pruned before the rewrite";
+			(turn.message as UserMessage).content = "pruned before the rewrite";
 			const writes = recordFullWrites(storage, file);
 
 			gate.close();
@@ -769,7 +692,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		// If this regresses, an entry recorded while a rename's fallback full rewrite publishes is not appended once that
 		// rewrite lands: it waits for the session's next append, flush or close, and a crash before then loses it.
 		it("appends an entry recorded during a rename's fallback full rewrite once that rewrite lands", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			let gate!: GatedClient;
 			const storage = await db.open({
 				lease: STILL,
@@ -910,103 +833,38 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			if (errors.length > 1) throw new AggregateError(errors, "SQL handover body and cleanup failed");
 		});
 
-		// If this regresses, every subagent session closed while its parent stays open leaves its path in the store's
-		// lease records until the parent closes (a process that runs thousands of subagents under one parent grows with
-		// them), and a move of a closed subagent's path covers the destination with the parent's claim again, so a write
-		// there is refused with the parent's lease while a still held path's move keeps being covered.
-		it("leaves no lease path of a closed subagent session in the parent's claim, and moves only a path the claim still holds", async () => {
+		// If this regresses, a second manager that read the session from its newest compaction on moves to a sibling at
+		// its refused claim before it reads the entries before the cut: its first write then meets the history fence, and
+		// flush rejects with its entry in no row.
+		it("moves a second manager that read the session from its newest compaction on once it read the older entries", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			const { manager } = await resume(storage, file);
-			const stem = file.slice(0, -".jsonl".length);
-			const closed: PathMarker = ["closed-subagent-", randomTag()];
-			const movedClosed: PathMarker = ["moved-closed-", randomTag()];
-			const movedHeld: PathMarker = ["moved-held-", randomTag()];
-			let release: (() => void) | undefined;
-			try {
-				await runClosedSubagents(db, storage, stem, closed, 5);
-				const moved = await moveSubagentPaths(db, storage, stem, movedClosed, movedHeld);
-				release = moved.release;
-				const [closedPathsHeld, movedClosedPathsHeld, movedHeldPaths] = await settledPathCounts([
-					{ marker: closed, atMost: 0 },
-					{ marker: movedClosed, atMost: 0 },
-					// The held path stays covered: its count has no bound to wait for.
-					{ marker: movedHeld, atMost: Number.POSITIVE_INFINITY },
-				]);
+			const file = await storeCompactedSession(db);
+			const first = await resume(storage, file);
+			first.manager.appendMessage(userTurn("from the first"));
+			await first.manager.flush();
+			const before = await db.row(file);
+			const atOpen = await readWhole(db, file);
+			const second = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			expect(second.isHistoryLoaded()).toBe(false);
+			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
+			second.onPersistenceNotice(notice => moves.push({ notice, loaded: second.isHistoryLoaded() }));
 
-				expect({
-					closedPathsHeld,
-					movedClosedPathsHeld,
-					movedHeldPathCovered: movedHeldPaths > 0,
-					writes: moved.writes,
-				}).toEqual({
-					closedPathsHeld: 0,
-					movedClosedPathsHeld: 0,
-					movedHeldPathCovered: true,
-					writes: adapter === "sqlite" ? undefined : { closed: "stored", held: "lease lost" },
-				});
-			} finally {
-				release?.();
-				await manager.close().catch(() => undefined);
-			}
+			await second.claimOpenedSession();
+			const sibling = second.getSessionFile() ?? "";
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			const appended = second.appendMessage(userTurn("from the second"));
+			await second.flush();
+
+			expect(await readWhole(db, sibling)).toEqual({
+				id: second.getSessionId(),
+				parentSession: atOpen.id,
+				ids: [...atOpen.ids, appended],
+			});
+			expect(await db.row(file)).toEqual(before);
+			await first.manager.close();
+			await second.close();
 		}, 60_000);
-
-		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere.
-		it("moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			const moved = db.dir.join("outside", "moved-while-released.jsonl");
-			// A subagent transcript's path, which the session's name still puts under its claim.
-			const artifact = path.join(file.slice(0, -".jsonl".length), "queued-subagent.jsonl");
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			if (!release) throw new Error("the store refused the claim of its session");
-			await using other = await LeaseProcess.start(
-				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
-				db.dir.join("other"),
-			);
-			// The claim's last release waits for the store's queued writes under it; here that wait lasts until `settled`.
-			const confirmWrites = storage.confirmWrites.bind(storage);
-			const settled = Promise.withResolvers<void>();
-			let settling = false;
-			const pause = vi.spyOn(storage, "confirmWrites").mockImplementation(async target => {
-				settling = true;
-				await settled.promise;
-				return confirmWrites(target);
-			});
-			let otherHoldsWhileSettling: boolean | undefined;
-			let writes: { moved: FencedWrite; artifact: FencedWrite } | undefined;
-			try {
-				release();
-				await until(() => settling, 10_000, { what: "the last release to wait for the claim's queued writes" });
-				otherHoldsWhileSettling = (await other.run({ op: "claim", sessionId: ID, path: file })).held;
-				await storage.rename(file, moved);
-				if (adapter !== "sqlite") {
-					await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-					// The moved file goes on holding the session's transcript, as the claim below expects.
-					writes = {
-						moved: await writeFenced(storage, moved, ID),
-						artifact: await writeFenced(storage, artifact),
-					};
-				}
-			} finally {
-				pause.mockRestore();
-				settled.resolve();
-				await storage.drain();
-			}
-			const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved })).held;
-
-			expect({ otherHoldsWhileSettling, writes, otherHoldsMoved }).toEqual({
-				otherHoldsWhileSettling: false,
-				writes: adapter === "sqlite" ? undefined : { moved: "stored", artifact: "lease lost" },
-				otherHoldsMoved: true,
-			});
-		}, 30_000);
 	});
 }
 
@@ -1224,6 +1082,42 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			releaseNext?.();
 		});
 
+		// If this regresses, a session read from its newest compaction on that another holder took over moves to a
+		// sibling before it reads the entries before the cut: the sibling's whole body meets the history fence, and the
+		// entry the fence refused is in no row.
+		it("writes an entry the fence refused in a sibling that holds every entry, once it read the older entries", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = await storeCompactedSession(db);
+			const atOpen = await readWhole(db, file);
+			const { manager } = await resume(storage, file);
+			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
+			manager.onPersistenceNotice(notice => moves.push({ notice, loaded: manager.isHistoryLoaded() }));
+			const kept = manager.appendMessage(userTurn("kept in the session"));
+			await manager.flush();
+			// The append of a session nobody else holds reads nothing before the cut.
+			expect(manager.isHistoryLoaded()).toBe(false);
+			const before = await db.row(file);
+			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
+			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
+			expect(releaseNext).toBeFunction();
+
+			const refused = manager.appendMessage(userTurn("refused by the fence"));
+			await until(() => manager.getSessionId() !== atOpen.id);
+			await manager.flush();
+
+			const sibling = manager.getSessionFile() ?? "";
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			expect(await readWhole(db, sibling)).toEqual({
+				id: manager.getSessionId(),
+				parentSession: atOpen.id,
+				ids: [...atOpen.ids, kept, refused],
+			});
+			expect(await db.row(file)).toEqual(before);
+			await manager.close();
+			releaseNext?.();
+		}, 60_000);
+
 		it("reads the session again after an acquire when another holder wrote it since the open", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
@@ -1301,8 +1195,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("keeps its claim through close's last publish, so nothing lands after another holder acquires the session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;
-			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's `WITH s AS (INSERT …`).
-			const sessionRowWrite = new RegExp(`^(?:WITH s AS \\()?INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(`);
+			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's one statement,
+			// `WITH size AS MATERIALIZED (SELECT byte_len FROM …`, which grows the row inside it).
+			const sessionRowWrite = new RegExp(
+				`^(?:INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(|WITH size AS MATERIALIZED \\(SELECT byte_len FROM (?:"[^"]+"\\.)?${db.table} )`,
+			);
 			const storage = await db.open({
 				lease: STILL,
 				wrap: client => {
@@ -1398,6 +1295,461 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		});
 	});
 }
+
+const postgresLeaseUrl = ROW_LEASE_BACKENDS.find(({ adapter }) => adapter === "postgres")?.url;
+
+/**
+ * Session {@link ID} resumed in a store of `db` with one more turn saved: the stored row then, and `edit`,
+ * which sets its first user turn's text in place, as a maintenance pass edits a stored entry.
+ */
+async function resumedWithSavedTurn(db: LeaseDb) {
+	const storage = await db.open({ lease: STILL });
+	const file = sessionFile(db);
+	await storage.writeText(file, transcript(ID, "original user turn"));
+	await storage.drain();
+	const { manager, notices } = await resume(storage, file);
+	manager.appendMessage(userTurn("turn saved before the lease check"));
+	await manager.flush();
+	const before = await db.row(file);
+	const turn = manager.getEntries().find(entry => entry.id === "m1");
+	if (!before || turn?.type !== "message" || turn.message.role !== "user") {
+		throw new Error("Expected the stored transcript and its first user turn");
+	}
+	const message = turn.message;
+	const edit = (text: string): void => {
+		(message as UserMessage).content = text;
+	};
+	return { storage, file, manager, notices, before, edit };
+}
+
+describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
+	const writeCases = [
+		{ write: "append", trigger: "flush", recovery: "" },
+		{ write: "whole rewrite", trigger: "peer write", recovery: " and recovers when another session saves" },
+		{ write: "whole rewrite", trigger: "next append", recovery: " and recovers on its next ordinary append" },
+	] as const;
+	for (const missingHolder of [true, false]) {
+		for (const { write, trigger, recovery } of writeCases) {
+			if (missingHolder && trigger === "next append") continue;
+			const scenario = missingHolder ? "forks on a missing holder" : "keeps the session through a lock timeout";
+			it(`${write} ${scenario}${missingHolder ? "" : recovery}`, async () => {
+				await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+				const file = sessionFile(db);
+				const original = "original user turn";
+				const pending = "change waiting on the lease fence";
+				const kept = "turn saved before the lease check";
+				const fences: Array<{ form: "opening" | "standalone"; error: unknown }> = [];
+				let holder: string | undefined;
+				const storage = await db.open({
+					lease: STILL,
+					// Observe the server's answer before storage can translate it into a lease loss.
+					wrap: client => ({
+						options: client.options,
+						unsafe: client.unsafe.bind(client),
+						transaction: client.transaction.bind(client),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, connection => ({
+							async unsafe(query, values) {
+								const checksHolder =
+									holder !== undefined &&
+									query.includes("SELECT holder FROM ") &&
+									query.includes(db.leaseTable) &&
+									query.includes("FOR SHARE") &&
+									(values?.includes(ID) || query.includes(`'${ID}'`)) &&
+									(values?.includes(holder) || query.includes(`'${holder}'`));
+								const form = query.startsWith("BEGIN ") ? "opening" : "standalone";
+								try {
+									const result = await connection.unsafe(query, values);
+									if (checksHolder) fences.push({ form, error: undefined });
+									return result;
+								} catch (error) {
+									if (checksHolder) fences.push({ form, error });
+									throw error;
+								}
+							},
+						})),
+					}),
+				});
+				await storage.writeText(file, transcript(ID, original));
+				await storage.drain();
+				const { manager, notices } = await resume(storage, file);
+				try {
+					manager.appendMessage(userTurn(kept));
+					await manager.flush();
+					const before = await db.row(file);
+					const [lease] = await db.leases(ID);
+					if (!before || !lease) throw new Error("Expected the original transcript and its lease row");
+					holder = lease.holder;
+					// An append sends its fence in its opening query; every other write sends it as a statement of its own.
+					const form = write === "append" ? "opening" : "standalone";
+					const persist = write === "append" ? manager.flush.bind(manager) : manager.rewriteEntries.bind(manager);
+
+					if (missingHolder) {
+						await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1 AND holder = @2`, [ID, holder]);
+						expect(await db.leases(ID)).toEqual([]);
+					}
+					const unlock = missingHolder ? undefined : await db.lockLeaseRow(ID);
+					try {
+						if (write === "append") {
+							manager.appendMessage(userTurn(pending));
+						} else {
+							const turn = manager.getEntries().find(entry => entry.id === "m1");
+							if (turn?.type !== "message" || turn.message.role !== "user") {
+								throw new Error("Expected the original user turn");
+							}
+							(turn.message as UserMessage).content = pending;
+						}
+
+						// A fork can let flush succeed even when the original write was refused.
+						let settled = false;
+						const finish = () => {
+							settled = true;
+						};
+						void persist().then(finish, finish);
+						await until(() => settled, 12_000, { what: "the manager's fenced write to settle" });
+						expect(fences[0]).toEqual({
+							form,
+							error: missingHolder ? undefined : expect.objectContaining({ errno: "55P03" }),
+						});
+						expect(await db.row(file)).toEqual(before);
+
+						if (missingHolder) {
+							const sibling = manager.getSessionFile() ?? "";
+							expect(manager.getSessionId()).not.toBe(ID);
+							expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+							await manager.flush();
+							expect(await db.paths()).toEqual([file, sibling].sort());
+							expect((await db.row(sibling))?.content.split(pending)).toHaveLength(2);
+							expect(await db.row(file)).toEqual(before);
+							return;
+						}
+
+						expect((await db.leases(ID)).map(row => row.holder)).toEqual([holder]);
+						expect({
+							id: manager.getSessionId(),
+							file: manager.getSessionFile(),
+							notices,
+							paths: await db.paths(),
+						}).toEqual({ id: ID, file, notices: [], paths: [file] });
+					} finally {
+						await unlock?.();
+					}
+
+					fences.length = 0;
+					const expectedPaths = [file];
+					const nextTurn = "ordinary turn after the refused rewrite";
+					let atomicPaths: string[] = [];
+					if (trigger === "flush") {
+						await manager.flush();
+					} else if (trigger === "next append") {
+						const atomic = spyOn(storage, "writeLinesAtomic");
+						try {
+							manager.appendMessage(userTurn(nextTurn));
+							await manager.flush();
+							atomicPaths = atomic.mock.calls.map(([target]) => target);
+						} finally {
+							atomic.mockRestore();
+						}
+					} else {
+						const other = SessionManager.create(db.dir.path(), path.dirname(file), storage, {
+							suppressBreadcrumb: true,
+						});
+						const otherTurn = "another session's saved turn";
+						try {
+							other.appendMessage(createAssistantMessage(otherTurn));
+							await other.flush();
+						} finally {
+							// The other manager's close waits for the queued sends on this store to settle.
+							await other.close();
+						}
+						const otherFile = other.getSessionFile();
+						if (!otherFile || otherFile === file) throw new Error("Expected another session's own transcript");
+						expect((await db.row(otherFile))?.content).toContain(otherTurn);
+						expectedPaths.push(otherFile);
+					}
+					const stored = (await db.row(file))?.content ?? "";
+					// The next ordinary append lands its own entry first, its fence in its opening query; the whole
+					// rewrite it then queues checks the lease again with a fence of its own.
+					const firstFence = trigger === "next append" ? "opening" : form;
+					expect({ copies: stored.split(pending).length - 1, fence: fences[0] }).toEqual({
+						copies: 1,
+						fence: { form: firstFence, error: undefined },
+					});
+					if (trigger === "next append") {
+						expect(atomicPaths).toEqual([file]);
+						expect(stored.split(nextTurn)).toHaveLength(2);
+					}
+					expect(stored).toContain(kept);
+					expect(stored.includes(original)).toBe(write === "append");
+					expect(Bun.JSONL.parse(stored)).toContainEqual(expect.objectContaining({ type: "session", id: ID }));
+					expect({
+						id: manager.getSessionId(),
+						file: manager.getSessionFile(),
+						notices,
+						paths: await db.paths(),
+					}).toEqual({ id: ID, file, notices: [], paths: expectedPaths.sort() });
+				} finally {
+					await manager.close().catch(() => undefined);
+				}
+			}, 30_000);
+		}
+	}
+
+	// If this regresses, a takeover that lands while a refused rewrite waits gets the old holder's write.
+	it("whole rewrite refused by a lock timeout moves to a sibling when another holder takes the session before the retry", async () => {
+		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+		const { file, manager, notices, before, edit } = await resumedWithSavedTurn(db);
+		const pending = "change waiting on the lease fence";
+		const nextTurn = "turn that meets the new holder";
+		try {
+			let takeover: Promise<unknown> | undefined;
+			const unlock = await db.lockLeaseRow(ID);
+			try {
+				edit(pending);
+				const refusal = await rejection(manager.rewriteEntries());
+				expect({
+					outage: isSessionStoreOutage(refusal),
+					id: manager.getSessionId(),
+					notices: [...notices],
+					paths: await db.paths(),
+				}).toEqual({ outage: true, id: ID, notices: [], paths: [file] });
+				expect(refusal).toMatchObject({ cause: { errno: "55P03" } });
+				// Another process takes the session over; its update waits for the lock held here.
+				takeover = db.sql(`UPDATE ${db.leaseTable} SET holder = @1 WHERE session_id = @2`, ["another holder", ID]);
+			} finally {
+				await unlock();
+			}
+			await takeover;
+			manager.appendMessage(userTurn(nextTurn));
+			await until(() => manager.getSessionId() !== ID, 10_000, { what: "the move to a sibling" });
+			await manager.flush();
+			const sibling = manager.getSessionFile() ?? "";
+			const moved = (await db.row(sibling))?.content ?? "";
+			expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+			expect(await db.row(file)).toEqual(before);
+			expect({ pending: moved.split(pending).length - 1, nextTurn: moved.split(nextTurn).length - 1 }).toEqual({
+				pending: 1,
+				nextTurn: 1,
+			});
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	// If this regresses, Ctrl+C's synchronous flush reports a failure instead of appending the turn.
+	it("appends a turn in flushSync while a rewrite refused by a lock timeout is owed", async () => {
+		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+		const { file, manager, edit } = await resumedWithSavedTurn(db);
+		const pending = "change waiting on the lease fence";
+		const nextTurn = "turn flushed synchronously";
+		try {
+			const unlock = await db.lockLeaseRow(ID);
+			try {
+				edit(pending);
+				const refusal = await rejection(manager.rewriteEntries());
+				expect({ outage: isSessionStoreOutage(refusal), id: manager.getSessionId() }).toEqual({
+					outage: true,
+					id: ID,
+				});
+				expect(refusal).toMatchObject({ cause: { errno: "55P03" } });
+				// The turn's append and the rewrite it queues meet the lock too, so the turn waits unsaved and no
+				// rewrite is pending when flushSync runs.
+				manager.appendMessage(userTurn(nextTurn));
+				await expect(manager.flush()).rejects.toMatchObject({ cause: { errno: "55P03" } });
+			} finally {
+				await unlock();
+			}
+			let thrown: unknown;
+			try {
+				manager.flushSync();
+			} catch (error) {
+				thrown = error;
+			}
+			await manager.flush();
+			const stored = (await db.row(file))?.content ?? "";
+			expect({
+				thrown,
+				pending: stored.split(pending).length - 1,
+				nextTurn: stored.split(nextTurn).length - 1,
+				id: manager.getSessionId(),
+			}).toEqual({ thrown: undefined, pending: 1, nextTurn: 1, id: ID });
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
+	// If this regresses, a write of another session rewrites a session after its manager closed and gave its claim up.
+	it("leaves the store's retry queue once its close lands, so another session's write does not rewrite it", async () => {
+		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+		const { storage, file, manager, edit } = await resumedWithSavedTurn(db);
+		const pending = "change waiting on the lease fence";
+		let refusal: unknown;
+		const unlock = await db.lockLeaseRow(ID);
+		try {
+			edit(pending);
+			refusal = await rejection(manager.rewriteEntries());
+		} finally {
+			await unlock();
+		}
+		await manager.close();
+		const closed = await db.row(file);
+		const other = SessionManager.create(db.dir.path(), path.dirname(file), storage, { suppressBreadcrumb: true });
+		try {
+			other.appendMessage(createAssistantMessage("another session's saved turn"));
+			await other.flush();
+		} finally {
+			// Its close sends every session the store still counts as refused.
+			await other.close();
+		}
+		const otherFile = other.getSessionFile();
+		if (!otherFile || otherFile === file) throw new Error("Expected another session's own transcript");
+		expect(refusal).toMatchObject({ cause: { errno: "55P03" } });
+		expect({
+			paths: await db.paths(),
+			row: await db.row(file),
+			edited: closed?.content.includes(pending),
+		}).toEqual({ paths: [file, otherFile].sort(), row: closed, edited: false });
+	}, 30_000);
+
+	// If this regresses, a session left while its queued rewrite waits on a conflict recovery has that recovery
+	// run against the successor's file, and the outgoing session never gets the edit or the older build's turn.
+	for (const leave of ["newSession", "fork"] as const) {
+		it(`${leave} keeps the outgoing session until its queued rewrite's conflict recovery has settled`, async () => {
+			await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+			const { storage, file, manager, edit } = await resumedWithSavedTurn(db);
+			const pending = "change waiting on the lease fence";
+			const appended = "turn whose rewrite meets an older build";
+			const olderTurn = "the older build's turn";
+			const parked = Promise.withResolvers<void>();
+			const resumeRecovery = Promise.withResolvers<void>();
+			let parkRecovery = false;
+			let olderBuildAppends = false;
+			const events: string[] = [];
+			const refresh = storage.refresh.bind(storage);
+			const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
+			// The recovery of the queued rewrite's conflict reloads the store's index before it reads the file again.
+			const refreshes = spyOn(storage, "refresh").mockImplementation(async () => {
+				if (parkRecovery) {
+					parkRecovery = false;
+					events.push("recovery parked");
+					parked.resolve();
+					await resumeRecovery.promise;
+				}
+				await refresh();
+			});
+			// Once armed, an older build appends right before the next whole rewrite publishes, so the store refuses it.
+			const rewrites = spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
+				if (!olderBuildAppends || target !== file) return writeLinesAtomic(target, lines, options);
+				olderBuildAppends = false;
+				await appendAsOlderBuild(db, file, "older1", olderTurn);
+				parkRecovery = true;
+				try {
+					await writeLinesAtomic(target, lines, options);
+					events.push("queued rewrite published");
+				} catch (error) {
+					events.push(
+						error instanceof SessionWriteConflictError ? "queued rewrite refused" : "queued rewrite failed",
+					);
+					throw error;
+				}
+			});
+			try {
+				const unlock = await db.lockLeaseRow(ID);
+				try {
+					edit(pending);
+					expect(await rejection(manager.rewriteEntries())).toMatchObject({ cause: { errno: "55P03" } });
+				} finally {
+					await unlock();
+				}
+				// The turn's own append lands first; the whole rewrite it queues then meets the older build's turn.
+				olderBuildAppends = true;
+				manager.appendMessage(userTurn(appended));
+				await parked.promise;
+				const atPark = (await db.row(file))?.content ?? "";
+
+				const left = leave === "newSession" ? manager.newSession() : manager.fork();
+				// Nothing between the drain and the identity change waits on I/O, so without the wait for the queued
+				// rewrite the identity has changed within these turns.
+				for (let turn = 0; turn < 3; turn++) await eventLoopTurn();
+				const duringRecovery = manager.getSessionId();
+				resumeRecovery.resolve();
+				await left;
+				const stored = (await db.row(file))?.content ?? "";
+				expect({
+					events,
+					atPark: [pending, appended, olderTurn].map(text => atPark.split(text).length - 1),
+					duringRecovery,
+					left: manager.getSessionId() !== ID && manager.getSessionFile() !== file,
+					copies: [pending, appended, olderTurn].map(text => stored.split(text).length - 1),
+				}).toEqual({
+					events: ["queued rewrite refused", "recovery parked"],
+					atPark: [0, 1, 1],
+					duringRecovery: ID,
+					left: true,
+					copies: [1, 1, 1],
+				});
+			} finally {
+				resumeRecovery.resolve();
+				refreshes.mockRestore();
+				rewrites.mockRestore();
+				await manager.close().catch(() => undefined);
+			}
+		}, 30_000);
+	}
+
+	// If this regresses, a session left while its whole rewrite waits for the entries before the newest compaction's
+	// cut has that rewrite resume against the successor, and the entry the fence refused reaches no row.
+	it("newSession keeps the outgoing session until its whole rewrite has read the entries before the cut", async () => {
+		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+		const storage = await db.open({ lease: STILL });
+		const file = await storeCompactedSession(db);
+		const atOpen = await readWhole(db, file);
+		const { manager, notices } = await resume(storage, file);
+		const kept = manager.appendMessage(userTurn("kept in the session"));
+		await manager.flush();
+		expect(manager.isHistoryLoaded()).toBe(false);
+		await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
+		const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
+		expect(releaseNext).toBeFunction();
+		const parked = Promise.withResolvers<void>();
+		const resumeLoad = Promise.withResolvers<void>();
+		const loadHistory = manager.loadHistory.bind(manager);
+		// The whole rewrite that moves the session off reads the entries before the cut first: hold that read.
+		const loads = spyOn(manager, "loadHistory").mockImplementation(async (reason?: string) => {
+			parked.resolve();
+			await resumeLoad.promise;
+			return loadHistory(reason);
+		});
+		try {
+			const refused = manager.appendMessage(userTurn("refused by the fence"));
+			await parked.promise;
+			const left = manager.newSession();
+			// Nothing between the drain and the identity change waits on I/O, so without the wait for the whole
+			// rewrite the identity has changed within these turns.
+			for (let turn = 0; turn < 3; turn++) await eventLoopTurn();
+			const duringLoad = manager.getSessionId();
+			resumeLoad.resolve();
+			await left;
+			const sibling = notices[0]?.to ?? "";
+			expect({
+				duringLoad,
+				notices,
+				sibling: await readWhole(db, sibling),
+				left: manager.getSessionId() !== atOpen.id && manager.getSessionFile() !== sibling,
+			}).toEqual({
+				duringLoad: atOpen.id,
+				notices: [{ reason: "open-elsewhere", from: file, to: sibling }],
+				sibling: { id: expect.any(String), parentSession: atOpen.id, ids: [...atOpen.ids, kept, refused] },
+				left: true,
+			});
+		} finally {
+			resumeLoad.resolve();
+			loads.mockRestore();
+			await manager.close().catch(() => undefined);
+			releaseNext?.();
+		}
+	}, 60_000);
+});
 
 /** What the exit recorder logs about its record: that it was recorded, or that it failed. */
 const EXIT_RECORD_LOGS: Record<string, true> = { "Session exit recorded": true, "Failed to record session exit": true };

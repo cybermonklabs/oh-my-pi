@@ -3,7 +3,7 @@ import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { ModelMention } from "../session/model-mention-syntax";
-import type { SessionEntry } from "../session/session-entries";
+import type { SessionReducer } from "../session/session-reducers";
 import { imageAttachmentSource } from "../utils/image-source";
 import type { ProviderWireResolver } from "./format";
 import { legacyTextToRichText } from "./legacy";
@@ -58,68 +58,88 @@ function readAuthoredRichText(message: AgentMessage): readonly RichTextPart[] | 
 	return undefined;
 }
 
+/** The highest `$$IMG<N>$$`, `$$VID<N>$$` and `$$ATT<N>$$` wire IDs a branch binds. */
+export interface AtomRefCounters {
+	image: number;
+	video: number;
+	attachment: number;
+}
+
+/** Raises `counters` to the wire IDs `message` binds. */
+function observeMessage(counters: AtomRefCounters, message: AgentMessage): void {
+	if (message.role === "custom") {
+		if (
+			(message.customType === IMAGE_ATTACHMENT_TYPE || message.customType === VIDEO_ATTACHMENT_TYPE) &&
+			isRecord(message.details)
+		) {
+			const ref = typeof message.details.ref === "number" ? message.details.ref : undefined;
+			if (ref && Number.isSafeInteger(ref) && ref > 0) {
+				if (message.customType === VIDEO_ATTACHMENT_TYPE) {
+					if (ref > counters.video) counters.video = ref;
+				} else if (ref > counters.image) {
+					counters.image = ref;
+				}
+			}
+			return;
+		}
+		if (message.customType === SKILL_PROMPT_TYPE && isRecord(message.details)) {
+			if (Array.isArray(message.details.richText)) observeRichText(counters, message.details.richText);
+			if (Array.isArray(message.details.argsRichText)) observeRichText(counters, message.details.argsRichText);
+			return;
+		}
+	}
+	if (message.role === "user" && message.richText) {
+		observeRichText(counters, message.richText);
+	}
+}
+
+function observeRichText(counters: AtomRefCounters, rich: RichText): void {
+	for (const part of flattenRichText(rich)) {
+		if (typeof part === "string") continue;
+		if (part.type === "image") {
+			const ref = part.ref ?? part.n;
+			if (ref > counters.image) counters.image = ref;
+		} else if (part.type === "video") {
+			const ref = part.ref ?? part.n;
+			if (ref > counters.video) counters.video = ref;
+		} else if (part.type === "paste") {
+			if (part.wrapped) {
+				const ref = part.ref ?? part.n;
+				if (ref > counters.attachment) counters.attachment = ref;
+			}
+			observeRichText(counters, part.content);
+		}
+	}
+}
+
+/**
+ * The wire IDs the branch's messages bind, as a fold: {@link SessionAtomRefs.seed} takes its answer, so a reloaded or
+ * rewound session, also one read from its newest compaction on, never reuses one.
+ */
+export const atomRefsReducer: SessionReducer<AtomRefCounters, AtomRefCounters> = {
+	id: "core.atom-refs",
+	version: 1,
+	scope: "path",
+	retains: "the highest image, video and attachment wire IDs the branch's messages bind",
+	init: () => ({ image: 0, video: 0, attachment: 0 }),
+	step(state, entry) {
+		if (entry.type === "message") observeMessage(state, entry.message);
+	},
+	read: state => ({ ...state }),
+	validate: (state): state is AtomRefCounters =>
+		isRecord(state) &&
+		Number.isSafeInteger(state.image) &&
+		Number.isSafeInteger(state.video) &&
+		Number.isSafeInteger(state.attachment),
+};
+
 /** Branch-scoped monotonic allocator for `$$IMG<N>$$`, `$$VID<N>$$`, and `$$ATT<N>$$` wire IDs. */
 export class SessionAtomRefs {
-	#nextImage = 0;
-	#nextVideo = 0;
-	#nextAttachment = 0;
+	#next: AtomRefCounters = { image: 0, video: 0, attachment: 0 };
 
-	/** Seed counters from persisted branch history so reloaded/rewound sessions never reuse wire IDs. */
-	syncFromBranch(entries: readonly SessionEntry[]): void {
-		this.#nextImage = 0;
-		this.#nextVideo = 0;
-		this.#nextAttachment = 0;
-		for (const entry of entries) {
-			if (entry.type !== "message") continue;
-			this.#observeMessage(entry.message);
-		}
-	}
-
-	/** Observe a queued or appended message so live counters stay ahead of pending messages. */
-	#observeMessage(message: AgentMessage): void {
-		if (message.role === "custom") {
-			if (
-				(message.customType === IMAGE_ATTACHMENT_TYPE || message.customType === VIDEO_ATTACHMENT_TYPE) &&
-				isRecord(message.details)
-			) {
-				const ref = typeof message.details.ref === "number" ? message.details.ref : undefined;
-				if (ref && Number.isSafeInteger(ref) && ref > 0) {
-					if (message.customType === VIDEO_ATTACHMENT_TYPE) {
-						if (ref > this.#nextVideo) this.#nextVideo = ref;
-					} else if (ref > this.#nextImage) {
-						this.#nextImage = ref;
-					}
-				}
-				return;
-			}
-			if (message.customType === SKILL_PROMPT_TYPE && isRecord(message.details)) {
-				if (Array.isArray(message.details.richText)) this.#observeRichText(message.details.richText);
-				if (Array.isArray(message.details.argsRichText)) this.#observeRichText(message.details.argsRichText);
-				return;
-			}
-		}
-		if (message.role === "user" && message.richText) {
-			this.#observeRichText(message.richText);
-		}
-	}
-
-	#observeRichText(rich: RichText): void {
-		for (const part of flattenRichText(rich)) {
-			if (typeof part === "string") continue;
-			if (part.type === "image") {
-				const ref = part.ref ?? part.n;
-				if (ref > this.#nextImage) this.#nextImage = ref;
-			} else if (part.type === "video") {
-				const ref = part.ref ?? part.n;
-				if (ref > this.#nextVideo) this.#nextVideo = ref;
-			} else if (part.type === "paste") {
-				if (part.wrapped) {
-					const ref = part.ref ?? part.n;
-					if (ref > this.#nextAttachment) this.#nextAttachment = ref;
-				}
-				this.#observeRichText(part.content);
-			}
-		}
+	/** Seed counters from the branch's persisted history ({@link atomRefsReducer}). */
+	seed(counters: AtomRefCounters): void {
+		this.#next = { ...counters };
 	}
 
 	/**
@@ -139,11 +159,11 @@ export class SessionAtomRefs {
 			const table = kind === "video" ? videoByLocal : imageByLocal;
 			const current = table.get(localN);
 			if (current !== undefined) return current;
-			const ref = existing ?? (kind === "video" ? ++this.#nextVideo : ++this.#nextImage);
+			const ref = existing ?? (kind === "video" ? ++this.#next.video : ++this.#next.image);
 			if (kind === "video") {
-				if (ref > this.#nextVideo) this.#nextVideo = ref;
-			} else if (ref > this.#nextImage) {
-				this.#nextImage = ref;
+				if (ref > this.#next.video) this.#next.video = ref;
+			} else if (ref > this.#next.image) {
+				this.#next.image = ref;
 			}
 			table.set(localN, ref);
 			return ref;
@@ -159,8 +179,8 @@ export class SessionAtomRefs {
 				if (part.type === "paste") {
 					const content = bindParts(flattenRichText(part.content));
 					if (!part.wrapped) return content === part.content ? part : { ...part, content };
-					const ref = part.ref ?? ++this.#nextAttachment;
-					if (ref > this.#nextAttachment) this.#nextAttachment = ref;
+					const ref = part.ref ?? ++this.#next.attachment;
+					if (ref > this.#next.attachment) this.#next.attachment = ref;
 					return part.ref === ref && content === part.content ? part : { ...part, ref, content };
 				}
 				return part;

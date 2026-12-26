@@ -60,7 +60,13 @@ import type {
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
+import type {
+	ModelFallbackOf,
+	ModelUsageRecord,
+	SessionSpend,
+	UsageStatistics,
+	WritableEntry,
+} from "../session/session-entries";
 import type { SubagentParentInputs } from "../task/persisted-revive";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -236,10 +242,13 @@ export type SessionMessagesDelta =
 /** Run-state transition reported by `subscribeRunState`. */
 export type SessionRunState = "running" | "idle";
 
-/** Change to a mirrored session entry list. */
+/**
+ * Change to a mirrored session entry list. Each entry is a structured clone the receiver owns (`postMessage`): it
+ * keeps no cold mark, a symbol-keyed slot no clone copies, so a write to it is no write to a session manager's entry.
+ */
 export type SessionEntriesDelta =
-	| { readonly kind: "append"; readonly entries: SessionEntry[] }
-	| { readonly kind: "replace"; readonly entries: SessionEntry[] };
+	| { readonly kind: "append"; readonly entries: WritableEntry[] }
+	| { readonly kind: "replace"; readonly entries: WritableEntry[] };
 
 /**
  * Where a worker session's settings come from: the main instance its worker
@@ -348,6 +357,11 @@ export interface SessionViewState {
 	 * starts a watch; main keeps it current from the forwarded event stream.
 	 */
 	activeToolExecutionUpdates: ToolExecutionUpdateEvent[];
+	/**
+	 * `AgentSession.toolCallsSettledUnseen`: the worker session dropped the frames of calls that ended while it was
+	 * away from its agent, whose events main saw none of either; main drops its own such frames when it moves.
+	 */
+	toolCallsSettledUnseen: number;
 }
 
 /** Payload of {@link SessionBridgeProtocol.opened}. */
@@ -413,7 +427,11 @@ export type SessionHostProtocol = {
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	setModelTemporary: RpcMethod<
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
+		[
+			model: Model,
+			thinkingLevel?: ConfiguredThinkingLevel,
+			options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
+		],
 		void
 	>;
 	cycleRoleModels: RpcMethod<

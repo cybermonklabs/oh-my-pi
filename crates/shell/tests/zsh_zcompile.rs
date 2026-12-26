@@ -265,11 +265,11 @@ fn zcompile_digest_and_listing_match_zsh() {
 		// One directory name for both shells: their messages name it.
 		let dir = scratch("digest");
 		let script = format!(
-			r#"unalias run-help which-command 2>/dev/null; d={}/all.zwc
+			r"unalias run-help which-command 2>/dev/null; d={}/all.zwc
 zcompile $d $1 -k $2 $3 -z ${{@[4,-1]}}; print $?
 zcompile -t $d; print $?
 zcompile -t $d ${{1:t}} ${{2:t}}; print $?
-zcompile -t $d ${{1:t}} nope; print $?"#,
+zcompile -t $d ${{1:t}} nope; print $?",
 			dir.display()
 		);
 		let (out, err, st) = run(real, &script, &files);

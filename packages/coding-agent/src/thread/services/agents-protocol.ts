@@ -3,7 +3,7 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
-import type { IrcWaitFilter, UnansweredSend } from "../../irc/bus";
+import type { IrcSend, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type {
 	AdoptOptions,
@@ -21,6 +21,7 @@ import type {
 	RegisterInput,
 	RegistryListener,
 } from "../../registry/agent-registry";
+import type { RosterLookupMark, RosterReuse, RosterWaitScope } from "../../registry/persisted-agents";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RpcMethod } from "../rpc";
 
@@ -68,6 +69,14 @@ export type AgentRegistryProtocol = {
 	awaitsWaitersOn: RpcMethod<[target: string], AwaitWaiter[]>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	awaitsSubscribe: RpcMethod<[listener: () => void], () => void>;
+	/** The persisted roster main keeps for every thread (`PersistedRosterOwner`). */
+	rosterEnsure: RpcMethod<[sessionFileHint: string | null, reuse?: RosterReuse], string | undefined>;
+	rosterLookupMark: RpcMethod<[], RosterLookupMark>;
+	rosterLookupWait: RpcMethod<[scope: RosterWaitScope, mark: RosterLookupMark, waitMs: number], boolean>;
+	rosterSettledRevision: RpcMethod<[rootSessionFile: string, verify?: boolean], number | undefined>;
+	rosterRestorePending: RpcMethod<[rootSessionFile: string, id: string], boolean>;
+	/** A journal writer on the worker stopped or moved, from `before` (to `after`): main's roster is old. */
+	rosterWriterChanged: RpcMethod<[before?: string, after?: string], void>;
 };
 
 /** `AgentLifecycleApi` over the link (the persisted reviver factory and the process exit's teardown stay main-only). */
@@ -89,9 +98,20 @@ export type AgentLifecycleProtocol = {
 
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcDeliveryReceipt>;
+	send: RpcMethod<[msg: IrcSend, orderedSignal?: AbortSignal], IrcDeliveryReceipt>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
+	trackQueuedSend: RpcMethod<
+		[
+			from: string,
+			targets: string[],
+			settled: Promise<void>,
+			broadcast?: boolean,
+			lookupRoot?: () => string | undefined | Promise<string | undefined>,
+		],
+		number
+	>;
+	onQueuedSendSettled: RpcMethod<[to: string, listener: () => void], () => void>;
 	lastMessageAt: RpcMethod<[from: string, to: string], number | undefined>;
 	wait: RpcMethod<
 		[

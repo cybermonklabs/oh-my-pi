@@ -135,6 +135,22 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				})
 			});
 			if let Some(sig) = pending {
+				// bash reaps every child that ended before it runs the `CHLD`
+				// trap (`waitchld`, then `queue_sigchld_trap`); one that ends
+				// while the trap runs owes its run as `super::owe_chld` says.
+				// This shell learns of an exit as the vproc waiting for it polls:
+				// before the first run owed, every other vproc gets its turn and
+				// takes in the exits already there (`Kernel::ask_chld`). Without
+				// it, a trap whose output waits for a writer thread (every pipe on
+				// macOS) saw the rest of a killed pipeline reaped while it ran.
+				if sig == crate::bash::signal::Signal::Chld
+					&& vp.mode.dialect() == Dialect::Bash
+					&& !k.chld_taken.contains(&vp.vpid)
+				{
+					k.ask_chld(vp.vpid);
+					let at = k.ctl.wakes();
+					return park(k, cx, vp, WaitKey::Signal, at);
+				}
 				vp.pending_traps = vp.pending_traps.without(sig);
 				// One run per finished child (bash `run_sigchld_trap`): the next
 				// waits until this one is done. zsh's run is its job's.
@@ -142,6 +158,9 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 					vp.jobs.chld = vp.jobs.chld.saturating_sub(1);
 					if vp.jobs.chld > 0 {
 						vp.pending_traps = vp.pending_traps.with(sig);
+					} else if !k.chld_taken.is_empty() {
+						// The last run owed starts: the next one asks again.
+						k.chld_taken.retain(|&v| v != vp.vpid);
 					}
 					if let Some(z) = vp.zsh.as_mut() {
 						z.chld_own = z.chld_jobs.pop_front();
@@ -311,6 +330,9 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let fresh = vp.frames[fi].scratch.is_none();
 		if fresh && starts {
 			note_command(vp, unit, op);
+			if vp.trap_frames != 0 && unit.mode.dialect() == Dialect::Zsh {
+				super::trap_goes_on(vp);
+			}
 		}
 		// bash's DEBUG trap: before a simple command, `[[ ]]`, `(( ))`, each
 		// arith-for expression, a `case` or `select` command and each `for`
@@ -698,17 +720,16 @@ fn zsh_return_flow(
 
 /// zsh `return` from function frame `target`: when a `TRAPNAL` function's
 /// trap frame is just below it, that frame records the `return`
-/// ([`ScriptKind::Trap`]'s `returned`), so a non-zero status ends the
+/// ([`super::proc::FrameFlags::returned`]), so a non-zero status ends the
 /// interrupted code.
 fn mark_trap_return(vp: &mut Vproc, target: usize) {
-	if let Some(Frame {
-		kind: FrameKind::Script { what: ScriptKind::Trap { returned, .. }, .. },
-		..
-	}) = target
+	let below = target
 		.checked_sub(1)
-		.and_then(|below| vp.frames.get_mut(below))
+		.and_then(|below| vp.frames.get_mut(below));
+	if let Some(frame) = below
+		&& matches!(frame.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. })
 	{
-		*returned = true;
+		frame.flags.set_returned(true);
 	}
 }
 
@@ -926,13 +947,11 @@ fn zsh_subshell_traps(k: &mut Kernel, cx: &mut Cx<'_>, child: &mut Vproc, keep: 
 /// the vproc anyway), and it runs outside the function context when bash
 /// reset it ([`contexts_reset`]).
 fn mark_exit_trap(vp: &mut Vproc, exits: bool, outside: bool) {
-	if let Some(Frame {
-		kind: FrameKind::Script { what: ScriptKind::Trap { exit, outside_functions, .. }, .. },
-		..
-	}) = vp.frames.last_mut()
+	if let Some(frame) = vp.frames.last_mut()
+		&& let FrameKind::Script { what: ScriptKind::Trap { exit, .. }, .. } = &mut frame.kind
 	{
 		*exit |= exits;
-		*outside_functions = outside;
+		frame.flags.set_outside_functions(outside);
 	}
 }
 
@@ -1069,11 +1088,8 @@ fn function_context(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	for f in vp.frames.iter().rev() {
 		match f.kind {
 			FrameKind::Function { .. } => break,
-			FrameKind::Script {
-				what: ScriptKind::Trap { key: TrapKey::Exit, outside_functions, .. },
-				..
-			} => {
-				if outside_functions {
+			FrameKind::Script { what: ScriptKind::Trap { key: TrapKey::Exit, .. }, .. } => {
+				if f.flags.outside_functions() {
 					return false;
 				}
 				break;
@@ -1310,13 +1326,17 @@ fn park(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, key: WaitKey, at: u64) 
 	if vp.blocked.as_ref().is_none_or(|b| b.key != key) {
 		k.emit(cx, (vp.vpid, vp.mode), vp.runs.front(), EventData::Blocked { key: &key });
 	}
+	vp.held_write = matches!(key, WaitKey::Write { .. });
 	vp.blocked = Some(super::proc::Blocked { key, at });
 }
 
 /// Clear the park of `vp` (emitting `Unblocked`). After every op: the
-/// common case, a vproc that was not parked, is one inlined test.
+/// common case, a vproc that was not parked, is one inlined test. Its
+/// held write ([`Vproc::held_write`]) has gone on, also when a wake cleared
+/// `blocked` first.
 #[inline]
 fn unblock(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
+	vp.held_write = false;
 	if vp.blocked.is_some() {
 		unpark(k, cx, vp);
 	}
@@ -1696,9 +1716,9 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		let frame = top_frame(vp);
 		let (status, source, cancel, return_target, exit, returned) = match frame.kind {
 			FrameKind::Script {
-				what: ScriptKind::Trap { status, cancel, return_target, exit, returned, .. },
+				what: ScriptKind::Trap { status, cancel, return_target, exit, .. },
 				..
-			} => (Some(status), false, cancel, return_target, exit, returned),
+			} => (Some(status), false, cancel, return_target, exit, frame.flags.returned()),
 			FrameKind::Script { what: ScriptKind::Source, .. } => {
 				(None, true, None, None, false, false)
 			},
@@ -2416,15 +2436,27 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	let Some(mut f) = vp.frames.pop() else {
 		return;
 	};
-	if let FrameKind::Script { what: ScriptKind::Trap { key, .. }, .. } = &f.kind {
+	if let FrameKind::Script { what: ScriptKind::Trap { key, chld_deferred, .. }, .. } = f.kind {
 		vp.trap_frames = vp.trap_frames.saturating_sub(1);
 		// The `CHLD` run is over: its job is a finished child like any other
 		// ([`super::proc::VprocZsh::chld_own`]). `zsh_pop` below drops the
 		// side table once nothing else is in it.
-		if *key == TrapKey::Signal(crate::bash::signal::Signal::Chld)
+		if key == TrapKey::Signal(crate::bash::signal::Signal::Chld)
 			&& let Some(z) = vp.zsh.as_mut()
 		{
 			z.chld_own = None;
+		}
+		// The runs a `CHLD` trap still owed for children that ended while it
+		// ran ([`super::owe_chld`]) are due now it is over.
+		if chld_deferred > 0 {
+			vp.jobs.chld += u32::from(chld_deferred);
+			vp.pending_traps = vp.pending_traps.with(crate::bash::signal::Signal::Chld);
+		}
+		let chld = crate::bash::store::TrapKey::Signal(crate::bash::signal::Signal::Chld);
+		if key == chld
+			&& let Some(rare) = vp.rare.as_deref_mut()
+		{
+			rare.chld_unreaped.clear();
 		}
 	}
 	if let Some(sc) = f.scratch.take() {
@@ -8364,8 +8396,7 @@ fn push_trap(
 		cancel: None,
 		return_target: None,
 		exit: false,
-		returned: false,
-		outside_functions: false,
+		chld_deferred: 0,
 	});
 	if let Some(frame) = vp.frames.last_mut() {
 		frame.flags.set_frozen(frozen);

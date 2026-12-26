@@ -98,6 +98,8 @@ describe("proactive memory linking", () => {
 		const retiredEpisodic = beam.consolidateToEpisodic(similar("built"), [], "test");
 		expect(beam.invalidate(retiredWorking)).toBe(true);
 		expect(beam.invalidate(retiredEpisodic)).toBe(true);
+		// importFromDict refuses an id the other tier holds, so a bank with ids shared across
+		// tiers (made by an older import) is seeded directly, with the values import would write.
 		beam.importFromDict({
 			working_memory: [
 				{ id: "live-working", content: similar("set up") },
@@ -107,19 +109,20 @@ describe("proactive memory linking", () => {
 				{ id: "retired-both", content: similar("checked"), valid_until: expired },
 				{ id: "superseded-working", content: similar("revised"), superseded_by: "replacement" },
 			],
-			episodic_memory: [
-				{ id: "live-working", content: unrelated, valid_until: expired },
-				{ id: "live-episode", content: similar("reviewed") },
-				{ id: "expired-working", content: unrelated },
-				{
-					id: "superseded-episode",
-					content: similar("verified"),
-					superseded_by: "replacement",
-					valid_until: "2999-01-01T00:00:00.000Z",
-				},
-				{ id: "retired-both", content: similar("checked"), superseded_by: "replacement" },
-			],
 		});
+		const insertEpisodic = beam.db.prepare(
+			`INSERT INTO episodic_memory (id, content, session_id, importance, metadata_json, summary_of, valid_until, superseded_by, scope, veracity, memory_type, trust_tier, event_date_precision, temporal_tags)
+			 VALUES (?, ?, 'default', 0.5, '{}', '', ?, ?, 'session', 'unknown', 'unknown', 'STATED', 'unknown', '[]')`,
+		);
+		for (const [id, content, validUntil, supersededBy] of [
+			["live-working", unrelated, expired, null],
+			["live-episode", similar("reviewed"), null, null],
+			["expired-working", unrelated, null, null],
+			["superseded-episode", similar("verified"), "2999-01-01T00:00:00.000Z", "replacement"],
+			["retired-both", similar("checked"), null, "replacement"],
+		] as const) {
+			insertEpisodic.run(id, content, validUntil, supersededBy);
+		}
 		const next = beam.remember(similar("configured"), { importance: 0.8 });
 		const targets = new Set(
 			graphOf(beam)

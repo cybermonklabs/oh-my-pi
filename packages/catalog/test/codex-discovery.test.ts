@@ -678,7 +678,8 @@ describe("Codex model discovery", () => {
 
 					blocker.run("COMMIT");
 					// The writer lands rows oldest first, so a row the aborted refresh left queued lands first.
-					expect(await writeModelCacheAsync("lock-flush", 1_000, [], true, "flush", cacheDbPath)).toBe("written");
+					const flushed = await writeModelCacheAsync("lock-flush", 1_000, [], true, "flush", cacheDbPath);
+					expect(flushed.outcome).toBe("written");
 				} finally {
 					runSpy.mockRestore();
 					if (blocker.inTransaction) blocker.run("ROLLBACK");

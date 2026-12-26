@@ -30,6 +30,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { sessionReducerReader } from "./helpers/session-reducer-reader";
 import {
 	answer,
 	continuesCachedPrompt,
@@ -92,7 +93,7 @@ function makeFakeSession(deps: FakeSessionDeps) {
 							timestamp: 0,
 						},
 		}));
-	return {
+	const session = {
 		sessionId: deps.sessionId,
 		memoryEnabled: true,
 		settings: deps.settings ?? Settings.isolated(),
@@ -127,6 +128,8 @@ function makeFakeSession(deps: FakeSessionDeps) {
 		isDisposed: false,
 		addDisposer: () => {},
 	};
+	Object.assign(session.sessionManager, sessionReducerReader(session.sessionManager.getEntries));
+	return session;
 }
 
 /** Starts the backend for a fresh fake session; `taskDepth > 0` aliases `parent`. */

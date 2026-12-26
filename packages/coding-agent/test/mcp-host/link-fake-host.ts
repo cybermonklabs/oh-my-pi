@@ -2,6 +2,7 @@
  * A scripted MCP host for `HostLink` tests: every attach hands out an
  * in-memory tunnel whose far end the test plays, message by message.
  */
+import { expect, vi } from "bun:test";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	encodeJsonLine,
@@ -14,7 +15,9 @@ import {
 	type McpServerSpec,
 	type McpTunnel,
 } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCP_SUBSCRIPTION_ACKNOWLEDGED, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import type { MCPRequestOptions } from "@oh-my-pi/pi-coding-agent/mcp/types";
 
 export type Message = Record<string, unknown>;
 
@@ -219,4 +222,80 @@ export function unauthorized(status: 401 | 403 = 401): MCPTransportError {
 /** Let every promise continuation already queued run, without waiting on a clock. */
 export async function settled(): Promise<void> {
 	for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+}
+
+/**
+ * Arm fake timers and make the first `server/discover` register its request deadline 1 ms short, as when
+ * `HostLink.#exchange`'s two clock reads straddle a millisecond. A 50 ms connect timeout then holds the 50 ms
+ * whole-connect timer and the 49 ms request timer; `deliverInner()` fires only the request timer. Requests, replies
+ * and error construction stay the product's.
+ */
+export function selectInnerDiscoveryDeadlineFirst() {
+	vi.useFakeTimers();
+	const clock = Date.now.bind(Date);
+	const schedule = globalThis.setTimeout;
+	const originalRequest = HostLink.prototype.request;
+	const registered = Promise.withResolvers<void>();
+	let selecting = false;
+	let selected = false;
+	let reads = 0;
+	let outerDelay: number | undefined;
+	let innerDelay: number | undefined;
+	let outerDelivered = false;
+	let innerDelivered = false;
+
+	vi.spyOn(Date, "now").mockImplementation(() => {
+		if (!selecting) return clock();
+		reads++;
+		return clock() + (reads >= 2 ? 1 : 0);
+	});
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+		callback: (...args: unknown[]) => void,
+		delay?: number,
+		...args: unknown[]
+	) => {
+		const isInner = selecting;
+		const isOuter = !selecting && delay === 50 && outerDelay === undefined;
+		if (isOuter) outerDelay = delay;
+		if (isInner) innerDelay = delay;
+		const handle = schedule(() => {
+			if (isInner) innerDelivered = true;
+			if (isOuter) outerDelivered = true;
+			callback(...args);
+		}, delay);
+		if (outerDelay !== undefined && innerDelay !== undefined) registered.resolve();
+		return handle;
+	}) as typeof globalThis.setTimeout);
+	vi.spyOn(HostLink.prototype, "request").mockImplementation(function <T>(
+		this: HostLink,
+		method: string,
+		params?: Record<string, unknown>,
+		options?: MCPRequestOptions,
+	): Promise<T> {
+		if (method !== "server/discover" || selected)
+			return originalRequest.call(this, method, params, options) as Promise<T>;
+		selected = true;
+		selecting = true;
+		try {
+			return originalRequest.call(this, method, params, options) as Promise<T>;
+		} finally {
+			selecting = false;
+		}
+	});
+
+	return {
+		registered: registered.promise,
+		deliverInner() {
+			expect(reads).toBe(2);
+			expect(outerDelay).toBe(50);
+			expect(innerDelay).toBe(49);
+			vi.advanceTimersByTime(49);
+		},
+		get innerDelivered() {
+			return innerDelivered;
+		},
+		get outerDelivered() {
+			return outerDelivered;
+		},
+	};
 }

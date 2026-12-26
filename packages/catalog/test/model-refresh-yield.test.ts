@@ -49,8 +49,8 @@ async function cacheDb() {
 		path,
 		cachedNames: (provider = PROVIDER) =>
 			readModelCache(provider, TTL_MS, () => 0, path)?.models.map(model => model.name),
-		writeAsync: (updatedAt: number, models: Model[], signal?: AbortSignal, provider = PROVIDER) =>
-			writeModelCacheAsync(provider, updatedAt, models, true, "fp", path, [], undefined, signal),
+		writeAsync: async (updatedAt: number, models: Model[], signal?: AbortSignal, provider = PROVIDER) =>
+			(await writeModelCacheAsync(provider, updatedAt, models, true, "fp", path, [], undefined, signal)).outcome,
 		write: (updatedAt: number, models: Model[], provider = PROVIDER) =>
 			writeModelCache(provider, updatedAt, models, true, "fp", path),
 		[Symbol.asyncDispose]: () => temp[Symbol.asyncDispose](),

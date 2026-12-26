@@ -63,6 +63,8 @@ const repoRoot = path.join(import.meta.dir, "..");
 /** //:natives-<name> → canonical addon filename (mirrors _ADDONS in BUILD.bazel). */
 export const ADDON_OUTPUTS: Record<string, string> = {
 	"linux-x64": "pi_natives.linux-x64.node",
+	// Not in `all`: only the linux-x64 release binary embeds it, beside linux-x64.
+	"linux-x64-modern": "pi_natives.linux-x64-modern.node",
 	"linux-arm64": "pi_natives.linux-arm64.node",
 	"linux-musl-x64": "pi_natives.linux-x64.node",
 	"linux-musl-arm64": "pi_natives.linux-arm64.node",

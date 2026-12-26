@@ -40,6 +40,7 @@ Root `BUILD.bazel` instantiates one `native_addon` per Bazel-built `(platform, a
 | Target                               | Platform                                    | Canonical output                      |
 | ------------------------------------ | ------------------------------------------- | ------------------------------------- |
 | `//:natives-linux-x64`      | `//bazel/platforms:linux-x64`      | `pi_natives.linux-x64.node`  |
+| `//:natives-linux-x64-modern` | `//bazel/platforms:linux-x64-modern` | `pi_natives.linux-x64-modern.node` |
 | `//:natives-linux-arm64`             | `//bazel/platforms:linux-arm64`             | `pi_natives.linux-arm64.node`         |
 | `//:natives-linux-musl-x64` | `//bazel/platforms:linux-musl-x64` | `pi_natives.linux-x64.node`  |
 | `//:natives-linux-musl-arm64`        | `//bazel/platforms:linux-musl-arm64`        | `pi_natives.linux-arm64.node`         |
@@ -53,7 +54,8 @@ Notes:
 - Windows ARM64 cross-builds from Linux like win32-x64 (msvc toolchain with an aarch64 xwin splat); `release_smoke` runs the resulting binary on `windows-11-arm`. A Windows ARM64 dev host can still build `host` through Cargo/N-API.
 - musl addons **intentionally reuse** the plain `linux-<arch>` filenames — the loader never sees gnu and musl side by side; release jobs keep them in separate invocations/dest dirs (`scripts/bazel-natives.ts` hard-errors on a basename collision within one run).
 - Darwin addons cross-build from Linux too (`//bazel/toolchains/darwin`, below); mac hosts build them with the host Xcode toolchain instead. `release_smoke` runs the release binaries on `macos-15-intel` and `macos-15`.
-- Aggregates: `//:natives-all` (every addon; linux hosts cross-build all of them) and `//:natives-darwin-all`.
+- Aggregates: `//:natives-all` (every addon but `linux-x64-modern`; linux hosts cross-build all of them) and `//:natives-darwin-all`.
+- `linux-x64-modern` is the x86-64-v3 addon that only the linux-x64 release binary embeds, beside `linux-x64`. sami-build.yml's `release_binary` builds both in one call (`bun scripts/bazel-natives.ts linux-x64 linux-x64-modern`); no npm leaf and no upstream CI job carries it, and the host build never makes it.
 
 ### 2) `native_addon` rule (`bazel/defs.bzl`)
 
@@ -66,7 +68,7 @@ Notes:
 
 This mirrors the old cargo `ci` profile. Because the profile lives **in the transition**, a bare `bazel build //:natives-<t>` is always release-grade regardless of `-c`, and every addon shares one cache entry per (platform, source) pair. The rule then symlinks the produced shared library to the loader's canonical `pi_natives.<platform>-<arch>.node` name, scoped under the rule name (`bazel-bin/natives-<t>/…`) so gnu/musl outputs with identical basenames cannot collide at the package level.
 
-Per-target codegen that is not part of the transition lives in `crates/natives/BUILD.bazel` `rustc_flags` selects: `-Ctarget-cpu=x86-64-v2` for x64 (`@platforms//cpu:x86_64`), the napi link args (`-Wl,-undefined,dynamic_lookup` on macOS, `-Wl,-z,nodelete` on linux — `build.rs`/`napi_build::setup()` is deliberately not wired in), `-Ctarget-feature=-crt-static` for musl, and `-Ctarget-feature=+crt-static` for win32 msvc, x64 and arm64 (paired with the `static_link_msvcrt` cc feature enabled in the `native_addon` transition so the C deps compile `/MT` in lock-step — the shipped `.node` then imports no `VCRUNTIME140.dll` from the VC++ Redistributable). The Cargo host path applies the same `+crt-static` policy to local Windows ARM64 builds in `build-bindings.ts`.
+Per-target codegen that is not part of the transition lives in `crates/natives/BUILD.bazel` `rustc_flags` selects: `-Ctarget-cpu=x86-64-v2` for x64 (`@platforms//cpu:x86_64`) and `-Ctarget-cpu=x86-64-v3` for `//bazel/platforms:linux-x64-modern` (`//bazel/variants:x86_64_modern`, a specialization of the x64 key, so Bazel takes it over the x86-64-v2 branch), the napi link args (`-Wl,-undefined,dynamic_lookup` on macOS, `-Wl,-z,nodelete` on linux — `build.rs`/`napi_build::setup()` is deliberately not wired in), `-Ctarget-feature=-crt-static` for musl, and `-Ctarget-feature=+crt-static` for win32 msvc, x64 and arm64 (paired with the `static_link_msvcrt` cc feature enabled in the `native_addon` transition so the C deps compile `/MT` in lock-step — the shipped `.node` then imports no `VCRUNTIME140.dll` from the VC++ Redistributable). The Cargo host path applies the same `+crt-static` policy to local Windows ARM64 builds in `build-bindings.ts`.
 
 ### 3) Platforms and toolchains
 
@@ -261,11 +263,13 @@ Both build and runtime use platform tag:
 
 ## ISA floor (x64 only)
 
-Every x64 target ships one addon built for the x86-64-v2 floor: `crates/natives/BUILD.bazel` adds `-Ctarget-cpu=x86-64-v2 -Ztune-cpu=generic` when the target cpu is `@platforms//cpu:x86_64`. The generic tuning matters for the runtime-dispatched AVX2 code: the x86-64-v2 CPU model tunes for Sandy Bridge, which splits 256-bit loads in half. Hot paths that benefit from AVX2 or newer extensions select them at runtime through CPU-feature detection inside the Rust code, so one binary serves every x64 CPU. Non-x64 targets use the target's default CPU features.
+Every x64 target ships an addon built for the x86-64-v2 floor: `crates/natives/BUILD.bazel` adds `-Ctarget-cpu=x86-64-v2 -Ztune-cpu=generic` when the target cpu is `@platforms//cpu:x86_64`. The generic tuning matters for the runtime-dispatched AVX2 code: the x86-64-v2 CPU model tunes for Sandy Bridge, which splits 256-bit loads in half. Hot paths that benefit from AVX2 or newer extensions select them at runtime through CPU-feature detection inside the Rust code, so one binary serves every x64 CPU. Non-x64 targets use the target's default CPU features.
+
+The linux-x64 release binary also embeds `pi_natives.linux-x64-modern.node`, the `pi_natives` crate built with `-Ctarget-cpu=x86-64-v3` (its dependencies keep their usual codegen). It loads that addon where `/proc/cpuinfo` lists `avx2`, falls back to the x86-64-v2 addon when the modern one fails to load, and takes `PI_NATIVE_VARIANT=modern|baseline` as an override ([CPU variant of the linux-x64 binary](natives-addon-loader-runtime.md#cpu-variant-of-the-linux-x64-binary)).
 
 ### Output filenames
 
-Every target: `pi_natives.<platform>-<arch>.node`. musl addons reuse the gnu filename (`linux-musl-x64` → `pi_natives.linux-x64.node`).
+Every target: `pi_natives.<platform>-<arch>.node`, and `pi_natives.linux-x64-modern.node` for `linux-x64-modern`. musl addons reuse the gnu filename (`linux-musl-x64` → `pi_natives.linux-x64.node`).
 
 ## Runtime flags
 
@@ -281,9 +285,9 @@ Every target: `pi_natives.<platform>-<arch>.node`. musl addons reuse the gnu fil
 
 1. **Init**: the platform tag comes from the compile target (`CROSS_TARGET` for local builds, the release matrix entry for release builds, else the host).
 2. **Candidate set**:
-   - every platform looks for one `pi_natives.<tag>.node` file.
-3. **Validate availability**: that file must exist in `packages/natives/native`.
-4. **Validate release and generate frame + manifest**: require the current stamp or legacy sentinel, compress one deterministic zstd frame (level 19), and emit an in-memory manifest with platform, version and one `file` (filename, decompressed size, SHA-256 and frame path). The loader verifies newly decompressed bytes and extracts into `<getNativesDir()>/<version>/embedded-<sha256>/`, never another build's cached path.
+   - every platform looks for one `pi_natives.<tag>.node` file; a target with `modern` (the linux-x64 release, `scripts/ci-release-build-binaries.ts`) also takes `pi_natives.<tag>-modern.node`, and fails without it.
+3. **Validate availability**: those files must exist in `packages/natives/native`.
+4. **Validate release and generate frames + manifest**: require the current stamp or legacy sentinel on each addon, compress one deterministic zstd frame (level 19) per addon, and emit an in-memory manifest with platform, version, `file` and, with `modern`, `modern` (each: filename, decompressed size, SHA-256 and frame path). The loader verifies newly decompressed bytes and extracts each addon into its own `<getNativesDir()>/<version>/embedded-<sha256>/`, never another build's cached path.
 5. **Runtime extraction ready** for compiled mode.
 
 The frames are a pure function of the addon bytes: no container, file names, or timestamps. A release whose addon only changes its version stamp therefore embeds nearly identical bytes, so consecutive binaries differ only where the addon did. Do not reintroduce tar/gzip or per-build metadata into the embedded data.
@@ -307,7 +311,7 @@ Typical local loop:
 In compiled mode (`PI_COMPILED`, Bun embedded URL markers, or populated embedded manifest):
 
 1. Loader uses `<getNativesDir()>/<packageVersion>` as the version root. The embedded addon's full SHA-256 names its subdirectory, `<version>/embedded-<sha256>/`. Builds with different addon bytes therefore use different paths. The root comes from `@oh-my-pi/pi-natives/natives-dir`, shared with pi-utils ([The natives directory](natives-addon-loader-runtime.md#the-natives-directory)).
-2. If the embedded manifest matches platform and version, the loader selects its one `file`. It decompresses a missing or wrong-sized addon from its embedded `<addon>.node.zst` frame into the hash-named directory. It checks the decompressed bytes against that file's SHA-256 before publication.
+2. If the embedded manifest matches platform and version, the loader selects its `file`, or, in a linux-x64 binary whose CPU variant is `modern`, its `modern` addon with `file` as the fallback. It decompresses a missing or wrong-sized addon from its embedded `<addon>.node.zst` frame into the hash-named directory, the fallback only after the modern addon failed to load. It checks the decompressed bytes against that file's SHA-256 before publication.
 3. Runtime candidate order includes:
    - extracted versioned cache path, if available,
    - flat versioned-cache paths, only when no matching addon is embedded,

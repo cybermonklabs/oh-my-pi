@@ -57,11 +57,15 @@ describe("RPC goal command", () => {
 
 	async function start(options: {
 		continuation: boolean;
-		script?: "complete" | "idle" | "slow" | "slow-idle";
+		script?: "complete" | "idle" | "slow" | "slow-idle" | "budget-abort" | "budget-normalize";
 		plan?: boolean;
 		persist?: boolean;
 		restrict?: boolean;
 		memory?: "mnemopi";
+		typedRace?: "reopen";
+		withdrawGoalStatus?: "active" | "paused" | "dropped";
+		withdrawGoalBudget?: number;
+		scopeHold?: "context" | "budget" | "deferred" | "maintenance";
 	}): Promise<RpcClient> {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-goal-"));
 		const flag = (on?: boolean) => (on ? "1" : "0");
@@ -77,6 +81,10 @@ describe("RPC goal command", () => {
 				GOAL_RPC_PERSIST: flag(options.persist),
 				GOAL_RPC_RESTRICT: flag(options.restrict),
 				GOAL_RPC_MEMORY: options.memory ?? "",
+				GOAL_RPC_TYPED_RACE: options.typedRace ?? "",
+				GOAL_RPC_WITHDRAW_GOAL_STATUS: options.withdrawGoalStatus ?? "",
+				GOAL_RPC_WITHDRAW_GOAL_BUDGET: options.withdrawGoalBudget?.toString() ?? "",
+				GOAL_RPC_SCOPE_HOLD: options.scopeHold ?? "",
 			},
 		});
 		await client.start();
@@ -96,10 +104,13 @@ describe("RPC goal command", () => {
 	}
 
 	/** Resolves once an event matching `match` arrives; dispose to unsubscribe. */
-	function nextEvent(rpc: RpcClient, match: (event: { type: string; message?: { role?: string } }) => boolean) {
+	function nextEvent(
+		rpc: RpcClient,
+		match: (event: { type: string; source?: string; message?: { role?: string } }) => boolean,
+	) {
 		const seen = Promise.withResolvers<void>();
-		const unsubscribe = rpc.onEvent(event => {
-			if (match(event as { type: string; message?: { role?: string } })) seen.resolve();
+		const unsubscribe = rpc.onSessionEvent(event => {
+			if (match(event as { type: string; source?: string; message?: { role?: string } })) seen.resolve();
 		});
 		return { promise: seen.promise, [Symbol.dispose]: unsubscribe };
 	}
@@ -107,6 +118,26 @@ describe("RPC goal command", () => {
 	async function continuationCount(rpc: RpcClient): Promise<number> {
 		const messages = await rpc.getMessages();
 		return messages.filter(message => message.role === "custom" && message.customType === "goal-continuation").length;
+	}
+
+	async function sendTyped(
+		rpc: RpcClient,
+		text: string,
+	): Promise<{ handled?: string; error?: string; output?: string }> {
+		await rpc.promptAndWait(`/goaltest-send ${text}`);
+		return Bun.file(path.join(directory!, "goaltest-send.json")).json();
+	}
+
+	async function userInputs(rpc: RpcClient) {
+		return (await rpc.getMessages())
+			.filter(message => message.role === "user")
+			.map(({ content, tag }) => ({
+				text:
+					typeof content === "string"
+						? content
+						: content.map(block => (block.type === "text" ? block.text : "")).join(""),
+				tag,
+			}));
 	}
 
 	/** Records every prompt_result by id; `statusOf` resolves once that prompt's result has arrived. */
@@ -497,6 +528,381 @@ describe("RPC goal command", () => {
 		// The host prompt re-armed continuation; a goal turn follows it.
 		expect(results).toEqual([false]);
 	}, 30_000);
+
+	test.each([
+		{ transition: "abort", replace: false },
+		{ transition: "switch", replace: false },
+		{ transition: "abort", replace: true },
+		{ transition: "current", replace: false },
+	] as const)(
+		"goal scope context normalization respects $transition (replacement: $replace)",
+		async ({ transition, replace }) => {
+			const rpc = await start({ continuation: false, script: "slow-idle", scopeHold: "context" });
+			if (replace) await rpc.goal("create", { objective: "Original fixture objective" });
+			await rpc.prompt("First run stalls");
+			await rpc.promptAndWait("/goaltest-await-stall");
+			const objective = "Keep the old fixture objective scoped";
+			using held = nextEvent(rpc, event => event.source === "goaltest-scope-held");
+			const sent = rpc.prompt(`/goal ${replace ? "set " : ""}${objective}`, undefined, "steer").then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await withTimeout(held.promise, 10_000, "Goal context did not reach normalization");
+			let laterTurns = 0;
+			const unsubscribe = rpc.onEvent(event => {
+				if (event.type === "agent_start") laterTurns++;
+			});
+			try {
+				if (transition === "abort") {
+					using aborting = nextEvent(rpc, event => event.source === "goaltest-scope-abort");
+					const aborted = rpc.abort();
+					await withTimeout(aborting.promise, 10_000, "Host abort did not start");
+					await Bun.write(path.join(directory!, "goaltest-scope-release"), "");
+					await aborted;
+				} else if (transition === "switch") expect((await rpc.newSession()).cancelled).toBe(false);
+				await Bun.write(path.join(directory!, "goaltest-scope-release"), "");
+				await withTimeout(sent, 10_000, "The held goal context did not finish");
+				if (transition === "current") {
+					expect((await rpc.getState()).queuedMessages.steering).toEqual([objective]);
+					await untilSettled(rpc, "Current goal scope", () => rpc.promptAndWait("/goaltest-release"));
+					expect((await userInputs(rpc)).filter(input => input.text === objective)).toHaveLength(1);
+					expect(
+						(await rpc.getMessages()).some(
+							message => message.role === "custom" && JSON.stringify(message.content).includes(objective),
+						),
+					).toBe(true);
+				} else {
+					expect((await rpc.getState()).queuedMessages.steering).toEqual([]);
+					expect(JSON.stringify(await rpc.getMessages())).not.toContain(objective);
+					expect(laterTurns).toBe(0);
+					await rpc.promptAndWait("Start a fresh fixture turn");
+					expect(JSON.stringify(await rpc.getMessages())).not.toContain(objective);
+				}
+			} finally {
+				unsubscribe();
+				await Bun.write(path.join(directory!, "goaltest-scope-release"), "");
+			}
+		},
+		30_000,
+	);
+
+	test.each(["abort", "current"] as const)(
+		"goal scope budget normalization respects %s after commitment",
+		async transition => {
+			const rpc = await start({ continuation: false, script: "budget-normalize", scopeHold: "budget" });
+			await rpc.promptAndWait("/goal Group the fixture shapes");
+			await rpc.prompt("Hold a second turn for the budget");
+			await rpc.promptAndWait("/goaltest-await-stall");
+			expect((await rpc.goal("get")).goal?.tokensUsed).toBeGreaterThan(1);
+			using held = nextEvent(rpc, event => event.source === "goaltest-scope-held");
+			await rpc.prompt("/goaltest-send /goal budget 1");
+			await withTimeout(held.promise, 10_000, "Budget steer did not reach normalization");
+			expect((await rpc.goal("get")).goal).toMatchObject({ status: "budget-limited", tokenBudget: 1 });
+			try {
+				if (transition === "abort") {
+					using aborting = nextEvent(rpc, event => event.source === "goaltest-scope-abort");
+					const aborted = rpc.abort();
+					await withTimeout(aborting.promise, 10_000, "Host abort did not start");
+					await Bun.write(path.join(directory!, "goaltest-scope-release"), "");
+					await aborted;
+					await rpc.promptAndWait("/goaltest-await-scope-result");
+				} else {
+					await Bun.write(path.join(directory!, "goaltest-scope-release"), "");
+					await rpc.promptAndWait("/goaltest-await-scope-result");
+					await untilSettled(rpc, "Current budget scope", () => rpc.promptAndWait("/goaltest-release"));
+				}
+				expect(await Bun.file(path.join(directory!, "goaltest-send.json")).json()).toMatchObject({
+					handled: "command",
+				});
+				expect((await rpc.goal("get")).goal).toMatchObject({ status: "budget-limited", tokenBudget: 1 });
+				await rpc.promptAndWait("Start a fresh fixture turn");
+				expect(
+					(await rpc.getMessages()).some(
+						message => message.role === "custom" && message.customType === "goal-budget-limit",
+					),
+				).toBe(transition === "current");
+			} finally {
+				await Bun.write(path.join(directory!, "goaltest-scope-release"), "");
+			}
+		},
+		30_000,
+	);
+
+	test.each([
+		{ ingress: "rpc", wait: "deferred", transition: "switch" },
+		{ ingress: "extension", wait: "deferred", transition: "switch" },
+		{ ingress: "rpc", wait: "maintenance", transition: "switch" },
+		{ ingress: "extension", wait: "maintenance", transition: "switch" },
+		{ ingress: "rpc", wait: "deferred", transition: "abort" },
+		{ ingress: "extension", wait: "deferred", transition: "abort" },
+		{ ingress: "rpc", wait: "deferred", transition: "current" },
+		{ ingress: "extension", wait: "deferred", transition: "current" },
+	] as const)(
+		"goal scope objective via $ingress respects $transition during $wait admission",
+		async ({ ingress, wait, transition }) => {
+			const rpc = await start({ continuation: false, script: "idle", scopeHold: wait });
+			const objective = "Keep the receiving fixture objective";
+			using held = nextEvent(rpc, event => event.source === "goaltest-scope-held");
+			const sent =
+				ingress === "extension"
+					? rpc.prompt(`/goaltest-send /goal ${objective}`)
+					: rpc.prompt(`/goal ${objective}`);
+			const outcome = sent.then(
+				result => ({ result }),
+				(error: unknown) => ({ error }),
+			);
+			await withTimeout(held.promise, 10_000, "The committed objective did not reach native admission");
+			expect((await rpc.goal("get")).goal).toMatchObject({ objective, status: "active" });
+			expect(await userInputs(rpc)).toEqual([]);
+			let laterTurns = 0;
+			const unsubscribe = rpc.onEvent(event => {
+				if (event.type === "agent_start") laterTurns++;
+			});
+			try {
+				if (transition === "switch") expect((await rpc.newSession()).cancelled).toBe(false);
+				else if (transition === "abort") await rpc.abort();
+				await Bun.write(path.join(directory!, "goaltest-scope-release"), "");
+				await withTimeout(outcome, 10_000, "The goal input did not finish");
+				if (ingress === "extension") {
+					await rpc.promptAndWait("/goaltest-await-scope-result");
+					const relayed = await Bun.file(path.join(directory!, "goaltest-send.json")).json();
+					if (transition === "current") expect(relayed).toMatchObject({ handled: "prompt" });
+					else expect(relayed).toMatchObject({ error: expect.any(String) });
+				}
+				await rpc.waitForSettled(10_000);
+				if (transition === "current") {
+					expect((await userInputs(rpc)).map(input => input.text)).toEqual([objective]);
+					expect(laterTurns).toBe(1);
+				} else {
+					expect(await userInputs(rpc)).toEqual([]);
+					expect((await rpc.getMessages()).some(message => message.role === "assistant")).toBe(false);
+					expect(laterTurns).toBe(0);
+					await rpc.promptAndWait("Run only the replacement fixture input");
+					expect((await userInputs(rpc)).map(input => input.text)).toEqual([
+						"Run only the replacement fixture input",
+					]);
+				}
+			} finally {
+				unsubscribe();
+				await Bun.write(path.join(directory!, "goaltest-scope-release"), "");
+			}
+		},
+		30_000,
+	);
+
+	test("typed /goal creates native state and runs the authorized objective once", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const result = await sendTyped(rpc, "/goal Sort three fixture colors");
+		expect((await rpc.goal("get")).goal).toMatchObject({ objective: "Sort three fixture colors", status: "active" });
+		expect(result).toMatchObject({ handled: "prompt" });
+		await rpc.waitForSettled(10_000);
+		expect(await userInputs(rpc)).toEqual([{ text: "Sort three fixture colors", tag: "goaltest-input" }]);
+		expect(await continuationCount(rpc)).toBe(0);
+		expect((await rpc.getMessages()).some(message => message.role === "assistant")).toBe(true);
+	}, 30_000);
+
+	test("typed /goal set replaces an active goal and implicit replacement is refused", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await sendTyped(rpc, "/goal Sort three fixture colors")).toMatchObject({ handled: "prompt" });
+		const original = await rpc.goal("get");
+		expect(await sendTyped(rpc, "/goal Sort three fixture shapes")).toMatchObject({ error: expect.any(String) });
+		expect(await rpc.goal("get")).toEqual(original);
+		expect(await sendTyped(rpc, "/goal set Sort three fixture shapes")).toMatchObject({ handled: "prompt" });
+		expect((await rpc.goal("get")).goal).toMatchObject({ objective: "Sort three fixture shapes", status: "active" });
+		await rpc.waitForSettled(10_000);
+		expect(await userInputs(rpc)).toEqual([
+			{ text: "Sort three fixture colors", tag: "goaltest-input" },
+			{ text: "Sort three fixture shapes", tag: "goaltest-input" },
+		]);
+	}, 30_000);
+
+	test("typed /goal status reads active or empty goal state without starting work", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await sendTyped(rpc, "/goal show")).toMatchObject({
+			handled: "command",
+			output: expect.stringMatching(/no goal/i),
+		});
+		expect(await sendTyped(rpc, "/goal")).toMatchObject({ error: expect.any(String) });
+		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
+		expect(await rpc.getMessages()).toEqual([]);
+
+		expect(await sendTyped(rpc, "/goal Group three fixture shapes")).toMatchObject({ handled: "prompt" });
+		await rpc.waitForSettled(10_000);
+		const goal = await rpc.goal("get");
+		const messages = await rpc.getMessages();
+		for (const text of ["/goal", "/goal show"]) {
+			expect(await sendTyped(rpc, text)).toMatchObject({
+				handled: "command",
+				output: expect.stringContaining("Group three fixture shapes"),
+			});
+		}
+		expect(await rpc.goal("get")).toEqual(goal);
+		expect(await rpc.getMessages()).toEqual(messages);
+	}, 30_000);
+
+	test("typed /goal admits one objective before its opted-in continuation", async () => {
+		const rpc = await start({ continuation: true });
+		expect(await sendTyped(rpc, "/goal Finish the fixture task")).toMatchObject({ handled: "prompt" });
+		await rpc.waitForSettled(10_000);
+		expect((await rpc.goal("get")).goal).toBeNull();
+		const inputs = (await rpc.getMessages()).filter(
+			message =>
+				message.role === "user" || (message.role === "custom" && message.customType === "goal-continuation"),
+		);
+		expect(inputs.map(message => message.role)).toEqual(["user", "custom"]);
+		expect(await userInputs(rpc)).toEqual([{ text: "Finish the fixture task", tag: "goaltest-input" }]);
+	}, 30_000);
+
+	test("typed /goal keeps its tagged steer after withdrawal races with the committed goal", async () => {
+		const rpc = await start({ continuation: false, script: "slow", withdrawGoalStatus: "active" });
+		await rpc.prompt("First run stalls");
+		await rpc.promptAndWait("/goaltest-await-stall");
+		const objective = "Group the fixture shapes";
+		const queued = Promise.withResolvers<void>();
+		const committed = Promise.withResolvers<void>();
+		const unsubscribe = rpc.onSessionEvent(event => {
+			if (event.type === "queue_update" && event.steering.includes(objective)) queued.resolve();
+			if (event.type === "goal_updated" && event.state?.goal.objective === objective) committed.resolve();
+		});
+		const sent = sendTyped(rpc, `/goal ${objective}`);
+		try {
+			await withTimeout(committed.promise, 10_000, "The goal was not committed");
+			expect((await rpc.goal("get")).goal).toMatchObject({ objective, status: "active" });
+			// The outer RPC prompt reports completion only after the run that took the nested Send.
+			await withTimeout(
+				Promise.race([queued.promise, sent.then(result => expect(result).toMatchObject({ handled: "prompt" }))]),
+				10_000,
+				"The goal objective did not enter the native steering queue",
+			);
+			expect((await rpc.getState()).queuedMessages.steering).toEqual([objective]);
+			expect(await Bun.file(path.join(directory!, "goaltest-withdraw.json")).json()).toEqual({
+				withdrawn: [],
+				taken: ["goaltest-input"],
+				goalStatus: "active",
+			});
+			expect(await userInputs(rpc)).toEqual([{ text: "First run stalls", tag: undefined }]);
+			await untilSettled(rpc, "Stalled turn with goal steer", () => rpc.promptAndWait("/goaltest-release"));
+			expect(await sent).toMatchObject({ handled: "prompt" });
+		} finally {
+			unsubscribe();
+		}
+		expect(await userInputs(rpc)).toEqual([
+			{ text: "First run stalls", tag: undefined },
+			{ text: "Group the fixture shapes", tag: "goaltest-input" },
+		]);
+	}, 30_000);
+
+	test.each([
+		{ command: "pause", before: "active", eventStatus: "paused", goal: { status: "paused" } },
+		{ command: "resume", before: "paused", eventStatus: "active", goal: { status: "active" } },
+		{
+			command: "budget 5000",
+			before: "active",
+			eventStatus: "active",
+			goal: { status: "active", tokenBudget: 5000 },
+		},
+		{ command: "drop", before: "active", eventStatus: "dropped", goal: null },
+	] as const)(
+		"typed /goal $command reports a committed management command as taken",
+		async ({ command, before, eventStatus, goal }) => {
+			const rpc = await start({
+				continuation: false,
+				script: "slow-idle",
+				withdrawGoalStatus: eventStatus,
+				withdrawGoalBudget: goal && "tokenBudget" in goal ? goal.tokenBudget : undefined,
+			});
+			await rpc.prompt("/goal Group the fixture shapes");
+			await rpc.promptAndWait("/goaltest-await-stall");
+			if (before === "paused") await rpc.goal("pause");
+			expect((await rpc.goal("get")).goal?.status).toBe(before);
+
+			const result = await sendTyped(rpc, `/goal ${command}`);
+			const current = (await rpc.goal("get")).goal;
+			if (goal) expect(current).toMatchObject(goal);
+			else expect(current).toBeNull();
+			expect(result).toMatchObject({ handled: "command" });
+			expect(await Bun.file(path.join(directory!, "goaltest-withdraw.json")).json()).toEqual({
+				withdrawn: [],
+				taken: ["goaltest-input"],
+				goalStatus: goal?.status ?? null,
+			});
+			await untilSettled(rpc, "Stalled turn after the goal command", () => rpc.promptAndWait("/goaltest-release"));
+			expect(await userInputs(rpc)).toEqual([{ text: "Group the fixture shapes", tag: undefined }]);
+		},
+		30_000,
+	);
+
+	test("typed /goal budget keeps its committed result when a host abort prevents the steer", async () => {
+		const rpc = await start({ continuation: false, script: "budget-abort" });
+		await rpc.promptAndWait("/goal Group the fixture shapes");
+		await rpc.prompt("Hold a second turn for the abort");
+		await rpc.promptAndWait("/goaltest-await-stall");
+		const goal = (await rpc.goal("get")).goal;
+		expect(goal?.status).toBe("active");
+		expect(goal?.tokensUsed).toBeGreaterThan(1);
+
+		const committed = Promise.withResolvers<void>();
+		const unsubscribe = rpc.onSessionEvent(event => {
+			if (event.type === "goal_updated" && event.goal?.status === "budget-limited") committed.resolve();
+		});
+		try {
+			await rpc.prompt("/goaltest-send /goal budget 1");
+			await withTimeout(committed.promise, 10_000, "The reduced goal budget was not committed");
+			await rpc.abort();
+		} finally {
+			unsubscribe();
+		}
+		await rpc.promptAndWait("/goaltest-await-typed-result");
+		expect((await rpc.goal("get")).goal).toMatchObject({ status: "budget-limited", tokenBudget: 1 });
+		expect(await Bun.file(path.join(directory!, "goaltest-send.json")).json()).toMatchObject({
+			handled: "command",
+		});
+		await rpc.promptAndWait("Start a fresh turn after the abort");
+		expect(
+			(await rpc.getMessages()).some(
+				message => message.role === "custom" && message.customType === "goal-budget-limit",
+			),
+		).toBe(false);
+	}, 30_000);
+
+	test("typed /goal is refused by the native host in plan mode", async () => {
+		const rpc = await start({ continuation: true, plan: true });
+		expect(await sendTyped(rpc, "/goal Sort the fixture colors")).toMatchObject({
+			error: expect.stringContaining("Exit plan mode"),
+		});
+		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
+		expect(await rpc.getMessages()).toEqual([]);
+	}, 30_000);
+
+	test("typed /goal refuses stale input after the original transcript was reopened", async () => {
+		const rpc = await start({ continuation: false, script: "idle", persist: true, typedRace: "reopen" });
+		await rpc.promptAndWait("Save this fixture conversation");
+		const original = (await rpc.getState()).sessionId;
+		expect(await sendTyped(rpc, "/goal Sort the fixture colors")).toMatchObject({
+			error: expect.stringContaining("The session changed"),
+		});
+		const transition = await Bun.file(path.join(directory!, "goaltest-reopen.json")).json();
+		expect(transition).toMatchObject({ original, reopened: original });
+		expect(transition.temporary).not.toBe(original);
+		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
+		expect(await userInputs(rpc)).toEqual([{ text: "Save this fixture conversation", tag: undefined }]);
+	}, 30_000);
+
+	test("RPC prompt /goal refuses busy input without queueing and restores a queued invocation on removal", async () => {
+		const rpc = await start({ continuation: false, script: "slow-idle" });
+		await rpc.prompt("First run stalls");
+		await rpc.promptAndWait("/goaltest-await-stall");
+		const invocation = "/goal Sort the fixture colors";
+		expect(await rejectionOf(rpc.prompt(invocation))).toMatchObject({ message: expect.stringContaining("busy") });
+		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
+		await rpc.prompt(invocation, undefined, "followUp");
+		expect((await rpc.goal("get")).goal).toMatchObject({ objective: "Sort the fixture colors", status: "active" });
+		expect(await rpc.removeQueuedMessage(invocation, "followUp")).toMatchObject({ removed: true });
+		await untilSettled(rpc, "Stalled turn after removing the goal input", () =>
+			rpc.promptAndWait("/goaltest-release"),
+		);
+		expect(await userInputs(rpc)).toEqual([{ text: "First run stalls", tag: undefined }]);
+	}, 30_000);
 });
 
 describe("RpcGoalController continuation gate", () => {
@@ -505,7 +911,7 @@ describe("RpcGoalController continuation gate", () => {
 	const C = "goal-continuation";
 
 	/** A session with an active goal; `admit` answers each continuation (default: record and accept). */
-	function fakeSession(admit?: (customType: string) => Promise<boolean>) {
+	function fakeSession(admit?: (customType: string) => Promise<boolean>, onDropNotification?: () => Promise<void>) {
 		let state: GoalModeState | undefined = goalState("o");
 		const admitted: string[] = [];
 		let idle = Promise.withResolvers<void>();
@@ -517,13 +923,16 @@ describe("RpcGoalController continuation gate", () => {
 		resumed.resolve();
 		let threadResumes = 0;
 		const preservedActive: boolean[] = [];
-		const transcript = { id: "t1" };
+		const transcript = { id: "t1", generation: 0 };
 		// AgentSession's settle waits resolve once their flag clears, at once when it already has.
 		const settle = settleFlags();
 		const session = {
 			settings: Settings.isolated({ "goal.continuationModes": ["rpc"] }),
 			// Provider-facing id pinned by the host: must not be used to detect a session change.
 			sessionId: "pinned-provider-id",
+			get sessionGeneration() {
+				return transcript.generation;
+			},
 			sessionManager: {
 				getSessionId: () => transcript.id,
 				buildSessionContext: () =>
@@ -592,21 +1001,24 @@ describe("RpcGoalController continuation gate", () => {
 					await resumed.promise;
 					return state;
 				},
-				createGoal: async ({ objective }: { objective: string }) => goalState(objective, "active", "g2"),
-				resumeGoal: async () => goalState(state!.goal.objective),
+				createGoal: async ({ objective }: { objective: string }) => {
+					state = goalState(objective, "active", "g2");
+					return state;
+				},
+				resumeGoal: async () => {
+					state = goalState(state!.goal.objective);
+					return state;
+				},
 				pauseGoal: async () => {
 					if (state) state = goalState(state.goal.objective, "paused");
 				},
 				dropGoal: async () => {
 					if (!state) return undefined;
 					const dropped = { ...state.goal, status: "dropped" as const };
-					// Mirror the runtime's goal_updated(dropped): observe() queues #exit, which handle("drop") awaits.
-					controller.observe({
-						type: "goal_updated",
-						goal: dropped,
-						state: { ...state, enabled: false, goal: dropped },
-					} as unknown as AgentSessionEvent);
+					const eventState = { ...state, enabled: false, goal: dropped };
 					state = undefined;
+					controller.observe({ type: "goal_updated", goal: dropped, state: eventState });
+					await onDropNotification?.();
 					return dropped;
 				},
 			},
@@ -661,6 +1073,35 @@ describe("RpcGoalController continuation gate", () => {
 			},
 		};
 	}
+
+	test("structured goal drop refuses a response from the transcript switched in during notification", async () => {
+		const committed = Promise.withResolvers<void>();
+		const finishNotification = Promise.withResolvers<void>();
+		const fixture = fakeSession(undefined, async () => {
+			committed.resolve();
+			await finishNotification.promise;
+		});
+		const { controller, session, transcript } = fixture;
+		session.setGoalModeState(goalState("original goal", "paused"));
+		const outcome = controller.handle({ op: "drop" }).then(
+			response => ({ response }),
+			(error: unknown) => ({ error }),
+		);
+		try {
+			await withTimeout(committed.promise, 1_000, "The original goal drop did not reach its notification");
+			expect(fixture.goalState()).toBeUndefined();
+
+			await controller.beginSessionChange();
+			transcript.id = "t2";
+			transcript.generation++;
+			fixture.journalGoal();
+			await controller.endSessionChange();
+			expect(fixture.goalState()?.goal).toMatchObject({ objective: "journaled", id: "j1" });
+		} finally {
+			finishNotification.resolve();
+		}
+		expect(await outcome).toMatchObject({ error: { message: expect.stringContaining("session changed") } });
+	});
 
 	test("a tool enabled during goal mode stays available after pause, resume and drop", async () => {
 		// The RPC client's get_state -> dumpTools path needs the native shellBuiltins export, so this reads

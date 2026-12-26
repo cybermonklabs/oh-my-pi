@@ -24,7 +24,6 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
-import { applyEntryPatches } from "../session/entry-patches";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
 import type { InteractiveModeContext } from "../modes/types";
@@ -686,7 +685,7 @@ export class CollabGuestLink {
 				// message array (/dump, context estimates), and todos current.
 				sessionManager.ingestReplicatedEntry(entry);
 				if (isEntryPatchRecord(entry)) {
-					if (applyEntryPatches([entry], { get: id => sessionManager.getEntry(id) })) {
+					if (sessionManager.applyReplicatedPatches(entry)) {
 						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 					}
 				} else if (entry.type === "message") {

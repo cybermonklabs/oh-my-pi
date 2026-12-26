@@ -2597,10 +2597,11 @@ mod tests {
 	/// writer thread stays there: a later command's line on fd 1 at either
 	/// look shows that the later command ran before
 	/// the earlier command's output was out. Then the pipe is drained, and the
-	/// later command must run. Returns fd 1 while the pipe was held, fd 1 at
-	/// the end, and what the drained pipe held after its fill.
+	/// later command must run. With `traced`, the run has a trace. Returns
+	/// fd 1 while the pipe was held, fd 1 at the end, and what the drained
+	/// pipe held after its fill.
 	#[cfg(target_os = "linux")]
-	fn run_with_held_stderr(script: &str) -> (String, String, String) {
+	fn run_with_held_stderr(script: &str, traced: bool) -> (String, String, String) {
 		use std::os::fd::{AsRawFd, OwnedFd};
 
 		let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2633,7 +2634,13 @@ mod tests {
 				stdout: Some(out_w),
 				stderr: Some(std::fs::File::from(OwnedFd::from(held_w))),
 			};
-			let run = s.run(script, stdio, CancellationToken::new());
+			let events = if traced {
+				Some(Arc::new(crate::bash::trace::RunTrace::new(script)) as Arc<dyn EventSink>)
+			} else {
+				None
+			};
+			let options = RunOptions { events, ..RunOptions::new(script) };
+			let run = s.run_with(options, stdio, CancellationToken::new());
 			let _ = tokio::time::timeout(std::time::Duration::from_secs(20), run).await;
 		});
 		drop(runtime);
@@ -2649,8 +2656,19 @@ mod tests {
 	/// reached fd 2.
 	#[cfg(target_os = "linux")]
 	fn next_command_waits_for_held_stderr(test: &str, script: &str, held: &str) {
+		next_command_waits_for_held_stderr_traced(test, script, held, false);
+	}
+
+	/// [`next_command_waits_for_held_stderr`], with a trace when `traced`.
+	#[cfg(target_os = "linux")]
+	fn next_command_waits_for_held_stderr_traced(
+		test: &str,
+		script: &str,
+		held: &str,
+		traced: bool,
+	) {
 		crate::sys::in_blocking_writer_process(test, || {
-			let (while_held, end, drained) = run_with_held_stderr(script);
+			let (while_held, end, drained) = run_with_held_stderr(script, traced);
 			assert!(
 				!while_held.contains("after"),
 				"the next command ran before the earlier command's output was out: {while_held:?}"
@@ -2668,6 +2686,23 @@ mod tests {
 			concat!(module_path!(), "::a_held_diagnostic_keeps_the_next_command_from_running"),
 			"nosuchcmd; echo after",
 			"not found",
+		);
+	}
+
+	/// The same under a trace, where the command's stderr is tagged with the
+	/// command ([`crate::bash::FdRef::with_tag`]): the settle reaches the
+	/// tagged fd's file.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_held_diagnostic_under_a_trace_keeps_the_next_command_from_running() {
+		next_command_waits_for_held_stderr_traced(
+			concat!(
+				module_path!(),
+				"::a_held_diagnostic_under_a_trace_keeps_the_next_command_from_running"
+			),
+			"nosuchcmd; echo after",
+			"not found",
+			true,
 		);
 	}
 

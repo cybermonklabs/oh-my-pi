@@ -3,23 +3,30 @@
  * navigation: Up steps through rendered items in transcript order, Left jumps
  * to the previous user turn, entries that render nothing (hidden notices) are
  * never selectable, and componentless tool results fold into the turn that
- * rendered their call so rewinding a turn keeps its tool output.
+ * rendered their call so rewinding a turn keeps its tool output. On Tern's
+ * page, every transcript replica the selector replays for display is
+ * disposed: the tail's as soon as `a` replaces it, the rest when it closes.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BranchVariantPath } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/rewind-selector";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import type { TranscriptReplica } from "../src/modes/interactive/transcript-replica";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
+import type { TranscriptBlock } from "../src/ui/shell";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { nativeShell } from "./helpers/native-shell";
+import { interactiveFixture } from "./helpers/ucodingagen25";
 
 const UP = "\x1b[A";
 const DOWN = "\x1b[B";
 const LEFT = "\x1b[D";
 const RIGHT = "\x1b[C";
 const ENTER = "\r";
+const ESCAPE = "\x1b";
 
 function entry(id: string, parentId: string | null, message: AgentMessage): SessionMessageEntry {
 	return {
@@ -348,5 +355,67 @@ describe("RewindSelector", () => {
 			press(RIGHT, DOWN, "a", ENTER, LEFT, ENTER);
 			expect(selected).toEqual(["b1", "u638"]);
 		});
+	});
+});
+
+/** A replica the rewind page made, with a spy on its disposal. */
+interface WatchedReplica {
+	readonly replica: TranscriptReplica;
+	readonly dispose: Mock<() => void>;
+	/** The blocks it replayed, as built. */
+	readonly blocks: readonly TranscriptBlock[];
+}
+
+describe("RewindSelector on Tern's page", () => {
+	const fixture = interactiveFixture("@pi-rewind-replicas-");
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("disposes the replica `a` replaces at once and every replica it replayed when it closes", async () => {
+		const manager = fixture.session.sessionManager;
+		const prompt = (content: string) => manager.appendMessage({ role: "user", content, timestamp: 1 });
+		// Longer than the tail the page replays at open, so `a` replays the whole branch into a new replica.
+		for (let index = 0; index < 640; index++) prompt(`prompt ${index}`);
+		const fork = prompt("fork");
+		const leftBehind = prompt("left behind");
+		manager.branch(fork);
+		// The latest turn has a sibling branch, which the page replays into a replica of its own.
+		prompt("latest");
+
+		const mode = fixture.mode;
+		const made: WatchedReplica[] = [];
+		const create = mode.createTranscriptReplica.bind(mode);
+		vi.spyOn(mode, "createTranscriptReplica").mockImplementation((entries, clipped) => {
+			const replica = create(entries, clipped);
+			made.push({ replica, dispose: vi.spyOn(replica, "dispose"), blocks: replica.blocks() });
+			return replica;
+		});
+		const disposals = () => made.map(({ dispose }) => dispose.mock.calls.length);
+		const listed = () => made.map(({ replica }) => replica.blocks().length);
+		const live = () => made.map(({ blocks }) => blocks.filter(block => !block.node.disposed).length);
+
+		await using ui = await nativeShell(mode.shell);
+		await mode.showUserMessageSelector();
+		// The branch's tail, with the sibling branch beside its latest turn.
+		expect(ui.surface("screen")!.main.at(-1)!.p.role).toBe("omp.rewind.strip");
+		expect(made.map(({ replica }) => replica.turns.length)).toEqual([600, 1]);
+		expect(made[1]!.replica.turns[0]!.entryId).toBe(leftBehind);
+		expect(disposals()).toEqual([0, 0]);
+
+		ui.type("a");
+		// The whole branch's replica replaces the tail's, which lets go of its blocks at once; the sibling's stays.
+		expect(made.map(({ replica }) => replica.turns.length)).toEqual([600, 1, 642]);
+		expect(disposals()).toEqual([1, 0, 0]);
+		expect(listed()[0]).toBe(0);
+		expect(live()).toEqual([0, made[1]!.blocks.length, made[2]!.blocks.length]);
+
+		ui.type(ESCAPE);
+		expect(ui.surface("screen")).toBeUndefined();
+		expect(mode.shell.overlays.open()).toBe(false);
+		// Once each: disposing the tail's replica again would mean the picker still listed it after `a`.
+		expect(disposals()).toEqual([1, 1, 1]);
+		expect(listed()).toEqual([0, 0, 0]);
+		expect(live()).toEqual([0, 0, 0]);
 	});
 });

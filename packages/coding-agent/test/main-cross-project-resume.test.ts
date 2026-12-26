@@ -2,6 +2,9 @@
  * Regression: `--resume <id>` must open a cross-project session in its recorded cwd instead of prompting to
  * fork it into the launch directory. When the recorded directory no longer exists (moved/renamed worktree),
  * `--resume <id>` offers to *move* (re-root) the session rather than opening against a missing directory.
+ *
+ * Prefix cases stub `resolveResumeTarget` with a cross-project match and no continuation. A separate case
+ * exercises the real lookup against a stored cross-project session, including the recorded-cwd decision.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -19,19 +22,15 @@ import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-list
 import * as sessionListingModule from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	__resetDirsFromEnvForTests,
-	getProjectDir,
-	normalizePathForComparison,
-	setAgentDir,
-	setProjectDir,
-} from "@oh-my-pi/pi-utils";
+import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getProjectDir, normalizePathForComparison, setProjectDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "./helpers/settings-test-state";
 
 const SESSION_ID = "019e84ed-b4cc-7000-9c87-5afe6df992c1";
-const savedEnv = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"].map(key => [key, process.env[key]] as const);
 const stubSettings = { get: () => undefined } as unknown as Settings;
 const tempRoots: string[] = [];
 const samePath = (a: string, b: string) => normalizePathForComparison(a) === normalizePathForComparison(b);
+let cleanup: AsyncDisposableStack;
 
 async function tempRoot(prefix: string): Promise<string> {
 	const dir = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -40,18 +39,17 @@ async function tempRoot(prefix: string): Promise<string> {
 }
 
 beforeEach(async () => {
-	setAgentDir(path.join(await tempRoot("omp-xproj-agent-dir-"), "agent"));
+	cleanup = new AsyncDisposableStack();
+	const previousStorage = defaultSessionStorage();
+	cleanup.defer(() => setDefaultSessionStorage(previousStorage));
+	useAgentDir(cleanup, path.join(await tempRoot("omp-xproj-agent-dir-"), "agent"));
 });
 
 afterEach(async () => {
 	vi.restoreAllMocks();
 	// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
 	clearOmpExtensionCliRoots();
-	for (const [key, value] of savedEnv) {
-		if (value === undefined) delete process.env[key];
-		else process.env[key] = value;
-	}
-	__resetDirsFromEnvForTests();
+	await cleanup.disposeAsync();
 	for (const dir of tempRoots.splice(0)) await fsp.rm(dir, { recursive: true, force: true });
 });
 
@@ -87,7 +85,7 @@ async function mockGlobalMatch(cwd: string, { write = true } = {}): Promise<Sess
 			`${JSON.stringify({ type: "session", id: SESSION_ID, cwd, timestamp: new Date(0).toISOString() })}\n`,
 		);
 	}
-	vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue({ scope: "global", session });
+	vi.spyOn(sessionListingModule, "resolveResumeTarget").mockResolvedValue({ session, continuation: undefined });
 	return session;
 }
 
@@ -117,6 +115,32 @@ it("createSessionManager opens a cross-project journal in its recorded cwd witho
 		await result.close();
 	}
 	expect(movePrompt).not.toHaveBeenCalled();
+});
+
+it("createSessionManager opens a session found by the real lookup in another project's directory in its recorded cwd without a relocation prompt", async () => {
+	const existingProject = await tempRoot("omp-xproj-");
+	const other = SessionManager.create(existingProject);
+	other.appendMessage({ role: "user", content: "in the other project", timestamp: 1 });
+	// A session with no assistant turn is written only when asked to.
+	await other.ensureOnDisk();
+	await other.flush();
+	const file = other.getSessionFile();
+	if (!file || !fs.existsSync(file)) throw new Error("Expected persisted session file");
+	const prefix = other.getSessionId().slice(0, 8);
+	await other.close();
+	const movePrompt = vi.fn(async () => "declined" as const);
+	// A spy that calls through: the lookup that runs is the real one.
+	const lookup = vi.spyOn(sessionListingModule, "resolveResumeTarget");
+	const result = await createSessionManager(buildArgs(prefix), "/current/project", stubSettings, movePrompt);
+	if (!result) throw new Error("Expected resumed session manager");
+	try {
+		expect(result.getSessionFile()).toBe(file);
+		expect(result.getCwd()).toBe(existingProject);
+	} finally {
+		await result.close();
+	}
+	expect(movePrompt).not.toHaveBeenCalled();
+	expect(lookup).toHaveBeenCalledTimes(1);
 });
 
 it.each([
@@ -344,7 +368,7 @@ describe("createSessionManager — cross-project --resume relocation (moved work
 		};
 		await moved.close();
 		expect(fs.existsSync(missingProject)).toBe(false);
-		vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue({ scope: "local", session });
+		vi.spyOn(sessionListingModule, "resolveResumeTarget").mockResolvedValue({ session, continuation: undefined });
 
 		const movePrompt = vi.fn(async () => "accepted" as const);
 		const result = (await createSessionManager(

@@ -6,6 +6,7 @@
 
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { logger } from "@oh-my-pi/pi-utils";
 import { clampProviderContextImageBytes } from "../session/provider-image-budget";
@@ -52,7 +53,14 @@ export function wrapStreamFnWithBlobUrlFallback(
 						}
 						continue;
 					}
-					if (event.type === "error" && !sawAttemptContent && event.error.stopReason === "error") {
+					// OpenAI's `cyber_policy` refusal judges the content, not the image source: it ends the request,
+					// which is not sent again with another source.
+					if (
+						event.type === "error" &&
+						!sawAttemptContent &&
+						event.error.stopReason === "error" &&
+						!AIError.isCyberPolicyRefusal(event.error)
+					) {
 						const fallback = clampProviderContextImageBytes(
 							await broker.fallbackContext(attemptContext, model),
 							model,

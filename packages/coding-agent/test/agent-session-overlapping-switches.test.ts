@@ -245,6 +245,9 @@ describe("overlapping session switches", () => {
 		const sessionFile = target.sessionManager.getSessionFile();
 		const pending = await startRefusedSwitch(target, "held");
 		const starting = target.newSession();
+		// It rejects once the refused switch ends, which can be while dispose() still awaits the session file's close:
+		// observe the rejection now, so the event loop does not report it as unhandled before the assertion below.
+		void starting.catch(() => {});
 		const disposing = target.dispose();
 		pending.refuse();
 		await Promise.allSettled([pending.done, disposing]);

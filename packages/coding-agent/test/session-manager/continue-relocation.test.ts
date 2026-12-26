@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { movesConversation } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { writeTerminalBreadcrumb } from "@oh-my-pi/pi-coding-agent/session/session-paths";
@@ -62,6 +63,8 @@ async function header(file: string | undefined) {
 }
 const headerCwd = async (file: string | undefined) => (await header(file))?.cwd;
 const headerId = async (file: string) => (await header(file))?.id;
+/** When `file`'s conversation last moved: the time a resume compares across copies of one session. */
+const lastTurnAt = async (file: string) => (await loadEntriesFromFile(file)).findLast(movesConversation)?.timestamp;
 
 /** Storage on which another live process owns session `ownedId`. */
 function ownedElsewhere(ownedId: string | undefined): FileSessionStorage {
@@ -283,19 +286,62 @@ describe("SessionManager.continueRecent relocation", () => {
 
 	async function reRootsContinuation(): Promise<void> {
 		const oldFile = await persist(cwdA);
-		// A write while another live process owns the session moves it off to a sibling that continues it.
-		const owner = await SessionManager.open(oldFile, undefined, ownedElsewhere(await headerId(oldFile)));
+		const oldId = await headerId(oldFile);
+		// A write while another live process owns the session moves it off to a sibling, a fork.
+		const owner = await SessionManager.open(oldFile, undefined, ownedElsewhere(oldId));
 		owner.appendMessage({ role: "user", content: "after the move-off", timestamp: 2 });
 		await owner.close();
 		const sibling = owner.getSessionFile() ?? "";
 		const newId = owner.getSessionId();
 		expect(sibling).not.toBe(oldFile);
+		const lines = fs.readFileSync(sibling, "utf8").split("\n");
+		const index = lines.findIndex(line => line.includes('"type":"session"'));
+		const { type, id, timestamp, parentSession, continuationOf, ...carried } = JSON.parse(lines[index] ?? "{}");
+		expect(id).not.toBe(oldId);
+		expect(continuationOf).toBeUndefined();
+		// Stands in for an older build's header, whose `continuationOf` the picker and `--continue` still follow.
+		lines[index] = JSON.stringify({ type, id, timestamp, parentSession, continuationOf: oldId, ...carried });
+		fs.writeFileSync(sibling, lines.join("\n"));
 		await leaveA(oldFile, "move");
 
+		const frozen = new Date().toISOString();
+		expect([await lastTurnAt(oldFile), await lastTurnAt(sibling)]).toEqual([frozen, frozen]);
 		const followed: string[] = [];
 		const resumed = await continueFrom(cwdB, undefined, undefined, followed);
 		expect(followed).toEqual([sibling]);
 		expect(resumed.id).toBe(newId);
+		expect(resumed.cwd).toBe(path.resolve(cwdB));
+		expect(JSON.stringify(resumed.entries)).toContain("after the move-off");
+		expect(fs.existsSync(oldFile)).toBe(true);
+	}
+
+	it("re-roots the sibling this terminal moved off to when its directory was renamed", async () => {
+		// Both files' last turns land in the same millisecond, as on a fast machine.
+		setSystemTime(new Date("2026-02-01T00:00:00.000Z"));
+		try {
+			await reRootsMovedOffSibling();
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	async function reRootsMovedOffSibling(): Promise<void> {
+		const oldFile = await persist(cwdA);
+		const owner = await SessionManager.open(oldFile, undefined, ownedElsewhere(await headerId(oldFile)));
+		owner.appendMessage({ role: "user", content: "after the move-off", timestamp: 2 });
+		await owner.close();
+		const sibling = owner.getSessionFile() ?? "";
+		expect(sibling).not.toBe(oldFile);
+		// The move-off pointed this terminal's breadcrumb at the sibling; only the directory moves here.
+		await fsp.rm(cwdB, { recursive: true, force: true });
+		await fsp.rename(cwdA, cwdB);
+
+		const frozen = new Date().toISOString();
+		expect([await lastTurnAt(oldFile), await lastTurnAt(sibling)]).toEqual([frozen, frozen]);
+		const followed: string[] = [];
+		const resumed = await continueFrom(cwdB, undefined, undefined, followed);
+		expect(followed).toEqual([]);
+		expect(resumed.id).toBe(owner.getSessionId());
 		expect(resumed.cwd).toBe(path.resolve(cwdB));
 		expect(JSON.stringify(resumed.entries)).toContain("after the move-off");
 		expect(fs.existsSync(oldFile)).toBe(true);

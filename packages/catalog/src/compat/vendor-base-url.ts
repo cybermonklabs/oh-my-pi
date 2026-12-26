@@ -67,15 +67,17 @@ export function isOpenAIVendorUrl(url: string): boolean {
 /**
  * The address a request for an `openai` model goes to. Another provider keeps
  * `baseUrl`, and so does an address other than OpenAI's own; OpenAI's own
- * address, or none, yields to `OPENAI_BASE_URL` when it is set.
+ * address, or none, yields to `OPENAI_BASE_URL` when it is set. A blank
+ * address (empty or whitespace) is none.
  */
 export function resolveOpenAIVendorBaseUrl(provider: string, baseUrl: string): string;
 export function resolveOpenAIVendorBaseUrl(provider: string, baseUrl: string | undefined): string | undefined;
 export function resolveOpenAIVendorBaseUrl(provider: string, baseUrl: string | undefined): string | undefined {
 	if (provider !== "openai") return baseUrl;
+	const configured = baseUrl?.trim() ? baseUrl : undefined;
 	const fromEnv = openAIBaseUrlFromEnv();
-	if (!fromEnv) return baseUrl || OPENAI_VENDOR_BASE_URL;
-	if (baseUrl && !isOpenAIVendorUrl(baseUrl)) return baseUrl;
+	if (!fromEnv) return configured ?? OPENAI_VENDOR_BASE_URL;
+	if (configured && !isOpenAIVendorUrl(configured)) return configured;
 	return fromEnv;
 }
 

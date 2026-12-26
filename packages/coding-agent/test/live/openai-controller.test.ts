@@ -7,7 +7,6 @@ import type { OpenAILiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/
 import * as codexTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import { extractVisibleAssistantText } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-live";
-import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 
 /** Transport double: connects at once and records the options it was made with. */
 class FakeTransport {
@@ -50,8 +49,6 @@ function call(settings: Record<string, unknown>) {
 		},
 		settings: Settings.isolated(settings),
 		sessionId: "s1",
-		// The session tree's cyber-policy hold, which the call reads before each send to OpenAI; none stands here.
-		cyberPolicyClosure: new CyberPolicyClosure(),
 		subscribe: () => () => {},
 		sendCustomMessage: async () => false,
 	} as unknown as LiveSessionControllerOptions["session"];

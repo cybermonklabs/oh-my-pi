@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { CustomEntry, WritableEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	MemorySessionStorage,
@@ -9,7 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
 
@@ -31,9 +32,11 @@ class ChunkedLandingStorage extends MemorySessionStorage {
 		return super.readText(path);
 	}
 
-	async *readChunks(path: string): AsyncGenerator<Uint8Array> {
+	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
+	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
 		this.chunkReads++;
-		const bytes = new TextEncoder().encode(await super.readText(path));
+		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
+		const bytes = new TextEncoder().encode(await super.readText(path)).subarray(fromByte, end);
 		for (let offset = 0; offset < bytes.length; offset += 7) yield bytes.subarray(offset, offset + 7);
 	}
 
@@ -108,7 +111,7 @@ describe("an atomic publish an entry races on SQL storage (SQLite)", () => {
 	it("lands the rewrite without reading it back and appends the entry after it, once", async () => {
 		using dir = TempDir.createSync("@omp-superseded-sql-");
 		const dsn = `sqlite://${dir.join("sessions.db")}`;
-		const clients = [new SQL(dsn), new SQL(dsn)];
+		const clients = [openTestSqlClient(dsn), openTestSqlClient(dsn)];
 		try {
 			const storage = await SqlSessionStorage.create({ client: clients[0]! });
 			const other = await SqlSessionStorage.create({ client: clients[1]! });
@@ -137,11 +140,12 @@ describe("an atomic publish an entry races on SQL storage (SQLite)", () => {
 			// Another store writes the same bytes again right after the first chunk of any read-back.
 			let readingBack = false;
 			let raced = false;
-			store.readChunks = (filePath, fromByte) =>
+			store.readChunks = (filePath: string, ...rest: unknown[]) =>
 				(async function* () {
-					for await (const chunk of readChunks(filePath, fromByte)) {
+					for await (const chunk of Reflect.apply(readChunks, storage, [filePath, ...rest])) {
 						yield chunk;
-						if (!readingBack || raced) continue;
+						// After a chunk of bytes: a stored read's start record holds none.
+						if (!readingBack || raced || !(chunk instanceof Uint8Array)) continue;
 						raced = true;
 						await other.refresh();
 						const landed = await other.readText(filePath);
@@ -153,7 +157,7 @@ describe("an atomic publish an entry races on SQL storage (SQLite)", () => {
 			// A rewrite that prunes an entry, and an entry recorded and flushed while its publish is in flight.
 			const pruned = manager.getEntries().find(entry => entry.type === "custom");
 			if (pruned?.type !== "custom") throw new Error("Expected a custom entry");
-			pruned.data = "pruned";
+			(pruned as WritableEntry<CustomEntry>).data = "pruned";
 			const rewrite = manager.rewriteEntries();
 			await parked.promise;
 			manager.appendCustomEntry("during_rewrite", { data: "x" });

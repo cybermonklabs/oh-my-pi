@@ -17,6 +17,7 @@ import {
 	collectToolCalls,
 	entrySearchText,
 	formatToolCall,
+	isToolCallOnlyReply,
 	joinTextContent,
 	modelUsageLabel,
 	SEARCH_TEXT_LIMIT,
@@ -135,6 +136,51 @@ interface MessageLike {
 
 function messageOf(entry: SessionTreeEntry): MessageLike | undefined {
 	return entry.type === "message" && "message" in entry ? (entry.message as MessageLike) : undefined;
+}
+
+/**
+ * Whether entry tab `tab` shows `entry`, before a search: a reply that only calls tools is hidden unless it is the
+ * current leaf, and each tab keeps its kinds of entry. For each row it tests it reads the text of a reply and, on the
+ * user-only tab, the content of a custom message. `labeled` is read on the labeled tab only.
+ */
+export function entryTabShows(
+	entry: SessionTreeEntry,
+	tab: TreeFilterMode,
+	leaf: boolean,
+	labeled: () => boolean,
+): boolean {
+	const message = messageOf(entry);
+	if (message?.role === "assistant" && !leaf && isToolCallOnlyReply(message)) return false;
+	const settings = SETTINGS_ENTRIES[entry.type] === true;
+	switch (tab) {
+		case "user-only":
+			return isUserRequestEntry(entry);
+		case "no-tools":
+			return !settings && message?.role !== "toolResult";
+		case "labeled-only":
+			return labeled();
+		case "all":
+			return true;
+		default:
+			return !settings;
+	}
+}
+
+/** A native item's node and role. */
+interface ItemKind {
+	readonly node: TspPickerItem["node"];
+	readonly role?: string;
+}
+
+/** The native item kind of `entry`. */
+function itemKind(entry: SessionTreeEntry): ItemKind {
+	if (isUserRequestEntry(entry)) return { node: "user" };
+	const message = messageOf(entry);
+	if (message?.role === "assistant") return { node: "assistant" };
+	if (message?.role === "toolResult") return { node: "tool", role: `omp.tool.${message.toolName}` };
+	if (message?.role === "bashExecution") return { node: "tool", role: "omp.tool.bash" };
+	if (message?.role === "pythonExecution") return { node: "tool", role: "omp.tool.eval" };
+	return { node: "marker" };
 }
 
 const normalize = (text: string): string => text.replace(/[\n\t]/g, " ").trim();
@@ -353,7 +399,9 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const everyNode = (): boolean => true;
 	const { rows } = layout(everyNode, everyNode);
 	const nodeById = new Map(rows.map(row => [row.node.entry.id, row.node]));
-	const branches = branchRows(props.roots, nodeById, leafId);
+	let branchesBuilt: Row[] | undefined;
+	/** The Branches tab's rows, built when first needed: a picker that never shows them reads nothing for them. */
+	const branches = (): Row[] => (branchesBuilt ??= branchRows(props.roots, nodeById, leafId));
 	const childOrder = new Map<TreeSelectorNode, readonly TreeSelectorNode[]>();
 	/** `node`'s children as rendered (the branch holding the current leaf first). */
 	const orderedChildren = (node: TreeSelectorNode): readonly TreeSelectorNode[] => {
@@ -371,7 +419,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		props.initialFilterMode && props.initialFilterMode !== "branches" ? props.initialFilterMode : "default";
 	// A session that never branched has no graph to show: it opens on the entry list.
 	const filter = signal<TreeFilterMode>(
-		props.initialFilterMode === "branches" && branches.length < 2
+		props.initialFilterMode === "branches" && branches().length < 2
 			? entryFilter
 			: (props.initialFilterMode ?? "default"),
 	);
@@ -380,29 +428,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const labelEditor = signal<{ entryId: string; line: LineState } | null>(null);
 
 	const passes = (row: Row): boolean => {
-		const node = row.node;
-		const entry = node.entry;
-		const message = messageOf(entry);
-		if (message?.role === "assistant" && entry.id !== leafId) {
-			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
-			if (!joinTextContent(message.content).trim() && !stopped) return false;
-		}
-		const settings = SETTINGS_ENTRIES[entry.type] === true;
-		switch (filter()) {
-			case "user-only":
-				if (!isUserRequestEntry(entry)) return false;
-				break;
-			case "no-tools":
-				if (settings || message?.role === "toolResult") return false;
-				break;
-			case "labeled-only":
-				if (!labels().has(entry.id)) return false;
-				break;
-			case "all":
-				break;
-			default:
-				if (settings) return false;
-		}
+		const entry = row.node.entry;
+		if (!entryTabShows(entry, filter(), entry.id === leafId, () => labels().has(entry.id))) return false;
 		const tokens = search().text.toLowerCase().split(/\s+/).filter(Boolean);
 		if (tokens.length === 0) return true;
 		const text = entrySearchText(entry, labels().get(entry.id));
@@ -430,7 +457,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			node => shown.has(node.entry.id),
 		);
 	});
-	const visible = computed(() => (filter() === "branches" ? branches.filter(passesBranch) : entryLayout().rows));
+	const visible = computed(() => (filter() === "branches" ? branches().filter(passesBranch) : entryLayout().rows));
 
 	/** The nearest visible row for `id`: itself, else its closest visible ancestor, else the first row. */
 	const nearestVisible = (id: string | null): string | null => {
@@ -467,12 +494,19 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	};
 	// Each entry's graph row: the first row (top to bottom) at or under it. A split precedes its branches, so the
 	// entries above a split take it and those below take the end of their branch.
-	const branchRowOf = new Map<string, string>();
-	for (const row of branches)
-		for (let id: string | null | undefined = row.node.entry.id; id && !branchRowOf.has(id); id = parentOf.get(id))
-			branchRowOf.set(id, row.node.entry.id);
+	let branchRowOf: Map<string, string> | undefined;
 	/** The graph row of `id`'s branch, or of the nearest entry above it on one (bookkeeping no branch carries). */
 	const rowOf = (id: string | null): string | undefined => {
+		if (!branchRowOf) {
+			branchRowOf = new Map();
+			for (const row of branches())
+				for (
+					let at: string | null | undefined = row.node.entry.id;
+					at && !branchRowOf.has(at);
+					at = parentOf.get(at)
+				)
+					branchRowOf.set(at, row.node.entry.id);
+		}
 		for (let at: string | null | undefined = id; at; at = parentOf.get(at)) {
 			const row = branchRowOf.get(at);
 			if (row) return row;
@@ -689,21 +723,23 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const depthOf = new Map(shown.map(row => [row.node.entry.id, row.depth]));
 		return rows.map(row => {
 			const entry = row.node.entry;
-			const message = messageOf(entry);
-			let kind: TspPickerItem["node"] = "marker";
-			let role: string | undefined;
-			if (isUserRequestEntry(entry)) kind = "user";
-			else if (message?.role === "assistant") kind = "assistant";
-			else if (message?.role === "toolResult") [kind, role] = ["tool", `omp.tool.${message.toolName}`];
-			else if (message?.role === "bashExecution") [kind, role] = ["tool", "omp.tool.bash"];
-			else if (message?.role === "pythonExecution") [kind, role] = ["tool", "omp.tool.eval"];
 			const label = labels().get(entry.id);
+			let kind: ItemKind | undefined;
+			// Read when a native terminal takes the item; a plain terminal draws the rows from `term` instead.
 			return {
 				id: entry.id,
-				label: partsOf(entry).map(partSpan),
+				get label() {
+					return partsOf(entry).map(partSpan);
+				},
 				depth: depthOf.get(entry.id) ?? row.depth,
-				node: kind,
-				...(role ? { role } : {}),
+				get node() {
+					kind ??= itemKind(entry);
+					return kind.node;
+				},
+				get role() {
+					kind ??= itemKind(entry);
+					return kind.role;
+				},
 				...(forks.has(entry.id) ? { open: true } : {}),
 				...(label ? { badges: [{ text: rowText(label), tone: "warning" as const }] } : {}),
 				...(activePath.has(entry.id) ? { dot: "accent" as const } : {}),
@@ -712,7 +748,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	};
 	const items = computed<TspPickerItem[]>(() =>
 		filter() === "branches"
-			? branches.map(row => {
+			? branches().map(row => {
 					const facts = row.branch!;
 					const label = labels().get(row.node.entry.id);
 					return {
@@ -789,7 +825,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const lookRows: TreeLookRow[] = shown.map(row => {
 			const id = row.node.entry.id;
 			const facts = row.branch;
-			return {
+			const look = {
 				id,
 				depth: row.depth,
 				branch: row.siblings > 1,
@@ -797,15 +833,23 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				guides: row.guides,
 				active: activePath.has(id),
 				label: labels().get(id),
-				...(facts
-					? {
-							graph: { cells: facts.shape.cells, split: facts.kind === "split" },
-							parts: [
-								facts.kind === "leaf" ? { t: rowText(facts.label), strong: true } : { t: rowText(facts.label) },
-								...(facts.detail ? [{ t: rowText(` · ${facts.detail}`), s: "dim" }] : []),
-							],
-						}
-					: { parts: partsOf(row.node.entry) }),
+			};
+			if (facts) {
+				return {
+					...look,
+					graph: { cells: facts.shape.cells, split: facts.kind === "split" },
+					parts: [
+						facts.kind === "leaf" ? { t: rowText(facts.label), strong: true } : { t: rowText(facts.label) },
+						...(facts.detail ? [{ t: rowText(` · ${facts.detail}`), s: "dim" }] : []),
+					],
+				};
+			}
+			return {
+				...look,
+				// Read when the look draws the row: it draws a window of the rows around the selection.
+				get parts() {
+					return partsOf(row.node.entry);
+				},
 			};
 		});
 		const editor = labelEditor();
@@ -867,10 +911,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	 * the row of the selected entry's branch highlighted; a click selects a row, a double click switches to it.
 	 */
 	function graphPane(): JSXNode {
-		if (branches.length === 0 || !conversationGraphShown()) return null;
+		if (!conversationGraphShown() || branches().length === 0) return null;
 		return (
 			<ConversationGraph
-				rows={() => branches.map(row => row.branch!)}
+				rows={() => branches().map(row => row.branch!)}
 				currentLeaf={leafId ?? undefined}
 				selected={() => rowOf(selected())}
 				onPick={(id, activate) => {

@@ -167,6 +167,8 @@ function renderUsageReports(
  * session-manager tallies.
  */
 export async function buildUsageReportText(runtime: SlashCommandRuntime): Promise<string> {
+	// ACP, RPC and print can read credits before any host scan of a resumed tree has finished.
+	await runtime.session.hydratePersistedSubagents();
 	const sessionAiuLines = formatSessionAiuLines(runtime.session.getSessionStats().aiu);
 	const provider = runtime.session as SlashCommandRuntime["session"] & {
 		fetchUsageReports?: () => Promise<UsageReport[] | null>;

@@ -70,9 +70,10 @@ const SHELL_ONLY_LOCALE: &str = "omp_rsync_latin1";
 /// `localedef`. ISO-8859-1 represents every byte, so rsync 3.5.1 under it
 /// prints a non-ASCII name's bytes (measured: `env -i LOCPATH=… LC_ALL=…
 /// rsync -ai "src/ünï.txt" dst/` prints them) where the C locale escapes
-/// them. `None` on a host without locale sources, which cannot host the
-/// scenario at all: the calling test skips, after this prints
-/// `skipped: <reason>`.
+/// them. `None` when `localedef` cannot build the locale, after a
+/// `skipped: <reason>` diagnostic. Tests that need generated locale data
+/// return; the signal-mask test continues with the `locales` directory
+/// and checks masks and ignored dispositions without that data.
 #[cfg(target_os = "linux")]
 fn shell_only_locale(dir: &Path) -> Option<PathBuf> {
 	let locales = dir.join("locales");
@@ -1733,24 +1734,33 @@ fn a_closed_standard_descriptor_never_becomes_the_answer() {
 	unsafe { std::env::remove_var("LOCPATH") };
 }
 
-/// A query leaves the caller's signal mask as it found it, and leaves an
-/// ignored disposition ignored.
+/// A query leaves the caller's signal mask as it found it, glibc's own
+/// signals 32 and 33 included, and leaves an ignored disposition ignored.
 ///
 /// Blocking every signal across the clone is this code's business and not
 /// the caller's: a mask call whose failure went unchecked used to "restore"
-/// an empty set and hand back a thread with nothing blocked. And resetting
-/// *ignored* dispositions is not `posix_spawn`'s contract — with `SIGPIPE`
-/// ignored in the caller, a utility that raises it and then answers
-/// succeeds under `posix_spawn` and died on signal 13 when this reset it.
+/// an empty set and hand back a thread with nothing blocked, and a restore
+/// through `pthread_sigmask` leaves 32 and 33 out of the set it puts on, so
+/// a caller that had blocked them with the system call got them unblocked.
+/// And resetting *ignored* dispositions is not `posix_spawn`'s contract —
+/// with `SIGPIPE` ignored in the caller, a utility that raises it and then
+/// answers succeeds under `posix_spawn` and died on signal 13 when this
+/// reset it.
+///
+/// The mask checks need only a query that starts the utility, which a
+/// search path holding no locale data starts as well, so they run where
+/// `localedef` cannot build the locale; the answer is checked where it can.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_query_leaves_the_callers_signal_settings_alone() {
+	use crate::host::{GLIBC_SIGNALS, raw_mask};
+
 	if !crate::own_process::own_process() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
-	let shell_path = locales.to_str().unwrap().to_owned();
+	let built = shell_only_locale(dir.path()).is_some();
+	let shell_path = dir.path().join("locales").to_str().unwrap().to_owned();
 	let env = move |key: &str| (key == "LOCPATH").then(|| shell_path.clone());
 	let blocked = |signal| {
 		let mask = nix::sys::signal::SigSet::thread_get_mask();
@@ -1759,24 +1769,42 @@ fn a_query_leaves_the_callers_signal_settings_alone() {
 	let mut usr1 = nix::sys::signal::SigSet::empty();
 	usr1.add(nix::sys::signal::SIGUSR1);
 	usr1.thread_block().unwrap();
+	raw_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
 	// SAFETY: this test has a process of its own (`own_process`); the disposition is
 	// put back below.
 	let kept = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
 	let before = blocked(nix::sys::signal::SIGUSR1);
+	let glibc_before = raw_mask(libc::SIG_BLOCK, 0) & GLIBC_SIGNALS;
 	let answer = crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None);
 	let after = blocked(nix::sys::signal::SIGUSR1);
+	let glibc_after = raw_mask(libc::SIG_BLOCK, 0) & GLIBC_SIGNALS;
 	// A utility that raises the signal the caller ignores, then answers.
 	let program = dir.path().join("locale");
 	crate::testprog::write(&program, "#!/bin/sh\nkill -PIPE $$\nprintf 'UTF-8\\n'\n");
 	let ignored = crate::locale::codeset_from_utility_for_test(&program, "C.UTF-8", &|_| None);
+	let glibc_after_stand_in = raw_mask(libc::SIG_BLOCK, 0) & GLIBC_SIGNALS;
 	// SAFETY: as above.
 	unsafe { libc::signal(libc::SIGPIPE, kept) };
+	raw_mask(libc::SIG_UNBLOCK, GLIBC_SIGNALS);
 	usr1.thread_unblock().unwrap();
-	assert!(matches!(&answer, crate::locale::Codeset::Loaded(found) if found == "ISO-8859-1"), "{answer:?}");
+	if built {
+		assert!(matches!(&answer, crate::locale::Codeset::Loaded(found) if found == "ISO-8859-1"), "{answer:?}");
+	}
 	assert!(before && after, "the caller's mask is its own: before {before}, after {after}");
+	assert_eq!(glibc_before, GLIBC_SIGNALS, "the raw block took");
+	assert_eq!(
+		glibc_after, GLIBC_SIGNALS,
+		"the caller's block on signals 32 and 33 is its own: {glibc_after:#x} of them after the query ({answer:?})"
+	);
 	assert!(
 		matches!(&ignored, crate::locale::Codeset::Loaded(found) if found == "UTF-8"),
 		"an ignored disposition stays ignored: {ignored:?}"
+	);
+	// The stand-in answered, so its query started a utility even on a host
+	// with no `locale` utility of its own, where the first query starts none.
+	assert_eq!(
+		glibc_after_stand_in, GLIBC_SIGNALS,
+		"the stand-in's query left {glibc_after_stand_in:#x} of signals 32 and 33 blocked"
 	);
 }
 

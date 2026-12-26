@@ -585,6 +585,79 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
+		it("surfaces a fallback's failed key read after a fallback the fail-closed reserve policy passes over", async () => {
+			// The reserve fallback is passed over by the reserve policy, not for spent usage, so the walk is still
+			// the walk after the failure, not the step past a spent fallback: the next fallback's key read throws,
+			// and that failure surfaces instead of moving on to the model after it.
+			const thirdFallback = bundled("anthropic", "claude-opus-4-8");
+			stubUsageReads({
+				[formatModelString(FALLBACK)]: {
+					state: "reserve",
+					accounts: [{ credentialId: 1, credentialType: "oauth", state: "reserve", remainingFraction: 0.05 }],
+				},
+			});
+			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+				if (model.provider === NEXT_FALLBACK.provider && model.id === NEXT_FALLBACK.id) {
+					throw new Error("credential command failed");
+				}
+				return getApiKey(model, sessionId, options);
+			});
+			const requestedModels: string[] = [];
+			const run = startSession(
+				createWalkAgent(PRIMARY, requestedModels, ACCOUNT_POLICY_DENIAL),
+				walkSettings(PRIMARY, {
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.fallbackChains": chainOf(FALLBACK, NEXT_FALLBACK, thirdFallback),
+				}),
+			);
+			const notices: string[] = [];
+			run.session.subscribe(event => {
+				if (event.type === "notice") notices.push(event.message);
+			});
+
+			await runTurn(run.session, "Fail on the primary");
+
+			expect(requestedModels).toEqual([formatModelString(PRIMARY)]);
+			expect(run.fallbacks).toEqual([]);
+			expect(notices.some(message => message.includes("credential command failed"))).toBe(true);
+		});
+
+		it("passes over a reserve fallback's failed key read when a spent fallback follows it in the chain", async () => {
+			// A fallback at its reserve is kept for when no candidate after it can serve, so its key is read only
+			// after the walk has passed over the spent fallback after it: that read's failure is passed over too, and
+			// with no other model the turn ends on the primary's denial without reporting it.
+			stubUsageReads({
+				[formatModelString(FALLBACK)]: {
+					state: "reserve",
+					accounts: [{ credentialId: 1, credentialType: "oauth", state: "reserve", remainingFraction: 0.05 }],
+				},
+				[formatModelString(NEXT_FALLBACK)]: depletedRead("usage"),
+			});
+			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+				if (model.provider === FALLBACK.provider && model.id === FALLBACK.id) {
+					throw new Error("credential command failed");
+				}
+				return getApiKey(model, sessionId, options);
+			});
+			const requestedModels: string[] = [];
+			const run = startSession(
+				createWalkAgent(PRIMARY, requestedModels, ACCOUNT_POLICY_DENIAL),
+				walkSettings(PRIMARY, { "retry.fallbackChains": chainOf(FALLBACK, NEXT_FALLBACK) }),
+			);
+			const notices: string[] = [];
+			run.session.subscribe(event => {
+				if (event.type === "notice") notices.push(event.message);
+			});
+
+			await runTurn(run.session, "Fail on the primary");
+
+			expect(requestedModels).toEqual([formatModelString(PRIMARY)]);
+			expect(run.fallbacks).toEqual([]);
+			expect(notices.some(message => message.includes("credential command failed"))).toBe(false);
+		});
+
 		it("switches to the model that only the spent fallback's own chain names", async () => {
 			// The walk's chain ends at the spent Codex model. The check before a
 			// model call would also read the Codex model's own chain, which names

@@ -36,6 +36,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 
 const TIMESTAMP = "2026-11-27T00:00:00.000Z";
@@ -214,14 +215,14 @@ async function sqlStore(
 	if (dir) cleanup.defer(() => dir.remove());
 	const table = `omp_index_entry_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`;
 	const client = (): InstanceType<typeof SQL> =>
-		dir ? new SQL({ adapter: "sqlite", filename: dir.join("sessions.db") }) : new SQL(url);
+		dir ? openTestSqlClient({ adapter: "sqlite", filename: dir.join("sessions.db") }) : new SQL(url);
 	// Registered before any client a store opens, so they run after those end; the stack runs them last first, so
 	// the drops run in the order `_parts`, `_blobs`, `_refs`, the session table, and the dropping client ends after.
 	let dropper: InstanceType<typeof SQL> | undefined;
 	cleanup.defer(async () => {
 		await dropper?.end();
 	});
-	for (const name of [table, `${table}_refs`, `${table}_blobs`, `${table}_parts`]) {
+	for (const name of [table, `${table}_ids`, `${table}_refs`, `${table}_blobs`, `${table}_parts`]) {
 		cleanup.defer(async () => {
 			dropper ??= client();
 			await dropper.unsafe(`DROP TABLE IF EXISTS ${name}`);
@@ -388,6 +389,9 @@ function storeCases(open: (cleanup: AsyncDisposableStack) => Promise<SharedStore
 				await writer.writeText(file, bodyOf(FIRST));
 				const gate = new Gate();
 				const reader = await shared.open(gate);
+				// A store loads no key when it opens: the reader reads the path by its key before the commands are
+				// counted, so every read counted sends the same commands.
+				await reader.refresh({ paths: [file] });
 				gate.arm();
 				expect(await read(reader, file)).toBe(ONE_VERSION[0]);
 
@@ -495,6 +499,8 @@ describe.skipIf(!REDIS_URL)("a Redis store reads a session's title with its byte
 				});
 				await remover.unlink(file);
 				const checker = await shared.open();
+				// A store loads no key when it opens: the checker reads the path by its key first.
+				await checker.refresh({ paths: [file] });
 				const outcome = checker.existsSync(file) ? pairOf(await checker.readText(file)) : "gone";
 				outcomes.push({ point: pointName(point), raced: gate.ran, outcome });
 			}
@@ -625,6 +631,8 @@ describe("IndexedSessionStorage keeps no title in its index", () => {
 			const storage = await SqlSessionStorage.create({ client });
 			const marker = `title-marker-${crypto.randomUUID()}`;
 			const targets = Array.from({ length: 6 }, (_, index) => sessionFile(`held-${index}`));
+			// A store loads no key when it opens: a synchronous write needs its path read by its key first.
+			await storage.refresh({ paths: targets });
 			const bodies = targets.map((_, index) =>
 				titled({ title: `Own title ${index} ${marker}`, source: "auto", updatedAt: TIMESTAMP }),
 			);

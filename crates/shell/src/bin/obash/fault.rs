@@ -546,8 +546,8 @@ impl Injector {
 		Ok(())
 	}
 
-	/// Steps per [`Shell::step`] call: K under `step` and `exec` (a fault at
-	/// every Yield), one under `pause` (every op is a safepoint).
+	/// Ops between faults: K under `step` and `exec` (a fault at every
+	/// Yield), one under `pause` (every op is a safepoint).
 	fn budget(&self) -> Budget {
 		match self.plan {
 			None => Budget::default(),
@@ -557,7 +557,13 @@ impl Injector {
 	}
 
 	/// Run the shell until script `parts.run` finishes; its status. Faults
-	/// are injected at every `Yield` as the plan says.
+	/// are injected at every `Yield` as the plan says. The ops between two
+	/// faults are counted across steps ([`Shell::ops`]): a step that ends
+	/// before its budget (every vproc parked: on a child, on a writer
+	/// thread's settle of its output) does not start the count again, so
+	/// where faults land does not depend on how the shell's output is
+	/// written (on macOS every pipe goes through a writer thread, and a
+	/// script that writes at every command never reached K ops in a step).
 	///
 	/// # Errors
 	///
@@ -567,16 +573,22 @@ impl Injector {
 		let root = Vpid(cfg.vpid_base);
 		let every_k = self.budget();
 		let mut callouts = Callouts::new(&self.parker);
+		// Ops run since the last `Yield`.
+		let mut since = 0u64;
 		let status = loop {
 			// While a deferred snapshot waits, every op is a safepoint.
 			let budget = if self.pending {
 				Budget { max_ops: 1, max_ns: u64::MAX }
 			} else {
-				every_k
+				let left = u64::from(every_k.max_ops).saturating_sub(since);
+				Budget { max_ops: u32::try_from(left).unwrap_or(u32::MAX), ..every_k }
 			};
 			NativeHost::dispatch_signals(&shell.control(), root);
 			callouts.poll(&mut shell, &mut host, &mut store);
-			match shell.step(&mut Cx { host: &mut host, store: &mut store }, budget) {
+			let before = shell.ops();
+			let step = shell.step(&mut Cx { host: &mut host, store: &mut store }, budget);
+			since += shell.ops() - before;
+			match step {
 				Step::Done { run: done, status } if done == run => break status,
 				Step::Done { run, status } => callouts.on_done(&shell, run, status),
 				Step::Call { id, call } => {
@@ -586,11 +598,13 @@ impl Injector {
 					wait_runnable(&mut self.parker, &shell, root, &callouts);
 				},
 				Step::Yield => {
+					since = 0;
 					// A busy shell never parks: notice background exits here.
 					self.parker.poll_exits();
 					let Some(plan) = self.plan else {
 						continue;
 					};
+					let budget = every_k;
 					match plan.mode {
 						Mode::Pause => {
 							if self.coin.chance(1.0 / f64::from(plan.k)) {

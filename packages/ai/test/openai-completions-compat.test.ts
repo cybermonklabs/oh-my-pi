@@ -791,7 +791,7 @@ describe("kimi model detection via detectCompat", () => {
 		});
 	});
 
-	// `requiresAssistantContentForToolCalls` keys directly off the provider-agnostic id match.
+	// Kimi ids match on every provider; Moonshot's own host keeps the "." content placeholder.
 	it.each([moonshot("kimi-k2.5"), moonshot("kimi-k1.5"), moonshot("kimi-k2-5"), openrouter("moonshotai/kimi-k2-5")])(
 		"matches kimi model id %#",
 		model => {
@@ -841,6 +841,156 @@ describe("kimi model detection via detectCompat", () => {
 		});
 		expectFields(payload, { thinking: { type: "enabled", keep: "all" }, stream: true });
 		expect(wireAssistant(payload.messages).reasoning_content).toBe("Read first.");
+	});
+
+	// A tool-call turn with no text and no reasoning keeps its "." placeholders at the Kimi hosts omp
+	// knows: a known host's URL other than Azure OpenAI's, or a host the provider lists in
+	// `endpoint-hosts`, bundled rows or not. At any other address (a gateway, any Azure address) it
+	// sends the turn empty, because Kimi there copies the "." into its next reply. OpenCode handles
+	// reasoning server-side and takes no client reasoning_content (#1071).
+	it.each<[string, string, string, string, string, string | undefined]>([
+		["a gateway, built-in moonshot", "moonshot", "https://gw.example/v1", "kimi-k3.1-pro", "", ""],
+		["Azure AI Foundry", "foundry", "https://my-models.services.ai.azure.com/models", "kimi-k3.1-pro", "", ""],
+		[
+			"Azure AI Foundry's OpenAI v1 route",
+			"foundry",
+			"https://my-models.services.ai.azure.com/openai/v1",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"an Azure OpenAI resource's OpenAI v1 route",
+			"foundry",
+			"https://my-models.openai.azure.com/openai/v1",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		// An Azure resource name can carry another host class's marker (Copilot's `copilot-api.`).
+		[
+			"an Azure OpenAI resource named copilot-api",
+			"foundry",
+			"https://copilot-api.openai.azure.com/openai/v1",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named copilot-api",
+			"foundry",
+			"https://copilot-api.services.ai.azure.com/models",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"an Azure OpenAI resource named copilot-api, with a trailing root dot",
+			"foundry",
+			"https://copilot-api.openai.azure.com./openai/v1",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named copilot-api, with a trailing root dot",
+			"foundry",
+			"https://copilot-api.services.ai.azure.com./models",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named dashscope-team",
+			"foundry",
+			"https://dashscope-team.services.ai.azure.com/openai/v1",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"a proxy whose path names Fireworks",
+			"my-kimi",
+			"https://gw.example/api.fireworks.ai/inference/v1",
+			"kimi-k2.6",
+			".",
+			".",
+		],
+		["Moonshot", "moonshot", "https://api.moonshot.ai/v1", "kimi-k3.1-pro", ".", "."],
+		["OpenRouter", "openrouter", "https://openrouter.ai/api/v1", "moonshotai/kimi-k2.6", ".", "."],
+		["OpenCode Go", "opencode-go", "https://opencode.ai/inference/go/v1", "kimi-k2.6", ".", undefined],
+		["Fireworks", "fireworks", "https://api.fireworks.ai/inference/v1", "kimi-k2.6", ".", "."],
+		["a gateway, as deepseek", "deepseek", "https://gw.example/v1", "kimi-k3.1-pro", "", ""],
+		["Moonshot's URL under a custom provider", "my-kimi", "https://api.moonshot.ai/v1", "kimi-k3.1-pro", ".", "."],
+		["Moonshot China, an endpoint-hosts host", "moonshot", "https://api.moonshot.cn/v1", "kimi-k3.1-pro", ".", "."],
+		["Novita, a catalog host with no URL marker", "novita", "https://api.novita.ai/openai/v1", "kimi-k2.6", ".", "."],
+		[
+			"Novita, with a leading space in the base URL",
+			"novita",
+			" https://api.novita.ai/openai/v1",
+			"kimi-k2.6",
+			".",
+			".",
+		],
+		[
+			"SiliconFlow, an endpoint-hosts host with no bundled rows",
+			"siliconflow",
+			"https://api.siliconflow.com/v1",
+			"moonshotai/Kimi-K2.6",
+			".",
+			".",
+		],
+	])(
+		"sends a bare Kimi tool-call turn at %s with its placeholders",
+		(_name, provider, baseUrl, id, content, reasoning) => {
+			const model = fromGpt4oMini({ provider, baseUrl, id, reasoning: true });
+			const turn = assistantMessage([readCall], { provider: model.provider, model: model.id });
+			const assistant = wireAssistant(convertMessages(model, { messages: [turn] }, model.compat));
+			expect(assistant.content).toBe(content);
+			expect(assistant.reasoning_content).toBe(reasoning);
+		},
+	);
+
+	// Kimi under the `deepseek` provider id sends a text-only turn as Kimi at any gateway does, and its
+	// flags say so: no reasoning field is required on turns without tool calls.
+	it("treats Kimi under the deepseek provider at a gateway as Kimi on a text-only turn", () => {
+		const send = (provider: string) => {
+			const model = fromGpt4oMini({
+				provider,
+				baseUrl: "https://gw.example/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			});
+			const turn = assistantMessage([{ type: "text", text: "Done." }], {
+				provider: model.provider,
+				model: model.id,
+			});
+			return {
+				allTurns: model.compat.requiresReasoningContentForAllAssistantTurns,
+				wire: wireAssistant(convertMessages(model, { messages: [turn] }, model.compat)),
+			};
+		};
+		const asDeepseek = send("deepseek");
+		expect(asDeepseek.allTurns).toBe(false);
+		expect(asDeepseek.wire).toEqual(send("moonshot").wire);
+	});
+
+	// After a switch to Kimi, a gateway replays Claude's tool-turn thinking as Fireworks does; only the
+	// "." placeholders differ. Comparing the two keeps the row true whichever way this base replays
+	// foreign thinking.
+	it("replays a tool-call turn to Kimi at a gateway as at Fireworks after a switch from Claude", () => {
+		const claude = { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" } as const;
+		const replay = (provider: string, baseUrl: string, id: string) => {
+			const model = fromGpt4oMini({ provider, baseUrl, id, reasoning: true });
+			const { messages } = toolReplay(model, [thinking("Check README.", "sig_from_anthropic")], claude);
+			const assistant = wireAssistant(convertMessages(model, { messages }, model.compat));
+			return { content: assistant.content, reasoning: assistant.reasoning_content };
+		};
+		const withoutDot = (value: unknown) => (value === "." ? "" : value);
+		const fireworks = replay("fireworks", "https://api.fireworks.ai/inference/v1", "kimi-k2.6");
+		const gateway = replay("moonshot", "https://gw.example/v1", "kimi-k3.1-pro");
+		expect([fireworks.content, fireworks.reasoning]).toContain(".");
+		expect(gateway).toEqual({ content: withoutDot(fireworks.content), reasoning: withoutDot(fireworks.reasoning) });
 	});
 });
 

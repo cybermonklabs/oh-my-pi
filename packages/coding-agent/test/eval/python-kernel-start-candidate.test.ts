@@ -9,6 +9,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
+import { createProductionChildEnv } from "../../../../scripts/test-env";
 
 // A start probes only when it must choose among several interpreters. Discovery tries every
 // `python3` before `python`, so each fixture puts its `python3` ahead of a working one on PATH.
@@ -39,7 +40,10 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 		let bin: string;
 		let settings: Settings;
 
-		/** Uses real PATH lookup with a fixture `python3`, without changing the process environment. */
+		/**
+		 * Uses real PATH lookup with a fixture `python3`, without changing the process environment. The shell env
+		 * the kernel reads has a home of its own: a Python reads none of the developer's user site-packages there.
+		 */
 		function firstPython(script: string): string {
 			const python = path.join(bin, "python3");
 			fs.writeFileSync(python, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
@@ -52,7 +56,7 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 				shell: "/bin/sh",
 				args: ["-c"],
 				// An explicit empty VIRTUAL_ENV also prevents discovery from consulting an ambient conda env.
-				env: { PATH: searchPath, HOME: process.env.HOME ?? "", VIRTUAL_ENV: "" },
+				env: { ...createProductionChildEnv({ PATH: searchPath }), VIRTUAL_ENV: "" },
 				prefix: undefined,
 			});
 			return python;

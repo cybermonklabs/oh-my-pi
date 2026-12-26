@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type ExtensionModule, extensionModuleCapability } from "@oh-my-pi/pi-coding-agent/capability/extension-module";
 import { type Hook, hookCapability } from "@oh-my-pi/pi-coding-agent/capability/hook";
+import type { Provider } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getCapability, initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
 import { withOmpExtensionRootScope } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
@@ -354,13 +355,28 @@ describe("extensions discovery", () => {
 	});
 
 	it("discoverExtensionPaths only invokes the native extension-module provider (#4198)", async () => {
-		// The extension-module capability has multiple providers
-		// (native, claude, codex, gemini, opencode), but discoverExtensionPaths
-		// only surfaces native-provider paths. Regression: pre-fix it still
-		// invoked every provider's load() and then dropped foreign items,
-		// running four unused directory walks per startup (worst on Windows).
+		// discoverExtensionPaths only surfaces native-provider paths. Regression:
+		// pre-fix it still invoked every extension-module provider's load() and
+		// then dropped foreign items, running unused directory walks per startup
+		// (worst on Windows). Upstream removed the real foreign providers (claude,
+		// codex and opencode in 55237d7e69, gemini in 837854410a), so this case
+		// registers a stand-in for one and removes it when the case ends.
 		const capability = getCapability<ExtensionModule>(extensionModuleCapability.id);
 		expect(capability, "extension-modules capability must be registered").toBeDefined();
+		const standIn: Provider<ExtensionModule> = {
+			id: "foreign-stand-in",
+			displayName: "Foreign stand-in",
+			description: "A foreign extension-module provider discoverExtensionPaths must not walk",
+			priority: 50,
+			load: async () => ({ items: [] }),
+		};
+		capability?.providers.push(standIn);
+		using _standIn = {
+			[Symbol.dispose]() {
+				const at = capability?.providers.indexOf(standIn) ?? -1;
+				if (at !== -1) capability?.providers.splice(at, 1);
+			},
+		};
 
 		const providers = capability?.providers ?? [];
 		const foreignIds = providers.map(p => p.id).filter(id => id !== "native");

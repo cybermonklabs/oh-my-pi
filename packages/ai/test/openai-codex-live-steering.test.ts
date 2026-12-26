@@ -395,6 +395,24 @@ describe("codex live steering", () => {
 		}
 	});
 
+	it("ends a steered response with a whole call at toolUse", async () => {
+		const steered = {
+			type: "response.incomplete",
+			response: {
+				id: "resp_1",
+				status: "incomplete",
+				incomplete_details: { reason: "steered" },
+				usage: DEFAULT_USAGE,
+			},
+		};
+		installScript([created("resp_1"), CALL_ADDED], socket => emit(socket, ACCEPTED, CALL_DONE, steered));
+		const { first, settled } = await steeredTurn("Plan the project", "keep it small");
+
+		// Steering stops a response at an output boundary, so its calls are whole and the turn runs them.
+		expect(settled).toBe("accepted");
+		expect(first.stopReason).toBe("toolUse");
+	});
+
 	it("returns pending tool output to the request that wins the socket; an overlapping one falls back to SSE", async () => {
 		const winnerSent = Promise.withResolvers<void>();
 		let finishWinner = () => {};

@@ -57,6 +57,11 @@ export function resolveExtraCa(): string | undefined {
 	return readPemValue($env.NODE_EXTRA_CA_CERTS, "NODE_EXTRA_CA_CERTS");
 }
 
+/** Test seam: drop the cached PEM text so a follow-up read re-reads the variables. */
+export function __resetExtraCaCache(): void {
+	pemCache.clear();
+}
+
 /**
  * Merge `extraCa` into `init.tls.ca`. When the caller has not supplied a CA
  * list, the runtime default trust store is included alongside the extra bundle —

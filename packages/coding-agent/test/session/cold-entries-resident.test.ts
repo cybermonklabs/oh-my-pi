@@ -16,6 +16,7 @@ import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/sess
 import {
 	type CompactionEntry,
 	CURRENT_SESSION_VERSION,
+	resolveSessionLeafId,
 	type SessionEntry,
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -24,7 +25,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 /** A value whose JSON text is longer than this is a body. */
@@ -212,7 +213,7 @@ const storages: Array<{ name: string; store(dir: string): Promise<StoredSession>
 	{
 		name: "SQLite SQL storage",
 		async store(dir) {
-			const client = new SQL(`sqlite://${path.join(dir, "sessions.db")}`);
+			const client = openTestSqlClient(`sqlite://${path.join(dir, "sessions.db")}`);
 			const storage = await SqlSessionStorage.create({ client });
 			const file = path.join(dir, "sessions", "session.jsonl");
 			await storage.writeText(file, transcript(dir));
@@ -236,6 +237,8 @@ async function holdingEveryEntry(session: StoredSession): Promise<SessionManager
 		...manager.captureState(),
 		header: header as SessionHeader,
 		entries: entries as SessionEntry[],
+		// The leaf a load of these entries takes: the snapshot's own is the empty manager's.
+		leafId: resolveSessionLeafId(entries as SessionEntry[]),
 	});
 	return manager;
 }

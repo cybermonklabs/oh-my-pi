@@ -44,6 +44,7 @@ import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, Usage
 import { AUTO_THINKING } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
+import { callsSettledUnseen, isSettledJobFrame } from "../session/transcript/tool-execution";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { TodoPhase } from "../tools/details/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
@@ -110,7 +111,7 @@ import {
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
-import type { CustomEntry, SessionEntry } from "../session/session-entries";
+import type { CustomEntry, ModelFallbackOf, SessionEntry } from "../session/session-entries";
 import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
 import type { SubagentParentInputs } from "../task/persisted-revive";
@@ -207,7 +208,7 @@ function emptyPublishedState(): PublishedSessionState {
 }
 
 /** View state of a mirror main has not watched yet. */
-export function emptyViewState(): SessionViewState {
+function emptyViewState(): SessionViewState {
 	return {
 		providerSessionId: "",
 		sessionName: undefined,
@@ -218,6 +219,7 @@ export function emptyViewState(): SessionViewState {
 		builtInTools: [],
 		pendingToolResults: [],
 		runToolCallIds: [],
+		toolCallsSettledUnseen: 0,
 		systemPrompt: [],
 		skills: [],
 		rules: null,
@@ -262,6 +264,8 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
+	/** Retain the home worker for a pending command, even after the mirror closes. */
+	readonly retainHome?: () => () => void;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -381,6 +385,9 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
 	readonly tokenRate: TokenRateMirror;
 	readonly #host: SessionHostClient | undefined;
+	readonly #retainHome: (() => () => void) | undefined;
+	readonly #holds = new Set<() => void>();
+	#abandonOn: AbortSignal | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	#state: PublishedSessionState;
@@ -401,6 +408,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
+	/** The calls of {@link #activeUpdates} whose newest update is no background job's last frame. */
+	readonly #unsettledUpdates = new Set<string>();
 	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
 	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
@@ -423,6 +432,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.home = init.home;
 		this.agentId = init.agentId;
 		this.#host = init.host;
+		this.#retainHome = init.retainHome;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
 		this.#state = init.state;
@@ -698,6 +708,21 @@ export class RemoteAgentSession implements AgentViewSession {
 		return [...this.#activeUpdates.values()];
 	}
 
+	unsettledToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[] {
+		return [...this.#unsettledUpdates].flatMap(id => this.#activeUpdates.get(id) ?? []);
+	}
+
+	toolExecutionUpdate(toolCallId: string): ToolExecutionUpdateEvent | undefined {
+		return this.#activeUpdates.get(toolCallId);
+	}
+
+	/** Keeps `update` as its call's newest, and whether the call is still unsettled. */
+	#keepUpdate(update: ToolExecutionUpdateEvent): void {
+		this.#activeUpdates.set(update.toolCallId, update);
+		if (isSettledJobFrame(update.partialResult?.details)) this.#unsettledUpdates.delete(update.toolCallId);
+		else this.#unsettledUpdates.add(update.toolCallId);
+	}
+
 	settleInFlightMessagePersistence(): Promise<void> {
 		if (this.#closed !== undefined) return Promise.resolve();
 		return this.#command("settleInFlightMessagePersistence");
@@ -709,6 +734,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			transcriptFromEntryId: options?.transcriptFromEntryId,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -757,7 +783,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}
@@ -1038,15 +1064,37 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	/** Dispose on the home worker; a session that is already gone counts as disposed. */
-	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
-		if (this.#closed !== undefined) return;
+	/**
+	 * Dispose on the home worker. When the lifecycle stops waiting, release the holds for this
+	 * dispose and any other pending commands, even if the mirror has already closed.
+	 */
+	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
+		const disposing = this.#closed === undefined ? this.#command("dispose", options) : undefined;
+		if (wait) this.#abandonHoldsOn(wait);
+		if (!disposing) return;
 		try {
-			await this.#command("dispose", options);
+			await disposing;
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}
 	}
+
+	#abandonHoldsOn(wait: AbortSignal): void {
+		if (wait.aborted) {
+			this.#dropHolds();
+			return;
+		}
+		if (this.#holds.size === 0 || this.#abandonOn) return;
+		this.#abandonOn = wait;
+		wait.addEventListener("abort", this.#dropHolds, { once: true });
+	}
+
+	readonly #dropHolds = (): void => {
+		for (const release of this.#holds) release();
+		this.#holds.clear();
+		this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
+		this.#abandonOn = undefined;
+	};
 
 	/** Bridge only: merge a state patch from the publisher. */
 	applyPatch(patch: Partial<PublishedSessionState>): void {
@@ -1059,6 +1107,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
 		if (delta.kind === "replace") {
+			// The replaced messages go, so every message entry's object is unpaired again.
 			this.#messages.length = 0;
 			this.#unpairedMessages.clear();
 			this.#unpairedEntries.clear();
@@ -1080,7 +1129,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
-		for (const update of state.activeToolExecutionUpdates) this.#activeUpdates.set(update.toolCallId, update);
+		this.#unsettledUpdates.clear();
+		for (const update of state.activeToolExecutionUpdates) this.#keepUpdate(update);
 		if (entries) this.applyEntries(entries);
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
@@ -1093,13 +1143,33 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#view = { ...this.#view, ...patch };
 		if (patch.restorableQueue) this.#pruneSettled(patch.restorableQueue);
 		if (patch.leafId !== undefined) this.#entryIndex.setLeaf(patch.leafId);
+		if (patch.toolCallsSettledUnseen !== undefined) this.#settleUnseenUpdates();
 		this.#syncViewDerived(patch);
+	}
+
+	/**
+	 * Drops the frames the worker session dropped as it came back to its agent: the forwarded stream carried none of
+	 * the events it missed, so this mirror holds the same stale frames, which the same rule finds from the worker's
+	 * executing calls (sent in the state patch before this view patch) and the job manager both sides read.
+	 */
+	#settleUnseenUpdates(): void {
+		const settled = callsSettledUnseen(
+			this.#unsettledUpdates,
+			id => this.#activeUpdates.get(id),
+			this.#pendingToolCalls,
+			this.getAsyncJobSnapshot()?.running ?? [],
+		);
+		for (const id of settled) {
+			this.#unsettledUpdates.delete(id);
+			this.#activeUpdates.delete(id);
+		}
 	}
 
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
 	applyEntries(delta: SessionEntriesDelta): void {
 		if (this.#closed !== undefined) return;
 		if (delta.kind === "replace") {
+			// The replaced entries go, so every message's object is unpaired again.
 			this.#unpairedEntries.clear();
 			this.#unpairedMessages.clear();
 			for (const message of this.#messages) addUnpaired(this.#unpairedMessages, message);
@@ -1116,6 +1186,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			}
 			return;
 		}
+		// Provisional entries are custom entries: dropping them leaves no message unpaired.
 		const kept = delta.kind === "replace" ? [] : this.#entries.filter(entry => !this.#provisional.has(entry));
 		this.#provisional.clear();
 		this.#entries = [...kept, ...delta.entries];
@@ -1160,7 +1231,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/**
 	 * Bridge only: the home closed the session or died. The mirror keeps its
 	 * last data, reports idle to run-state subscribers that saw it running,
-	 * and drops every listener.
+	 * and drops every listener and what it kept to pair the deltas it no longer applies.
 	 */
 	close(reason: string): void {
 		if (this.#closed !== undefined) return;
@@ -1225,10 +1296,11 @@ export class RemoteAgentSession implements AgentViewSession {
 				this.#state = { ...this.#state, streamMessage: null };
 				return;
 			case "tool_execution_update":
-				this.#activeUpdates.set(event.toolCallId, event);
+				this.#keepUpdate(event);
 				return;
 			case "tool_execution_end":
 				this.#activeUpdates.delete(event.toolCallId);
+				this.#unsettledUpdates.delete(event.toolCallId);
 				return;
 		}
 	}
@@ -1364,11 +1436,23 @@ export class RemoteAgentSession implements AgentViewSession {
 		...args: SessionHostProtocol[K]["args"]
 	): Promise<SessionHostProtocol[K]["result"]> {
 		if (this.#closed !== undefined || !this.#host) throw this.#goneError();
+		// The home sends `closed` before its dispose reply, so the open-session hold can end while this awaits.
+		const release = this.#retainHome?.();
+		if (release) this.#holds.add(release);
 		try {
 			return await this.#host.remote.call(method, ...args);
 		} catch (error) {
 			if (error instanceof RpcClosedError) throw this.#goneError();
 			throw error;
+		} finally {
+			if (release) {
+				this.#holds.delete(release);
+				release();
+				if (this.#holds.size === 0) {
+					this.#abandonOn?.removeEventListener("abort", this.#dropHolds);
+					this.#abandonOn = undefined;
+				}
+			}
 		}
 	}
 }

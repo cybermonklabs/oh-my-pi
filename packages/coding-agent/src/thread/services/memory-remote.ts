@@ -136,6 +136,7 @@ export class RemoteMnemopiSessionState
 		getScopedRecallTargets: "callSync",
 		getGlobalRetainTarget: "callSync",
 		getScopedMemory: "call",
+		hasScopedMemory: "call",
 		editScopedMemory: "call",
 		collectScopedRecallResults: "call",
 		recallResultsScoped: ["call", "collectScopedRecallResults"],

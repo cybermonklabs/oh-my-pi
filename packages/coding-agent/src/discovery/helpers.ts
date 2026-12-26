@@ -1149,10 +1149,14 @@ export function getProjectDiscoveryCeilings(): ReadonlySet<string> {
 	return ceilings;
 }
 
-/** The current user's config roots are never project anchors. */
+/**
+ * The current user's config roots are never project anchors: `~/<PI_CONFIG_DIR>`, also while
+ * `OMP_CONFIG_ROOT` moves the base config root elsewhere, the base config root, and the plugins root.
+ */
 export function isUserConfigRoot(root: string): boolean {
 	const configDir = normalizePathForComparison(path.join(root, SOURCE_PATHS.native.projectDir));
 	return (
+		configDir === normalizePathForComparison(path.join(os.homedir(), getConfigDirName())) ||
 		configDir === normalizePathForComparison(getBaseConfigRoot()) ||
 		configDir === normalizePathForComparison(path.dirname(getPluginsDir()))
 	);

@@ -7,7 +7,7 @@
  * bounded windows of the transcript (`metadataWindowChunks` in
  * registry/persisted-agent-prefix.ts) once its init lies past the first MiB,
  * and a rewrite between two windows changes the size the first one saw, which
- * fails it with `MetadataWindowConflictError`. Either read then starts again
+ * fails it with `SessionReadConflictError` too. Either read then starts again
  * from the transcript's start, so the row shows one body's metadata and
  * metrics, never none; a history read raced on every pass leaves that one row
  * without metrics and the others hydrated. Runs on SQLite always, and on
@@ -17,9 +17,11 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { metadataWindowChunks } from "@oh-my-pi/pi-coding-agent/registry/persisted-agent-prefix";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { SessionReadConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { line, MiB, raceAfterFirstChunk, TIMESTAMP } from "../session/chunked-read-race";
+import { line, MiB, type PartRace, partRace, raceAfterFirstChunk, TIMESTAMP } from "../session/chunked-read-race";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
 
 const ID = "01a1f000-0000-7000-8000-0000000000a1";
@@ -97,7 +99,7 @@ const userTurn = line({
 });
 
 /** A session and its subagent `Worker`'s transcript, written by one store and read through another. */
-async function roster(db: LeaseDb, worker: string[]) {
+async function roster(db: LeaseDb, worker: string[], wrap?: PartRace["wrap"]) {
 	const sessionFile = path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 	const workerFile = path.join(sessionFile.slice(0, -".jsonl".length), "Worker.jsonl");
 	const holder = await db.open({ lease: STILL });
@@ -107,7 +109,7 @@ async function roster(db: LeaseDb, worker: string[]) {
 	);
 	await holder.writeLinesAtomic(workerFile, worker);
 	await holder.drain();
-	const reader = await db.open({ lease: STILL });
+	const reader = await db.open({ lease: STILL, wrap });
 	const rewrite = async (next: string[]) => {
 		await holder.writeLinesAtomic(workerFile, next, { expectedSize: holder.statSync(workerFile).size });
 		await holder.drain();
@@ -139,6 +141,21 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				]).toContainEqual({ requests: metrics?.requests ?? 0, cost: metrics?.cost ?? 0 });
 			}, 120_000);
 
+			it("restores the subagent with one body's metadata when its 1 MiB readSlices statement is raced", async () => {
+				// If this regresses, a parked subagent whose SQL transcript another process rewrote while the hub
+				// loaded is missing from the Agent Hub: its contract line past the first chunk goes unread.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const body = (agent: string, fill: string) => [header, pad(fill), sessionInit(agent), userTurn];
+				const race = partRace();
+				const { sessionFile, reader, rewrite, registry } = await roster(db, body("scout", "a"), race.wrap);
+				race.arm(() => rewrite(body("reviewer", "b")));
+
+				await registerPersistedSubagents(registry, sessionFile, { hydrateHistory: false, storage: reader });
+
+				expect(race.ran).toBe(true);
+				expect(["scout", "reviewer"]).toContain(registry.get("Worker")?.history?.agent ?? "no row");
+			}, 120_000);
+
 			it("restores the subagent with one body's metadata when the metadata read is raced between two windows", async () => {
 				// If this regresses, a parked subagent whose SQL transcript another process rewrote while the hub
 				// loaded is missing from the Agent Hub: its contract line past the first window goes unread.
@@ -152,6 +169,25 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await registerPersistedSubagents(registry, sessionFile, { hydrateHistory: false, storage: reader });
 
 				expect(race.ran).toBe(true);
+				expect(["scout", "reviewer"]).toContain(registry.get("Worker")?.history?.agent ?? "no row");
+			}, 120_000);
+
+			it("fails a window read raced by a rewrite with the shared read conflict, which the roster reads again", async () => {
+				// If this regresses, a caller that reads a transcript again on `SessionReadConflictError` (as
+				// `retryRacedRead` does) fails outright on a metadata window read another store's rewrite cut short.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const body = (agent: string, fill: string) => [header, pad(fill), sessionInit(agent), userTurn];
+				const bodies = [body("reviewer", "b"), body("scout", "a")];
+				const { sessionFile, workerFile, reader, rewrite, registry } = await roster(db, body("scout", "a"));
+				let rewrites = 0;
+				const race = raceAfterFirstWindow(reader, workerFile, () => rewrite(bodies[rewrites++ % 2]));
+
+				const read = Array.fromAsync(metadataWindowChunks(reader, workerFile, MiB));
+
+				await expect(read).rejects.toBeInstanceOf(SessionReadConflictError);
+				race.ran = false;
+				await registerPersistedSubagents(registry, sessionFile, { hydrateHistory: false, storage: reader });
+				expect(rewrites).toBe(2);
 				expect(["scout", "reviewer"]).toContain(registry.get("Worker")?.history?.agent ?? "no row");
 			}, 120_000);
 
@@ -175,12 +211,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				// Every read of Worker's transcript meets a full rewrite after its first chunk.
 				const readChunks = reader.readChunks.bind(reader);
 				let rewrites = 0;
-				spyOn(reader, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+				spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 					(async function* () {
 						let first = true;
-						for await (const chunk of readChunks(chunkPath, fromByte)) {
+						for await (const chunk of Reflect.apply(readChunks, reader, [chunkPath, ...rest])) {
 							yield chunk;
-							if (!first || chunkPath !== workerFile) continue;
+							// After the first chunk of bytes: a stored read's start record holds none.
+							if (!(chunk instanceof Uint8Array) || !first || chunkPath !== workerFile) continue;
 							first = false;
 							rewrites++;
 							await rewrite(body(rewrites % 2 === 0 ? "a" : "b"));

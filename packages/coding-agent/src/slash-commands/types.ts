@@ -73,8 +73,7 @@ export interface SlashCommandRuntime {
 	 * relays a person's command through `sendUserInput` with that origin; commands that send the history to
 	 * a model (`/compact`, `/handoff`) pass it on. The TUI's `handle` adapter leaves it unset: the TUI's
 	 * `/compact` and `/handoff` run their `handleTui` handlers, which pass the origin themselves. Unset when
-	 * the session or an extension runs a command of its own. It changes no behaviour: no command ends the
-	 * session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * the session or an extension runs a command of its own.
 	 */
 	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */
@@ -114,6 +113,22 @@ export interface SlashCommandRuntime {
 	 * `RpcLiveBridge`); hosts without one (ACP, print mode, subagents) answer `/live` as not available.
 	 */
 	live?: SlashCommandLiveHost;
+	/** Run `/goal` through the host's goal controller. Refusals reject the command. */
+	runGoalCommand?: (args: string, options?: GoalCommandOptions) => Promise<GoalCommandResult>;
+}
+
+export interface GoalCommandOptions {
+	queued?: boolean;
+	assertCurrent?: () => void;
+	/** Marks the tagged command taken after journal append, before notifying extensions; storage remains lazy. */
+	onGoalCommitted?: () => void;
+	/** The host retains this reservation and scope guard until the objective is admitted or fails. */
+	onFirstTurnReserved?: (release: () => void, assertCurrent: () => void) => void;
+}
+
+export interface GoalCommandResult {
+	message?: string;
+	prompt?: string;
 }
 
 /** State of a host's live voice call, as `/live status` reports it. */
@@ -155,6 +170,7 @@ export type SlashCommandHost = Pick<
 	| "mcpManager"
 	| "reconnectMcpServer"
 	| "live"
+	| "runGoalCommand"
 >;
 
 /**

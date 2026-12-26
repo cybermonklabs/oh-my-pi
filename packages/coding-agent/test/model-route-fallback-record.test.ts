@@ -20,7 +20,11 @@ import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/p
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { ModelRouter, type RouteCandidate } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { formatRetryFallbackSelector } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
-import { EPHEMERAL_MODEL_CHANGE_ROLE, type ModelChangeEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ModelChangeEntry,
+	SELECTOR_FALLBACK_SERVED_ENTRY_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { sessionHeaderFromPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 import { mintSessionId, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -692,5 +696,38 @@ describe("a flagged entry of another role", () => {
 
 		expect(sessionManager.getLastModelChangeRole({ skipRouterMoves: true })).toBe("smol");
 		expect(sessionManager.getSessionLocalModelChange()).toBeUndefined();
+	});
+});
+
+// `setModelTemporary(model, level, { ephemeral: true, fallbackOf })` writes a flagged entry under the fallback role, as a
+// router move is written. If it reads as a router move, the session forgets the selector its model serves for: the next
+// prompt neither asks for the selector again nor announces the fallback.
+describe("a selector's fallback recorded under the fallback role", () => {
+	const fallbackOf = { selector: SOL_ROUTE, chainKey: SOL_ROUTE, notice: `Model "${SOL_ROUTE}" not started` };
+
+	it("is the session's last model change, with what follows it, and a router move after it is passed over", () => {
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendModelChange(OPUS_ROUTE);
+		const selection = sessionManager.appendModelChange(MINI_ROUTE, EPHEMERAL_MODEL_CHANGE_ROLE, { fallbackOf });
+		sessionManager.appendCustomEntry(SELECTOR_FALLBACK_SERVED_ENTRY_TYPE, { entryId: selection });
+		sessionManager.appendModelChange(OPUS_ROUTE, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: MINI_ROUTE, trigger: "request-error" },
+		});
+		expect({
+			flagged: modelChanges(sessionManager).find(entry => entry.id === selection)?.resolvedModelIsFallback,
+			last: sessionManager.getLastModelChange()?.id,
+			fallbackOf: sessionManager.getLastModelChange()?.fallbackOf,
+			after: sessionManager.getAfterLastModelChange(),
+		}).toEqual({ flagged: true, last: selection, fallbackOf, after: { served: true, noticed: false } });
+	});
+
+	it("is passed over without `fallbackOf`, as the router's move it then is", () => {
+		// The control: the same flagged entry under the same role, written by the router.
+		const sessionManager = SessionManager.inMemory();
+		const assigned = sessionManager.appendModelChange(OPUS_ROUTE);
+		sessionManager.appendModelChange(MINI_ROUTE, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: OPUS_ROUTE, trigger: "request-error" },
+		});
+		expect(sessionManager.getLastModelChange()?.id).toBe(assigned);
 	});
 });

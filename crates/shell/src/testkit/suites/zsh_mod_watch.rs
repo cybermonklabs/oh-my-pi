@@ -85,7 +85,11 @@ fn zsh_mod_watch_entries_select_users_lines_and_hosts() {
 		assert_eq!(err, "", "{watch}");
 		let mut users: Vec<&str> = out.lines().map(str::trim_end).collect();
 		users.sort_unstable();
-		let got: String = users.iter().map(|u| format!("{u} ")).collect();
+		let got = users.iter().fold(String::new(), |mut got, u| {
+			got.push_str(u);
+			got.push(' ');
+			got
+		});
 		assert_eq!(got, want, "{watch}");
 	}
 }

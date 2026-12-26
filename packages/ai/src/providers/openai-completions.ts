@@ -402,6 +402,22 @@ export function rawGeminiToolCallSignature(thoughtSignature: string | undefined)
 }
 
 /**
+ * Whether a tool call's `thoughtSignature` is the Gemini signature envelope this provider stores: a per-call
+ * `extra_content` (`google` or `vertex`), a function-level signature or a message-level signature. A bare string,
+ * such as a client's item id or a raw signature, is not one.
+ */
+export function isStoredGeminiSignature(thoughtSignature: string | undefined): boolean {
+	const stored = parseStoredThoughtSignature(thoughtSignature);
+	if (typeof stored !== "object" || stored === null) return false;
+	const normalized = normalizeStoredGeminiSignature(stored);
+	return (
+		normalized?.message !== undefined ||
+		normalized?.function !== undefined ||
+		getGeminiThoughtSignatureExtraContent(normalized?.perCall) !== undefined
+	);
+}
+
+/**
  * LiteLLM's wire shape for Anthropic thinking: streamed as
  * `delta.thinking_blocks` (mirrored under
  * `delta.provider_specific_fields.thinking_blocks`) and required back verbatim,
@@ -960,8 +976,11 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 
 	const parsed = AIError.OpenAIHttpError.parseEnvelope(chunk, undefined);
 	const detail = parsed.detail ?? "Provider returned an in-band OpenAI completions stream error";
+	// The code, nested or flat (`{ code, message }`), through the shared body reader; it rides as the error's `code`
+	// field, where the shared classifiers read it.
+	const code = AIError.responseErrorCode(chunk) ?? parsed.code;
 	if (!structuredError) {
-		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime" });
+		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code });
 	}
 
 	const typeValue = Reflect.get(error, "type");
@@ -971,9 +990,9 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 		parseOpenAICompletionsErrorStatus(codeValue) ??
 		(type ? OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE[type.toUpperCase()] : undefined);
 	if (status === undefined) {
-		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime" });
+		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code });
 	}
-	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code: parsed.code });
+	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code });
 }
 
 const streamOpenAICompletionsOnce = (
@@ -1114,6 +1133,7 @@ const streamOpenAICompletionsOnce = (
 						body: params,
 						signal: guardedRequestSignal,
 						maxAttempts: options?.maxHttpAttempts,
+						retryRateLimits: options?.retryRateLimits,
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -3110,7 +3130,8 @@ export function convertMessages(
 			//      where nonEmptyThinkingBlocks may have filtered out empty-text blocks)
 			//   2. For providers that require the field but returned no reasoning at all
 			//      (e.g. proxy-stripped reasoning_content), emit an empty string
-			//   3. For providers that accept synthetic placeholders (Kimi, OpenRouter), emit "."
+			//   3. For providers that accept synthetic placeholders (Kimi, OpenRouter), emit their
+			//      filler: "." unless `syntheticReasoningContentFallback` sets one
 			// DeepSeek V4 rejects synthetic "." placeholders — it validates the exact value —
 			// so the allowsSyntheticReasoningContentForToolCalls flag controls tier 3.
 			const canUseSyntheticReasoningContent =
@@ -3170,7 +3191,7 @@ export function convertMessages(
 			// Tier 3: For providers that accept synthetic placeholders (Kimi, OpenRouter).
 			if (toolCalls.length > 0 && canUseSyntheticReasoningContent && !hasReasoningField) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				assistantMsg[reasoningField] = ".";
+				assistantMsg[reasoningField] = compat.syntheticReasoningContentFallback ?? ".";
 				hasReasoningField = true;
 			}
 			let toolCallIdRewritten = false;

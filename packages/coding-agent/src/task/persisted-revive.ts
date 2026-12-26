@@ -2,7 +2,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentIdentity } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { effortCeilingFor, modelSupportsEffortCeiling, type ThinkingLevelCeiling } from "../thinking/levels";
+import {
+	assertModelFitsTaskEffortCeiling,
+	effortCeilingFor,
+	modelSupportsEffortCeiling,
+	type ThinkingLevelCeiling,
+} from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isRecord, logger, normalizePathForComparison, prompt } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
@@ -23,7 +28,7 @@ import { extensionPathKey, importExtensionModule } from "../extensibility/extens
 import type { ExtensionPathEntry, ExtensionScope } from "../extensibility/extensions/types";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import unavailableCustomToolsPrompt from "../prompts/system/unavailable-custom-tools.md" with { type: "text" };
-import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
+import type { ColdReviveOptions, PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentAncestors, bareAgentId, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { discoverSessionExtensionPaths } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
@@ -250,7 +255,10 @@ export interface PersistedReviveSpec {
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
 	readonly storage?: SessionStorage;
-	/** The cwd its file's header holds, as the factory read it: where its tools run. */
+	/**
+	 * Where its tools run: the cwd its file's header holds, as the factory read it, or the launch directory when the
+	 * top-level session was resumed there and that cwd is the project it recorded ({@link resumedCwd}).
+	 */
 	readonly storedCwd: string;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
@@ -276,17 +284,12 @@ export interface PersistedReviveSpec {
 	 */
 	readonly hostMcp: { readonly manager: MCPManagerApi | undefined } | undefined;
 	/**
-	 * The factory that built this revive, handed to the revived agent's own extension
-	 * `agents` actions so its persisted children stay cold-revivable without a
-	 * process-global factory (ACP). Crosses to a worker as a callback into main.
+	 * Cold-revive support for the revived agent's own extension `agents` actions: the factory that built this
+	 * revive and the TTL its root's scope fixes, so its persisted children stay revivable without a
+	 * process-global factory (ACP). `undefined` when the root has no scope: those actions then revive through
+	 * the global factory at its live TTL. The factory crosses to a worker as a callback into main.
 	 */
-	readonly reviverFactory: PersistedSubagentReviverFactory;
-	/**
-	 * Idle TTL for agents {@link reviverFactory} cold-revives through those actions: the
-	 * session-scoped TTL {@link root} hands its descendants (ACP), read on main per revive.
-	 * `undefined` where a global factory is installed, so those revivals keep its live TTL.
-	 */
-	readonly agentIdleTtlMs: number | undefined;
+	readonly agentActionsScope: ColdReviveOptions | undefined;
 }
 
 /** A cold revive before the main thread prepared it. */
@@ -405,8 +408,9 @@ export function createPersistedSubagentReviverFactory(
 				resumeCwd,
 				settings: ctx.settings,
 				hostMcp: ctx.mcpManager ? { manager: ctx.mcpManager() } : undefined,
-				reviverFactory: factory,
-				agentIdleTtlMs: root.agentActionsScope?.idleTtlMs,
+				agentActionsScope: root.agentActionsScope
+					? { reviverFactory: factory, idleTtlMs: root.agentActionsScope.idleTtlMs }
+					: undefined,
 			};
 			const spec: PersistedReviveSpec = { ...target, prepared: await prepareColdRevive(ctx, target, init) };
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker), except one that builds on
@@ -635,7 +639,6 @@ export async function serveSubagentParentInputs(
 		live: {
 			...inputs,
 			costGate: mainObject(inputs.costGate),
-			cyberPolicyClosure: mainObject(inputs.cyberPolicyClosure),
 			authStorage: mainObject(inputs.authStorage),
 			modelRegistry: mainObject(inputs.modelRegistry),
 			asyncJobManager: mainObject(inputs.asyncJobManager),
@@ -766,15 +769,12 @@ function isPerCallRecord(parts: SpawnSpecParts, init: PersistedSessionInit): boo
 /**
  * Live inputs a cold revive passes whatever its record's list names, since leaving one out lets the subagent do
  * more than the live process allows. Without the tree's cost gate it starts its own, which `session.maxCost` does
- * not reach; without the tree's cyber-policy closure it starts its own, so it ignores a hold a refusal elsewhere in
- * the tree put on OpenAI's routes (a record written before the closure existed does not name it, and the cold revive
- * passed it before spawn specs); without the prepared extensions it loses a host's inline policy hooks and, as a
- * restricted child, the hooks it inherits. Every spawner passes all three. The extension roots follow their own rule
+ * not reach; without the prepared extensions it loses a host's inline policy hooks and, as a
+ * restricted child, the hooks it inherits. Every spawner passes both. The extension roots follow their own rule
  * ({@link coldReviveLiveInputs}).
  */
 const KEPT_LIVE_INPUTS: Partial<Record<SpawnLiveInputName, true>> = {
 	costGate: true,
-	cyberPolicyClosure: true,
 	preloadedPreparedExtensions: true,
 };
 
@@ -832,7 +832,6 @@ async function coldReviveLiveInputs(
 	} else {
 		live = {
 			costGate: root.costGate,
-			cyberPolicyClosure: root.cyberPolicyClosure,
 			authStorage: ctx.authStorage,
 			modelRegistry: ctx.modelRegistry,
 			asyncJobManager: root.asyncJobManager,
@@ -1163,6 +1162,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	}
 	// A child of a session resumed in the launch directory that shared its recorded project runs there too.
 	const launchCwd = resumedCwd(reopened.getCwd(), spec.resumeCwd);
+	// The main thread prepared the live inputs (MCP manager, custom-tool paths, extensions, skills) for the directory
+	// the header it read selected; a header that changed since then selects another one.
+	if (
+		spec.resumeCwd !== undefined &&
+		normalizePathForComparison(launchCwd) !== normalizePathForComparison(spec.storedCwd)
+	) {
+		await reopened.close();
+		throw new Error(`Cannot revive subagent "${spec.id}": its recorded directory changed during revival.`);
+	}
 	if (launchCwd !== reopened.getCwd()) reopened.setCwdWithoutRelocation(launchCwd);
 	// Where the subagent's tools run, as the reopened manager reads it: the build and the tools share one directory.
 	const cwd = reopened.getCwd();
@@ -1203,7 +1211,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			heldInit: init,
 			expectedAgentRef: expectedRef,
 			legacy,
-			agentActionsScope: { reviverFactory: spec.reviverFactory, idleTtlMs: spec.agentIdleTtlMs },
+			agentActionsScope: spec.agentActionsScope,
 		},
 	});
 	if (spawnSpec.perCallModel) {
@@ -1213,11 +1221,24 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		if (identity !== expected) {
 			await session.dispose();
 			throw new PerCallModelError(
-				`Cannot revive subagent "${spec.id}": its per-call model ${expected} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
+				`Cannot revive subagent "${spec.id}": its per-call model${expected ? ` ${expected}` : ""} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
 			);
 		}
 		// An explicit unset selector must not inherit a new default while reviving.
 		if (!parts.thinking && init.perCallThinkingLevel === null) session.setThinkingLevel(undefined);
+	}
+	// The ceiling cannot clamp a model with no effort at or below it, the narrower of the stored and the live one, so
+	// the revive fails there, as its spawn does, instead of sending its first request above task.maxEffort.
+	if (session.model) {
+		try {
+			assertModelFitsTaskEffortCeiling(
+				session.model,
+				liveEffortCeiling(spawnSpec.thinkingLevelCeiling, settingsParent),
+			);
+		} catch (error) {
+			await session.dispose();
+			throw error;
+		}
 	}
 	if (prepared.unavailableTools.length > 0) {
 		// After the transcript, so the held prompt, the tool list and the conversation keep their bytes.
@@ -1351,10 +1372,11 @@ function coldReviveSpawnSpec(
 		v: SPAWN_SPEC_VERSION,
 		model: parts.model?.model ?? null,
 		thinkingLevel: parts.thinking?.thinkingLevel ?? null,
-		// A per-call model keeps the live task.maxEffort ceiling the spawn ran under.
+		// A per-call model, and an effort hint whose record marks that it held to task.maxEffort, keep the live
+		// ceiling the spawn ran under; an unmarked record carries none.
 		thinkingLevelCeiling: parts.thinking
 			? parts.thinking.thinkingLevelCeiling
-			: perCall
+			: perCall || init.taskEffortCeiling === true
 				? cfgTaskMaxEffort.get(settingsParent)
 				: undefined,
 		perCallModel: perCall,

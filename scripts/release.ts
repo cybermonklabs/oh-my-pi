@@ -19,7 +19,7 @@
 import { parseArgs } from "node:util";
 import { $, Glob } from "bun";
 import { compareVersions } from "../packages/utils/src/version.ts";
-import { runChangelogFixer } from "./fix-changelogs";
+import { type ReleaseHistory, releaseBaseline, runChangelogFixer } from "./fix-changelogs";
 import { generateNixBunDeps, resolveNixBunDepsGenerator } from "./gen-nix-bun";
 
 const changelogGlob = new Glob("packages/*/CHANGELOG.md");
@@ -310,6 +310,24 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 
 	await checkUpToDate();
 
+	// The version tag the bump starts from, and step 5's CHANGELOG baseline as a commit ID, read now with the fixer's
+	// own git reads (grafts and replace refs ignored, a non-canary shallow clone refused, any `error:` line from
+	// describe a failure, each ref resolved once to an object ID, a ref that changes during the read a failure),
+	// before the release changes the working tree: these reads stop the release here, not in step 5 after the
+	// rewrite. Step 5 still reads the baseline's blobs and diffs.
+	let history: ReleaseHistory;
+	try {
+		history = await releaseBaseline(process.cwd(), { canary: versionOrBump === "canary" });
+	} catch (error) {
+		console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+		process.exit(1);
+	}
+	const latestTag = history.versionTag;
+	if (history.kind === "release") {
+		const { name, commit } = history.baseline;
+		console.log(`  Full history; the CHANGELOG step's baseline: ${name} (${commit.slice(0, 12)})`);
+	}
+
 	const nixBunDepsGenerator = resolveNixBunDepsGenerator();
 	console.log(`  Nix dependency generator: ${nixBunDepsGenerator.kind}`);
 
@@ -322,7 +340,6 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 	}
 	console.log(`  Bazel: ${bazel}`);
 
-	const latestTag = (await git(["describe", "--tags", "--abbrev=0", "--match", "v*"]).text()).trim();
 	let version = versionOrBump;
 	if (version === "major" || version === "minor" || version === "patch") {
 		version = bumpVersion(latestTag, version);
@@ -417,14 +434,14 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 	console.log();
 
 	// 5. Update changelogs
-	if (versionOrBump === "canary") {
+	if (history.kind === "canary") {
 		console.log("Skipping CHANGELOGs for canary release.\n");
 	} else {
 		console.log("Updating CHANGELOGs...");
-		// Omit `since` so the fixer resolves its own baseline: the `clog` tag (last
-		// authoritative rewrite) when newer than `latestTag`, else `latestTag`. This
-		// keeps a release run from re-promoting bullets a prior `--recover` restored.
-		const fixResult = await runChangelogFixer({});
+		// The baseline the preflight read, as its commit ID: the `clog` ref (last authoritative rewrite) when newer
+		// than `latestTag`, else `latestTag`. This keeps a release run from re-promoting bullets a prior `--recover`
+		// restored, and a tag pruned or moved since the preflight cannot change it.
+		const fixResult = await runChangelogFixer({ since: history.baseline.commit });
 		for (const fixed of fixResult.changedFiles) {
 			console.log(
 				`  Fixed ${fixed.path}: ${fixed.promotedItems} promoted, ` +

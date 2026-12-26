@@ -32,18 +32,26 @@ pub const PIPE_CAPACITY: usize = 64 << 10;
 /// The shared state of a [`pipe`].
 #[derive(Default)]
 pub struct PipeState {
-	buf:     VecDeque<u8>,
-	readers: usize,
-	writers: usize,
+	buf:           VecDeque<u8>,
+	readers:       usize,
+	writers:       usize,
 	/// Tasks waiting for data (readers) or room (writers).
-	waiters: Vec<Waker>,
+	waiters:       Vec<Waker>,
 	/// Gets a copy of every byte written ([`tapped_pipe`]); closed and
 	/// dropped once the last writer or the last reader is gone. Not imaged:
 	/// a restored pipe is untapped.
-	mirror:  Option<Arc<dyn PipeMirror>>,
-	/// Host feeds read before this pipe's own bytes. Not imaged: a restored
+	mirror:        Option<Arc<dyn PipeMirror>>,
+	/// Host feeds read before this pipe's own bytes. A feed stays listed
+	/// until its [`FeedLink`] goes, at the end of its drop: while its last
+	/// strong reference is gone but it is still listed, it is giving back the
+	/// bytes its OS pipe held, and direct reads of the pipe wait
+	/// ([`PipeReader`]'s `poll_read`). Not imaged: a restored
 	/// pipe feeds no external.
-	feeds:   Vec<Weak<dyn FeedRead>>,
+	feeds:         Vec<Weak<dyn FeedRead>>,
+	/// Tests: the tap told when the last writer goes, also after a reader's
+	/// end closed the mirror ([`PipeMirror::writers_gone`]).
+	#[cfg(test)]
+	writers_watch: Option<Arc<dyn PipeMirror>>,
 }
 
 impl PipeState {
@@ -91,6 +99,8 @@ pub fn tapped_pipe(mirror: Arc<dyn PipeMirror>) -> (PipeReader, PipeWriter) {
 	let state = Arc::new(Mutex::new(PipeState {
 		readers: 1,
 		writers: 1,
+		#[cfg(test)]
+		writers_watch: Some(Arc::clone(&mirror)),
 		mirror: Some(mirror),
 		..PipeState::default()
 	}));
@@ -112,21 +122,41 @@ impl PipeReader {
 		s.wake_all();
 	}
 
-	/// The host fills an OS pipe from this pipe through `feed` while it lives.
-	pub(crate) fn attach_feed(&self, feed: Weak<dyn FeedRead>) {
-		let mut s = self.0.lock();
-		s.feeds.retain(|f| f.strong_count() > 0);
-		s.feeds.push(feed);
+	/// The host fills an OS pipe from this pipe through `feed` while it lives;
+	/// it stays listed until the returned link is dropped, which the feed does
+	/// at the end of its own drop, once the bytes it gave back are in the pipe.
+	pub(crate) fn attach_feed(&self, feed: Weak<dyn FeedRead>) -> FeedLink {
+		let addr = feed.as_ptr().cast::<()>() as usize;
+		self.0.lock().feeds.push(feed);
+		FeedLink { state: Arc::clone(&self.0), addr }
 	}
 
 	/// The feeds that still live; no allocation for up to two.
 	pub(crate) fn feeds(&self) -> Feeds {
-		let mut s = self.0.lock();
+		let s = self.0.lock();
 		if s.feeds.is_empty() {
 			return Feeds::new();
 		}
-		s.feeds.retain(|f| f.strong_count() > 0);
 		s.feeds.iter().filter_map(Weak::upgrade).collect()
+	}
+}
+
+/// A feed's place in its pipe's list ([`PipeReader::attach_feed`]):
+/// dropped, it takes the feed off the list and wakes the pipe's waiters,
+/// which a feed being dropped held until then.
+#[must_use = "the feed leaves its pipe's list when its link is dropped"]
+pub(crate) struct FeedLink {
+	state: Arc<Mutex<PipeState>>,
+	/// The feed's address, which identifies its entry.
+	addr:  usize,
+}
+
+impl Drop for FeedLink {
+	fn drop(&mut self) {
+		let mut s = self.state.lock();
+		s.feeds
+			.retain(|f| f.as_ptr().cast::<()>() as usize != self.addr);
+		s.wake_all();
 	}
 }
 
@@ -147,6 +177,10 @@ impl Drop for PipeWriter {
 		s.writers -= 1;
 		if s.writers == 0 {
 			s.close_mirror();
+			#[cfg(test)]
+			if let Some(watch) = s.writers_watch.take() {
+				watch.writers_gone();
+			}
 		}
 		s.wake_all();
 	}
@@ -159,6 +193,13 @@ fn unsupported<T>() -> Poll<io::Result<T>> {
 impl File for PipeReader {
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 		let mut s = self.0.lock();
+		// A feed is being dropped and is giving back the bytes its OS pipe held
+		// (they come before the pipe's): the read waits for them, as does one
+		// that would read end of file.
+		if s.feeds.iter().any(|f| f.strong_count() == 0) {
+			s.wait(cx.waker());
+			return Poll::Pending;
+		}
 		if s.buf.is_empty() {
 			if s.writers == 0 {
 				return Poll::Ready(Ok(0));

@@ -771,6 +771,7 @@ describe("AgentSession aside delivery", () => {
 						await laterWake?.();
 						return;
 					}
+					// Another run takes the agent while the result's turn is prepared, as a scheduled continue can.
 					void agent.prompt("other work").catch(() => {});
 					duringPreparation?.(current);
 				});
@@ -830,9 +831,11 @@ describe("AgentSession aside delivery", () => {
 			content: ["working"],
 			delayMs: 60_000,
 		});
+		// The running turn has not written the aside yet, so its receipt still waits.
 		expect(outcome()).toBeUndefined();
 		expect(JSON.stringify(current.agent.state.messages)).not.toContain("BUILD_RESULT_TEXT");
 
+		// newSession() aborts that turn before it writes the aside, and clears it with the outgoing session.
 		expect(await current.newSession()).toBe(true);
 		await settled;
 		expect(outcome()).toBe("discarded");
@@ -846,6 +849,7 @@ describe("AgentSession aside delivery", () => {
 		});
 		expect(outcome()).toBeUndefined();
 
+		// The turn ends its first reply, takes the aside at that boundary and sends it in its next request.
 		release.resolve();
 		await settled;
 		await current.waitForIdle();
@@ -859,6 +863,7 @@ describe("AgentSession aside delivery", () => {
 		const release = Promise.withResolvers<void>();
 		let disposed: Promise<void> | undefined;
 		const { settled, outcome, discardReason } = await deliverJobResultDuringAnotherRun(
+			// The other run streams until released, through the dispose's abort too.
 			async () => {
 				await release.promise;
 				return { content: ["working"] };
@@ -868,6 +873,8 @@ describe("AgentSession aside delivery", () => {
 			},
 		);
 		if (!disposed) throw new Error("Expected the dispose to start during the preparation");
+		// No turn of a disposed session takes the result, so the flush discards it rather than handing it to the other
+		// run as an aside.
 		expect(outcome()).toBe("discarded");
 		expect(discardReason()).toBe("Session disposed before the records reached it");
 
@@ -889,18 +896,24 @@ describe("AgentSession aside delivery", () => {
 				await release.promise;
 			},
 		);
+		// The result waits as an aside for the other run.
 		expect(outcome()).toBeUndefined();
 
+		// An abort ends that run before it takes the aside, and the stranded result wakes a turn of its own, whose
+		// preparation waits in the handler.
 		await current.abort();
 		await held.promise;
+		// The dispose ends while the preparation still waits.
 		await current.dispose();
 		expect(outcome()).toBeUndefined();
 
+		// The preparation ends on a disposed session, where no turn takes the result.
 		release.resolve();
 		for (let turn = 0; turn < 50 && outcome() === undefined; turn++) await setImmediate();
 		expect(outcome()).toBe("discarded");
 		expect(discardReason()).toBe("Session disposed before the records reached it");
 		await settled;
+		// The job manager's dispose waits up to 3 s for the delivery while its receipt is pending.
 	}, 15_000);
 
 	it("discards a parked job result's receipt when the final session close fails during dispose", async () => {
@@ -938,6 +951,7 @@ describe("AgentSession aside delivery", () => {
 	}, 15_000);
 
 	it("discards a job result's receipt when the session is disposed while its turn's preparation waits for the deferred extensions and no other run streams", async () => {
+		// The session uses the manager without owning it, so its dispose does not wait for the pending delivery.
 		const manager = new AsyncJobManager({});
 		const { session: current, mock } = createSession({
 			responses: [{ content: ["done"] }],
@@ -960,6 +974,7 @@ describe("AgentSession aside delivery", () => {
 		});
 		const enqueue = spyOn(current.yieldQueue, "enqueueWithReceipt");
 
+		// The result's turn waits in its preparation for the extensions the startup deferred, a wait no abort ends.
 		manager.register("bash", "build", async () => "BUILD_RESULT_TEXT", { id: "job-1", ownerId: "Main" });
 		await loadStarted.promise;
 		const receipt = enqueue.mock.results[0]?.value as Promise<void> | undefined;
@@ -975,10 +990,13 @@ describe("AgentSession aside delivery", () => {
 			},
 		);
 
+		// The dispose ends while the preparation still waits, with no run streaming. It waits up to 5 s for the
+		// delivery's flush, which the loader holds.
 		await current.dispose();
 		expect(current.agent.state.isStreaming).toBe(false);
 		expect(delivery.outcome).toBeUndefined();
 
+		// The preparation ends on a disposed session, where nothing takes the result.
 		releaseLoad.resolve();
 		await flushed.promise;
 		await settled;

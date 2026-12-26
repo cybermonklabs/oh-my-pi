@@ -16,9 +16,7 @@
  * (`formatModelStringWithRouting`), and the record keeps the cause and the deadline. Of two deadlines
  * of one route the later stands, in this thread and at the thread that owns the record
  * (`ModelRegistry.suppressSelector`), so no record shortens a cooldown another session or a provider's
- * longer hint set. OpenAI's `cyber_policy` refusal cools every OpenAI route, and every route whose
- * family the catalog cannot tell, for `retry.cyberPolicyCooldownMs` (the session tree's closure,
- * `cyber-policy-closure.ts`). A cooldown ends at its deadline and only then: no prompt, message,
+ * longer hint set. A cooldown ends at its deadline and only then: no prompt, message,
  * daemon prompt, compaction, person's choice or other input ends one.
  *
  * One record is walk-only (`RouteFailure.walkOnly`): a usage limit of a model that has no other candidate.
@@ -61,14 +59,13 @@ import { effortCeilingFor, modelSupportsEffortCeiling, type ThinkingLevelCeiling
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
-import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
-import { cfgRetry, cfgRetryCyberPolicyCooldownMs } from "./settings";
+import { cfgRetry } from "./settings";
 
 /** The cooldown of a failure that states no time and whose text names no known limit, and of a refusal: 5 minutes. */
 export const DEFAULT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 
 /** Why a route cools. */
-export type RouteFailureCause = "error" | "usage" | "credential" | "cyber_policy" | "extension" | "refusal";
+export type RouteFailureCause = "error" | "usage" | "credential" | "extension" | "refusal";
 
 /** A failure {@link ModelRouter.recordFailure} records. */
 export interface RouteFailure {
@@ -137,13 +134,27 @@ export interface RouteRequest<T extends RouteCandidate> {
 	/** Passes over a candidate before anything else is read: it neither serves nor counts for the wait. */
 	excludes?(candidate: T): boolean;
 	/**
-	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
-	 * `"reserve"` keeps it for when no candidate after it can serve (a coding plan at its usage reserve).
+	 * Called with what {@link excludes} threw for a candidate the walk reached: true once the host made that test
+	 * answerable (it read what the test needs), and the test runs again for that candidate alone; false leaves the
+	 * error standing. The candidates before it are not read again, so no usage or key read repeats.
 	 */
-	admits?(candidate: T, signal: AbortSignal | undefined): boolean | "reserve" | Promise<boolean | "reserve">;
+	recoverExcludes?(error: unknown): Promise<boolean>;
+	/**
+	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
+	 * `"spent"` passes it over as a candidate whose usage is spent, `"reserve"` keeps it for when no candidate after it
+	 * can serve (a coding plan at its usage reserve).
+	 */
+	admits?(
+		candidate: T,
+		signal: AbortSignal | undefined,
+	): boolean | "reserve" | "spent" | Promise<boolean | "reserve" | "spent">;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
-	/** Rethrow unexpected key-read failures during an actual failure walk; availability probes pass them over. */
+	/**
+	 * Rethrow unexpected key-read failures during an actual failure walk; availability probes pass them over. Past a
+	 * candidate `admits` passes over as spent, the walk takes what the check before that model's call would pick
+	 * from it, which passes a failed key read over too.
+	 */
 	throwOnKeyError?: boolean;
 	/** The provider session keys resolve for, when not the session's own (an advisor's). */
 	keySessionId?: string;
@@ -228,15 +239,12 @@ const NONE = { kind: "none" } as const;
 export class ModelRouter {
 	readonly #registry: ModelRegistry;
 	readonly #settings: Settings;
-	readonly #closure: () => CyberPolicyClosureApi | undefined;
 	readonly #sessionId: () => string | undefined;
 	readonly #onRecord: ((cooldown: RecordedCooldown) => void) | undefined;
 
 	constructor(deps: {
 		registry: ModelRegistry;
 		settings: Settings;
-		/** The session tree's cyber_policy hold. */
-		closure?: () => CyberPolicyClosureApi | undefined;
 		/** The session id keys resolve for (session-sticky accounts). */
 		sessionId?: () => string | undefined;
 		/** Hears each cooldown {@link recordFailure} records (the session writes it to its transcript). */
@@ -244,7 +252,6 @@ export class ModelRouter {
 	}) {
 		this.#registry = deps.registry;
 		this.#settings = deps.settings;
-		this.#closure = deps.closure ?? (() => undefined);
 		this.#sessionId = deps.sessionId ?? (() => undefined);
 		this.#onRecord = deps.onRecord;
 	}
@@ -281,9 +288,8 @@ export class ModelRouter {
 
 	/**
 	 * The running cooldown of `model` (and of `spelling`, a chain entry that names it) that holds every request to
-	 * it: the later of the registry's deadline for either key and, while the cyber_policy hold closes `model`, the
-	 * hold's end. With `walk`, a walk-only record of either key counts too: what a choice reads for a candidate it
-	 * walks to ({@link cooldownOf}). Undefined while none runs.
+	 * it: the later of the registry's deadline for either key. With `walk`, a walk-only record of either key
+	 * counts too: what a choice reads for a candidate it walks to ({@link cooldownOf}). Undefined while none runs.
 	 */
 	cooldown(model: Model, spelling?: string, walk = false): CoolingRoute | undefined {
 		const route = formatModelStringWithRouting(model);
@@ -294,12 +300,6 @@ export class ModelRouter {
 			if (!cooling || suppression.untilMs > cooling.untilMs) {
 				cooling = { route, untilMs: suppression.untilMs, cause: suppression.cause };
 			}
-		}
-		const closure = this.#closure();
-		if (closure?.isClosed(model)) {
-			// A subagent's mirror of the hold may not know its end yet: the hold lasts its full length then.
-			const untilMs = closure.endsAt ?? Date.now() + cfgRetryCyberPolicyCooldownMs.get(this.#settings);
-			if (!cooling || untilMs > cooling.untilMs) cooling = { route, untilMs, cause: "cyber_policy" };
 		}
 		return cooling;
 	}
@@ -373,6 +373,8 @@ export class ModelRouter {
 		};
 		// The candidates passed over for their key alone (`none` names them).
 		const keyless: T[] = [];
+		// Whether a key read that fails surfaces: only until the walk passes over a spent candidate.
+		let throwOnKeyError = request.throwOnKeyError === true;
 		// The candidate's key, read under the run's signal: its answer, `undefined` to pass it over, or aborted.
 		const serve = async (candidate: T): Promise<RouteAnswer<T> | undefined> => {
 			if (request.key === false) {
@@ -387,7 +389,7 @@ export class ModelRouter {
 						signal,
 					}))(),
 				signal,
-				request.throwOnKeyError,
+				throwOnKeyError,
 			);
 			if (signal?.aborted) return ABORTED;
 			// A cooldown recorded while the key was read (a sibling's failure) passes the candidate over.
@@ -403,7 +405,15 @@ export class ModelRouter {
 		const reserved: T[] = [];
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
-			if (request.excludes?.(candidate)) continue;
+			let excluded: boolean;
+			try {
+				excluded = request.excludes?.(candidate) === true;
+			} catch (error) {
+				if (!(await request.recoverExcludes?.(error))) throw error;
+				if (signal?.aborted) return ABORTED;
+				excluded = request.excludes?.(candidate) === true;
+			}
+			if (excluded) continue;
 			const overCap = this.#overEffortCap(request, candidate);
 			if (overCap) {
 				passOver(overCap);
@@ -414,8 +424,9 @@ export class ModelRouter {
 			if (cooling(candidate)) continue;
 			const admitted = request.admits ? await request.admits(candidate, signal) : true;
 			if (signal?.aborted) return ABORTED;
-			if (admitted === false) {
+			if (admitted === false || admitted === "spent") {
 				passOver(`usage spent for ${formatModelStringWithRouting(candidate.model)}`);
+				if (admitted === "spent") throwOnKeyError = false;
 				continue;
 			}
 			if (admitted === "reserve") {

@@ -17,8 +17,10 @@
  * clock and the fallback model are fake: `/responses` answers the Codex
  * usage-limit error event (which carries no reset hint), `/wham/usage` answers
  * each account's report, a retry wait advances the clock instead of sleeping,
- * and the fallback is a scripted mock stream.
+ * and the fallback is a scripted mock stream. The credential store and the
+ * model cache are SQLite databases in memory, so no step waits on the disk.
  */
+import { Database } from "bun:sqlite";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -26,13 +28,13 @@ import { streamSimple } from "@oh-my-pi/pi-ai";
 import { DEFAULT_BLOCK_MS } from "@oh-my-pi/pi-ai/auth/blocks";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { planRequirementFor } from "@oh-my-pi/pi-catalog/compat/behavior";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
@@ -47,6 +49,13 @@ const CODEX_USAGE_LIMIT_EVENT = {
 	code: "usage_limit_reached",
 	message: "The usage limit has been reached",
 };
+
+/**
+ * The model cache's database. SQLite's `:memory:` database lives as long as its
+ * connection, and the cache opens a connection per read or write unless one is
+ * retained, so each saga retains one for the cache to share.
+ */
+const MODEL_CACHE_DB = ":memory:";
 
 type Account = "acct-A" | "acct-B";
 /** `unavailable` answers 500, so the account has no usage report. */
@@ -108,6 +117,10 @@ function accountHeader(input: FetchInput, init: RequestInit | undefined): string
 
 async function runUsageLimitSaga(scenario: Scenario): Promise<SagaResult> {
 	using tempDir = TempDir.createSync("@usage-limit-rotation-");
+	// On disk, opening and closing the two stores syncs the disk about thirty
+	// times per saga, and on a loaded machine those syncs alone outlast the
+	// test's timeout.
+	using _modelCache = retainModelCacheConnection(MODEL_CACHE_DB);
 	// Any stray global fetch (an OAuth refresh) gets an offline 503; model
 	// discovery is already offline under bun test.
 	vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => new Response("offline", { status: 503 })));
@@ -119,7 +132,7 @@ async function runUsageLimitSaga(scenario: Scenario): Promise<SagaResult> {
 		return usageResponse(scenario.usage[accountHeader(input, init) as Account]);
 	});
 
-	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "agent.db"), { usageFetch });
+	const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), { usageFetch });
 	let session: AgentSession | undefined;
 	try {
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
@@ -156,10 +169,12 @@ async function runUsageLimitSaga(scenario: Scenario): Promise<SagaResult> {
 				),
 				true,
 				"",
-				path.join(tempDir.path(), "models.db"),
+				MODEL_CACHE_DB,
 			);
 		}
-		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			cacheDbPath: MODEL_CACHE_DB,
+		});
 		if (scenario.accountAccess) {
 			// Without the cached list (the bundled row names neither account) the saga
 			// ends the same way, so check the cached list is the one served.

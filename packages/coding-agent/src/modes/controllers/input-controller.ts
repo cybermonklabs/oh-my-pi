@@ -2106,9 +2106,10 @@ export class InputController {
 			if (resume) {
 				await target.resume();
 			} else {
+				// A person's input to the focused subagent crossed the session's boundary, so it carries
+				// `origin: "outside"`; that changes no behaviour.
 				await this.ctx.withLocalSubmission(
 					text,
-					// Input to a child still cannot end its root-owned closure.
 					() => target.prompt(text, { streamingBehavior, images, richText, origin: "outside" }),
 					{
 						imageCount: images?.length ?? 0,

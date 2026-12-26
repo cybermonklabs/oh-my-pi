@@ -234,6 +234,20 @@ test("refusal surfaces as a non-retried error with stopDetails; truncation drops
 	expect(truncated.result.content).toEqual([{ type: "text", text: "Let me" }]);
 });
 
+// An error frame with no exception type the stream maps to a status, whose payload names OpenAI's refusal by its
+// `code` field only: the failure keeps that code, so the refusal is recognized. Control: another code is no refusal.
+test.each([
+	["cyber_policy", true],
+	["other_error", false],
+])("keeps a statusless error frame's code %s on the failure", async (code, refusal) => {
+	const frame = encodeFrame({ ":message-type": "error" }, { code, message: "Request rejected." });
+
+	const { result } = await run(() => framesResponse([frame]));
+
+	expect(result.stopReason).toBe("error");
+	expect(AIError.isCyberPolicyRefusal(result)).toBe(refusal);
+});
+
 test("maps HTTP context overflow responses", async () => {
 	for (const respond of [
 		json(400, "ValidationException", "input exceeds the context window"),

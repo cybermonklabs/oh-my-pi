@@ -44,6 +44,7 @@ import type { UsageDashboardModel } from "../../src/ui/overlays/panels/usage-das
 import * as themeService from "../../src/ui/theme/service";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { rejectionOf } from "../helpers/rejection";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 type Kind = "file" | "sql";
 
@@ -118,7 +119,7 @@ async function openFixture(kind: Kind): Promise<Fixture> {
 		dsnFile = dir.join("dsn");
 		await Bun.write(dsnFile, `${database}\n`);
 		process.env.OMP_SESSION_SQL_DSN_FILE = dsnFile;
-		const client = new SQL(database);
+		const client = openTestSqlClient(database);
 		clients.push(client);
 		storage = await SqlSessionStorage.create({ client });
 	}

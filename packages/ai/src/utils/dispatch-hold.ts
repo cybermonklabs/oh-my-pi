@@ -1,6 +1,6 @@
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as AIError from "../error";
-import type { DispatchHold } from "../types";
+import type { DispatchHold, Model } from "../types";
 import { raceWithSignal } from "./abort";
 
 /**
@@ -35,13 +35,20 @@ export async function holdBeforeDispatch(hold: DispatchHold | undefined, signal?
 }
 
 /**
- * Report a successful invocation of the inference-send primitive. Call only after that operation, never from a hold or probe.
- * This observes local submission, not network acknowledgement. Observer errors cannot change a request already submitted.
+ * Tell each hold of one request that the request goes out ({@link DispatchHold.onDispatch}). Call it in the same
+ * synchronous step as the wire operation in {@link dispatchWhenOpen}'s `send`, after every guard that step reads, so
+ * no request a hold, a guard or an abort stopped is reported, and never from a hold or probe. This observes local
+ * submission, not network acknowledgement. A hold whose callback throws is logged, and the others are still told.
+ * `sentAt` is `Date.now()` read before that operation and before this call ({@link DispatchHold.onDispatch}): what
+ * the operation and any post-send callback run happens after the request went out.
  */
-export function notifyRequestDispatched(hold: DispatchHold | readonly DispatchHold[] | undefined): void {
+export function notifyRequestDispatched(
+	hold: DispatchHold | readonly DispatchHold[] | undefined,
+	sentAt: number,
+): void {
 	if (!hold) return;
 	if (typeof hold === "function") {
-		notifyDispatchObserver(hold.onDispatch);
+		notifyDispatchObserver(hold.onDispatch, sentAt);
 		return;
 	}
 	const count = hold.length;
@@ -55,14 +62,14 @@ export function notifyRequestDispatched(hold: DispatchHold | readonly DispatchHo
 				break;
 			}
 		}
-		if (!duplicate) notifyDispatchObserver(observer);
+		if (!duplicate) notifyDispatchObserver(observer, sentAt);
 	}
 }
 
-function notifyDispatchObserver(observer: (() => void) | undefined): void {
+function notifyDispatchObserver(observer: ((sentAt?: number) => void) | undefined, sentAt: number): void {
 	if (!observer) return;
 	try {
-		observer();
+		observer(sentAt);
 	} catch (error) {
 		logger.warn("Dispatch observer failed", { error: error instanceof Error ? error.message : String(error) });
 	}
@@ -133,6 +140,24 @@ export async function dispatchWhenOpen<T>(
 		if (asked === holds.length && !holds.some(held => held.isClosed?.() === true)) {
 			throwIfAborted(signal);
 			return send();
+		}
+	}
+}
+
+export function observeWireRequest(
+	hold: DispatchHold | readonly DispatchHold[] | undefined,
+	transport: "http" | "websocket",
+	model: Model,
+	url: string | URL | Request,
+	headers: RequestInit["headers"],
+	body: RequestInit["body"],
+): void {
+	const holds = hold === undefined ? NO_HOLDS : typeof hold === "function" ? [hold] : hold;
+	for (const held of holds) {
+		try {
+			held.onWireRequest?.(transport, model, url, headers, body);
+		} catch {
+			// A capture observer must neither block dispatch nor log a raw request.
 		}
 	}
 }

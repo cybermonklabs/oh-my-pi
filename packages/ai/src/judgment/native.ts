@@ -618,6 +618,12 @@ export class NativeJudge implements Judge {
 		hold: JudgeOptions["beforeDispatch"],
 	): Promise<{ payload: unknown; headers: Headers }> {
 		const target = this.#wire.target(this.baseUrl, this.model, key);
+		// `baseUrl` already took the TypeSafe endpoint when the caller named none (the constructor),
+		// and a wire may build its target from a root of its own. Only a target that is still not an
+		// absolute URL has no root, and is never sent.
+		if (!URL.canParse(target.url)) {
+			throw new AIError.ConfigurationError(`${this.label} did not resolve a base URL`);
+		}
 		const headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,
@@ -645,6 +651,7 @@ export class NativeJudge implements Judge {
 					if (catalogModel) assertModelCallAllowed(catalogModel);
 					sent = true;
 					const timeout = AbortSignal.timeout(this.#timeoutMs);
+					const sentAt = Date.now();
 					const pending = this.#fetch(
 						target.url,
 						withInferenceUserAgent(target.url, {
@@ -654,7 +661,7 @@ export class NativeJudge implements Judge {
 							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 						}),
 					);
-					notifyRequestDispatched(hold);
+					notifyRequestDispatched(hold, sentAt);
 					return pending;
 				});
 			} catch (error) {

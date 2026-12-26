@@ -224,13 +224,9 @@ pub(super) fn target(
 			job.set_running();
 			job.notified = true;
 		}
-		let unreaped = ends(send) && !has_program(job);
-		if unreaped {
-			job.unreaped = true;
-		}
-		let id = job.id;
-		if unreaped {
-			ctx.vp.jobs.unreaped_marked();
+		let (id, number) = (job.id, job.number);
+		if ends(send) && !has_program(job) {
+			ctx.vp.jobs.mark_unreaped(number);
 		}
 		return Ok(Some(SigTarget::Job(id)));
 	}
@@ -261,11 +257,9 @@ pub(super) fn target(
 	// it ends that has no program yet, or one it finds gone, which bash's
 	// `kill` (that still finds a zombie) finds gone only once it reaped it.
 	if let Some(job) = named.and_then(|v| ctx.vp.jobs.by_vpid_mut(v)) {
+		let number = job.number;
 		match live {
-			Some(_) if ends(send) && !has_program(job) => {
-				job.unreaped = true;
-				ctx.vp.jobs.unreaped_marked();
-			},
+			Some(_) if ends(send) && !has_program(job) => ctx.vp.jobs.mark_unreaped(number),
 			Some(_) => {},
 			None => job.unreaped = false,
 		}
@@ -313,11 +307,11 @@ fn held(ctx: &mut Ctx<'_, '_>, arg: &[u8], send: Send) -> bool {
 		// ([`crate::bash::store::Job::unreaped`]); one it spawns ends as the
 		// host reaps it. A held `KILL` keeps the logical unreaped marker
 		// through program settlement, independently of when the host supplies
-		// the exit ([`crate::bash::store::Job::held_kill`]).
+		// the exit ([`crate::bash::store::Job::held_kill`]). Marked through
+		// the table, so its next reap looks at the job.
 		if ends(send) {
-			job.unreaped = true;
 			job.held_kill |= sig == Signal::Kill;
-			ctx.vp.jobs.unreaped_marked();
+			ctx.vp.jobs.mark_unreaped(number);
 		}
 	}
 	true

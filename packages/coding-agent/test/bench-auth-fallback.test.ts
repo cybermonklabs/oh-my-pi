@@ -1,19 +1,21 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type {
-	Api,
-	ApiKeyResolver,
-	AssistantMessage,
-	AssistantMessageEvent,
-	Model,
-	SimpleStreamOptions,
+import {
+	type Api,
+	type ApiKeyResolver,
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	Effort,
+	type Model,
+	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import {
 	type BenchCommandArgs,
 	type BenchDependencies,
@@ -156,9 +158,47 @@ describe("bench discovery fallback", () => {
 		expect(target.model.provider).toBe(redirects ? "openrouter" : "groq");
 		expect(stderr.filter(text => text.includes("no credentials for"))).toHaveLength(redirects ? 1 : 0);
 	});
+
+	it("still redirects a selector whose first pick the resolver refused as a provider swap, at its thinking level", async () => {
+		// `openai` has credentials but lacks the id; the first catalog pick is an
+		// unkeyed aggregator copy, which bench moves to the keyed aggregator's copy.
+		const reasoning = (provider: string, id: string) =>
+			buildModel({
+				...fakeModel(provider, id),
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+			} as ModelSpec<"openai-completions">);
+		const models: Model<Api>[] = [
+			fakeModel("openai", "gpt-4o"),
+			reasoning("openrouter", "openai/gpt-unbundled-9"),
+			reasoning("kilo", "openai/gpt-unbundled-9"),
+		];
+		const keyed: Record<string, true> = { openai: true, kilo: true };
+		const stderr: string[] = [];
+		const registry: BenchModelRegistry = {
+			getAll: () => models,
+			getAvailable: () => models.filter(model => keyed[model.provider] === true),
+			hasConfiguredAuth: model => keyed[model.provider] === true,
+			hasConfiguredProviderNameAuth: provider => keyed[provider] === true,
+			getApiKey: async model => (keyed[model.provider] === true ? "sk-test" : undefined),
+			resolver: () => (() => Promise.resolve("sk-test")) as unknown as ApiKeyResolver,
+			getDiscoverableProviders: () => [],
+			refresh: async () => {},
+		};
+
+		const [target] = await resolveBenchTargets(["openai/gpt-unbundled-9:high"], registry, undefined, text =>
+			stderr.push(text),
+		);
+
+		expect([target.model.provider, target.thinking]).toEqual(["kilo", Effort.High]);
+		expect(stderr.filter(text => text.includes("no credentials for")).length).toBe(1);
+	});
 });
 
 describe("default bench runtime", () => {
+	// The child is a cold Bun process that loads the whole coding-agent module graph before it
+	// resolves anything. That start is CPU-bound and took 3.0 s to 8.9 s in build Jobs, depending on
+	// the node, wherever the file ran in the list: past bun's default 5 s timeout on a slower node.
 	it("hydrates credential-scoped model caches before selector resolution", async () => {
 		const tempDir = TempDir.createSync("@omp-bench-runtime-");
 		const apiKey = "bench-cache-test-key";
@@ -212,7 +252,7 @@ describe("default bench runtime", () => {
 		} finally {
 			await tempDir.remove();
 		}
-	});
+	}, 30_000);
 });
 
 describe("bench OAuth account selection", () => {

@@ -74,6 +74,8 @@ export interface OpenAIStreamRequestInit {
 	fetch?: FetchImpl;
 	/** Override the default transport attempt budget for this request. */
 	maxAttempts?: number;
+	/** `false`: a 429 ends the request after one attempt (see `StreamOptions.retryRateLimits`). */
+	retryRateLimits?: boolean;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
 	/**
@@ -123,6 +125,7 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			// An OpenAI `cyber_policy` refusal, even one a gateway relays as a 5xx, is
 			// never sent again: each copy adds to the organization's record.
 			shouldRetryResponse: async (response, bodyText) =>
+				!(init.retryRateLimits === false && response.status === 429) &&
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&
@@ -191,7 +194,9 @@ async function* decodeStream<TEvent>(
  * nested `{ error: { message, code | type } }` envelope and the flat
  * `{ error: "text", code }` / `{ message, code }` shapes. `detail` is the raw
  * body when none of them parses, and empty when the envelope is present but
- * carries no text anywhere.
+ * carries no text anywhere. The code is the shared body reader's
+ * (`responseErrorDetail`): the body's code (OpenAI's `cyber_policy` refusal by
+ * its sentence too), else a numeric `error.code`, else the error's `type`.
  */
 export async function readOpenAIErrorEnvelope(
 	response: Response,
@@ -202,7 +207,8 @@ export async function readOpenAIErrorEnvelope(
 		bodyJson = JSON.parse(bodyText);
 	} catch {}
 	const parsed = OpenAIHttpError.parseEnvelope(bodyJson, bodyText);
-	if (!isRecord(bodyJson)) return parsed;
+	const { code } = AIError.responseErrorDetail(bodyText);
+	if (!isRecord(bodyJson)) return { detail: parsed.detail, code };
 
 	const { error, message } = bodyJson;
 	const topMessage = typeof message === "string" && message.length > 0 ? message : undefined;
@@ -210,13 +216,10 @@ export async function readOpenAIErrorEnvelope(
 		// A nested envelope without usable text: a top-level message is the next
 		// best thing. Failing that, an empty message reports no detail and a
 		// missing one keeps the raw body.
-		if (typeof error.message === "string" && error.message.length > 0) return parsed;
-		if (topMessage !== undefined) return { detail: topMessage, code: parsed.code };
-		return error.message === "" ? { detail: "", code: parsed.code } : parsed;
+		if (typeof error.message === "string" && error.message.length > 0) return { detail: parsed.detail, code };
+		if (topMessage !== undefined) return { detail: topMessage, code };
+		return { detail: error.message === "" ? "" : parsed.detail, code };
 	}
-	// Flat shapes. `parseEnvelope` drops their machine code, which credential
-	// rotation reads (`insufficient_quota`), so carry it through.
-	const code = typeof bodyJson.code === "string" ? bodyJson.code : undefined;
 	const text = typeof error === "string" && error.length > 0 ? error : topMessage;
 	if (text !== undefined) return { detail: text, code };
 	return { detail: error === "" ? "" : parsed.detail, code };

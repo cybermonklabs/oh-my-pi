@@ -309,6 +309,7 @@
   "patchedDependencies": {
     "puppeteer-core@25.18.1": "patches/puppeteer-core@25.18.1.patch",
     "pe-library@2.0.3": "patches/pe-library@2.0.3.patch",
+    "@babel/parser@8.1.3": "patches/@babel%2Fparser@8.1.3.patch",
   },
   "catalog": {
     "@babel/generator": "^8.1.3",

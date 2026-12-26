@@ -14,6 +14,7 @@ import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { cliDatabase, cliSession, LEASE_BACKENDS, transcript } from "./sql-session-lease-fixture";
 
 const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
@@ -92,7 +93,7 @@ async function database(
 ): Promise<AsyncDisposable & { dsn: string; sql: InstanceType<typeof SQL> }> {
 	if (adapter !== "sqlite") return await cliDatabase(adapter, url);
 	const dsn = `sqlite://${dir.join("sessions.db")}`;
-	const sql = new SQL(dsn);
+	const sql = openTestSqlClient(dsn);
 	return {
 		dsn,
 		sql,
@@ -152,7 +153,7 @@ async function launch(
 
 /** Read every stored path and this session's bytes without taking an ownership claim. */
 async function stored(dsn: string, file: string): Promise<{ paths: string[]; content: string }> {
-	const client = new SQL(dsn);
+	const client = openTestSqlClient(dsn);
 	try {
 		const store = await SqlSessionStorage.create({ client, claims: false });
 		const rows = (await client.unsafe("SELECT path FROM omp_session_files ORDER BY path")) as Array<{ path: string }>;
@@ -172,7 +173,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const before = await stored(db.dsn, session.file);
 			expect(before.content).toBe(transcript(ID, "before", session.cwd));
 
-			const client = new SQL(db.dsn);
+			const client = openTestSqlClient(db.dsn);
 			const holder = await SqlSessionStorage.create({ client, claims: true });
 			const release = await holder.acquireSessionClaim?.(ID, session.file);
 			if (!release) throw new Error("the holder could not claim the session");

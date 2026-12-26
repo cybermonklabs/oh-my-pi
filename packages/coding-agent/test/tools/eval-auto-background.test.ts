@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { AsyncJobManager, raceJobSettlement } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as evalIndex from "@oh-my-pi/pi-coding-agent/eval";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -93,6 +93,15 @@ function steeringContext(steeringSignal: AbortSignal): AgentToolContext {
 describe("EvalTool auto-background", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	it("returns a completed result when the caller aborts after settlement", async () => {
+		const completion = Promise.withResolvers<string>();
+		const abort = new AbortController();
+		const result = raceJobSettlement(completion.promise, undefined, abort.signal);
+		completion.resolve("completed");
+		abort.abort();
+		expect(await result).toBe("completed");
 	});
 
 	it("keeps fast cells inline without a job row or delivery", async () => {

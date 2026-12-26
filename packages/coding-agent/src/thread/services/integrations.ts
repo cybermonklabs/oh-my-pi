@@ -250,6 +250,7 @@ interface WirePreparedExtension {
 	readonly path: string;
 	readonly scope: ExtensionScope;
 	readonly resolvedPath: string;
+	readonly moduleHash?: string;
 	readonly error: string | null;
 	readonly loadable: boolean;
 }
@@ -303,6 +304,7 @@ function isWirePreparedExtension(value: unknown): value is WirePreparedExtension
 		typeof Reflect.get(value, "path") === "string" &&
 		isExtensionScope(Reflect.get(value, "scope")) &&
 		typeof Reflect.get(value, "resolvedPath") === "string" &&
+		(Reflect.get(value, "moduleHash") === undefined || typeof Reflect.get(value, "moduleHash") === "string") &&
 		typeof Reflect.get(value, "loadable") === "boolean"
 	);
 }
@@ -335,6 +337,7 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 			path: prepared.path,
 			scope: prepared.scope,
 			resolvedPath: prepared.resolvedPath,
+			moduleHash: prepared.moduleHash,
 			error: prepared.error,
 			loadable,
 		};
@@ -345,6 +348,7 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 			path: data.path,
 			scope: data.scope,
 			resolvedPath: data.resolvedPath,
+			moduleHash: data.moduleHash,
 			error: data.error,
 			factory: data.loadable ? threadLocalFactory(data.resolvedPath, data.scope) : null,
 		};

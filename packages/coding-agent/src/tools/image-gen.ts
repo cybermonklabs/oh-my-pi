@@ -23,6 +23,7 @@ import { settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { saveImagesToTemp } from "../utils/image-temp";
 import { resolveReadPath, specialFileKind } from "./path-utils";
@@ -258,14 +259,17 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				candidates = defaultImageCandidates(resolveRoleChain("image", effectiveSettings, pool), ctx.model, pool);
 			}
 
-			const failures: ProviderHttpError[] = [];
+			const failures: Error[] = [];
 			const skipped: string[] = [];
 			const offline = cfgOffline.get(effectiveSettings);
 			const activeProvider = ctx.model?.provider;
 			const authenticated = async (model: Model) =>
 				isAuthenticated(await registry.getApiKey(model, sessionId, { signal: requestSignal }));
 			let inputImages: ImageGenerationRequest["inputImages"];
-			for (const model of candidates) {
+			// After OpenAI refuses the prompt with `cyber_policy`, this request's walk skips its other OpenAI and
+			// unknown-family image routes (`refusal-walk.ts`).
+			const walk = new RefusalWalk();
+			for (const model of walk.candidates(candidates, candidate => candidate)) {
 				const label = `${model.provider}/${model.id}`;
 				if (offline && (!activeProvider || model.provider !== activeProvider)) {
 					skipped.push(`${label} (offline provider restriction)`);
@@ -327,8 +331,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					const started = performance.now();
 					const result = await generateImage(withRegistryHeaders(model, registry), request, {
 						apiKey: registry.resolver(carrier ?? model, sessionId),
-						// A refusal recorded while `/pause` holds must still stop the model POST; with no fetch from
-						// the caller, the held fetch is the image client's own default.
+						// A cooldown recorded while `/pause` holds must still stop the model POST; with no fetch
+						// from the caller, the held fetch is the image client's own default.
 						fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(model, carrier), model),
 						signal: requestSignal,
 						carrier: carrier && withRegistryHeaders(carrier, registry),
@@ -347,8 +351,12 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					});
 					return buildToolResult(model, result, params.image_size);
 				} catch (error) {
-					if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;
-					failures.push(error);
+					if (requestSignal?.aborted) throw error;
+					// An HTTP failure walks on; so does OpenAI's `cyber_policy` refusal, however it arrived (an
+					// error status, a reply that failed at HTTP 200, a failed stream).
+					const refused = walk.note(model, error);
+					if (!(error instanceof ProviderHttpError) && !refused) throw error;
+					failures.push(error instanceof Error ? error : new Error(String(error)));
 				}
 			}
 

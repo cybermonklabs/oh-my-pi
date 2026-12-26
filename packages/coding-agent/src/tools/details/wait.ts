@@ -19,7 +19,7 @@ export type CoordinationOp = "send" | "wait" | "cancel";
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {
 	id: string;
-	type: "bash" | "task" | "eval";
+	type: "bash" | "task" | "eval" | "message";
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
@@ -131,6 +131,8 @@ export interface CoordinationDetails {
 	to?: string;
 	/** Session title of a recipient in another omp instance, shown in place of its pid `to`. */
 	toLabel?: string;
+	/** Delivery job accepted by a write that has yet to return a receipt. */
+	jobId?: string;
 	receipts?: IrcDeliveryReceipt[];
 	jobs?: JobSnapshot[];
 	cancelled?: { id: string; status: CancelStatus }[];

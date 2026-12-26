@@ -157,6 +157,12 @@ const CONDITIONAL_ORDER = [
 /** The statement the opening sends right before `SET LOCAL transaction_timeout TO DEFAULT`. */
 const STOP_TRANSACTION_TIMER = "SET LOCAL transaction_timeout = 0";
 
+/**
+ * The opening's last statement on every server, after every `SET LOCAL`: a work error then aborts only this savepoint,
+ * so none of the opening's settings is undone before the store's `ROLLBACK`.
+ */
+const WORK_SAVEPOINT = "SAVEPOINT omp_session_work";
+
 describe("PG_SESSION_SETTINGS", () => {
 	describe("the list holds every name of each captured server", () => {
 		for (const file of CAPTURES) {
@@ -255,9 +261,10 @@ describe("PG_OPENING", () => {
 		expect(PG_OPENING[1]?.sql).toBe(`SET LOCAL application_name = '${PG_APPLICATION_NAME}'`);
 	});
 
-	it("holds one statement per set-local entry and no other, two for transaction_timeout (= 0, then TO DEFAULT), each conditional one last with the parameter it needs", () => {
+	it("holds one statement per set-local entry and no other, two for transaction_timeout (= 0, then TO DEFAULT), each conditional one after the others with the parameter it needs, then the work savepoint last", () => {
 		const setLocal = PG_SESSION_SETTINGS.filter(isSetLocal);
-		const statements = PG_OPENING.slice(1);
+		expect(PG_OPENING.at(-1)).toEqual({ sql: WORK_SAVEPOINT });
+		const statements = PG_OPENING.slice(1, -1);
 		// The one statement of no entry: transaction_timeout's `= 0`, which stops a timer the BEGIN started.
 		expect(
 			statements.filter(({ sql }) => sql !== STOP_TRANSACTION_TIMER && !setLocal.some(e => statementOf(e) === sql)),
@@ -281,14 +288,14 @@ describe("PG_OPENING", () => {
 				.map(entry => entry.name),
 		).toEqual([]);
 		const firstConditional = PG_OPENING.findIndex(statement => statement.needs !== undefined);
-		const conditional = firstConditional < 0 ? [] : PG_OPENING.slice(firstConditional);
+		const conditional = firstConditional < 0 ? [] : PG_OPENING.slice(firstConditional, -1);
 		expect(conditional.filter(statement => statement.needs === undefined)).toEqual([]);
 		expect(conditional.map(statement => statement.needs)).toEqual(
 			expect.arrayContaining(["transaction_timeout", "cloudsql_session_read_only"]),
 		);
 		// Between the head and the conditional statements: every other set-local entry, in list order.
 		const head = new Set(OPENING_HEAD);
-		expect(PG_OPENING.slice(OPENING_HEAD.length + 1, firstConditional < 0 ? undefined : firstConditional)).toEqual(
+		expect(PG_OPENING.slice(OPENING_HEAD.length + 1, firstConditional < 0 ? -1 : firstConditional)).toEqual(
 			setLocal
 				.filter(entry => entry.conditional === undefined && !head.has(statementOf(entry)))
 				.map(entry => ({ sql: statementOf(entry) })),
@@ -304,9 +311,9 @@ describe("pgOpening", () => {
 	const BEGIN_WRITE = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 	const BEGIN_READ = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY";
 	const MARK = "SET LOCAL application_name = 'omp-session-store'";
-	/** The write opening on a server that has no conditional parameter. */
+	/** The write opening's statements before the work savepoint on a server that has no conditional parameter. */
 	const NONE = [BEGIN_WRITE, ...OPENING_HEAD, ...UNCONDITIONAL_REST].join("; ");
-	/** A label, the parameters a server has, and the write opening the store must send there. */
+	/** A label, the parameters a server has, and the write opening's statements before its work savepoint there. */
 	const cases: Array<[string, ReadonlySet<string>, string]> = [
 		["no conditional parameter", new Set(), NONE],
 		["only names that no conditional statement needs", new Set(["work_mem", "no_such_setting"]), NONE],
@@ -332,14 +339,27 @@ describe("pgOpening", () => {
 		expect(pgOpening("write", new Set())).toStartWith(`${BEGIN_WRITE}; ${MARK}; `);
 	});
 
-	it("with no conditional parameter, holds no conditional statement and ends with work_mem and role", () => {
+	it("with no conditional parameter, holds no conditional statement and ends with work_mem, role and the work savepoint", () => {
 		const opening = pgOpening("write", new Set());
 		expect(CONDITIONAL_ORDER.filter(name => opening.includes(`SET LOCAL ${name} `))).toEqual([]);
-		expect(opening).toEndWith("; SET LOCAL work_mem TO DEFAULT; SET LOCAL role TO DEFAULT");
+		expect(opening).toEndWith(`; SET LOCAL work_mem TO DEFAULT; SET LOCAL role TO DEFAULT; ${WORK_SAVEPOINT}`);
 	});
 
-	for (const [label, present, write] of cases) {
+	it("caps only writes, after the resets and before the work savepoint, and rejects invalid write caps", () => {
+		const present = new Set(CONDITIONAL_ORDER);
+		const resets = pgOpening("write", present).slice(0, -WORK_SAVEPOINT.length);
+		expect(pgOpening("write", present, 2000)).toBe(
+			`${resets}SELECT pg_catalog.set_config('idle_in_transaction_session_timeout', CAST(CASE WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) d.cap THEN d.ms ELSE d.cap END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms, CASE WHEN CAST(s.max_val AS pg_catalog.int8) OPERATOR(pg_catalog.<) 2000 THEN CAST(s.max_val AS pg_catalog.int8) ELSE 2000 END AS cap FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d; ${WORK_SAVEPOINT}`,
+		);
+		expect(pgOpening("read", present, 2000)).toBe(pgOpening("read", present));
+		for (const cap of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(() => pgOpening("write", present, cap)).toThrow("positive");
+		}
+	});
+
+	for (const [label, present, resets] of cases) {
 		it(`the server having ${label}: the write opening, and the read opening with READ ONLY`, () => {
+			const write = `${resets}; ${WORK_SAVEPOINT}`;
 			expect(pgOpening("write", present)).toBe(write);
 			expect(pgOpening("read", present)).toBe(`${BEGIN_READ}${write.slice(BEGIN_WRITE.length)}`);
 		});

@@ -11,7 +11,9 @@
  * calls `transaction()` and `unsafe()` and one that calls `reserve()`. It
  * records each message the store sends with the backend pid it went to, and
  * each reservation with the times the store released and closed it and the
- * last error a statement met on it when the store closed it.
+ * last error a statement met on it when the store closed it. With
+ * {@link LeftClientOptions.beforeRollback} it holds a `ROLLBACK` the store
+ * sends right after a failed statement until the case lets it go.
  *
  * {@link checkServerLog} judges the lines of the store's backends in a server
  * log written with `log_statement = 'all'` and
@@ -118,6 +120,12 @@ export interface LeftClientOptions {
 	readonly left?: (ordinal: number) => LeftSetting | undefined;
 	/** `false` gives a client without `reserve()`. */
 	readonly reserve?: boolean;
+	/**
+	 * Called when the store sends `ROLLBACK` on a reserved connection right after a message there failed, with that
+	 * message's error and the reservation; the `ROLLBACK` goes to the server once the returned promise settles. A
+	 * case holds the boundary between a work error and its cleanup open with it.
+	 */
+	readonly beforeRollback?: (failed: LeftError, reservation: LeftReservation) => Promise<void>;
 }
 
 /** The after-case read: the backend, the value still on it, and the rows of the temporary table when one was named. */
@@ -299,11 +307,18 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 		const reservation: LeftReservation = { pid, releases: 0, closes: 0, closeError: undefined };
 		record.reservations.push(reservation);
 		let last: LeftError | undefined;
+		// The error of the previous message on this connection; a message that succeeds clears it.
+		let failed: LeftError | undefined;
 		return {
-			unsafe: (query, values) =>
-				send(connection, pid, "reserve", query, values, error => {
+			unsafe: async (query, values) => {
+				const previous = failed;
+				failed = undefined;
+				if (previous && query === "ROLLBACK") await options.beforeRollback?.(previous, reservation);
+				return send(connection, pid, "reserve", query, values, error => {
 					last = error;
-				}),
+					failed = error;
+				});
+			},
 			release: async () => {
 				reservation.releases++;
 				connection.release();
@@ -451,7 +466,9 @@ function* logLines(log: string): Generator<ParsedLine> {
  * Judge each line of the store's backends (`pids`) in `log`. A line is
  * allowed when it shows `app=` {@link PG_APPLICATION_NAME}, or is a
  * `statement:` line whose text is one of `openings`, `COMMIT`, `ROLLBACK` or
- * begins with `marker`. On a backend of a {@link DEBUG_PRINT_ENTRIES} case, a
+ * begins with `marker`. A complete exact opening at position 0 immediately
+ * followed by literal `"; "` also allows a combined statement and records
+ * that opening. On a backend of a {@link DEBUG_PRINT_ENTRIES} case, a
  * `LOG` line holding a parse tree, a rewritten parse tree or a plan is
  * allowed too, with the `DETAIL` and `STATEMENT` records that directly follow
  * it on that backend. Every other line of those backends is flagged. Each
@@ -483,7 +500,13 @@ export function checkServerLog(
 			lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
 		}
 		if (line.level === "ERROR") errors.push(line);
-		if (statement !== undefined && allowed.has(statement)) seen.add(statement);
+		let opening: string | undefined;
+		if (statement !== undefined) {
+			opening = allowed.has(statement)
+				? statement
+				: openings.find(opening => statement.startsWith(opening) && statement.startsWith("; ", opening.length));
+		}
+		if (opening !== undefined) seen.add(opening);
 		const followers = follows.get(line.pid) ?? [];
 		follows.delete(line.pid);
 		const follower = followers.indexOf(line.level);
@@ -494,7 +517,7 @@ export function checkServerLog(
 		if (line.app === PG_APPLICATION_NAME) continue;
 		if (
 			statement !== undefined &&
-			(own || statement === "COMMIT" || statement === "ROLLBACK" || allowed.has(statement))
+			(own || statement === "COMMIT" || statement === "ROLLBACK" || opening !== undefined)
 		) {
 			continue;
 		}

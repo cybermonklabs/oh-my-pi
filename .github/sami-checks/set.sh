@@ -33,9 +33,12 @@ mkdir -p "$home"
 # this script on a GitHub-hosted ubuntu VM, in no container, so its own Linux kernel runs them
 # (gvisor-run.sh, this script's twin under runsc, names gvisor). omp-shell's FIFO read-open test
 # compares omp-vfs's gVisor probe with it, and without it checks nothing (sc.py: a self-skip).
+# CARGO_BIN_EXE_obash is the archive's obash (build.sh's dev profile, target/debug): cargo and
+# nextest give it to an omp-shell test when it runs, and tests/obash_support/executable.rs reads it
+# then, not when the test was built.
 envv=(HOME="$home" USER="$who" LOGNAME="$who" TMPDIR="$tmp" PATH="$SC_TEST_PATH" RUST_BACKTRACE=1
 	RSYNC_REFERENCE_REQUIRED=1 PI_TEST_STICKY_FIFO="$SC_STICKY_FIFO" PI_VFS_TEST_KERNEL=linux
-	CARGO_PKG_NAME=omp-shell CARGO_MANIFEST_DIR="$SC_TREE/crates/shell")
+	CARGO_PKG_NAME=omp-shell CARGO_MANIFEST_DIR="$SC_TREE/crates/shell" CARGO_BIN_EXE_obash="$CARGO_TARGET_DIR/debug/obash")
 run() { # <log> <libtest args...>: $bin as this shard's user, in the tests' environment
 	local out=$1
 	shift
@@ -68,9 +71,10 @@ while IFS=$'\t' read -r ident bin; do
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rlog=$SC/res/logs/$safe.retry$try.log
 		run "$rlog" "${threads[@]}"
+		rrc=$?
 		left=()
 		for t in "${flaky[@]}"; do
-			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who")
+			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who" --exit "$rrc")
 			echo "RETRY $ident $who $t: try $try of 2 (the whole binary): $got"
 			[ "$got" = pass ] || left+=("$t")
 		done

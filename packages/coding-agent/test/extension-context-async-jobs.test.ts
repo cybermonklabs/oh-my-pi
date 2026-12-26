@@ -21,10 +21,11 @@ function createRunner(asyncJobs?: ExtensionAsyncJobAccess): ExtensionRunner {
 }
 
 describe("ExtensionRunner async job context", () => {
-	it("defaults to null and no-op cancel outside a session", () => {
+	it("has no async job access outside a session", () => {
 		const ctx = createRunner().createContext();
 		expect(ctx.getAsyncJobSnapshot()).toBeNull();
 		expect(ctx.cancelAsyncJob("job-1")).toBe(false);
+		expect(ctx.backgroundToolCall("call-1")).toBeUndefined();
 	});
 
 	it("cancels through the owning session", () => {

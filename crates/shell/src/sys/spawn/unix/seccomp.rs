@@ -334,7 +334,7 @@ pub(crate) fn supported() -> bool {
 		!FILTER.is_empty()
 			&& std::fs::read_to_string("/proc/sys/kernel/osrelease")
 				.is_ok_and(|release| kernel_at_least(&release, MIN_KERNEL))
-			&& user_notifications_available()
+			&& user_notifications().is_ok()
 	});
 	*SUPPORTED
 }
@@ -350,12 +350,19 @@ fn kernel_at_least(release: &str, (major, minor): (u32, u32)) -> bool {
 	matches!(version, (Some(have_major), Some(have_minor)) if (have_major, have_minor) >= (major, minor))
 }
 
-/// Whether the kernel offers `SECCOMP_RET_USER_NOTIF`.
-fn user_notifications_available() -> bool {
+/// Whether the kernel offers `SECCOMP_RET_USER_NOTIF`: where it does not,
+/// seccomp(2)'s refusal of the `SECCOMP_GET_ACTION_AVAIL` check.
+fn user_notifications() -> io::Result<()> {
 	let action = SECCOMP_RET_USER_NOTIF;
 	// SAFETY: SECCOMP_GET_ACTION_AVAIL reads the `u32` action behind the
 	// pointer, which outlives the call.
-	unsafe { libc::syscall(libc::SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &raw const action) == 0 }
+	let asked =
+		unsafe { libc::syscall(libc::SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &raw const action) };
+	if asked == 0 {
+		Ok(())
+	} else {
+		Err(io::Error::last_os_error())
+	}
 }
 
 /// Whether `path` is a set-user-ID or set-group-ID program, which loses its
@@ -782,7 +789,7 @@ mod tests {
 	use omp_vfs::{ChangeCollector, ChangeSink, Fs};
 	use tempfile::TempDir;
 
-	use super::{ChildSetup, supported};
+	use super::{ChildSetup, supported, user_notifications};
 
 	/// A reported change: the file's name below the root, and its text before
 	/// and after (`None`: no file).
@@ -833,10 +840,26 @@ mod tests {
 
 	impl Tracked {
 		/// A directory holding `files` (name, text); `None` where the kernel
-		/// cannot track.
-		fn new(files: &[(&str, &str)]) -> Option<Self> {
+		/// cannot track. Where seccomp(2) refuses the user-notification check
+		/// with `EINVAL`, as gVisor's does for every operation but
+		/// `SECCOMP_SET_MODE_FILTER`, `test` records that absence
+		/// (`crate::testkit::absent`), or prints it where nothing records it;
+		/// any other refusal fails `test`.
+		fn new(test: &str, files: &[(&str, &str)]) -> Option<Self> {
 			if !supported() {
-				eprintln!("seccomp user notifications unavailable: skipped");
+				match user_notifications() {
+					Ok(()) => eprintln!("seccomp user notifications unavailable: skipped"),
+					Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+						let line = format!(
+							"ABSENT: seccomp user notifications: SECCOMP_GET_ACTION_AVAIL for \
+							 SECCOMP_RET_USER_NOTIF: {e}"
+						);
+						if !crate::testkit::absent::record(test, &line) {
+							eprintln!("{line}");
+						}
+					},
+					Err(e) => panic!("seccomp(SECCOMP_GET_ACTION_AVAIL, SECCOMP_RET_USER_NOTIF): {e}"),
+				}
 				return None;
 			}
 			let dir = tempfile::tempdir().unwrap();
@@ -891,7 +914,7 @@ mod tests {
 	#[test]
 	fn tracks_native_write_rename_and_unlink() {
 		let files = [("a.txt", "old\n"), ("b.txt", "b\n"), ("gone.txt", "gone\n")];
-		let Some(tracked) = Tracked::new(&files) else {
+		let Some(tracked) = Tracked::new("tracks_native_write_rename_and_unlink", &files) else {
 			return;
 		};
 		let status =
@@ -907,7 +930,7 @@ mod tests {
 
 	#[test]
 	fn tracks_grandchild_across_env_i() {
-		let Some(tracked) = Tracked::new(&[]) else {
+		let Some(tracked) = Tracked::new("tracks_grandchild_across_env_i", &[]) else {
 			return;
 		};
 		// `; true`: the outer shell forks the inner one rather than exec it.
@@ -923,7 +946,8 @@ mod tests {
 
 	#[test]
 	fn does_not_report_readonly_opens() {
-		let Some(tracked) = Tracked::new(&[("a.txt", "kept\n")]) else {
+		let files = [("a.txt", "kept\n")];
+		let Some(tracked) = Tracked::new("does_not_report_readonly_opens", &files) else {
 			return;
 		};
 		let status = tracked.run("/bin/sh", &["-c", "cat a.txt > /dev/null"]);
@@ -935,7 +959,7 @@ mod tests {
 
 	#[test]
 	fn flush_does_not_hang_on_background_grandchild() {
-		let Some(tracked) = Tracked::new(&[]) else {
+		let Some(tracked) = Tracked::new("flush_does_not_hang_on_background_grandchild", &[]) else {
 			return;
 		};
 		let started = Instant::now();

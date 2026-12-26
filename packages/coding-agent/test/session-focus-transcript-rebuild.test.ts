@@ -207,6 +207,7 @@ function makeSession(
 		buildTranscriptSessionContext: () => ({ messages }) as SessionContext,
 		getToolByName: () => undefined,
 		activeToolExecutionUpdates: () => [...activeToolUpdates.values()],
+		toolExecutionUpdate: (toolCallId: string) => activeToolUpdates.get(toolCallId),
 		getAsyncJobSnapshot: () => ({ running: runningJobIds.map(id => ({ id })) }),
 		hasBuiltInTool: () => true,
 		sessionManager: { getCwd: () => process.cwd(), getEntries: () => messages, getConversationTip: () => undefined },

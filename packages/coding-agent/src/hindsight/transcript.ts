@@ -90,15 +90,15 @@ export interface HindsightMessageEntry {
 	message: HindsightMessage;
 }
 
-/** {@link extractMessages} over `entries`, keeping each message's entry id and position. */
-export function extractMessageEntries(entries: readonly SessionEntry[]): HindsightMessageEntry[] {
-	const records: HindsightMessageEntry[] = [];
-	for (let index = 0; index < entries.length; index++) {
-		const entry = entries[index];
-		const message = toHindsightMessage(entry);
-		if (message) records.push({ entryId: entry.id, index, message });
-	}
-	return records;
+/**
+ * The message {@link extractMessages} keeps from `entries[index]`, with that entry's id and position; undefined for an
+ * entry it leaves out. Reads no other entry, so a reader walking back from the newest entry reads only the entries it
+ * reaches.
+ */
+export function messageEntryAt(entries: readonly SessionEntry[], index: number): HindsightMessageEntry | undefined {
+	const entry = entries[index]!;
+	const message = toHindsightMessage(entry);
+	return message ? { entryId: entry.id, index, message } : undefined;
 }
 
 function toHindsightMessage(entry: SessionEntry): HindsightMessage | undefined {
@@ -142,11 +142,63 @@ export function countUserTurns(entries: readonly SessionEntry[], start = 0): num
 	return count;
 }
 
-/** Whether `entry` is a user message that counts as a user turn: its text holds a letter or a digit. */
+/**
+ * A copy of `into` with the estimate version of each user and assistant message of `entries[from…through]` whose
+ * version is not 0, by entry id; read without materializing cold bodies. Every in-place rewrite of a message bumps its
+ * version, so a transcript cache that keeps them sees the rewrite ({@link sameMessageVersions}).
+ */
+export function messageVersions(
+	entries: readonly SessionEntry[],
+	from: number,
+	through: number,
+	into?: ReadonlyMap<string, number>,
+): Map<string, number> {
+	const versions = new Map(into);
+	for (let index = from; index <= through; index++) {
+		const entry = entries[index]!;
+		if (entry.type !== "message") continue;
+		const role = entry.message.role;
+		if (role !== "user" && role !== "assistant") continue;
+		const version = messageEstimateVersion(entry.message);
+		if (version !== 0) versions.set(entry.id, version);
+	}
+	return versions;
+}
+
+/**
+ * Whether each user and assistant message of `entries[from…through]` has the estimate version `versions` holds for it,
+ * 0 where it holds none ({@link messageVersions}); read without materializing cold bodies.
+ */
+export function sameMessageVersions(
+	entries: readonly SessionEntry[],
+	from: number,
+	through: number,
+	versions: ReadonlyMap<string, number>,
+): boolean {
+	for (let index = from; index <= through; index++) {
+		const entry = entries[index]!;
+		if (entry.type !== "message") continue;
+		const role = entry.message.role;
+		if (role !== "user" && role !== "assistant") continue;
+		if (messageEstimateVersion(entry.message) !== (versions.get(entry.id) ?? 0)) return false;
+	}
+	return true;
+}
+
+/**
+ * Whether `entry` is a user message that counts as a user turn: its text holds a letter or a
+ * digit. The verdict is kept per message and estimate version ({@link userTurnVerdicts}).
+ */
 export function isUserTurn(entry: SessionEntry): boolean {
-	return (
-		entry.type === "message" && entry.message.role === "user" && hasSubstantiveContent(extractUserText(entry.message))
-	);
+	if (entry.type !== "message" || entry.message.role !== "user") return false;
+	const message = entry.message;
+	const version = messageEstimateVersion(message);
+	let verdict = userTurnVerdicts.get(message);
+	if (verdict?.version !== version) {
+		verdict = { version, counts: hasSubstantiveContent(extractUserText(message)) };
+		userTurnVerdicts.set(message, verdict);
+	}
+	return verdict.counts;
 }
 
 function extractUserText(msg: { content: unknown }): string {

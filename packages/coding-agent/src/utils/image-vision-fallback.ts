@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, Context, completeSimple, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import { isBlobRef, parseBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isEexist, isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -40,6 +41,7 @@ import {
 import type { Settings } from "../config/settings";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import { cfgImagesBlockImages } from "../modes/settings";
+import { cachedBlobDisplayPath } from "../session/blob-store";
 import type { CostGateApi } from "../session/cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
@@ -144,6 +146,20 @@ function extensionForMime(mimeType: string): string {
 function imageFileName(image: ImageContent): string {
 	const hash = Bun.hash(image.data).toString(16);
 	return `image-${hash}.${extensionForMime(image.mimeType)}`;
+}
+
+const imageDescriptionKeys = new WeakMap<ImageContent, { data: string; mimeType: string; key: string | undefined }>();
+
+/** Inline and retained owners must share a claim before asynchronous preparation starts. */
+function imageDescriptionKey(image: ImageContent): string | undefined {
+	const cached = imageDescriptionKeys.get(image);
+	if (cached?.data === image.data && cached.mimeType === image.mimeType) return cached.key;
+	const hash = isBlobRef(image.data)
+		? parseBlobRef(image.data)
+		: new Bun.SHA256().update(Buffer.from(image.data, "base64")).digest("hex");
+	const key = hash ? `${hash}.${extensionForMime(image.mimeType)}` : undefined;
+	imageDescriptionKeys.set(image, { data: image.data, mimeType: image.mimeType, key });
+	return key;
 }
 
 function readImageChunk(fd: number, buffer: Buffer, length: number, position: number): boolean {
@@ -393,11 +409,11 @@ interface ImageDescription {
 async function stageImageFile(
 	image: ImageContent,
 	deps: DescribeAttachedImagesDeps,
+	sessionId: string | null | undefined,
 	discardSignal: AbortSignal | undefined,
 ): Promise<StagedImageFile> {
 	discardSignal?.throwIfAborted();
 	const options = deps.localProtocolOptions;
-	const sessionId = options.getSessionId?.();
 	const localRoot = resolveLocalRoot(options);
 	const localParent = path.dirname(localRoot);
 	const artifacts = options.getArtifactsDir?.();
@@ -412,7 +428,12 @@ async function stageImageFile(
 		if (discarded) return;
 		discarded = true;
 		discardSignal?.removeEventListener("abort", discard);
-		fs.rmSync(staging, { recursive: true, force: true });
+		// Staging is private, so a leftover directory is harmless; a throw here would drop a published image's block.
+		try {
+			fs.rmSync(staging, { recursive: true, force: true });
+		} catch (error) {
+			logger.warn("failed to remove staged image attachments", { error: toError(error).message });
+		}
 	};
 	try {
 		if (!(await writeStagedImage(path.join(staging, fileName), image, discardSignal))) {
@@ -512,6 +533,8 @@ async function createImageDescriber(
 	deferSave = deps.deferSave !== undefined,
 ): Promise<ImageDescriber> {
 	const localRoot = resolveLocalRoot(deps.localProtocolOptions);
+	// Read before the credential lookup: a session that takes over during it must not receive these images.
+	const sessionId = deps.localProtocolOptions.getSessionId?.();
 	const visionModel = resolveVisionModel(deps);
 	const apiKey = visionModel ? await deps.modelRegistry.getApiKey(visionModel, deps.sessionId) : undefined;
 	const telemetry = resolveTelemetry(deps.telemetryConfig, deps.sessionId);
@@ -522,7 +545,19 @@ async function createImageDescriber(
 		discardSignal = deps.discardSignal,
 	): Promise<ImageDescription> => {
 		signal?.throwIfAborted();
-		const files = await stageImageFile(image, deps, discardSignal);
+		discardSignal?.throwIfAborted();
+		if (isBlobRef(image.data)) {
+			const cached = cachedBlobDisplayPath(image.data, undefined);
+			if (!cached) throw new Error("Image attachment has no cached bytes");
+			const bytes = await fs.promises.readFile(cached, { signal: signal ?? discardSignal });
+			signal?.throwIfAborted();
+			discardSignal?.throwIfAborted();
+			if (new Bun.SHA256().update(bytes).digest("hex") !== parseBlobRef(image.data)) {
+				throw new Error("Image attachment cached bytes do not match its reference");
+			}
+			image = { ...image, data: bytes.toString("base64") };
+		}
+		const files = await stageImageFile(image, deps, sessionId, discardSignal);
 		let transferred = false;
 		try {
 			if (!deferSave && !files.publishImage()) throw new Error("Image attachment could not be published");
@@ -571,16 +606,18 @@ async function createImageDescriber(
 }
 
 /**
- * Save each attached image under `local://` and replace it with a descriptive
- * text block. Returns one {@link TextContent} per input image, in order. Never
- * throws for an individual image: a failed description falls back to a note while
- * the saved-path block is still emitted.
+ * Stage each attached image privately, then save it under `local://` (at once, or through `deps.deferSave` when
+ * the input is accepted) with a text block that describes it and names its saved path. Returns one entry per input
+ * image, in order, so a caller can pair each description with its image by position. An image that cannot be
+ * staged, or saved into the session this call started in, has `undefined` in its place; a failed description of a
+ * saved image still gives a note with its path. Returns an empty array once `signal` or `deps.discardSignal`
+ * aborts. Never throws for an individual image.
  */
 export async function describeAttachedImagesForTextModel(
 	images: readonly ImageContent[],
 	deps: DescribeAttachedImagesDeps,
 	signal?: AbortSignal,
-): Promise<TextContent[]> {
+): Promise<Array<TextContent | undefined>> {
 	if (images.length === 0) return [];
 	const describer = await createImageDescriber(deps);
 	if (signal?.aborted || deps.discardSignal?.aborted) return [];
@@ -601,7 +638,7 @@ export async function describeAttachedImagesForTextModel(
 		return [];
 	}
 	if (files.length > 0) deps.deferSave?.(combineImageFiles(files));
-	return results.flatMap(result => (result ? [{ type: "text" as const, text: result.text }] : []));
+	return results.map(result => (result ? { type: "text" as const, text: result.text } : undefined));
 }
 
 /** Bounds each vision request, and how long a request to a text-only model waits for descriptions. */
@@ -689,7 +726,9 @@ export class ImageDescriptions {
 		const root = resolveLocalRoot(this.#getDeps().localProtocolOptions);
 		const keys = new Set<string>();
 		for (const image of images) {
-			const key = `${root}\0${imageFileName(image)}`;
+			const identity = imageDescriptionKey(image);
+			if (identity === undefined) continue;
+			const key = `${root}\0${identity}`;
 			keys.add(key);
 			let owners = this.#imageOwners.get(key);
 			if (!owners) this.#imageOwners.set(key, (owners = new Set()));
@@ -862,7 +901,9 @@ export class ImageDescriptions {
 		const due: { key: string; image: ImageContent; entry: DescriptionEntry }[] = [];
 		const now = Date.now();
 		for (const image of images) {
-			const key = `${localRoot}\0${imageFileName(image)}`;
+			const identity = imageDescriptionKey(image);
+			if (identity === undefined) continue;
+			const key = `${localRoot}\0${identity}`;
 			let entry = this.#ownedEntries.get(key) ?? this.#entries.get(key);
 			if (entry && !this.#imageOwners.has(key)) entry.accepted = true;
 			if (entry?.pending) {
@@ -991,9 +1032,10 @@ export class ImageDescriptions {
 		let replaced = false;
 		const described = content.flatMap(block => {
 			if (block.type !== "image" || !block.data) return [block];
-			const entry =
-				this.#ownedEntries.get(`${localRoot}\0${imageFileName(block)}`) ??
-				this.#entries.get(`${localRoot}\0${imageFileName(block)}`);
+			const identity = imageDescriptionKey(block);
+			if (identity === undefined) return [block];
+			const key = `${localRoot}\0${identity}`;
+			const entry = this.#ownedEntries.get(key) ?? this.#entries.get(key);
 			if (entry?.excluded) {
 				replaced = true;
 				return [];

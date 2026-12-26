@@ -1263,6 +1263,38 @@ describe("Agent", () => {
 		expect(mock.calls[0]?.options).toMatchObject(expected);
 	});
 
+	it.each([
+		{ label: "an ordinary input sends the installed route's key", taggedKey: undefined, expected: "route-b" },
+		{ label: "a tagged input's committed key still wins", taggedKey: "tagged-input", expected: "tagged-input" },
+	])("after a route change, $label on every request of the run", async ({ taggedKey, expected }) => {
+		const { agent, mock } = mockAgent(
+			[callsTo("alpha", "hello"), { content: ["done"] }],
+			{ tools: [valueTool("alpha")] },
+			{ promptCacheKey: "route-a" },
+		);
+		const route: Model = { ...mock.model, id: "mock-route-b" };
+		agent.setRouteHook(
+			() => ({ model: route }),
+			async () => {
+				// The host follows the switch onto the new route's cache key.
+				agent.promptCacheKey = "route-b";
+			},
+		);
+		// Only the run's first request carries pending effort to commit, as a tagged input does.
+		let pendingKey = taggedKey;
+		agent.commitInputThinking = () => {
+			const promptCacheKey = pendingKey;
+			pendingKey = undefined;
+			return promptCacheKey === undefined
+				? undefined
+				: { reasoning: undefined, disableReasoning: false, promptCacheKey };
+		};
+
+		await agent.prompt("run");
+
+		expect(mock.calls.map(call => call.options?.promptCacheKey)).toEqual([expected, expected]);
+	});
+
 	it.each(["gpt-5.6", "gpt-6-sol", "gpt-6-luna"])("keeps explicit prompt caching opt-in for %s", async modelId => {
 		const model = getBundledModel("openai", modelId);
 		if (!model) throw new Error(`Expected bundled ${modelId} model`);

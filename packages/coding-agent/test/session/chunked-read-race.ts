@@ -12,6 +12,7 @@
  * read without any of the read's page checks seeing it.
  */
 import { spyOn } from "bun:test";
+import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type {
 	SqlSessionStorage,
@@ -34,17 +35,19 @@ export interface Race {
 	readonly ran: boolean;
 }
 
-/** A store that reads in chunks, as `SqlSessionStorage` and `FileSessionStorage` do. */
+/** A store that reads in chunks, as `SqlSessionStorage` and `FileSessionStorage` do, in both views. */
 interface ChunkedReader {
 	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	readChunks(path: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk>;
 }
 
 /**
  * Make `race` run once, as soon as the reads of `file` through
  * `reader.readChunks` have yielded `afterBytes` bytes (by default the first
- * chunk), right before the reader takes more of it: the next chunk of the read
- * in progress, or the first of a read it starts after that, as a reader that
- * reads a transcript window by window does.
+ * chunk of bytes), right before the reader takes more of it: the next chunk of
+ * the read in progress, or the first of a read it starts after that, as a
+ * reader that reads a transcript window by window does. Each read gets every
+ * argument it was called with: its view and its limit.
  */
 export function raceAfterFirstChunk(
 	reader: ChunkedReader,
@@ -60,15 +63,16 @@ export function raceAfterFirstChunk(
 		state.ran = true;
 		await race();
 	};
-	spyOn(reader, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+	spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 		(async function* () {
 			if (chunkPath !== file) {
-				yield* readChunks(chunkPath, fromByte);
+				yield* Reflect.apply(readChunks, reader, [chunkPath, ...rest]);
 				return;
 			}
 			await raceDue();
-			for await (const chunk of readChunks(chunkPath, fromByte)) {
-				yielded += chunk.byteLength;
+			for await (const chunk of Reflect.apply(readChunks, reader, [chunkPath, ...rest])) {
+				// A stored read's start record holds no byte.
+				if (chunk instanceof Uint8Array) yielded += chunk.byteLength;
 				yield chunk;
 				await raceDue();
 			}

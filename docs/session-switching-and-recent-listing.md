@@ -34,9 +34,10 @@ There are two different listing pipelines:
 
 1. `getRecentSessions(sessionDir, limit = 4)` (welcome/summary view)
    - Lists files and sorts by `mtime` descending.
-   - Uses the `history.db` session-title index to avoid reading indexed files.
-   - For files without an indexed title, uses the same prefix/tail scan and assistant-detection fallback as full listings, skips untitled empty stubs, and backfills discovered titles into the index.
+   - On file storage, an indexed title selects a header check: one 4 KiB prefix for an ordinary indexed row. A file whose current load adopts no header is not listed, and the current adopted title controls its name.
+   - Files without an indexed title, and indexed files whose adopted header has no title, use the same prefix/tail scan and assistant-detection fallback as full listings, skip untitled empty stubs, and backfill discovered titles into the index.
    - Understands current fixed-width title-slot files and legacy header-first files.
+   - File adoption keeps the original three-argument `readTextSlices` contract, so older subclasses need no BOM-argument forwarding. Strict lookup uses physical `readStoredSlices` windows separately; a streamed blank first line also needs a physical window because display decoding can hide its leading BOM.
    - Returns lightweight `RecentSessionInfo` (`path`, `name`, `timeAgo`).
 
 2. `SessionManager.list(...)` / `SessionManager.listAll()` (resume pickers and ID matching)
@@ -47,6 +48,7 @@ There are two different listing pipelines:
    - The underlying scans sort by `modified` descending; manager APIs put pinned sessions first. Stat-keyed scan results are cached; large listings use bounded parallel workers.
 
 Picker callers use `listForPicker(...)` / `listAllForPicker()`, which also drop untitled empty stubs unless pinned. Titles or discoverable first prompts preserve zero-turn sessions; tail lifecycle status prevents an answered session from being mistaken for an empty stub. Explicit ID resolution keeps the unfiltered scan.
+Whole-id candidate selection reads only each candidate file's first 4 KiB, with no tail window or line scan, so a match there has no lifecycle status; archive and continuation checks keep their own reads (see [session-operations-export-share-fork-resume.md](session-operations-export-share-fork-resume.md)).
 
 Normal per-directory scans repair the newest orphaned `.bak` created by the EPERM atomic-rewrite fallback when its primary JSONL is absent. `listSessionsReadOnly` is the non-mutating variant.
 
@@ -60,7 +62,7 @@ For recent summaries (`RecentSessionInfo`):
 
 For `SessionInfo` list entries:
 
-- `title` is the fixed title-slot value when present, otherwise `header.title`, otherwise the last compaction `shortSummary` seen in the prefix
+- `title` is the title the load adopts: the title slot's when present, otherwise the header's. An empty or whitespace-only title clears it, and a non-string header title is absent; compaction `shortSummary` never supplies a fallback.
 - `firstMessage` is first user message text discoverable from the prefix or `"(no messages)"`
 - the picker also shows modified time, file size, a `current` marker on the live session, lifecycle status (except `unknown`), fork marker, and cwd in all-projects scope
 
@@ -74,8 +76,8 @@ For `SessionInfo` list entries:
 4. Resolve stale pre-fix subagent breadcrumbs to their interactive parent session.
 5. If the breadcrumb's cwd differs, no longer exists, and no genuine current-cwd session takes precedence, re-root only when its recorded device/inode matches the current directory (`open` + `moveTo`). A deleted, unmounted, or cross-filesystem-moved project is not positive evidence of a rename.
 6. Otherwise use a breadcrumb whose cwd matches current cwd (and is within an explicit `sessionDir`, when supplied); for a cwd mismatch use the newest non-empty current-bucket session.
-7. Without a usable breadcrumb, choose the newest non-empty session by mtime; if none exists, create a new session.
-8. When the chosen session (including one re-rooted in step 5) went on in another file of its directory (a sibling whose header names it in `continuationOf`), open that copy instead and report it to `onSessionContinuation`. The session a breadcrumb names keeps the `--resume` rule (`findSessionContinuation`); a pick by mtime uses `findRecentSessionContinuation`, which looks at the linked copies in both directions.
+7. Without a usable breadcrumb, choose the newest non-empty session by mtime; if none exists, create a new session. This pick reads stored bytes again, without using the listing cache, and accepts only a header that meets the [stored-header rule](session.md#session-discovery-utilities).
+8. When the chosen session (including one re-rooted in step 5) went on in another file of its directory (a sibling whose header names it in `continuationOf`), open that copy instead and report it to `onSessionContinuation`. The session a breadcrumb names keeps the `--resume` rule (`findSessionContinuation`); a pick by mtime uses `findRecentSessionContinuation`, which looks at the linked copies in both directions. Its walk to a parent matches generated names in the directory listing and checks id-table candidates on SQL and Redis storage.
 
 Terminal ID derivation prefers TTY path and falls back to env-based identifiers (`ZELLIJ_PANE_ID`, `TMUX_PANE`, `CMUX_SURFACE_ID`, `KITTY_WINDOW_ID`, `WEZTERM_PANE`, `TERM_SESSION_ID`, `WT_SESSION`). Zellij IDs also include `ZELLIJ_SESSION_NAME` when present, with path separators normalized.
 

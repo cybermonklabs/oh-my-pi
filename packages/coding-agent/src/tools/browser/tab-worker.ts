@@ -432,6 +432,53 @@ export async function dispatchScroll(
 	}
 }
 
+/** What {@link closeOwnedPage} uses of a page. Every pending `close()` settles once the page is gone, as puppeteer's do. */
+export interface ClosablePage {
+	close(): Promise<void>;
+}
+
+/** How long {@link closeOwnedPage} waits for a close before it sends the close again, and for how long it sends it. */
+const CLOSE_RESEND = { everyMs: 100, forMs: 2_000 };
+
+/**
+ * Close a page omp owns. Chrome drops a close that lands while the page commits a navigation, or just after the
+ * commit, and the close then never completes. A cancelled open's response can land as its tab is rolled back, also
+ * while the worker's teardown runs before the close. So send the close again each `everyMs` until the page is gone,
+ * for at most `forMs`, and stop when `signal` (the worker's termination) aborts.
+ *
+ * @returns "closed"; "failed" when Chrome refused the first close; "terminated"; "unconfirmed" after `forMs`.
+ */
+export async function closeOwnedPage(
+	page: ClosablePage,
+	resend = CLOSE_RESEND,
+	signal?: AbortSignal,
+): Promise<"closed" | "failed" | "terminated" | "unconfirmed"> {
+	// The worker can be terminated while its close awaits the teardown before this call: send nothing then.
+	if (signal?.aborted) return "terminated";
+	const closed = page.close().then(
+		() => "closed" as const,
+		() => "failed" as const,
+	);
+	for (const until = performance.now() + resend.forMs; ;) {
+		const wait = Promise.withResolvers<"terminated" | undefined>();
+		const timer = setTimeout(() => wait.resolve(undefined), resend.everyMs);
+		const onAbort = () => wait.resolve("terminated");
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			const outcome = await Promise.race([closed, wait.promise]);
+			if (outcome) return outcome;
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		}
+		if (performance.now() >= until) return "unconfirmed";
+		// A termination can land after the timer fired and before this resumes.
+		if (signal?.aborted) return "terminated";
+		// A close that lands settles `closed` as well.
+		void page.close().catch(() => undefined);
+	}
+}
+
 interface TabApi {
 	readonly name: string;
 	readonly page: Page;
@@ -1653,26 +1700,14 @@ async function createTrackedPage(
 	attach: { nearTargetId?: string } | undefined,
 	reportTarget: (targetId: string) => void,
 ): Promise<Page> {
-	let targetId: string;
-	if (attach) {
-		// Attached browsers may have no page or browser target yet. Create through
-		// the root CDP connection; the relay also uses nearTargetId to choose Chrome.
-		const params: Protocol.Target.CreateTargetRequest & { nearTargetId?: string } = {
-			url: "about:blank",
-			background: true,
-			nearTargetId: attach.nearTargetId,
-		};
-		({ targetId } = await browserConnection(browser).send("Target.createTarget", params));
-		reportTarget(targetId);
-	} else {
-		const session = await browser.target().createCDPSession();
-		try {
-			({ targetId } = await session.send("Target.createTarget", { url: "about:blank" }));
-			reportTarget(targetId);
-		} finally {
-			await session.detach().catch(() => undefined);
-		}
-	}
+	// Create through the root CDP connection: an attached browser may have no page or browser target yet, and
+	// `Browser#target()` can name another client's browser target (see createBrowserSession). The relay also uses
+	// nearTargetId to choose Chrome.
+	const params: Protocol.Target.CreateTargetRequest & { nearTargetId?: string } = attach
+		? { url: "about:blank", background: true, nearTargetId: attach.nearTargetId }
+		: { url: "about:blank" };
+	const { targetId } = await browserConnection(browser).send("Target.createTarget", params);
+	reportTarget(targetId);
 	const existing = browser.targets().find(target => privateTargetId(target) === targetId);
 	const target =
 		existing ??
@@ -2049,6 +2084,8 @@ export class WorkerCore {
 	readonly #recording = new RecordingController();
 	/** Set once the core stops for good: by {@link terminate}, or by a close. */
 	#stopped = false;
+	/** Aborted by {@link terminate}: stops the page close {@link closeOwnedPage} still resends after an inline core ends. */
+	readonly #terminated = new AbortController();
 	/**
 	 * The page asked to navigate its main frame (a link, a submit button, a script setting `location`) and the new
 	 * document has neither committed nor been abandoned. Chromium reports the request before the click that caused it
@@ -2474,7 +2511,9 @@ export class WorkerCore {
 
 	async #browserHasTarget(browser: Browser, targetId: string): Promise<unknown> {
 		try {
-			return await browserConnection(browser).send("Target.getTargetInfo", { targetId });
+			const reply = await browserConnection(browser).send("Target.getTargetInfo", { targetId });
+			// The omp relay answers an id it does not have with its own browser target.
+			return reply.targetInfo.targetId === targetId ? reply : undefined;
 		} catch {
 			return undefined;
 		}
@@ -2589,6 +2628,11 @@ export class WorkerCore {
 			);
 	}
 
+	/**
+	 * Report the tab's URL, title and viewport. The title read waits for an execution context from puppeteer's world
+	 * acquisition, whose Page.createIsolatedWorld Chromium holds on a page whose navigation it never finished; an
+	 * open's default 30 s deadline fires first (docs/tools/browser.md, "Known limits").
+	 */
 	async #postReadyInfo(): Promise<void> {
 		try {
 			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo() });
@@ -2599,19 +2643,24 @@ export class WorkerCore {
 		}
 	}
 
-	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
+	/** Answer a run the page cannot take: its renderer crashed, or Chrome detached omp from it, before the run. */
+	#refusedBeforeRun(id: string): boolean {
+		let error: ToolError;
 		if (this.#crashed) {
-			const error = new RendererCrashedError(
+			error = new RendererCrashedError(
 				"Browser tab's renderer had crashed before this run, so its code did not run",
 			);
-			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
-			return;
+		} else if (this.#debuggerDetached !== undefined) {
+			error = new DebuggerDetachedError(this.#debuggerDetached, "before", this.#debuggerDetachedUrl);
+		} else {
+			return false;
 		}
-		if (this.#debuggerDetached !== undefined) {
-			const error = new DebuggerDetachedError(this.#debuggerDetached, "before", this.#debuggerDetachedUrl);
-			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
-			return;
-		}
+		this.#sendResult({ id, ok: false, error: errorPayload(error) });
+		return true;
+	}
+
+	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
+		if (this.#refusedBeforeRun(msg.id)) return;
 		const lostBefore = this.#active ? undefined : this.#lostPageReason();
 		if (lostBefore !== undefined) {
 			this.#sendResult({
@@ -2652,6 +2701,28 @@ export class WorkerCore {
 			codeStarted: false,
 		};
 		this.#active = active;
+		// Chromium's report of a renderer crash (or the relay's of a detach) that came before this run can still sit
+		// unread on the page's connection behind it: a busy worker thread reads the run first. A run started on it
+		// would drive the dead page, and a navigation sent while Chromium is still handling the crash can end the
+		// browser process. Chromium answers `Inspector.enable` itself, after every report it sent before, so once its
+		// reply is read the check below sees each one. A failed send is read the same way; an abort is reported below.
+		await untilAborted(signal, () => this.#requirePage().mainFrame().client.send("Inspector.enable")).catch(
+			() => undefined,
+		);
+		if (this.#refusedBeforeRun(msg.id)) {
+			this.#active = null;
+			return;
+		}
+		// A browser that answers nothing spends the whole budget here: the run times out as one whose code stalled
+		// on the page, and the supervisor reattaches the tab.
+		if (timeoutSignal.aborted) {
+			this.#active = null;
+			const error = new ToolError(
+				`Browser code execution timed out after ${msg.reportedTimeoutMs ?? msg.timeoutMs}ms (stalled on Inspector.enable, before the code started)`,
+			);
+			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
+			return;
+		}
 		this.#unanswered = active;
 		this.#downloads?.setRunActive(true);
 		for (const text of this.#heldDialogNotices.splice(0)) this.#notice(text);
@@ -2720,7 +2791,7 @@ export class WorkerCore {
 						pageErrorCount > 0 ? `; ${pageErrorCount} page error(s) since run start — see tab.errors()` : "";
 					rejectCancel(
 						new ToolError(
-							`Browser code execution timed out after ${msg.timeoutMs}ms${stalled ? ` (stalled on ${stalled})` : ""}${dialogNote}${pageErrorNote}`,
+							`Browser code execution timed out after ${msg.reportedTimeoutMs ?? msg.timeoutMs}ms${stalled ? ` (stalled on ${stalled})` : ""}${dialogNote}${pageErrorNote}`,
 						),
 					);
 				} else {
@@ -4610,6 +4681,7 @@ export class WorkerCore {
 	 */
 	terminate(): void {
 		this.#stop();
+		this.#terminated.abort();
 		this.#active?.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Tab worker terminated")));
 		if (this.#browser?.connected) void this.#browser.disconnect();
 	}
@@ -4646,7 +4718,10 @@ export class WorkerCore {
 		await this.#certificateOverride?.detach().catch(() => undefined);
 		this.#certificateOverride = undefined;
 		this.#emulation?.dispose();
-		if (this.#ownsPage && !keepPage && page && !page.isClosed()) await page.close().catch(() => undefined);
+		if (this.#ownsPage && !keepPage && page && !page.isClosed()) {
+			const outcome = await closeOwnedPage(page, undefined, this.#terminated.signal);
+			if (outcome !== "closed") this.#log("debug", "The tab's page did not confirm its close", { outcome });
+		}
 		if (this.#browser?.connected) this.#browser.disconnect();
 		this.#transport.send({ type: "closed" });
 		this.#transport.close();

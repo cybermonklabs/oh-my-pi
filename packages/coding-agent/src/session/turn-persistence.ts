@@ -18,6 +18,10 @@
  * `AgentSession`.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { keepsMessageObject } from "./cold-entries";
+import type { SessionEntry, SessionMessageEntry } from "./session-entries";
+import { pastReducerBound, type SessionReducer } from "./session-reducers";
 
 /**
  * Stable identity for messages that pass through {@link AgentSession}'s
@@ -94,6 +98,246 @@ export function sameMessageContent(left: AgentMessage, right: AgentMessage): boo
 	if (leftRaw === undefined || rightRaw === undefined) return false;
 	return (JSON.stringify(leftRaw) ?? "undefined") === (JSON.stringify(rightRaw) ?? "undefined");
 }
+
+/**
+ * The loaded window as {@link turnPersistenceReducer} reads it, in branch order: each entry's id, then, for a message
+ * entry, its message where the entry keeps that object ({@link keepsMessageObject}), else the entry itself. A cold
+ * entry runs an accessor for every read of its `message`, and one without a shell reads its whole record back; a held
+ * message is read without either, so a read touches only the entries whose message gives no object to hold.
+ */
+type PersistenceWindow = (string | AgentMessage | SessionMessageEntry)[];
+
+function windowMessage(item: AgentMessage | SessionMessageEntry): AgentMessage {
+	return "role" in item ? item : item.message;
+}
+
+interface PersistenceState {
+	/** Bloom filters have no false negatives; a possible older match requires complete history. */
+	keys: string;
+	contents: string;
+	pending: PersistenceWindow;
+	bounded: boolean;
+	beforeCut: number | null;
+}
+
+/**
+ * A window's id index over its first `read` items: each id with the newest finite message time before its first
+ * place.
+ */
+interface WindowIds {
+	read: number;
+	newest: number | null;
+	readonly before: Map<string, number | null>;
+}
+
+/** Kept by the window it indexes: a step only appends to a window, and a bound starts a new one. */
+const windowIds = new WeakMap<PersistenceWindow, WindowIds>();
+
+/** The id index of `window`, brought up to its length. */
+function idsOf(window: PersistenceWindow): ReadonlyMap<string, number | null> {
+	let ids = windowIds.get(window);
+	if (!ids) {
+		ids = { read: 0, newest: null, before: new Map() };
+		windowIds.set(window, ids);
+	}
+	for (; ids.read < window.length; ids.read++) {
+		const item = window[ids.read]!;
+		if (typeof item === "string") {
+			if (!ids.before.has(item)) ids.before.set(item, ids.newest);
+		} else {
+			const time = windowMessage(item).timestamp;
+			if (Number.isFinite(time)) ids.newest = Math.max(ids.newest ?? time, time);
+		}
+	}
+	return ids.before;
+}
+
+/** Two packed 4 KiB filters leave room for entry ids and other reducers; saturation only causes history fences. */
+const PERSISTENCE_FILTER_BYTES = 4 * 1024;
+const EMPTY_PERSISTENCE_FILTER = Buffer.alloc(PERSISTENCE_FILTER_BYTES).toString("base64");
+
+/**
+ * Most bytes a bounded state of {@link turnPersistenceReducer} takes in a record, whatever its filters hold: its JSON
+ * text is the two filters' base64 text, of fixed length, and at most 128 bytes of other fields (no pending entry, the
+ * flag and the newest earlier message time); zstd stores no input in more than its bound (the input, 1/256 of it, and
+ * a 2,048th of what the input falls short of 128 KiB), and the record's base64 adds a third. The filters' text
+ * compresses less as they fill, so the state grows toward this as a session does: one fixed allowance for a record.
+ */
+export const TURN_PERSISTENCE_STORED_MAX_BYTES = (() => {
+	const raw = 2 * EMPTY_PERSISTENCE_FILTER.length + 128;
+	const compressed = raw + (raw >> 8) + ((128 * 1024 - raw) >> 11);
+	return 4 * Math.ceil(compressed / 3);
+})();
+
+function isPersistenceFilter(value: unknown): value is string {
+	if (typeof value !== "string" || value.length !== EMPTY_PERSISTENCE_FILTER.length) return false;
+	const bytes = Buffer.from(value, "base64");
+	return bytes.length === PERSISTENCE_FILTER_BYTES && bytes.toString("base64") === value;
+}
+
+function persistenceFilter(filter: Uint8Array, value: string, write: boolean): boolean {
+	const h1 = Bun.hash.murmur32v3(value, 0);
+	const h2 = Bun.hash.murmur32v3(value, 1);
+	for (let n = 0; n < 7; n++) {
+		const bit = (h1 + n * h2) % (PERSISTENCE_FILTER_BYTES * 8);
+		const byte = bit >>> 3;
+		const mask = 1 << (bit & 7);
+		if (write) filter[byte] = filter[byte]! | mask;
+		else if ((filter[byte]! & mask) === 0) return false;
+	}
+	return true;
+}
+
+function persistenceContent(message: AgentMessage): string | undefined {
+	const raw = message.role === "fileMention" ? message.files : "content" in message ? message.content : undefined;
+	if (raw === undefined) return undefined;
+	const key = sessionMessagePersistenceKey(message);
+	if (key === undefined) return undefined;
+	return `${key}\0${JSON.stringify(raw)}\0${message.role === "assistant" ? (message.errorMessage ?? "") : ""}`;
+}
+
+/**
+ * The persistence reader's loaded window and filters of earlier keys. Bodies are read only by bound (at compaction), by
+ * the rare content comparison of a key match, or from an entry the window holds in place of its message.
+ */
+export const turnPersistenceReducer: SessionReducer<
+	PersistenceState,
+	{ present: boolean; beforeCut: number | null },
+	{ readonly key: string } | { readonly message: AgentMessage } | { readonly cutEntryId: string | null }
+> = {
+	id: "core.turn-persistence",
+	version: 2,
+	scope: "path",
+	retains: "the loaded tail and two packed 4 KiB filters of pre-cut keys and contents; possible matches fence",
+	init: () => ({
+		keys: EMPTY_PERSISTENCE_FILTER,
+		contents: EMPTY_PERSISTENCE_FILTER,
+		pending: [],
+		bounded: false,
+		beforeCut: null,
+	}),
+	step(state, entry) {
+		state.pending.push(entry.id);
+		if (entry.type === "message") state.pending.push(keepsMessageObject(entry) ? entry.message : entry);
+	},
+	bound(state) {
+		const keys = Buffer.from(state.keys, "base64");
+		const contents = Buffer.from(state.contents, "base64");
+		for (const item of state.pending) {
+			if (typeof item === "string") continue;
+			const message = windowMessage(item);
+			const time = message.timestamp;
+			if (Number.isFinite(time)) state.beforeCut = Math.max(state.beforeCut ?? time, time);
+			const key = sessionMessagePersistenceKey(message);
+			if (key !== undefined) persistenceFilter(keys, key, true);
+			const content = persistenceContent(message);
+			if (content !== undefined) persistenceFilter(contents, content, true);
+		}
+		return {
+			keys: keys.toString("base64"),
+			contents: contents.toString("base64"),
+			pending: [],
+			bounded: true,
+			beforeCut: state.beforeCut,
+		};
+	},
+	read(state, _now, query) {
+		if ("cutEntryId" in query) {
+			if (query.cutEntryId === null) return { present: false, beforeCut: null };
+			const before = idsOf(state.pending).get(query.cutEntryId);
+			if (before === undefined) {
+				throw pastReducerBound(turnPersistenceReducer, "the persistence window starts before the cut");
+			}
+			if (before === null) return { present: false, beforeCut: state.beforeCut };
+			return { present: false, beforeCut: Math.max(state.beforeCut ?? before, before) };
+		}
+		const key = "key" in query ? query.key : sessionMessagePersistenceKey(query.message);
+		if (key === undefined) return { present: false, beforeCut: null };
+		for (let index = state.pending.length - 1; index >= 0; index--) {
+			const item = state.pending[index]!;
+			if (typeof item === "string") continue;
+			const message = windowMessage(item);
+			if (sessionMessagePersistenceKey(message) !== key) continue;
+			if (
+				"key" in query ||
+				(sameMessageContent(message, query.message) &&
+					(message.role !== "assistant" ||
+						query.message.role !== "assistant" ||
+						message.errorMessage === query.message.errorMessage))
+			)
+				return { present: true, beforeCut: null };
+		}
+		if (!state.bounded) return { present: false, beforeCut: null };
+		const content = "message" in query ? persistenceContent(query.message) : undefined;
+		// An exact pre-cut duplicate set both its key bits and its content bits at the bound, so the content query may
+		// answer absent when either filter excludes it; only a match in both can be an older duplicate.
+		const keys = Buffer.from(state.keys, "base64");
+		const possiblyOlder =
+			"key" in query
+				? persistenceFilter(keys, key, false)
+				: content !== undefined &&
+					persistenceFilter(keys, key, false) &&
+					persistenceFilter(Buffer.from(state.contents, "base64"), content, false);
+		if (possiblyOlder)
+			throw pastReducerBound(turnPersistenceReducer, "an older message may match this persistence query");
+		return { present: false, beforeCut: null };
+	},
+	validate: (state): state is PersistenceState =>
+		isRecord(state) &&
+		typeof state.bounded === "boolean" &&
+		(state.beforeCut === null || (typeof state.beforeCut === "number" && Number.isFinite(state.beforeCut))) &&
+		Array.isArray(state.pending) &&
+		state.pending.every(
+			(item, index, window) =>
+				typeof item === "string" ||
+				(typeof window[index - 1] === "string" &&
+					isRecord(item) &&
+					(typeof item.role === "string" || (item.type === "message" && isRecord(item.message)))),
+		) &&
+		isPersistenceFilter(state.keys) &&
+		isPersistenceFilter(state.contents),
+};
+
+/**
+ * The last message of a branch, tool results aside: its entry id and, for an assistant reply, its
+ * {@link sessionMessagePersistenceKey}. A rebuilt context keeps a continue reminder only right after the turn it
+ * continues, so this message decides whether the reminder is recorded (`TurnRecovery`).
+ */
+export interface LastMessage {
+	entryId: string;
+	assistantKey?: string;
+}
+
+/** The {@link LastMessage} `entry` makes when it ends a branch, `undefined` for an entry that does not count. */
+export function lastMessageOf(entry: SessionEntry): LastMessage | undefined {
+	if (entry.type === "custom_message") return { entryId: entry.id };
+	if (entry.type !== "message" || entry.message.role === "toolResult") return undefined;
+	if (entry.message.role !== "assistant") return { entryId: entry.id };
+	return { entryId: entry.id, assistantKey: sessionMessagePersistenceKey(entry.message) };
+}
+
+/**
+ * {@link LastMessage} as a fold over the branch, so a session read from its newest compaction on reads it from the
+ * compaction's resume record and the entries after the cut, without a walk past the cut.
+ */
+export const lastMessageReducer: SessionReducer<{ last?: LastMessage }, LastMessage | undefined> = {
+	id: "core.last-message",
+	version: 1,
+	scope: "path",
+	retains: "the entry id of the branch's last message, tool results aside, and an assistant reply's persistence key",
+	init: () => ({}),
+	step(state, entry) {
+		const last = lastMessageOf(entry);
+		if (last) state.last = last;
+	},
+	read: state => state.last,
+	validate: (state): state is { last?: LastMessage } =>
+		isRecord(state) &&
+		(state.last === undefined ||
+			(isRecord(state.last) &&
+				typeof state.last.entryId === "string" &&
+				(state.last.assistantKey === undefined || typeof state.last.assistantKey === "string"))),
+};
 
 /**
  * Outcome of {@link planTurnPersistence}.

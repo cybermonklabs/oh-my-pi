@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
+import { type BackgroundSqliteSteps, startBackgroundSqliteSteps } from "@oh-my-pi/pi-utils";
 import { ftsWeight, importanceWeight, maxEpisodeChars, proactiveLinkingEnabled, vectorWeight } from "../../config";
 import { closeQuietly, openDatabase } from "../../db";
 import { AnnotationStore } from "../annotations";
@@ -21,7 +22,8 @@ import {
 	sleepAllSessions,
 } from "./consolidate";
 import { factRecall, formatContext, recall, recallEnhanced } from "./recall";
-import { initBeam } from "./schema";
+import { hasUnhashedContent, hashUnhashedContent, initBeam } from "./schema";
+import { factSourceRetired, memoryRowRetired } from "./source-lifecycle";
 import {
 	exportToDict,
 	forgetWorking,
@@ -149,6 +151,7 @@ export class BeamMemory implements BeamMemoryState {
 	readonly config: BeamConfig;
 	readonly pendingExtractions: Set<Promise<void>> = new Set();
 	#closed = false;
+	#contentHashBackfill: BackgroundSqliteSteps;
 
 	constructor(options?: BeamMemoryOptions);
 	constructor(
@@ -206,6 +209,17 @@ export class BeamMemory implements BeamMemoryState {
 			timestampParse: new Map<string, Date>(),
 			extractionBuffer: [],
 		};
+		this.#contentHashBackfill = this.#startContentHashBackfill();
+	}
+
+	#startContentHashBackfill(): BackgroundSqliteSteps {
+		const db = this.db;
+		return startBackgroundSqliteSteps({
+			db,
+			label: "mnemopi: content hash backfill",
+			hasWork: () => hasUnhashedContent(db),
+			step: () => hashUnhashedContent(db) > 0,
+		});
 	}
 
 	close(): void {
@@ -213,7 +227,26 @@ export class BeamMemory implements BeamMemoryState {
 			return;
 		}
 		this.#closed = true;
+		this.#contentHashBackfill.stop();
 		closeQuietly(this.db);
+	}
+
+	/**
+	 * @internal For `Mnemopi`, which serves this memory from a database its caller keeps open in place of the one this
+	 * memory opened: stops the background `content_hash` backfill on the database this memory used until now and,
+	 * unless `next` is null, starts it on `next`.
+	 */
+	moveContentHashBackfill(next: Database | null): void {
+		this.#contentHashBackfill.stop();
+		if (next !== null) {
+			Object.defineProperty(this, "db", { value: next });
+			this.#contentHashBackfill = this.#startContentHashBackfill();
+		}
+	}
+
+	/** @internal Runs the background `content_hash` backfill to its end now, for tests and measurements. */
+	finishContentHashBackfill(): void {
+		this.#contentHashBackfill.runToEnd();
 	}
 
 	async flushExtractions(): Promise<void> {
@@ -301,6 +334,19 @@ export class BeamMemory implements BeamMemoryState {
 
 	factRecall(query: string, topK = 30): RecallResult[] {
 		return factRecall(this, query, topK);
+	}
+
+	/** Whether recall hides the fact `factId` because its source is retired. */
+	factSourceRetired(factId: string): boolean {
+		return factSourceRetired(this, factId);
+	}
+
+	/**
+	 * Whether recall hides a working or episodic memory row already read (`get`): superseded, or
+	 * expired by the expiry policy. Runs no query.
+	 */
+	memoryRowRetired(row: { readonly superseded_by?: unknown; readonly valid_until?: unknown }): boolean {
+		return memoryRowRetired(row);
 	}
 
 	getEpisodicStats(

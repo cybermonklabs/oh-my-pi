@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { buildParams, convertTools } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { describe, expect, test, vi } from "bun:test";
+import { buildParams, convertTools, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
-import type { Context, DeveloperMessage, Model, Tool, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Context, DeveloperMessage, Model, Tool, UserMessage } from "@oh-my-pi/pi-ai/types";
+import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 const OPENAI = "https://api.openai.com/v1";
@@ -164,3 +165,283 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 		});
 	});
 }
+
+test("a Responses prefix replacement drops only previous-chain reasoning even at equal timestamps", () => {
+	const model = boundModel(OPENAI);
+	const oldReasoning = { type: "reasoning", summary: [], encrypted_content: "fixture-before-cutoff" };
+	const newReasoning = { type: "reasoning", summary: [], encrypted_content: "fixture-after-cutoff" };
+	const oldAnswer = {
+		type: "message",
+		role: "assistant",
+		content: [{ type: "output_text", text: "Earlier visible answer" }],
+	};
+	const newAnswer = {
+		type: "message",
+		role: "assistant",
+		content: [{ type: "output_text", text: "Later visible answer" }],
+	};
+	const assistant = {
+		role: "assistant",
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+	} satisfies Omit<AssistantMessage, "content" | "timestamp">;
+	const context: Context = {
+		systemPrompt: [SYSTEM],
+		messages: [
+			user(FIRST, 1),
+			{
+				...assistant,
+				content: [{ type: "text", text: "Earlier visible answer" }],
+				providerPayload: createOpenAIResponsesHistoryPayload(model.provider, [oldReasoning, oldAnswer]),
+				timestamp: 4,
+			},
+			user(NEXT, 3),
+			{
+				...assistant,
+				content: [{ type: "text", text: "Later visible answer" }],
+				providerPayload: createOpenAIResponsesHistoryPayload(model.provider, [newReasoning, newAnswer]),
+				responsesReasoningEpoch: "current-chain",
+				timestamp: 4,
+			},
+		],
+	};
+	const prefix = { previous: undefined, keepsSystemPrompt: true, record() {}, recordSystemPrompt() {} };
+
+	const control = buildParams(model, context, { openAIResponsesPrefix: prefix }, undefined);
+	expect(control.params.input as unknown).toEqual([
+		systemItem,
+		textItem("user", FIRST),
+		oldReasoning,
+		oldAnswer,
+		textItem("user", NEXT),
+		newReasoning,
+		newAnswer,
+	]);
+
+	const reset = buildParams(
+		model,
+		context,
+		{ openAIResponsesPrefix: { ...prefix, reasoningCutoff: 4, reasoningEpoch: "current-chain" } },
+		undefined,
+	);
+	expect(reset.params.input as unknown).toEqual([
+		systemItem,
+		textItem("user", FIRST),
+		oldAnswer,
+		textItem("user", NEXT),
+		newReasoning,
+		newAnswer,
+	]);
+});
+
+describe("Responses fresh chain payload hook", () => {
+	const model = boundModel(OPENAI);
+	const context: Context = { systemPrompt: [SYSTEM], messages: [user(FIRST, 1)] };
+	const prefix = { previous: undefined, keepsSystemPrompt: true, record() {}, recordSystemPrompt() {} };
+	const expectedInput = [systemItem, textItem("user", FIRST)];
+
+	function completedResponse(id: string, reasoning?: Record<string, unknown>): Response {
+		const message = {
+			type: "message",
+			role: "assistant",
+			id: `msg_${id}`,
+			status: "completed",
+			content: [{ type: "output_text", text: "Answer" }],
+		};
+		const items = reasoning ? [reasoning, message] : [message];
+		const events = [
+			{ type: "response.created", response: { id, status: "in_progress" } },
+			...items.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })),
+			{ type: "response.completed", response: { id, status: "completed" } },
+		];
+		return new Response(`${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}`, {
+			headers: { "content-type": "text/event-stream" },
+		});
+	}
+
+	function streamWithPayloadHook(startsFreshChain: boolean, replace: (input: unknown[]) => Record<string, unknown>) {
+		const sent: unknown[] = [];
+		const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+			sent.push(JSON.parse(String(init?.body)));
+			return completedResponse("resp_fixture");
+		});
+		const stream = streamOpenAIResponses(model, context, {
+			apiKey: "not-a-secret",
+			preferWebsockets: false,
+			fetch,
+			openAIResponsesPrefix: { ...prefix, startsFreshChain },
+			onPayload: payload => {
+				const request = payload as { input: unknown[] };
+				expect(request.input).toEqual(expectedInput);
+				return { ...request, ...replace(request.input) };
+			},
+		});
+		return { stream, fetch, sent };
+	}
+
+	test("refuses an extra-body anchor the chain builder did not select", async () => {
+		const fetch = vi.fn(async () => completedResponse("resp_fixture"));
+		const response = await streamOpenAIResponses(model, context, {
+			apiKey: "not-a-secret",
+			preferWebsockets: false,
+			fetch,
+			extraBody: { previous_response_id: "resp_old" },
+			openAIResponsesPrefix: { ...prefix, reasoningEpoch: "accepted-local-policy" },
+		}).result();
+		expect(fetch).not.toHaveBeenCalled();
+		expect(response.stopReason).toBe("error");
+		expect(response.errorMessage).toContain("cannot reuse a previous response ID");
+	});
+
+	test.each([
+		["explicit type", { type: "item_reference", id: "msg_old" }],
+		["omitted type", { id: "msg_old" }],
+		["null type", { type: null, id: "msg_old" }],
+	] as const)("rejects an old item reference with %s", async (_kind, reference) => {
+		const { stream, fetch } = streamWithPayloadHook(true, input => ({ input: [...input, reference] }));
+		const result = await stream.result();
+
+		expect(fetch).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("no prior opaque state");
+	});
+
+	test.each([
+		["conversation ID", { conversation: "conv_old" }, "no prior opaque state"],
+		["previous response ID", { previous_response_id: "resp_old" }, "cannot reuse a previous response ID"],
+	] as const)("rejects an old %s", async (_kind, continuation, error) => {
+		const { stream, fetch } = streamWithPayloadHook(true, () => continuation);
+		const result = await stream.result();
+
+		expect(fetch).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain(error);
+	});
+
+	test.each([
+		["redacts", [{ role: "developer", content: "[redacted]" }, textItem("user", FIRST)]],
+		["removes", [textItem("user", FIRST)]],
+	] as const)("fails closed when the hook %s the required policy", async (_edit, input) => {
+		const { stream, fetch } = streamWithPayloadHook(true, () => ({ input }));
+		const result = await stream.result();
+
+		expect(fetch).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("new leading policy");
+	});
+
+	test("sends the leading policy and applies a hook that leaves it intact", async () => {
+		const { stream, sent } = streamWithPayloadHook(true, () => ({ metadata: { fixture: "allowed" } }));
+		await stream.result();
+
+		expect(sent).toEqual([expect.objectContaining({ input: expectedInput, metadata: { fixture: "allowed" } })]);
+	});
+
+	test("still restores the kept leading policy when not starting a fresh chain", async () => {
+		const { stream, sent } = streamWithPayloadHook(false, input => ({ input: input.slice(1) }));
+		await stream.result();
+
+		expect(sent).toEqual([expect.objectContaining({ input: expectedInput })]);
+	});
+
+	test.each([
+		["accepts current reasoning on", "unchanged", undefined],
+		["refuses an old response ID on", "anchor", "cannot reuse a previous response ID"],
+		["refuses hook-added reasoning on", "reasoning", "no prior opaque state"],
+		["refuses a removed policy on", "policy", "new leading policy"],
+	] as const)("%s a stale-anchor full retry", (_label, edit, error) => checkLineageRequest("full", edit, error));
+
+	test.each([
+		["accepts a metadata edit on", "unchanged", undefined],
+		["rejects a replaced anchor on", "anchor", "must keep its previous response ID"],
+		["rejects a server item reference on", "reference", "no prior opaque state"],
+		["rejects hook-added reasoning on", "reasoning", "no prior opaque state"],
+	] as const)("%s a re-anchored delta", (_label, edit, error) => checkLineageRequest("delta", edit, error));
+
+	async function checkLineageRequest(
+		phase: "full" | "delta",
+		edit: "unchanged" | "anchor" | "reasoning" | "policy" | "reference",
+		expectedError?: string,
+	) {
+		const reasoning = { type: "reasoning", summary: [{ type: "summary_text", text: "Current reasoning" }] };
+		const sent: Record<string, unknown>[] = [];
+		const hookAnchors: unknown[] = [];
+		const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+			sent.push(JSON.parse(String(init?.body)));
+			if (phase === "full" && sent.length === 2) {
+				return Response.json(
+					{ error: { message: "previous_response_id not found", code: "previous_response_not_found" } },
+					{ status: 404 },
+				);
+			}
+			return completedResponse(sent.length === 1 ? "resp_reset" : "resp_replayed", reasoning);
+		});
+		const options = {
+			apiKey: "not-a-secret",
+			fetch,
+			preferWebsockets: false,
+			statefulResponses: true,
+			sessionId: "fixture-reanchored-chain",
+			providerSessionState: new Map(),
+		};
+		const lineage = { ...prefix, reasoningEpoch: "current-chain" };
+		const accepted = await streamOpenAIResponses(model, context, {
+			...options,
+			openAIResponsesPrefix: { ...lineage, startsFreshChain: true },
+		}).result();
+		const next = await streamOpenAIResponses(
+			model,
+			{ ...context, messages: [...context.messages, accepted, user(NEXT, 2)] },
+			{
+				...options,
+				openAIResponsesPrefix: lineage,
+				onPayload: payload => {
+					const body = payload as Record<string, unknown>;
+					const isDelta = body.previous_response_id !== undefined;
+					hookAnchors.push(body.previous_response_id);
+					if (isDelta !== (phase === "delta")) return;
+					if (edit === "anchor") {
+						body.previous_response_id = "resp_before_reset";
+						return;
+					}
+					const input = body.input as unknown[];
+					if (edit === "reasoning") return { ...body, input: [...input, { type: "reasoning", summary: [] }] };
+					if (edit === "reference") return { ...body, input: [...input, { type: null, id: "msg_old" }] };
+					if (edit === "policy") return { ...body, input: input.slice(1) };
+					return { ...body, metadata: { fixture: "allowed" } };
+				},
+			},
+		).result();
+
+		expect(hookAnchors).toEqual(phase === "full" ? ["resp_reset", undefined] : ["resp_reset"]);
+		if (phase === "full") expect(sent[1]?.previous_response_id).toBe("resp_reset");
+		if (expectedError !== undefined) {
+			expect(sent).toHaveLength(phase === "full" ? 2 : 1);
+			expect(next.stopReason).toBe("error");
+			expect(next.errorMessage).toContain(expectedError);
+		} else {
+			expect(next.stopReason).toBe("stop");
+			if (phase === "full") {
+				expect(sent).toHaveLength(3);
+				expect(sent[2]?.previous_response_id).toBeUndefined();
+				const input = sent[2]?.input as unknown[];
+				expect(input[0]).toEqual(systemItem);
+				expect(input).toContainEqual(reasoning);
+			} else {
+				expect(sent).toHaveLength(2);
+				expect(sent[1]?.previous_response_id).toBe("resp_reset");
+				expect(sent[1]?.metadata).toEqual({ fixture: "allowed" });
+			}
+		}
+	}
+});

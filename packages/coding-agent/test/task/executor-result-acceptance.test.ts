@@ -30,6 +30,7 @@ import {
 	type SubagentLifecyclePayload,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import * as widgetInputs from "@oh-my-pi/pi-coding-agent/task/widget-inputs";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -39,6 +40,8 @@ import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodi
 
 const AGENT_ID = "accepted-result";
 const ACCEPTED = '{"report":"accepted verdict"}';
+/** A run's final `agent_end` whose null content block makes the run monitor throw while handling it. */
+const UNREADABLE_RUN_END = { type: "agent_end", messages: [{ role: "assistant", content: [null] }] };
 
 type WakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
 
@@ -51,10 +54,18 @@ interface SessionHarness {
 	emitAssistantContent(content: AssistantMessage["content"], stopReason?: AssistantMessage["stopReason"]): void;
 	/** End the agent loop with every assistant message emitted so far. */
 	emitAgentEnd(): void;
-	emitToolResult(toolName: string, text: string): void;
+	emitToolResult(toolName: string, text: string, details?: unknown): void;
+	/** Unchecked, so a run's final `agent_end` can carry a malformed message its report turn did not. */
+	emit(event: unknown): void;
 	/** Consume a queued parent IRC steer in the running turn. */
 	emitParentSteer(text: string): void;
 	emitReadResult(): void;
+	/**
+	 * The read call, then its result as the agent loop sends a local tool's: `tool_execution_end`, then the
+	 * tool-result message. A session aborted by then ends the turn on an aborted assistant message, as the loop
+	 * does in place of the model call the result owes.
+	 */
+	emitLocalReadResult(): void;
 	/** The session restarting an ended run with a todo reminder. */
 	emitTodoReminder(): void;
 	/** The session starting a loop on a new prompt; a synthetic prompt is a developer message. */
@@ -98,6 +109,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitAssistantContent,
 		emitAgentEnd: () => fake.emit({ type: "agent_end", messages: [...messages] }),
 		emitToolResult,
+		emit: event => fake.emit(event),
 		emitParentSteer: text => {
 			const message: AgentMessage = {
 				role: "user",
@@ -128,6 +140,26 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 					timestamp: Date.now(),
 				},
 			});
+		},
+		emitLocalReadResult: () => {
+			emitAssistantContent(
+				[{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/a.ts" } }],
+				"toolUse",
+			);
+			const content = [{ type: "text", text: "file contents" }];
+			fake.emit({ type: "tool_execution_end", toolCallId: "read-1", toolName: "read", result: { content } });
+			fake.emit({
+				type: "message_end",
+				message: {
+					role: "toolResult",
+					toolCallId: "read-1",
+					toolName: "read",
+					content,
+					isError: false,
+					timestamp: Date.now(),
+				},
+			});
+			if (fake.aborts > 0) emitAssistantContent([], "aborted");
 		},
 		emitTodoReminder: () => {
 			fake.emit({ type: "todo_reminder", todos: [], attempt: 1, maxAttempts: 3 });
@@ -318,6 +350,21 @@ describe("runSubprocess result acceptance", () => {
 			});
 		},
 	);
+
+	it("keeps a first run's message result when handling the run's final event throws", async () => {
+		const harness = createHarness();
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitAssistantText("rows are sorted");
+			harness.emit(UNREADABLE_RUN_END);
+			return true;
+		});
+		mockCreateAgentSession(() => {
+			registerRunning(harness.session);
+			return harness.session;
+		});
+
+		expect(await runOnce()).toMatchObject({ exitCode: 0, output: "rows are sorted" });
+	});
 
 	it("settles the owning task job when Agent Hub tombstones a running subagent", async () => {
 		const harness = createHarness({ hangPrompt: true });
@@ -598,6 +645,40 @@ describe("runSubprocess result acceptance", () => {
 		await expectAcceptedKept(artifactsDir);
 	});
 
+	it.each([
+		["successful", { status: "success", data: { report: "late" } }],
+		["aborted", { status: "aborted", error: "cannot finish" }],
+	])("fails a follow-up its own failure stopped before a %s yield arrived", async (_status, details) => {
+		const harness = createHarness();
+		registerRunning(harness.session);
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			// The yield is a sibling call, already running when the read's failure stops the run.
+			harness.emitToolResult("read", "file contents");
+			harness.emitToolResult("yield", "Result submitted.", details);
+			return true;
+		});
+		let progressViewOpen = true;
+
+		const result = await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: taskAgent,
+			message: "continue",
+			outputSchema: { type: "object" },
+			storeMaskCwd: "/tmp",
+			onProgress: () => {
+				if (!progressViewOpen) return;
+				progressViewOpen = false;
+				throw new Error("progress view is closed");
+			},
+		});
+
+		expect(result).toMatchObject({
+			exitCode: 1,
+			aborted: false,
+			error: expect.stringContaining("Subagent event processing failed: progress view is closed"),
+		});
+	});
+
 	it.each([true, false])(
 		"reports an IRC-only wake accurately to the parent (already messaged: %s)",
 		async alreadyMessaged => {
@@ -670,6 +751,28 @@ describe("runSubprocess result acceptance", () => {
 		expect((await notice)?.body).toContain("ended after a tool result without answering");
 	});
 
+	it("tells the parent why a peer-woken turn stopped after a tool result whose handling threw", async () => {
+		const jobs = manager();
+		const delivered: string[] = [];
+		jobs.registerDeliverySink("Parent", (_jobId, text) => {
+			delivered.push(text);
+		});
+		vi.spyOn(widgetInputs, "appendToolResult").mockImplementation(() => {
+			throw new Error("tools widget is closed");
+		});
+		const harness = createHarness({ asyncJobManager: jobs });
+		const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
+		harness.emitLocalReadResult();
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+		await jobs.drainDeliveries({ timeoutMs: 1000 });
+
+		expect(harness.session.getLastAssistantMessage()?.stopReason).toBe("aborted");
+		expect(jobs.getAllJobs({ ownerId: "Parent" }).map(job => job.status)).toEqual(["failed"]);
+		expect(delivered).toEqual([expect.stringContaining("Subagent event processing failed: tools widget is closed")]);
+		expect(delivered[0]).toContain(`history://${AGENT_ID}`);
+	});
+
 	it("blocks the parent's wait on a turn its message woke and returns the turn's answer once", async () => {
 		const jobs = manager();
 		const harness = createHarness({ asyncJobManager: jobs });
@@ -689,6 +792,25 @@ describe("runSubprocess result acceptance", () => {
 		});
 		// The job carries the answer; a relay message would deliver it twice.
 		expect(IrcBus.global().take("Parent")).toBeUndefined();
+	});
+
+	it("keeps a woken agent's message result when handling the run's final event throws", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, artifactsDir);
+		await writeAccepted(artifactsDir);
+
+		const finish = observer([ircRecord("Parent", "recheck the mask path")]);
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitAssistantText("mask path is fine");
+		harness.emit(UNREADABLE_RUN_END);
+		await finish?.(undefined);
+
+		expect((await waiting).details?.jobs?.[0]).toMatchObject({
+			status: "completed",
+			resultText: "mask path is fine",
+		});
+		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.md`)).text()).toBe("mask path is fine");
 	});
 
 	it("owes the parent no reply once the wake job its message started has delivered the turn's answer", async () => {

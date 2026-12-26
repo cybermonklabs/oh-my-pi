@@ -20,7 +20,7 @@ A successful call is not memoized by JS. Repeated calls rely on `openNativeAddon
 - `nativesDir`: the natives directory, `getNativesDir()` from `native/natives-dir.js` ([The natives directory](#the-natives-directory));
 - `versionedDir`: `<nativesDir>/<packageVersion>`, with compiled builds isolated below it in `embedded-<sha256>/`; Windows installs stage in `<nativesDir>/<packageVersion>-<first 12 hex digits of the leaf digest>`.
 - legacy compiled-binary directory: `%LOCALAPPDATA%/omp` (or `~/AppData/Local/omp`) on Windows, `~/.local/bin` elsewhere;
-- workspace/install/compiled mode, optional leaf directory, Windows staging policy, the single `addonFilename` (`pi_natives.<platformTag>.node`), and ordered candidates.
+- workspace/install/compiled mode, optional leaf directory, Windows staging policy, the single `addonFilename` (`pi_natives.<platformTag>.node`), `selectedVariant` (the CPU variant of a compiled binary that embeds a modern addon, null for every other load), and ordered candidates.
 
 Compiled mode is true when a populated embedded manifest exists, `PI_COMPILED` is set, or `import.meta.url` contains a Bun embedded marker (`$bunfs`, `~BUN`, or `%7EBUN`). A non-compiled load is a workspace load when `nativeDir` is outside a `node_modules` path and the core manifest declares no platform leaf in `optionalDependencies`. A release copied into bun's install cache declares its leaf, so it is an installed package even though its path has no `node_modules` segment. Windows path classification is case-insensitive; other platforms use case-sensitive path matching.
 
@@ -49,9 +49,9 @@ Supported publish tags are:
 
 An unsupported tag is reported only after probing candidates.
 
-x64 addons are built for the x86-64-v2 floor; hot paths pick AVX2 and newer extensions at runtime through CPU-feature detection inside the addon, so the loader does no ISA detection.
+x64 addons are built for the x86-64-v2 floor; hot paths pick AVX2 and newer extensions at runtime through CPU-feature detection inside the addon. The one exception is the linux-x64 release binary: it also embeds `pi_natives.linux-x64-modern.node`, built for x86-64-v3 (AVX2), and chooses between its two addons when it starts ([CPU variant of the linux-x64 binary](#cpu-variant-of-the-linux-x64-binary)).
 
-Every platform loads one file, `addonFilename = pi_natives.<tag>.node`.
+Workspace loads, package installs, Windows staging and every compiled binary that embeds one addon load one file, `addonFilename = pi_natives.<tag>.node`.
 
 ## Candidate ordering
 
@@ -83,16 +83,36 @@ Before probing, `maybeStageNodeModulesAddon()` marks `versionedDir` used and sta
 1. `versionedDir`, then the legacy user-data directory.
 2. Package-local `nativeDir`, then the executable directory.
 
-A successfully extracted embedded addon is prepended; when the binary embeds an addon for this platform and version, the unhashed `versionedDir/<addonFilename>` path is dropped, because older builds of the same version may have written it. Windows staging is disabled in compiled mode.
+A successfully extracted embedded addon is prepended (for a binary that chose its modern addon, the modern addon's path and then its fallback's); when the binary embeds an addon for this platform and version, the unhashed `versionedDir/<addonFilename>` path is dropped, because older builds of the same version may have written it. Windows staging is disabled in compiled mode.
+
+### CPU variant of the linux-x64 binary
+
+Only a compiled binary whose manifest has `modern` resolves a variant (`selectCpuVariant`):
+
+1. In a worker thread, the variant the thread that started it chose before constructing it. Each thread that resolves a variant puts it in its worker environment data (`setEnvironmentData`), and a worker gets a copy of that data when it is constructed, even when it is given an environment of its own, which can omit both variables below.
+2. Else `PI_NATIVE_VARIANT=modern` or `PI_NATIVE_VARIANT=baseline`, which is never cached.
+3. Else the private `__PI_NATIVE_VARIANT_CACHE`, which the first context that detected the CPU wrote to `process.env`, so the child processes it starts select the same variant without reading `/proc/cpuinfo` again.
+4. Else `modern` when `/proc/cpuinfo` lists `avx2` (`cpuinfoHasAvx2`), `baseline` otherwise.
+
+Other values of any of them are ignored. With `modern`, the loader extracts and tries `pi_natives.linux-x64-modern.node` first; when it fails to extract or to load, the loader extracts the x86-64-v2 `file` and tries it next, so a start that loads the modern addon writes one file. With `baseline`, only `file` is extracted and tried. A start that fails names the variant: `Failed to load pi_natives native addon for linux-x64 (modern)`.
+
+The handoff carries the chosen variant, not the addon that loaded, so threads and processes of one start can still load different addons:
+
+- A worker constructed before its starting thread chose gets no later update, and resolves for itself.
+- Each thread falls back on its own: after the modern addon fails to load in one thread, a worker that took `modern` still tries the modern addon first.
+- A worker given an environment of its own that omits `__PI_NATIVE_VARIANT_CACHE` writes none when it takes its starting thread's variant, so a child process it starts from that environment resolves for itself.
+
+Neither variable is checked against the CPU. Under `PI_NATIVE_VARIANT=modern`, or a cached `modern`, a CPU without AVX2 loads the modern addon anyway, and the process ends with an illegal instruction (`SIGILL`) once it runs x86-64-v3 code. The fallback cannot catch that: it handles errors that extraction or `dlopen` throws, and the signal is no JavaScript error.
 
 ## Embedded manifest and extraction
 
 `embedded-addon.js` is always `embeddedAddon = null` on disk, including the published core. Standalone binary builds replace it in memory with a manifest from `scripts/embed-native.ts` containing:
 
 - `platformTag` and package `version`;
-- one `file`: a basename-only `filename`, decompressed `size`, build-time `sha256`, and the embedded zstd frame's `zstdPath`.
+- `file`: a basename-only `filename`, decompressed `size`, build-time `sha256`, and the embedded zstd frame's `zstdPath`;
+- in the linux-x64 release only, `modern`: the same fields for `pi_natives.linux-x64-modern.node`, the x86-64-v3 addon. `embeddedAddonFiles({ modern: true })` refuses to build without that file.
 
-Extraction runs only when compiled mode, platform and version match. `extractEmbeddedAddon({ file, targetDir })` writes to `<versionedDir>/embedded-<sha256>/<filename>`, preserving separation between same-size builds of one release without CPU-variant manifests. Unsafe filenames or SHA-256 values are rejected.
+Extraction runs only when compiled mode, platform and version match. `extractEmbeddedAddon({ file, targetDir })` writes to `<versionedDir>/embedded-<sha256>/<filename>`, keeping same-size builds of one release, and a build's two addons, apart. Unsafe filenames or SHA-256 values are rejected.
 
 A regular file of the declared size in this build's private directory is reused without re-reading its bytes. Otherwise the loader decompresses the frame, verifies size and SHA-256, writes a unique temporary file, syncs it before rename, and syncs the containing directory where supported (not Windows). A crash cannot publish an unsynced partial copy. Concurrent publication of the same complete build is accepted, and an existing complete copy remains usable on a read-only or foreign-owned cache. A write whose directory was claimed recreates it and writes once more. Unreadable/corrupt frames and size/digest mismatches publish no addon; same-size changes made after publication are not detected.
 
@@ -115,7 +135,7 @@ Workspace development skips the version check entirely, so a checkout that pulle
 
 Rust module initialization installs crash diagnostics but does not spawn runtime threads under the dynamic-loader lock. The optional post-load hook installs bounded Windows Tokio and Rayon pools. It is best-effort; older addons or hook failures fall back to napi-rs behavior. Set `PI_DEBUG_STARTUP` to emit synchronous `[startup]` markers to stderr, including hook success/failure.
 
-Cleanup ignores filesystem/probe failures and runs on the main thread. It considers version directories (`<major.minor.patch>` or `<major.minor.patch>-<12 hex digits>`) and sibling `embedded-<sha256>` builds idle for a day, regardless of version, but never this process's active directory or a directory the kernel reports in use. Linux inspects readable `/proc/<pid>/maps`; macOS keeps any holder and treats failed `lsof` probes as in use. Uninspectable processes on Linux cannot protect a directory. Starts touch their version and build directories before extraction or staging, even when reusing a copy. Cleanup claims a stale directory by renaming it to `.<name>.removing.<pid>.<uuid>`, rechecks its time and holders, and restores it if another start used it meanwhile. Interrupted claims receive the same retention policy. If a claim briefly removes this build's candidate between its cache check and dlopen, the loader restores and retries that candidate once; unrelated candidates are never retried. Two builds run in turn keep one copy each. `grammars`, prerelease/non-cache names and ordinary files remain.
+Cleanup ignores filesystem/probe failures and runs on the main thread. It considers version directories (`<major.minor.patch>` or `<major.minor.patch>-<12 hex digits>`) and sibling `embedded-<sha256>` builds idle for a day, regardless of version, but never this process's active directory or a directory the kernel reports in use. Linux inspects readable `/proc/<pid>/maps`; macOS keeps any holder and treats failed `lsof` probes as in use. Uninspectable processes on Linux cannot protect a directory. Starts touch their version and build directories before extraction or staging, even when reusing a copy. Cleanup claims a stale directory by renaming it to `.<name>.removing.<pid>.<uuid>`, rechecks its time and holders, and restores it if another start used it meanwhile. Interrupted claims receive the same retention policy. If a claim briefly removes this build's candidate between its cache check and dlopen, the loader restores and retries that candidate once; unrelated candidates are never retried. Two builds run in turn keep one copy each, and a build that embeds a modern addon keeps the directories of both its addons, whichever of the two the start loaded. `grammars`, prerelease/non-cache names and ordinary files remain.
 
 ## Workspace addons built from other Rust sources
 

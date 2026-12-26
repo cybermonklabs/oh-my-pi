@@ -36,9 +36,12 @@ async function run(scenario: string) {
 	const client = new SQL(`sqlite://${path.join(dir.path(), "sessions.db")}`);
 	try {
 		const reader = await SqlSessionStorage.create({ client, claims: false });
-		const file = path.join(dir.path(), "sessions", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+		const sessions = path.join(dir.path(), "sessions");
+		// A store loads no row when it opens: the listing below needs the directory loaded, not only the file.
+		await reader.load({ dirs: [sessions] });
+		const file = path.join(sessions, `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 		const after = await reader.readText(file);
-		const files = reader.listFilesSync(path.join(dir.path(), "sessions"), "*.jsonl");
+		const files = reader.listFilesSync(sessions, "*.jsonl");
 		return {
 			exitCode,
 			stopped: stderr.includes(`Session ${ID} stops (`),

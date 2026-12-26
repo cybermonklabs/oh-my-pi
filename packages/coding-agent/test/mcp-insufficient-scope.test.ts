@@ -101,15 +101,15 @@ describe("MCP tool call refused with 403 insufficient_scope", () => {
 		return { tool, remote, challenges };
 	}
 
-	// MCP step-up (RFC 6750 §3.1, #20340): one retry only after consent.
+	// MCP step-up (RFC 6750 §3.1, #20340): consent authorizes the next call; the refused one reached the server and is not sent again.
 	it.each([
-		["new grant works", STEP_UP_CHALLENGE, WRITE_TOKEN, 1, 2, "saved"],
-		["authorization declined", STEP_UP_CHALLENGE, undefined, 1, 1, "HTTP 403"],
-		["new grant still lacks scope", STEP_UP_CHALLENGE, "Bearer read-only", 1, 2, "insufficient_scope"],
-		["different 403 challenge", 'Bearer error="invalid_token"', undefined, 0, 1, "HTTP 403"],
+		["new grant works", STEP_UP_CHALLENGE, WRITE_TOKEN, 1, "saved"],
+		["authorization declined", STEP_UP_CHALLENGE, undefined, 1, "HTTP 403"],
+		["new grant still lacks scope", STEP_UP_CHALLENGE, "Bearer read-only", 1, "insufficient_scope"],
+		["different 403 challenge", 'Bearer error="invalid_token"', undefined, 0, "HTTP 403"],
 	] as const)(
 		"%s",
-		async (_name, challenge, authorization, prompts, calls, text) => {
+		async (_name, challenge, authorization, prompts, text) => {
 			const { tool, remote, challenges } = await connect(
 				current =>
 					authorization
@@ -122,12 +122,16 @@ describe("MCP tool call refused with 403 insufficient_scope", () => {
 			);
 			const result = await tool.execute("save", {}, noop, noCtx);
 			expect(challenges).toEqual(prompts ? [{ wwwAuthenticate: [challenge] }] : []);
-			expect(remote.seen.toolCalls).toBe(calls);
+			expect(remote.seen.toolCalls).toBe(1);
+			expect(result.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
+			expect(JSON.stringify(result.content)).toContain("HTTP 403");
 			if (authorization === WRITE_TOKEN) {
-				expect(result.details?.isError).toBeFalsy();
-				expect(result.content).toEqual([{ type: "text", text }]);
+				const next = await tool.execute("save-again", {}, noop, noCtx);
+				expect(remote.seen.toolCalls).toBe(2);
+				expect(challenges).toHaveLength(1);
+				expect(next.details?.isError).toBeFalsy();
+				expect(next.content).toEqual([{ type: "text", text }]);
 			} else {
-				expect(result.details?.isError).toBe(true);
 				expect(JSON.stringify(result.content)).toContain(text);
 			}
 		},

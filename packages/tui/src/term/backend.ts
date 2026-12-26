@@ -14,9 +14,12 @@
  * (following its tail, or anchored to a block); nothing reaches history until
  * the shutdown flush. Replays (a lost display,
  * a block inserted above history, a streaming head whose history rows no
- * longer match) rewrite the ledger under a fresh id; {@link TermBackend.flush}
- * writes the eligible settled prefix into history at shutdown. The protocol,
- * its invariants and how they map here: docs/tui-core-renderer.md.
+ * longer match) rewrite the ledger under a fresh id; a {@link HistoryCap}
+ * keeps that ledger within the terminal's scrollback depth by handing the
+ * oldest committed blocks back to the program, which drops them from `main`.
+ * {@link TermBackend.flush} writes the eligible settled prefix into history at
+ * shutdown. The protocol, its invariants and how they map here:
+ * docs/tui-core-renderer.md.
  *
  * Input becomes the same events a Tern terminal sends: keys first offer
  * themselves to `onKey` handlers from the focused node up, then to the
@@ -99,6 +102,20 @@ export interface HistoryFlushOptions {
 
 /** Default cap for a saved session's exit flush. */
 export const EXIT_FLUSH_MAX_ROWS = 2_000;
+
+/**
+ * Bounds the committed ledger (what a replay writes again) by the depth of the terminal's own
+ * scrollback, which drops older rows anyway. See {@link TermBackendOptions.historyCap}.
+ */
+export interface HistoryCap {
+	/** Rows of scrollback the terminal keeps above its screen (`Infinity`: no bound; may change). */
+	readonly rows: Accessor<number>;
+	/**
+	 * Remove `nodes`, the oldest committed blocks, from `main` before returning. Their rows stay in
+	 * terminal history; no replay writes them again.
+	 */
+	readonly release: (nodes: readonly UiNode[]) => void;
+}
 
 /** Adjust the active transcript selection from the keyboard. */
 export type SelectionMotion = "left" | "right" | "up" | "down" | "line-start" | "line-end" | "clear";
@@ -203,6 +220,13 @@ export interface TermBackendOptions {
 	 * scrollback clear erased, so each replay would add another set. Default true.
 	 */
 	readonly replayHistoryMarks?: Accessor<boolean>;
+	/**
+	 * A committed block whose every row lies more than `rows()` plus the screen's rows above the
+	 * newest committed row goes to `release`, at the next frame; a replay writes only the committed
+	 * blocks with a row within that reach (always the newest one with rows). Absent: every committed
+	 * block stays and every replay writes it.
+	 */
+	readonly historyCap?: HistoryCap;
 }
 
 /** A history batch offered to the driver until it acknowledges the id. */
@@ -214,6 +238,8 @@ interface PendingBatch {
 	readonly remarked?: boolean;
 	/** Live main nodes the batch writes whole (committed on acknowledgement). */
 	readonly nodes: readonly UiNode[];
+	/** Rows of history each of `nodes` takes once written: its separator, and its head written earlier. */
+	readonly written: readonly number[];
 	/** The `main` list the batch was prepared from: a block added or removed prepares it again. */
 	readonly main: readonly UiNode[];
 	/**
@@ -222,14 +248,22 @@ interface PendingBatch {
 	 */
 	readonly blocks: readonly (Block | undefined)[];
 	/**
-	 * For a replay, the blocks of `main` before the frontier that it writes again. A repaint of any
-	 * of them prepares it again, so a prompt mark turned off meanwhile is not written.
+	 * For a replay, the blocks of `main` before the frontier that it writes again (from the first
+	 * one after `released`). A repaint of any of them prepares it again, so a prompt mark turned off
+	 * meanwhile is not written.
 	 */
 	readonly replayed?: readonly Block[];
+	/** For a replay, the committed blocks past the history cap it leaves out: released once it is written. */
+	readonly released?: readonly UiNode[];
 	/** Nodes whose own rows the batch writes (not only a separator): see {@link TermBackend.contentInHistory}. */
 	readonly content: readonly UiNode[];
-	/** A streaming node's stable head moved into history: its emitted rows after this batch. */
-	readonly head?: { readonly node: UiNode; readonly rows: readonly string[]; readonly count: number };
+	/** A streaming node's stable head moved into history: its emitted rows after this batch, and all it wrote. */
+	readonly head?: {
+		readonly node: UiNode;
+		readonly rows: readonly string[];
+		readonly count: number;
+		readonly written: number;
+	};
 	/** The last non-empty block whose rows this batch writes. */
 	readonly last: UiNode | undefined;
 	/** Columns the rows were painted at: a batch still unwritten at another width is prepared again. */
@@ -251,6 +285,8 @@ interface Emitted {
 	readonly rows: readonly string[];
 	readonly count: number;
 	readonly width: number;
+	/** Rows it put in terminal history so far, the separator above it included, at whatever width. */
+	readonly written: number;
 	/** The last block found to start with them. */
 	verified: Block | undefined;
 	/** At another width (a resize the driver does not replay, or not yet): the rows holding them there. */
@@ -528,8 +564,13 @@ export class TermBackend {
 	#frame: Timer | undefined;
 	#frameDueAtMs = 0;
 	#lastFrame = 0;
-	/** Main nodes whose rows are in terminal history: always a prefix of `main` (the commit frontier). */
-	#committed = new Set<UiNode>();
+	/**
+	 * Main nodes whose rows are in terminal history, with the rows each took there: always a prefix of
+	 * `main` (the commit frontier), in commit order.
+	 */
+	#committed = new Map<UiNode, number>();
+	/** The sum of {@link #committed}'s rows. */
+	#committedRows = 0;
 	/** The `main` list the frontier was last checked against. */
 	#frontierChecked: readonly UiNode[] | undefined;
 	#pending: PendingBatch | undefined;
@@ -897,8 +938,9 @@ export class TermBackend {
 			if (pending.marked) for (const key of pending.marked.keys()) this.#marked.add(key);
 			if (replay) this.#withContent.clear();
 			for (const node of pending.content) this.#withContent.add(node);
-			for (const node of pending.nodes) {
-				this.#committed.add(node);
+			for (let i = 0; i < pending.nodes.length; i++) {
+				const node = pending.nodes[i]!;
+				this.#commit(node, pending.written[i]!);
 				this.#emitted.delete(node);
 			}
 			const head = pending.head;
@@ -907,6 +949,7 @@ export class TermBackend {
 					rows: head.rows,
 					count: head.count,
 					width: pending.width,
+					written: head.written,
 					verified: undefined,
 				});
 			}
@@ -920,6 +963,9 @@ export class TermBackend {
 			// What became eligible while the batch waited retires in the next frame.
 			this.requestRender();
 		}
+		// Also with no batch written: a lowered cap or a shorter screen releases blocks at once. A stop
+		// follows a flush; the replay of the next start releases what this would.
+		if (!this.#flushing && !this.#pending) this.#trimHistory(pending?.released);
 	}
 
 	/**
@@ -1047,11 +1093,83 @@ export class TermBackend {
 		if (main === this.#frontierChecked) return;
 		this.#frontierChecked = main;
 		let stray = false;
-		for (let i = start; i < main.length; i++) if (this.#committed.delete(main[i]!)) stray = true;
-		// History holds them in the order they were committed (the set's order).
+		for (let i = start; i < main.length; i++) if (this.#uncommit(main[i]!)) stray = true;
+		// History holds them in the order they were committed (the map's order).
 		let i = 0;
-		for (const node of this.#committed) if (main[i++] !== node) stray = true;
+		for (const node of this.#committed.keys()) if (main[i++] !== node) stray = true;
 		if (stray) this.#requestReplay();
+	}
+
+	#commit(node: UiNode, rows: number): void {
+		this.#committedRows += rows - (this.#committed.get(node) ?? 0);
+		this.#committed.set(node, rows);
+	}
+
+	#uncommit(node: UiNode): boolean {
+		const rows = this.#committed.get(node);
+		if (rows === undefined) return false;
+		this.#committed.delete(node);
+		this.#committedRows -= rows;
+		return true;
+	}
+
+	/**
+	 * Rows of history above the newest committed row the terminal may still hold: its scrollback (the
+	 * cap) and its screen. Infinite without a cap.
+	 */
+	#historyLimit(): number {
+		return (this.#options.historyCap?.rows() ?? Infinity) + Math.max(1, this.#driver.rows);
+	}
+
+	/**
+	 * Release the oldest committed blocks the terminal can no longer show: `stale` (what a replay left
+	 * out), then each block whose every row lies more than {@link #historyLimit} rows above the newest
+	 * committed row, but never the last block with rows in history. The owner removes them from
+	 * `main`, so the committed blocks left are still its prefix and nothing replays.
+	 */
+	#trimHistory(stale?: readonly UiNode[]): void {
+		const cap = this.#options.historyCap;
+		if (!cap) return;
+		const released = stale ? stale.slice() : [];
+		for (const node of released) this.#uncommit(node);
+		const limit = this.#historyLimit();
+		for (const [node, own] of this.#committed) {
+			// The older blocks are gone already: the rest of the rows are the ones written after it.
+			if (this.#committedRows - own < limit || node === this.#historyTail) break;
+			this.#uncommit(node);
+			released.push(node);
+		}
+		if (released.length === 0) return;
+		for (const node of released) this.#withContent.delete(node);
+		cap.release(released);
+	}
+
+	/**
+	 * Where a replay of the committed blocks `main[0..start)` starts: at the oldest block with a row
+	 * within {@link #historyLimit} rows of the newest one, at `width` (the newest block with rows
+	 * always). Reads the frontier before the replay rebuilds it, as separators may.
+	 */
+	#ledgerStart(
+		main: readonly UiNode[],
+		start: number,
+		width: number,
+		separator: (above: UiNode, below: UiNode) => number,
+	): number {
+		const limit = this.#historyLimit();
+		if (limit === Infinity) return 0;
+		// Rows below the block being looked at: the newer blocks with the separators they write.
+		let newer = 0;
+		let below: UiNode | undefined;
+		for (let i = start - 1; i >= 0; i--) {
+			const node = main[i]!;
+			const own = this.#paint(node, width).rows.length;
+			if (own === 0) continue;
+			if (below) newer += separator(node, below);
+			if (newer >= limit) return i + 1;
+			newer += own;
+			below = node;
+		}
+		return 0;
 	}
 
 	/**
@@ -1155,6 +1273,8 @@ export class TermBackend {
 		const width = Math.max(1, this.#driver.columns);
 		const height = Math.max(1, this.#driver.rows);
 		const flush = this.#flushing !== undefined;
+		// A cap change schedules a frame: the frame releases what no longer fits.
+		this.#options.historyCap?.rows();
 		const hits: { hit: Hit; top: number; left: number }[] = [];
 		let cursor: Cell | null = null;
 
@@ -1263,7 +1383,9 @@ export class TermBackend {
 				offered.blocks.some(
 					(block, i) => block !== undefined && this.#paint(main[start + i]!, width).rows !== block.rows,
 				) ||
-				offered.replayed?.some((block, i) => this.#paint(main[i]!, width) !== block) ||
+				offered.replayed?.some(
+					(block, i) => this.#paint(main[(offered.released?.length ?? 0) + i]!, width) !== block,
+				) ||
 				(offered.replayed !== undefined &&
 					(offered.remarked ?? false) !== (this.#options.replayHistoryMarks?.() ?? true)))
 		) {
@@ -1277,29 +1399,40 @@ export class TermBackend {
 		const ledgerBlocks: Block[] = [];
 		let ledgerMarks: Map<object, HistoryRowMark> | undefined;
 		let remark = false;
+		let ledgerReleased: UiNode[] | undefined;
 		if (!flush && this.#replay && !this.#pending) {
 			this.#emitted.clear();
-			this.#committed = new Set(main.slice(0, start));
 			ledger = [];
 			remark = this.#options.replayHistoryMarks?.() ?? true;
-			for (let i = 0; i < start; i++) {
+			// Committed blocks past the history cap are not written again; they stay committed until the
+			// replay is written, then go.
+			const from = this.#ledgerStart(main, start, width, separator);
+			if (from > 0) ledgerReleased = main.slice(0, from);
+			const committed = new Map<UiNode, number>();
+			for (let i = 0; i < from; i++) committed.set(main[i]!, 0);
+			for (let i = from; i < start; i++) {
 				const node = main[i]!;
 				const block = this.#paint(node, width);
 				ledgerBlocks.push(block);
-				if (block.rows.length === 0) continue;
-				if (ledgerLast) for (let n = separator(ledgerLast, node); n > 0; n--) ledger.push("");
-				const mark = block.historyMark;
-				if (remark && mark && mark.row < block.rows.length && !ledgerMarks?.has(mark.key)) {
-					(ledgerMarks ??= new Map()).set(mark.key, {
-						row: ledger.length + mark.row,
-						before: mark.before,
-						after: mark.after,
-					});
+				const top = ledger.length;
+				if (block.rows.length > 0) {
+					if (ledgerLast) for (let n = separator(ledgerLast, node); n > 0; n--) ledger.push("");
+					const mark = block.historyMark;
+					if (remark && mark && mark.row < block.rows.length && !ledgerMarks?.has(mark.key)) {
+						(ledgerMarks ??= new Map()).set(mark.key, {
+							row: ledger.length + mark.row,
+							before: mark.before,
+							after: mark.after,
+						});
+					}
+					for (const row of block.rows) ledger.push(row);
+					ledgerContent.push(node);
+					ledgerLast = node;
 				}
-				for (const row of block.rows) ledger.push(row);
-				ledgerContent.push(node);
-				ledgerLast = node;
+				committed.set(node, ledger.length - top);
 			}
+			this.#committed = committed;
+			this.#committedRows = ledger.length;
 		}
 		const pending = this.#pending;
 		const pendingHead = pending?.head;
@@ -1427,6 +1560,7 @@ export class TermBackend {
 			history = pending.history;
 		} else if (boundary >= 0 || ledger) {
 			const retired: UiNode[] = [];
+			const written: number[] = [];
 			const content = ledgerContent;
 			const rows: string[] = ledger ?? [];
 			let last = ledgerLast;
@@ -1456,6 +1590,7 @@ export class TermBackend {
 				for (; live < from; live++) {
 					const node = main[first + live]!;
 					retired.push(node);
+					written.push(this.#emitted.get(node)?.written ?? 0);
 					this.#retiring.add(node);
 				}
 			}
@@ -1486,6 +1621,7 @@ export class TermBackend {
 				const node = main[first + live]!;
 				const block = blockAt(live);
 				const skip = skipAt(live);
+				const top = rows.length;
 				retired.push(node);
 				if (block.rows.length > skip) {
 					content.push(node);
@@ -1501,6 +1637,7 @@ export class TermBackend {
 					appendRows(block, skip, block.rows.length);
 					if (skip > 0) carriedEnd = rows.length;
 				}
+				written.push((this.#emitted.get(node)?.written ?? 0) + rows.length - top);
 				if (block.rows.length > 0) last = node;
 				this.#retiring.add(node);
 				live++;
@@ -1540,12 +1677,14 @@ export class TermBackend {
 					const take = overflow === 0 ? 0 : rowWise ? Math.min(stable - skip, overflow) : stable - skip;
 					if (settled && skip + take >= block.rows.length) retireWhole();
 					else if (take > 0 || lead > 0) {
+						const before = rows.length;
 						for (let i = lead; i > 0; i--) rows.push("");
 						const stop = Math.min(skip + take, block.rows.length);
 						appendRows(block, skip, stop);
 						if (skip > 0) carriedEnd = rows.length;
 						if (stop > skip) content.push(node);
-						head = { node, rows: block.rows, count: stop };
+						const headWritten = (this.#emitted.get(node)?.written ?? 0) + rows.length - before;
+						head = { node, rows: block.rows, count: stop, written: headWritten };
 						skips[live] = stop;
 						leads[live] = 0;
 						last = node;
@@ -1573,7 +1712,9 @@ export class TermBackend {
 					history,
 					...(remark ? { remarked: true } : {}),
 					...(ledger ? { replayed: ledgerBlocks } : {}),
+					...(ledgerReleased ? { released: ledgerReleased } : {}),
 					nodes: retired,
+					written,
 					main,
 					blocks,
 					content,

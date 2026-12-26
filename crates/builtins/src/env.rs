@@ -671,9 +671,8 @@ impl Run<'_> {
 		terminator: u8,
 	) -> Result<Exit, Exit> {
 		// Options, assignments and env0 files change only the output environment,
-		// never the host locale used to encode it, which is the host's
-		// `LC_CTYPE` alone, whatever its other categories name.
-		let encoding = if locale::ctype_alone_is_utf8(self.host) {
+		// never the host locale used to encode it.
+		let encoding = if locale::ctype_is_utf8(self.host) {
 			UEncoding::Utf8
 		} else {
 			UEncoding::Ascii
@@ -1786,13 +1785,15 @@ mod tests {
 
 	/// Printing uses the invoking host's CTYPE, not locale assignments in the
 	/// environment being printed, including after -S expansion or env0 reads.
+	/// The host's CTYPE is what a GNU utility's `setlocale(LC_ALL, "")` makes
+	/// of the host's whole locale: one category that does not load leaves C.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn printed_environment_keeps_the_host_ctype_after_environment_changes() {
 		let dir = tempfile::tempdir().unwrap();
 		std::fs::write(dir.path().join("vars"), b"LC_ALL=C\0TEXT=\xc3\xa9\0").unwrap();
 		let utf8 = crate::locale::utf8_locale();
-		let vars = [("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "xx_YY.UTF-8")];
+		let vars = [("LC_ALL", ""), ("LC_CTYPE", utf8)];
 		for args in [
 			&["-i", "LC_ALL=C", "TEXT=é"][..],
 			&["-S", "-i LC_ALL=C TEXT=é"],
@@ -1801,6 +1802,13 @@ mod tests {
 			let result = env_in(dir.path(), args, &vars).await;
 			assert_eq!(result, (0, "LC_ALL=C\nTEXT=é\n".to_owned(), String::new()), "{args:?}");
 		}
+		let missing_time = [("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "xx_YY.UTF-8")];
+		let result = env_in(dir.path(), &["-i", "TEXT=é"], &missing_time).await;
+		assert_eq!(
+			result,
+			(0, "TEXT=''$'\\303\\251'\n".to_owned(), String::new()),
+			"a host LC_TIME that does not load leaves the host in C"
+		);
 		let assignment = format!("LC_ALL={utf8}");
 		let (code, out, err) =
 			env_in(dir.path(), &["-i", &assignment, "TEXT=é"], &[("LC_ALL", "C")]).await;

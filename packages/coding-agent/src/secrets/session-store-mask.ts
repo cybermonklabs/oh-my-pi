@@ -1,9 +1,16 @@
 import type * as fs from "node:fs";
 import * as path from "node:path";
+import {
+	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
+	AUTH_BROKER_TOKEN_FILE_ENV,
+	observeAuthBrokerFileBearer,
+	observedAuthBrokerFileBearers,
+} from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
 import { isEnoent, isEnotdir, isFsError, logger, toError } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { RACY_STAMP_WINDOW_MS } from "../tools/racy-stamp";
 import {
+	authBrokerFileBearer,
 	collectEnvSecretValues,
 	connectionUrlPasswords,
 	type Env,
@@ -81,17 +88,33 @@ const UNSAFE_NAME_CHARS = /[^A-Za-z0-9_.-]/g;
 export class SessionStoreMask {
 	readonly sources: readonly SessionStoreMaskSource[];
 	readonly empty: boolean;
+	/** Enabled masking plus the digest of sorted regex source/flag keys; never includes a held literal value. */
+	readonly ruleIdentity: string;
 	readonly #matcher: SessionStoreMatcher;
+	readonly #literals: SessionStoreMatcher;
 
-	constructor(matcher: SessionStoreMatcher, sources: readonly SessionStoreMaskSource[], empty: boolean) {
+	constructor(
+		matcher: SessionStoreMatcher,
+		literals: SessionStoreMatcher,
+		sources: readonly SessionStoreMaskSource[],
+		empty: boolean,
+		ruleIdentity: string,
+	) {
 		this.#matcher = matcher;
+		this.#literals = literals;
 		this.sources = sources;
 		this.empty = empty;
+		this.ruleIdentity = ruleIdentity;
 	}
 
 	/** Replace every held secret in `text` with a marker. Throws rather than return text that may hold one. */
 	maskText(text: string): string {
 		return this.empty ? text : this.#matcher.mask(text);
+	}
+
+	/** Search held literal values and their JSON-escaped forms only. Regex rules never scan reducer state text. */
+	hasLiteral(text: string): boolean {
+		return this.#literals.mask(text) !== text;
 	}
 }
 
@@ -267,6 +290,15 @@ export class SessionStoreMasker {
 			this.#round++;
 			this.#collect();
 		}
+		// A running broker can replace this file between writes without changing its stat.
+		collectSafely("file", () => {
+			const value = this.#env()[AUTH_BROKER_TOKEN_FILE_ENV];
+			if (!value) return;
+			this.#collectFile(AUTH_BROKER_TOKEN_FILE_ENV, value);
+			for (const bearer of observedAuthBrokerFileBearers(value)) {
+				if (bearer.length >= MIN_ENV_VALUE_LENGTH) this.#holdNamed("file", AUTH_BROKER_TOKEN_FILE_ENV, bearer);
+			}
+		});
 		let project = this.#projects.get(dir);
 		if (project === undefined) {
 			project = { held: new HeldSet(), round: 0, served: false, additions: 0 };
@@ -320,7 +352,8 @@ export class SessionStoreMasker {
 		});
 		collectSafely("file", () => {
 			for (const [name, value] of Object.entries(env)) {
-				if (value && isSecretFileEnvName(name)) this.#collectFile(name, value);
+				if (value && name !== AUTH_BROKER_TOKEN_FILE_ENV && isSecretFileEnvName(name))
+					this.#collectFile(name, value);
 			}
 		});
 		collectSafely("secrets.yml", () =>
@@ -330,13 +363,14 @@ export class SessionStoreMasker {
 
 	#collectFile(name: string, value: string): void {
 		const filePath = path.resolve(value);
+		const brokerFile = name === AUTH_BROKER_TOKEN_FILE_ENV;
 		const readAt = this.#now();
 		let read: SecretFileRead | UnchangedSecretFile;
 		try {
 			// A file whose stamp has not changed is neither opened nor read: what it gave still holds.
 			read = readSecretFileSync(filePath, {
-				maxBytes: MAX_FILE_SOURCE_BYTES,
-				unchanged: stat => this.#fileStamps.get(name) === stampOf(filePath, stat),
+				maxBytes: brokerFile ? AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES : MAX_FILE_SOURCE_BYTES,
+				unchanged: stat => !brokerFile && this.#fileStamps.get(name) === stampOf(filePath, stat),
 			});
 		} catch (err) {
 			// Not stamped, so the next refresh tries again even when the file has not changed.
@@ -345,7 +379,7 @@ export class SessionStoreMasker {
 			return;
 		}
 		if ("unchanged" in read) return;
-		keepStamp(this.#fileStamps, name, settledStampOf(filePath, read.stat, readAt));
+		if (!brokerFile) keepStamp(this.#fileStamps, name, settledStampOf(filePath, read.stat, readAt));
 		if ("skip" in read) {
 			this.#skipFile(name, read.skip, read.oversized);
 			return;
@@ -357,6 +391,10 @@ export class SessionStoreMasker {
 		}
 		this.#loggedReasons.delete(this.#reasonKey("file", name));
 		this.#holdNamed("file", name, content);
+		if (brokerFile) {
+			const bearer = authBrokerFileBearer(content);
+			if (bearer !== undefined) observeAuthBrokerFileBearer(filePath, bearer);
+		}
 		for (const line of content.split("\n")) {
 			for (const password of connectionUrlPasswords(line.trim())) this.#holdNamed("file", name, password);
 		}
@@ -519,8 +557,18 @@ export class SessionStoreMasker {
 			literals,
 			Array.from(regexes.values(), ({ regex, source }) => ({ regex, marker: markers.get(source)! })),
 		);
+		const literalMatcher = regexes.size === 0 ? matcher : buildSessionStoreMatcher(literals, []);
+		const ruleDigest = new Bun.CryptoHasher("sha256")
+			.update(JSON.stringify([...regexes.keys()].sort()))
+			.digest("hex");
 		logger.info("Session store masking sources", { sources: [...listed] });
-		return new SessionStoreMask(matcher, sources, literals.size === 0 && regexes.size === 0);
+		return new SessionStoreMask(
+			matcher,
+			literalMatcher,
+			sources,
+			literals.size === 0 && regexes.size === 0,
+			`on:${ruleDigest}`,
+		);
 	}
 }
 

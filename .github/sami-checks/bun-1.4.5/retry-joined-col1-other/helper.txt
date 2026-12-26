@@ -1,0 +1,1 @@
+export function throwFromHelper() { throw new Error("the helper failed"); }

@@ -17,7 +17,8 @@ use super::{Spawn, env::Env};
 ///
 /// # Errors
 /// When the program cannot start (one not found included) or the child
-/// cannot take the pseudoterminal as its controlling terminal.
+/// cannot take the pseudoterminal as its controlling terminal; the error
+/// names the program.
 pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 	let mut command = Command::new(spawn.program);
 	command
@@ -63,7 +64,9 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 		});
 	}
 	// `command` drops this process's copies of the slave on return.
-	command.spawn()
+	command
+		.spawn()
+		.map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", spawn.program)))
 }
 
 /// `cwd` when it is a directory, else `env`'s `HOME`; `None` keeps this
@@ -254,5 +257,83 @@ unsafe fn mark_listed() {
 			}
 		}
 		libc::close(dir);
+	}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod seal_tests {
+	use std::{
+		io::Read,
+		os::fd::{AsRawFd, FromRawFd, OwnedFd},
+	};
+
+	use super::mark_listed;
+
+	/// The descriptor flags of `fd`.
+	fn flags(fd: libc::c_int) -> libc::c_int {
+		// SAFETY: F_GETFD only reads a descriptor's flags.
+		unsafe { libc::fcntl(fd, libc::F_GETFD) }
+	}
+
+	/// The fallback for a kernel before 5.11 (no `close_range` flag for it):
+	/// a descriptor above stdio without close-on-exec gets it from the
+	/// `/proc/self/fd` walk, and the standard three keep their flags.
+	///
+	/// The walk runs in a forked child, as it does in production: it marks
+	/// every descriptor of the process it runs in, and in this test process
+	/// that would include descriptors other tests hand to the programs they
+	/// start (`tty_writer`'s inheritance control). The child reports the flags
+	/// it then holds over a pipe.
+	#[test]
+	fn mark_listed_marks_descriptors_above_stdio_only() {
+		// SAFETY: opens a new descriptor without O_CLOEXEC, owned below.
+		let raw = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+		assert!(raw > 2, "open /dev/null: {}", std::io::Error::last_os_error());
+		// SAFETY: `raw` is a new descriptor nothing else owns.
+		let held = unsafe { OwnedFd::from_raw_fd(raw) };
+		assert_eq!(flags(raw) & libc::FD_CLOEXEC, 0, "opened without close-on-exec");
+		let stdio = [0, 1, 2].map(flags);
+		let mut ends = [0; 2];
+		// SAFETY: pipe2 fills `ends` with two new close-on-exec descriptors.
+		assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) }, 0, "pipe2");
+		// SAFETY: two new descriptors nothing else owns.
+		let (report, sender) =
+			unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+		// SAFETY: the child makes only async-signal-safe calls (the walk's,
+		// `fcntl`, `write`) and leaves through `_exit`, running no destructor.
+		let pid = unsafe { libc::fork() };
+		assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+		if pid == 0 {
+			// SAFETY: as above, in the forked child.
+			unsafe {
+				mark_listed();
+				let states = [flags(raw), flags(0), flags(1), flags(2)];
+				let size = size_of_val(&states);
+				let sent = libc::write(sender.as_raw_fd(), states.as_ptr().cast(), size);
+				libc::_exit(libc::c_int::from(usize::try_from(sent) != Ok(size)));
+			}
+		}
+		drop(sender);
+		let mut bytes = Vec::new();
+		std::fs::File::from(report)
+			.read_to_end(&mut bytes)
+			.expect("the child's report");
+		let mut status = 0;
+		// SAFETY: waits for the child this test forked.
+		assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid, "waitpid");
+		assert!(
+			libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+			"child status {status:#x}"
+		);
+		let (chunks, rest) = bytes.as_chunks::<{ size_of::<libc::c_int>() }>();
+		let states: Vec<libc::c_int> = chunks
+			.iter()
+			.map(|chunk| libc::c_int::from_ne_bytes(*chunk))
+			.collect();
+		assert!(states.len() == 4 && rest.is_empty(), "the child reported {} bytes", bytes.len());
+		assert_eq!(states[0] & libc::FD_CLOEXEC, libc::FD_CLOEXEC, "the walk left it inheritable");
+		assert_eq!(states[1..], stdio, "stdio's flags changed");
+		// This process's own copy is untouched: the walk ran in the child only.
+		assert_eq!(flags(held.as_raw_fd()) & libc::FD_CLOEXEC, 0, "this process's copy was marked");
 	}
 }

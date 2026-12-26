@@ -124,6 +124,55 @@ describe("grep file pagination", () => {
 		);
 	});
 
+	it("names only capped files whose section survives the byte cap when matches span lines", async () => {
+		// Native grep caps a match that spans lines as one block of 512 bytes, so each match (a short
+		// `needle` line and a long `tail` line, 504-506 bytes) carries two context rows of 484 bytes:
+		// each file's ten capped matches take about 15 KB, so three files fit in 50 KB and four do not.
+		const filler = "x".repeat(480);
+		const names = Array.from({ length: 25 }, (_, index) => `f${String(index).padStart(2, "0")}`);
+		for (const name of names) {
+			await Bun.write(
+				path.join(cwd, `${name}.txt`),
+				// The `sep` lines between blocks keep each match its own row; adjacent matches merge into one.
+				Array.from(
+					{ length: MULTI_FILE_PER_FILE_MATCHES + 1 },
+					(_, index) => `sep ${filler}\nsep ${filler}\nneedle ${name} ${index}\ntail-${name}-${index}-${filler}`,
+				).join("\n"),
+			);
+		}
+		const result = await newTool({ contextBefore: 2, contextAfter: 0 }).execute("wide-blocks", {
+			pattern: "needle \\S+ \\d+\\ntail-",
+			path: ".",
+		});
+		const text = textOf(result);
+		expect(result.details?.truncation?.truncated).toBe(true);
+		// A file's section is whole when the last line of its last capped match is still in the text.
+		const whole = names.filter(name => text.includes(`tail-${name}-${MULTI_FILE_PER_FILE_MATCHES - 1}-`));
+		expect(whole.length).toBeGreaterThan(0);
+		expect(whole.length).toBeLessThan(5);
+		expect(text).toContain(
+			`More than ${MULTI_FILE_PER_FILE_MATCHES} matches in ${whole.map(name => `${name}.txt`).join(", ")};`,
+		);
+	});
+
+	it("names every capped file when matches span lines and nothing cuts the result", async () => {
+		for (const name of ["a", "b"]) {
+			await Bun.write(
+				path.join(cwd, `${name}.txt`),
+				Array.from(
+					{ length: MULTI_FILE_PER_FILE_MATCHES + 1 },
+					(_, index) => `needle ${name} ${index}\ntail-${name}-${index}\nsep`,
+				).join("\n"),
+			);
+		}
+		const result = await newTool({ context: 0 }).execute("uncut-blocks", {
+			pattern: "needle \\S+ \\d+\\ntail-",
+			path: ".",
+		});
+		expect(result.details?.truncation?.truncated).not.toBe(true);
+		expect(textOf(result)).toContain(`More than ${MULTI_FILE_PER_FILE_MATCHES} matches in a.txt, b.txt;`);
+	});
+
 	it("names only capped files the result renders in full", async () => {
 		for (const name of ["a.txt", "b.txt"]) {
 			await Bun.write(path.join(cwd, name), Array.from({ length: 30 }, (_, index) => `needle ${index}`).join("\n"));

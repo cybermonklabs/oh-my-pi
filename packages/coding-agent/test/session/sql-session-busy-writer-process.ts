@@ -8,7 +8,7 @@
  * its turns, until its stdin ends. It exits 0 once its last append is stored.
  */
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
-import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 interface Config {
 	dsn: string;
@@ -22,7 +22,7 @@ interface Config {
 }
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
-const client = new SQL(config.dsn);
+const client = openTestSqlClient(config.dsn);
 const storage = await SqlSessionStorage.create({
 	client,
 	table: config.table,
@@ -31,6 +31,8 @@ const storage = await SqlSessionStorage.create({
 	lease: config.lease,
 });
 const release = await storage.acquireSessionClaim?.(config.sessionId, config.path);
+// A store loads no row when it opens: the path is loaded by its key before the writer opens on it.
+await storage.refresh({ paths: [config.path] });
 const writer = storage.openWriter(config.path, { flags: "a" });
 await writer.append(config.header);
 // The test stops the process by ending its stdin.

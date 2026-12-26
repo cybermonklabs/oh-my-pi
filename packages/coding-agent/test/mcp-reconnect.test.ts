@@ -39,6 +39,14 @@ function toolCallResult(text: string, isError = false): MCPToolCallResult {
 	return { content: [{ type: "text", text }], isError };
 }
 
+function unsentConnectionFailure(): MCPTransportError {
+	return normalizeMCPTransportError(new Error("ECONNREFUSED"), {
+		transport: "http",
+		stage: "connect",
+		requestSent: false,
+	});
+}
+
 function makeConnection(transport: MCPTransport, name = "test-server"): MCPServerConnection {
 	return {
 		name,
@@ -112,7 +120,7 @@ describe("createMCPToolName", () => {
 });
 
 describe("isRetriableConnectionError", () => {
-	const retriable = [
+	const untypedFailures = [
 		"ECONNREFUSED",
 		"ECONNRESET",
 		"EPIPE",
@@ -127,9 +135,9 @@ describe("isRetriableConnectionError", () => {
 		"Transport closed",
 	];
 
-	for (const msg of retriable) {
-		it(`matches: ${msg}`, () => {
-			expect(isRetriableConnectionError(new Error(msg))).toBe(true);
+	for (const msg of untypedFailures) {
+		it(`does not treat an untyped ${msg} as proof of non-dispatch`, () => {
+			expect(isRetriableConnectionError(new Error(msg))).toBe(false);
 		});
 	}
 
@@ -149,7 +157,7 @@ describe("isRetriableConnectionError", () => {
 		});
 	}
 
-	it("retries pre-dispatch DNS and socket-open failures identified by code or message", () => {
+	it("uses explicit dispatch evidence rather than the failure description", () => {
 		const failures = [
 			Object.assign(new TypeError("Unable to connect"), { code: "EAI_AGAIN" }),
 			Object.assign(new TypeError("Unable to connect"), { code: "FailedToOpenSocket" }),
@@ -157,12 +165,13 @@ describe("isRetriableConnectionError", () => {
 		];
 		for (const failure of failures) {
 			const error = normalizeMCPTransportError(failure, { transport: "http", stage: "send" });
-			expect(error).toMatchObject({ failure: "connect", retryable: true });
-			expect(isRetriableConnectionError(error)).toBe(true);
+			expect(error).toMatchObject({ failure: "connect", retryable: true, requestSent: true });
+			expect(isRetriableConnectionError(error)).toBe(false);
 		}
+		expect(isRetriableConnectionError(unsentConnectionFailure())).toBe(true);
 	});
 
-	it("uses typed transport metadata without retrying ambiguous timeouts", () => {
+	it("does not treat a reset or a timeout as proof of non-dispatch", () => {
 		expect(
 			isRetriableConnectionError(
 				new MCPTransportError({
@@ -173,7 +182,7 @@ describe("isRetriableConnectionError", () => {
 					retryable: true,
 				}),
 			),
-		).toBe(true);
+		).toBe(false);
 		expect(
 			isRetriableConnectionError(
 				new MCPTransportError({
@@ -217,7 +226,7 @@ describe("MCPTool.execute retry on connection error", () => {
 		let reconnects = 0;
 		const oldTransport = mockTransport(async () => {
 			oldCalls++;
-			throw new Error("ECONNREFUSED");
+			throw unsentConnectionFailure();
 		});
 		const newTransport = mockTransport(async () => {
 			newCalls++;
@@ -244,7 +253,7 @@ describe("MCPTool.execute retry on connection error", () => {
 		expect(second.content[0]).toEqual({ type: "text", text: "ok" });
 	});
 
-	it("asks for a fresh session only when the server still holds the expired one", async () => {
+	it("repairs an expired session for the next call without sending the refused one again", async () => {
 		const failures = [
 			// The server itself refused its own session: the upstream still holds it.
 			new MCPTransportError({
@@ -278,10 +287,15 @@ describe("MCPTool.execute retry on connection error", () => {
 				asked.push(options);
 				return connection;
 			};
+			const tool = new MCPTool(connection, TOOL_DEF, reconnect);
 
-			const result = await new MCPTool(connection, TOOL_DEF, reconnect).execute("call-1", {}, noop, noCtx);
+			const refused = await tool.execute("call-1", {}, noop, noCtx);
+			expect(refused.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
+			expect(calls).toBe(1);
 
-			expect(result.content[0]).toEqual({ type: "text", text: "ok" });
+			const next = await tool.execute("call-2", {}, noop, noCtx);
+			expect(next.content[0]).toEqual({ type: "text", text: "ok" });
+			expect(calls).toBe(2);
 		}
 		expect(asked).toEqual([{ staleSession: true }, { staleSession: false }]);
 	});
@@ -296,16 +310,17 @@ describe("MCPTool.execute retry on connection error", () => {
 		new MCPTool(connection, TOOL_DEF, reconnect).execute("call-1", {}, noop, noCtx, signal);
 
 	it.each([
-		["no reconnect handler", undefined, "connect"],
-		["reconnect returns null", async (): Promise<null> => null, "connect"],
+		["no reconnect handler", undefined, "connect", "not_sent"],
+		["reconnect returns null", async (): Promise<null> => null, "connect", "not_sent"],
 		[
 			"the retry fails",
 			async (): Promise<MCPServerConnection> => failing(new Error("HTTP 503: Service Unavailable")),
 			"http_status",
+			"unknown",
 		],
-	] as const)("surfaces the final diagnostic when %s", async (_label, reconnect, failure) => {
-		const result = await execute(failing(new Error("ECONNREFUSED")), reconnect);
-		expect(result.details?.isError).toBe(true);
+	] as const)("surfaces the final diagnostic when %s", async (_label, reconnect, failure, outcome) => {
+		const result = await execute(failing(unsentConnectionFailure()), reconnect);
+		expect(result.details).toMatchObject({ isError: true, mcpOutcome: outcome });
 		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(`failure: ${failure}`) });
 	});
 
@@ -381,7 +396,7 @@ describe("MCPTool.execute retry on connection error", () => {
 	});
 
 	it.each([false, true])("uses refreshed provider metadata when supplied: %s", async refreshed => {
-		const before = failing(new Error("fetch failed"));
+		const before = failing(unsentConnectionFailure());
 		before._source = { provider: "old", providerName: "Old", path: "/old", level: "user" };
 		const after = makeConnection(mockTransport(async () => toolCallResult("ok")));
 		if (refreshed) after._source = { provider: "new", providerName: "New", path: "/new", level: "user" };
@@ -397,23 +412,36 @@ describe("MCPTool.execute retry on connection error", () => {
 		const challenge = vi.fn(async () => ({ ...toolCallResult("authorize me", true), _meta: meta }));
 		const success = vi.fn(async () => toolCallResult("authorized"));
 		const reconnect = vi.fn<MCPReconnect>(async () => makeConnection(mockTransport(success)));
-		const result = await execute(makeConnection(mockTransport(challenge)), reconnects ? reconnect : undefined);
+		const tool = new MCPTool(makeConnection(mockTransport(challenge)), TOOL_DEF, reconnects ? reconnect : undefined);
+		const result = await tool.execute("call-1", {}, noop, noCtx);
 		expect(challenge).toHaveBeenCalledTimes(1);
+		// The tool may have acted before it asked for authorization, so the call is not sent again.
+		expect(success).not.toHaveBeenCalled();
+		expect(result.details).toMatchObject({ isError: true, mcpMeta: meta, mcpOutcome: "unknown" });
+		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringMatching(/^Outcome unknown:/) });
 		if (reconnects) {
 			expect(reconnect).toHaveBeenCalledTimes(1);
 			expect(reconnect.mock.calls[0]?.[0]?.authChallenge).toEqual({ wwwAuthenticate });
+			const next = await tool.execute("call-2", {}, noop, noCtx);
 			expect(success).toHaveBeenCalledTimes(1);
-			expect(result.details?.isError).toBeFalsy();
-			expect(result.content[0]).toEqual({ type: "text", text: "authorized" });
-		} else {
-			expect(result.details).toMatchObject({ isError: true, mcpMeta: meta });
+			expect(next.details?.isError).toBeFalsy();
+			expect(next.content[0]).toEqual({ type: "text", text: "authorized" });
 		}
 	});
 
 	it("throws ToolAbortError when reconnect is aborted", async () => {
 		const { promise } = Promise.withResolvers<MCPServerConnection | null>();
+		const started = Promise.withResolvers<void>();
 		const controller = new AbortController();
-		const pending = execute(failing(new Error("ECONNRESET")), async () => promise, controller.signal);
+		const pending = execute(
+			failing(unsentConnectionFailure()),
+			async () => {
+				started.resolve();
+				return promise;
+			},
+			controller.signal,
+		);
+		await started.promise;
 		controller.abort();
 		await expect(pending).rejects.toBeInstanceOf(ToolAbortError);
 	});

@@ -605,6 +605,24 @@ const STOP_TRANSACTION_TIMER: PgOpeningStatement = {
 	needs: "transaction_timeout",
 };
 
+/**
+ * The last statement of every opening, after every `SET LOCAL`: the store's
+ * own bounds, its statements, and an append's check of the read-only default
+ * and its fence run in this savepoint. An error there aborts only the
+ * savepoint, which undoes only the settings made in it
+ * (`AbortSubTransaction`, `src/backend/access/transam/xact.c`), so every
+ * `SET LOCAL` of the opening stays in force until the store's `ROLLBACK`
+ * (or, after an append's first round trip, its `COMMIT`, which then answers
+ * `ROLLBACK`). Without it the error aborts the transaction itself, and
+ * `AbortTransaction` discards the transaction's `SET LOCAL` values at once:
+ * while the aborted transaction waits for the store's `ROLLBACK`, the
+ * session's own values hold again, and an `idle_in_transaction_session_timeout`
+ * another client left (1 ms, say) ends the connection before the `ROLLBACK`
+ * arrives. `COMMIT` commits the savepoint with the transaction and `ROLLBACK`
+ * rolls back both, so the store sends no `RELEASE` and no `ROLLBACK TO`.
+ */
+const WORK_SAVEPOINT: PgOpeningStatement = { sql: "SAVEPOINT omp_session_work" };
+
 function buildOpening(): PgOpeningStatement[] {
 	const statements = new Map<string, PgOpeningStatement>();
 	for (const setting of PG_SESSION_SETTINGS) {
@@ -627,16 +645,17 @@ function buildOpening(): PgOpeningStatement[] {
 		...rest.filter(statement => statement.needs === undefined),
 		...conditionalHead,
 		...rest.filter(statement => statement.needs !== undefined),
+		WORK_SAVEPOINT,
 	];
 }
 
 /**
  * The write opening's statements in the order the store sends them: `BEGIN`,
  * the `application_name` mark, `exit_on_error`, the three timeouts, every
- * other set-local entry in list order, and last the statements that need a
+ * other set-local entry in list order, then the statements that need a
  * parameter some supported server lacks, each with that parameter:
  * `transaction_timeout`'s two ({@link STOP_TRANSACTION_TIMER}, then `TO
- * DEFAULT`) first.
+ * DEFAULT`) first. Last, on every server, {@link WORK_SAVEPOINT}.
  */
 export const PG_OPENING: readonly PgOpeningStatement[] = buildOpening();
 
@@ -650,10 +669,29 @@ const READ_BEGIN = `${READ_COMMITTED_BEGIN} READ ONLY`;
 /**
  * The opening the store sends as one simple query: the statements of
  * {@link PG_OPENING} joined with `"; "`, without each statement whose
- * parameter is not in `present`, and with `READ ONLY` for a read.
+ * parameter is not in `present`, and with `READ ONLY` for a read. With
+ * `capMs`, a write applies the least of that bound, the backend's own
+ * positive idle-in-transaction timeout default, and the setting's maximum.
+ * A read ignores the cap.
  */
-export function pgOpening(mode: "write" | "read", present: ReadonlySet<string>): string {
+export function pgOpening(mode: "write" | "read", present: ReadonlySet<string>, capMs?: number): string {
 	const statements = PG_OPENING.filter(({ needs }) => needs === undefined || present.has(needs)).map(({ sql }) => sql);
-	if (mode === "read") statements[0] = READ_BEGIN;
+	if (mode === "read") {
+		statements[0] = READ_BEGIN;
+	} else if (capMs !== undefined) {
+		if (!Number.isSafeInteger(capMs) || capMs < 1) {
+			throw new Error(`pgOpening: capMs must be a positive safe integer in milliseconds (got ${capMs})`);
+		}
+		statements.splice(
+			-1,
+			0,
+			"SELECT pg_catalog.set_config('idle_in_transaction_session_timeout', CAST(CASE " +
+				"WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) d.cap THEN d.ms ELSE d.cap " +
+				"END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms, " +
+				`CASE WHEN CAST(s.max_val AS pg_catalog.int8) OPERATOR(pg_catalog.<) ${capMs} ` +
+				`THEN CAST(s.max_val AS pg_catalog.int8) ELSE ${capMs} END AS cap ` +
+				"FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d",
+		);
+	}
 	return statements.join("; ");
 }

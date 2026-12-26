@@ -380,6 +380,10 @@ When a native remote compaction (V2, V1, or Anthropic) succeeds, local LLM summa
 
 When native compaction starts from an ordinary local summary, that summary is included as a context message alongside the prepared conversation. Later native passes reuse the provider payload instead of re-injecting its placeholder summary. Snapcompact source text keeps its separate archive migration path.
 
+With a file-capable blob tier, native V2 compaction materializes user-authored image bytes in detached copies before serializing the retained-user items.
+The persisted replacement history therefore retains those images for replay after reopen.
+Main-session maintenance and advisor maintenance use the same boundary; retained session messages keep their blob references.
+
 For speculative native compaction, `providerReplayThroughEntryId` records the snapshot's last entry, not the later commit position. Context rebuilding and the next compaction preparation both include messages appended between those positions, followed by post-commit messages. The native payload and uncovered interval are replayed once each; `/clear` discards both when it supersedes that compaction.
 
 Advisor runtimes retain native `preserveData` for subsequent maintenance and attach its provider payload to the in-memory compaction summary for the next model request. Native replay already contains the retained tail, so advisors do not also append that tail as raw messages. Local summaries still keep recent messages separately. Advisor requests use the shared message converter so both textual compaction summaries and native payloads reach the provider. An advisor's maintenance check floors its provider usage by a local estimate: its system prompt, the tool definitions its next request declares (a tool taken off its roster that a kept declaration still sends included, counted from its sent definition again only when that definition changes, not at every check), its stored messages and the incoming update.
@@ -506,6 +510,10 @@ Can:
 
 - cancel compaction (`{ cancel: true }`): ends the whole attempt, skipping every remaining method in `methodOrder`; automatic attempts log the veto at debug level and report `aborted: true` on `auto_compaction_end`
 - provide full custom compaction payload (`{ compaction: CompactionResult }`)
+
+A manual `/compact` asks the hook once for each method it tries. When a method fails and the command falls back to the next method of `compaction.methodOrder`, the hook is asked again with that method's own preparation: `preparation.settings.strategy` and `preparation.settings.remoteEnabled` name the method (`snapcompact`, or `context-full` with `remoteEnabled` true for remote and false for soft). An answer covers only the method it was asked about: `{ cancel: true }` at any attempt ends the command before that method sends anything, and `{ compaction }` ends the fallback.
+
+The command walks the method order it read when it started: a change to `compaction.methodOrder` during the command, a hook's included, applies to the next `/compact` and neither repeats nor skips a method of this one.
 
 The hook's `customInstructions` carries only the public user focus. Internal summarizer guidance — currently the plan-mode "Approve and compact context" distillation prompt — travels a separate `internalGuidance` channel on `CompactOptions` that reaches only native summarization, never this hook or `session.compacting`; when both are set the summarizer uses `internalGuidance` while hooks still see the public `customInstructions` (issue #4359).
 

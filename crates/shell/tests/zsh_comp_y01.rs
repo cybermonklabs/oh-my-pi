@@ -512,6 +512,10 @@ fn c027_menu_select_long_list_starts_menu_selection_for_list_widgets() {
 /// `<WIDGET>` (the first dropped), the buffer line first, colour codes
 /// without a trailing clear-to-end-of-line, `TC` and blank texts skipped.
 #[test]
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "comptest's `{...}` report fields are intentional fixture syntax, not Rust formatting."
+)]
 fn comptest_report_parser() {
 	let log = concat!(
 		"junk<WIDGET><complete-word>\r\n",

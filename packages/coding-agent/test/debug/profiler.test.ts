@@ -12,3 +12,46 @@ it("starts and stops a CPU profile under Bun", async () => {
 	expect((JSON.parse(profile.data) as { nodes: unknown[] }).nodes.length).toBeGreaterThan(0);
 	expect(profile.markdown.length).toBeGreaterThan(0);
 });
+
+// If this regresses, a profile stop the inspector refuses keeps the loop sampler held for the rest of the process, so
+// loop-blocked warnings stop naming the code that blocked. It runs in its own process because a leaked hold would
+// otherwise stay held in this one.
+it("releases the loop sampler and the inspector session when the profile stop fails", () => {
+	const profilerModule = Bun.resolveSync("@oh-my-pi/pi-coding-agent/debug/profiler", import.meta.dir);
+	const samplerModule = Bun.resolveSync("@oh-my-pi/pi-tui/diag/loop-sampler", import.meta.dir);
+	const script = [
+		'import { spyOn } from "bun:test";',
+		'import * as jsc from "bun:jsc";',
+		'import { Session } from "node:inspector/promises";',
+		`import { startCpuProfile } from ${JSON.stringify(profilerModule)};`,
+		`import { createJscLoopSampler } from ${JSON.stringify(samplerModule)};`,
+		"(async () => {",
+		'	const traces = spyOn(jsc, "samplingProfilerStackTraces").mockReturnValue({ traces: [] });',
+		"	const sampler = createJscLoopSampler();",
+		"	const profile = await startCpuProfile();",
+		"	sampler.discard();",
+		"	const whileHeld = traces.mock.calls.length;",
+		'	const failure = new Error("stop refused");',
+		"	const post = Session.prototype.post;",
+		'	spyOn(Session.prototype, "post").mockImplementation(function (method, ...rest) {',
+		'		return method === "Profiler.stop" ? Promise.reject(failure) : post.call(this, method, ...rest);',
+		"	});",
+		'	const disconnect = spyOn(Session.prototype, "disconnect");',
+		"	let surfaced = false;",
+		"	await profile.stop().catch(error => {",
+		"		surfaced = error === failure;",
+		"	});",
+		"	sampler.discard();",
+		"	const afterStop = traces.mock.calls.length - whileHeld;",
+		"	console.log(JSON.stringify({ whileHeld, surfaced, afterStop, disconnects: disconnect.mock.calls.length }));",
+		"})().catch(error => {",
+		"	console.error(error);",
+		"	process.exit(1);",
+		"});",
+	].join("\n");
+	const proc = Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", "--eval", script], {
+		env: { ...process.env, PI_LOOP_SAMPLER: "1" },
+	});
+	expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+	expect(JSON.parse(proc.stdout.toString())).toEqual({ whileHeld: 0, surfaced: true, afterStop: 1, disconnects: 1 });
+});

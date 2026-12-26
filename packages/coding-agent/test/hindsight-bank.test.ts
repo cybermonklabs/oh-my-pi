@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { computeBankScope, ensureBankExists } from "@oh-my-pi/pi-coding-agent/hindsight/bank";
+import { computeBankScope, ensureBankExists, hindsightRecallScope } from "@oh-my-pi/pi-coding-agent/hindsight/bank";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { hindsightConfig as config } from "./helpers/ucodingagen25";
@@ -83,6 +83,22 @@ describe("computeBankScope", () => {
 				recallTags: [`project:${label}`],
 			});
 		}
+	});
+});
+
+describe("hindsightRecallScope", () => {
+	const recallScope = (hindsightApiUrl: string) =>
+		hindsightRecallScope(config({ hindsightApiUrl }), { bankId: "omp" });
+
+	it.each([
+		["http://u:p@localhost:8888/v1?key=tok#frag", "http://localhost:8888/v1"],
+		["http://u:p@host:99999", "http://host:99999"],
+	])("names the server of %p without its userinfo, query and fragment", (url, server) => {
+		expect(JSON.parse(recallScope(url))[1]).toBe(server);
+	});
+
+	it("is the same for two spellings of one server with different keys in the URL", () => {
+		expect(recallScope("HTTP://u:p@LocalHost:8888///?key=one")).toBe(recallScope("http://localhost:8888?key=two"));
 	});
 });
 

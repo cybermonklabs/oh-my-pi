@@ -228,7 +228,7 @@ async function remoteReaderOptions(settings: Settings) {
 }
 
 /**
- * Settings and credentials the native reader's site handlers read: the GitHub token, the
+ * Settings and credentials the native reader's site handlers read: the GitHub and Discogs tokens, the
  * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
  * the resolved Grok request target.
  */
@@ -236,6 +236,8 @@ async function siteReaderOptions(url: string, { session, signal }: RenderContext
 	const siteCredentials: { site: string; token: string }[] = [];
 	const githubToken = $env.GITHUB_TOKEN || $env.GH_TOKEN;
 	if (githubToken) siteCredentials.push({ site: "github", token: githubToken });
+	const discogsToken = $env.DISCOGS_TOKEN;
+	if (discogsToken) siteCredentials.push({ site: "discogs", token: discogsToken });
 	const siteSettings: { key: string; value: string }[] = [
 		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
 	];

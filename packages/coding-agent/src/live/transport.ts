@@ -22,7 +22,7 @@ const SIDEBAND_CONNECT_ATTEMPTS = 5;
 const SIDEBAND_CONNECT_TIMEOUT_MS = 15_000;
 const LIVE_PROVIDER = "openai-codex";
 
-/** The route this transport's call goes to (Codex realtime), as a cyber-policy hold names it. */
+/** The route this transport's call goes to (Codex realtime). */
 export const CODEX_LIVE_ROUTE = { provider: LIVE_PROVIDER, id: "live" } as const;
 const LIVE_ORIGINATOR = "Codex Desktop";
 const LIVE_CALL_ID_PATTERN = /^rtc_[\w-]+$/;
@@ -102,23 +102,6 @@ export interface LiveTransportOptions {
 	 * keeps only the sideband.
 	 */
 	sdpOffer?: string;
-	/**
-	 * Why the call may send nothing to OpenAI now (the session tree's cyber-policy hold), or `undefined`. The
-	 * transport reads it in the same synchronous step as each send it guards: the signaling POST that opens the call
-	 * (it carries the instructions), and every sideband frame but `session.close` (the session's text:
-	 * `delegation.context.append`, `session.context.append`, and any frame type added later). A held POST is not
-	 * sent and `connect()` rejects with the hold's message; a held frame is not sent and `send()` rejects with it.
-	 * `session.close`, which only ends the call and carries no text, is not held.
-	 */
-	holdReason?: () => string | undefined;
-}
-
-/**
- * Whether the hold holds `message`: every frame but `session.close`, which only ends the call. A frame type added
- * later is held unless it is that one, so a new frame that carries the session's text cannot go out unread.
- */
-function heldByHold(message: LiveClientMessage): boolean {
-	return message.type !== "session.close";
 }
 
 /** Extracts the server-assigned `rtc_*` call ID from a signaling Location header. */
@@ -345,9 +328,6 @@ export class LiveTransport {
 			sdp: offer,
 			session: buildLiveSessionPayload(this.#options.instructions, this.#options.voice),
 		});
-		// Read in the same step as the POST: the attestation, the credential and (with a native peer) the offer
-		// were awaited after the caller's own read.
-		this.#throwIfHeld();
 		const response = await fetchImpl(SIGNALING_URL, {
 			method: "POST",
 			headers,
@@ -384,7 +364,6 @@ export class LiveTransport {
 		const origin = url.origin;
 		for (let redirects = 0; ; redirects++) {
 			this.#options.signal?.throwIfAborted();
-			this.#throwIfHeld();
 			const response = await fetch(url, {
 				method: "POST",
 				headers: { ...credentials, "Content-Type": "application/sdp" },
@@ -563,15 +542,8 @@ export class LiveTransport {
 		} catch {}
 	}
 
-	/** Throws the hold's message when {@link LiveTransportOptions.holdReason} holds the call's sends now. */
-	#throwIfHeld(): void {
-		const reason = this.#options.holdReason?.();
-		if (reason !== undefined) throw new Error(reason);
-	}
-
 	/**
-	 * Serialize one Frameless Bidi control message onto the call's sideband WebSocket. Every frame but `session.close`
-	 * reads {@link LiveTransportOptions.holdReason} in the same step as the write, and a held one rejects unsent.
+	 * Serialize one Frameless Bidi control message onto the call's sideband WebSocket.
 	 */
 	send(message: LiveClientMessage): Promise<void> {
 		const operation = this.#sendTail.then(() => {
@@ -580,7 +552,6 @@ export class LiveTransport {
 			if (!sideband || sideband.readyState !== WebSocket.OPEN) {
 				throw new Error(`${this.#label} sideband is not connected`);
 			}
-			if (heldByHold(message)) this.#throwIfHeld();
 			sideband.send(JSON.stringify(message));
 		});
 		this.#sendTail = operation.catch(() => {});

@@ -405,6 +405,24 @@ describe("AgentSession payload-rejection 413 handling", () => {
 		expect(lastActiveIsError()).toBe(false);
 	});
 
+	it("keeps the blocked payload 413 on the stored branch when a configured method reclaims nothing", async () => {
+		// The recovery compaction moves the stored branch past the written 413 and frees nothing; the dead end then
+		// writes the 413 again where the branch now ends, so the session file shows why the run stopped.
+		await createSession(null, { settings: { "compaction.methodOrder": ["shake"] } });
+		const assistantMsg = failure(PAYLOAD_ERROR_MESSAGE);
+		await emitFailure(assistantMsg);
+
+		const blockedOnBranch = session.sessionManager
+			.getBranchView()
+			.filter(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.errorMessage === assistantMsg.errorMessage,
+			);
+		expect(blockedOnBranch).toHaveLength(1);
+	});
+
 	it.each<{ name: string; settings: ExtraSettings }>([
 		{ name: "no compaction is available", settings: { "compaction.enabled": false } },
 		{ name: "a configured method reclaims nothing (#11482)", settings: { "compaction.methodOrder": ["shake"] } },

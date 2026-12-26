@@ -72,7 +72,6 @@ function typedLive(base: string) {
 		modelRegistry: { authStorage: {}, getProviderBaseUrl: () => base, getApiKeyForProvider: async () => "sk-test" },
 		settings: Settings.isolated({ "live.provider": "openai" }),
 		sessionId: "s1",
-		cyberPolicyClosure: { active: false },
 		subscribe: () => () => {},
 		sendCustomMessage: async () => false,
 	} as unknown as AgentSession;

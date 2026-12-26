@@ -1,4 +1,5 @@
 import { extractHttpStatusFromError, isRecord } from "@oh-my-pi/pi-utils";
+import { responseErrorCode } from "../error/http-body";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import type { ResponseStreamEvent } from "./openai-responses-wire";
 
@@ -13,9 +14,10 @@ export class OpenAIResponsesRequestRejection extends Error {
 		readonly event: ResponseStreamEvent,
 		detail: Record<string, unknown>,
 		status: number | undefined,
+		/** The failure's code, read through the shared body reader. */
+		code: string | undefined,
 	) {
 		const type = typeof detail.type === "string" ? detail.type : undefined;
-		const code = typeof detail.code === "string" ? detail.code : undefined;
 		const param = typeof detail.param === "string" ? detail.param : undefined;
 		const message = typeof detail.message === "string" ? detail.message : "Request rejected";
 		super([type, code, param, message].filter(value => value !== undefined).join("\n"));
@@ -54,7 +56,7 @@ export function readOpenAIResponsesRequestRejection(
 	if (status !== 400 && status !== 422 && !(status === undefined && detail.type === "invalid_request_error")) {
 		return undefined;
 	}
-	return new OpenAIResponsesRequestRejection(event, detail, status);
+	return new OpenAIResponsesRequestRejection(event, detail, status, responseErrorCode(envelope));
 }
 
 /** HTTP keeps its real validation statuses; WS may explicitly identify validation without an HTTP status. */

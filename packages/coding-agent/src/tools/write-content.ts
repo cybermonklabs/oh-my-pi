@@ -1,6 +1,6 @@
 import { formatHashlineHeader, stripHashlinePrefixes } from "./hashline-format";
 import { normalizeToLF } from "../edit/normalize";
-import { getEditStore, NO_FULL_LINE } from "../edit/store";
+import { getEditStore } from "../edit/store";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import type { ToolSession } from "./index";
 import { formatPathRelativeToCwd } from "./path-utils";
@@ -79,12 +79,7 @@ export function stripWriteContent(
 
 /**
  * Snapshot freshly written `content` and return its `[displayPath#TAG]` header; `undefined` outside hashline mode.
- *
- * Records provenance that shows no line (`[NO_FULL_LINE]`): a write displays no numbered lines, so the first
- * line-anchored edit against this tag gets the seen-line rejection that reveals the anchor content. When that reveal
- * shows every anchor line in full (at most 40 lines, each within 512 columns), the identical retry applies; otherwise
- * the lines need a `read` first. Head and tail inserts (`PUT <1:`, `PUT >$:`) anchor no line and apply at once.
- * Authoring content is not knowing its line numbers.
+ * Seen-line provenance is EMPTY: the model authored every line, so a later partial read does not narrow the tag.
  */
 export function maybeWriteSnapshotHeader(
 	session: ToolSession,
@@ -95,6 +90,6 @@ export function maybeWriteSnapshotHeader(
 	if (!resolveFileDisplayMode(session).hashLines) return undefined;
 	return formatHashlineHeader(
 		displayPath,
-		getEditStore(session).recordSnapshot(absolutePath, normalizeToLF(content), [NO_FULL_LINE]),
+		getEditStore(session).recordSnapshot(absolutePath, normalizeToLF(content), []),
 	);
 }

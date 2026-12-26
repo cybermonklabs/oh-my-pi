@@ -30,6 +30,7 @@ import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
 import type { AgentSession } from "./agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
+import type { BranchPositions } from "./cold-entry-policy";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -54,7 +55,8 @@ import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { ModelFallbackOf, ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { SessionEntryIndexHooks, SessionEntryIndexKind } from "./session-entry-indexes";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -199,8 +201,11 @@ export interface AgentSessionHandle {
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
-	/** Dispose the session and release its resources. */
-	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
+	/**
+	 * Dispose the session and release its resources. When `wait` aborts, the caller has stopped
+	 * waiting and a worker-homed session can release the worker hold for its reply.
+	 */
+	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
 
 /** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */
@@ -209,8 +214,26 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getSessionName(): string | undefined;
 	/** Every entry of the session file. */
 	getEntries(): SessionEntry[];
+	/** {@link getEntries} without the copy: the session's own list, which an append extends. Absent on a mirror. */
+	getEntriesView?(): readonly SessionEntry[];
+	/**
+	 * The index of kind `kind` the session keeps current over its entries (`SessionManager.entryIndex`). Absent on a
+	 * worker-homed mirror, whose readers read its entries.
+	 */
+	entryIndex?<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T;
+	/** The loaded branch, without the copy (`SessionManager.getLoadedBranch`). Absent on a mirror. */
+	getLoadedBranch?(): readonly SessionEntry[];
+	/** Each entry's place on the loaded branch, by id (`SessionManager.getLoadedBranchFacts`). Absent on a mirror. */
+	getLoadedBranchFacts?(): { readonly positions: BranchPositions };
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
+	/**
+	 * Whether the session holds every entry: false after a resume read it from its newest compaction on, until
+	 * {@link loadHistory} has read the older ones. Absent on a session that always holds them (a worker-homed mirror).
+	 */
+	isHistoryLoaded?(): boolean;
+	/** Read the entries before the newest compaction's cut of a session a resume read from it on (`SessionManager.loadHistory`). */
+	loadHistory?(): Promise<void>;
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */
@@ -345,6 +368,10 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly hasInterruptibleInput: boolean;
 	/** Tool execution updates of tools still running, for mid-tool attach. */
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
+	/** The updates of {@link activeToolExecutionUpdates} whose call is still executing or whose background job still runs. */
+	unsettledToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
+	/** The update of {@link activeToolExecutionUpdates} kept for `toolCallId`, if any. */
+	toolExecutionUpdate(toolCallId: string): ToolExecutionUpdateEvent | undefined;
 	/** Await persistence of messages already emitted. */
 	settleInFlightMessagePersistence(): Promise<void>;
 	/** Session context for transcript rendering. */
@@ -361,11 +388,14 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
 	/** Advance to the next thinking level. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	/** Switch model without persisting it as the default. */
+	/**
+	 * Switch model without persisting it as the default. `options.fallbackOf` records the selector the model stands in
+	 * for, whose chain served it (`ModelChangeEntry.fallbackOf`).
+	 */
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;

@@ -220,7 +220,7 @@ describe("memory extraction and consolidation under /pause", () => {
 				getSessionId: () => "current-thread",
 				getCwd: () => agentDir,
 				getStorage: () => new FileSessionStorage(),
-				getBranch: () => [],
+				readReducer: () => undefined,
 				appendCustomEntry: () => "",
 			},
 			settings,

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
 import { getNativesDir } from "./natives-dir.js";
@@ -15,8 +16,9 @@ import { addonSourcesStampPath, addonSourcesState, uniqueTempPath } from "./work
  * `pi_natives.<platform>-<arch>*.node` is required, validated, and returned":
  * platform detection, candidate-path resolution, on-disk staging from
  * `node_modules` (Windows update safety), embedded-addon extraction (Bun
- * standalone binaries), release-stamp validation, and the aggregated error
- * surface for diagnostic-friendly failures.
+ * standalone binaries) with the linux-x64 binary's choice between its
+ * x86-64-v3 and x86-64-v2 addons, release-stamp validation, and the aggregated
+ * error surface for diagnostic-friendly failures.
  *
  * `native/index.js` is reduced to one `loadNative()` call plus the generated
  * surface-area exports between `MARKER_START`/`MARKER_END` (rewritten by
@@ -211,6 +213,76 @@ export function resolveLoaderCandidates({
 	return [...new Set(dirs.map(dir => path.join(dir, addonFilename)))];
 }
 
+/**
+ * Whether `/proc/cpuinfo` text lists the `avx2` flag, which the x86-64-v3 addon needs.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function cpuinfoHasAvx2(text) {
+	return /\bavx2\b/i.test(text);
+}
+
+/**
+ * Hidden env key for the resolved x64 variant. The first context that detects it writes it
+ * here, so the child processes started afterwards inherit the verdict: they select the
+ * variant the main thread chose without reading `/proc/cpuinfo` again, which runs to hundreds
+ * of KiB on a host with many CPUs.
+ */
+const VARIANT_CACHE_ENV_KEY = "__PI_NATIVE_VARIANT_CACHE";
+
+/**
+ * The x64 CPU variant to load. Resolution order:
+ *
+ *   1. `inherited`, the variant of the thread that started this worker thread. It wins so that
+ *      a worker started with an environment of its own that omits `PI_NATIVE_VARIANT` and the
+ *      cached verdict does not select the other variant and map the other addon.
+ *   2. `override` (the user-facing `PI_NATIVE_VARIANT`) when it is `modern` or `baseline`.
+ *      It wins over the cache and the CPU and is never cached, so a child evaluates its own.
+ *   3. A `modern` or `baseline` verdict cached in `env` under `__PI_NATIVE_VARIANT_CACHE`.
+ *   4. `detectAvx2()`: `modern` when it reports AVX2, else `baseline`.
+ *
+ * Other values of any of them are ignored. Non-x64 architectures have no variant. A fresh
+ * detection comes back with the cache entry (`cacheEnvKey`/`cacheEnvValue`) for the caller
+ * to write to `process.env`; this helper writes nothing.
+ *
+ * @param {{
+ *   arch: string;
+ *   inherited?: unknown;
+ *   override: string | null | undefined;
+ *   env: Record<string, string | undefined>;
+ *   detectAvx2: () => boolean;
+ * }} input
+ * @returns {{
+ *   variant: "modern" | "baseline" | null;
+ *   source: "non-x64" | "thread" | "override" | "cache" | "detect";
+ *   cacheEnvKey?: string;
+ *   cacheEnvValue?: string;
+ * }}
+ */
+export function selectCpuVariant({ arch, inherited, override, env, detectAvx2 }) {
+	if (arch !== "x64") return { variant: null, source: "non-x64" };
+	if (inherited === "modern" || inherited === "baseline") return { variant: inherited, source: "thread" };
+	if (override === "modern" || override === "baseline") return { variant: override, source: "override" };
+	const cached = env[VARIANT_CACHE_ENV_KEY];
+	if (cached === "modern" || cached === "baseline") return { variant: cached, source: "cache" };
+	const variant = detectAvx2() ? "modern" : "baseline";
+	return { variant, source: "detect", cacheEnvKey: VARIANT_CACHE_ENV_KEY, cacheEnvValue: variant };
+}
+
+/**
+ * The embedded addons a compiled binary tries, in order. A binary that embeds a modern
+ * (x86-64-v3) addon tries it first when `variant` is `modern`, with its x86-64-v2 `file` as
+ * the fallback; otherwise it tries `file` alone.
+ * @param {{ embeddedAddon: { file: object; modern?: object }; variant: "modern" | "baseline" | null }} input
+ * @returns {{ primary: object; fallback: object | null }}
+ */
+export function selectEmbeddedAddonFiles({ embeddedAddon, variant }) {
+	if (variant === "modern" && embeddedAddon.modern) {
+		return { primary: embeddedAddon.modern, fallback: embeddedAddon.file };
+	}
+	return { primary: embeddedAddon.file, fallback: null };
+}
+
 // =========================================================================
 
 /**
@@ -392,8 +464,40 @@ export function cleanupStaleNativeVersions({ nativesDir, currentDir, inUse = nat
 
 // Side-effectful loader. Everything below runs only when `loadNative()` is
 // called from `native/index.js` — tests that only import the pure helpers
-// above pay nothing for fs probes.
+// above pay nothing for CPU detection or fs probes.
 // =========================================================================
+
+/** Whether this Linux x64 CPU has AVX2, by `/proc/cpuinfo`; only the linux-x64 binary embeds a modern addon. */
+function detectAvx2Support() {
+	if (process.platform !== "linux" || process.arch !== "x64") return false;
+	try {
+		return cpuinfoHasAvx2(fs.readFileSync("/proc/cpuinfo", "utf8"));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Key of this thread's variant in its worker-thread environment data (`setEnvironmentData`).
+ * A worker gets a copy of that data when it is constructed, even with an environment of its
+ * own, so a worker started after this thread chose selects the same variant. It hands over
+ * the choice, not the addon that loaded: each thread falls back on its own, and a worker
+ * constructed earlier gets no update. Children get only the env cache, from a fresh detection.
+ */
+const VARIANT_THREAD_DATA_KEY = "@oh-my-pi/pi-natives/cpu-variant";
+
+function resolveCpuVariant() {
+	const result = selectCpuVariant({
+		arch: process.arch,
+		inherited: getEnvironmentData(VARIANT_THREAD_DATA_KEY),
+		override: process.env.PI_NATIVE_VARIANT,
+		env: process.env,
+		detectAvx2: detectAvx2Support,
+	});
+	if (result.cacheEnvKey) process.env[result.cacheEnvKey] = result.cacheEnvValue;
+	setEnvironmentData(VARIANT_THREAD_DATA_KEY, result.variant);
+	return result.variant;
+}
 
 function isSafeEmbeddedAddonFilename(filename) {
 	return filename.length > 0 && path.basename(filename) === filename && !filename.includes("/") && !filename.includes("\\");
@@ -523,11 +627,12 @@ export function extractEmbeddedAddon({ file, targetDir }) {
 }
 
 /**
- * Best-effort removal of other builds' `embedded-<sha256>` directories idle
- * for a day. Fresh and in-use copies remain available.
+ * Best-effort removal of `embedded-<sha256>` directories idle for a day, except
+ * this build's own: one per addon it embeds (`keepHashes`), whichever addon the
+ * start loaded. Fresh and in-use copies remain available.
  */
-export function pruneStaleEmbeddedAddons({ targetDir, keepHash, inUse = nativeCacheInUse }) {
-	const keep = `${EMBEDDED_ADDON_DIR_PREFIX}${keepHash}`;
+export function pruneStaleEmbeddedAddons({ targetDir, keepHashes, inUse = nativeCacheInUse }) {
+	const keep = new Set(keepHashes.map(hash => `${EMBEDDED_ADDON_DIR_PREFIX}${hash}`));
 	const removed = [];
 	let entries;
 	try {
@@ -536,7 +641,7 @@ export function pruneStaleEmbeddedAddons({ targetDir, keepHash, inUse = nativeCa
 		return removed;
 	}
 	for (const entry of entries) {
-		if (!entry.isDirectory() || entry.name === keep) continue;
+		if (!entry.isDirectory() || keep.has(entry.name)) continue;
 		const dir = path.join(targetDir, entry.name);
 		try {
 			if (CLAIMED_CACHE_DIR_NAME.test(entry.name)) {
@@ -554,8 +659,11 @@ export function pruneStaleEmbeddedAddons({ targetDir, keepHash, inUse = nativeCa
 	return removed;
 }
 
-/** This build's embedded addon when it targets this platform and version, else null. */
-function matchingEmbeddedAddonFile(ctx) {
+/**
+ * This build's embedded addons when it targets this platform and version, in the order
+ * {@link selectEmbeddedAddonFiles} gives for the context's CPU variant; else null.
+ */
+function matchingEmbeddedAddonFiles(ctx) {
 	if (
 		!ctx.isCompiledBinary ||
 		!embeddedAddon ||
@@ -564,7 +672,7 @@ function matchingEmbeddedAddonFile(ctx) {
 	) {
 		return null;
 	}
-	return embeddedAddon.file;
+	return selectEmbeddedAddonFiles({ embeddedAddon, variant: ctx.selectedVariant });
 }
 
 function maybeExtractEmbeddedAddon(ctx, file, errors) {
@@ -584,11 +692,11 @@ function maybeExtractEmbeddedAddon(ctx, file, errors) {
 /**
  * Never probe a shared version-only cache when this binary embeds its own
  * addon: a same-version build may have populated that legacy path.
- * @param {{ candidates: string[]; versionedDir: string; hasEmbedded: boolean; embedded: string | null; staged: string | null }} input
+ * @param {{ candidates: string[]; versionedDir: string; hasEmbedded: boolean; embedded: string[]; staged: string | null }} input
  */
 export function resolveRuntimeCandidates({ candidates, versionedDir, hasEmbedded, embedded, staged }) {
 	const shared = hasEmbedded ? candidates.filter(candidate => path.dirname(candidate) !== versionedDir) : candidates;
-	return [...new Set([...(embedded ? [embedded] : []), ...(staged ? [staged] : []), ...shared])];
+	return [...new Set([...embedded, ...(staged ? [staged] : []), ...shared])];
 }
 
 /**
@@ -910,21 +1018,27 @@ function configureGrammarDir(bindings, nativesDir) {
 
 
 /**
- * Path a compiled binary loads its addon from: this build's
- * `<version>/embedded-<sha256>/<filename>` when it embeds an addon (the shared
- * `versionedDir/<filename>` path is never probed then), else the shared one.
+ * Paths a compiled binary loads its addon from, in order: this build's
+ * `<version>/embedded-<sha256>/<filename>` for each embedded addon it tries
+ * (the shared `versionedDir/<filename>` path is never probed then), else the
+ * shared one. The last path always holds `addonFilename`.
  */
-function compiledAddonPath(ctx) {
-	const file = matchingEmbeddedAddonFile(ctx);
-	return file ? embeddedAddonPath(ctx.versionedDir, file) : path.join(ctx.versionedDir, ctx.addonFilename);
+function compiledAddonPaths(ctx) {
+	const embedded = matchingEmbeddedAddonFiles(ctx);
+	if (!embedded) return [path.join(ctx.versionedDir, ctx.addonFilename)];
+	return [embedded.primary, embedded.fallback]
+		.filter(Boolean)
+		.map(file => embeddedAddonPath(ctx.versionedDir, file));
 }
 
 function buildHelpMessage(ctx) {
 	if (ctx.isCompiledBinary) {
-		const targetPath = compiledAddonPath(ctx);
+		const targetPaths = compiledAddonPaths(ctx);
+		// A release publishes only `addonFilename`, the x86-64-v2 addon, so the download goes to its path.
+		const targetPath = targetPaths.at(-1);
 		const downloadUrl = `https://github.com/can1357/oh-my-pi/releases/latest/download/${ctx.addonFilename}`;
 		return (
-			`The compiled binary should extract:\n  ${targetPath}\n\n` +
+			`The compiled binary should extract:\n${targetPaths.map(target => `  ${target}`).join("\n")}\n\n` +
 			`If missing, delete ${ctx.versionedDir} and re-run, or download manually:\n` +
 			`  curl -fsSL "${downloadUrl}" -o "${targetPath}"`
 		);
@@ -964,6 +1078,9 @@ export function initLoaderContext(overrides = {}) {
 			env: process.env,
 			importMetaUrl: import.meta.url,
 		});
+	// Only a compiled binary that embeds a modern addon has two addons to choose
+	// between; every other load keeps its one `addonFilename` and reads no CPU flags.
+	const selectedVariant = isCompiledBinary && embeddedAddon?.modern ? resolveCpuVariant() : null;
 	const normalizedNativeDir = platform === "win32" ? nativeDir.toLowerCase() : nativeDir;
 	// A published core manifest declares its platform leaf in `optionalDependencies`; a
 	// checkout does not. A release copied into bun's install cache has no `node_modules`
@@ -1024,6 +1141,7 @@ export function initLoaderContext(overrides = {}) {
 		stageFromNodeModules,
 		addonFilename,
 		stagedAddons,
+		selectedVariant,
 		candidates,
 		isWorkspaceLoad,
 		nativesDir,
@@ -1083,14 +1201,22 @@ export function loadNative() {
 	const ctx = initLoaderContext();
 
 	const errors = [];
-	const embeddedFile = matchingEmbeddedAddonFile(ctx);
-	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, embeddedFile, errors);
+	const embedded = matchingEmbeddedAddonFiles(ctx);
+	const probeFiles = embedded ? [embedded.primary, embedded.fallback].filter(Boolean) : [];
+	// Every addon the build embeds keeps its extraction, whichever this start chose: a start under
+	// `baseline` must not reclaim the modern addon a later start on this machine loads.
+	const keepHashes = embedded
+		? [embeddedAddon.file, embeddedAddon.modern].filter(Boolean).map(file => file.sha256)
+		: [];
+	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, embedded?.primary ?? null, errors);
+	// Extracted only after the modern addon failed, so a start that loads the modern addon writes one file, not two.
+	const fallbackCandidate = embedded?.fallback ? embeddedAddonPath(ctx.versionedDir, embedded.fallback) : null;
 	const stagedCandidate = embeddedCandidate ? null : maybeStageNodeModulesAddon(ctx, errors);
 	const runtimeCandidates = resolveRuntimeCandidates({
 		candidates: ctx.candidates,
 		versionedDir: ctx.versionedDir,
-		hasEmbedded: !!embeddedFile,
-		embedded: embeddedCandidate,
+		hasEmbedded: embedded !== null,
+		embedded: [embeddedCandidate, fallbackCandidate].filter(Boolean),
 		staged: stagedCandidate,
 	});
 	const load = candidate => {
@@ -1103,24 +1229,25 @@ export function loadNative() {
 		reportStaleWorkspaceAddon(ctx, loadedAddon);
 		if (Bun.isMainThread) {
 			cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentDir: ctx.versionedDir });
-			if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.sha256 });
+			if (keepHashes.length > 0) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHashes });
 		}
 		startupMarker("native:loadNative:done");
 		return bindings;
 	};
 
 	for (const candidate of runtimeCandidates) {
+		if (candidate === fallbackCandidate && !maybeExtractEmbeddedAddon(ctx, embedded.fallback, errors)) continue;
 		try {
 			return load(candidate);
 		} catch (err) {
 			let failure = err;
+			const file = probeFiles.find(own => candidate === embeddedAddonPath(ctx.versionedDir, own)) ?? null;
 			// Retry this build's own cached candidate once after an open failure, even
 			// if cleanup put it back before the catch. Other errors must still surface.
 			if (
-				((embeddedFile && candidate === embeddedAddonPath(ctx.versionedDir, embeddedFile)) ||
-					(ctx.stageFromNodeModules && candidate === path.join(ctx.versionedDir, ctx.addonFilename))) &&
+				(file || (ctx.stageFromNodeModules && candidate === path.join(ctx.versionedDir, ctx.addonFilename))) &&
 				(failure?.code === "ERR_DLOPEN_FAILED" || failure?.code === "MODULE_NOT_FOUND") &&
-				restoreCachedAddon(ctx, embeddedFile, errors, candidate)
+				restoreCachedAddon(ctx, file, errors, candidate)
 			) {
 				try {
 					return load(candidate);
@@ -1141,7 +1268,8 @@ export function loadNative() {
 		);
 	}
 	const details = errors.map(error => `- ${error}`).join("\n");
+	const target = ctx.selectedVariant ? `${ctx.platformTag} (${ctx.selectedVariant})` : ctx.platformTag;
 	throw new Error(
-		`Failed to load pi_natives native addon for ${ctx.platformTag}.\n\nTried:\n${details}\n\n${buildHelpMessage(ctx)}`,
+		`Failed to load pi_natives native addon for ${target}.\n\nTried:\n${details}\n\n${buildHelpMessage(ctx)}`,
 	);
 }

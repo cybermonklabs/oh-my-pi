@@ -67,12 +67,13 @@ function paintExecRun(node: UiNode, cx: PaintContext): Block {
 		rows.push("", ...shown.map(row => pad + row));
 	}
 	const pictures = cx.images && term.images.length > 0 ? node.children().filter(child => child.kind === "image") : [];
+	let pictureIndex = 0;
 	term.images.forEach((image, index) => {
 		const label = theme.fg("muted", image);
-		const picture = pictures[index];
+		const picture = !term.imageBlobs || term.imageBlobs[index] ? pictures[pictureIndex++] : undefined;
 		const drawn = picture && imageRows(picture, cx, label);
 		if (drawn && drawn.state !== "fallback") rows.push(...drawn.rows);
-		else rows.push(...padded(imageLink(cx, label, term.imageBlobs?.[index])));
+		else rows.push(...padded(imageLink(cx, label, term.imageBlobs?.[index], term.imageFiles?.[index])));
 	});
 	if (!running) {
 		const parts: string[] = [];

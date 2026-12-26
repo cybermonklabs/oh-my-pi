@@ -1126,7 +1126,7 @@ fi
 # The skip scan (see "Skips" above). skip_line matches a skip line in a
 # passing test's output; raw_skip_line matches one outside the record. The
 # doctest reader (below) looks for the same words in a doctest's code.
-skip_words='skipped|skipping|SKIP|not run|UNCOMPARED|UNKNOWN:'
+skip_words='skipped|skipping|SKIP|not run|UNCOMPARED|UNKNOWN:|ABSENT:'
 skip_line="^([A-Za-z0-9_:]+: )?($skip_words)[ :]"
 raw_skip_line="(^|: )($skip_words)[ :]"
 failed="$tmp/failed.tsv"
@@ -1194,7 +1194,7 @@ scan_output() {
 		| "\($target)\t\(.name)\t\($log)"' "$1" >>"$outputs"
 	raw_lines "$tmp/raw-here.txt" "$@"
 	while IFS= read -r line; do
-		if [[ "$line" =~ ^([A-Za-z0-9_:]+):\ (skipped|skipping|SKIP|not\ run|UNCOMPARED|UNKNOWN:)[\ :] ]]; then
+		if [[ "$line" =~ ^([A-Za-z0-9_:]+):\ (skipped|skipping|SKIP|not\ run|UNCOMPARED|UNKNOWN:|ABSENT:)[\ :] ]]; then
 			printf '%s\t%s\n' "$label" "${BASH_REMATCH[1]}" >>"$skips"
 		else
 			error "Rust tests" "$label printed a skip line outside libtest's record that names no test: $line"

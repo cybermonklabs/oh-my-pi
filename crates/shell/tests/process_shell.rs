@@ -11,7 +11,10 @@ mod zsh_oracle;
 use std::{
 	ffi::{CStr, OsStr, OsString},
 	fs, io,
-	os::unix::process::CommandExt,
+	os::unix::{
+		fs::PermissionsExt as _,
+		process::{CommandExt, ExitStatusExt as _},
+	},
 	process::Command,
 };
 
@@ -175,6 +178,9 @@ fn without_home(
 const ZSH_USER: &str = "print -r -- \"[$USERNAME] [$HOME] [$(print ~)] [${(%):-%n}] [$LOGNAME]\"";
 const BASH_USER: &str =
 	"PS1='\\u'; echo \"[${PS1@P}] [${HOME-unset}] [$(echo ~)] [${LOGNAME-unset}]\"";
+/// [`BASH_USER`] without `~`.
+const BASH_USER_BUT_TILDE: &str =
+	"PS1='\\u'; echo \"[${PS1@P}] [${HOME-unset}] [${LOGNAME-unset}]\"";
 
 /// zsh names the user (`USERNAME`, `%n`) and sets the default `HOME` from
 /// the password database, and `LOGNAME` from the session's login name
@@ -182,7 +188,7 @@ const BASH_USER: &str =
 /// (zsh 5.9 `Src/params.c:841-846`); bash names the user (`\u`) and expands
 /// `~` from it without setting `HOME` or `LOGNAME`; neither reads `USER`.
 /// Where the uid running the tests has no entry, the case is reported
-/// `UNCOMPARED:` (the next test checks that case under a user namespace).
+/// `UNCOMPARED:` (the next test checks that case as uid 54321, [`AsUid`]).
 /// Linux CI gives the shells no login name ([`login_name`]): the case of
 /// one is checked on macOS, where the session's can differ from the uid's.
 #[test]
@@ -209,36 +215,403 @@ fn the_user_name_and_home_come_from_the_password_database() {
 	}
 }
 
-/// A uid without a password database entry, under a user namespace that
-/// maps one (`unshare --map-user`): zsh has an empty `USERNAME`, `%n` and
-/// `LOGNAME` (no login name there either: `getlogin` finds no entry for
-/// the uid) and `HOME=/`, bash says `I have no name!` for `\u` and `/` for
-/// `~` and sets no `LOGNAME`, and neither takes `USER`. Where no such
-/// namespace can be made (no `unshare`, or user namespaces refused), the
-/// test says so.
+/// A uid without a password database entry: zsh has an empty `USERNAME`
+/// and `%n` and `HOME=/`, and `LOGNAME` from the session's login name when
+/// there is one ([`login_name`]), else empty; bash says `I have no name!`
+/// for `\u` and `/` for `~` (`shell.c`'s `get_current_user_info`, whose
+/// home `variables.c`'s `sh_get_home_dir` gives the tilde library) and sets
+/// no `LOGNAME`; neither takes `USER`. The uid runs as [`AsUid`] says; where
+/// it cannot, the test says so.
 #[test]
 fn a_uid_without_a_password_entry_has_each_shells_defaults() {
-	let wrap = ["unshare", "--user", "--map-user=54321", "--map-group=54321"];
-	let probe = Command::new(wrap[0]).args(&wrap[1..]).arg("true").output();
-	if !probe.as_ref().is_ok_and(|out| out.status.success()) {
-		zsh_oracle::uncompared(&format!(
-			"no user namespace to map a uid without an entry: {probe:?}"
-		));
-		return;
-	}
+	let as_uid = match AsUid::new() {
+		Ok(as_uid) => as_uid,
+		Err(why) => {
+			zsh_oracle::uncompared(&format!("no way to run a uid without an entry: {why}"));
+			return;
+		},
+	};
+	// Under Linux's user namespace `getlogin` finds no entry for the uid;
+	// macOS keeps the session's login name across `sudo` and `chroot -u`.
+	let login = match as_uid {
+		AsUid::Namespace => String::new(),
+		AsUid::Root(_) => login_name().unwrap_or_default(),
+	};
 	for (shell, script, want) in [
-		("zsh", ZSH_USER, "[] [/] [/] [] []\n"),
-		("bash", BASH_USER, "[I have no name!] [unset] [/] [unset]\n"),
+		("zsh", ZSH_USER, format!("[] [/] [/] [] [{login}]\n")),
+		("bash", BASH_USER, "[I have no name!] [unset] [/] [unset]\n".to_owned()),
 	] {
-		let ours = without_home(&wrap, pty_support::obash(), shell, script);
+		let ours = as_uid.run(None, shell, script);
 		assert_eq!(
 			(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
-			(want.to_owned(), Some(0)),
+			(want, Some(0)),
 			"{shell}: {}",
 			String::from_utf8_lossy(&ours.stderr)
 		);
 		if let Some(real) = real(shell) {
-			assert_eq!(ours, without_home(&wrap, real, shell, script));
+			// A bash built `--with-installed-readline` (Homebrew's, the macOS
+			// legs') takes its tilde library from that readline, whose own
+			// `sh_get_home_dir` (`lib/readline/shell.c`) has no home for a uid
+			// without an entry and expands `~` to nothing. bash's own gives
+			// `/` (above), as a bash with its bundled readline prints, so `~`
+			// is left out of the comparison with a bash linked to a
+			// readline library of its own (`otool -L`), and only there.
+			let script = if shell == "bash" && links_a_readline_library(&real) {
+				BASH_USER_BUT_TILDE
+			} else {
+				script
+			};
+			assert_eq!(as_uid.run(None, shell, script), as_uid.run(Some(&real), shell, script));
+		}
+	}
+}
+
+/// Whether the program at `path` is linked to a readline library of its own
+/// (macOS: `otool -L` lists `libreadline`). False where `otool` cannot say.
+fn links_a_readline_library(path: &std::path::Path) -> bool {
+	cfg!(target_os = "macos")
+		&& Command::new("otool")
+			.arg("-L")
+			.arg(path)
+			.output()
+			.is_ok_and(|out| {
+				out.status.success() && String::from_utf8_lossy(&out.stdout).contains("libreadline")
+			})
+}
+
+/// `~user` is that user's home from the password database, in bash
+/// (`tilde_expand_word`, `getpwnam`) as in zsh, and an unknown user's stays
+/// as written: obash's bash left every other user's `~root` as written (seen
+/// on macOS, where the stand-in database's check ran it). The same inside a
+/// parameter expansion's word, for a builtin, a function and an assignment
+/// (`${v:-~root}` once stopped those commands: the lookup can wait, and the
+/// words were taken for words that cannot), where `~$me` stays as written
+/// (tilde expansion comes before parameter expansion).
+#[test]
+fn a_tilde_with_another_users_name_is_that_users_home() {
+	// SAFETY: getpwnam returns null or an entry in static storage, read
+	// before any other call can replace it.
+	let root_home = unsafe {
+		let pw = libc::getpwnam(c"root".as_ptr());
+		if pw.is_null() {
+			zsh_oracle::uncompared("no password database entry for root");
+			return;
+		}
+		CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()
+	};
+	let script = format!(
+		"echo ~root ~root/x ~no-such-user-pi/x\nunset v; me=root\necho ${{v:-~root}} ${{v-~root/x}} \
+		 ${{v:-~$me}} ${{v:-~no-such-user-pi}}\nx=${{v:-~root}}; echo \"$x\"\nf() {{ echo \"$@\"; \
+		 }}; f ${{v:-~root}}\nw={root_home}/x; echo ${{w#~root}}\necho ~root:x ~no-such-user-pi:x \
+		 a:~root\na=([0]=~root); echo \"${{a[0]}}\"\n"
+	);
+	let ours = Run::script(pty_support::obash(), "bash", &script).go();
+	assert_eq!(
+		(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
+		(
+			format!(
+				"{root_home} {root_home}/x ~no-such-user-pi/x\n{root_home} {root_home}/x ~root \
+				 ~no-such-user-pi\n{root_home}\n{root_home}\n/x\n{root_home}:x ~no-such-user-pi:x \
+				 a:~root\n{root_home}\n"
+			),
+			Some(0)
+		),
+		"{}",
+		String::from_utf8_lossy(&ours.stderr)
+	);
+	if let Some(bash) = real_bash() {
+		assert_eq!(ours, Run::script(&bash, "bash", &script).go());
+	}
+	// Where bash 5.2 and 5.3 agree (checked with 5.2.21 and 5.3.20): a
+	// quote before the prefix's `/` keeps an ordinary word's `~root:` (bash
+	// `bash_tilde_find_word`, general.c:1201); in double quotes a `${v:=~root}`
+	// or `${v=~root}` operand is not tilde-expanded, as it is not assigned;
+	// in an assignment's value the `-`/`:-` operand is an assignment context
+	// (`~` after `:` too), the `:=` operand and a quoted operand are not.
+	let more = "printf '<%s>\\n' ~root:\"x\" ~root:x\"y\" ~root:\\x ~root:'x' ~root\\:x\nunset v; \
+	            printf '<%s>\\n' ${v:-~root:\"x\"} ${v:-~root:x}\nunset v; printf '<%s>\\n' \
+	            \"${v:=~root}\" \"$v\"; unset v; printf '<%s>\\n' \"${v=~root}\" \"$v\"; unset v; \
+	            printf '<%s>\\n' \"${v:=~}\" \"$v\"\nunset v; printf '<%s>\\n' ${v:=~root} \
+	            \"$v\"\nunset v; x=${v:-a:~root}; y=${v:-~root:~root}; z=${v-a:~root}; \
+	            w=\"${v:-a:~root}\"; printf '<%s>\\n' \"$x\" \"$y\" \"$z\" \"$w\"\nunset v; \
+	            u=${v:=a:~root}; printf '<%s>\\n' \"$u\" \"$v\"\nunset v; declare d=${v:-a:~root}; \
+	            export e=${v:-a:~root}; printf '<%s>\\n' \"$d\" \"$e\"\n";
+	let ours = Run::script(pty_support::obash(), "bash", more).go();
+	// One line each, `@` root's home.
+	let want: String = [
+		"<~root:x>",
+		"<~root:xy>",
+		"<~root:x>",
+		"<~root:x>",
+		"<~root:x>",
+		"<~root:x>",
+		"<@:x>",
+		"<~root>",
+		"<~root>",
+		"<~root>",
+		"<~root>",
+		"<~>",
+		"<~>",
+		"<@>",
+		"<@>",
+		"<a:@>",
+		"<@:@>",
+		"<a:@>",
+		"<a:~root>",
+		"<a:~root>",
+		"<a:~root>",
+		"<a:@>",
+		"<a:@>",
+	]
+	.iter()
+	.map(|line| line.replace('@', &root_home) + "\n")
+	.collect();
+	assert_eq!(
+		(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
+		(want, Some(0)),
+		"{}",
+		String::from_utf8_lossy(&ours.stderr)
+	);
+	if let Some(bash) = real_bash() {
+		assert_eq!(ours, Run::script(&bash, "bash", more).go());
+	}
+	// bash starts a tilde-prefix after a `:` in a `${…}` word only in an
+	// assignment's value (subst.c:11452: `W_ASSIGNMENT` or `W_ASSIGNRHS`),
+	// and in posix mode only where the word has `W_TILDEEXP`, which such a
+	// word lacks: not in an ordinary argument that looks like an assignment,
+	// not in an indexed array's element. The word keeps its leading prefix
+	// in posix mode (subst.c:11486-11493 take it with the assignment's
+	// rules). A `${v:=w}` word is an assignment's value with no prefix after
+	// a `:` (`W_ASSIGNRHS|W_NOASSNTILDE`, subst.c:4494), and is no element
+	// of the array its own element holds; in double quotes, a `${w:-~u}`
+	// inside it is quoted too. A here-string is an assignment's value (also
+	// in posix mode). In posix mode an indexed array's keyed value expands
+	// no prefix at all, where an unkeyed one keeps its leading one. bash
+	// 5.2.21 and 5.3.20 agree on each.
+	let values = [
+		(
+			"unset v; echo x=${v:-a:~root}; printf '<%s>\\n' x=${v:-a:~root}; f() { echo \"$@\"; }; \
+			 f x=${v:-a:~root}\na=([0]=${v:-a:~root}); declare -a b=([0]=${v:-a:~root}); echo \
+			 \"${a[0]} ${b[0]}\"\nunset v; printf '<%s>\\n' ${v:=~root:\"x\"} \"$v\"; unset v; \
+			 x=${v:=~root:\"x\"}; printf '<%s>\\n' \"$x\" \"$v\"\nunset v w; printf '<%s>\\n' \
+			 \"${v:=${w:-~root}}\" \"$v\"\ncat <<< ~root:\"x\"; cat <<< a:~root; unset v; cat <<< \
+			 ${v:-a:~root}\n",
+			[
+				"x=a:~root",
+				"<x=a:~root>",
+				"x=a:~root",
+				"a:~root a:~root",
+				"<@:x>",
+				"<@:x>",
+				"<@:x>",
+				"<@:x>",
+				"<~root>",
+				"<~root>",
+				"@:x",
+				"a:@",
+				"a:@",
+			]
+			.as_slice(),
+		),
+		(
+			"set -o posix; unset v; x=${v:-a:~root}; export y=${v:-a:~root}; declare \
+			 z=${v:-a:~root}; echo \"$x $y $z\"; x=a:~root; export w=a:~root; echo \"$x $w\"; cat \
+			 <<< a:~root; cat <<< ${v:-a:~root}\nunset v; x=${v:-~root:\"x\"}; local_in() { local \
+			 l=${v:-~root:\"x\"}; echo \"$l\"; }; readonly ro=${v:-~root:\"x\"}; echo \"$x $ro\"; \
+			 local_in\na=([0]=a:~root [1]=~root); declare -a b=([0]=a:~root); c=(a:~root ~root); \
+			 echo \"${a[0]} ${a[1]} ${b[0]} ${c[0]} ${c[1]}\"\n",
+			[
+				"a:~root a:~root a:~root",
+				"a:@ a:@",
+				"a:@",
+				"a:~root",
+				"@:x @:x",
+				"@:x",
+				"a:~root ~root a:~root a:~root @",
+			]
+			.as_slice(),
+		),
+		(
+			"unset v w; a=([0]=${v:=${w:-a:~root}}); printf '%s | %s\\n' \"${a[0]}\" \"$v\"\nunset v \
+			 w; declare -a b=([0]=${v:=${w:-a:~root}}); printf '%s | %s\\n' \"${b[0]}\" \"$v\"\n",
+			["a:@ | a:@", "a:@ | a:@"].as_slice(),
+		),
+	];
+	for (script, lines) in values {
+		let ours = Run::script(pty_support::obash(), "bash", script).go();
+		let want: String = lines
+			.iter()
+			.map(|line| line.replace('@', &root_home) + "\n")
+			.collect();
+		assert_eq!(
+			(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
+			(want, Some(0)),
+			"{script}: {}",
+			String::from_utf8_lossy(&ours.stderr)
+		);
+		if let Some(bash) = real_bash() {
+			assert_eq!(ours, Run::script(&bash, "bash", script).go(), "{script}");
+		}
+	}
+	// A keyed value of an associative array is expanded as an assignment's
+	// value, `~` after `:` too, a `${…}` in it as one too (in posix mode its
+	// leading prefix only), and so is an associative array's key, through a
+	// reference to it as well: bash 5.3 (arrayfunc.c:865 and :1062 call
+	// expand_assignment_string_to_string, whose expand_string_assignment sets
+	// W_TILDEEXP, subst.c:4375) prints `/root a:/root /root`, `a:/root`,
+	// `/root:x` and the keys `/root` and `/root/x`, 5.3.20 on Linux. An
+	// indexed array's subscript is no tilde-prefix but arithmetic: `[~root]`
+	// is `~root`, -1, a bad subscript of an empty array, and `[~]` a syntax
+	// error (5.3.20: `[~root]=1: bad array subscript`, `a[~root]: bad array
+	// subscript`, `~: arithmetic syntax error: operand expected (error token
+	// is "~")`, each ending the command list with 1). bash 5.2 (the Linux
+	// runners') keeps `~root` in the associative forms and words its errors
+	// otherwise, so these are obash's own expectations, not compared with
+	// the host's bash.
+	let assoc = "declare -A m=([k]=~root) q=([k]=a:~root) s=([~root]=1); declare -A n t u; \
+	             n=([k]=~root); t=([~root]=1); u[~root]=1; unset v; declare -A \
+	             c=([k]=${v:-a:~root}); echo \"${m[k]} ${q[k]} ${n[k]} ${!s[@]} ${!t[@]} ${!u[@]} \
+	             ${c[k]}\"; declare -A g; declare -n h=g; h[~root]=1; declare -n i=h; \
+	             i[~root/x]=2; for k in \"${!g[@]}\"; do echo \"<$k>\"; done | LC_ALL=C sort; set \
+	             -o posix; unset v; declare -A d=([k]=${v:-~root:\"x\"}); echo \"${d[k]}\"";
+	let ours = Run::script(pty_support::obash(), "bash", assoc).go();
+	let r = &root_home;
+	assert_eq!(
+		(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
+		(format!("{r} a:{r} {r} {r} {r} {r} a:{r}\n<{r}/x>\n<{r}>\n{r}:x\n"), Some(0)),
+		"{}",
+		String::from_utf8_lossy(&ours.stderr)
+	);
+	for (script, error) in [
+		("a=([~root]=1); echo \"st $?\"", "[~root]=1: bad array subscript\n"),
+		(
+			"a=([~]=1); echo \"st $?\"",
+			"~: arithmetic syntax error: operand expected (error token is \"~\")\n",
+		),
+		("a[~root]=1; echo \"st $?\"", "a[~root]: bad array subscript\n"),
+		(
+			"a[~]=1; echo \"st $?\"",
+			"~: arithmetic syntax error: operand expected (error token is \"~\")\n",
+		),
+	] {
+		let ours = Run::script(pty_support::obash(), "bash", script).go();
+		let stderr = String::from_utf8_lossy(&ours.stderr);
+		assert_eq!(
+			(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code, stderr.ends_with(error)),
+			(String::new(), Some(1), true),
+			"{script}: {stderr}"
+		);
+	}
+}
+
+/// How the test runs a shell as uid 54321, which has no password database
+/// entry.
+enum AsUid {
+	/// Linux: an unprivileged user namespace that maps the uid
+	/// (`unshare --map-user`).
+	Namespace,
+	/// macOS, which has no user namespaces: root runs the shell as the uid
+	/// (`sudo -n chroot -u`), obash and the real shell from copies in this
+	/// directory, which the uid can reach (a home under `/Users` is not open
+	/// to other users). The macOS legs' user may use `sudo` without a
+	/// password.
+	Root(tempfile::TempDir),
+}
+
+/// [`AsUid::Namespace`]'s command.
+const NAMESPACE: [&str; 4] = ["unshare", "--user", "--map-user=54321", "--map-group=54321"];
+
+/// [`AsUid::Root`]'s command: the program and its arguments follow.
+const AS_ROOT: [&str; 8] = ["sudo", "-n", "/usr/sbin/chroot", "-u", "54321", "-g", "54321", "/"];
+
+impl AsUid {
+	/// The way this machine has, or why it has none.
+	fn new() -> Result<Self, String> {
+		if !cfg!(target_os = "macos") {
+			let probe = Command::new(NAMESPACE[0])
+				.args(&NAMESPACE[1..])
+				.arg("true")
+				.output();
+			return if probe.as_ref().is_ok_and(|out| out.status.success()) {
+				Ok(Self::Namespace)
+			} else {
+				Err(format!("no user namespace to map it: {probe:?}"))
+			};
+		}
+		// SAFETY: getpwuid returns null or a pointer into static storage,
+		// only compared with null here.
+		if !unsafe { libc::getpwuid(54321) }.is_null() {
+			return Err("uid 54321 has a password database entry here".into());
+		}
+		let probe = Command::new(AS_ROOT[0])
+			.args(&AS_ROOT[1..])
+			.arg("/usr/bin/true")
+			.output();
+		if !probe.as_ref().is_ok_and(|out| out.status.success()) {
+			return Err(format!("root cannot run a program as it (`sudo -n chroot -u`): {probe:?}"));
+		}
+		let dir = tempfile::Builder::new()
+			.prefix("pi-uid-")
+			.tempdir_in("/tmp")
+			.map_err(|e| format!("no directory under /tmp: {e}"))?;
+		let open =
+			|path: &std::path::Path| fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+		let copy = dir.path().join("obash");
+		open(dir.path())
+			.and_then(|()| fs::copy(pty_support::obash(), &copy))
+			.and_then(|_| open(&copy))
+			.and_then(|()| std::os::unix::fs::symlink(&copy, dir.path().join("zsh")))
+			.and_then(|()| std::os::unix::fs::symlink(&copy, dir.path().join("bash")))
+			.map_err(|e| format!("no copy of obash the uid can run: {e}"))?;
+		Ok(Self::Root(dir))
+	}
+
+	/// `script` run as `name` by `program` (obash when `None`) as the uid,
+	/// with `USER=nobody-by-env` and neither `HOME` nor `LOGNAME` set.
+	fn run(&self, program: Option<&std::path::Path>, name: &'static str, script: &str) -> Outcome {
+		let obash = std::path::Path::new(pty_support::obash());
+		let Self::Root(dir) = self else {
+			return without_home(&NAMESPACE, program.unwrap_or(obash), name, script);
+		};
+		// The shell's name is its file's: obash's links are named so, and so
+		// is the real shell's copy (`real/<name>`). `env -i` drops what
+		// `sudo` sets (`USER`, `LOGNAME`, `SUDO_*`, `HOME`).
+		let shell = match program {
+			None => dir.path().join(name),
+			Some(real) => {
+				let copy = dir.path().join("real").join(name);
+				if !copy.exists() {
+					let open = |path: &std::path::Path| {
+						fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+					};
+					fs::create_dir_all(dir.path().join("real"))
+						.and_then(|()| open(&dir.path().join("real")))
+						.and_then(|()| fs::copy(real, &copy))
+						.and_then(|_| open(&copy))
+						.unwrap_or_else(|e| panic!("a copy of {} the uid can run: {e}", real.display()));
+				}
+				copy
+			},
+		};
+		let flags: &[&str] = if name == "zsh" {
+			&["-f", "-c"]
+		} else {
+			&["-c"]
+		};
+		let out = Command::new(AS_ROOT[0])
+			.args(&AS_ROOT[1..])
+			.args(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "USER=nobody-by-env"])
+			.arg(&shell)
+			.args(flags)
+			.arg(script)
+			.output()
+			.expect("start sudo");
+		Outcome {
+			stdout: out.stdout,
+			stderr: out.stderr,
+			code:   out.status.code(),
+			signal: out.status.signal(),
+			core:   out.status.core_dumped(),
 		}
 	}
 }
@@ -358,47 +731,17 @@ fn bash_sets_home_only_as_a_login_shell_by_argv0() {
 
 /// A login shell without `HOME` reads its profile in the home the password
 /// database names: bash expands the startup files' `~` as any other
-/// (`HOME`, else `sh_get_home_dir`). It runs in a user and mount namespace
-/// (`unshare --user --map-root-user --mount`) where the test's own password
-/// database, bind-mounted over `/etc/passwd`, names a home of the test's,
-/// whose `.profile` prints a line, and `/etc/profile` is an empty file.
-/// Where no such namespace can be made, the test says so.
+/// (`HOME`, else `sh_get_home_dir`). The database names a home of the
+/// test's, whose `.profile` prints a line ([`password_database_home`]).
 #[test]
 fn a_login_shell_without_home_reads_the_profile_in_its_password_database_home() {
-	const MOUNT: &str = "mount --bind \"$PI_TEST_PASSWD\" /etc/passwd && mount --bind \
-	                     \"$PI_TEST_PROFILE\" /etc/profile && exec \"$0\" \"$@\"";
 	let dir = tempfile::tempdir().expect("a directory for the home and the files");
 	let home = dir.path().join("home");
 	fs::create_dir(&home).expect("make the home");
 	fs::write(home.join(".profile"), "echo profile-read\n").expect("write the profile");
-	let passwd = dir.path().join("passwd");
-	fs::write(&passwd, format!("root:x:0:0:root:{}:/bin/sh\n", home.display()))
-		.expect("write the password database");
-	let profile = dir.path().join("profile");
-	fs::write(&profile, "").expect("write /etc/profile's stand-in");
-	let wrap = ["unshare", "--user", "--map-root-user", "--mount", "/bin/sh", "-c", MOUNT];
-	let run = |program: &OsStr| {
-		Run::new(program, "bash", &["-l", "-c", "echo body"])
-			.under(&wrap)
-			.env("PI_TEST_PASSWD", &passwd)
-			.env("PI_TEST_PROFILE", &profile)
-			.env_remove("HOME")
-			.env_remove("BASH_ENV")
-			.env_remove("ENV")
-			.go()
-	};
-	let probe = Command::new(wrap[0])
-		.args(&wrap[1..])
-		.arg("true")
-		.env("PI_TEST_PASSWD", &passwd)
-		.env("PI_TEST_PROFILE", &profile)
-		.output();
-	if !probe.as_ref().is_ok_and(|out| out.status.success()) {
-		zsh_oracle::uncompared(&format!(
-			"no user and mount namespace to give the shell a password database: {probe:?}"
-		));
+	let Some(run) = password_database_home(dir.path(), &home) else {
 		return;
-	}
+	};
 	let ours = run(OsStr::new(pty_support::obash()));
 	assert_eq!(
 		(String::from_utf8_lossy(&ours.stdout), ours.end()),
@@ -409,6 +752,162 @@ fn a_login_shell_without_home_reads_the_profile_in_its_password_database_home() 
 		assert_eq!(ours, run(bash.as_os_str()));
 	}
 }
+
+/// A shell's run of [`password_database_home`]: the shell's program in,
+/// how it ended out.
+type LoginRun = Box<dyn Fn(&OsStr) -> Outcome>;
+
+/// How a shell runs as `bash -l -c 'echo body'`, without `HOME`, with a
+/// password database whose entry for its user names `home` (files in
+/// `dir`). Linux: a user and mount namespace (`unshare --user
+/// --map-root-user --mount`) where the test's own database is bind-mounted
+/// over `/etc/passwd`, and `/etc/profile` is an empty file. macOS, which
+/// has no namespaces and whose database is the directory service's: a
+/// library built here (`cc`) and loaded into the shell
+/// (`DYLD_INSERT_LIBRARIES`; neither obash nor Homebrew's bash is a protected
+/// program) gives the entry of the shell's own user, and no other, the home
+/// ([`PW_INTERPOSER`]); `/etc/profile` is the machine's, which prints
+/// nothing. Before the case, obash under the library must still name a
+/// witness account's own home for `~witness` (root, daemon or nobody: the
+/// first that is not the test's own user, whose entry the library does
+/// change), or a library that changed every entry would pass. Only a machine
+/// with no C compiler at all (`cc` not on PATH) cannot build the library,
+/// and the test says so; the CI runner carries Xcode and its tools, so a
+/// `cc` that runs and fails, or any other reason the probe cannot prove the
+/// compiler absent, is a broken fixture and fails the test. `None`, the test
+/// reported uncompared, where neither case can be made.
+fn password_database_home(dir: &std::path::Path, home: &std::path::Path) -> Option<LoginRun> {
+	if cfg!(target_os = "macos") {
+		let (src, lib) = (dir.join("pw.c"), dir.join("pw.dylib"));
+		fs::write(&src, PW_INTERPOSER).expect("write the library's source");
+		let built = match Command::new("cc")
+			.args(["-dynamiclib", "-o"])
+			.arg(&lib)
+			.arg(&src)
+			.output()
+		{
+			Ok(out) => out,
+			Err(err) if err.kind() == io::ErrorKind::NotFound => {
+				zsh_oracle::uncompared(&format!(
+					"no C compiler (`cc`) to build a library giving the shell a password database \
+					 home: {err}"
+				));
+				return None;
+			},
+			Err(err) => panic!("the password database library's compiler could not start: {err}"),
+		};
+		assert!(
+			built.status.success(),
+			"the password database library did not build ({}): {}",
+			built.status,
+			String::from_utf8_lossy(&built.stderr)
+		);
+		let home = home.to_owned();
+		let run = move |program: &OsStr, args: &[&str]| {
+			Run::new(program, "bash", args)
+				.env("DYLD_INSERT_LIBRARIES", &lib)
+				.env("PI_TEST_PW_HOME", &home)
+				.env_remove("HOME")
+				.env_remove("BASH_ENV")
+				.env_remove("ENV")
+				.go()
+		};
+		// SAFETY: getuid cannot fail; getpwnam returns null or an entry in
+		// static storage, read before any other call can replace it.
+		let witness = unsafe {
+			let me = libc::getuid();
+			[c"root", c"daemon", c"nobody"]
+				.into_iter()
+				.find_map(|name| {
+					let pw = libc::getpwnam(name.as_ptr());
+					(!pw.is_null() && (*pw).pw_uid != me).then(|| {
+						(
+							name.to_string_lossy().into_owned(),
+							CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned(),
+						)
+					})
+				})
+		};
+		let (name, witness_home) =
+			witness.expect("an account other than the test's user: root, daemon or nobody");
+		let seen = run(OsStr::new(pty_support::obash()), &["-c", &format!("echo ~{name}")]);
+		assert_eq!(
+			String::from_utf8_lossy(&seen.stdout),
+			format!("{witness_home}\n"),
+			"the stand-in password database gives another user's entry ({name}) the test's home: \
+			 {seen:?}"
+		);
+		return Some(Box::new(move |program: &OsStr| run(program, &["-l", "-c", "echo body"])));
+	}
+	const MOUNT: &str = "mount --bind \"$PI_TEST_PASSWD\" /etc/passwd && mount --bind \
+	                     \"$PI_TEST_PROFILE\" /etc/profile && exec \"$0\" \"$@\"";
+	const WRAP: [&str; 7] =
+		["unshare", "--user", "--map-root-user", "--mount", "/bin/sh", "-c", MOUNT];
+	let passwd = dir.join("passwd");
+	fs::write(&passwd, format!("root:x:0:0:root:{}:/bin/sh\n", home.display()))
+		.expect("write the password database");
+	let profile = dir.join("profile");
+	fs::write(&profile, "").expect("write /etc/profile's stand-in");
+	let probe = Command::new(WRAP[0])
+		.args(&WRAP[1..])
+		.arg("true")
+		.env("PI_TEST_PASSWD", &passwd)
+		.env("PI_TEST_PROFILE", &profile)
+		.output();
+	if !probe.as_ref().is_ok_and(|out| out.status.success()) {
+		zsh_oracle::uncompared(&format!(
+			"no user and mount namespace to give the shell a password database: {probe:?}"
+		));
+		return None;
+	}
+	Some(Box::new(move |program: &OsStr| {
+		Run::new(program, "bash", &["-l", "-c", "echo body"])
+			.under(&WRAP)
+			.env("PI_TEST_PASSWD", &passwd)
+			.env("PI_TEST_PROFILE", &profile)
+			.env_remove("HOME")
+			.env_remove("BASH_ENV")
+			.env_remove("ENV")
+			.go()
+	}))
+}
+
+/// macOS's stand-in password database ([`password_database_home`]): the
+/// entry of the process's own user (`getuid`) that the C library's lookups
+/// return has `$PI_TEST_PW_HOME` for its home, and every other entry its
+/// own (dyld's `__interpose`, which leaves the library's own calls to the
+/// real functions). The library takes `DYLD_INSERT_LIBRARIES` out of the
+/// environment as it loads, so the shell passes it to no program it runs
+/// (`/etc/profile`'s `path_helper`, an arm64e program, cannot load it).
+const PW_INTERPOSER: &str = r#"#include <pwd.h>
+#include <stdlib.h>
+#include <unistd.h>
+static struct passwd *home(struct passwd *pw) {
+	const char *h = getenv("PI_TEST_PW_HOME");
+	if (pw && h && pw->pw_uid == getuid()) pw->pw_dir = (char *)h;
+	return pw;
+}
+static struct passwd *by_uid(uid_t u) { return home(getpwuid(u)); }
+static struct passwd *by_name(const char *n) { return home(getpwnam(n)); }
+static int by_uid_r(uid_t u, struct passwd *pw, char *b, size_t n, struct passwd **r) {
+	int e = getpwuid_r(u, pw, b, n, r);
+	if (e == 0 && *r) home(*r);
+	return e;
+}
+static int by_name_r(const char *s, struct passwd *pw, char *b, size_t n, struct passwd **r) {
+	int e = getpwnam_r(s, pw, b, n, r);
+	if (e == 0 && *r) home(*r);
+	return e;
+}
+__attribute__((constructor)) static void leave_the_environment(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }
+__attribute__((used)) static const struct { const void *with, *of; } interposers[]
+	__attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)by_uid, (const void *)getpwuid },
+	{ (const void *)by_name, (const void *)getpwnam },
+	{ (const void *)by_uid_r, (const void *)getpwuid_r },
+	{ (const void *)by_name_r, (const void *)getpwnam_r },
+};
+"#;
 
 /// The bash cases need bash 5.2 or later
 /// ([`process_support::BASH_OLDEST`]): an older bash is refused, with a

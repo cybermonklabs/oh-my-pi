@@ -9,24 +9,15 @@ import {
 	providerFallbacks,
 } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
-import { isRecord } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
+import { PROVIDER_FALLBACKS_ENTRY_TYPE, sessionFactsReducer } from "./open-facts";
 import type { SessionManager } from "./session-manager";
-
-/**
- * Custom session entry holding `{ version: 1, fallbacks: ProviderFallback[] }`: the fallbacks the session's provider
- * state keeps (an endpoint rejected part of a request with a 400, so the provider leaves it out of that model's
- * requests there), written each time they change, but a `cache_control` fallback ({@link outlivesProviderState}). The
- * newest record on any branch is the session's: a process that reads the session's entries in whole puts those
- * fallbacks back before it sends anything.
- */
-const PROVIDER_FALLBACKS_ENTRY_TYPE = "provider-fallbacks";
 
 /** What a {@link ProviderFallbackRecord} reads and writes. */
 export interface ProviderFallbackRecordHost {
 	sessionManager: Pick<
 		SessionManager,
-		"getEntries" | "getSessionId" | "appendCustomEntry" | "loadRevision" | "bodyRevision"
+		"readReducer" | "getSessionId" | "appendCustomEntry" | "loadRevision" | "bodyRevision"
 	>;
 	/** The session's provider state, which the providers' requests keep their fallbacks in. */
 	providerSessionState: Map<string, ProviderSessionState>;
@@ -101,13 +92,10 @@ export class ProviderFallbackRecord {
 		) {
 			return cached;
 		}
-		let fallbacks: ProviderFallback[] = [];
-		for (const entry of sessionManager.getEntries()) {
-			if (entry.type !== "custom" || entry.customType !== PROVIDER_FALLBACKS_ENTRY_TYPE) continue;
-			const data = entry.data;
-			if (!isRecord(data) || data.version !== 1 || !Array.isArray(data.fallbacks)) continue;
-			fallbacks = data.fallbacks.filter(isProviderFallback).filter(outlivesProviderState);
-		}
+		const newest = sessionManager.readReducer(sessionFactsReducer).providerFallbacks;
+		const fallbacks: ProviderFallback[] = (newest?.fallbacks ?? [])
+			.filter(isProviderFallback)
+			.filter(outlivesProviderState);
 		const read = { sessionId, loadRevision, bodyRevision, fallbacks, key: fallbacksKey(fallbacks) };
 		this.#newest = read;
 		return read;

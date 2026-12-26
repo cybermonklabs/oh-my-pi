@@ -53,7 +53,6 @@ impl TestStdio {
 	}
 
 	/// Write stderr to (a duplicate of) `file`.
-	#[cfg(unix)]
 	fn stderr(mut self, file: &fs::File) -> Self {
 		self.stderr = Some(file.try_clone().expect("clone test stderr"));
 		self
@@ -165,32 +164,135 @@ fn short_name_of(path: &std::path::Path) -> std::path::PathBuf {
 #[cfg(windows)]
 const LONG_DIR_NAME: &str = "pi-shell-long-name-probe";
 
-/// A fresh directory whose long name has a distinct 8.3 alias, as
-/// `(guard, long, short)`. `None` when the volume does not generate short
-/// names, since no spelling split can exist there.
+/// What Windows finds for the last component of `path` (`FindFirstFileW`,
+/// which matches it against both the long name and the 8.3 alias of each
+/// entry, without regard to case): that entry's long name and its alias
+/// (empty when it has none).
 #[cfg(windows)]
-fn short_alias_fixture() -> Option<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
+fn find_entry(path: &std::path::Path) -> (std::ffi::OsString, std::ffi::OsString) {
+	use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+	use windows_sys::Win32::{
+		Foundation::INVALID_HANDLE_VALUE,
+		Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+	};
+	let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+	// SAFETY: WIN32_FIND_DATAW holds only integers and arrays of them, for
+	// which all zeroes is a value.
+	let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+	// SAFETY: `wide` is NUL-terminated and `data` is writable.
+	let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+	assert!(
+		handle != INVALID_HANDLE_VALUE,
+		"FindFirstFileW found no {}: {}",
+		path.display(),
+		std::io::Error::last_os_error()
+	);
+	// SAFETY: `handle` is the search FindFirstFileW opened above.
+	unsafe { FindClose(handle) };
+	let name = |wide: &[u16]| {
+		let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+		std::ffi::OsString::from_wide(&wide[..len])
+	};
+	(name(&data.cFileName), name(&data.cAlternateFileName))
+}
+
+/// Whether Windows reads `a` and `b` as one name: its ordinal comparison
+/// ignoring case (`CompareStringOrdinal`), which folds `É` and `é` as it
+/// folds `A` and `a`.
+#[cfg(windows)]
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+	use std::os::windows::ffi::OsStrExt;
+
+	use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+	let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_wide().collect(), b.encode_wide().collect());
+	let (Ok(a_len), Ok(b_len)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+		return false;
+	};
+	// SAFETY: each pointer is valid for the length given with it.
+	unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) == CSTR_EQUAL }
+}
+
+/// `path` with every 8.3 alias among its components replaced by the long
+/// name it stands for, as Windows finds each component in its directory
+/// ([`find_entry`]). The fixtures' long spellings come from here, not from
+/// `GetLongPathNameW`, which the code under test calls
+/// (`windows::expand_to_long_path`), so an expansion that leaves an alias in
+/// place cannot agree with its own expectation. A component that is its
+/// entry's long name, in any case, stays as written.
+#[cfg(windows)]
+fn long_spelling(path: &std::path::Path) -> std::path::PathBuf {
+	let mut long = std::path::PathBuf::new();
+	for component in path.components() {
+		let std::path::Component::Normal(name) = component else {
+			long.push(component);
+			continue;
+		};
+		let (long_name, alias) = find_entry(&long.join(name));
+		if same_name(name, &long_name) {
+			long.push(name);
+		} else {
+			assert!(
+				same_name(name, &alias),
+				"{name:?} in {} is neither {long_name:?} nor {alias:?}",
+				long.display()
+			);
+			long.push(long_name);
+		}
+	}
+	long
+}
+
+/// A fresh directory reached through a spelling with an 8.3 alias, as
+/// `(guard, long, short)`. `short` is the spelling Windows gives
+/// (`GetShortPathNameW`): the leaf's alias where the volume still makes
+/// them, and the alias of every ancestor that has one (a profile reached
+/// through `RUNNER~1`). `long` is the same directory in long names
+/// ([`long_spelling`]), ending in the leaf's known long name: what the
+/// shell stores, since every `cd` stores what the request expanded to.
+/// When no component of the path has an alias there is no spelling split to
+/// check: `test` prints a skip line, and the fixture is `None`.
+#[cfg(windows)]
+fn short_alias_fixture(
+	test: &str,
+) -> Option<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
 	let root = tempfile::tempdir().expect("tempdir");
-	let long = root.path().join(LONG_DIR_NAME);
-	std::fs::create_dir(&long).expect("create long-named dir");
-	let short = short_name_of(&long);
-	(short.file_name() != long.file_name()).then_some((root, long, short))
+	let dir = root.path().join(LONG_DIR_NAME);
+	std::fs::create_dir(&dir).expect("create long-named dir");
+	let short = short_name_of(&dir);
+	let long = long_spelling(&short);
+	assert_eq!(
+		long.file_name(),
+		Some(std::ffi::OsStr::new(LONG_DIR_NAME)),
+		"{} is {}",
+		short.display(),
+		long.display()
+	);
+	if short == long {
+		eprintln!("{test}: skipped: no component of {} has an 8.3 alias", long.display());
+		return None;
+	}
+	Some((root, long, short))
 }
 
 /// A temp directory reachable through an 8.3 alias, as
 /// `(short, long, guard)`. Existing profile aliases survive after new 8.3
-/// creation is disabled, so the host TEMP is preferred; otherwise a fresh
-/// alias is made when the volume still creates them.
+/// creation is disabled, so the host TEMP is preferred; otherwise
+/// [`short_alias_fixture`]'s directory, for `test`.
 #[cfg(windows)]
-fn short_temp_fixture()
--> Option<(std::path::PathBuf, std::path::PathBuf, Option<tempfile::TempDir>)> {
-	let host_temp = std::env::temp_dir();
-	let expanded_host_temp = crate::windows::expand_to_long_path(&host_temp);
-	if host_temp != expanded_host_temp {
-		return Some((host_temp, expanded_host_temp, None));
+fn short_temp_fixture(
+	test: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf, Option<tempfile::TempDir>)> {
+	// `GetTempPath2W` (`env::temp_dir`) ends in a separator, which no
+	// directory spelling the shell reports carries: `cd` stores, and `PWD`
+	// prints, the directory without one.
+	let host_temp: std::path::PathBuf = std::env::temp_dir().components().collect();
+	let long_host_temp = long_spelling(&host_temp);
+	if host_temp != long_host_temp {
+		return Some((host_temp, long_host_temp, None));
 	}
-	let (root, long, short) = short_alias_fixture()?;
-	Some((short, crate::windows::expand_to_long_path(&long), Some(root)))
+	let (root, long, short) = short_alias_fixture(test)?;
+	Some((short, long, Some(root)))
 }
 
 /// Runs `cd "$TEMP"` and asserts the shell cwd, `PWD`, and every temp var

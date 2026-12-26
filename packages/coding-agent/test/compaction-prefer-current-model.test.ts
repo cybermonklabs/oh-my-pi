@@ -3,9 +3,10 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
-import type { Context, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -59,6 +60,8 @@ async function createSession(
 		sessionManager: SessionManager.inMemory(),
 		settings,
 		modelRegistry,
+		// Summary requests go out on the session's side stream; read `streamSimple` per request so a test can stub it.
+		sideStreamFn: (streamModel, context, options) => ai.streamSimple(streamModel, context, options),
 	});
 	session = created;
 	created.subscribe(() => {});
@@ -74,6 +77,19 @@ async function createSession(
 const unexpected = (model: Model) => new Error(`Unexpected compaction model ${key(model)}`);
 const nativeError = (message: string, status?: number) =>
 	new compactionModule.NativeCompactionError(Object.assign(new Error(message), status ? { status } : {}));
+
+/** `message` as a side stream delivers it: its `error` event for a failed request, else its `done` event. */
+function streamOf(message: AssistantMessage): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() =>
+		stream.push(
+			message.stopReason === "error"
+				? { type: "error", reason: "error", error: message }
+				: { type: "done", reason: "stop", message },
+		),
+	);
+	return stream;
+}
 
 /** Stubs the summarizer: `outcome` returns the summary or the error to throw; records attempted models. */
 function stubCompact(
@@ -528,14 +544,14 @@ describe("automatic soft-compaction summary recovery", () => {
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([current]);
 		mockSchedulerWaitWithClock();
 		let requests = 0;
-		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+		vi.spyOn(ai, "streamSimple").mockImplementation(() => {
 			requests++;
-			if (recoverOnFourthRequest && requests === 4) return assistantMsg("recovered summary");
-			return {
+			if (recoverOnFourthRequest && requests === 4) return streamOf(assistantMsg("recovered summary"));
+			return streamOf({
 				...assistantMsg(""),
 				stopReason: "error" as const,
 				errorMessage: "overloaded_error: temporary transport failure",
-			};
+			});
 		});
 		let compactCalls = 0;
 		const attemptedModels: string[] = [];

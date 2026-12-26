@@ -15,8 +15,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // containing "slow" streams one chunk, then waits for its abort signal, where it writes
 // `btw-aborted` and emits a late chunk that must never reach the host; "fail" rejects;
 // a prompt carrying the `<inject>` instruction (checked first: its example mentions a failing
-// build) answers with a steering block; anything else streams two chunks naming the number of
-// replayed context messages.
+// build) answers with a steering block; "notice" returns one instruction-section notice and
+// answers with the turn's topic and the notices it was handed; anything else streams two chunks
+// naming the number of replayed context messages.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");

@@ -166,7 +166,19 @@ export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunEr
 
 export type WorkerInbound =
 	| { type: "init"; payload: WorkerInitPayload }
-	| { type: "run"; id: string; name: string; code: string; timeoutMs: number; session: SessionSnapshot }
+	/**
+	 * `timeoutMs` is the run's budget; `reportedTimeoutMs` is the timeout the caller asked for, which a timed-out run
+	 * reports when the supervisor spent part of it before dispatch (default `timeoutMs`).
+	 */
+	| {
+			type: "run";
+			id: string;
+			name: string;
+			code: string;
+			timeoutMs: number;
+			reportedTimeoutMs?: number;
+			session: SessionSnapshot;
+	  }
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }
 	/** `keepPage` leaves a page omp created open in its browser; only the worker's hold on it goes. */

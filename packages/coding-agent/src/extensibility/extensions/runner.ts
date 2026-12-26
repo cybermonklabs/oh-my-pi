@@ -31,10 +31,11 @@ import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
 import {
-	cloneContainersKeepingSymbolKeys,
 	deepEqualsAnyDepth,
 	isRecord,
+	jsonDeepEquals,
 	logger,
+	restoreSymbolTags,
 	structuredCloneDeep,
 } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
@@ -156,6 +157,7 @@ import {
 interface BeforeAgentStartCombinedResult {
 	messages?: NonNullable<BeforeAgentStartEventResult["message"]>[];
 	systemPrompt?: string[];
+	replaceSystemPromptPrefix?: boolean;
 }
 
 export type ExtensionErrorListener = (error: ExtensionError) => void;
@@ -715,6 +717,7 @@ export class ExtensionRunner {
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
 	#asyncJobs?: ExtensionAsyncJobAccess;
+	#pendingWork: ExtensionContext["pendingWork"] | undefined;
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
@@ -899,6 +902,9 @@ export class ExtensionRunner {
 	 */
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
+	#beforeEventDelivery?: (eventType: string) => Promise<void> | undefined;
+	#startupReady = false;
+	#startupAdmission: Promise<void> | undefined;
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
 	setNativeToolResolver(
@@ -909,6 +915,11 @@ export class ExtensionRunner {
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
 		this.#toolCallPreflight = preflight;
+	}
+
+	/** Settle any pending prompt before event delivery; return undefined when no apply is needed. */
+	setBeforeEventDelivery(hook: ((eventType: string) => Promise<void> | undefined) | undefined): void {
+		this.#beforeEventDelivery = hook;
 	}
 
 	async runToolCallPreflightBefore(
@@ -2153,6 +2164,8 @@ export class ExtensionRunner {
 		if (!owner) return false;
 		const handlers = owner.handlers.get("link_activate");
 		if (!handlers || handlers.length === 0) return true;
+		const startup = this.#prepareStartup("link_activate");
+		if (startup) await startup;
 		const event: LinkActivateEvent = { type: "link_activate", url, scheme };
 		const base = this.createContext();
 		const ctx: ExtensionContext =
@@ -2256,6 +2269,8 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
+		const backgroundToolCall = this.#asyncJobs?.backgroundToolCall;
+		const sessionId = backgroundToolCall ? this.sessionManager.getSessionId() : undefined;
 		const runner = this;
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
@@ -2265,6 +2280,14 @@ export class ExtensionRunner {
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
+			pendingWork: () =>
+				this.#pendingWork?.() ?? {
+					turnRunning: !this.#isIdleFn(),
+					backgroundJobs: 0,
+					earliestWakeup: this.earliestManagedWakeup,
+				},
+			backgroundToolCall: toolCallId =>
+				sessionId === undefined ? undefined : backgroundToolCall?.(sessionId, toolCallId),
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
@@ -2379,6 +2402,16 @@ export class ExtensionRunner {
 		this.#managedTimers.clearAll();
 	}
 
+	/** Read `ctx.pendingWork()` from the session this runner serves. */
+	bindPendingWork(read: ExtensionContext["pendingWork"]): void {
+		this.#pendingWork = read;
+	}
+
+	/** The earliest deadline of a `ctx.setTimeout` / `ctx.setInterval` timer, or null. */
+	get earliestManagedWakeup(): string | null {
+		return this.#managedTimers.earliestWakeup;
+	}
+
 	/**
 	 * Remove every file write and delete fallback this runner installed into the
 	 * process-wide registries. Called on session shutdown (and before reinstalling
@@ -2420,6 +2453,50 @@ export class ExtensionRunner {
 	#isSessionShutdownEvent(event: RunnerEmitEvent): event is Extract<RunnerEmitEvent, { type: "session_shutdown" }> {
 		return event.type === "session_shutdown";
 	}
+
+	#prepareStartup(type: string): Promise<void> | undefined {
+		// Credential and MCP ingress buffer until initialize wires the context readers.
+		// Keep delivery preparation out of SDK construction.
+		if (!this.#initialized) return undefined;
+		if (this.#startupReady) return this.#beforeEventDelivery?.(type);
+		// Keep no-op admission synchronous so the first handler does not wait extra microtasks.
+		if (this.sessionManager.isHistoryLoaded?.() !== false) {
+			const apply = this.#beforeEventDelivery?.(type);
+			if (apply) {
+				return apply.then(() => {
+					this.#startupReady = true;
+				});
+			}
+			this.#startupReady = true;
+			return undefined;
+		}
+		return this.#prepareStartupDelivery(type);
+	}
+
+	async #prepareStartupDelivery(type: string): Promise<void> {
+		// Only admission is shared: each caller must enter the apply's own mutation-aware coalescing.
+		await (this.#startupAdmission ??= this.#admitStartup().finally(() => {
+			this.#startupAdmission = undefined;
+		}));
+		await this.#beforeEventDelivery?.(type);
+		this.#startupReady = true;
+	}
+
+	async #admitStartup(): Promise<void> {
+		await this.sessionManager.admitHistory?.();
+		if (this.sessionManager.isHistoryLoaded?.() !== false) return;
+		// A buffered reader may arrive first, but every legacy startup hook must get its full load first.
+		if (this.#hasHookWithoutReducer("session_start")) {
+			await this.sessionManager.loadHistory("extension hook without a reducer");
+		} else if (this.#hasHookWithoutReducer("resources_discover")) {
+			await this.sessionManager.loadHistory("extension resources hook without a reducer");
+		}
+	}
+
+	#hasHookWithoutReducer(type: string): boolean {
+		return this.extensions.some(ext => ext.handlers.has(type) && !ext.sessionReducerIds?.size);
+	}
+
 	async #runHandlerWithTimeout<TEvent extends { type: string }, R>(
 		handler: (event: TEvent, ctx: ExtensionContext) => Promise<R | undefined> | R | undefined,
 		event: TEvent,
@@ -2441,6 +2518,8 @@ export class ExtensionRunner {
 		const signals = [...new Set([outerSignal, ownSignal])].filter((s): s is AbortSignal => s !== undefined);
 		const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 		if (signal?.aborted) return undefined;
+		const startup = this.#prepareStartup(event.type);
+		if (startup) await startup;
 		const registrationScope: ToolRegistrationScope = { pending: new Set(), closed: false };
 		let handlerResult: R | typeof EXTENSION_HANDLER_TIMEOUT | typeof EXTENSION_HANDLER_ABORTED | undefined;
 		let handlerFailure: { error: unknown } | undefined;
@@ -2532,6 +2611,19 @@ export class ExtensionRunner {
 		event: TEvent,
 		runEveryHandler = false,
 	): Promise<RunnerEmitResult<TEvent>> {
+		if (SESSION_IDENTITY_EVENTS[event.type]) await this.sessionManager.admitHistory?.();
+		// Hooks can claim resources or accept messages. Load first; never replay a hook after a fence.
+		if (
+			SESSION_IDENTITY_EVENTS[event.type] &&
+			this.sessionManager.isHistoryLoaded?.() === false &&
+			extensions.some(ext => ext.handlers.has(event.type) && !ext.sessionReducerIds?.size)
+		) {
+			await this.sessionManager.loadHistory("extension hook without a reducer");
+		}
+		if (event.type === "session_start" && !extensions.some(ext => ext.handlers.get(event.type)?.length)) {
+			const startup = this.#prepareStartup(event.type);
+			if (startup) await startup;
+		}
 		// Defer the per-event context allocation (and the Promise.race/Bun.sleep
 		// timeout machinery) to the first matching handler. Streaming sessions emit
 		// message_update / tool_execution_* per delta with usually no extension
@@ -2948,6 +3040,10 @@ export class ExtensionRunner {
 		promptPaths: Array<{ path: string; extensionPath: string }>;
 		themePaths: Array<{ path: string; extensionPath: string }>;
 	}> {
+		await this.sessionManager.admitHistory?.();
+		if (this.sessionManager.isHistoryLoaded?.() === false && this.#hasHookWithoutReducer("resources_discover")) {
+			await this.sessionManager.loadHistory("extension resources hook without a reducer");
+		}
 		const ctx = this.createContext();
 		const skillPaths: Array<{ path: string; extensionPath: string }> = [];
 		const promptPaths: Array<{ path: string; extensionPath: string }> = [];
@@ -3052,18 +3148,24 @@ export class ExtensionRunner {
 
 		let currentMessages: AgentMessage[];
 		try {
-			// Copy string-keyed containers at any depth, sharing strings and keeping symbol-keyed tags by reference.
-			// A Map in a tool result's details stays one, and a hook's ordinary data writes stay out of history.
-			currentMessages = cloneContainersKeepingSymbolKeys(messages);
+			// As `structuredClone` copies (a Map in a tool result's details stays one), at any depth a
+			// transcript line holds: a tool call's arguments are any JSON.
+			currentMessages = structuredCloneDeep(messages);
 		} catch {
 			// Messages may contain non-cloneable objects (e.g. in ToolResultMessage.details
 			// or ProviderPayload). Fall back to a shallow array clone — extensions should
 			// return new message arrays rather than mutating in place.
 			currentMessages = [...messages];
 		}
+		const visited = new Set<object>();
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index];
-			if (message) setContextHistoryIndex(message, index);
+			if (!message) continue;
+			// Restore the tags `structuredClone` dropped, nested blocks included, so an untouched clone compares
+			// equal to its original below.
+			const original = messages[index];
+			if (original && original !== message) restoreSymbolTags(original, message, visited);
+			setContextHistoryIndex(message, index);
 		}
 
 		for (const ext of this.extensions) {
@@ -3092,7 +3194,7 @@ export class ExtensionRunner {
 						const historyIndex = getContextHistoryIndex(previousMessage);
 						if (historyIndex === undefined) continue;
 						setContextHistoryIndex(message, historyIndex);
-						if (!deepEqualsAnyDepth(message, previousMessage)) clearContextHistoryIndex(message);
+						if (!jsonDeepEquals(message, previousMessage)) clearContextHistoryIndex(message);
 					}
 					// Dropped after pairing, so a dropped entry does not shift later ones off their history slot.
 					currentMessages = dropMalformedContextMessages(nextMessages, count =>
@@ -3110,7 +3212,7 @@ export class ExtensionRunner {
 			const historyIndex = getContextHistoryIndex(message);
 			const historyMessage = historyIndex === undefined ? undefined : messages[historyIndex];
 			if (historyMessage && historyIndex !== undefined) setContextHistoryIndex(historyMessage, historyIndex);
-			const unchanged = historyMessage !== undefined && deepEqualsAnyDepth(message, historyMessage);
+			const unchanged = historyMessage !== undefined && jsonDeepEquals(message, historyMessage);
 			clearContextHistoryIndex(message);
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
 			if (unchanged) {
@@ -3223,6 +3325,7 @@ export class ExtensionRunner {
 		const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
 		let currentSystemPrompt = systemPrompt;
 		let systemPromptModified = false;
+		let replaceSystemPromptPrefix = false;
 
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get("before_agent_start");
@@ -3255,6 +3358,7 @@ export class ExtensionRunner {
 						currentSystemPrompt =
 							typeof result.systemPrompt === "string" ? [result.systemPrompt] : result.systemPrompt;
 						systemPromptModified = true;
+						replaceSystemPromptPrefix = result.replaceSystemPromptPrefix === true;
 					}
 				}
 			}
@@ -3264,6 +3368,7 @@ export class ExtensionRunner {
 			return {
 				messages: messages.length > 0 ? messages : undefined,
 				systemPrompt: systemPromptModified ? currentSystemPrompt : undefined,
+				...(replaceSystemPromptPrefix ? { replaceSystemPromptPrefix } : {}),
 			};
 		}
 

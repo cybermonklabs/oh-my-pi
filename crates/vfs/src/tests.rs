@@ -961,7 +961,6 @@ impl Backoff {
 #[cfg(unix)]
 #[test]
 fn fifo_opens_through_a_cancellable_view_wait_for_a_writer_and_observe_the_token() {
-	use std::os::unix::fs::OpenOptionsExt;
 	let dir = TempDir::new("fifo-cancel");
 	let fifo = dir.0.join("fifo");
 	BlockingFs::native()
@@ -991,17 +990,18 @@ fn fifo_opens_through_a_cancellable_view_wait_for_a_writer_and_observe_the_token
 		open.wait();
 		token.cancel();
 	});
+	// No other test's process spawn or fork is under way while the open waits
+	// ([`SPAWNS`]): a child's copy of the writer above would end it. The time
+	// the open takes is counted from then, not from before a wait for the
+	// lock.
+	let no_spawn = SPAWNS.read();
 	let started = std::time::Instant::now();
 	let err = mark.run(|| scoped.open(&fifo)).unwrap_err();
+	drop(no_spawn);
 	canceller.join().unwrap();
 	assert!(is_cancelled(&err), "{err}");
 	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
-	let late_writer = std::fs::OpenOptions::new()
-		.write(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(&fifo)
-		.unwrap_err();
-	assert_eq!(late_writer.raw_os_error(), Some(libc::ENXIO), "a reader was left open");
+	assert!(!fifo_has_reader(&fifo), "a reader was left open");
 }
 
 /// A cancel releases a waiting FIFO open by opening the FIFO for writing,
@@ -1257,10 +1257,7 @@ fn fifo_opened_non_blocking_reads_without_waiting() {
 #[cfg(unix)]
 #[test]
 fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the_token() {
-	use std::os::unix::{
-		ffi::OsStrExt,
-		fs::{OpenOptionsExt, PermissionsExt},
-	};
+	use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 	for mode in [0o600, 0o200] {
 		let dir = TempDir::new("fifo-write");
 		let fifo = dir.0.join("fifo");
@@ -1308,19 +1305,18 @@ fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the
 			open.wait();
 			token.cancel();
 		});
+		// No other test's process spawn or fork is under way while the open
+		// waits ([`SPAWNS`]): a child's copy of the reader above would end it.
+		// The time the open takes is counted from then.
+		let no_spawn = SPAWNS.read();
 		let started = std::time::Instant::now();
 		let err = mark.run(|| scoped.open_with(&fifo, &redirect)).unwrap_err();
+		drop(no_spawn);
 		canceller.join().unwrap();
 		assert!(is_cancelled(&err), "mode {mode:o}: {err}");
 		assert!(started.elapsed() < Duration::from_secs(2), "mode {mode:o}: {:?}", started.elapsed());
 		if mode == 0o600 {
-			let mut late_reader = std::fs::OpenOptions::new()
-				.read(true)
-				.custom_flags(libc::O_NONBLOCK)
-				.open(&fifo)
-				.unwrap();
-			let read = late_reader.read(&mut [0; 8]);
-			assert_eq!(read.ok(), Some(0), "a writer was left open");
+			assert!(!fifo_has_writer(&fifo), "mode {mode:o}: a writer was left open");
 		}
 	}
 }
@@ -2154,14 +2150,19 @@ fn change_collector_reports_each_flush_once() {
 }
 
 /// Held for writing while a test of this binary spawns a process
-/// (`dir_handle::alone`), and for reading while a test looks for ends of its
-/// FIFOs: the spawned process holds a copy of every descriptor of this one
-/// from its fork until its `exec` has closed them (every descriptor here is
-/// close-on-exec), ends this process has closed since included, so a look
-/// meanwhile could see an end this process no longer holds. `Command::spawn`
-/// can return before that close (a vfork-ed parent goes on once the child's
-/// `exec` has replaced its memory), so the spawner holds this until the
-/// child's first output, which the new program writes.
+/// (`dir_handle::alone`) or forks one (the FIFO release's fork test), and for
+/// reading while a test looks for ends of its FIFOs, or holds an end whose
+/// copy would change what such a look or a wait of the test sees: the new
+/// process holds a copy of every descriptor of this one from its fork until
+/// its `exec` has closed them (every descriptor here is close-on-exec), or
+/// until it exits when it runs no `exec`, ends this process has closed since
+/// included, so a look meanwhile could see an end this process no longer
+/// holds. `Command::spawn` can return before that close (a vfork-ed parent
+/// goes on once the child's `exec` has replaced its memory), so the spawner
+/// holds this until the child's first output, which the new program writes;
+/// a forked child that runs no `exec` is waited for while this is held. A
+/// test that holds it for writing looks at its own FIFO without taking it
+/// again.
 #[cfg(unix)]
 pub(crate) static SPAWNS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
@@ -3001,16 +3002,18 @@ fn fifo_read_opens_through_a_cancellable_view_are_looked_at_only_on_gvisor() {
 		.custom_flags(libc::O_NONBLOCK)
 		.open(&fifo)
 		.unwrap();
-	let mut writer = std::fs::OpenOptions::new()
-		.write(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(&fifo)
-		.unwrap();
-	writer.write_all(b"ab").unwrap();
-	drop(writer);
-	// A child a sibling test forks holds a copy of that writer until its
-	// `exec`, which would end the open on Linux too.
-	std::thread::sleep(Duration::from_millis(100));
+	{
+		// No other test's process spawn or fork is under way while the writer
+		// is open ([`SPAWNS`]): a child that holds a copy of it would end the
+		// open on Linux too.
+		let _no_spawn = SPAWNS.read();
+		let mut writer = std::fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&fifo)
+			.unwrap();
+		writer.write_all(b"ab").unwrap();
+	}
 	let token = CancellationToken::new();
 	let scoped = BlockingFs::native().with_cancellation(token.clone());
 	let canceller = std::thread::spawn(move || {

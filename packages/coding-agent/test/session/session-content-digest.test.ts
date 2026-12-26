@@ -37,8 +37,10 @@ class ChunkedMemoryStorage extends MemorySessionStorage {
 		return super.readText(filePath);
 	}
 
-	async *readChunks(filePath: string, fromByte = 0): AsyncGenerator<Uint8Array> {
-		const bytes = new TextEncoder().encode(this.readTextSync(filePath)).subarray(fromByte);
+	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
+	async *readChunks(filePath: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
+		const stop = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
+		const bytes = new TextEncoder().encode(this.readTextSync(filePath)).subarray(fromByte, stop);
 		for (let offset = 0, turn = 0; offset < bytes.length; turn++) {
 			const end = offset + CHUNK_SIZES[turn % CHUNK_SIZES.length];
 			yield bytes.subarray(offset, end);

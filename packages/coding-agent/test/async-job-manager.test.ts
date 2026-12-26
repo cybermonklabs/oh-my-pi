@@ -856,6 +856,41 @@ describe("AsyncJobManager", () => {
 		expect(delivered).not.toContain("Sub:build");
 	});
 
+	test("routes a settled message failure to its parent when the sender closes before delivery", async () => {
+		const notices: Array<{ owner: string; id: string }> = [];
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", id => {
+			notices.push({ owner: "Main", id });
+		});
+		const unregister = manager.registerDeliverySink("Sender", id => {
+			notices.push({ owner: "Sender", id });
+		});
+		const seed = Promise.withResolvers<string>();
+		const failure = Promise.withResolvers<string>();
+		manager.register("task", "first delivery", () => seed.promise);
+		const id = manager.register("message", "peer send", () => failure.promise, {
+			ownerId: "Sender",
+			messageFailureOwners: ["Main"],
+		});
+		let pendingAtClose: string[] = [];
+		const stopWatching = manager.onJobSettled(() => {
+			if (manager.getJob(id)?.status !== "failed") return;
+			pendingAtClose = manager.getDeliveryState({ ownerId: "Sender" }).pendingJobIds;
+			unregister();
+			manager.cancelAll({ ownerId: "Sender" }, plainTurnAbortReason("stop"));
+			manager.evictCompletedJobs({ ownerId: "Sender" });
+		});
+		seed.resolve("first result");
+		failure.reject(new Error("receiver refused this send"));
+		await manager.waitForAll();
+		stopWatching();
+		expect(pendingAtClose).toEqual([id]);
+		expect(manager.getJob(id)?.status).toBe("failed");
+		await manager.drainDeliveries();
+		expect(notices).toEqual([{ owner: "Main", id }]);
+		await manager.dispose();
+	});
+
 	test("delivers a completion that settled while a wait watched it but returned something else", async () => {
 		const delivered: string[] = [];
 		const manager = new AsyncJobManager({});

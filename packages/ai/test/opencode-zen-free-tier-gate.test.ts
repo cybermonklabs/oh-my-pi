@@ -78,9 +78,11 @@ describe("OpenCode Zen free-tier client gate (#12306)", () => {
 		expect(authorizations).toHaveLength(1);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(403);
-		expect(result.errorMessage).toContain("OpenCode Console only serves its free models to the OpenCode app");
-		expect(result.errorMessage).toContain("/model");
-		// The provider's own wording stays visible beneath omp's explanation.
+		// omp's explanation is display text (`errorDisplayMessage`); `errorMessage` keeps the provider's own words.
+		expect(result.errorDisplayMessage).toContain("OpenCode Console only serves its free models to the OpenCode app");
+		expect(result.errorDisplayMessage).toContain("/model");
+		// The provider's own wording stays visible beneath omp's explanation, and is the turn's error text.
+		expect(result.errorDisplayMessage).toContain("free tier can only be used from within OpenCode");
 		expect(result.errorMessage).toContain("free tier can only be used from within OpenCode");
 		expect(AIError.isAuthRetryableError(new AIError.ProviderHttpError(result.errorMessage ?? "", 403))).toBe(false);
 

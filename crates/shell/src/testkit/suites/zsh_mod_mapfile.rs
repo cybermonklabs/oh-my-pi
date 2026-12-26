@@ -80,7 +80,7 @@ fn zsh_mod_mapfile_empty_files_and_absent_module() {
 	fs.add_file("/tmp/e", b"", 0o644);
 	fs.add_file("/tmp/t", b"text", 0o644);
 	let (out, err, _) = zsh(
-		fs.clone(),
+		fs,
 		"cd /tmp; print ${+mapfile[t]}; zmodload zsh/mapfile; print ${+mapfile[e]} ${mapfile[t]}",
 	);
 	assert_eq!(out, "0\n0 text\n");

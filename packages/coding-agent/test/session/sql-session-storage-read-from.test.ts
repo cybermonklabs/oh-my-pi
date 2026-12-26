@@ -24,7 +24,6 @@ import {
 	type SqlSessionStorageResult,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -56,7 +55,17 @@ class Db implements AsyncDisposable {
 		this.#cleanup.defer(() => client.end());
 		// Registered after the first client and before any other, so the tables go after every other client ends and
 		// before the first does; SQLite's in-memory database goes with it.
-		this.#cleanup.defer(() => dropSessionStoreTables(client, this.table));
+		for (const name of [
+			this.table,
+			`${this.table}_ids`,
+			`${this.table}_refs`,
+			`${this.table}_blobs`,
+			`${this.table}_parts`,
+		]) {
+			this.#cleanup.defer(async () => {
+				await client.unsafe(`DROP TABLE IF EXISTS ${name}`);
+			});
+		}
 	}
 
 	/** A second client of the same database; SQLite's in-memory database lives only on the first. */
@@ -67,8 +76,11 @@ class Db implements AsyncDisposable {
 		return client;
 	}
 
-	open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
-		return SqlSessionStorage.create({ client, table: this.table });
+	/** A store on the table with every row loaded: a store loads none when it opens, and the cases read paths synchronously. */
+	async open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
+		const storage = await SqlSessionStorage.create({ client, table: this.table });
+		await storage.refresh();
+		return storage;
 	}
 
 	/** Run `release` (a writer's close) among the database's releases, before the clients it uses end. */
@@ -430,17 +442,33 @@ for (const { adapter, url } of BACKENDS) {
 			);
 		}, 60_000);
 
-		// If this regresses, a window inside the first 256 bytes of an untitled row that begins with a UTF-8 BOM
-		// loses the bytes after the BOM because decoding stripped those three bytes before the window cut.
-		it("preserves byte offsets after a leading UTF-8 BOM in an untitled row", async () => {
+		// If this regresses, an untitled row starting with a UTF-8 BOM loses its leading three bytes in the backend's
+		// decode, so `readTextFrom(path, 3, 2)` slices past the decoded text and returns "" instead of "ab". A window
+		// that starts at a U+FEFF, at byte 0 or past the slot, keeps it, as a file read's does: a read from an offset
+		// takes it for the text's own character, not a byte order mark.
+		it("keeps byte offsets aligned after a leading UTF-8 BOM on untitled rows", async () => {
 			await using db = connect();
 			const storage = await db.open();
-			const path = "/sessions/p/bom.jsonl";
-			await storage.writeText(path, "\uFEFFabc");
-			expect(await storage.readTextFrom(path, 3, 2)).toEqual({ text: "ab", size: 6 });
+			const shortPath = "/sessions/p/bom.jsonl";
+			await storage.writeText(shortPath, "\uFEFFabc");
+			const longPath = "/sessions/p/bom-past-slot.jsonl";
+			await storage.writeText(longPath, `${"x".repeat(300)}\uFEFFyz`);
+
+			expect({
+				afterBom: await storage.readTextFrom(shortPath, 3, 2),
+				fromBom: await storage.readTextFrom(shortPath, 0, 5),
+				pastSlot: await storage.readTextFrom(longPath, 300, 4),
+			}).toEqual({
+				afterBom: { text: "ab", size: 6 },
+				fromBom: { text: "\uFEFFab", size: 6 },
+				pastSlot: { text: "\uFEFFy", size: 305 },
+			});
 		}, 60_000);
 
-		it("reads a titled session's window as readText's bytes cut there, where the cut splits a character", async () => {
+		// If this regresses, a page that starts inside the title slot and ends past a character the slot's end splits
+		// is cut from decoded text, whose replacement character takes three of its bytes: the page holds fewer stored
+		// bytes than it counts, and the next page, read from the stored offset where it ends, skips some.
+		it("reads a titled session's window as its stored bytes with the title's slot laid over them, cut there, where the cut splits a character", async () => {
 			await using db = connect();
 			const storage = await db.open();
 			const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
@@ -453,9 +481,15 @@ for (const { adapter, url } of BACKENDS) {
 				// No slot: the overlay ends inside the "é" at bytes 255-256.
 				{ path: "/sessions/p/split.jsonl", body: `${"a".repeat(255)}é${"b".repeat(40)}\n`, title: "New" },
 			];
+			// The bytes a window is cut from: the slot of the session's title over the stored head, and the stored
+			// bytes past it as they are, a character the slot's end splits included.
+			const texts = new Map<string, Buffer>();
 			for (const { path, body, title } of sessions) {
+				const update = { title, source: "user" as const, updatedAt: "t2" };
 				await storage.writeText(path, body);
-				await storage.updateSessionTitle(path, { title, source: "user", updatedAt: "t2" });
+				await storage.updateSessionTitle(path, update);
+				const slot = Buffer.from(serializeTitleSlot(update));
+				texts.set(path, Buffer.concat([slot, Buffer.from(body).subarray(slot.length)]));
 			}
 
 			// Every window compared at once, so a failure shows each one.
@@ -470,11 +504,11 @@ for (const { adapter, url } of BACKENDS) {
 			] as const) {
 				const { text } = await readSessionTextFrom(storage, path, offset, maxBytes);
 				read.push({ path, offset, maxBytes, text });
-				const whole = Buffer.from(await storage.readText(path));
-				cut.push({ path, offset, maxBytes, text: whole.subarray(offset, offset + maxBytes).toString("utf8") });
+				const titled = texts.get(path) ?? Buffer.alloc(0);
+				cut.push({ path, offset, maxBytes, text: titled.subarray(offset, offset + maxBytes).toString("utf8") });
 			}
 			expect(read).toEqual(cut);
-		});
+		}, 60_000);
 
 		it("reads what another client appended after this store loaded its index, with the size it read", async () => {
 			await using db = connect();
@@ -533,6 +567,9 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 		cleanup.defer(() => sqlite.end());
 		const path = "/sessions/p/long.jsonl";
 		const seeded = await SqlSessionStorage.create({ client: sqlite });
+		// A store loads no row when it opens: every row, so the writer opens on the path and the counted reads below
+		// are the reads alone.
+		await seeded.refresh();
 		const lines = Array.from({ length: 2_000 }, (_, line) => `{"n":${line},"s":"${"😀".repeat(20)}"}\n`);
 		const writer = seeded.openWriter(path);
 		cleanup.defer(() => writer.close());
@@ -544,6 +581,7 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 
 		const { client, bytes } = countReturnedBytes(sqlite);
 		const storage = await SqlSessionStorage.create({ client });
+		await storage.refresh();
 		const before = bytes();
 		const tail = await readSessionTextFrom(storage, path, size - Buffer.byteLength(lastLine));
 		expect(tail).toEqual({ text: lastLine, size });
@@ -565,6 +603,7 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 		cleanup.defer(() => sqlite.end());
 		const path = "/sessions/p/long-titled.jsonl";
 		const seeded = await SqlSessionStorage.create({ client: sqlite });
+		await seeded.refresh();
 		// ASCII lines with no title slot of their own: the title's slot stands for their first bytes.
 		const lines = Array.from({ length: 2_000 }, (_, line) => `{"n":${line},"s":"${"x".repeat(80)}"}\n`);
 		const writer = seeded.openWriter(path);
@@ -577,6 +616,7 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 
 		const { client, bytes } = countReturnedBytes(sqlite);
 		const storage = await SqlSessionStorage.create({ client });
+		await storage.refresh();
 		const before = bytes();
 		const window = await readSessionTextFrom(storage, path, 100, 300);
 		expect(window).toEqual({ text: text.subarray(100, 400).toString("utf8"), size: text.byteLength });

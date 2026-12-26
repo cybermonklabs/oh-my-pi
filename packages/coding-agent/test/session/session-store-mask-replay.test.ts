@@ -122,6 +122,7 @@ describe("session store masking of signed thinking on replay", () => {
 		const storage = new FileSessionStorage();
 		const manager = SessionManager.create(cwd, tmp.join("sessions"), storage);
 		manager.setStoreMasking({ enabled: () => true, agentDir: tmp.join("agent") });
+		await manager.ensureOnDisk();
 		const file = manager.getSessionFile();
 		if (!file) throw new Error("Expected a session file");
 		const prompt = changesPrompt ? `rules: ${ENV_VALUE}` : "public rules";

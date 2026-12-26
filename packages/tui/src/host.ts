@@ -58,6 +58,7 @@ export interface HostOptions extends Pick<
 	| "exitTranscript"
 	| "spinnerInterval"
 	| "reduceMotion"
+	| "historyCap"
 > {
 	readonly surface: Surface;
 	readonly theme: Accessor<Theme>;
@@ -479,6 +480,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			...(options.reduceMotion ? { reduceMotion: options.reduceMotion } : {}),
 			...(options.screen ? { screen: options.screen } : {}),
 			...(options.isPrompt ? { isPrompt: options.isPrompt } : {}),
+			...(options.historyCap ? { historyCap: options.historyCap } : {}),
 			...(options.copySelection ? { copySelection: options.copySelection } : {}),
 			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
@@ -601,7 +603,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				try {
 					let drained = false;
 					try {
-						drained = await driver.settleOutput();
+						// Only the rows exit flush reads the settle. A native surface closes at once: its hand-back
+						// fences the close with DA1 and bounds its own drain, replaying a close it had to drop.
+						if (!renderer.native) drained = await driver.settleOutput();
 					} finally {
 						renderer.stop(drained);
 					}

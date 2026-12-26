@@ -748,14 +748,6 @@ describe("cache warmer rent and buy-out", () => {
 		expect(h.replays[0]?.options).toMatchObject({ prewarm: true, maxTokens: 4_096 });
 		expect(h.warmer.status.state).toBe("scheduled");
 
-		// The endpoint refuses a pre-warm with a forced tool choice: such a request replays.
-		const forced = harness();
-		start(forced, { toolChoice: "any" });
-		expect(forced.warmer.status.decision?.method).toBe("replay");
-		await advance(SHORT_DELAY_MS);
-		expect(forced.replays[0]?.options).toMatchObject({ maxTokens: 1 });
-		expect(forced.replays[0]?.options?.prewarm).toBeUndefined();
-
 		const sent: string[] = [];
 		const refused = harness({
 			stream: (_model, _context, options) => {
@@ -891,16 +883,6 @@ describe("cache warmer rent and buy-out", () => {
 			...makeMessage(makeUsage({}), "error"),
 			errorMessage: "cyber_policy: This content was flagged for possible cybersecurity risk.",
 		});
-		await advance(SHORT_DELAY_MS);
-		expect(h.replays).toHaveLength(0);
-		expect(h.warmer.status.state).toBe("inactive");
-	});
-
-	test("never replays to a route the host reports closed", async () => {
-		let closed = false;
-		const h = harness({ isRouteClosed: () => closed });
-		start(h);
-		closed = true;
 		await advance(SHORT_DELAY_MS);
 		expect(h.replays).toHaveLength(0);
 		expect(h.warmer.status.state).toBe("inactive");

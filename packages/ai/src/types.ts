@@ -597,12 +597,34 @@ export interface DispatchHold {
 	 */
 	isClosed?: () => boolean;
 	/**
-	 * The transport calls this after its synchronous inference-send operation returns, without waiting for a response.
-	 * A synchronous send error triggers no notification. The transport logs observer errors and preserves the send result.
-	 * Wait-only checks, socket handshakes, credential requests and cleanup requests do not notify it.
+	 * Told that a request this hold held goes out. The transport calls it in the same synchronous step as the wire
+	 * operation, after every hold, probe and guard that step reads, and so only for a request that passed them all
+	 * and was not cancelled by then: never for one a hold, a model-call guard or an abort stopped, or one still being
+	 * built. A caller that must know whether the provider can have seen a request, not only that its payload was
+	 * built (`onPayload` runs before the dispatch hold, which a human may hold for minutes), reads it here. It is
+	 * called once for each request put on the wire, so again for each attempt a provider's retry loop sends.
+	 *
+	 * Each site that sends a request through {@link beforeDispatch} reports it: the transport fetch for each POST,
+	 * as it hands the request to the fetch (a fetch answers asynchronously, so what it runs before it returns is the
+	 * provider's time, after the send), and right after the frame or stream goes out on the Responses and Codex
+	 * websockets, Cursor's HTTP/2 stream and the GitLab Duo workflow socket, whose sends can throw. A throw from it
+	 * is logged and does not fail the request.
+	 * Wait-only checks, socket handshakes, credential requests and cleanup requests do not notify it. Transports supply
+	 * `sentAt`, the clock (`Date.now()`) read before their send operation and before they call this. Synchronous work
+	 * inside that operation or its post-send callbacks (such as a WebSocket's `onSent`) does not move that timestamp.
 	 */
-	onDispatch?: () => void;
+	onDispatch?: (sentAt?: number) => void;
+	/** Observe the exact body handed to the sender for this dispatch, not nested requests. */
+	onWireRequest?: WireRequestObserver;
 }
+
+export type WireRequestObserver = (
+	transport: "http" | "websocket",
+	model: Model,
+	url: string | URL | Request,
+	headers: RequestInit["headers"],
+	body: RequestInit["body"],
+) => void;
 
 /**
  * A caller's wrapper around the transport this layer builds, for a caller that
@@ -745,6 +767,22 @@ export interface StreamOptions {
 	 * Default: 60000 (60 seconds). Set to 0 to disable the cap.
 	 */
 	maxRetryDelayMs?: number;
+	/**
+	 * Whether the provider sends a request again after a rate limit (HTTP 429)
+	 * refused it. Default `true`: the provider waits the response's retry hint
+	 * (or its own backoff) and resends, within its retry budget. A caller that
+	 * can send the request to another model sets `false`: the 429 ends the call
+	 * after one request, with the response's retry timing kept on the error
+	 * (`AssistantMessage.errorRetryAfterMs`), and the
+	 * caller's fallback decides what happens next.
+	 *
+	 * Honored by: `anthropic-messages`, `openai-completions` (Kimi Code and
+	 * Synthetic included), `openai-responses`, `azure-openai-responses`, and
+	 * GitLab Duo's routes to them. A 429
+	 * that Anthropic Messages answers by changing the request (dropping fast
+	 * mode, or the subscription's slow lane) still sends that changed request.
+	 */
+	retryRateLimits?: boolean;
 	/**
 	 * Optional metadata to include in API requests.
 	 * Providers extract the fields they understand and ignore the rest.
@@ -1642,8 +1680,14 @@ export interface ContextSnapshot {
 	lastMessageTimestamp?: number;
 }
 
+export type ProviderRequestCapture =
+	| { status: "CAPTURED"; turnId: string; manifest: string }
+	| { status: "UNCAPTURED"; reason: string };
+
 export interface AssistantMessage {
 	role: "assistant";
+	/** Reference to an opt-in exact wire capture, or why the turn was not captured. */
+	requestCapture?: ProviderRequestCapture;
 	content: (
 		| TextContent
 		| ThinkingContent
@@ -1749,6 +1793,15 @@ export interface AssistantMessage {
 	 */
 	credentialUnavailable?: true;
 	/**
+	 * The reply of a model call a model-call guard held (`addModelCallGuard`): no request went out, so no provider
+	 * judged it, and it is no refusal whatever its `errorMessage` says (a guard's reason can name a refusal code).
+	 * omp's own record: set through `markHeldModelCall` / `markReplyOfHeldModelCall` and read through
+	 * `isHeldModelCall`, it is kept by a copy of the reply and in the session file (a file written before it reads
+	 * as not held). No request to a provider carries it (`stream` and `streamSimple` hand an api replies without it);
+	 * the gateway's pi-native stream, omp's own wire, carries it to the client, so a held reply stays held there.
+	 */
+	heldByModelCallGuard?: true;
+	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
 	 * triggered an in-provider fallback retry that succeeded without the
@@ -1765,6 +1818,8 @@ export interface AssistantMessage {
 	requestControls?: AnthropicRequestControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
+	/** Local provenance of a Responses reply after a deliberate prompt-prefix replacement. */
+	responsesReasoningEpoch?: string;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
 	fallbackCreditHandle?: AnthropicFallbackCreditHandle;
 	/** On a refusal: how many of other models' reasoning blocks the refused request replayed as text. */
@@ -2145,6 +2200,8 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 
 export interface Context {
 	systemPrompt?: string[];
+	/** A prepared main request explicitly opted into replacing the leading Responses policy. */
+	replaceSystemPromptPrefix?: boolean;
 	messages: Message[];
 	tools?: Tool[];
 	/**

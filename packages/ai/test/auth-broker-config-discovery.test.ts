@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { constants } from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	allowAuthBrokerForTests,
+	AuthBrokerCredentialFileError,
 	discoverAuthStorage,
 	loadAuthAccountPolicyConfig,
 	resolveAuthBrokerConfig,
@@ -15,6 +18,7 @@ import { withEnv } from "./helpers";
 const BROKER_ENV_KEYS = [
 	"OMP_AUTH_BROKER_URL",
 	"OMP_AUTH_BROKER_TOKEN",
+	"OMP_AUTH_BROKER_TOKEN_FILE",
 	"OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
 	"OMP_AUTH_ENCRYPT",
 ];
@@ -49,6 +53,227 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		}
 		await temp.remove();
 	});
+
+	test("uses an explicit credential file as one connection, independently of the profile", async () => {
+		const credentialFile = path.join(agentDir, "broker.json");
+		const credential = { url: "https://file.example/v1", token: "fixture-file-token" };
+		using _broker = allowAuthBrokerForTests(credential.url);
+		await fs.writeFile(credentialFile, JSON.stringify(credential), { mode: 0o600 });
+		await Bun.write(
+			path.join(agentDir, "config.yml"),
+			"auth.broker.url: https://profile.example/v1\nauth.broker.token: fixture-profile-token\n",
+		);
+
+		await withEnv(
+			{
+				OMP_AUTH_BROKER_URL: "https://other.example/v1",
+				OMP_AUTH_BROKER_TOKEN_FILE: credentialFile,
+			},
+			async () => {
+				await expect(resolveAuthBrokerConfig({ agentDir })).resolves.toEqual(credential);
+				await expect(resolveAuthBrokerConfig({ agentDir: path.join(agentDir, "other") })).resolves.toEqual(
+					credential,
+				);
+			},
+		);
+	});
+
+	test("does not let a file reach an undeclared test broker", async () => {
+		const credentialFile = path.join(agentDir, "broker.json");
+		await fs.writeFile(credentialFile, JSON.stringify({ url: "https://undeclared.example", token: "fixture" }), {
+			mode: 0o600,
+		});
+		using _broker = allowAuthBrokerForTests("https://other.example");
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: credentialFile }, async () => {
+			await expect(resolveAuthBrokerConfig({ agentDir })).resolves.toBeNull();
+		});
+	});
+
+	test("rejects an invalid explicit file without falling back to a different broker", async () => {
+		const credentialFile = path.join(agentDir, "broker.json");
+		await fs.writeFile(credentialFile, '{"url":"file:///not-an-http-broker","token":"fixture"}', { mode: 0o600 });
+		using _broker = allowAuthBrokerForTests("https://fallback.example");
+		await withEnv(
+			{
+				OMP_AUTH_BROKER_URL: "https://fallback.example/v1",
+				OMP_AUTH_BROKER_TOKEN: "fallback-token",
+				OMP_AUTH_BROKER_TOKEN_FILE: credentialFile,
+			},
+			async () => {
+				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
+				await Bun.write(credentialFile, JSON.stringify({ url: "https://file.example", token: "fixture\nbearer" }));
+				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
+				if (process.platform !== "win32") {
+					await Bun.write(credentialFile, JSON.stringify({ url: "https://file.example", token: "fixture" }));
+					for (const mode of [0o640, 0o620, 0o604, 0o602]) {
+						await fs.chmod(credentialFile, mode);
+						await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
+					}
+				}
+				await fs.unlink(credentialFile);
+				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
+			},
+		);
+	});
+
+	test("rejects an explicitly empty credential file path", async () => {
+		using _broker = allowAuthBrokerForTests("https://fallback.example");
+		await withEnv(
+			{
+				OMP_AUTH_BROKER_URL: "https://fallback.example",
+				OMP_AUTH_BROKER_TOKEN: "fallback-token",
+				OMP_AUTH_BROKER_TOKEN_FILE: "",
+			},
+			async () => {
+				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
+			},
+		);
+	});
+
+	test.skipIf(process.platform === "win32")("rejects a credential symlink without a no-follow open flag", async () => {
+		const original = path.join(agentDir, "broker.json");
+		const link = path.join(agentDir, "broker-link.json");
+		const credential = { url: "https://broker.example", token: "fixture-token" };
+		using _broker = allowAuthBrokerForTests(credential.url);
+		await fs.writeFile(original, JSON.stringify(credential), { mode: 0o600 });
+		await fs.symlink(original, link);
+
+		const noFollow = Object.getOwnPropertyDescriptor(constants, "O_NOFOLLOW")!;
+		Object.defineProperty(constants, "O_NOFOLLOW", { value: undefined });
+		try {
+			await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: original }, async () => {
+				await expect(resolveAuthBrokerConfig({ agentDir })).resolves.toEqual(credential);
+			});
+			await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: link }, async () => {
+				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
+			});
+		} finally {
+			Object.defineProperty(constants, "O_NOFOLLOW", noFollow);
+		}
+	});
+
+	test("rejects even empty credential URL queries and fragments with a safe explanation", async () => {
+		const file = path.join(agentDir, "broker.json");
+		for (const separator of ["?", "#"]) {
+			const url = `https://origin.example/${separator}`;
+			await fs.writeFile(file, JSON.stringify({ url, token: "fixture" }), { mode: 0o600 });
+			using _broker = allowAuthBrokerForTests(url);
+			await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("query or fragment");
+			});
+		}
+	});
+
+	test("describes malformed credential file input without its path or its contents", async () => {
+		const file = path.join(agentDir, "fixture-private-path");
+		const sentinel = "fixtureSecretCanarySeventeen";
+		using _broker = allowAuthBrokerForTests("https://origin.example");
+		for (const [data, explanation] of [
+			[`{\"url\":\"https://origin.example\",\"token\":${sentinel}}`, "valid JSON"],
+			[JSON.stringify({ url: sentinel, token: "fixture" }), "valid HTTP(S) URL"],
+			[JSON.stringify({ url: "https://origin.example", token: `${sentinel}\n` }), "nonempty bearer token"],
+		]) {
+			await fs.writeFile(file, data, { mode: 0o600 });
+			await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+				try {
+					await resolveAuthBrokerConfig({ agentDir });
+					throw new Error("accepted an invalid credential file");
+				} catch (error) {
+					expect(String(error)).toContain(explanation);
+					expect(String(error)).not.toContain(sentinel);
+					expect(String(error)).not.toContain(file);
+					expect(Bun.inspect(error)).not.toContain(sentinel);
+					expect(Bun.inspect(error)).not.toContain(file);
+					expect((error as Error).cause).toBeUndefined();
+				}
+			});
+		}
+	});
+
+	test("refuses a credential file over 1 MiB without its path or its bearer", async () => {
+		const file = path.join(agentDir, "fixture-private-path");
+		const credential = { url: "https://origin.example", token: "fixtureOversizedBearer31415" };
+		using _broker = allowAuthBrokerForTests(credential.url);
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			await fs.writeFile(file, JSON.stringify(credential), { mode: 0o600 });
+			expect(await resolveAuthBrokerConfig({ agentDir })).toEqual(credential);
+
+			// Discovery must not accept a file that outbound maskers would skip for size.
+			await fs.writeFile(file, JSON.stringify({ ...credential, padding: "x".repeat(1024 * 1024) }));
+			const error = await resolveAuthBrokerConfig({ agentDir }).then(
+				() => undefined,
+				(err: unknown) => err,
+			);
+			expect(error).toBeInstanceOf(AuthBrokerCredentialFileError);
+			for (const shown of [String(error), Bun.inspect(error)]) {
+				expect(shown).not.toContain(file);
+				expect(shown).not.toContain(credential.token);
+			}
+			expect((error as Error).cause).toBeUndefined();
+		});
+	});
+
+	test.skipIf(process.getuid === undefined)("rejects a private credential file owned by another user", async () => {
+		const file = path.join(agentDir, "owner.json");
+		const credential = { url: "https://origin.example", token: "fixture" };
+		using _broker = allowAuthBrokerForTests(credential.url);
+		await fs.writeFile(file, JSON.stringify(credential), { mode: 0o600 });
+		const owner = (await fs.stat(file)).uid;
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			expect(await resolveAuthBrokerConfig({ agentDir })).toEqual(credential);
+			const getuid = vi.spyOn(process, "getuid").mockReturnValue(owner + 1);
+			try {
+				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("owned by the client user");
+			} finally {
+				getuid.mockRestore();
+			}
+		});
+	});
+
+	test.skipIf(process.platform === "win32")("rejects a credential symlink with native no-follow mode", async () => {
+		const target = path.join(agentDir, "broker.json");
+		const link = path.join(agentDir, "link.json");
+		const credential = { url: "https://origin.example", token: "fixture" };
+		using _broker = allowAuthBrokerForTests(credential.url);
+		await fs.writeFile(target, JSON.stringify(credential), { mode: 0o600 });
+		await fs.symlink(target, link);
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: link }, async () => {
+			await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
+		});
+	});
+
+	test.skipIf(process.platform !== "linux" || !Bun.which("mkfifo"))(
+		"rejects a credential FIFO without blocking",
+		async () => {
+			const file = path.join(agentDir, "broker.fifo");
+			const create = Bun.spawnSync(["mkfifo", file], { stderr: "ignore" });
+			expect(create.exitCode).toBe(0);
+			using _broker = allowAuthBrokerForTests("https://origin.example");
+			await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+				const read = resolveAuthBrokerConfig({ agentDir }).then(
+					() => "accepted",
+					() => "refused",
+				);
+				// A blocked open is a syscall fake timers cannot advance; the deadline fires only on a regression.
+				const deadline = Promise.withResolvers<string>();
+				const timer = setTimeout(() => deadline.resolve("blocked"), 2_000);
+				try {
+					const outcome = await Promise.race([read, deadline.promise]);
+					if (outcome === "blocked") {
+						const unblock = await fs.open(file, constants.O_RDWR | constants.O_NONBLOCK);
+						try {
+							await read;
+						} finally {
+							await unblock.close();
+						}
+					}
+					expect(outcome).toBe("refused");
+				} finally {
+					clearTimeout(timer);
+				}
+			});
+		},
+	);
 
 	test("reads config.yaml when config.yml is absent and prefers config.yml when both exist", async () => {
 		using _yamlBroker = allowAuthBrokerForTests("https://a.example");

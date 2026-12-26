@@ -639,6 +639,26 @@ export function writeTerminalBreadcrumb(
 	}
 }
 
+/**
+ * Clear `fresh` only if this terminal still records the exact cwd and session
+ * file. A delayed sealed or held publication must not replace a later session's
+ * pointer or recreate a missing/unreadable breadcrumb. The synchronous check
+ * and write prevent in-process interleaving, not cross-process filesystem races.
+ */
+export function materializeTerminalBreadcrumb(cwd: string, sessionFile: string, scope?: CustomSessionFileScope): void {
+	const terminalId = getTerminalId();
+	if (!terminalId) return;
+
+	try {
+		const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId);
+		const current = parseTerminalBreadcrumb(fs.readFileSync(breadcrumbFile, "utf8"));
+		if (!current?.fresh || current.cwd !== cwd || current.sessionFile !== sessionFile) return;
+		writeTerminalBreadcrumb(cwd, sessionFile, false, scope);
+	} catch (err) {
+		if (!isEnoent(err)) logger.debug("Terminal breadcrumb materialization failed", { err });
+	}
+}
+
 export interface TerminalBreadcrumb {
 	cwd: string;
 	sessionFile: string;
@@ -673,7 +693,8 @@ export async function readTerminalBreadcrumbEntry(): Promise<TerminalBreadcrumb 
 
 		// Through the configured storage: under `session.storage: sql` the
 		// target is a row, and a filesystem check would drop every breadcrumb.
-		const exists = defaultSessionStorage().existsSync(sessionFile);
+		// Asynchronously: a key-indexed store reads the row by its key when it has not loaded it.
+		const exists = await defaultSessionStorage().exists(sessionFile);
 		// A materialized target resumes normally; a missing target is honored only
 		// for a never-written lazy fresh-session boundary.
 		if (exists || fresh) return { cwd: breadcrumbCwd, sessionFile, exists, fresh, cwdIdentity };

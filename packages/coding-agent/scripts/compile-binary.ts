@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import type { BunPlugin } from "bun";
 // Deep import: the pi-utils barrel loads the host native addon, which is
 // absent on cross-compiling release runners.
 import { APP_NAME, USER_AGENT, VERSION } from "@oh-my-pi/pi-utils/dirs";
@@ -16,6 +17,24 @@ export const COMPILED_EXTERNAL_DEPENDENCIES: readonly string[] = Object.freeze([
 	"fastembed",
 	"onnxruntime-node",
 ]);
+
+/**
+ * The release tag a build names its output by (utils' BUILD_VERSION, `omp --version`): the
+ * build's `OMP_BUILD_VERSION`, e.g. a fork's "v18.18.6-sami.20261215-204018", without the v;
+ * undefined when unset or blank.
+ */
+export function releaseBuildVersion(env: Readonly<Record<string, string | undefined>> = Bun.env): string | undefined {
+	return env.OMP_BUILD_VERSION?.trim().replace(/^v/, "") || undefined;
+}
+
+/**
+ * The define that compiles a build version into a bundle: the stamp, or an empty string without
+ * one, so the environment a build runs in can never supply `PI_BUILD_VERSION`. The compiled
+ * binary and the npm bundle (scripts/bundle-dist.ts) both take it.
+ */
+export function buildVersionDefine(buildVersion: string | undefined): Record<string, string> {
+	return { "process.env.PI_BUILD_VERSION": JSON.stringify(buildVersion ?? "") };
+}
 
 /** Inputs shared by local and release coding-agent binary builds. */
 export interface CodingAgentCompileOptions {
@@ -38,6 +57,14 @@ export interface CodingAgentCompileOptions {
 	readonly minifyIdentifiers?: boolean;
 	/** Disable Bun's built-in Darwin signing before the caller re-signs. */
 	readonly skipBuiltinCodesign?: boolean;
+	/** Additional source-backed instrumentation for dedicated test builds; release builds pass none. */
+	readonly plugins?: readonly BunPlugin[];
+	/**
+	 * The version the binary names itself by (`omp --version`, utils' BUILD_VERSION), e.g. a fork's
+	 * release tag. Compiled in as `process.env.PI_BUILD_VERSION`, empty when omitted, so the
+	 * running environment can never set it.
+	 */
+	readonly buildVersion?: string;
 }
 
 /** omp's Windows executable identity, stamped over Bun's. */
@@ -73,6 +100,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
+				...buildVersionDefine(options.buildVersion),
 			},
 			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:
 			// `omp --version` 256 ms -> 30 ms on M4 Max (+52 MB binary).
@@ -89,7 +117,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				identifiers: options.minifyIdentifiers ?? false,
 				keepNames: true,
 			},
-			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin()],
+			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin(), ...(options.plugins ?? [])],
 			compile: {
 				// Bun's process-wide fetch User-Agent default. Any explicit
 				// provider fingerprint (Anthropic/Codex OAuth) still wins.

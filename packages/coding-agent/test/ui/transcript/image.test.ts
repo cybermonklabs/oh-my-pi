@@ -9,20 +9,23 @@ import {
 } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
+import { getBlob, registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { __saveDirsForTests, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { bindEffects } from "../../../src/config/registry";
 import { Settings } from "../../../src/config/settings";
 import { cfgTuiMaxInlineImageColumns, cfgTuiMaxInlineImageRows } from "../../../src/modes/settings";
+import { BlobStore } from "../../../src/session/blob-store";
 import "../../../src/ui/styles/tools/block";
 import "../../../src/ui/styles/tools/read";
 import "../../../src/ui/styles/transcript/exec-run";
 import { readPresenter } from "../../../src/ui/tools/read";
 import { ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
-import { followInlineImageLimits, ImageNode } from "../../../src/ui/transcript/messages/image";
+import { followInlineImageLimits, imageBlob, ImageNode } from "../../../src/ui/transcript/messages/image";
 import { ToolBlock, ToolCall, type ToolCallResult } from "../../../src/ui/transcript/tool-block";
 import { withLargeMetadata } from "../../helpers/jpeg-metadata";
 
@@ -258,3 +261,32 @@ test("a native read puts the capped non-image file preview before its content an
 	setNativeRenderingForTest(false);
 	expect(node.children().map(child => child.kind)).toEqual(["code", "text"]);
 });
+
+test.each(["unregistered", "already registered"] as const)(
+	"refuses mismatched cached preview bytes without changing their registry ownership (%s)",
+	async registration => {
+		using temp = TempDir.createSync("@preview-cache-mismatch-");
+		using _dirs = { [Symbol.dispose]: __saveDirsForTests() };
+		setAgentDir(temp.path());
+		const requested = Buffer.concat([Buffer.from(RED_PNG, "base64"), Buffer.from(`requested ${registration}`)]);
+		const rejected = Buffer.concat([Buffer.from(RED_PNG, "base64"), Buffer.from(`rejected ${registration}`)]);
+		const rejectedHash = new Bun.SHA256().update(rejected).digest("hex");
+		const store = new BlobStore(getBlobsDir());
+		const saved = await store.put(requested);
+		await Bun.write(saved.path, rejected);
+		expect(getBlob(saved.hash)).toBeUndefined();
+		expect(getBlob(rejectedHash)).toBeUndefined();
+		try {
+			if (registration === "already registered") registerBlob(rejected, "image/png");
+			const owner = getBlob(rejectedHash);
+
+			expect(imageBlob({ data: saved.ref, mimeType: "image/png" })).toBeUndefined();
+
+			expect(getBlob(saved.hash)).toBeUndefined();
+			expect(getBlob(rejectedHash)).toBe(owner);
+		} finally {
+			releaseBlob(rejectedHash);
+			releaseBlob(saved.hash);
+		}
+	},
+);

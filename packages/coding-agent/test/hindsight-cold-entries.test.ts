@@ -231,7 +231,7 @@ describe("Hindsight per-turn reads of a session whose older bodies are cold", ()
 		// A message already retained is rewritten in place (as an elide does): the next retain starts over.
 		const kept = cold.getEntry(`a${KEPT}`);
 		if (kept?.type !== "message" || kept.message.role !== "assistant") throw new Error("kept answer missing");
-		kept.message.content = [{ type: "text", text: "kept answer rewritten" }];
+		(kept.message as AssistantMessage).content = [{ type: "text", text: "kept answer rewritten" }];
 		invalidateMessageCache(kept.message);
 		cold.appendMessage({ role: "user", content: "u-last", timestamp: 6 });
 		await endRun();

@@ -71,6 +71,7 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment): JSXNode 
 	// A loading attachment's chip is drawn anew once it lands (a new atom), with its picture.
 	const progress = attachment?.progress;
 	const loading = progress !== undefined && untrack(progress) !== undefined;
+	const blob = !loading && atom.image ? draftImageBlob(atom.image) : undefined;
 	return (
 		<card
 			key={String(atom.id)}
@@ -92,9 +93,9 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment): JSXNode 
 				/>
 			) : loading ? (
 				<spinner />
-			) : atom.image ? (
+			) : blob ? (
 				<image
-					blob={draftImageBlob(atom.image)}
+					blob={blob}
 					w={size?.w}
 					h={size?.h}
 					alt={atom.label}

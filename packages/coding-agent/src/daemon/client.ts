@@ -31,6 +31,7 @@ import {
 	compareDaemonBuilds,
 	DAEMON_DIR_ENV,
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_START_TIMEOUT_MS,
 	DAEMON_TCP_ENV,
 	DAEMON_WORKER_ARG,
 	type DaemonClient,
@@ -59,9 +60,14 @@ export { canonicalProjectDir };
 
 /** Per-attempt dial timeout. */
 const DIAL_TIMEOUT_MS = 250;
-/** How long a freshly spawned (or re-exec'ing, or exiting) daemon gets to start answering. */
-const START_TIMEOUT_MS = 10_000;
 const DIAL_RETRY_MS = 50;
+/**
+ * How long a connect waits for the daemon to answer the hello on its first connection before it also dials again;
+ * each further unanswered connection doubles it (1 s, 2 s, 4 s). Every unanswered connection stays open until one
+ * is answered or the connect window ends, so a listener that never answers delays a successor by one wait, and a
+ * slow daemon's answer still counts.
+ */
+const FIRST_ANSWER_MS = 1_000;
 /**
  * Spawn again when nothing answered this long after the last spawn: that daemon
  * may have lost the lock to one that was still exiting. Also how long one
@@ -116,12 +122,11 @@ interface PendingRequest {
 }
 
 /**
- * How a connection attempt reaches a daemon:
- * - `probe`: one dial, never spawn;
+ * How a connect that may dial again reaches a daemon:
  * - `await`: keep dialing (a daemon is re-exec'ing in place), never spawn;
- * - `start`: keep dialing, spawning the daemon whenever nothing answers.
+ * - `start`: keep dialing, spawning the daemon whenever nothing listens.
  */
-type DialMode = "probe" | "await" | "start";
+type DialMode = "await" | "start";
 
 interface ConnectOptions {
 	/** Start the daemon when nothing answers. */
@@ -251,7 +256,7 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined, o
 
 function unreachableError(lastError: Error | undefined): Error {
 	return new Error(
-		`The omp daemon did not answer at ${daemonAddress()} within ${START_TIMEOUT_MS / 1000}s: ` +
+		`The omp daemon did not answer at ${daemonAddress()} within ${DAEMON_START_TIMEOUT_MS / 1000}s: ` +
 			`${lastError?.message ?? "endpoint unavailable"}. Runtime dir: ${daemonDir()}. ` +
 			"Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it.",
 	);
@@ -280,15 +285,23 @@ function isWelcome(value: unknown): value is DaemonWelcome {
 	);
 }
 
-/** Start `conn`, send the hello and resolve with the welcome; later lines go to `handlers`. */
-function handshake(conn: IpcConnection, token: string, handlers: LinkHandlers): Promise<Link> {
+/**
+ * Start `conn`, send the hello and resolve with the welcome; later lines go to `handlers`. Gives up, closing
+ * `conn`, after `timeoutMs`.
+ */
+function handshake(
+	conn: IpcConnection,
+	token: string,
+	handlers: LinkHandlers,
+	timeoutMs = HELLO_TIMEOUT_MS,
+): Promise<Link> {
 	const { promise, resolve, reject } = Promise.withResolvers<Link>();
 	const { promise: closed, resolve: markClosed } = Promise.withResolvers<void>();
 	let welcomed = false;
 	const timer = setTimeout(() => {
 		conn.destroy();
 		reject(new DaemonTimeoutError("The omp daemon did not answer the hello"));
-	}, HELLO_TIMEOUT_MS);
+	}, timeoutMs);
 	conn.start(
 		line => {
 			if (welcomed) {
@@ -430,6 +443,8 @@ class DaemonConnection implements DaemonClient {
 	#closed = false;
 	#reconnectTimer: NodeJS.Timeout | undefined;
 	#reconnectDelayMs = RECONNECT_MIN_MS;
+	/** Wakes every wait of a connect in progress when the client closes. */
+	readonly #closeWaiters = new Set<() => void>();
 	#replayTimer: NodeJS.Timeout | undefined;
 	/** Re-asks a busy daemon to `upgrade`; tied to `#upgradeRetryLink`. */
 	#upgradeRetryTimer: NodeJS.Timeout | undefined;
@@ -482,7 +497,8 @@ class DaemonConnection implements DaemonClient {
 			// Another client's `upgrade` (or a shutdown) began: retry once against the successor.
 			if (!(error instanceof DaemonRejectedError) || error.message !== DAEMON_RESTARTING) throw error;
 			const link = this.#link;
-			if (link) await untilAborted(Promise.race([link.closed, Bun.sleep(START_TIMEOUT_MS)]), signal, operation.op);
+			if (link)
+				await untilAborted(Promise.race([link.closed, Bun.sleep(DAEMON_START_TIMEOUT_MS)]), signal, operation.op);
 			return this.#request(operation, signal);
 		}
 	}
@@ -532,7 +548,10 @@ class DaemonConnection implements DaemonClient {
 		this.#pending.set(id, pending);
 		this.#updateRef();
 		conn.send(JSON.stringify({ id, ...operation }));
-		return (await promise) as DaemonResult<O["op"]>;
+		const result = (await promise) as DaemonResult<O["op"]>;
+		// A served request shows the connection works: only now does the reconnect delay start over.
+		this.#reconnectDelayMs = RECONNECT_MIN_MS;
+		return result;
 	}
 
 	open(request: OpenRequest, signal?: AbortSignal): Promise<OpenResult> {
@@ -695,6 +714,8 @@ class DaemonConnection implements DaemonClient {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		for (const wake of this.#closeWaiters) wake();
+		this.#closeWaiters.clear();
 		clearTimeout(this.#reconnectTimer);
 		this.#reconnectTimer = undefined;
 		clearTimeout(this.#replayTimer);
@@ -722,89 +743,245 @@ class DaemonConnection implements DaemonClient {
 
 	async #connectOnce(): Promise<void> {
 		let token: string;
+		// A close stops the wait for these reads, not the reads themselves, which end on their own.
 		if (this.#options.spawn) {
 			// Read per attempt: a deleted runtime dir needs a fresh token before any daemon can start.
-			token = await readOrCreateToken();
+			token = await this.#untilClosed(readOrCreateToken());
 		} else {
 			// Never create anything for a daemon that may not exist.
-			const existing = await readToken();
+			const existing = await this.#untilClosed(readToken());
 			if (!existing) throw new Error("No omp daemon is running");
 			token = existing;
 		}
-		let link = await this.#establish(token, this.#options.spawn ? "start" : "probe");
+		let link = this.#options.spawn ? await this.#establish(token, "start") : await this.#probe(token);
 		if (this.#options.upgrade && isOlderBuild(link.welcome.daemon.build)) {
 			link = await this.#upgrade(link, token);
 		}
 		const reconnected = this.#connectedOnce;
 		this.#connectedOnce = true;
-		this.#reconnectDelayMs = RECONNECT_MIN_MS;
 		this.#updateRef();
 		if (reconnected) this.#afterReconnect();
 	}
 
+	/** One dial and hello: a probe never dials again or starts a daemon. */
+	async #probe(token: string): Promise<Link> {
+		const conn = await this.#untilClosed(dial(), late => late.destroy());
+		const candidates = new Set([conn]);
+		try {
+			this.#throwIfClosed();
+			const link = await this.#untilClosed(
+				handshake(conn, token, { onLine: line => this.#onLine(line), onClose: () => this.#onClose(conn) }),
+			);
+			this.#adopt(link, candidates);
+			return link;
+		} finally {
+			for (const candidate of candidates) candidate.destroy();
+		}
+	}
+
 	/**
-	 * Dial and hello until a daemon welcomes this client. In `start` mode a
-	 * daemon re-exec'ing in place is waited for; otherwise the client holding
-	 * the shared launch claim spawns one, and the daemon's single-instance lock
-	 * settles any remaining race. A daemon that refuses new clients while it
-	 * exits is waited out, then replaced when `mode` is `start`.
+	 * Dial and hello until a daemon welcomes this client, within one connect window. Every connection dialled
+	 * stays open until one is welcomed or the window ends, so a slow daemon's welcome still wins while the client
+	 * dials again beside it, and a listener that never answers does not hold the whole window. In `start` mode,
+	 * when a dial finds nothing listening, the client holding the shared launch claim spawns a daemon, and the
+	 * daemon's single-instance lock settles any remaining race; in `await` mode a daemon re-exec'ing in place is
+	 * waited for. A daemon that refuses new clients while it exits is waited out, then replaced in `start` mode.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
-		// Monotonic clock: a wall-clock step neither holds the wait past START_TIMEOUT_MS nor ends it early.
-		const deadline = performance.now() + START_TIMEOUT_MS;
-		let launchCheckedAt: number | undefined;
+		// Monotonic clock: a wall-clock step neither holds the wait past the window nor ends it early.
+		const deadline = performance.now() + DAEMON_START_TIMEOUT_MS;
+		// Every connection dialled and not yet taken; each stays open until one is taken or the window ends.
+		const candidates = new Set<IpcConnection>();
+		// Welcomed candidates, in welcome order. One that has closed since is skipped when taking one.
+		const welcomed: Link[] = [];
+		let refused: Error | undefined;
 		let lastError: Error | undefined;
-		for (;;) {
-			let conn: IpcConnection | undefined;
-			try {
-				conn = await dial();
-			} catch (error) {
-				lastError = toError(error);
-				// Starting a daemon cannot make a denied endpoint accessible.
-				if (mode === "probe" || isEacces(lastError) || hasFsCode(lastError, "EPERM")) throw lastError;
+		let launchCheckedAt: number | undefined;
+		// Settles at each welcome, refusal or candidate end, then is armed again.
+		let changed = Promise.withResolvers<void>();
+		const notify = (): void => {
+			const settled = changed;
+			changed = Promise.withResolvers<void>();
+			settled.resolve();
+		};
+		/**
+		 * Make the first welcomed candidate still open this client's connection, in the one synchronous step that
+		 * checks it is open, so no close made from JavaScript (a close callback, the client's own close) lands
+		 * between the check and the install. A peer close the native side records meanwhile can: that connection
+		 * then dies just after it was taken, as one can at any later moment. A candidate that died before the check
+		 * is skipped. A refusal counts only when no welcomed candidate is open: a daemon that serves the client wins
+		 * over another's refusal.
+		 */
+		const adoptWelcomed = (): Link | undefined => {
+			for (;;) {
+				const link = welcomed.shift();
+				if (!link) break;
+				if (link.conn.closed) {
+					candidates.delete(link.conn);
+					continue;
+				}
+				this.#adopt(link, candidates);
+				return link;
+			}
+			if (refused) throw refused;
+			return undefined;
+		};
+		/**
+		 * Adopt a welcomed candidate, or give up once `ms` pass or `ended` settles. The wait ends on its timer: a
+		 * timer can fire slightly before the clock reaches its time, so a wait cut to the window's end can end just
+		 * before it (the loop's deadline checks account for that).
+		 */
+		const adoptNext = async (ms: number, ended?: Promise<void>): Promise<Link | undefined> => {
+			const deadlineAt = performance.now() + Math.max(0, ms);
+			for (;;) {
+				const link = adoptWelcomed();
+				if (link) return link;
+				const left = deadlineAt - performance.now();
+				if (left <= 0) return undefined;
+				const elapsed = Promise.withResolvers<boolean>();
+				const timer = setTimeout(() => elapsed.resolve(true), left);
+				try {
+					const waits = [changed.promise.then(() => false), elapsed.promise];
+					if (ended) waits.push(ended.then(() => true));
+					if (await this.#untilClosed(Promise.race(waits))) return adoptWelcomed();
+				} finally {
+					clearTimeout(timer);
+				}
+			}
+		};
+		let answerMs = FIRST_ANSWER_MS;
+		try {
+			for (;;) {
+				if (performance.now() >= deadline) break;
+				this.#throwIfClosed();
+				let dialled: IpcConnection | undefined;
+				let ended: Promise<void> | undefined;
+				try {
+					dialled = await this.#untilClosed(dial(), late => late.destroy());
+					const conn = dialled;
+					// Owned from here: the close check before the hello and every exit's cleanup both see it.
+					candidates.add(conn);
+					this.#throwIfClosed();
+					ended = handshake(
+						conn,
+						token,
+						{ onLine: line => this.#onLine(line), onClose: () => this.#onClose(conn) },
+						Math.max(0, deadline - performance.now()),
+					).then(
+						link => {
+							welcomed.push(link);
+							notify();
+						},
+						(error: unknown) => {
+							candidates.delete(conn);
+							if (error instanceof DaemonTransientError) {
+								// The answering daemon was exiting; the next one may need spawning.
+								lastError = error;
+								launchCheckedAt = undefined;
+							} else if (error instanceof DaemonTimeoutError) {
+								lastError = error;
+							} else {
+								refused = toError(error);
+							}
+							notify();
+						},
+					);
+				} catch (error) {
+					if (this.#closed) throw error;
+					lastError = toError(error);
+					// Starting a daemon cannot make a denied endpoint accessible.
+					if (isEacces(lastError) || hasFsCode(lastError, "EPERM")) throw lastError;
+				}
+				if (dialled) {
+					// A welcome on any open candidate, this candidate's end, or this attempt's share of the window;
+					// then dial again beside the candidates still open.
+					const link = await adoptNext(Math.min(answerMs, deadline - performance.now()), ended);
+					if (link) return link;
+					if (candidates.has(dialled)) answerMs *= 2;
+				}
+				// A welcome that arrived while this pass dialled is read before anything else, also after a failed
+				// dial: a daemon is started only while nothing has answered.
+				const answered = adoptWelcomed();
+				if (answered) return answered;
+				if (performance.now() >= deadline) break;
+				this.#throwIfClosed();
+				// Start a daemon when a dial found nothing listening, and only while a dial can still follow the wait
+				// after the start.
 				if (
 					mode === "start" &&
-					(launchCheckedAt === undefined || performance.now() - launchCheckedAt >= RESPAWN_MS)
+					!dialled &&
+					(launchCheckedAt === undefined || performance.now() - launchCheckedAt >= RESPAWN_MS) &&
+					deadline - performance.now() > DIAL_RETRY_MS
 				) {
 					// A recent failed start (ours or any other caller's) holds back the next one.
-					const failure = await readStartFailure();
+					const failure = await this.#untilClosed(readStartFailure());
+					// A welcome that landed during the read wins over a recorded failure.
+					const welcomedDuringRead = adoptWelcomed();
+					if (welcomedDuringRead) return welcomedDuringRead;
 					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
 					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
 						throw startBackoffError(failure);
 					}
 					launchCheckedAt = performance.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
+					const launch =
+						!(await this.#untilClosed(liveHandover())) &&
+						(await this.#untilClosed(claimDaemonLaunch(RESPAWN_MS)));
+					this.#throwIfClosed();
+					// The checks take time: a welcome that landed meanwhile wins, and a start the window no longer
+					// leaves time to dial is not made.
+					const welcomedDuringChecks = adoptWelcomed();
+					if (welcomedDuringChecks) return welcomedDuringChecks;
+					if (launch && deadline - performance.now() > DIAL_RETRY_MS) spawnDaemon();
 				}
+				const link = await adoptNext(Math.min(DIAL_RETRY_MS, deadline - performance.now()));
+				if (link) return link;
 			}
-			if (conn) {
-				try {
-					return await this.#bind(conn, token);
-				} catch (error) {
-					if (!(error instanceof DaemonTransientError) || mode === "probe") throw error;
-					// The answering daemon was exiting; the next one may need spawning.
-					lastError = error;
-					launchCheckedAt = undefined;
-				}
-			}
-			if (performance.now() >= deadline) throw unreachableError(lastError);
-			await Bun.sleep(DIAL_RETRY_MS);
+		} finally {
+			for (const conn of candidates) conn.destroy();
 		}
+		throw unreachableError(lastError);
 	}
 
-	async #bind(conn: IpcConnection, token: string): Promise<Link> {
-		const link = await handshake(conn, token, {
-			onLine: line => this.#onLine(line),
-			onClose: () => this.#onClose(conn),
-		});
-		if (this.#closed) {
-			conn.destroy();
-			throw new Error("Daemon client closed");
-		}
+	/**
+	 * Make the welcomed `link` this client's connection, unless the client closed meanwhile (the connection then
+	 * stays a candidate, which the caller closes), and close every other candidate in the same step.
+	 */
+	#adopt(link: Link, candidates: Set<IpcConnection>): void {
+		this.#throwIfClosed();
+		candidates.delete(link.conn);
+		for (const other of candidates) other.destroy();
+		candidates.clear();
 		this.#link = link;
 		this.#welcome = link.welcome;
 		this.#updateRef();
-		return link;
+	}
+
+	#throwIfClosed(): void {
+		if (this.#closed) throw new Error("Daemon client is closed");
+	}
+
+	/**
+	 * `work`'s outcome, or a rejection as soon as the client closes. A value `work` yields after the close goes
+	 * to `discard`.
+	 */
+	#untilClosed<T>(work: Promise<T>, discard?: (late: T) => void): Promise<T> {
+		const { promise, resolve, reject } = Promise.withResolvers<T>();
+		const wake = (): void => reject(new Error("Daemon client is closed"));
+		if (this.#closed) wake();
+		else this.#closeWaiters.add(wake);
+		work.then(
+			value => {
+				this.#closeWaiters.delete(wake);
+				if (this.#closed) discard?.(value);
+				else resolve(value);
+			},
+			(error: unknown) => {
+				this.#closeWaiters.delete(wake);
+				reject(error);
+			},
+		);
+		return promise;
 	}
 
 	/** Ask an older daemon to re-exec into this build, then dial its successor. */
@@ -825,7 +1002,7 @@ class DaemonConnection implements DaemonClient {
 		try {
 			await withTimeout(
 				link.closed,
-				START_TIMEOUT_MS,
+				DAEMON_START_TIMEOUT_MS,
 				"The omp daemon did not restart after an upgrade request; keeping the older build",
 			);
 		} catch (error) {
@@ -1167,6 +1344,8 @@ class DaemonConnection implements DaemonClient {
 }
 
 let shared: Promise<DaemonConnection> | undefined;
+/** The client behind {@link shared}, so a close can end its connect instead of waiting it out. */
+let sharedClient: DaemonConnection | undefined;
 let cancelExitCleanup: (() => void) | undefined;
 
 /**
@@ -1182,10 +1361,14 @@ export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
 		pending.catch(() => client.close());
 	} else {
 		shared = pending;
+		sharedClient = client;
 		pending.then(bindBoardEntries, () => {});
 		pending.catch(() => {
 			client.close();
-			if (shared === pending) shared = undefined;
+			if (shared === pending) {
+				shared = undefined;
+				sharedClient = undefined;
+			}
 		});
 		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
 	}
@@ -1317,16 +1500,13 @@ export function registerOnBoard(entry: BoardEntryInit): BoardEntry {
 
 /** Close the process-shared daemon connection; its leases end with it. */
 export async function closeDaemonClient(): Promise<void> {
-	const pending = shared;
+	const client = sharedClient;
 	shared = undefined;
+	sharedClient = undefined;
 	cancelExitCleanup?.();
 	cancelExitCleanup = undefined;
-	if (!pending) return;
-	try {
-		(await pending).close();
-	} catch {
-		// It never connected.
-	}
+	// A connect still under way ends at once; waiting for it would hold the caller for its whole window.
+	client?.close();
 }
 
 /**

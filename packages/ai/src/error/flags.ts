@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { isTransientErrnoCode, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
 import type { Api, AssistantMessage, Usage } from "../types";
@@ -269,10 +270,15 @@ const EMPTY_RESPONSE_PATTERN = /\bthought-only response without final output\b/i
 export const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE\b/i;
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
 /**
- * OpenAI's refusal of content it flags for cybersecurity risk: the `cyber_policy` code, and the sentences
- * its message carries when a body or event arrives without that code.
+ * OpenAI's refusal of content it flags for cybersecurity risk, as text carries it: the `cyber_policy` code in a code
+ * position (`code=cyber_policy`, a body's `"code": "cyber_policy"`), or a sentence OpenAI's message carries when a
+ * body or event arrives without that code. The bare word anywhere else (a provider name, a model id, a guard's
+ * reason) is no refusal.
  */
-const CYBER_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
+const CYBER_POLICY_PATTERN =
+	/\bcode\b["']?\s*[:=]\s*["']?cyber_policy\b|trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
+/** OpenAI's refusal as a structured `code` field carries it. */
+const CYBER_POLICY_CODE = /^cyber_policy$/i;
 /**
  * Gemini's per-user quota endpoint refusing an account whose subscription does
  * not cover it ("… requires an active Google AI … subscription"). Another
@@ -984,7 +990,7 @@ export function classify(error: unknown, api?: Api): number {
 				kinds |= kindsFromId(link.errorId);
 			}
 			if ("code" in link && typeof link.code === "string") {
-				if (CYBER_POLICY_PATTERN.test(link.code)) {
+				if (CYBER_POLICY_CODE.test(link.code)) {
 					kinds |= Flag.ContentBlocked;
 				} else if (ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.code)) {
 					kinds |= Flag.AccountPolicy;
@@ -1096,6 +1102,8 @@ export function classify(error: unknown, api?: Api): number {
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
 
+	// A held call sent nothing, so no provider judged its content, whatever its reason's text reads as.
+	if (isHeldModelCall(error)) kinds &= ~Flag.ContentBlocked;
 	return kinds !== 0 ? create(withoutContradictedConnection(kinds, status(error))) : (status(error) ?? 0);
 }
 
@@ -1115,18 +1123,99 @@ export function isAccountPolicyError(error: unknown, api?: Api): boolean {
 }
 
 /**
+ * The field that records a model call a model-call guard held (`model-call-guard.ts`) on its failure: each
+ * `ModelCallRefusedError`, and the failed reply a held call ends with (`AssistantMessage.heldByModelCallGuard`). A
+ * field, so every copy of the reply and the session file keep it; never its text.
+ */
+const HELD_FIELD = "heldByModelCallGuard";
+
+/** An object that can carry the held field. */
+type HeldCarrier = { heldByModelCallGuard?: true };
+
+function setHeld(failure: object): void {
+	(failure as HeldCarrier)[HELD_FIELD] = true;
+}
+
+/** One model call, across its awaits and timers: the model it calls, and whether a guard held it. */
+interface ModelCallState {
+	readonly provider: string;
+	readonly model: string;
+	held: boolean;
+}
+
+const modelCallScope = new AsyncLocalStorage<ModelCallState>();
+
+/**
+ * Runs one model call to `model` (`guardModelCall`, `guardModelRequest`), its guard reads included: a hold of that
+ * model met anywhere inside it marks the failed reply the call ends with ({@link markReplyOfHeldModelCall}), whichever
+ * transport builds that reply. A hold of another model (a nested call, a tool's call inside the stream) marks only
+ * the call it holds, which runs in its own scope.
+ */
+export function runModelCall<T>(model: { provider: string; id: string }, fn: () => T): T {
+	return modelCallScope.run({ provider: model.provider, model: model.id, held: false }, fn);
+}
+
+/** Records `failure` as the failure of a model call a guard held: no request went out for it. */
+export function markHeldModelCall(failure: object): void {
+	setHeld(failure);
+	const call = modelCallScope.getStore();
+	if (!call) return;
+	const held = failure as { provider?: unknown; model?: unknown };
+	if (held.provider === call.provider && held.model === call.model) call.held = true;
+}
+
+/**
+ * Marks `reply`, the failed reply a model call ends with, as held when a guard held that call: a held send ends the
+ * call, so its failure is the hold's, though a transport built the reply from the hold's error itself. The assistant
+ * event stream calls it for every failed reply.
+ */
+export function markReplyOfHeldModelCall(reply: object): void {
+	if (modelCallScope.getStore()?.held) setHeld(reply);
+}
+
+/**
+ * `message` without the held field, for the context an api receives (`stream` and `streamSimple`): the field is
+ * omp's own record and never reaches a provider request. Returns `message` itself when it carries none.
+ */
+export function withoutHeldModelCallMark<T extends object>(message: T): T {
+	if (!(HELD_FIELD in message)) return message;
+	const { [HELD_FIELD]: _held, ...rest } = message as T & HeldCarrier;
+	return rest as T;
+}
+
+/**
+ * Whether `error`, or a cause it wraps (a native compaction failure's, say), is the failure of a model call a guard
+ * held ({@link markHeldModelCall}). No request went out, so no provider judged it.
+ */
+export function isHeldModelCall(error: unknown): boolean {
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== null && typeof link === "object" && !seen.has(link)) {
+		if ((link as HeldCarrier)[HELD_FIELD] === true) return true;
+		seen.add(link);
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
+}
+
+/**
  * Whether `error` (an error, its causes, an assistant message or a message string) is OpenAI's
  * `cyber_policy` refusal. No credential, route or retry cures it, and every copy sent again adds a
  * refusal to the organization's record, so a caller ends the model call instead of sending it again.
+ *
+ * It is read from the error's code: a `code` field, the code in a code position of the text, or OpenAI's own
+ * sentence for it ({@link CYBER_POLICY_PATTERN}); never from the word in a provider name, a model id or a reason. A
+ * call a model-call guard held ({@link isHeldModelCall}) is no refusal, whatever its reason carries.
  */
 export function isCyberPolicyRefusal(error: unknown): boolean {
+	if (isHeldModelCall(error)) return false;
 	const seen = new Set<object>();
 	let link: unknown = error;
 	while (link !== undefined && link !== null) {
 		if (typeof link === "string") return CYBER_POLICY_PATTERN.test(link);
 		if (typeof link !== "object" || seen.has(link)) return false;
 		seen.add(link);
-		if ("code" in link && typeof link.code === "string" && CYBER_POLICY_PATTERN.test(link.code)) return true;
+		if ("code" in link && typeof link.code === "string" && CYBER_POLICY_CODE.test(link.code)) return true;
 		if (
 			"errorMessage" in link &&
 			typeof link.errorMessage === "string" &&
@@ -1404,7 +1493,8 @@ export function isGitHubCopilotPolicyDenial(
 /**
  * Classify a failed turn from its stored fields. Reads `errorMessage`, the
  * failure's own text; omp's display text (`errorDisplayMessage`) never feeds
- * classification.
+ * classification. A held call's reply (`heldByModelCallGuard`) carries no
+ * blocked-content flag, whatever its text reads as.
  */
 export function classifyMessage(message: {
 	api?: Api;
@@ -1414,6 +1504,7 @@ export function classifyMessage(message: {
 	errorMessage?: string;
 	errorStatus?: number;
 	errorRetryAfterMs?: number;
+	heldByModelCallGuard?: true;
 }): number {
 	const existingId = message.errorId;
 	const currentStatus = message.errorStatus ?? statusFromId(existingId);
@@ -1446,6 +1537,8 @@ export function classifyMessage(message: {
 		// auto-retry would loop. Strip Transient so the recovery message surfaces immediately.
 		kinds &= ~Flag.Transient;
 	}
+	// A held call sent nothing, so no provider judged its content, whatever its reason's text reads as.
+	if (isHeldModelCall(message)) kinds &= ~Flag.ContentBlocked;
 	kinds = withoutContradictedConnection(kinds, currentStatus);
 	const id = kinds !== 0 ? create(kinds) : (statusFromId(textId) ?? statusFromId(existingId) ?? currentStatus ?? 0);
 

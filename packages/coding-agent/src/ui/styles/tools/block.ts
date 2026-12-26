@@ -25,7 +25,7 @@ import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
-import { imageLabel, paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
+import { imageLabel, imageRows, paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
 import { terminalPaddingX } from "../terminal-padding";
 import { tint, tintRow } from "./default";
 import { imageLink, resultPictures } from "./file-common";
@@ -54,19 +54,26 @@ function withContext(
 
 /** The look of `node` without the transcript's margins (a `tools/<name>` view). */
 export function paintToolLook(node: UiNode, cx: PaintContext): Block {
-	return linkImagePlaceholders(node, cx, withPictures(node, cx, lookFor(node).paint(node, cx)));
+	return withPictures(node, cx, linkImagePlaceholders(node, cx, lookFor(node).paint(node, cx)));
 }
 
 /** `block` with the result images it draws as pictures under it (placeholder text where one cannot be drawn). */
 function withPictures(node: UiNode, cx: PaintContext, block: Block): Block {
 	const pictures = resultPictures(node, cx);
 	if (pictures.length === 0) return block;
-	const links = toolProps(node).term?.imageLinks;
+	const links = toolProps(node).term?.imageLinks?.filter(link => link.blob);
 	const rows = [...block.rows];
 	pictures.forEach((picture, i) => {
-		const text = links?.[i]?.text;
-		const label = text ? cx.theme.fg("toolOutput", text) : imageLabel(picture, cx);
-		rows.push("", ...paintImage(picture, cx, label).rows);
+		rows.push("");
+		if (cx.height === 0) return;
+		const plain = imageLabel(picture, cx);
+		const drawn = imageRows(picture, cx, plain);
+		if (drawn && drawn.state !== "fallback") rows.push(...drawn.rows);
+		else {
+			const link = links?.[i];
+			const label = link ? cx.theme.fg("toolOutput", imageLink(cx, link.text, link.blob, link.source)) : plain;
+			rows.push(...paintImage(picture, cx, label).rows);
+		}
 	});
 	return { ...block, rows };
 }
@@ -227,17 +234,17 @@ function paintToolBlock(node: UiNode, cx: PaintContext): Block {
 	};
 }
 
-/**
- * `block` with the result's image placeholders linked to their images (on a
- * terminal that draws links): each placeholder, in order, at its first
- * occurrence at or below the previous one.
- */
 function linkImagePlaceholders(node: UiNode, cx: PaintContext, block: Block): Block {
-	const links = toolProps(node).term?.imageLinks;
-	if (!cx.hyperlinks || !links || links.length === 0) return block;
+	const term = toolProps(node).term;
+	const links = term?.imageLinks;
+	if (!cx.hyperlinks || !links?.length) return block;
+	// These looks link their generated occurrences before wrapping or tail clipping.
+	if (term?.look === "bash" || term?.look === "eval") return block;
 	const rows = [...block.rows];
 	let row = 0;
+	let drawn = resultPictures(node, cx).length;
 	for (const link of links) {
+		if (link.blob && drawn-- > 0) continue;
 		for (let index = row; index < rows.length; index++) {
 			const at = rows[index]!.indexOf(link.text);
 			if (at < 0) continue;
@@ -253,7 +260,7 @@ function linkImagePlaceholders(node: UiNode, cx: PaintContext, block: Block): Bl
 
 /** The look's rows (a boxed look in its tinted box), without margins; image placeholders linked. */
 function paintLook(node: UiNode, cx: PaintContext): Block {
-	return linkImagePlaceholders(node, cx, withPictures(node, cx, paintLookRows(node, cx)));
+	return withPictures(node, cx, linkImagePlaceholders(node, cx, paintLookRows(node, cx)));
 }
 
 function paintLookRows(node: UiNode, cx: PaintContext): Block {

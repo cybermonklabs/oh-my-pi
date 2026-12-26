@@ -15,6 +15,7 @@ const ENV_KEYS = [
 	"PI_CONFIG_DIR",
 	"PI_CODING_AGENT_DIR",
 	"XDG_CACHE_HOME",
+	"OMP_CONFIG_ROOT",
 	"PI_AI_CODEX_CLIENT_VERSION",
 ] as const;
 const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
@@ -42,6 +43,9 @@ describe("Codex client version cache", () => {
 		await fs.mkdir(path.join(xdgCache, "omp"), { recursive: true });
 		process.env.PI_CONFIG_DIR = configDir;
 		delete process.env.PI_CODING_AGENT_DIR;
+		// Root the fixture's default agent directory at PI_CONFIG_DIR, not the test preload's config root:
+		// XDG paths apply only to the default agent directory.
+		delete process.env.OMP_CONFIG_ROOT;
 		delete process.env.PI_AI_CODEX_CLIENT_VERSION;
 		process.env.XDG_CACHE_HOME = xdgCache;
 		// bun test's NODE_ENV=test pins the version and would bypass the on-disk record.

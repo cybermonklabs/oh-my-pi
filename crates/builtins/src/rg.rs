@@ -2562,7 +2562,7 @@ mod tests {
 		let tree = tempfile::tempdir().unwrap();
 		let bin = tree.path().join("bin");
 		std::fs::create_dir(&bin).unwrap();
-		crate::host::executable(&bin, "gzip", script);
+		crate::testprog::write(&bin.join("gzip"), script);
 		std::fs::write(tree.path().join("sample.gz"), "plain needle\n").unwrap();
 		tree
 	}

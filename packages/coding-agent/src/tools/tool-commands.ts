@@ -516,10 +516,16 @@ function isToolCommandDispatch(value: unknown): value is ToolCommandDispatch {
 	);
 }
 
-/** Dispatch records on a completed `bash` execution result, in invocation order; `[]` otherwise. */
-export function toolCommandDispatches(toolName: string, result: unknown): ToolCommandDispatch[] {
-	if (!Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, toolName) || !isRecord(result)) return [];
+/**
+ * Shared by every result that records no dispatch list: a session fold reads every `bash` result, and `bash` records the
+ * list only when a run dispatched a tool command.
+ */
+const NO_DISPATCHES: readonly ToolCommandDispatch[] = Object.freeze([]);
+
+/** Dispatch records on a completed `bash` execution result, in invocation order; empty otherwise. */
+export function toolCommandDispatches(toolName: string, result: unknown): readonly ToolCommandDispatch[] {
+	if (!Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, toolName) || !isRecord(result)) return NO_DISPATCHES;
 	const details = result.details;
-	if (!isRecord(details) || !Array.isArray(details.toolCommands)) return [];
+	if (!isRecord(details) || !Array.isArray(details.toolCommands)) return NO_DISPATCHES;
 	return details.toolCommands.filter(isToolCommandDispatch);
 }

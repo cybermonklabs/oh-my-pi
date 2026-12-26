@@ -16,12 +16,15 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 
@@ -122,6 +125,9 @@ async function startRun(options: {
 	idleTtlMs?: number;
 	deferIrcWakeRelease?: (release: () => void) => void;
 	structured?: boolean;
+	signal?: AbortSignal;
+	keepAlive?: boolean;
+	cleanupGraceMs?: number;
 }) {
 	const cwd = path.join(root, "home", "work");
 	const artifactsDir = path.join(root, "artifacts");
@@ -148,7 +154,9 @@ async function startRun(options: {
 	cleanups.push(unregisterSink, () => authStorage.close());
 	// The peer has no session: what the subagent sends it lands on this bus waiter.
 	AgentRegistry.global().register({ id: PEER_ID, displayName: "peer", kind: "sub", session: null });
-	const peerInbox = IrcBus.global().wait(PEER_ID, { from: AGENT_ID }, 10_000);
+	const bus = IrcBus.global();
+	const peerInbox = bus.wait(PEER_ID, { from: AGENT_ID }, 0);
+	cleanups.push(() => bus.forgetAgent(PEER_ID));
 	const run = runSubprocess({
 		cwd,
 		artifactsDir,
@@ -175,6 +183,9 @@ async function startRun(options: {
 		enableMCP: false,
 		enableIrc: true,
 		deferIrcWakeRelease: options.deferIrcWakeRelease,
+		signal: options.signal,
+		keepAlive: options.keepAlive,
+		cleanupGraceMs: options.cleanupGraceMs,
 	});
 	return {
 		run,
@@ -183,7 +194,8 @@ async function startRun(options: {
 		artifactsDir,
 		delivered: () => deliveries.join("\n"),
 		deliveries,
-		peerReply: async () => (await peerInbox)?.body,
+		peerReply: async () =>
+			(await withTimeout(peerInbox, 10_000, "The peer did not receive the reporter's reply"))?.body,
 		mock,
 		/** Whether any request showed the model the peer's message. */
 		sawPeer: () => mock.calls.some(call => latestInput(call.context).includes(PEER_BODY)),
@@ -271,6 +283,86 @@ function structuredResponder(proseRequest: number, data: (request: number, input
 		return { content: [{ type: "toolCall", id: `yield-${request}`, name: "yield", arguments: args }] };
 	};
 }
+
+it.each([
+	{ abortSender: false, rejectDelivery: false },
+	{ abortSender: true, rejectDelivery: true },
+])("settles an accepted send after the sender exits ($abortSender, $rejectDelivery)", async row => {
+	const report = gate(1);
+	const controller = new AbortController();
+	const child = await startRun({
+		beforeResponse: report.beforeResponse,
+		respond: () => ({ stopReason: "error", errorMessage: "provider stopped this turn" }),
+		signal: controller.signal,
+		keepAlive: false,
+		cleanupGraceMs: 0,
+	});
+	const registry = AgentRegistry.global();
+	const parentNotices: Array<{ id: string; text: string }> = [];
+	cleanups.push(
+		manager.registerDeliverySink(PARENT_ID, (id, text) => {
+			parentNotices.push({ id, text });
+		}),
+	);
+	const reviving = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const delivered: string[] = [];
+	const recipient = "DeliveryTarget";
+	registry.register({ id: recipient, displayName: recipient, kind: "sub", session: null, status: "parked" });
+	AgentLifecycleManager.global().adopt(recipient, {
+		idleTtlMs: 0,
+		revive: async () => {
+			reviving.resolve();
+			await release.promise;
+			if (row.rejectDelivery) throw new Error("recipient refused revival");
+			return {
+				deliverIrcMessage: async (message: IrcMessage) => {
+					delivered.push(message.body);
+					return "injected";
+				},
+				dispose: async () => {},
+			} as unknown as AgentSession;
+		},
+	});
+	let jobId: string | undefined;
+	try {
+		await report.started;
+		const write = new WriteTool({
+			cwd: root,
+			hasUI: false,
+			settings: Settings.isolated(),
+			taskDepth: 1,
+			agentRegistry: registry,
+			asyncJobManager: manager,
+			getAgentId: () => AGENT_ID,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		});
+		const queued = await write.execute("last-peer-write", { path: `agent://${recipient}`, content: "last message" });
+		jobId = queued.details?.message?.jobId;
+		expect(jobId).toBeDefined();
+		await reviving.promise;
+		if (row.abortSender) controller.abort();
+		report.release();
+		const result = await child.run;
+		expect(result.exitCode).not.toBe(0);
+		if (row.abortSender) expect(result.aborted).toBe(true);
+		else expect(result.error).toContain("provider stopped this turn");
+		expect(registry.get(AGENT_ID)?.session ?? null).toBeNull();
+		expect(delivered).toEqual([]);
+	} finally {
+		report.release();
+		release.resolve();
+		await child.run;
+		await manager.waitForAll();
+		await manager.drainDeliveries();
+	}
+	expect(manager.getJob(jobId!)?.status).toBe(row.rejectDelivery ? "failed" : "completed");
+	expect(delivered).toEqual(row.rejectDelivery ? [] : ["last message"]);
+	const notices = parentNotices.filter(notice => notice.id === jobId);
+	expect(notices).toHaveLength(row.rejectDelivery ? 1 : 0);
+	if (row.rejectDelivery) expect(notices[0]?.text).toContain("recipient refused revival");
+});
 
 it("keeps the report when a peer message arrives during the final report turn, and relays the reply to the peer", async () => {
 	const report = gate(1);

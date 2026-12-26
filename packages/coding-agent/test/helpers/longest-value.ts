@@ -108,6 +108,7 @@ export function recordClient(
 	client: SqlSessionStorageClient,
 	longest: Longest,
 	before?: (query: string, values: unknown[] | undefined) => Promise<void>,
+	after?: (query: string, rows: SqlSessionStorageResult) => void,
 ): SqlSessionStorageClient {
 	const exec = async (
 		executor: SqlSessionStorageTransaction,
@@ -119,6 +120,7 @@ export function recordClient(
 		longest.note(byteSize(query), "the text of a statement");
 		for (const value of values ?? []) longest.note(byteSize(value), "a value bound to a statement");
 		const rows = await executor.unsafe(query, values);
+		after?.(query, rows);
 		// A query of several statements (such a read, or the opening of a transaction of #59) answers one result each.
 		const results = rows.length > 0 && rows.every(Array.isArray) ? (rows as unknown[][]) : [rows];
 		for (const result of results) {

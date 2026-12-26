@@ -195,6 +195,17 @@ describe("openai-codex reasoning effort", () => {
 		const transformed = await transformRequestBody({ model }, createCodexModel(model), { reasoningEffort });
 		expect(transformed.reasoning?.effort).toBe(reasoningEffort);
 	});
+
+	it("sends a pro alias's reasoning mode only while its row reasons", async () => {
+		const pro = { ...createCodexModel("gpt-5.6-sol"), reasoningMode: "pro" as const };
+		const reasons = await transformRequestBody({ model: pro.id }, pro, {});
+		const silent = await transformRequestBody(
+			{ model: pro.id },
+			{ ...pro, reasoning: false, thinking: undefined },
+			{},
+		);
+		expect([reasons.reasoning, silent.reasoning]).toEqual([{ mode: "pro" }, undefined]);
+	});
 });
 
 describe("openai-codex error parsing", () => {

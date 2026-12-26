@@ -521,7 +521,7 @@ describe("x-mcp-header on Streamable HTTP", () => {
 			expect(server.seen[1].headers.get("Mcp-Param-Region")).toBe("eu-west-1");
 		});
 
-		it("gives up after the spec's bound when the server never answers the list", async () => {
+		it("gives up after the spec's bound when the server never answers the list, and never sends the call", async () => {
 			const server = serveSlowList();
 			const peer = await mcpUpstreams.start({ ...httpSpec(server.url), timeoutMs: 150 }, "modern", realDeps());
 			peers.push(peer);
@@ -532,7 +532,7 @@ describe("x-mcp-header on Streamable HTTP", () => {
 				"the fetch was not bounded",
 			);
 
-			expect(failure).toMatchObject({ failure: "timeout" });
+			expect(failure).toMatchObject({ failure: "timeout", requestSent: false });
 			expect(server.seen.map(entry => entry.body.method)).toEqual(["tools/list"]);
 			server.answer();
 		});
@@ -1916,8 +1916,8 @@ describe("HostLink resume credentials through real handshake-era HTTP", () => {
 				await acceptList.promise;
 				return cut(body.id);
 			}
-			// Refused outright, so never accepted: the session may send it again.
-			if (body.method === "tools/call" && headers.get("Authorization") !== FRESH.Authorization) {
+			// Refused outright, so never accepted: the session sends a request other than a tool call again.
+			if (body.method === "prompts/get" && headers.get("Authorization") !== FRESH.Authorization) {
 				return new Response("expired", { status: 401 });
 			}
 			return json(body.id, { content: [] });
@@ -1933,7 +1933,7 @@ describe("HostLink resume credentials through real handshake-era HTTP", () => {
 		await session.link.request("ping");
 
 		const accepted = session.link.request<{ tools: unknown }>("tools/list");
-		const refused = session.link.request("tools/call", { name: "refused", arguments: {} });
+		const refused = session.link.request("prompts/get", { name: "refused", arguments: {} });
 		// The refused request starts the refresh; only then is the accepted one's resume refused, and it asks.
 		await refreshStarted.promise;
 		acceptList.resolve();
@@ -1946,7 +1946,7 @@ describe("HostLink resume credentials through real handshake-era HTTP", () => {
 		expect(postsOf(seen, "tools/list")).toHaveLength(1);
 		const auth = (entry: Seen) => entry.headers.get("Authorization");
 		expect(resumesOf(seen).map(auth)).toEqual(["Bearer stale", "Bearer fresh"]);
-		expect(postsOf(seen, "tools/call").map(auth)).toEqual(["Bearer stale", "Bearer fresh"]);
+		expect(postsOf(seen, "prompts/get").map(auth)).toEqual(["Bearer stale", "Bearer fresh"]);
 		expect(session.link.spec).toMatchObject({ headers: FRESH });
 	});
 

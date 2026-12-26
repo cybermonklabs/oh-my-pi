@@ -425,6 +425,14 @@ export const cfgTuiResizeScrollback = register({
 	},
 });
 
+export const cfgTuiScrollbackRows = register({
+	id: "tui.scrollbackRows",
+	type: "number",
+	default: 10_000,
+	description:
+		"Rows of scrollback the terminal keeps above its screen (default 10000). A settled inline transcript block whose every row lies more than this many rows plus the screen's height above the newest one leaves memory and is not redrawn on a resize or theme change; its rows stay in scrollback until the terminal drops them. Set to 0 to keep every block.",
+});
+
 export const cfgTuiScreen = register({
 	id: "tui.screen",
 	prepaint: true,
@@ -1078,6 +1086,14 @@ export const cfgDisplayCollapseCompacted = register({
 		description:
 			"Collapse pre-compaction history behind the summary divider on the live transcript; disable to keep the full transcript inline with dividers at each compaction point",
 	},
+});
+
+export const cfgDisplayHistoryReplayMessages = register({
+	id: "display.historyReplayMessages",
+	type: "number",
+	default: 1000,
+	description:
+		"With compacted history shown inline, how many stored messages before the live transcript a redraw puts back into the transcript (default 1000), starting at a turn's first message. Set to 0 to show the whole history, which on a long session blocks input for as long as reading it back takes.",
 });
 
 export const cfgShowHardwareCursor = register({

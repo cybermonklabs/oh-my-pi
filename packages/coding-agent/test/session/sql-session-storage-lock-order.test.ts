@@ -5,8 +5,9 @@
  * their parts in path order (a staging set's parts are parts of the path they
  * are staged for), (3) blob rows in `sha256` order, parents and
  * parts in one pass, (4) reference rows. A statement that takes a lock is a
- * write (`INSERT`, `UPDATE`, `DELETE`) or a locking read (`FOR UPDATE`,
- * `FOR SHARE`, `LOCK IN SHARE MODE`). Within a transaction, a statement may
+ * write (`INSERT`, `UPDATE`, `DELETE`), a PostgreSQL lease advisory lock,
+ * or a locking read (`FOR UPDATE`, `FOR KEY SHARE`, `FOR SHARE`, `LOCK IN SHARE MODE`).
+ * Within a transaction, a statement may
  * not lock a key of an earlier step, or a key that sorts before one its step
  * already locked, unless the transaction holds it already. A new path that
  * breaks the order fails here. Each kind's sequence is printed (`LOCK ORDER`).
@@ -72,7 +73,7 @@ interface Lock {
 function lockOf(sql: string, values: unknown[], table: string, leaseTable: string): Lock | undefined {
 	const text = sql.replace(/"public"\./g, "").replace(/[`"]/g, "");
 	const writes = /^\s*(INSERT|UPDATE|DELETE|REPLACE|WITH)\b/i.test(text);
-	const locks = /\b(FOR UPDATE|FOR SHARE|LOCK IN SHARE MODE)\b/i.test(text);
+	const locks = /\b(FOR UPDATE|FOR (?:KEY )?SHARE|LOCK IN SHARE MODE|pg_advisory_xact_lock_shared)\b/i.test(text);
 	if (!writes && !locks) return undefined;
 	const found = new RegExp(`\\b(${leaseTable}|${table}(?:_parts|_blobs|_refs)?)\\b`).exec(text)?.[1];
 	if (!found) return undefined;

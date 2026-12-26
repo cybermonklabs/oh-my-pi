@@ -1,30 +1,35 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, AuthStorage, type Model } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgCompactionKeepRecentTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import * as sessionAdvisors from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as advisorModule from "../src/advisor";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
+const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE", "HOME"] as const;
 const originalEnv = ENV_KEYS.map(key => process.env[key]);
 
 function restoreEnv(): void {
@@ -640,6 +645,58 @@ describe("AgentSession advisor toggle", () => {
 		expect(result.session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 	});
 
+	it("refreshes the store's index for the startup advisor restore only for a session that held entries", async () => {
+		// A session that ran no turn has no advisor transcript the index the store loaded could miss;
+		// one with turns may have one its previous process wrote after that load.
+		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts");
+		const refreshAtStart = async (manager: SessionManager): Promise<boolean | undefined> => {
+			load.mockClear();
+			const result = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				sessionManager: manager,
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({ "async.enabled": false, "compaction.enabled": false }),
+				model,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				workspaceTree: {
+					rootPath: tempDir.path(),
+					rendered: "",
+					truncated: false,
+					totalLines: 0,
+					agentsMdFiles: [],
+				},
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+			});
+			try {
+				await result.session.advisorCostRestore;
+				expect(load).toHaveBeenCalledTimes(1);
+				return load.mock.calls[0]?.[1]?.refresh;
+			} finally {
+				await result.session.dispose();
+			}
+		};
+		const withTurn = (): SessionManager => {
+			const manager = SessionManager.create(tempDir.path(), tempDir.path());
+			manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+			manager.appendMessage(advisorMessage(0, 2));
+			return manager;
+		};
+		expect(await refreshAtStart(SessionManager.create(tempDir.path(), tempDir.path()))).toBe(false);
+		expect(await refreshAtStart(withTurn())).toBe(true);
+		// At its root a session's branch is empty, but it still holds its turns.
+		const atRoot = withTurn();
+		atRoot.resetLeaf();
+		expect(atRoot.getBranch()).toEqual([]);
+		expect(await refreshAtStart(atRoot)).toBe(true);
+	});
+
 	/** Hold the initial cost scan at `restore`, passing its options to `onLoad`. */
 	function holdCostRestore(
 		onLoad: (options: advisorModule.LoadAdvisorTranscriptCostsOptions | undefined) => Promise<void> | void = () => {},
@@ -759,8 +816,8 @@ describe("AgentSession advisor toggle", () => {
 		appendAdvisorCost(advisor, 0.5, 1);
 		const previousSessionFile = sessionManager.getSessionFile();
 		const fork = sessionManager.fork.bind(sessionManager);
-		vi.spyOn(sessionManager, "fork").mockImplementation(async () => {
-			const result = await fork();
+		vi.spyOn(sessionManager, "fork").mockImplementation(async (subagentTree, options) => {
+			const result = await fork(subagentTree, options);
 			// The outgoing advisor finalizing after the fork selected its file.
 			appendAdvisorCost(advisor, 9, 2);
 			return result;
@@ -1151,4 +1208,95 @@ describe("AgentSession advisor toggle", () => {
 		const subSession = newSession({ settings: subSettings, agentKind: "sub", advisorConfigs: roster });
 		expect(subSession.getAdvisorStats().advisors.map(a => a.name)).toEqual(["Subagent Verifier", "Universal Guard"]);
 	});
+
+	it("records the main session's id on a spawn its advisor's task tool makes, so the spawn joins that tree", async () => {
+		// Regression: an advisor's tool session copies the main one's depth and names its own `-advisor` session id,
+		// so a subagent its `task` grant spawns records that id as its root and leaves the main session's subagent
+		// tree cost.
+		const mockApiSource = "test/advisor-toggle-task-spawn";
+		const home = tempDir.join("home");
+		const cwd = tempDir.join("work");
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(cwd, { recursive: true });
+		// The spawn discovers agent definitions under HOME: keep the user's own out (`restoreEnv` puts it back).
+		process.env.HOME = home;
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		registerMockApi(mockApiSource);
+		AgentRegistry.resetGlobalForTests();
+		const spawnAuth = createInMemoryAuthStorage();
+		spawnAuth.keys.setRuntime("mock", "test-key");
+		const spawnModels = new ModelRegistry(spawnAuth);
+		const mock = createMockModel({
+			// Side requests (the spawn's tiny-model label) carry no tools; the subagent's one request costs 0.5.
+			handler: context =>
+				context.tools?.length
+					? { content: ["Reported."], usage: { cost: { total: 0.5 } } }
+					: { content: ["Label"] },
+		});
+		const catalogAvailable = spawnModels.getAvailable.bind(spawnModels);
+		vi.spyOn(spawnModels, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+		// The SDK hands each main session's advisors this factory, which builds their tools on an advisor tool session.
+		const RealSessionAdvisors = sessionAdvisors.SessionAdvisors;
+		let advisorTools: sessionAdvisors.AdvisorToolFactory | undefined;
+		const advisorsSpy = vi.spyOn(sessionAdvisors, "SessionAdvisors").mockImplementation(function (
+			host: sessionAdvisors.SessionAdvisorsHost,
+			options: sessionAdvisors.SessionAdvisorsOptions,
+		) {
+			advisorTools = options.tools;
+			return new RealSessionAdvisors(host, options);
+		} as never);
+		let main: AgentSession | undefined;
+		try {
+			({ session: main } = await createAgentSession({
+				cwd,
+				authStorage: spawnAuth,
+				modelRegistry: spawnModels,
+				model: mock,
+				settings: Settings.isolated({
+					"async.enabled": false,
+					"advisor.enabled": false,
+					"retry.enabled": false,
+					modelRoles: { default: "mock/mock-model" },
+				}),
+				sessionManager: SessionManager.create(cwd, tempDir.join("sessions")),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+			}));
+			// The spawned subagent's session builds advisors of its own.
+			advisorsSpy.mockRestore();
+			const task = advisorTools?.create(new Set(["task"])).tools.find(tool => tool.name === "task");
+			if (!task) throw new Error("Expected the advisor's task tool");
+			await task.execute("advisor-task", {
+				agent: "task",
+				name: "Advised",
+				task: "Report.",
+				solutionSpace: "One line.",
+			});
+
+			const advised = AgentRegistry.global()
+				.list()
+				.find(ref => ref.parentId === "advisor");
+			expect(advised?.history?.rootSessionId).toBe(main.sessionManager.getSessionId());
+			// The total the status line shows for the main session.
+			expect(main.getSubagentTreeSpend().cost).toBeCloseTo(0.5, 10);
+		} finally {
+			await main?.dispose();
+			await AgentLifecycleManager.global().dispose();
+			AgentLifecycleManager.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+			AgentStorage.close();
+			spawnAuth.close();
+			unregisterCustomApis(mockApiSource);
+			vi.restoreAllMocks();
+		}
+	}, 60_000);
 });

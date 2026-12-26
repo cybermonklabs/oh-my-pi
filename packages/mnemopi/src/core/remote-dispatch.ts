@@ -10,8 +10,8 @@ import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
  *
  * `model` is the model the request calls. A POST reads its model-call guards
  * in that same step, after the hold: the caller's read before the attempt
- * (`guardedRequestUrl`) comes before the wait, and a refusal recorded during
- * it (an OpenAI `cyber_policy` refusal another call met) must hold the send.
+ * (`guardedRequestUrl`) comes before the wait, and a guard that starts refusing during it (another session
+ * cools the route) must hold the send.
  * A held send is not made and rejects with `ModelCallRefusedError`.
  */
 export function fetchBehindHold(fetchImpl: FetchImpl, hold: DispatchHold | undefined, model: Model<Api>): FetchImpl {

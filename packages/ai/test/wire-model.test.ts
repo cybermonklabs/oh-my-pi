@@ -11,7 +11,7 @@ import { anthropicChunks, type CapturedRequest, captureFetch, completionsChunks 
  * would have those decisions read another API than the request's.
  */
 describe("wireModel on a Synthetic model", () => {
-	const model = getBundledModel("synthetic", "hf:moonshotai/Kimi-K3");
+	const model = getBundledModel("synthetic", "hf:moonshotai/Kimi-K3.1-Pro");
 
 	it.each([
 		{ format: "anthropic", api: "anthropic-messages" },

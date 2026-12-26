@@ -41,7 +41,8 @@
  * than hoped for.
  */
 import { ProviderHttpError } from "./classes";
-import { attach, create, Flag } from "./flags";
+import { attach, create, Flag, isCyberPolicyRefusal } from "./flags";
+import { responseErrorCode } from "./http-body";
 import { isOpaqueStatusBody } from "./rate-limit";
 import { ProviderResponseError } from "./provider";
 
@@ -200,7 +201,10 @@ function readInBandSignal(frame: unknown): InBandSignal | undefined {
 			error = inner as Record<string, unknown>;
 		}
 	}
-	const code = normalizeCodeToken(error?.code ?? root.code) ?? normalizeCodeToken(error?.type ?? root.type);
+	// The code through the shared body reader (every wrapping, OpenAI's sentence), then a numeric or type code.
+	const code =
+		normalizeCodeToken(responseErrorCode(root) ?? error?.code ?? root.code) ??
+		normalizeCodeToken(error?.type ?? root.type);
 	if (code !== undefined && NON_RETRYABLE_CODE_PATTERN.test(code)) return undefined;
 	// A flat retryable code/type is itself an in-band failure: Responses-API
 	// `error` events expose `{ type: "rate_limit_error" }` with no `error` member,
@@ -276,8 +280,11 @@ export function createInBandProviderError(frame: unknown): Error | undefined {
 	const signal = readInBandSignal(frame);
 	if (!signal) return undefined;
 	const { status, code, detail } = signal;
+	// OpenAI's refusal judges the content: no retry cures it, so no retry flag rides on it, whatever status or
+	// throttle wording came with it. The code travels on the error, where the shared classifiers read it.
+	const flags = isCyberPolicyRefusal({ code }) ? 0 : IN_BAND_FLAGS;
 	if (isRetryableStatus(status)) {
-		return attach(new ProviderHttpError(formatInBandMessage(status, detail, code), status, { code }), IN_BAND_FLAGS);
+		return attach(new ProviderHttpError(formatInBandMessage(status, detail, code), status, { code }), flags);
 	}
 	if (detail === undefined && code === undefined) return undefined;
 	// Keep the upstream code visible (`(<code>)`) — it is real provider data and
@@ -286,8 +293,9 @@ export function createInBandProviderError(frame: unknown): Error | undefined {
 	return attach(
 		new ProviderResponseError(`${detail ?? IN_BAND_DETAIL_PLACEHOLDER}${code ? ` (${code})` : ""}`, {
 			kind: "runtime",
+			code,
 		}),
-		IN_BAND_FLAGS,
+		flags,
 	);
 }
 

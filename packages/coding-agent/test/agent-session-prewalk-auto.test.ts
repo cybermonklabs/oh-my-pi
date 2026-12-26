@@ -25,6 +25,8 @@ import {
 	cfgPrewalkFrom,
 	cfgRetryBaseDelayMs,
 	cfgRetryFallbackChains,
+	cfgRetryUsageAwareFallback,
+	cfgSessionMaxCost,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -854,9 +856,8 @@ describe("AgentSession auto-prewalk", () => {
 					2_000,
 					"the follow-up did not reach credentials",
 				);
-				// R3: the tagged follow-up's prewalk switch writes the requested model (the planning model); the run in
-				// flight keeps its route, so the follow-up's request goes to the route the run started on.
-				expect(draftedModel.id).toBe(initialModel.id);
+				// The follow-up's prewalk selection is served at the new turn's run boundary.
+				expect(draftedModel.id).toBe(f.primary.id);
 				expect(f.session.requestedModel?.id).toBe(f.primary.id);
 				if (outcome === "model") await f.session.setModelTemporary(f.primary, Effort.High);
 				else if (outcome === "effort") f.session.setThinkingLevel(Effort.High);
@@ -872,13 +873,13 @@ describe("AgentSession auto-prewalk", () => {
 				if (cancel) {
 					expect(result?.withdrawn).toEqual([expect.objectContaining({ state: "dequeued" })]);
 					expect(f.requested.slice(requestsBefore)).toEqual([initialModel.id]);
-					// The requested model after the withdrawal: the one before the follow-up, unless a newer explicit
-					// selection owns it. The route stays the run's until the next run's route hook chooses.
+					// The withdrawn selection rolls back unless a newer explicit choice owns it. The new run was
+					// admitted on the planning route and keeps it until the next run.
 					const expectedModel = outcome === "withdraw" ? f.target : f.primary;
 					const expectedEffort = outcome === "withdraw" ? Effort.Low : Effort.High;
-					expect(modelAtStop).toBe(initialModel.id);
+					expect(modelAtStop).toBe(f.primary.id);
 					expect(effortAtStop).toBe(expectedEffort);
-					expect(f.session.model?.id).toBe(initialModel.id);
+					expect(f.session.model?.id).toBe(f.primary.id);
 					expect(f.session.requestedModel?.id).toBe(expectedModel.id);
 					expect(f.session.configuredThinkingLevel()).toBe(expectedEffort);
 					expect(f.session.getPrewalkState()).toBe(initialArm);
@@ -909,16 +910,16 @@ describe("AgentSession auto-prewalk", () => {
 					expect(nextNudges?.filter(nudge => nudge === "prewalk-plan")).toHaveLength(hadArm ? 1 : 0);
 					expect(f.contexts.at(requestsBefore + 1)).not.toContain(followUp);
 				} else {
-					// The follow-up goes on in the run on its route, with the run's effort, and carries the plan nudge;
-					// the planning model it requested serves from the next run its route hook chooses for.
+					// The follow-up opens a new run on the planning route with its effort and plan nudge; its later
+					// prewalk handoff goes to the target in another run.
 					expect({
 						requests: f.requested.slice(requestsBefore),
 						effort: f.efforts[requestsBefore + 1],
 						nudges: f.nudges[requestsBefore + 1]?.filter(nudge => nudge === "prewalk-plan").length,
 						delivered: f.contexts[requestsBefore + 1]?.includes(followUp),
 					}).toEqual({
-						requests: [f.target.id, f.target.id, f.target.id, f.target.id],
-						effort: Effort.Low,
+						requests: [f.target.id, f.primary.id, f.primary.id, f.target.id],
+						effort: Effort.High,
 						nudges: 1,
 						delivered: true,
 					});
@@ -926,6 +927,107 @@ describe("AgentSession auto-prewalk", () => {
 			} finally {
 				release.resolve();
 				credentials.resolve("test-key");
+				removeGate();
+				if (f.session.isStreaming) await f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		});
+
+		// An effort pick ends the prewalk's ownership of the selection. When it lands while the withdrawal reads the
+		// history for the restored route, the planning model stays requested, journaled and served next: the session
+		// never requests a restored model that the journal does not record.
+		it("keeps the planning model and its journal when an effort pick lands during a withdrawal's history read between runs", async () => {
+			stubJudge([PREWALK, PREWALK]);
+			const f = createFixture([...cycle(), done("independent request"), done("after withdrawal")], { auto: "on" });
+			await f.session.prompt(TASK);
+			const requestsBefore = f.requested.length;
+			const modelsBefore = f.session.sessionManager.getEntries().filter(entry => entry.type === "model_change");
+			const independent = "independent work before a follow-up";
+			const followUp = "start another planning task";
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const credentialsEntered = Promise.withResolvers<void>();
+			const credentials = Promise.withResolvers<string>();
+			const readEntered = Promise.withResolvers<void>();
+			const releaseRead = Promise.withResolvers<void>();
+			let holdCredentials = false;
+			const removeGate = f.session.agent.addBeforeModelCall(async context => {
+				const messages = JSON.stringify(context.messages);
+				if (messages.includes(followUp)) holdCredentials = true;
+				else if (messages.includes(independent)) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			f.session.agent.getApiKey = () => () => {
+				if (!holdCredentials) return "test-key";
+				credentialsEntered.resolve();
+				return credentials.promise;
+			};
+			const running = f.session.agent.prompt(independent);
+			const tag = "bridge-msg-1";
+			try {
+				await withTimeout(entered.promise, 2_000, "the independent request did not reach its model gate");
+				expect(await sendSessionUserInput(f.session, followUp, { tag, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				release.resolve();
+				await withTimeout(credentialsEntered.promise, 2_000, "the follow-up did not reach credentials");
+				// A user interrupt hands the unsent follow-up back to its queue and holds it there with its switch
+				// current, so the withdrawal runs between runs, where it reads the history for the restored route.
+				const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				credentials.resolve("test-key");
+				await aborting;
+				await running;
+				await f.session.waitForIdle();
+				expect({ requested: f.session.requestedModel?.id, streaming: f.session.agent.state.isStreaming }).toEqual({
+					requested: f.primary.id,
+					streaming: false,
+				});
+
+				// A session resumed from its newest compaction reads the entries before that compaction's cut through
+				// `withHistory`; the read is held so the effort pick lands inside it.
+				const manager = f.session.sessionManager;
+				const withHistory = manager.withHistory.bind(manager);
+				let held = false;
+				const historyLoaded = vi.spyOn(manager, "isHistoryLoaded").mockReturnValue(false);
+				vi.spyOn(manager, "withHistory").mockImplementation((async (read: () => unknown) => {
+					if (!held) {
+						held = true;
+						readEntered.resolve();
+						await releaseRead.promise;
+					}
+					return withHistory(read);
+				}) as never);
+				expect(f.session.withdrawQueued([tag], { forInterrupt: true })).toEqual({
+					withdrawn: [expect.objectContaining({ tag, queue: "followUp", state: "queued" })],
+					taken: [],
+				});
+				await withTimeout(readEntered.promise, 2_000, "the withdrawal did not read the history");
+				historyLoaded.mockRestore();
+				f.session.setThinkingLevel(Effort.High);
+				releaseRead.resolve();
+				removeGate();
+				await f.session.agent.prompt("an unrelated request after the withdrawal");
+
+				const models = f.session.sessionManager.getEntries().filter(entry => entry.type === "model_change");
+				expect({
+					requested: f.session.requestedModel?.id,
+					effort: f.session.configuredThinkingLevel(),
+					journaled: models.slice(modelsBefore.length).map(entry => [entry.model, entry.role]),
+					requests: f.requested.slice(requestsBefore),
+					nextEffort: f.efforts.at(-1),
+				}).toEqual({
+					requested: f.primary.id,
+					effort: Effort.High,
+					journaled: [[`${f.primary.provider}/${f.primary.id}`, PREWALK_MODEL_CHANGE_ROLE]],
+					requests: [f.target.id, f.primary.id],
+					nextEffort: Effort.High,
+				});
+			} finally {
+				release.resolve();
+				credentials.resolve("test-key");
+				releaseRead.resolve();
 				removeGate();
 				if (f.session.isStreaming) await f.session.abort({ reason: USER_INTERRUPT_LABEL });
 				await running;
@@ -984,8 +1086,7 @@ describe("AgentSession auto-prewalk", () => {
 						2_000,
 						"follow-up did not reach credentials",
 					);
-					// R3: the follow-up's prewalk switch writes the requested model (the planning model) and its effort,
-					// which clears the inherited cache key; the run in flight keeps its route, so the request goes there.
+					// The follow-up's prewalk selection takes effect at the new turn's run boundary.
 					expect({
 						preparing: preparingModel.id,
 						requested: f.session.requestedModel?.id,
@@ -993,9 +1094,9 @@ describe("AgentSession auto-prewalk", () => {
 						lastKey: f.calls.at(-1)?.options?.promptCacheKey,
 						agentKey: f.session.agent.promptCacheKey,
 					}).toEqual({
-						preparing: f.target.id,
+						preparing: f.primary.id,
 						requested: f.primary.id,
-						promptNamesRoute: true,
+						promptNamesRoute: false,
 						lastKey: inherited,
 						agentKey: undefined,
 					});
@@ -1023,7 +1124,7 @@ describe("AgentSession auto-prewalk", () => {
 					});
 					const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
 					if (selection === "during rollback") {
-						expect(f.session.model?.id).toBe(f.target.id);
+						expect(f.session.model?.id).toBe(f.primary.id);
 						const selectionReached = Promise.withResolvers<void>();
 						// The newer selection is the requested model; the aborting run keeps its route.
 						const unsubscribe = f.session.subscribe(event => {
@@ -1141,6 +1242,26 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.efforts.at(-1)).toBe(Effort.High);
 			expect(f.session.model?.id).toBe(f.primary.id);
 			expect(f.session.getPrewalkState()).toBeUndefined();
+		});
+
+		it("checks a capped session's usage on the model the next task returns to, not on the previous task's handoff", async () => {
+			stubJudge([PREWALK]);
+			const f = createFixture(cycle(), { auto: "on" });
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+			const healthChecks: string[] = [];
+			vi.spyOn(f.modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+				healthChecks.push(opts?.modelId ?? "");
+				return { state: "healthy", accounts: [] };
+			});
+			cfgRetryUsageAwareFallback.override(f.settings, true);
+			cfgSessionMaxCost.override(f.settings, 1);
+			f.session.costGate.record(1.5);
+
+			await f.session.prompt("task two");
+
+			expect(f.session.costCapRefusal?.message).toContain("Cost cap reached");
+			expect(healthChecks).toEqual([f.primary.id]);
 		});
 
 		it("a tagged replacement plans on the planning model and hands off again after claiming its run", async () => {

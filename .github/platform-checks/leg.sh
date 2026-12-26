@@ -26,7 +26,10 @@ export PI_VFS_TEST_KERNEL=$kernel
 	echo "offset=$PC_OFFSET"
 	echo "count=$PC_COUNT"
 	echo "partition=${PC_PARTITION:-1}/${PC_PARTITIONS:-1}"
-	echo "image=${ImageOS:-?}/${ImageVersion:-?}"
+	# The runner image, through pc.py's one image grammar: a part it cannot vouch for is `?`, and a
+	# failed pc.py leaves the record empty, which the report reads as no image.
+	image=$("$PY" "$GITHUB_WORKSPACE/.github/platform-checks/pc.py" image) || image=
+	echo "image=$image"
 	# The bash the tests compare with when they read PI_TEST_REAL_BASH (the host step sets it on macOS).
 	echo "pi_test_real_bash=${PI_TEST_REAL_BASH:-unset}"
 	if [ -n "${PI_TEST_REAL_BASH:-}" ]; then echo "pi_test_real_bash_version=$("$PI_TEST_REAL_BASH" --version | head -n 1)"; fi

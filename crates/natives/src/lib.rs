@@ -97,10 +97,8 @@ pub mod vectors;
 pub mod workspace;
 
 #[cfg(target_os = "windows")]
-use std::sync::{
-	Arc,
-	atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "windows")]
 use napi::bindgen_prelude::create_custom_tokio_runtime;
@@ -127,6 +125,46 @@ const NAPI_TOKIO_MAX_BLOCKING_THREADS: usize = 8;
 const RAYON_MAX_THREADS: usize = 8;
 #[cfg(any(target_os = "windows", test))]
 const RAYON_RESERVED_NON_RAYON_THREADS: usize = 1;
+
+/// Caps for the pools that otherwise size themselves to the CPU count on every
+/// other platform: napi-rs's default runtime (one scheduler worker per CPU, all
+/// started at once) and Rayon's lazy global pool (one per CPU). Uncapped, every
+/// process's thread count grows with the host's CPUs, and in a cgroup that
+/// limits its tasks, a refused thread start aborts the process:
+/// `JavaScriptCore`'s `RELEASE_ASSERT` after a failed `pthread_create`. No
+/// probe is needed: the counts are fixed. An explicit
+/// `TOKIO_WORKER_THREADS` or `RAYON_NUM_THREADS` still sets the count, as it
+/// set the one-per-CPU defaults before (see [`pool_threads`]). Tokio's blocking
+/// pool keeps its default: its threads start only on demand and exit when
+/// idle, and each running shell builtin or PTY holds one for its whole run, so
+/// a small cap would stall a long pipeline.
+///
+/// The scheduler is shared with `shell.run`. Directory walks, those of the
+/// shell's in-process utilities such as `grep -r` among them, run on the
+/// filesystem runtime instead (`task::FS_RUNTIME`), so walks parked on slow
+/// storage use up that runtime's cap, not this one. 64 is a resource limit,
+/// not a liveness guarantee.
+#[cfg(not(target_os = "windows"))]
+const NAPI_TOKIO_WORKER_THREADS_CAP: usize = 64;
+#[cfg(not(target_os = "windows"))]
+const RAYON_THREADS_CAP: usize = 16;
+
+/// The worker count of a capped pool. A positive integer in `var`, the
+/// variable the pool's own library reads for its default size, wins over the
+/// cap, as it won over that default before the caps; any other value is
+/// ignored. Otherwise the host's CPU count, at most `cap`.
+pub(crate) fn pool_threads(var: &str, cap: usize) -> usize {
+	if let Some(threads) = std::env::var(var)
+		.ok()
+		.and_then(|value| value.trim().parse::<usize>().ok())
+		.filter(|&threads| threads > 0)
+	{
+		return threads;
+	}
+	std::thread::available_parallelism()
+		.map_or(1, |threads| threads.get())
+		.clamp(1, cap)
+}
 
 /// Windows worker count we'd *like*, before checking what the OS will actually
 /// grant: the Tokio default (one per core) clamped to
@@ -325,63 +363,81 @@ pub fn pi_natives_build_version() -> Option<String> {
 }
 
 /// Native module entry point: install crash diagnostics before any tool can
-/// invoke a panicking or allocating native call. This runs during `.node`
-/// load, while the dynamic-loader lock is held, so it MUST NOT spawn threads —
-/// the Tokio runtime is installed afterwards on Windows by
-/// [`omp_install_tokio_runtime`], which the JS loader calls once `dlopen` has
-/// returned.
+/// invoke a panicking or allocating native call, and size napi-rs's built-in
+/// Tokio runtime. This runs during `.node` load, while the dynamic-loader lock
+/// is held, so it MUST NOT spawn threads; recording the runtime's thread counts
+/// spawns none. It must happen here: module registration, which follows this
+/// and precedes the loader's [`omp_install_tokio_runtime`] call, already builds
+/// that runtime.
 ///
-/// On Windows, the custom Tokio runtime is host-sized to prevent aborts under
-/// memory limits (see [`create_windows_napi_tokio_runtime`]). Non-Windows
-/// builds intentionally use napi-rs's default path. Linux source builds can
-/// deadlock if this module initializer or post-load setup performs its own
-/// thread probe, so we keep the probe and custom runtime Windows-only.
+/// On Windows, a custom Tokio runtime is host-sized to prevent aborts under
+/// memory limits (see [`create_windows_napi_tokio_runtime`]). Elsewhere the
+/// counts are fixed with no probe: a thread probe in this initializer or in
+/// post-load setup can deadlock Linux source builds.
 #[module_init]
 fn install_native_crash_handler() {
 	crash_handler::install();
+	#[cfg(not(target_os = "windows"))]
+	napi::bindgen_prelude::set_default_tokio_worker_threads(pool_threads(
+		"TOKIO_WORKER_THREADS",
+		NAPI_TOKIO_WORKER_THREADS_CAP,
+	));
 }
 
-/// Guards [`omp_install_tokio_runtime`] so the runtime is built at most once
+/// Guards [`omp_install_tokio_runtime`] so its pools are built at most once
 /// per process even if the loader invokes it more than once.
-#[cfg(target_os = "windows")]
 static TOKIO_RUNTIME_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// Install the bounded Tokio runtime napi-rs adopts for async exports and the
-/// bounded Rayon global pool used by native parallel iterators.
+/// Install the bounded Rayon global pool used by native parallel iterators,
+/// and on Windows the bounded Tokio runtime napi-rs adopts for async exports.
 ///
 /// The JS loader calls this exactly once, synchronously, right *after* `dlopen`
-/// returns and *before* any async native or parallel iterator runs — never from
-/// `#[module_init]`. Building a multi-thread runtime eagerly spawns worker
-/// threads, and doing that during module init (while the dynamic-loader lock is
-/// held) deadlocks on some hosts: a fresh worker blocks acquiring the loader
-/// lock that the init thread still owns. napi-rs only materializes its runtime
-/// on the first async call (`RT` is a `LazyLock`) and
-/// `create_custom_tokio_runtime` merely records the runtime in a `OnceLock`, so
-/// installing it post-load is still honored.
+/// returns and *before* any parallel iterator runs — never from
+/// `#[module_init]`. Building a pool eagerly spawns worker threads, and doing
+/// that during module init (while the dynamic-loader lock is held) deadlocks
+/// on some hosts: a fresh worker blocks acquiring the loader lock that the init
+/// thread still owns.
 ///
 /// Without the Tokio override napi builds its own default (one worker per CPU,
-/// spawned eagerly), which aborts the process (`os error 1455`) on a
-/// memory-constrained Windows host before any JS error can surface;
-/// [`create_windows_napi_tokio_runtime`] pre-flights the spawn instead. Rayon
-/// has the same one-thread-per-core lazy default, so [`configure_rayon_pool`]
+/// spawned eagerly). On a memory-constrained Windows host that aborts the
+/// process (`os error 1455`) before any JS error can surface, so
+/// [`create_windows_napi_tokio_runtime`] pre-flights the spawn. Rayon has the
+/// same one-thread-per-core lazy default. On Windows [`configure_rayon_pool`]
 /// installs a probed global pool before `count_tokens` or vendored `sort` can
-/// trigger it across a N-API nounwind boundary. If no worker thread is
-/// spawnable, patched Rayon callsites stay sequential rather than registering a
-/// current-thread-only global pool that cannot steal work from later native
-/// calls. Idempotent.
+/// trigger it across a N-API nounwind boundary; if no worker thread is
+/// spawnable, patched Rayon callsites stay sequential rather than registering
+/// a current-thread-only global pool that cannot steal work from later native
+/// calls. Elsewhere a capped pool is installed the same way. Idempotent.
 #[napi(js_name = "__ompInstallTokioRuntime")]
 #[allow(clippy::missing_const_for_fn, reason = "napi macro is incompatible with const fn")]
 pub fn omp_install_tokio_runtime() {
-	#[cfg(target_os = "windows")]
 	if TOKIO_RUNTIME_INSTALLED.swap(true, Ordering::SeqCst) {
 		return;
 	}
 	#[cfg(target_os = "windows")]
-	if let Some(runtime) = create_windows_napi_tokio_runtime() {
-		create_custom_tokio_runtime(runtime);
+	{
+		if let Some(runtime) = create_windows_napi_tokio_runtime() {
+			create_custom_tokio_runtime(runtime);
+		}
+		configure_rayon_pool();
 	}
-	#[cfg(target_os = "windows")]
-	configure_rayon_pool();
+	#[cfg(not(target_os = "windows"))]
+	{
+		// A pool that is already built keeps its size; the lazy default would
+		// otherwise start one thread per CPU at the first parallel iterator.
+		// A refused thread start leaves Rayon's global pool permanently
+		// unbuilt, and every later parallel iterator would panic, so the
+		// patched callsites then stay sequential. An error with no source is
+		// a pool another caller already built, which stays usable.
+		if let Err(error) = rayon::ThreadPoolBuilder::new()
+			.num_threads(pool_threads("RAYON_NUM_THREADS", RAYON_THREADS_CAP))
+			.thread_name(|index| format!("pi-rayon-{index}"))
+			.build_global()
+			&& std::error::Error::source(&error).is_some()
+		{
+			omp_shell::set_rayon_global_pool_available(false);
+		}
+	}
 }
 
 #[cfg(test)]

@@ -123,6 +123,11 @@ interface AccountScope {
 	baseUrl: string;
 }
 
+/** The configured root: a blank one is no override, and a trailing slash would double the separator. */
+function configuredRoot(model: Model<"factory-droid-agent">): string | undefined {
+	return model.baseUrl?.trim().replace(/\/+$/, "") || undefined;
+}
+
 /**
  * The upstream and host a request without an OAuth identity takes: the discovered upstream (undefined without one), and
  * the model's host, else the wire's default.
@@ -134,7 +139,7 @@ function unidentifiedScope(
 ): { upstream: string | undefined; baseUrl: string } {
 	return {
 		upstream: defaultUpstream(model, registry),
-		baseUrl: model.baseUrl || factoryDroidWireBaseUrl(wire, undefined),
+		baseUrl: configuredRoot(model) ?? factoryDroidWireBaseUrl(wire, undefined),
 	};
 }
 
@@ -152,6 +157,7 @@ function scopeToAccount(
 	identity: OAuthRequestIdentity | undefined,
 	token: string,
 ): AccountScope {
+	const configured = configuredRoot(model);
 	if (!identity) {
 		const { upstream, baseUrl } = unidentifiedScope(model, registry, wire);
 		return {
@@ -163,10 +169,10 @@ function scopeToAccount(
 	}
 	// Custom gateways keep their URL; Factory's own hosts follow residency.
 	const defaultEndpoint =
-		!model.baseUrl ||
-		model.baseUrl === factoryDroidWireBaseUrl(wire, "global") ||
-		model.baseUrl === factoryDroidWireBaseUrl(wire, "eu");
-	const baseUrl = defaultEndpoint ? factoryDroidWireBaseUrl(wire, identity.region) : model.baseUrl;
+		configured === undefined ||
+		configured === factoryDroidWireBaseUrl(wire, "global") ||
+		configured === factoryDroidWireBaseUrl(wire, "eu");
+	const baseUrl = defaultEndpoint ? factoryDroidWireBaseUrl(wire, identity.region) : configured;
 	if (!registry) {
 		return { model, upstream: requireUpstream(defaultUpstream(model, registry)), orgId: identity.orgId, baseUrl };
 	}

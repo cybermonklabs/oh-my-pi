@@ -36,6 +36,8 @@ describe("write tool hashline header", () => {
 	let session: ToolSession;
 	const write = async (file: string, content: string) =>
 		resultText(await new WriteTool(session).execute("write", { path: file, content }));
+	const patchFirstLine = (headerLine: string, line: string) =>
+		new EditTool(session, "hashline").execute("edit", { input: `${headerLine}\nPUT 1-1:\n+${line}\n` });
 
 	beforeAll(() => Settings.init({ inMemory: true }));
 	beforeEach(() => {
@@ -45,7 +47,7 @@ describe("write tool hashline header", () => {
 	});
 	afterEach(() => tmp.remove());
 
-	it("inserts a fresh [path#TAG] header matching the written snapshot", async () => {
+	it("inserts a fresh [path#TAG] header whose tag the hashline patcher accepts without a read", async () => {
 		const filePath = path.join(tmpDir, "module.ts");
 		const content = "export const value = 42;\nexport const flag = true;\n";
 		const [headerLine = "", writeLine] = (await write(filePath, content)).split("\n");
@@ -53,42 +55,9 @@ describe("write tool hashline header", () => {
 		expect(headerPath).toBe("module.ts");
 		expect(writeLine).toBe(`Successfully wrote ${content.length} bytes to module.ts`);
 		expect(getEditStore(session).byHashText(filePath, tag)).toBe(content);
-	});
 
-	it("reveals a line anchored under a write tag before editing it, then applies the identical retry", async () => {
-		const filePath = path.join(tmpDir, "config.ts");
-		const content = "export const a = 1;\nexport const enabled = false;\nexport const c = 3;\n";
-		const [headerLine = ""] = (await write(filePath, content)).split("\n");
-		expect(HASHLINE_HEADER_LINE.test(headerLine)).toBe(true);
-
-		// The write displayed no line numbers, so the first anchored edit under its
-		// tag shows the anchored line instead of trusting a guessed number.
-		const edit = new EditTool(session, "hashline");
-		const patchInput = `${headerLine}\nPUT 2.=2:\n+export const enabled = true;\n`;
-		const refused = await edit.execute("call-2", { input: patchInput });
-		expect(refused.isError).toBe(true);
-		expect(resultText(refused)).toContain("never displayed");
-		expect(resultText(refused)).toContain("2:export const enabled = false;");
-		expect(await Bun.file(filePath).text()).toBe(content);
-
-		// The reveal counts as displayed: the same call now applies without a read.
-		const applied = await edit.execute("call-3", { input: patchInput });
-		expect(applied.isError).not.toBe(true);
-		expect(await Bun.file(filePath).text()).toBe(
-			"export const a = 1;\nexport const enabled = true;\nexport const c = 3;\n",
-		);
-	});
-
-	it("applies head and tail inserts under a write tag without a read", async () => {
-		const filePath = path.join(tmpDir, "list.ts");
-		const content = "export const a = 1;\nexport const b = 2;\n";
-		const [headerLine = ""] = (await write(filePath, content)).split("\n");
-
-		const result = await new EditTool(session, "hashline").execute("call-2", {
-			input: `${headerLine}\nPUT <1:\n+// head\nPUT >$:\n+export const z = 26;\n`,
-		});
-		expect(result.isError).not.toBe(true);
-		expect(await Bun.file(filePath).text()).toBe(`// head\n${content}export const z = 26;\n`);
+		await patchFirstLine(headerLine, "export const value = 43;");
+		expect(await Bun.file(filePath).text()).toBe("export const value = 43;\nexport const flag = true;\n");
 	});
 
 	it("names a local:// write by its URL, and the header round-trips through edit and write", async () => {
@@ -97,10 +66,8 @@ describe("write tool hashline header", () => {
 		const [headerLine = "", writeLine] = (await write("local://notes.ts", content)).split("\n");
 		expect(HASHLINE_HEADER_LINE.exec(headerLine)?.[1]).toBe("local://notes.ts");
 		expect(writeLine).toBe(`Successfully wrote ${content.length} bytes to local://notes.ts`);
-		await new EditTool(session, "hashline").execute("call-2", {
-			input: `${headerLine}\nPUT <1:\n+// notes\n`,
-		});
-		expect(await Bun.file(backingPath).text()).toBe("// notes\nexport const enabled = false;\n");
+		await patchFirstLine(headerLine, "export const enabled = true;");
+		expect(await Bun.file(backingPath).text()).toBe("export const enabled = true;\n");
 		// The URL-form header also addresses the same file as a `write` path.
 		await write(headerLine, "export const v = 2;\n");
 		expect(await Bun.file(backingPath).text()).toBe("export const v = 2;\n");

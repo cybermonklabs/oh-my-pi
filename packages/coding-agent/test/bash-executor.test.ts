@@ -54,6 +54,20 @@ function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+/**
+ * Make `dir` a zsh `$ZDOTDIR` that loads only the fixture's own startup files. The command runs through an
+ * interactive login zsh, which also reads the system's `/etc/zprofile`, `/etc/zshrc` and `/etc/zlogin` (Debian:
+ * `/etc/zsh/…`). Those belong to the machine, not the test: Ubuntu's `/etc/zsh/zshrc` runs `compinit`, which asks
+ * before it loads completions from an fpath directory `compaudit` calls insecure ("not interactive and can't open
+ * terminal" without a terminal, a prompt that waits for a key on one), and macOS's pulls in
+ * `/etc/zshrc_Apple_Terminal`, which appends "Saving session..." lines under Apple Terminal. The `.zshenv` written
+ * here turns `GLOBAL_RCS` off, so zsh skips every system startup file after `/etc/zshenv`; it is also a startup
+ * file, so zsh does not start `zsh-newuser-install`.
+ */
+function writeZshFixtureEnv(dir: string): void {
+	fs.writeFileSync(path.join(dir, ".zshenv"), "unsetopt GLOBAL_RCS\n");
+}
+
 async function pollUntil(predicate: () => boolean, deadlineMs = Date.now() + 4000): Promise<void> {
 	while (!predicate() && Date.now() < deadlineMs) await Bun.sleep(2);
 }
@@ -202,13 +216,14 @@ describe("executeBash", () => {
 	}
 
 	/**
-	 * `command` as a `!` command of a PTY user shell named `zsh` whose file is `body`, killed where it outlasts
-	 * {@link PTY_DEADLINE_MS}, and ended through its abort where it stays unsettled {@link PTY_GRACE_MS} after;
-	 * that file.
+	 * `command` as a `!` command of a PTY user shell named `zsh` whose file is `body`, its terminal's output to
+	 * `onChunk`, killed where it outlasts {@link PTY_DEADLINE_MS}, and ended through its abort where it stays
+	 * unsettled {@link PTY_GRACE_MS} after; that file.
 	 */
 	async function runInPtyUserShell(
 		body: string,
 		command: string,
+		onChunk: (chunk: string) => void = () => {},
 	): Promise<{ shell: string; run: Promise<BashResult> }> {
 		const shell = path.join(tempDir, "zsh");
 		await fs.promises.writeFile(shell, body, { mode: 0o700 });
@@ -219,7 +234,7 @@ describe("executeBash", () => {
 			useUserShell: true,
 			timeout: PTY_DEADLINE_MS,
 			signal: abort.signal,
-			pty: { cols: 80, rows: 24, onChunk: () => {} },
+			pty: { cols: 80, rows: 24, onChunk },
 		});
 		return { shell, run: within(PTY_DEADLINE_MS + PTY_GRACE_MS, () => abort.abort(), run) };
 	}
@@ -248,9 +263,9 @@ describe("executeBash", () => {
 	);
 
 	// Failure mode: a user shell that cannot start (a script whose `#!` interpreter is missing) is reported as a
-	// command that ran and exited 127, the exit of the shell that tried to exec it. The PTY spawner reports a
-	// failed exec as its own child's exit (portable-pty closes the descriptor std reports the error on); the
-	// `!` command must report what that spawner reports for the shell itself.
+	// command that ran and exited 127, the exit of the shell that tried to exec it. The `!` command must report
+	// what the PTY spawner reports for the shell itself: the error of its exec (the published natives leaf
+	// PR CI loads reports its child's exit instead).
 	it.skipIf(process.platform !== "linux" || Bun.env.PI_NO_PTY === "1")(
 		"reports a PTY user shell that cannot exec as its spawn does",
 		async () => {
@@ -279,6 +294,29 @@ describe("executeBash", () => {
 			expect(failure).toBe(direct);
 		},
 		2 * (PTY_DEADLINE_MS + PTY_GRACE_MS) + 5_000,
+	);
+
+	// Failure mode: the `!` command of a PTY user shell that cannot exec is reported as a command that ran and
+	// exited 1. The spawner's forked copy of Oh My Pi, with no way left to report the failed exec, aborts: it runs
+	// Oh My Pi's crash handler, whose report ("Bun has crashed") lands in the terminal, and dumps Oh My Pi's memory
+	// where core dumps are on, the command lasting as long as the dump: past its deadline on CI's runners, where
+	// it then timed out. Needs this PR's rust; PR CI loads the published natives leaf.
+	it.skipIf(process.platform !== "linux" || Bun.env.PI_NO_PTY === "1" || Bun.env.GITHUB_EVENT_NAME === "pull_request")(
+		"fails a PTY user shell that cannot exec with the error of its exec",
+		async () => {
+			let terminal = "";
+			const { shell, run } = await runInPtyUserShell("#!/nonexistent/interpreter\n", "true", chunk => {
+				terminal += chunk;
+			});
+			const failure = await run.then(
+				result => `ran: ${result.timedOut ? "timed out" : result.exitCode}`,
+				(error: Error) => error.message,
+			);
+			expect(failure).toStartWith(`Failed to spawn PTY command: ${shell}: `);
+			expect(failure).toEndWith("(os error 2)");
+			expect(terminal).toBe("");
+		},
+		PTY_DEADLINE_MS + PTY_GRACE_MS + 5_000,
 	);
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
@@ -581,12 +619,12 @@ describe("executeBash", () => {
 		}
 	});
 
-	// zsh reads rc files from $ZDOTDIR (terminal integrations export their own); macOS
-	// /etc/zshrc_Apple_Terminal appends "Saving session..." unless SHELL_SESSIONS_DISABLE=1.
-	const zshEnv = (dir: string) => ({ HOME: dir, ZDOTDIR: dir, SHELL_SESSIONS_DISABLE: "1" });
+	// zsh reads rc files from $ZDOTDIR (terminal integrations export their own).
+	const zshEnv = (dir: string) => ({ HOME: dir, ZDOTDIR: dir });
 
 	it.skipIf(!unix || !zshPath)("loads zshrc aliases for user-shell shortcut commands", async () => {
 		fs.writeFileSync(path.join(tempDir, ".zshrc"), "alias pi_shell_alias='printf zsh-alias-ok\\\\n'\n");
+		writeZshFixtureEnv(tempDir);
 		pinShell(zshPath!, zshEnv(tempDir));
 		const result = await run("pi_shell_alias", { sessionKey: "zsh-shell-path", useUserShell: true });
 		expect(result).toMatchObject({ cancelled: false, exitCode: 0 });
@@ -607,6 +645,7 @@ describe("executeBash", () => {
 
 	it.skipIf(!pty || !zshPath)("runs zsh shortcut commands on a headless PTY with a color-capable TTY", async () => {
 		fs.writeFileSync(path.join(tempDir, ".zshrc"), "alias pi_pty_alias='printf pty-alias-ok'\n");
+		writeZshFixtureEnv(tempDir);
 		pinShell(zshPath!, zshEnv(tempDir));
 		const rawChunks: string[] = [];
 		const result = await run("pi_pty_alias; [ -t 1 ] && printf ' is-tty'; printf ' \\033[31mred\\033[0m'", {
@@ -626,8 +665,7 @@ describe("executeBash", () => {
 	it.skipIf(!pty || !zshPath)(
 		"lets the user answer a prompt in a zsh shortcut command through the PTY stdin writer (#17210)",
 		async () => {
-			// Without any startup file zsh-newuser-install (Debian/Ubuntu) blocks on a menu first.
-			fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+			writeZshFixtureEnv(tempDir);
 			pinShell(zshPath!, zshEnv(tempDir));
 			// Answer once the prompt is on screen and stdin is writable, in either callback order.
 			let screen = "";
@@ -663,7 +701,7 @@ describe("executeBash", () => {
 	it.skipIf(!pty || !zshPath)(
 		"answers a terminal cursor query from a zsh shortcut command so the probe gets its reply (#10214)",
 		async () => {
-			fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+			writeZshFixtureEnv(tempDir);
 			pinShell(zshPath!, zshEnv(tempDir));
 			// The probe writes a cursor-position query and waits 3 s for the reply, as gh's terminal probe does.
 			const result = await run(

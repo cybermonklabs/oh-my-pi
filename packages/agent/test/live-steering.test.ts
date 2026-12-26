@@ -18,6 +18,28 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createUserMessage } from "./helpers";
 
+/**
+ * The `ws` module's socket class. The Codex transport opens its socket through it when the request has a
+ * response observer, and through the global `WebSocket` otherwise.
+ */
+const EventedWebSocket = require("ws") as { prototype: WebSocket };
+/** How long the send-throws case waits for the steer frame to reach a spied socket send. */
+const STEER_SEND_BOUND_MS = 5_000;
+
+/**
+ * `promise`'s outcome, or a rejection with `message` once `ms` pass first. A real timer: it bounds a real
+ * socket exchange that fake timers would stall. It fires when `promise` settles after `ms` or never settles.
+ */
+async function within<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+	const missed = Promise.withResolvers<never>();
+	const timer = setTimeout(() => missed.reject(new Error(message)), ms);
+	try {
+		return await Promise.race([promise, missed.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /** Marks user text so tests can see the provider received the converted view. */
 function convertToLlm(messages: AgentMessage[]): Message[] {
 	const out: Message[] = [];
@@ -439,24 +461,27 @@ describe("agent loop live steering", () => {
 					inputContext: { owners: [tagged], initial: preview, isOwned: commit, prepare: () => preview },
 				};
 			};
-			const originalSend = WebSocket.prototype.send;
-			const refuseSend =
+			// Whichever socket class the transport opens refuses this server's steer frame.
+			const refuseSends =
 				outcome === "failed"
-					? spyOn(WebSocket.prototype, "send").mockImplementation(function (
-							this: WebSocket,
-							data: Parameters<WebSocket["send"]>[0],
-						) {
-							if (
-								new URL(this.url).host === server.url.host &&
-								typeof data === "string" &&
-								JSON.parse(data).type === "response.steer"
+					? [WebSocket.prototype, EventedWebSocket.prototype].map(prototype => {
+							const originalSend = prototype.send;
+							return spyOn(prototype, "send").mockImplementation(function (
+								this: WebSocket,
+								data: Parameters<WebSocket["send"]>[0],
 							) {
-								sendFailed.resolve();
-								throw new Error("socket refused to send steer");
-							}
-							originalSend.call(this, data);
+								if (
+									new URL(this.url).host === server.url.host &&
+									typeof data === "string" &&
+									JSON.parse(data).type === "response.steer"
+								) {
+									sendFailed.resolve();
+									throw new Error("socket refused to send steer");
+								}
+								originalSend.call(this, data);
+							});
 						})
-					: undefined;
+					: [];
 			const running = agent.prompt("start");
 			try {
 				const endedEarly = running.then(() => {
@@ -464,7 +489,13 @@ describe("agent loop live steering", () => {
 				});
 				const socket = await Promise.race([opened.promise, endedEarly]);
 				agent.steer(tagged);
-				await Promise.race([outcome === "failed" ? sendFailed.promise : polled.promise, endedEarly]);
+				await (outcome === "failed"
+					? within(
+							Promise.race([sendFailed.promise, endedEarly]),
+							STEER_SEND_BOUND_MS,
+							"the response.steer frame never reached a spied socket send",
+						)
+					: Promise.race([polled.promise, endedEarly]));
 				expect(agent.peekLiveSteeredMessages()).toEqual([tagged]);
 				if (outcome === "sent") {
 					// The peer received the converted input but did not send an ACK.
@@ -507,7 +538,7 @@ describe("agent loop live steering", () => {
 			} finally {
 				agent.abort();
 				releaseClaim.resolve();
-				refuseSend?.mockRestore();
+				for (const refuseSend of refuseSends) refuseSend.mockRestore();
 				server.stop(true);
 				await running;
 			}

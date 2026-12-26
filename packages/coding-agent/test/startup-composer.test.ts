@@ -23,16 +23,20 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { MemoryStdin, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { batch, EXIT_FLUSH_MAX_ROWS, jsx } from "@oh-my-pi/pi-tui";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { Reason } from "@oh-my-pi/pi-utils/postmortem";
-import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { initTheme } from "../src/ui/theme/service";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { HeldSqlClient } from "./helpers/sql-session-storage";
 import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 import {
@@ -504,8 +508,8 @@ describe("startup prepaint frame", () => {
 			const { mode, session, sessionManager } = await adopt(lease, { inMemory: state === "unsaved" });
 			if (state !== "unsaved") await sessionManager.ensureOnDisk();
 			if (state === "unconfirmed") {
-				vi.spyOn(sessionManager, "isSessionConfirmedOnDisk").mockReturnValue(false);
-				expect(sessionManager.isSessionOnDisk()).toBe(true);
+				vi.spyOn(sessionManager, "persistenceView").mockReturnValue("pending");
+				expect(await sessionManager.isSessionOnDisk()).toBe(true);
 			}
 			if (state === "disk failure") {
 				const directory = path.dirname(sessionManager.getSessionFile()!);
@@ -559,6 +563,76 @@ describe("startup prepaint frame", () => {
 				route === "disconnect" || route === Reason.SIGHUP || route === Reason.SIGTERM || route === Reason.SIGINT;
 			const kept = state === "saved" || forcedCap ? EXIT_FLUSH_MAX_ROWS / 2 : blocks;
 			expect(rows).toEqual(Array.from({ length: kept }, (_, i) => `row-${blocks - kept + i}`));
+		},
+	);
+
+	it.each(["pending", "unknown"] as const)(
+		"flushes in full while the store's view of the session file is %s",
+		async state => {
+			// A remote store publishes asynchronously: its index already lists the file,
+			// but the exit can abort the write still in flight, so scrollback stays the
+			// only complete copy (the resume hint's condition). After the close let go
+			// of a session file outside the directories the store loaded, the exit
+			// cannot wait for a store read to learn more, so it flushes in full too.
+			const cwd = TempDir.createSync("@omp-exit-flush-");
+			const lease = await prepaint({ columns: 40, rows: 10, preferences: { screen: "fullscreen" } });
+			lease.frame.welcome.skipIntro();
+			const sqlite = new SQL("sqlite::memory:");
+			const client = new HeldSqlClient(sqlite);
+			const storage = await SqlSessionStorage.create({ client });
+			// The role's own directory, as a start loads it; the closed session lives in another one.
+			const roleDir = path.resolve("/sessions/role");
+			await storage.load({ dirs: [roleDir] });
+			const manager = SessionManager.create(
+				cwd.path(),
+				state === "pending" ? roleDir : path.resolve("/sessions/other"),
+				storage,
+				{ suppressBreadcrumb: true },
+			);
+			const { mode, session } = await adopt(lease, { sessionManager: manager });
+			let firstWrite: Promise<void> | undefined;
+			const clean = cleanup!;
+			cleanup = async () => {
+				client.allowReplace.resolve();
+				await firstWrite;
+				try {
+					await clean();
+				} finally {
+					await sqlite.end();
+					cwd.removeSync();
+				}
+			};
+			if (state === "pending") {
+				client.holdQueryPrefix = "INSERT INTO omp_session_files";
+				client.holdNextReplace = true;
+				firstWrite = manager.ensureOnDisk();
+				await client.replaceStarted.promise;
+				expect(await manager.isSessionOnDisk()).toBe(true);
+			} else {
+				// Its writes wait for the keyed load of its file, then land.
+				manager.appendMessage(userMsg("a turn"));
+				manager.appendMessage(assistantMsg("a reply"));
+				await manager.flush();
+				// A quit's teardown closes the session before the TUI stops.
+				await session.dispose();
+				// The store holds the session: only its loaded view does not.
+				expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
+			}
+			expect(manager.persistenceView()).toBe(state);
+			const rows: string[] = [];
+			mode.shell.host!.onFrame(frame => {
+				for (const row of frame.history) {
+					const text = Bun.stripANSI(row).trim();
+					if (text.startsWith("row-")) rows.push(text);
+				}
+			});
+			const blocks = 1_100;
+			batch(() => {
+				for (let i = 0; i < blocks; i++) mode.present(() => jsx("rows", { lines: [`row-${i}`] }));
+			});
+			mode.stop();
+			await mode.shell.stop();
+			expect(rows).toEqual(Array.from({ length: blocks }, (_, i) => `row-${i}`));
 		},
 	);
 

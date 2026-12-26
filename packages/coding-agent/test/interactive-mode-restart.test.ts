@@ -170,7 +170,7 @@ describe("InteractiveMode restart", () => {
 		const parsed = await restart(["--model", "anthropic/claude-sonnet-4-5", "initial request"]);
 		expect(parsed.resume).toBeUndefined();
 		expect(parsed.messages).toEqual([]);
-		expect(sessionManager.isSessionOnDisk()).toBe(false);
+		expect(await sessionManager.isSessionOnDisk()).toBe(false);
 		if (!file) throw new Error("expected allocated journal path");
 		expect(await Bun.file(file).exists()).toBe(false);
 	});
