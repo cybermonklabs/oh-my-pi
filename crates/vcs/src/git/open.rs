@@ -696,4 +696,155 @@ mod tests {
 		assert_eq!(values, [None, Some("local@example.com".into()), None]);
 		assert_eq!(read, files(&["repo/.git/config"]));
 	}
+
+	/// gix reads `HOME`, `XDG_CONFIG_HOME`, the identity variables and the
+	/// `GIT_CONFIG_*` variables from the process environment, which tests
+	/// sharing this process must not change, so each test here runs again as
+	/// a child process with the environment it tests.
+	#[cfg(unix)]
+	mod environment {
+		use std::{
+			ffi::OsStr,
+			fs,
+			path::{Path, PathBuf},
+			process::Command,
+		};
+
+		use crate::{git::GitRepo, types::CommitOptions};
+
+		/// Names the repository that the child run of a test reads.
+		const CHILD_REPO: &str = "OMP_VCS_OPEN_TEST_REPO";
+
+		/// `git` in `dir`, reading no global or system configuration.
+		fn git(dir: &Path, args: &[&str]) -> String {
+			let output = Command::new("git")
+				.arg("-C")
+				.arg(dir)
+				.args(args)
+				.env("GIT_CONFIG_GLOBAL", "/dev/null")
+				.env("GIT_CONFIG_NOSYSTEM", "1")
+				.output()
+				.unwrap();
+			assert!(
+				output.status.success(),
+				"git {args:?}: {}",
+				String::from_utf8_lossy(&output.stderr)
+			);
+			String::from_utf8(output.stdout)
+				.unwrap()
+				.trim_end()
+				.to_owned()
+		}
+
+		/// A repository under `root` with one commit, whose own configuration
+		/// names the identity `Config User <config@example.com>`.
+		fn init_repo(root: &Path) -> PathBuf {
+			let repo = root.join("repo");
+			fs::create_dir(&repo).unwrap();
+			git(&repo, &["init", "-q", "-b", "main"]);
+			git(&repo, &["config", "user.name", "Config User"]);
+			git(&repo, &["config", "user.email", "config@example.com"]);
+			git(&repo, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+			repo
+		}
+
+		/// Runs the test named `test` again in a child process, with `env`
+		/// added to this process's environment and no global or system
+		/// configuration but what `env` names.
+		fn run_in_child(test: &str, env: &[(&str, &OsStr)]) {
+			let output = Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", test])
+				.env("GIT_CONFIG_NOSYSTEM", "1")
+				.env_remove("GIT_CONFIG_GLOBAL")
+				.env_remove("GIT_CONFIG_COUNT")
+				.envs(env.iter().copied())
+				.output()
+				.unwrap();
+			let stdout = String::from_utf8_lossy(&output.stdout);
+			// A renamed test would run nothing and pass.
+			assert!(
+				output.status.success() && stdout.contains(" 1 passed;"),
+				"{stdout}{}",
+				String::from_utf8_lossy(&output.stderr)
+			);
+		}
+
+		/// Ordinary reads take the user's configuration where git does: from
+		/// `~/.gitconfig` under `HOME` and `git/config` under
+		/// `XDG_CONFIG_HOME`, or from the one file `GIT_CONFIG_GLOBAL` names.
+		/// `XDG_CONFIG_HOME` lies outside `HOME`, so no fallback to
+		/// `~/.config` reaches its file.
+		#[test]
+		fn user_config_from_home_xdg_or_global() {
+			const TEST: &str = "git::open::tests::environment::user_config_from_home_xdg_or_global";
+			if let Some(root) = std::env::var_os(CHILD_REPO) {
+				let repo = GitRepo::require(Path::new(&root)).unwrap();
+				let read =
+					["probe.home", "probe.xdg", "probe.global"].map(|key| repo.config_get(key).unwrap());
+				let expected = if std::env::var_os("GIT_CONFIG_GLOBAL").is_some() {
+					[None, None, Some("read")]
+				} else {
+					[Some("read"), Some("read"), None]
+				};
+				assert_eq!(read.each_ref().map(Option::as_deref), expected);
+				return;
+			}
+			let temp = tempfile::tempdir().unwrap();
+			let home = temp.path().join("home");
+			let xdg = temp.path().join("xdg");
+			let global = temp.path().join("global-gitconfig");
+			fs::create_dir(&home).unwrap();
+			fs::create_dir_all(xdg.join("git")).unwrap();
+			fs::write(home.join(".gitconfig"), "[probe]\n\thome = read\n").unwrap();
+			fs::write(xdg.join("git/config"), "[probe]\n\txdg = read\n").unwrap();
+			fs::write(&global, "[probe]\n\tglobal = read\n").unwrap();
+			let repo = init_repo(temp.path());
+			let mut env = vec![
+				(CHILD_REPO, repo.as_os_str()),
+				("HOME", home.as_os_str()),
+				("XDG_CONFIG_HOME", xdg.as_os_str()),
+			];
+			run_in_child(TEST, &env);
+			env.push(("GIT_CONFIG_GLOBAL", global.as_os_str()));
+			run_in_child(TEST, &env);
+		}
+
+		/// The identity `GIT_AUTHOR_*` and `GIT_COMMITTER_*` name wins over the
+		/// configured `user.*` on both commit paths, as under `git commit`: a
+		/// caller forces the identity of the agent's commits this way.
+		#[test]
+		fn commits_take_the_environment_identity() {
+			const TEST: &str = "git::open::tests::environment::commits_take_the_environment_identity";
+			if let Some(root) = std::env::var_os(CHILD_REPO) {
+				let root = Path::new(&root);
+				let repo = GitRepo::require(root).unwrap();
+				let options = CommitOptions { allow_empty: true, ..Default::default() };
+				let created = repo.commit_create("created", &options).unwrap();
+				let written = repo
+					.commit_tree("HEAD^{tree}", &["HEAD".to_owned()], "written", None)
+					.unwrap();
+				for id in [created, written] {
+					assert_eq!(
+						git(root, &["log", "-1", "--format=%an <%ae>|%cn <%ce>", id.as_str()]),
+						"Env Author <author@example.com>|Env Committer <committer@example.com>"
+					);
+				}
+				return;
+			}
+			let temp = tempfile::tempdir().unwrap();
+			let home = temp.path().join("home");
+			fs::create_dir(&home).unwrap();
+			let repo = init_repo(temp.path());
+			let env = [
+				(CHILD_REPO, repo.as_os_str()),
+				("HOME", home.as_os_str()),
+				("XDG_CONFIG_HOME", home.as_os_str()),
+				("GIT_AUTHOR_NAME", OsStr::new("Env Author")),
+				("GIT_AUTHOR_EMAIL", OsStr::new("author@example.com")),
+				("GIT_COMMITTER_NAME", OsStr::new("Env Committer")),
+				("GIT_COMMITTER_EMAIL", OsStr::new("committer@example.com")),
+			];
+			run_in_child(TEST, &env);
+		}
+	}
 }
