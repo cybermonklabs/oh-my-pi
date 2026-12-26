@@ -1,7 +1,14 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { EventEmitter } from "node:events";
+import type { InputEvent } from "../src/driver/contract";
 import { ProcessTerminalInput } from "../src/driver/process";
+import { jsx } from "../src/jsx-runtime";
+import { signal } from "../src/reactive";
+import { createSurface, type Surface } from "../src/surface";
+import { TermBackend } from "../src/term/backend";
+import { PLAIN_THEME } from "../src/theme/plain";
 import { FakeClock } from "./driver-io/fake-clock";
+import { FakeDriver } from "./helpers/ttui1";
 
 class Stdin extends EventEmitter {
 	readonly isTTY = true;
@@ -10,9 +17,34 @@ class Stdin extends EventEmitter {
 	pause(): void {}
 }
 
+/** Uses the real audience state and decoder so separate probe and frame fixtures cannot hide a break between them. */
+class InputHalfDriver extends FakeDriver {
+	readonly #input: ProcessTerminalInput;
+
+	constructor(input: ProcessTerminalInput) {
+		super();
+		this.#input = input;
+	}
+
+	get hasAudience(): boolean | undefined {
+		return this.#input.hasAudience;
+	}
+
+	override onInput(listener: (event: InputEvent) => void): () => void {
+		return this.#input.onInput(listener);
+	}
+}
+
 const inputs: ProcessTerminalInput[] = [];
+const backends: Array<{ backend: TermBackend; surface: Surface }> = [];
 afterEach(() => {
+	for (const { backend, surface } of backends.splice(0)) {
+		backend.stop();
+		surface.dispose();
+	}
 	for (const input of inputs.splice(0)) input.stop();
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 });
 
 async function setup() {
@@ -94,5 +126,58 @@ describe("audience probe races", () => {
 		h.clock.advance(6_000);
 		void h.input.hasAudience;
 		expect(h.answers).toHaveLength(2);
+	});
+
+	it("paints a re-attached client's keystroke and the next frame at the full rate despite a probe that saw the pane detached", async () => {
+		vi.useFakeTimers({ now: 0 });
+		vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+		const h = await setup();
+		const elapse = (ms: number): void => {
+			h.clock.advance(ms);
+			vi.advanceTimersByTime(ms);
+		};
+		void h.input.hasAudience;
+		h.answers[0]!(false);
+		await flushAnswer();
+		const label = signal("before");
+		const surface = createSurface(() => ({ dock: jsx("text", { text: label }) }));
+		const driver = new InputHalfDriver(h.input);
+		const backend = new TermBackend({
+			surface,
+			driver,
+			theme: () => PLAIN_THEME,
+			frameInterval: 16,
+			onKey: key => {
+				label.set(label.peek() + (key.text ?? ""));
+				return true;
+			},
+		});
+		backends.push({ backend, surface });
+		backend.start();
+
+		// The pane must be held at the floor when the client arrives, and the frame two seconds on
+		// has sent the probe that will answer for the pane as it was before the attach.
+		elapse(2_000);
+		backend.requestRender();
+		expect(h.answers).toHaveLength(2);
+		elapse(16);
+		const painted = driver.frames.length;
+		backend.requestRender();
+		elapse(500);
+		expect(driver.frames).toHaveLength(painted);
+
+		// An attach need not resize, so the keystroke alone must reopen the audience question.
+		h.stdin.emit("data", "X");
+		h.answers[1]!(false);
+		await flushAnswer();
+		elapse(34);
+		expect(driver.viewport).toEqual(["beforeX"]);
+
+		// The keystroke's frame was armed before that answer landed, so only a later frame shows
+		// whether the answer was trusted.
+		label.set("beforeX done");
+		backend.requestRender();
+		elapse(34);
+		expect(driver.viewport).toEqual(["beforeX done"]);
 	});
 });
