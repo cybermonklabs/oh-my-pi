@@ -150,8 +150,8 @@ export function guardModelCall(
  * them again, right before each one goes out: every attempt of the OpenAI and Codex HTTP transports, each
  * Codex and Responses WebSocket frame (in the same step as the frame, after its request dump; a Responses
  * stale-anchor resend included), the replay-safe stream retry, the native judgment loop, Bedrock
- * and Ollama attempts, each Gemini CLI endpoint attempt and empty-response resend, each Google send (the
- * global-endpoint retry after a regional 404 and each empty-response resend), each Cursor request (the
+ * and Ollama attempts, each Google send (the global-endpoint retry after a regional 404 and each
+ * empty-response resend), each Cursor request (the
  * stream retry, HTTP/1 and wire-model fallbacks, after their `onPayload` hooks and proxy tunnel), each
  * GitLab Duo workflow socket run (and again on open, in the same step as its goal) and each tool result it
  * returns on a live socket, each pass of the Anthropic provider's retry loop, and pi-agent's remote
@@ -162,8 +162,7 @@ export function guardModelCall(
  * first request left open; GitLab Duo closes them on every error). A held empty-response resend keeps the
  * answer before the resend: Google and Vertex reset the output only once the resend's response is accepted,
  * so a resend held at the regional URL or at the global URL after a regional 404 keeps that answer's thinking
- * and usage; Gemini CLI resets only after the resend's read, and resends only after an answer with no content
- * and no thinking, so it keeps that answer's usage.
+ * and usage.
  * {@link guardModelCall} reports that final message to its guards like any other.
  */
 export function modelCallHoldReason(model: Model<Api>): string | undefined {

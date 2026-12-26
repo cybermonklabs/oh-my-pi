@@ -952,11 +952,9 @@ export class TurnRecovery {
 	 */
 	readonly #refusalWalkTried = new Set<string>();
 	/**
-	 * `provider/id` of each model a classifier refusal came from in the current retry saga,
-	 * which every spelling and route that resolves to that model shares. Every fallback search
-	 * in the saga passes over an entry that resolves to one (`#refusedInTurn`): the walk after a
-	 * failed request, whatever failed, the step past a spent fallback, and the check before a
-	 * model call. Cleared with `#refusalWalkTried`.
+	 * Refusal exclusions last the saga so cyclic chains cannot repeatedly resend content to a model that
+	 * already rejected it. The provider/id set covers models without catalog product keys; the product
+	 * set below also catches other providers and routes.
 	 */
 	readonly #refusedModels = new Set<string>();
 	/**
@@ -4527,9 +4525,8 @@ export class TurnRecovery {
 	 * the chain is consulted before the error becomes final. Skips failures a
 	 * model switch cannot fix or must not replay: cancellations (abort-flavored
 	 * errors are not model faults), context overflow the live context actually
-	 * exhibits (compaction's job), classifier refusals (chain consult is handled
-	 * on the retryable path with `pinFallback`), and turns that already emitted
-	 * replay-unsafe output.
+	 * exhibits (compaction's job), classifier refusals (the retryable path handles their route walk),
+	 * and turns that already emitted replay-unsafe output.
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
