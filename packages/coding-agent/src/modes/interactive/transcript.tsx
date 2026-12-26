@@ -145,16 +145,20 @@ export interface PresenterHost {
 }
 
 const kEntry = Symbol("omp.transcriptEntry");
+const kExecRun = Symbol("omp.execRun");
 
 /** A block tagged with what it shows. */
 interface EntryTagged extends TranscriptBlock {
 	[kEntry]?: TranscriptEntry;
+	[kExecRun]?: PendingRun;
 }
 
 /** A deferred run and the block that shows it until the turn ends. */
 interface PendingRun {
 	readonly run: ExecRun;
 	readonly message: Signal<BashExecutionMessage | PythonExecutionMessage>;
+	readonly provisional?: BashExecutionMessage | PythonExecutionMessage;
+	isCurrentConversation?: () => boolean;
 }
 
 /** See the module docs. */
@@ -172,6 +176,7 @@ export class TranscriptPresenter {
 	/** The host whose frames clear {@link #replayOwed}, and how to stop watching them. */
 	#frameWatch: { readonly host: Host; readonly unwatch: () => void } | undefined;
 	#pendingRuns: PendingRun[] = [];
+	#resetReplayRuns?: Set<TranscriptBlock>;
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
 	#reactionTarget: Signal<string | undefined> | undefined;
 	#wireRefsCache:
@@ -786,13 +791,36 @@ export class TranscriptPresenter {
 		run: ExecRun,
 		options?: { readonly deferred?: boolean; readonly recorded?: BashExecutionMessage | PythonExecutionMessage },
 	): ExecRunPresentation {
-		// A replayed run is drawn as recorded from the start (presenters see its id once).
-		const message = signal<BashExecutionMessage | PythonExecutionMessage>(
-			options?.recorded ?? provisionalMessage(run),
-		);
+		const recorded = options?.recorded;
+		if (recorded && this.#resetReplayRuns) {
+			const source = recorded.role === "bashExecution" ? recorded.command : recorded.code;
+			for (const block of this.#resetReplayRuns) {
+				const pending = (block as EntryTagged)[kExecRun]!;
+				const prior = pending.message.peek();
+				if (
+					pending.run.source === source &&
+					prior !== pending.provisional &&
+					prior.role === recorded.role &&
+					prior.timestamp === recorded.timestamp
+				) {
+					this.#resetReplayRuns.delete(block);
+					this.#host.shell.transcript.setInsertionPoint(this.#resetReplayRuns.values().next().value);
+					return {
+						block,
+						record: message => pending.message.set(message),
+						admitted: current => {
+							pending.isCurrentConversation = current;
+						},
+					};
+				}
+			}
+		}
+		const initial = recorded ?? provisionalMessage(run);
+		const message = signal(initial);
+		const pending: PendingRun = { run, message, provisional: recorded ? undefined : initial };
 		let block: TranscriptBlock | undefined;
 		if (options?.deferred) {
-			this.#pendingRuns.push({ run, message });
+			this.#pendingRuns.push(pending);
 			this.#host.pendingShellRuns.push(
 				mountNode(
 					() => <col role="omp.pending-run">{this.#runFace(run, message, () => undefined)}</col>,
@@ -800,9 +828,35 @@ export class TranscriptPresenter {
 				),
 			);
 		} else {
-			block = this.#mountRun(run, message);
+			block = this.#mountRun(pending);
 		}
-		return { block, record: recorded => message.set(recorded) };
+		return {
+			block,
+			record: recorded => message.set(recorded),
+			admitted: current => {
+				pending.isCurrentConversation = current;
+			},
+		};
+	}
+
+	withResetExecRuns(replay: (live: Set<TranscriptBlock>) => void): void {
+		const pending = this.#pendingRuns;
+		this.#pendingRuns = [];
+		this.#host.pendingShellRuns.clear();
+		for (const entry of pending) {
+			if (entry.run.status() === "running" && entry.isCurrentConversation?.() !== false) this.#mountRun(entry);
+		}
+		const retained = new Set<TranscriptBlock>();
+		for (const block of this.#host.shell.transcript.blocks()) {
+			const entry = (block as EntryTagged)[kExecRun];
+			if (entry?.run.status() === "running" && entry.isCurrentConversation?.() !== false) retained.add(block);
+		}
+		this.#resetReplayRuns = new Set(retained);
+		try {
+			replay(retained);
+		} finally {
+			this.#resetReplayRuns = undefined;
+		}
 	}
 
 	/** Move the runs deferred while the agent streamed into the transcript. */
@@ -810,7 +864,7 @@ export class TranscriptPresenter {
 		const runs = this.#pendingRuns;
 		this.#pendingRuns = [];
 		this.#host.pendingShellRuns.clear();
-		for (const { run, message } of runs) this.#mountRun(run, message);
+		for (const pending of runs) this.#mountRun(pending);
 	}
 
 	/** Drop the deferred runs (a session switch). */
@@ -819,7 +873,8 @@ export class TranscriptPresenter {
 		this.#host.pendingShellRuns.clear();
 	}
 
-	#mountRun(run: ExecRun, message: Signal<BashExecutionMessage | PythonExecutionMessage>): TranscriptBlock {
+	#mountRun(pending: PendingRun): TranscriptBlock {
+		const { run, message } = pending;
 		const packed = signal(false);
 		const factory = () => {
 			effect(() => {
@@ -829,6 +884,7 @@ export class TranscriptPresenter {
 		};
 		const block = this.#mount(factory, { compact: packed });
 		this.register(block, { kind: "exec", run });
+		(block as EntryTagged)[kExecRun] = pending;
 		return block;
 	}
 

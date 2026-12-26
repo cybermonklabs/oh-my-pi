@@ -425,6 +425,7 @@ const LIVE_STARTUP_TYPES: ReadonlySet<RpcCommand["type"]> = new Set<RpcCommand["
  * Commands that skip the serial queue entirely; see {@link dispatchRpcInputFrame}.
  * (`prompt`, `steer`, `dictation_start`, `follow_up`, `steer_subagent`, `handoff`, `resume` and
  * `abort_and_deliver_queue` are also backgrounded there, but start through the serial tail.)
+ * `abort_bash` must overtake a reset that holds command admission.
  * `btw_cancel` is synchronous and must overtake a `btw`
  * still starting or a long serial command; `abort_branch_summary` likewise overtakes the
  * `navigate_tree` whose summary it stops. The four {@link LIVE_STARTUP_TYPES} are spread in, so each
@@ -434,6 +435,7 @@ const LIVE_STARTUP_TYPES: ReadonlySet<RpcCommand["type"]> = new Set<RpcCommand["
  */
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"bash",
+	"abort_bash",
 	"predict_word",
 	...LIVE_STARTUP_TYPES,
 	"btw_cancel",
@@ -480,16 +482,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 	// the union here.
 	const command = parsed as RpcCommand;
 
-	// `bash` can run for a long time, and `prompt`'s response is held until
-	// admission (see PromptOptions.onPromptAdmitted), which can likewise span
-	// real wall-clock time; `steer_subagent` waits for the subagent to accept.
-	// Dispatch them in the background so a subsequent frame — `abort_bash` for
-	// a running `bash`, or `abort`/`steer`/`follow_up`/`get_state` for an
-	// admitting `prompt` — can be read and handled without waiting for the
-	// earlier command to finish on its own. `predict_word` is backgrounded so a
-	// cold prediction engine never stalls the command queue behind a keystroke.
-	// The response is emitted when `handleCommand` resolves; clients correlate
-	// via `command.id`.
+	// Long work and slow admission leave the reader free; cancellation must also overtake a held reset.
 	if (
 		BACKGROUND_COMMANDS.has(command.type) ||
 		command.type === "prompt" ||
