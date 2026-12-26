@@ -21,7 +21,7 @@
 import { readdirSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { fuzzyFilter } from "@oh-my-pi/pi-tui/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
@@ -30,6 +30,7 @@ import { executeSend, isIrcEnabled } from "../irc/messaging";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
 import { artifactsDirsFromRegistry } from "./registry-helpers";
@@ -191,8 +192,17 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
+		const sender = registry.get(senderId)?.session;
+		const localSender = sender && isLocalAgentSession(sender) ? sender : undefined;
+		const run = Agent.executingRunOrdinal(localSender?.agent);
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), storage: sessionTreeStorage(session) },
+			{
+				registry,
+				senderId,
+				sessionFileHint: session.getSessionFile?.(),
+				storage: sessionTreeStorage(session),
+				sendingRun: localSender && run !== undefined ? { sessionKey: localSender.instanceKey, run } : undefined,
+			},
 			{ to, message: content, progress },
 		);
 		return {

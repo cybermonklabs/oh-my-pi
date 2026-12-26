@@ -8,7 +8,13 @@
 
 import * as fs from "node:fs/promises";
 import path from "node:path";
-import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentEvent,
+	AgentEventOrder,
+	AgentIdentity,
+	AgentMessage,
+	AgentTelemetryConfig,
+} from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, eventOrderOf, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model, ServiceTierByFamily, Usage } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
@@ -1483,17 +1489,13 @@ function isAsyncResultInjection(message: AgentMessage | undefined): boolean {
 }
 
 /**
- * Whether `event` stands in a run its reader serves. Two bounds, both on where the event stands
- * among the agent's runs ({@link eventOrderOf}): an external event speaks for no run at all, and a
- * run outside `ownsRun` is another drive's. An event no agent stamped is the session's own and
- * counts as the reader's, as it always has; a reader with no `ownsRun` owns every run it is
- * subscribed for, which is what one that holds the session for its whole drive wants.
- *
- * This is the one ownership test for every reader subscribed to a session it does not own alone:
- * the run monitor's reply, tool and usage branches, and the wake turn's parent-steer subscriber.
+ * A synthetic event without an order retains its session-local behavior.
+ * A stamped event or send belongs to the reader only within its run boundary.
  */
-function isOwnRunEvent(event: AgentEvent, ownsRun?: (run: number) => boolean): boolean {
-	const order = eventOrderOf(event);
+function isOwnRunEvent(
+	order: Pick<AgentEventOrder, "run" | "external"> | undefined,
+	ownsRun?: (run: number) => boolean,
+): boolean {
 	if (order === undefined) return true;
 	return order.external !== true && (ownsRun === undefined || ownsRun(order.run));
 }
@@ -2030,7 +2032,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	 * for no run at all, and a run outside {@link RunMonitorArgs.ownsRun} is another drive's. An
 	 * event no agent stamped is the session's own and counts as this monitor's, as it always has.
 	 */
-	const isOwnReplyEvent = (event: AgentEvent): boolean => isOwnRunEvent(event, ownsRun);
+	const isOwnReplyEvent = (event: AgentEvent): boolean => isOwnRunEvent(eventOrderOf(event), ownsRun);
 
 	const processEvent = (event: AgentEvent) => {
 		if (resolved) return;
@@ -3551,7 +3553,7 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 async function relayWakeTurnOutput(args: {
 	id: string;
 	records: AgentMessage[];
-	turnStartTime: number;
+	sentTo: (peer: string) => boolean;
 	yielded: boolean;
 	result: SingleResult | undefined;
 	turnText: string;
@@ -3572,7 +3574,7 @@ async function relayWakeTurnOutput(args: {
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
-		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
+		const alreadyMessaged = args.sentTo(source.from);
 		// A completed turn's answer would duplicate what the agent already sent
 		// this waker, so dedup stays. A failed/cancelled turn is a distinct
 		// lifecycle fact: `sentSince` cannot tell "already answered you" from
@@ -3821,7 +3823,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			if (event.type !== "message_end" || !session.isParentIrcSteer(event.message)) return;
 			// A steer another drive consumed entered that drive's run, not this turn's: it makes the
 			// parent the owner of that drive's answer, never of this turn's reply.
-			if (!isOwnRunEvent(event, turn?.ownsRun)) return;
+			if (!isOwnRunEvent(eventOrderOf(event), turn?.ownsRun)) return;
 			ownerPrompted = true;
 			registerWakeJob();
 		});
@@ -3836,6 +3838,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// hold the relay sends a waker the answer it already has, and revives it
 		// when it is parked.
 		const releaseSentMarks = IrcBus.global().holdSentMarks(id);
+		const sentTo = (peer: string): boolean =>
+			IrcBus.global()
+				.sentRunsSince(id, peer, turnStartTime, session.instanceKey)
+				.some(run => isOwnRunEvent({ run }, turn?.ownsRun));
 		return async turnError => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
@@ -3986,7 +3992,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						result,
 						turnText,
 						abortReason,
-						alreadyMessaged: IrcBus.global().sentSince(id, wakeJob.ownerId, turnStartTime),
+						alreadyMessaged: sentTo(wakeJob.ownerId),
 					});
 					if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
 					else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
@@ -3998,7 +4004,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					await relayWakeTurnOutput({
 						id,
 						records,
-						turnStartTime,
+						sentTo,
 						yielded,
 						result,
 						turnText,

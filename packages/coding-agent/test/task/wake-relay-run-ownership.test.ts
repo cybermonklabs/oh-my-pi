@@ -31,7 +31,13 @@ const REPORT = "FULL_REPORT: findings one, two, three.";
 const PEER_BODY = "Quick question?";
 const PARENT_BODY = "Parent asks: anything else?";
 const MOCK_API_SOURCE = "test/wake-relay-run-ownership";
-const AGENT = { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" } as const;
+const AGENT = {
+	name: "task",
+	description: "test",
+	systemPrompt: "test",
+	tools: ["read", "write"],
+	source: "bundled",
+} as const;
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 
 let savedEnv: Record<string, string | undefined> = {};
@@ -237,6 +243,117 @@ function holdSettleOpenDuringWake(wakeRequest: number) {
 			});
 		},
 	};
+}
+
+function writeToPeer(content: string, progress = false): MockResponse {
+	return {
+		content: [
+			{
+				type: "toolCall",
+				id: `send-${content}`,
+				name: "write",
+				arguments: { path: `agent://${PEER_ID}${progress ? "?progress" : ""}`, content },
+			},
+		],
+	};
+}
+
+function waitForPeerRelay(signal: AbortSignal) {
+	return IrcBus.global()
+		.wait(PEER_ID, { from: AGENT_ID }, 30_000, signal)
+		.catch((error: unknown) => {
+			if (error === signal.reason) return null;
+			throw error;
+		});
+}
+
+it("delivers PEER_REPLY after another drive sends progress to the same peer", async () => {
+	const settle = holdSettleOpenDuringWake(2);
+	const child = await startRun({
+		beforeResponse: settle.beforeResponse,
+		respond: (request, context) => {
+			if (request === 3) return writeToPeer("PARENT_PROGRESS", true);
+			if (request === 4) return { content: ["PARENT_ANSWER"] };
+			return answer(context);
+		},
+	});
+	const relayWait = new AbortController();
+	try {
+		expect((await child.run).output).toBe(REPORT);
+		const bus = IrcBus.global();
+		expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		await settle.turnEnded;
+		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		const answered = settle.replied("PARENT_ANSWER");
+		const followUp = runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: { ...AGENT, tools: [...AGENT.tools] },
+			message: PARENT_BODY,
+			structured: false,
+			artifactsDir: child.artifactsDir,
+			storeMaskCwd: child.cwd,
+		});
+		expect((await child.peerInbox)?.body).toBe("PARENT_PROGRESS");
+		const peerReply = waitForPeerRelay(relayWait.signal);
+		await answered;
+		settle.release();
+		await session.waitForIrcReplies();
+		await followUp;
+		relayWait.abort();
+		expect((await peerReply)?.body).toBe("PEER_REPLY");
+	} finally {
+		relayWait.abort();
+		settle.release();
+		child.close();
+	}
+}, 30_000);
+
+for (const progress of [false, true]) {
+	const kind = progress ? "progress" : "ordinary";
+	it(`deduplicates the wake's own ${kind} send after a later drive writes to the same peer`, async () => {
+		const settle = holdSettleOpenDuringWake(2);
+		const child = await startRun({
+			beforeResponse: settle.beforeResponse,
+			respond: (request, context) => {
+				if (request === 2) return writeToPeer("WAKE_SENT", progress);
+				if (request === 3) return { content: ["PEER_REPLY"] };
+				if (request === 4) return writeToPeer("PARENT_SENT", progress);
+				if (request === 5) return { content: ["PARENT_ANSWER"] };
+				return answer(context);
+			},
+		});
+		const relayWait = new AbortController();
+		try {
+			expect((await child.run).output).toBe(REPORT);
+			const bus = IrcBus.global();
+			expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+			expect((await child.peerInbox)?.body).toBe("WAKE_SENT");
+			await settle.turnEnded;
+			const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+			const answered = settle.replied("PARENT_ANSWER");
+			const parentMessage = bus.wait(PEER_ID, { from: AGENT_ID }, 30_000);
+			const followUp = runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: { ...AGENT, tools: [...AGENT.tools] },
+				message: PARENT_BODY,
+				structured: false,
+				artifactsDir: child.artifactsDir,
+				storeMaskCwd: child.cwd,
+			});
+			expect((await parentMessage)?.body).toBe("PARENT_SENT");
+			const peerReply = waitForPeerRelay(relayWait.signal);
+			await answered;
+			settle.release();
+			await session.waitForIrcReplies();
+			await followUp;
+			relayWait.abort();
+			expect((await peerReply)?.body).toBeUndefined();
+		} finally {
+			relayWait.abort();
+			settle.release();
+			child.close();
+		}
+	}, 30_000);
 }
 
 it("relays the wake turn's own reply to the peer, not the reply of a run after it", async () => {

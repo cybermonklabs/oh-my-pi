@@ -41,7 +41,7 @@ import type {
 	RegistryListener,
 } from "../../registry/agent-registry";
 import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
-import type { IrcBusApi, IrcWaitFilter } from "../../irc/bus";
+import type { IrcBusApi, IrcSendRun, IrcWaitFilter } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { onSessionWriterRelease } from "../../session/session-storage";
 import type { RemoteObject } from "../rpc";
@@ -380,12 +380,16 @@ export class RemoteIrcBus implements IrcBusApi {
 		this.#remote = remote;
 	}
 
-	send(msg: Omit<IrcMessage, "id" | "ts">): Promise<IrcDeliveryReceipt> {
-		return this.#remote.call("send", msg);
+	send(msg: Omit<IrcMessage, "id" | "ts">, run?: IrcSendRun): Promise<IrcDeliveryReceipt> {
+		return this.#remote.call("send", msg, run);
 	}
 
 	sentSince(from: string, to: string, sinceTs: number): boolean {
 		return this.#remote.callSync("sentSince", from, to, sinceTs);
+	}
+
+	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string): number[] {
+		return this.#remote.callSync("sentRunsSince", from, to, sinceTs, sessionKey);
 	}
 
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {

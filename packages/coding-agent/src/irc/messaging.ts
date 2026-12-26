@@ -2,7 +2,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { Settings } from "../config/settings";
-import { IrcBus } from "./bus";
+import { IrcBus, type IrcSendRun } from "./bus";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import { ensurePersistedRoster, lookOnceMore, rosterRestorePending } from "../registry/persisted-agents";
 import type { SessionStorage } from "../session/session-storage";
@@ -53,7 +53,13 @@ export function messageResult(senderId: string, waited: IrcMessage[]): AgentTool
  * recipient's transcript is found; omitted, the default session storage.
  */
 export async function executeSend(
-	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null; storage?: SessionStorage },
+	deps: {
+		registry: AgentRegistryApi;
+		senderId: string;
+		sessionFileHint?: string | null;
+		storage?: SessionStorage;
+		sendingRun?: IrcSendRun;
+	},
 	params: { to: string; message: string; progress?: boolean },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { registry, senderId, sessionFileHint, storage } = deps;
@@ -96,13 +102,16 @@ export async function executeSend(
 	const bus = IrcBus.global();
 	const receipts = await Promise.all(
 		targets.map(target =>
-			bus.send({
-				from: senderId,
-				to: target,
-				body: message,
-				...(isBroadcast ? { broadcast: true } : {}),
-				...(params.progress ? { progress: true } : {}),
-			}),
+			bus.send(
+				{
+					from: senderId,
+					to: target,
+					body: message,
+					...(isBroadcast ? { broadcast: true } : {}),
+					...(params.progress ? { progress: true } : {}),
+				},
+				deps.sendingRun,
+			),
 		),
 	);
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed");

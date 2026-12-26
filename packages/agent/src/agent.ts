@@ -1,6 +1,7 @@
 /** Agent class that uses the agent-loop directly.
  * No transport abstraction - calls streamSimple via the loop.
  */
+import * as asyncHooks from "node:async_hooks";
 import { isPromise } from "node:util/types";
 import {
 	type ApiKey,
@@ -105,6 +106,8 @@ import { isSoftToolRequirement } from "./types";
 
 /** The request {@link Agent.buildSideRequestContext} passes its provider-context transform. */
 const SIDE_REQUEST: ProviderContextRequest = { sideRequest: true };
+
+const executingRun = new asyncHooks.AsyncLocalStorage<{ agent: Agent; ordinal: number }>();
 
 /**
  * Default convertToLlm: Keep only LLM-compatible replay messages.
@@ -2127,6 +2130,14 @@ export class Agent {
 		return this.#ordinals;
 	}
 
+	/** The run executing this work, including tool calls dispatched inside a provider request. */
+	static executingRunOrdinal(agent: Agent | undefined): number | undefined {
+		const scope = executingRun.getStore();
+		if (!agent || scope?.agent !== agent) return undefined;
+		const run = agent.#liveRuns.get(scope.ordinal);
+		return run && !run.retired ? scope.ordinal : undefined;
+	}
+
 	/**
 	 * Reports what happens to each run of this agent ({@link AgentRunObserver}), synchronously, as it happens; `undefined`
 	 * stops the reports. One observer at a time; a report that throws is logged and changes nothing for the run.
@@ -3645,9 +3656,11 @@ export class Agent {
 			options?.dequeued?.onClaimed?.();
 			// A request a superseded run left unanswered is not this run's.
 			this.#unansweredRequest = undefined;
-			const stream = messages
-				? agentLoop(messages, context, config, loopSignal, this.streamFn)
-				: agentLoopContinue(context, config, loopSignal, this.streamFn);
+			const stream = executingRun.run({ agent: this, ordinal: runOrdinal }, () =>
+				messages
+					? agentLoop(messages, context, config, loopSignal, this.streamFn)
+					: agentLoopContinue(context, config, loopSignal, this.streamFn),
+			);
 
 			for await (let event of stream) {
 				if (this.#abortController !== loopAbortController) return;
