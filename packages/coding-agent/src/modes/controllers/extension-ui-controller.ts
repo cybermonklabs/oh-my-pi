@@ -1719,15 +1719,22 @@ export class ExtensionUiController {
 		);
 		this.ctx.present(errorText);
 	}
+	/** An extension's `ctx.compact()` with the terminal's UI: the terminal's pass, cancelled by the options' signal. */
 	async #handleInteractiveCompact(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
-		await this.ctx.executeCompaction(instructionsOrOptions, false);
+		await this.ctx.executeCompaction(instructionsOrOptions, false, "extension");
 	}
 
+	/** An extension's `ctx.compact()` from an event handler: the record releases the session's queues itself. */
 	async #compactSession(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
 		const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
 		const options =
 			instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-		await this.ctx.session.compact(instructions, options);
+		const pass = this.ctx.session.beginManualPass("compact", "extension", { signal: options?.signal });
+		try {
+			await this.ctx.session.compact(instructions, { ...options, pass });
+		} finally {
+			pass.abandonIfUnclaimed();
+		}
 	}
 
 	async #updateSessionName(name: string): Promise<void> {

@@ -3218,7 +3218,9 @@ export class EventController {
 		} else {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
-		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		// A manual maintenance record held or releasing (a manual compaction superseded this pass, a handoff replays)
+		// owns the queued input: its release sends it, after its own pass. A stale automatic end must not.
+		if (!this.ctx.session.currentManualPass) await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		this.#ensureWorkingLoaderWhileStreaming();
 		this.ctx.ui.requestRender();
 	}

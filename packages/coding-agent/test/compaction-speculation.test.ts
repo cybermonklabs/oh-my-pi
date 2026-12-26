@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { MaintenanceBusyError, type ManualPass } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
@@ -87,6 +88,12 @@ describe("async speculative compaction", () => {
 				focus: string,
 				options?: { autoTriggered?: boolean; signal?: AbortSignal },
 			) => Promise<{ document: string } | undefined>;
+			applyPendingPrompt?: (label: string) => Promise<void>;
+			/** Disposal: aborting it marks the session disposed, as `AgentSession.beginDispose` does. */
+			dispose?: AbortController;
+			/** The session's model, read at each call (default: the bundled model). */
+			currentModel?: () => Model | undefined;
+			scheduleAgentContinue?: SessionMaintenanceHost["scheduleAgentContinue"];
 		} = {},
 	): SessionMaintenance {
 		agent = new Agent({
@@ -116,9 +123,10 @@ describe("async speculative compaction", () => {
 			buildVisibleCompactionContext: async () =>
 				sessionManager.buildSessionContext({ model, allowOpenAiNativeCompactionReplay: false }),
 			preferWebsockets: () => undefined,
-			model: () => model,
+			model: options.currentModel ?? (() => model),
 			thinkingLevel: () => undefined,
-			isDisposed: () => false,
+			isDisposed: () => options.dispose?.signal.aborted === true,
+			disposeSignal: () => options.dispose?.signal ?? new AbortController().signal,
 			isStreaming: () => false,
 			isGeneratingHandoff: () => false,
 			promptGeneration: () => 0,
@@ -135,8 +143,9 @@ describe("async speculative compaction", () => {
 				events.push(event.type);
 			},
 			emitNotice: () => {},
-			scheduleAgentContinue: () => {},
+			scheduleAgentContinue: options.scheduleAgentContinue ?? (() => {}),
 			scheduleCompactionContinuation: () => false,
+			hasDrainableQueuedMessages: () => false,
 			persistTurnMessagesForMidRunCompaction: options.persistTurnMessagesForMidRunCompaction ?? (async () => false),
 			findLastAssistantMessage: () => undefined,
 			disconnectFromAgent: () => {},
@@ -163,8 +172,10 @@ describe("async speculative compaction", () => {
 			recordAnchoredHistoryRewrite: () => {},
 			getContextBreakdown: () => undefined,
 			getContextUsage: () => undefined,
+			getContextAnswer: () => undefined,
 			shake: async () => ({ modified: false, tokensRemoved: 0 }),
 			dropImages: async () => ({ removed: 0 }),
+			applyPendingPrompt: options.applyPendingPrompt ?? (async () => {}),
 			generateHandoffDocument: options.generateHandoffDocument ?? (async () => undefined),
 			removeAssistantMessageFromActiveContext: () => {},
 			dropPersistedAssistantTurn: async () => undefined,
@@ -1192,6 +1203,618 @@ describe("async speculative compaction", () => {
 		expect(entry?.type === "compaction" ? entry.tokensAfter : undefined).toBe(
 			agent.tokenizer.countMessages(convertToLlm(agent.state.messages), { excludeEncryptedReasoning: true }),
 		);
+	});
+
+	describe("manual handoff and compaction before they summarize", () => {
+		/** A step held until `release` or `fail`; `entered` resolves when it is called. */
+		function heldStep() {
+			const held = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			return {
+				entered: entered.promise,
+				release: () => held.resolve(),
+				fail: (error: Error) => held.reject(error),
+				run: (): Promise<void> => {
+					entered.resolve();
+					return held.promise;
+				},
+			};
+		}
+
+		/** Holds the older entries' read on `held`: the history counts as loaded once it is released. */
+		function holdHistoryReadFrom(held: ReturnType<typeof heldStep>): void {
+			let loaded = false;
+			vi.spyOn(sessionManager, "isHistoryLoaded").mockImplementation(() => loaded);
+			vi.spyOn(sessionManager, "loadHistory").mockImplementation(() =>
+				held.run().then(() => {
+					loaded = true;
+				}),
+			);
+		}
+
+		/** A held read of the older entries. */
+		function holdHistoryRead() {
+			const read = heldStep();
+			holdHistoryReadFrom(read);
+			return read;
+		}
+
+		/** Whether `promise` settles within a few microtask turns, while every held step is still held. */
+		async function settlesWhileHeld(promise: Promise<unknown>): Promise<boolean> {
+			let done = false;
+			void promise.then(
+				() => {
+					done = true;
+				},
+				() => {
+					done = true;
+				},
+			);
+			for (let turn = 0; turn < 50 && !done; turn++) await Promise.resolve();
+			return done;
+		}
+
+		const outcomeOf = (promise: Promise<unknown>): Promise<string> =>
+			promise.then(
+				() => "settled",
+				(error: unknown) => (error instanceof Error ? `${error.name}: ${error.message}` : String(error)),
+			);
+
+		function summarize() {
+			return vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "manual summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+		}
+
+		const compactions = () => sessionManager.getEntries().filter(entry => entry.type === "compaction");
+
+		it.each(["apply", "load"] as const)(
+			"ends a manual handoff aborted while its %s step is held, before the step settles",
+			async step => {
+				const held = heldStep();
+				const generateHandoffDocument = vi.fn(async () => ({ document: "## Goal\nContinue" }));
+				if (step === "load") holdHistoryReadFrom(held);
+				maintenance = createMaintenance({
+					generateHandoffDocument,
+					...(step === "apply" ? { applyPendingPrompt: held.run } : {}),
+				});
+				const outcome = outcomeOf(maintenance.handoff());
+				try {
+					await held.entered;
+					maintenance.abortCompaction();
+					expect(await settlesWhileHeld(outcome)).toBe(true);
+					expect(maintenance.isCompacting).toBe(false);
+				} finally {
+					held.release();
+				}
+				expect(await outcome).toBe("Error: Handoff cancelled");
+				expect(generateHandoffDocument).not.toHaveBeenCalled();
+			},
+		);
+
+		it.each(["apply", "load", "experimental load"] as const)(
+			"ends a manual compaction aborted while its %s step is held, with the abort's reason",
+			async step => {
+				const held = heldStep();
+				const summarizer = summarize();
+				if (step !== "apply") holdHistoryReadFrom(held);
+				maintenance = createMaintenance({
+					experimental: step === "experimental load",
+					...(step === "apply" ? { applyPendingPrompt: held.run } : {}),
+				});
+				const compaction = maintenance.compact();
+				const outcome = outcomeOf(compaction);
+				let cause: unknown;
+				compaction.catch((error: unknown) => {
+					cause = error instanceof compactionModule.CompactionCancelledError ? error.cause : undefined;
+				});
+				try {
+					await held.entered;
+					maintenance.abortCompaction("Interrupted by user");
+					expect(await settlesWhileHeld(outcome)).toBe(true);
+				} finally {
+					held.release();
+				}
+				expect(await outcome).toStartWith("CompactionCancelledError");
+				expect(cause).toBe("Interrupted by user");
+				expect(summarizer).not.toHaveBeenCalled();
+				expect(compactions()).toHaveLength(0);
+				expect(maintenance.isCompacting).toBe(false);
+			},
+		);
+
+		it("ends a manual handoff when the session disposes while the stored prompt still applies", async () => {
+			const apply = heldStep();
+			const dispose = new AbortController();
+			const generateHandoffDocument = vi.fn(async () => ({ document: "## Goal\nContinue" }));
+			maintenance = createMaintenance({ applyPendingPrompt: apply.run, dispose, generateHandoffDocument });
+			const outcome = outcomeOf(maintenance.handoff());
+			try {
+				await apply.entered;
+				dispose.abort(new Error("Session disposed"));
+				expect(await settlesWhileHeld(outcome)).toBe(true);
+			} finally {
+				apply.release();
+			}
+			expect(await outcome).toBe("Error: Handoff cancelled");
+			expect(generateHandoffDocument).not.toHaveBeenCalled();
+		});
+
+		it("ends a manual compaction when the session disposes while the stored prompt still applies", async () => {
+			const apply = heldStep();
+			const dispose = new AbortController();
+			const summarizer = summarize();
+			maintenance = createMaintenance({ applyPendingPrompt: apply.run, dispose });
+			const outcome = outcomeOf(maintenance.compact());
+			try {
+				await apply.entered;
+				dispose.abort(new Error("Session disposed"));
+				expect(await settlesWhileHeld(outcome)).toBe(true);
+			} finally {
+				apply.release();
+			}
+			expect(await outcome).toStartWith("CompactionCancelledError");
+			expect(summarizer).not.toHaveBeenCalled();
+			expect(compactions()).toHaveLength(0);
+		});
+
+		it("reports a failed stored-prompt apply of a manual compaction, without compacting", async () => {
+			const apply = heldStep();
+			const summarizer = summarize();
+			maintenance = createMaintenance({ applyPendingPrompt: apply.run });
+			const outcome = outcomeOf(maintenance.compact());
+			await apply.entered;
+			apply.fail(new Error("stored range unreadable"));
+
+			expect(await outcome).toBe("Error: stored range unreadable");
+			expect(summarizer).not.toHaveBeenCalled();
+			expect(compactions()).toHaveLength(0);
+			expect(maintenance.isCompacting).toBe(false);
+		});
+
+		it("refuses a manual handoff when a threshold pass that started first installs its controller during the read", async () => {
+			const read = holdHistoryRead();
+			const summarizing = Promise.withResolvers<void>();
+			const finishSummary = Promise.withResolvers<void>();
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+				summarizing.resolve();
+				await finishSummary.promise;
+				return {
+					summary: "threshold summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+			const generateHandoffDocument = vi.fn(async () => ({ document: "## Goal\nContinue" }));
+			maintenance = createMaintenance({ generateHandoffDocument });
+			// A summarizing pass, not one that skips for want of a model to summarize with.
+			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
+
+			const threshold = maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+			await read.entered;
+			const refusal = maintenance.handoff().then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			// Both wait on the one read, the threshold pass first, so it installs its controller before the handoff
+			// looks again.
+			const reads = sessionManager.loadHistory as unknown as { mock: { calls: unknown[] } };
+			for (let turn = 0; turn < 50 && reads.mock.calls.length < 2; turn++) await Promise.resolve();
+			expect(reads.mock.calls).toHaveLength(2);
+			read.release();
+			await summarizing.promise;
+			const refused = await refusal;
+			// The refusal itself: the handoff's barrier is down while the threshold pass still summarizes.
+			const handingOffAtRefusal = maintenance.isHandingOff;
+			finishSummary.resolve();
+			await threshold;
+
+			expect(refused).toBeInstanceOf(MaintenanceBusyError);
+			expect((refused as Error).message).toBe("Compaction already in progress");
+			expect(handingOffAtRefusal).toBe(false);
+			expect(generateHandoffDocument).not.toHaveBeenCalled();
+			expect(compactions()).toHaveLength(1);
+		});
+
+		it("refuses a second manual handoff while the first still prepares, naming the handoff", async () => {
+			const apply = heldStep();
+			maintenance = createMaintenance({
+				applyPendingPrompt: apply.run,
+				generateHandoffDocument: async () => ({ document: "## Goal\nContinue" }),
+			});
+			const first = maintenance.handoff();
+			try {
+				await apply.entered;
+				expect(await outcomeOf(maintenance.handoff())).toBe(
+					"MaintenanceBusyError: A handoff is already in progress",
+				);
+			} finally {
+				apply.release();
+			}
+			await first;
+		});
+
+		it("stops an idle pass still reading the older entries when a manual handoff starts, and hands off", async () => {
+			const read = holdHistoryRead();
+			const summarizer = summarize();
+			const generateHandoffDocument = vi.fn(async () => ({ document: "## Goal\nContinue from handoff" }));
+			maintenance = createMaintenance({ generateHandoffDocument });
+
+			const idle = maintenance.runIdleCompaction();
+			await read.entered;
+			const handoff = maintenance.handoff();
+			try {
+				expect(await settlesWhileHeld(idle)).toBe(true);
+			} finally {
+				read.release();
+			}
+			await handoff;
+
+			expect(summarizer).not.toHaveBeenCalled();
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(compactions()).toHaveLength(1);
+		});
+
+		it("stops an idle pass whose read finished just before a manual handoff started, before it shows a step", async () => {
+			const read = heldStep();
+			let loaded = false;
+			let idleRead: Promise<void> | undefined;
+			vi.spyOn(sessionManager, "isHistoryLoaded").mockImplementation(() => loaded);
+			vi.spyOn(sessionManager, "loadHistory").mockImplementation(() => {
+				idleRead ??= read.run().then(() => {
+					loaded = true;
+				});
+				return idleRead;
+			});
+			const summarizer = summarize();
+			const generateHandoffDocument = vi.fn(async () => ({ document: "## Goal\nContinue from handoff" }));
+			maintenance = createMaintenance({ generateHandoffDocument });
+
+			const idle = maintenance.runIdleCompaction();
+			await read.entered;
+			let handoff: Promise<unknown> = Promise.resolve();
+			// Queued on the read after the idle pass's own wait: the read has settled for the idle pass, which has not
+			// gone on yet, when the handoff starts.
+			void idleRead?.then(() => {
+				handoff = maintenance.handoff();
+			});
+			read.release();
+			await idle;
+			await handoff;
+
+			expect(summarizer).not.toHaveBeenCalled();
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(compactions()).toHaveLength(1);
+		});
+
+		it("stops an idle pass still reading the older entries when a manual compaction starts, and compacts once", async () => {
+			const read = holdHistoryRead();
+			const summarizer = summarize();
+			maintenance = createMaintenance();
+
+			const idle = maintenance.runIdleCompaction();
+			await read.entered;
+			const compaction = maintenance.compact();
+			try {
+				expect(await settlesWhileHeld(idle)).toBe(true);
+			} finally {
+				read.release();
+			}
+			await compaction;
+
+			expect(summarizer).toHaveBeenCalledTimes(1);
+			expect(compactions()).toHaveLength(1);
+		});
+	});
+
+	describe("manual maintenance record", () => {
+		const outcomeOf = (promise: Promise<unknown>): Promise<string> =>
+			promise.then(
+				() => "settled",
+				(error: unknown) => (error instanceof Error ? `${error.name}: ${error.message}` : String(error)),
+			);
+
+		/** Whether `promise` settles within a few microtask turns, while every held step is still held. */
+		async function settlesWhileHeld(promise: Promise<unknown>): Promise<boolean> {
+			let done = false;
+			void promise.then(
+				() => {
+					done = true;
+				},
+				() => {
+					done = true;
+				},
+			);
+			for (let turn = 0; turn < 50 && !done; turn++) await Promise.resolve();
+			return done;
+		}
+
+		function summarize() {
+			return vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "manual summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+		}
+
+		const compactions = () => sessionManager.getEntries().filter(entry => entry.type === "compaction");
+
+		it("leaves nothing held after a handoff refused for want of a model: no prompt parks, the next compact runs, the record is stale", async () => {
+			let noModel = true;
+			maintenance = createMaintenance({ currentModel: () => (noModel ? undefined : model) });
+			const summarizer = summarize();
+			const pass = maintenance.beginManualPass("handoff", "rpc");
+			let refusal = "";
+			try {
+				refusal = await outcomeOf(maintenance.handoff(undefined, { pass }));
+			} finally {
+				pass.abandonIfUnclaimed();
+			}
+			noModel = false;
+			const after = {
+				held: maintenance.currentManualPass,
+				compacting: maintenance.isCompacting,
+				outcome: pass.outcome,
+			};
+			const parked = await maintenance.waitForMaintenanceCleanup();
+			await maintenance.compact();
+
+			expect(refusal).toBe("Error: No model selected for handoff");
+			expect(after).toEqual({ held: undefined, compacting: false, outcome: "cancelled" });
+			expect(parked).toBeUndefined();
+			expect(summarizer).toHaveBeenCalledTimes(1);
+			expect(compactions()).toHaveLength(1);
+			expect(await outcomeOf(maintenance.handoff(undefined, { pass }))).toBe("Error: Stale maintenance pass");
+		});
+
+		it("settles a record cancelled before its claim at once, and the claim reports the cancellation before touching the live turn", async () => {
+			const summarizer = summarize();
+			const abort = vi.fn(async () => {});
+			maintenance = createMaintenance({ abort });
+			const pass = maintenance.beginManualPass("compact", "rpc");
+			maintenance.abortCompaction("Interrupted by user");
+			const afterCancel = { held: maintenance.currentManualPass, outcome: pass.outcome };
+
+			let cause: unknown;
+			const outcome = await maintenance.compact(undefined, { pass }).then(
+				() => "compacted",
+				(error: unknown) => {
+					cause = error instanceof compactionModule.CompactionCancelledError ? error.cause : error;
+					return error instanceof Error ? error.name : String(error);
+				},
+			);
+			pass.abandonIfUnclaimed();
+
+			expect(afterCancel).toEqual({ held: undefined, outcome: "cancelled" });
+			expect({ outcome, cause }).toEqual({ outcome: "CompactionCancelledError", cause: "Interrupted by user" });
+			expect(abort).not.toHaveBeenCalled();
+			expect(summarizer).not.toHaveBeenCalled();
+			expect(events).not.toContain("manual_compaction_start");
+		});
+
+		it("holds an overflow recovery while a handoff record is held, then retries on the handoff's history without a second compaction", async () => {
+			const summarizer = summarize();
+			const generating = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<{ document: string }>();
+			const continuations: string[] = [];
+			maintenance = createMaintenance({
+				generateHandoffDocument: async () => {
+					generating.resolve();
+					return finish.promise;
+				},
+				scheduleAgentContinue: options => {
+					continuations.push(options.source);
+				},
+			});
+			const handoff = maintenance.handoff();
+			await generating.promise;
+
+			const recovery = maintenance.runAutoCompaction("overflow", true, {});
+			const settledWhileHeld = await settlesWhileHeld(recovery);
+			const eventsWhileHeld = [...events];
+			finish.resolve({ document: "## Goal\nContinue from handoff" });
+			await handoff;
+			const result = await recovery;
+
+			expect(settledWhileHeld).toBe(false);
+			expect(eventsWhileHeld).not.toContain("auto_compaction_start");
+			expect(result.continuationScheduled).toBe(true);
+			expect(continuations).toEqual(["compaction-retry"]);
+			expect(summarizer).not.toHaveBeenCalled();
+			expect(compactions()).toHaveLength(1);
+		});
+
+		it("runs an overflow recovery held behind a handoff that fails, once the record settles", async () => {
+			const summarizer = summarize();
+			const generating = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<{ document: string }>();
+			maintenance = createMaintenance({
+				generateHandoffDocument: async () => {
+					generating.resolve();
+					return finish.promise;
+				},
+			});
+			const handoff = outcomeOf(maintenance.handoff());
+			await generating.promise;
+
+			const recovery = maintenance.runAutoCompaction("overflow", true, {});
+			const settledWhileHeld = await settlesWhileHeld(recovery);
+			finish.reject(new Error("generation failed"));
+			const handoffOutcome = await handoff;
+			await recovery;
+
+			expect({ settledWhileHeld, handoffOutcome }).toEqual({
+				settledWhileHeld: false,
+				handoffOutcome: "Error: generation failed",
+			});
+			expect(summarizer).toHaveBeenCalledTimes(1);
+			expect(compactions()).toHaveLength(1);
+		});
+
+		it("starts no idle pass while a record awaits its release, and runs one once it settled", async () => {
+			const summarizer = summarize();
+			maintenance = createMaintenance();
+			const pass = maintenance.beginManualPass("compact", "terminal");
+			await maintenance.compact(undefined, { pass });
+			const phase = pass.phase;
+			// More history to compact, so an idle pass that runs has work to do.
+			appendSummarizableConversation();
+
+			await maintenance.runIdleCompaction();
+			const callsWhileHeld = summarizer.mock.calls.length;
+			await pass.release(async () => {});
+			await maintenance.runIdleCompaction();
+
+			expect({ phase, callsWhileHeld, callsAfter: summarizer.mock.calls.length }).toEqual({
+				phase: "awaiting-release",
+				callsWhileHeld: 1,
+				callsAfter: 2,
+			});
+		});
+
+		it("starts no threshold pass while a record awaits its release, and runs one once it settled", async () => {
+			const summarizer = summarize();
+			maintenance = createMaintenance();
+			const pass = maintenance.beginManualPass("compact", "terminal");
+			await maintenance.compact(undefined, { pass });
+			// More history to compact, so a threshold pass that runs has work to do.
+			appendSummarizableConversation();
+
+			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+			const callsWhileHeld = summarizer.mock.calls.length;
+			await pass.release(async () => {});
+			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+
+			expect({ callsWhileHeld, callsAfter: summarizer.mock.calls.length }).toEqual({
+				callsWhileHeld: 1,
+				callsAfter: 2,
+			});
+		});
+
+		it("stops a route fit waiting on a record from waiting on a compaction successor, which stops its turn and awaits its end", async () => {
+			summarize();
+			let fit: Promise<boolean> = Promise.resolve(true);
+			// The successor's unwind awaits the waiting turn, as `abort({ preserveCompaction })` awaits the agent's end.
+			maintenance = createMaintenance({
+				abort: async () => {
+					await fit;
+				},
+			});
+			const first = maintenance.beginManualPass("compact", "terminal");
+			await maintenance.compact(undefined, { pass: first });
+			const turn = new AbortController();
+			fit = maintenance.fitContextToRoute(model, turn.signal);
+			const waitedForFirst = !(await settlesWhileHeld(fit));
+			let successor: ManualPass | undefined;
+			await first.release(async context => {
+				successor = context.transferTo("compact", "terminal");
+			});
+			if (!successor) throw new Error("The release did not transfer");
+			// The successor is held and has not started: the fit no longer waits for it.
+			const fitEndedBeforeSuccessor = await settlesWhileHeld(fit);
+			appendSummarizableConversation();
+			const second = maintenance.compact(undefined, { pass: successor });
+			const secondEnded = await Promise.race([second.then(() => true), Bun.sleep(2_000).then(() => false)]);
+			if (successor.phase === "awaiting-release") await successor.release(async () => {});
+
+			expect({ waitedForFirst, fitEndedBeforeSuccessor, secondEnded }).toEqual({
+				waitedForFirst: true,
+				fitEndedBeforeSuccessor: true,
+				secondEnded: true,
+			});
+		});
+
+		it("ends a route fit's wait on a held handoff when its turn aborts", async () => {
+			const generating = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<{ document: string }>();
+			maintenance = createMaintenance({
+				generateHandoffDocument: async () => {
+					generating.resolve();
+					return finish.promise;
+				},
+			});
+			const handoff = maintenance.handoff();
+			await generating.promise;
+			const turn = new AbortController();
+			const fit = maintenance.fitContextToRoute(model, turn.signal);
+			const waitedForHandoff = !(await settlesWhileHeld(fit));
+			turn.abort();
+			const endedOnAbort = await settlesWhileHeld(fit);
+			finish.resolve({ document: "## Goal\nContinue" });
+			await handoff;
+
+			expect({ waitedForHandoff, endedOnAbort }).toEqual({ waitedForHandoff: true, endedOnAbort: true });
+		});
+
+		it("does not keep a turn its own release walk awaits waiting on that release's record", async () => {
+			summarize();
+			maintenance = createMaintenance();
+			const pass = maintenance.beginManualPass("compact", "terminal");
+			await maintenance.compact(undefined, { pass });
+			const turn = new AbortController();
+			const awaited = maintenance.fitContextToRoute(model, turn.signal, pass);
+			const ownTurnWent = await settlesWhileHeld(awaited);
+			const other = maintenance.fitContextToRoute(model, turn.signal);
+			const otherWaited = !(await settlesWhileHeld(other));
+			await pass.release(async () => {});
+			await other;
+
+			expect({ ownTurnWent, otherWaited }).toEqual({ ownTurnWent: true, otherWaited: true });
+		});
+
+		it("keeps a parked prompt and a context-replacement waiter parked across a transfer until the successor settles", async () => {
+			const successorSummary = Promise.withResolvers<void>();
+			let calls = 0;
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+				calls++;
+				if (calls === 2) await successorSummary.promise;
+				return {
+					summary: `summary ${calls}`,
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+			maintenance = createMaintenance();
+			const first = maintenance.beginManualPass("compact", "terminal");
+			const parkedPrompt = maintenance.waitForMaintenanceCleanup();
+			const parkedWake = maintenance.waitForContextReplacement() ?? Promise.resolve();
+			await maintenance.compact(undefined, { pass: first });
+			let successor: ManualPass | undefined;
+			await first.release(async context => {
+				successor = context.transferTo("compact", "terminal");
+			});
+			if (!successor) throw new Error("The release did not transfer");
+			appendSummarizableConversation();
+
+			const second = maintenance.compact(undefined, { pass: successor });
+			const parkedWhileSuccessorWrites =
+				!(await settlesWhileHeld(parkedPrompt)) && !(await settlesWhileHeld(parkedWake));
+			successorSummary.resolve();
+			await second;
+			const parkedUntilRelease = !(await settlesWhileHeld(parkedPrompt)) && !(await settlesWhileHeld(parkedWake));
+			await successor.release(async () => {});
+			(await parkedPrompt)?.(true);
+			await parkedWake;
+
+			expect({
+				firstOutcome: first.outcome,
+				parkedWhileSuccessorWrites,
+				parkedUntilRelease,
+				successorOutcome: successor.outcome,
+			}).toEqual({
+				firstOutcome: "committed",
+				parkedWhileSuccessorWrites: true,
+				parkedUntilRelease: true,
+				successorOutcome: "committed",
+			});
+			expect(compactions()).toHaveLength(2);
+		});
 	});
 });
 

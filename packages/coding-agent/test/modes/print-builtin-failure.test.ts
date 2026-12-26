@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { MaintenanceBusyError } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function printSession(cwd: string, prompts: string[]): AgentSession {
@@ -167,4 +168,49 @@ describe("print mode builtin exit codes", () => {
 			await removeWithRetries(cwd);
 		}
 	});
+
+	test.each(["compact", "handoff"] as const)(
+		"a /%s refused because another pass holds the session is a notice and exits 0",
+		async verb => {
+			// The holder is named in the notice; nothing failed, so automation must not read the run as a failure.
+			const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-print-busy-"));
+			const stderrLines: string[] = [];
+			const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+				stderrLines.push(String(chunk));
+				return true;
+			}) as never);
+			const prompts: string[] = [];
+			const busy = new MaintenanceBusyError("A handoff is already in progress");
+			const session = {
+				...printSession(cwd, prompts),
+				isStreaming: false,
+				// The session's record is held by another pass: taking it is refused before anything changed.
+				beginManualPass: () => {
+					throw busy;
+				},
+				// Reached only by a command that skips the record: the session's own busy answer.
+				compact: async () => {
+					throw new Error("Compaction already in progress");
+				},
+				handoff: async () => {
+					throw busy;
+				},
+			} as unknown as AgentSession;
+
+			try {
+				const exit = await runPrintMode(session, { mode: "text", messages: [`/${verb}`] });
+				const stderr = stderrLines.join("");
+				expect({
+					exit,
+					prompts,
+					notice: stderr.includes(`A handoff is already in progress; try /${verb} again when it ends.`),
+					failed: stderr.includes("failed"),
+				}).toEqual({ exit: 0, prompts: [], notice: true, failed: false });
+			} finally {
+				stderrSpy.mockRestore();
+				vi.restoreAllMocks();
+				await removeWithRetries(cwd);
+			}
+		},
+	);
 });

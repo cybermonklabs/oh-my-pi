@@ -1544,6 +1544,8 @@ export class AcpAgent implements Agent {
 			// An ACP client's command: input from outside the session. The host is shared with an
 			// extension's `sendUserInput`, so the origin is set here, on the prompted command only.
 			origin: "outside",
+			// A `/compact` or `/handoff` is recorded as the ACP client's; the prompt turn's cancel (`signal`) ends it.
+			maintenanceInitiator: "acp-slash",
 			keepTurnOpenUntilIdle: async () => {
 				await record.session.waitForIdle();
 				// `AgentSession.#emit()` does not await listeners, so the retried
@@ -1660,14 +1662,16 @@ export class AcpAgent implements Agent {
 			}
 			return;
 		}
-		if (!record.session.isStreaming) {
+		// Nothing streams and no manual compaction or handoff holds the session: nothing to stop.
+		if (!record.session.isStreaming && !record.session.currentManualPass) {
 			return;
 		}
-		// Autonomous run (steer-triggered follow-up, IRC wake, scheduler turn):
-		// no client promptTurn owns it, so #beginCancelCleanup has nothing to
-		// settle — but the client's stop is still an explicit interrupt. Abort
-		// the run with the same bound as cancel cleanup instead of silently
-		// dropping it.
+		// Autonomous run (steer-triggered follow-up, IRC wake, scheduler turn),
+		// or a compaction or handoff an extension or the SDK started while no
+		// turn runs: no client promptTurn owns it, so #beginCancelCleanup has
+		// nothing to settle — but the client's stop is still an explicit
+		// interrupt, and `abort()` cancels the pass. Abort with the same bound as
+		// cancel cleanup instead of silently dropping it.
 		const timeoutGate = Promise.withResolvers<never>();
 		const timer = setTimeout(
 			() => timeoutGate.reject(new Error("ACP cancel cleanup timed out")),

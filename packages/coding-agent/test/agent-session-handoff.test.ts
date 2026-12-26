@@ -15,7 +15,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { MaintenanceBusyError, MaintenanceRefusedError } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionHandoff } from "@oh-my-pi/pi-coding-agent/session/session-handoff";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -23,6 +25,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 import {
+	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
 	cfgCompactionHandoffSaveToDisk,
 	cfgCompactionMethodOrder,
@@ -210,6 +213,814 @@ describe("AgentSession handoff", () => {
 		await prompt;
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(mock.calls[0]?.context)).toContain("Continue from handoff");
+	});
+
+	/** Holds the manual handoff at a step before generation: `apply` settles the stored prompt, `load` reads the entries
+	 *  before the newest compaction's cut. `entered` resolves when the handoff reaches the step; `release` lets the
+	 *  step finish, `fail` makes it reject; `awaited` is the step's promise, the one the handoff awaits. */
+	function holdHandoffBeforeGeneration(step: "apply" | "load"): {
+		entered: Promise<void>;
+		release: () => void;
+		fail: (error: Error) => void;
+		awaited: () => Promise<void>;
+	} {
+		const held = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		let awaited: Promise<void> | undefined;
+		if (step === "apply") {
+			const apply = session.applyPendingPrompt.bind(session);
+			vi.spyOn(session, "applyPendingPrompt").mockImplementation(label => {
+				if (label !== "stored prompt handoff") return apply(label);
+				entered.resolve();
+				awaited = held.promise.then(() => apply(label));
+				return awaited;
+			});
+		} else {
+			let loaded = false;
+			vi.spyOn(sessionManager, "isHistoryLoaded").mockImplementation(() => loaded);
+			vi.spyOn(sessionManager, "loadHistory").mockImplementation(() => {
+				entered.resolve();
+				awaited = held.promise.then(() => {
+					loaded = true;
+				});
+				return awaited;
+			});
+		}
+		return {
+			entered: entered.promise,
+			release: () => held.resolve(),
+			fail: error => held.reject(error),
+			awaited: () => {
+				if (!awaited) throw new Error("The handoff has not reached the held step");
+				return awaited;
+			},
+		};
+	}
+
+	/** Waits until the handoff reaches the held step; a handoff that settles first never reached it. */
+	async function reachedBeforeSettling(entered: Promise<void>, handoff: Promise<unknown>): Promise<void> {
+		await Promise.race([
+			entered,
+			handoff.then(() => {
+				throw new Error("The handoff settled without reaching the held step");
+			}),
+		]);
+	}
+
+	const PRE_GENERATION_STEPS = [
+		["applies the stored prompt", "apply"],
+		["loads the history before the cut", "load"],
+	] as const;
+
+	it.each(PRE_GENERATION_STEPS)("holds a prompt submitted while a manual handoff %s", async (_name, step) => {
+		const mock = createMockModel({ responses: [{ content: ["post-handoff answer"] }] });
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+		const enteredAdmission = Promise.withResolvers<void>();
+		let admissionSettled = false;
+		const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(
+			function (this: SessionMaintenance) {
+				const waiting = waitForCleanup.call(this);
+				enteredAdmission.resolve();
+				void waiting.then(() => {
+					admissionSettled = true;
+				});
+				return waiting;
+			},
+		);
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue from handoff");
+		const { entered, release } = holdHandoffBeforeGeneration(step);
+
+		const handoff = session.handoff();
+		const compacting = session.isCompacting;
+		let parked = false;
+		let prompt = Promise.resolve(false);
+		try {
+			await reachedBeforeSettling(entered, handoff);
+			prompt = session.prompt("next task");
+			await enteredAdmission.promise;
+			await Promise.resolve();
+			await Promise.resolve();
+			parked = !admissionSettled;
+		} finally {
+			release();
+		}
+		await handoff;
+		await prompt;
+
+		expect({ compacting, parked }).toEqual({ compacting: true, parked: true });
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]?.context)).toContain("Continue from handoff");
+	});
+
+	it.each(PRE_GENERATION_STEPS)("cancels a manual handoff aborted while it %s", async (_name, step) => {
+		const generateHandoffSpy = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+		const { entered, release } = holdHandoffBeforeGeneration(step);
+
+		const handoff = session.handoff();
+		const compacting = session.isCompacting;
+		try {
+			await reachedBeforeSettling(entered, handoff);
+			session.abortCompaction();
+		} finally {
+			release();
+		}
+		const outcome = await handoff.then(
+			() => "committed",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+
+		expect({ compacting, outcome }).toEqual({ compacting: true, outcome: "Handoff cancelled" });
+		expect(generateHandoffSpy).not.toHaveBeenCalled();
+		expect(session.isCompacting).toBe(false);
+		expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+	});
+
+	it.each(PRE_GENERATION_STEPS)(
+		"surfaces the harness reason for a handoff aborted while it %s",
+		async (_name, step) => {
+			const generateHandoffSpy = vi
+				.spyOn(compactionModule, "generateHandoffFromContext")
+				.mockResolvedValue("## Goal\nContinue from handoff");
+			const { entered, release } = holdHandoffBeforeGeneration(step);
+
+			const handoff = session.handoff();
+			let aborting = Promise.resolve();
+			try {
+				await reachedBeforeSettling(entered, handoff);
+				aborting = session.abort({ reason: "Harness stopped the session" });
+			} finally {
+				release();
+			}
+			await aborting;
+
+			await expect(handoff).rejects.toThrow("Harness stopped the session");
+			expect(generateHandoffSpy).not.toHaveBeenCalled();
+			expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+		},
+	);
+
+	it.each(PRE_GENERATION_STEPS)(
+		"cancels a handoff aborted just after it %s, before its generation",
+		async (_name, step) => {
+			const generateHandoffSpy = vi
+				.spyOn(compactionModule, "generateHandoffFromContext")
+				.mockResolvedValue("## Goal\nContinue from handoff");
+			const { entered, release, awaited } = holdHandoffBeforeGeneration(step);
+
+			const handoff = session.handoff();
+			let aborting = Promise.resolve();
+			try {
+				await reachedBeforeSettling(entered, handoff);
+				// Queued on the step's promise after the handoff's own await: it runs as soon as the handoff has gone on.
+				void awaited().then(() => {
+					aborting = session.abort({ reason: "Harness stopped the session" });
+				});
+			} finally {
+				release();
+			}
+
+			await expect(handoff).rejects.toThrow("Harness stopped the session");
+			await aborting;
+			// A request that went out despite the abort would carry a live signal.
+			expect(generateHandoffSpy.mock.calls.every(call => call[2]?.streamOptions?.signal?.aborted === true)).toBe(
+				true,
+			);
+			expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+		},
+	);
+
+	it.each(PRE_GENERATION_STEPS)(
+		"reports the abort over a failed step when a handoff aborted while it %s",
+		async (_name, step) => {
+			const generateHandoffSpy = vi
+				.spyOn(compactionModule, "generateHandoffFromContext")
+				.mockResolvedValue("## Goal\nContinue from handoff");
+			const { entered, release, fail } = holdHandoffBeforeGeneration(step);
+
+			const handoff = session.handoff();
+			let aborting = Promise.resolve();
+			try {
+				await reachedBeforeSettling(entered, handoff);
+				aborting = session.abort({ reason: "Harness stopped the session" });
+				fail(new Error("stored range unreadable"));
+			} finally {
+				release();
+			}
+			await aborting;
+
+			await expect(handoff).rejects.toThrow("Harness stopped the session");
+			expect(generateHandoffSpy).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(PRE_GENERATION_STEPS)("reports a failure of the step while a handoff %s", async (_name, step) => {
+		const generateHandoffSpy = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+		const { entered, release, fail } = holdHandoffBeforeGeneration(step);
+
+		const handoff = session.handoff();
+		try {
+			await reachedBeforeSettling(entered, handoff);
+			fail(new Error("stored range unreadable"));
+		} finally {
+			release();
+		}
+
+		await expect(handoff).rejects.toThrow("stored range unreadable");
+		expect(generateHandoffSpy).not.toHaveBeenCalled();
+		expect(session.isCompacting).toBe(false);
+	});
+
+	it.each(PRE_GENERATION_STEPS)(
+		"ends a handoff whose caller's signal aborts while it %s, before the step settles",
+		async (_name, step) => {
+			const generate = vi
+				.spyOn(compactionModule, "generateHandoffFromContext")
+				.mockResolvedValue("## Goal\nContinue from handoff");
+			const { entered, release } = holdHandoffBeforeGeneration(step);
+			const caller = new AbortController();
+
+			const handoff = session.handoff(undefined, { signal: caller.signal });
+			const outcome = handoff.then(
+				() => "committed",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			let settledWhileHeld = false;
+			let compactingAfter = true;
+			try {
+				await reachedBeforeSettling(entered, handoff);
+				caller.abort(new Error("caller stopped"));
+				let done = false;
+				void outcome.then(() => {
+					done = true;
+				});
+				for (let turn = 0; turn < 50 && !done; turn++) await Promise.resolve();
+				settledWhileHeld = done;
+				compactingAfter = session.isCompacting;
+			} finally {
+				release();
+			}
+
+			expect({ settledWhileHeld, compactingAfter, outcome: await outcome }).toEqual({
+				settledWhileHeld: true,
+				compactingAfter: false,
+				outcome: "caller stopped",
+			});
+			expect(generate).not.toHaveBeenCalled();
+		},
+	);
+
+	const AFTER_GENERATION_CANCELS = [
+		["Esc", "esc"],
+		["the session starting to dispose", "dispose"],
+		["the caller's signal", "caller"],
+		["a session abort", "abort"],
+		["abortHandoff", "abortHandoff"],
+	] as const;
+
+	it.each(AFTER_GENERATION_CANCELS)(
+		"does not commit a handoff cancelled by %s after its document came back",
+		async (_name, how) => {
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue from handoff");
+			const caller = new AbortController();
+			const generate = SessionHandoff.prototype.generateDocument;
+			vi.spyOn(SessionHandoff.prototype, "generateDocument").mockImplementation(async function (
+				this: SessionHandoff,
+				...args: Parameters<SessionHandoff["generateDocument"]>
+			) {
+				const result = await generate.apply(this, args);
+				// The generation has cleared its own controller; the handoff has not resumed yet.
+				if (how === "esc") session.abortCompaction();
+				else if (how === "dispose") session.beginDispose();
+				else if (how === "abort") void session.abort({ reason: "Harness stopped the session" });
+				else if (how === "abortHandoff") session.abortHandoff();
+				else caller.abort(new Error("caller stopped"));
+				return result;
+			});
+
+			const outcome = await session
+				.handoff(undefined, how === "caller" ? { signal: caller.signal } : undefined)
+				.then(
+					() => "committed",
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+
+			expect(outcome).toBe(
+				how === "caller" ? "caller stopped" : how === "abort" ? "Harness stopped the session" : "Handoff cancelled",
+			);
+			expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+		},
+	);
+
+	it("refuses a pre-aborted compact before it touches the live turn", async () => {
+		const started = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				started.resolve();
+				await answer.promise;
+				return { content: ["live answer"] };
+			},
+		});
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+		const prompting = session.prompt("live prompt");
+		await started.promise;
+		const eventsBefore = events.length;
+		const caller = new AbortController();
+		caller.abort("caller stopped");
+
+		const outcome = await session.compact(undefined, { signal: caller.signal }).then(
+			() => "compacted",
+			(error: unknown) => (error instanceof Error ? error.name : String(error)),
+		);
+		const streamingAfter = session.agent.state.isStreaming;
+		const eventsDuring = events.slice(eventsBefore).map(event => event.type);
+		answer.resolve();
+		await prompting;
+
+		expect({ outcome, streamingAfter }).toEqual({ outcome: "CompactionCancelledError", streamingAfter: true });
+		expect(eventsDuring).not.toContain("manual_compaction_start");
+		const last = sessionManager.getBranch().at(-1);
+		expect(last?.type === "message" && last.message.role === "assistant" && last.message.stopReason).toBe("stop");
+	});
+
+	it.each(["compact", "handoff"] as const)(
+		"refuses every second manual pass while a %s holds the session, before any side effect",
+		async holder => {
+			cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+			const holding = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+				holding.resolve();
+				await finish.promise;
+				return {
+					summary: "held summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+				holding.resolve();
+				await finish.promise;
+				return "## Goal\nContinue from handoff";
+			});
+			const first = holder === "compact" ? session.compact() : session.handoff();
+			await holding.promise;
+			const eventsBefore = events.length;
+
+			const refusals: unknown[] = [];
+			for (const second of [() => session.compact(), () => session.handoff()]) {
+				refusals.push(
+					await second().then(
+						() => undefined,
+						(error: unknown) => error,
+					),
+				);
+			}
+			const eventsDuring = events.slice(eventsBefore).map(event => event.type);
+			finish.resolve();
+			await first;
+
+			const expected = holder === "compact" ? "Compaction already in progress" : "A handoff is already in progress";
+			expect(refusals.map(error => [error instanceof MaintenanceBusyError, (error as Error).message])).toEqual([
+				[true, expected],
+				[true, expected],
+			]);
+			expect(eventsDuring).toEqual([]);
+			expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+		},
+	);
+
+	it("does not commit a manual compaction whose summary lands after the session starts to dispose", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		const summarizing = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			summarizing.resolve();
+			await finish.promise;
+			return {
+				summary: "late summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			};
+		});
+
+		const compaction = session.compact().then(
+			() => "committed",
+			(error: unknown) => (error instanceof Error ? error.name : String(error)),
+		);
+		await summarizing.promise;
+		// A teardown that awaits other work (a draft save) between `beginDispose()` and `dispose()`.
+		session.beginDispose();
+		finish.resolve();
+
+		expect(await compaction).toBe("CompactionCancelledError");
+		expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+	});
+
+	it("does not commit a manual handoff whose document lands after the session starts to dispose", async () => {
+		const generating = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<string>();
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => {
+			generating.resolve();
+			return finish.promise;
+		});
+
+		const handoff = session.handoff().then(
+			() => "committed",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		await generating.promise;
+		session.beginDispose();
+		finish.resolve("## Goal\nContinue from handoff");
+
+		expect(await handoff).toBe("Handoff cancelled");
+		expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+	});
+
+	it("stops the handoff generation itself when the session starts to dispose, before any teardown", async () => {
+		const generating = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<string>();
+		let generationSignal: AbortSignal | undefined;
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async (_context, _model, options) => {
+			// The request the provider would have open: it ends only when its own signal aborts.
+			const signal = options?.streamOptions?.signal;
+			if (!signal) throw new Error("the generation got no signal");
+			generationSignal = signal;
+			const ended = new Promise<never>((_resolve, reject) => {
+				signal.addEventListener(
+					"abort",
+					() => {
+						const reason = signal.reason;
+						aborted.resolve(reason instanceof Error ? reason.message : String(reason));
+						reject(new Error("Handoff cancelled"));
+					},
+					{ once: true },
+				);
+			});
+			generating.resolve();
+			return await ended;
+		});
+
+		const handoff = session.handoff().then(
+			() => "committed",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		await generating.promise;
+		expect(generationSignal?.aborted).toBe(false);
+		// Disposal must reach the request in flight, not only the guard that refuses its result:
+		// a generation nobody aborted keeps the provider call open after the session is gone.
+		session.beginDispose();
+
+		// A generation nobody aborted never settles, so the wait is bounded: "still running" is the failure.
+		const reached = await Promise.race([
+			aborted.promise,
+			(async () => {
+				for (let turn = 0; turn < 50 && !generationSignal?.aborted; turn++) await Bun.sleep(1);
+				return generationSignal?.aborted ? await aborted.promise : "still running";
+			})(),
+		]);
+		expect(reached).toBe("Handoff cancelled");
+		expect(await handoff).toBe("Handoff cancelled");
+		expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+	});
+
+	const LATE_SUMMARY_CANCELS = [
+		["Esc", "esc"],
+		["a session abort", "abort"],
+		["the caller's signal", "caller"],
+		["the session starting to dispose", "dispose"],
+	] as const;
+
+	it.each(LATE_SUMMARY_CANCELS)(
+		"does not commit a manual compaction whose summary lands after %s",
+		async (_name, how) => {
+			cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+			const summarizing = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+				summarizing.resolve();
+				await finish.promise;
+				return {
+					summary: "late summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+			const caller = new AbortController();
+
+			const compaction = session.compact(undefined, how === "caller" ? { signal: caller.signal } : undefined).then(
+				() => "committed",
+				(error: unknown) => (error instanceof Error ? error.name : String(error)),
+			);
+			await summarizing.promise;
+			let aborting = Promise.resolve();
+			if (how === "esc") session.abortCompaction();
+			else if (how === "abort") aborting = session.abort({ reason: "Harness stopped the session" });
+			else if (how === "caller") caller.abort(new Error("caller stopped"));
+			else session.beginDispose();
+			finish.resolve();
+			await aborting;
+
+			expect(await compaction).toBe("CompactionCancelledError");
+			expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+			expect(session.currentManualPass).toBeUndefined();
+		},
+	);
+
+	it("leaves nothing held after a compaction its caller's record could not run (focus with snapcompact)", async () => {
+		const mock = createMockModel({ responses: [{ content: ["prompt answer"] }] });
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		const summarizer = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "next summary",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		// The interactive extension `ctx.compact({ mode: "snapcompact", customInstructions })` path: the record is
+		// taken at dispatch, the session refuses the focus before claiming it, and the caller's `finally` frees it.
+		const pass = session.beginManualPass("compact", "extension", { releaseOwner: "record" });
+		let refusal = "";
+		try {
+			refusal = await session.compact("focus", { mode: "snapcompact", pass }).then(
+				() => "compacted",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+		} finally {
+			pass.abandonIfUnclaimed();
+		}
+		const after = { held: session.currentManualPass, compacting: session.isCompacting, outcome: pass.outcome };
+		await session.prompt("next prompt");
+		await session.compact();
+
+		expect(refusal).toBe("/compact snapcompact does not take focus instructions.");
+		expect(after).toEqual({ held: undefined, compacting: false, outcome: "cancelled" });
+		expect(mock.calls).toHaveLength(1);
+		expect(summarizer).toHaveBeenCalledTimes(1);
+		expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+		await expect(session.compact(undefined, { pass })).rejects.toThrow("Stale maintenance pass");
+	});
+
+	it("leaves the live turn running when a record is cancelled before its body claims it", async () => {
+		const started = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				started.resolve();
+				await answer.promise;
+				return { content: ["live answer"] };
+			},
+		});
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+		const prompting = session.prompt("live prompt");
+		await started.promise;
+		const eventsBefore = events.length;
+		// The terminal took the record (plan approval) and is still awaiting the plan exit when Esc lands.
+		const pass = session.beginManualPass("compact", "terminal");
+		session.abortCompaction();
+		const afterEsc = {
+			held: session.currentManualPass,
+			outcome: pass.outcome,
+			streaming: session.agent.state.isStreaming,
+		};
+
+		const outcome = await session.compact(undefined, { pass }).then(
+			() => "compacted",
+			(error: unknown) => (error instanceof Error ? error.name : String(error)),
+		);
+		pass.abandonIfUnclaimed();
+		const streamingAfterClaim = session.agent.state.isStreaming;
+		const eventsDuring = events.slice(eventsBefore).map(event => event.type);
+		answer.resolve();
+		await prompting;
+
+		expect(afterEsc).toEqual({ held: undefined, outcome: "cancelled", streaming: true });
+		expect({ outcome, streamingAfterClaim }).toEqual({
+			outcome: "CompactionCancelledError",
+			streamingAfterClaim: true,
+		});
+		expect(eventsDuring).not.toContain("manual_compaction_start");
+	});
+
+	it("commits a compaction started during a live turn and resumes that turn on the new history", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		// The session's isolated settings turn auto-continue off: an override wins over them.
+		cfgCompactionAutoContinue.override(session.settings, true);
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "summary of the live turn",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		const started = Promise.withResolvers<void>();
+		let requests = 0;
+		const mock = createMockModel({
+			handler: async () => {
+				requests++;
+				if (requests === 1) {
+					started.resolve();
+					// Held until the compaction's own unwind of the turn aborts it.
+					return { content: ["cut off"], delayMs: 60_000 };
+				}
+				return { content: ["resumed answer"] };
+			},
+		});
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+		const prompting = session.prompt("long task");
+		await started.promise;
+
+		await session.compact();
+		await prompting;
+		await session.waitForIdle();
+
+		expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[1]?.context)).toContain("summary of the live turn");
+	});
+
+	it("ends a compaction cancelled while its unwind of the live turn is held before the stored prompt, and sends the replacement once after reconnect", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		const summarizer = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "summary",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		// The unwind's last step: the old turn's abort runs to its end before the compaction reads its record.
+		const unwinding = Promise.withResolvers<void>();
+		const finishUnwind = Promise.withResolvers<void>();
+		let unwound = false;
+		const onTaskAborted = session.goalRuntime.onTaskAborted.bind(session.goalRuntime);
+		vi.spyOn(session.goalRuntime, "onTaskAborted").mockImplementation(async options => {
+			unwinding.resolve();
+			await finishUnwind.promise;
+			unwound = true;
+			return onTaskAborted(options);
+		});
+		const apply = session.applyPendingPrompt.bind(session);
+		const compactApplies: string[] = [];
+		vi.spyOn(session, "applyPendingPrompt").mockImplementation(label => {
+			if (label === "stored prompt compact") compactApplies.push(label);
+			return apply(label);
+		});
+		const sentAfterUnwind: boolean[] = [];
+		const mock = createMockModel({
+			handler: async () => {
+				sentAfterUnwind.push(unwound);
+				return { content: ["replacement answer"] };
+			},
+		});
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+
+		const compaction = session.compact().then(
+			() => "compacted",
+			(error: unknown) => (error instanceof Error ? error.name : String(error)),
+		);
+		await unwinding.promise;
+		const replacement = session.prompt("replacement message");
+		await Promise.resolve();
+		session.abortCompaction();
+		finishUnwind.resolve();
+		const outcome = await compaction;
+		await replacement;
+		await session.waitForIdle();
+
+		expect(outcome).toBe("CompactionCancelledError");
+		expect(compactApplies).toEqual([]);
+		expect(summarizer).not.toHaveBeenCalled();
+		expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+		expect(sentAfterUnwind).toEqual([true]);
+		// Sent on a reconnected session: the replacement turn is in the journal.
+		const journal = sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" ? [JSON.stringify(entry.message)] : []));
+		expect(journal.filter(content => content.includes("replacement message"))).toHaveLength(1);
+		expect(journal.filter(content => content.includes("replacement answer"))).toHaveLength(1);
+	});
+
+	it("refuses every entry point while a record is held, and a disposed session, before any side effect", async () => {
+		const started = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				started.resolve();
+				await answer.promise;
+				return { content: ["live answer"] };
+			},
+		});
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+		const prompting = session.prompt("live prompt");
+		await started.promise;
+		const holder = session.beginManualPass("compact", "terminal");
+		const eventsBefore = events.length;
+
+		const refusals: unknown[] = [];
+		for (const attempt of [
+			() => session.beginManualPass("compact", "sdk"),
+			() => session.beginManualPass("handoff", "rpc"),
+			() => session.beginManualPass("compact", "extension"),
+			() => session.beginManualPass("handoff", "rpc-slash"),
+		]) {
+			try {
+				attempt();
+				refusals.push(undefined);
+			} catch (error) {
+				refusals.push(error);
+			}
+		}
+		for (const attempt of [() => session.compact(), () => session.handoff()]) {
+			refusals.push(
+				await attempt().then(
+					() => undefined,
+					(error: unknown) => error,
+				),
+			);
+		}
+		const streamingAfter = session.agent.state.isStreaming;
+		// The live prompt's own message events can still arrive; a refusal emits no maintenance or queue event.
+		const eventsDuring = events
+			.slice(eventsBefore)
+			.map(event => event.type)
+			.filter(type => !type.startsWith("message_"));
+		holder.abandonIfUnclaimed();
+		answer.resolve();
+		await prompting;
+		session.beginDispose();
+		let disposedRefusal: unknown;
+		try {
+			session.beginManualPass("compact", "sdk");
+		} catch (error) {
+			disposedRefusal = error;
+		}
+
+		expect(
+			refusals.map(error => [error instanceof MaintenanceBusyError, error instanceof Error ? error.message : error]),
+		).toEqual(Array.from({ length: 6 }, () => [true, "Compaction already in progress"]));
+		expect({ streamingAfter, eventsDuring }).toEqual({ streamingAfter: true, eventsDuring: [] });
+		expect(disposedRefusal).toBeInstanceOf(MaintenanceRefusedError);
+		expect((disposedRefusal as Error).message).toBe("Session disposed");
+	});
+
+	it("stops an idle compaction still reading the history before the cut, and hands off", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "idle summary",
+			shortSummary: undefined,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		const generateHandoffSpy = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+		const reading = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		let loaded = false;
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockImplementation(() => loaded);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+			reading.resolve();
+			await held.promise;
+			loaded = true;
+		});
+
+		const idle = session.runIdleCompaction();
+		let handoff = Promise.resolve("not submitted");
+		let idleStopped = false;
+		try {
+			await reading.promise;
+			handoff = session.handoff().then(
+				() => "committed",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			// The idle pass has shown nothing yet: the handoff ends it while its read is still held.
+			void idle.then(() => {
+				idleStopped = true;
+			});
+			for (let turn = 0; turn < 50 && !idleStopped; turn++) await Promise.resolve();
+		} finally {
+			held.resolve();
+		}
+		await idle;
+
+		expect({ idleStopped, handoff: await handoff }).toEqual({ idleStopped: true, handoff: "committed" });
+		expect(compactSpy).not.toHaveBeenCalled();
+		expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
+		expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
 	});
 
 	it("releases a waiting prompt when manual handoff fails", async () => {

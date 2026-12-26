@@ -7,6 +7,7 @@ import {
 	type AgentTurnEndContext,
 	agentPauseGate,
 	type MessageCountOptions,
+	type QueuedDeliveryHold,
 	resolveTelemetry,
 	type StreamFn,
 	type ThinkingLevel,
@@ -82,7 +83,7 @@ import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { isRecord, jsonDeepEquals, logger, prompt, Snowflake, toError } from "@oh-my-pi/pi-utils";
+import { isRecord, jsonDeepEquals, logger, prompt, Snowflake, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { writeArtifact } from "./artifacts";
 import type { ModelRegistry } from "../config/model-registry";
@@ -100,7 +101,20 @@ import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { AgentSessionEvent } from "./agent-session-events";
-import type { ContextUsageBreakdown, HandoffResult, SessionHandoffOptions } from "./agent-session-types";
+import {
+	type ContextUsageBreakdown,
+	type HandoffResult,
+	MaintenanceBusyError,
+	MaintenanceRefusedError,
+	type ManualPass,
+	type ManualPassInitiator,
+	type ManualPassKind,
+	ManualPassNoOpError,
+	type ManualPassOutcome,
+	type ManualPassReleaseContext,
+	type SessionHandoffOptions,
+} from "./agent-session-types";
+import { handoffCancellation, throwIfHandoffAborted } from "./session-handoff";
 import { findCompactMode } from "./compact-modes";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
@@ -133,6 +147,7 @@ import {
 	isExcludedFromContext,
 	isUserAuthoredMessage,
 	stripImagesFromMessage,
+	USER_INTERRUPT_LABEL,
 } from "./messages";
 import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import type { ObservedPromptCacheEntry } from "./prompt-cache-status";
@@ -514,10 +529,96 @@ function handoffSummaryFromDocument(
  * failure — a turn the pass aborted (or a resume it inherited from an earlier
  * pass) is resumed exactly as after a committed summary.
  */
-class ManualCompactionNoOpError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "ManualCompactionNoOpError";
+class ManualCompactionNoOpError extends ManualPassNoOpError {
+	override readonly name: string = "ManualCompactionNoOpError";
+}
+
+/**
+ * The kind's cancellation for an abort `reason`: compact's carries it as its cause, handoff's is the reason as an
+ * Error.
+ */
+function manualPassCancellation(kind: ManualPassKind, reason: unknown): Error {
+	return kind === "compact" ? new CompactionCancelledError(undefined, { cause: reason }) : handoffCancellation(reason);
+}
+
+/** A message a terminal release staged on its record's hold. */
+export interface StagedReleaseMessage {
+	readonly queue: "steering" | "followUp";
+	readonly message: AgentMessage;
+}
+
+/** What a record asks of the {@link SessionMaintenance} that holds it. */
+interface ManualPassOwner {
+	abandon(pass: ManualPassRecord, outcome: "cancelled" | "no-op"): void;
+	release(pass: ManualPassRecord, walk: (context: ManualPassReleaseContext) => Promise<void>): Promise<void>;
+}
+
+/** The {@link ManualPass} a {@link SessionMaintenance} holds; only its owner changes its state. */
+class ManualPassRecord implements ManualPass {
+	phase: ManualPass["phase"] = "reserved";
+	outcome: ManualPassOutcome | undefined;
+	/** Until the body ends its writing: `isRewritingHistory` reads it. */
+	writing = false;
+	/** The body appended its entry (marked before the post-commit hook runs). */
+	committed = false;
+	/** The outcome the body reached, kept until a terminal-owned record settles. */
+	bodyOutcome: ManualPassOutcome | undefined;
+	/** The interrupted turn the body owes a resume, decided when the record settles. */
+	resumeGeneration: number | undefined;
+	/** Removes the link from the signal the caller gave at acquisition. */
+	unlinkCaller: (() => void) | undefined;
+	/** The terminal's release, from its start; aborted when a cancel revokes it. */
+	releaseController: AbortController | undefined;
+	/** A prompt this release admitted started a turn. */
+	releaseStartedTurn = false;
+	/** A cancel revoked this record's release before its walk completed. */
+	revoked = false;
+	/** The messages staged on {@link hold}, in staging order (a successor goes on with the same list). */
+	staged: StagedReleaseMessage[] = [];
+	readonly controller = new AbortController();
+	readonly #settled = Promise.withResolvers<ManualPassOutcome>();
+	readonly #bodyEnded = Promise.withResolvers<void>();
+	readonly #owner: ManualPassOwner;
+
+	constructor(
+		readonly id: number,
+		readonly kind: ManualPassKind,
+		readonly initiator: ManualPassInitiator,
+		readonly releaseOwner: "terminal" | "record",
+		/** The agent's queued-delivery hold, from acquisition; a successor takes it over (R6.3). */
+		readonly hold: QueuedDeliveryHold,
+		owner: ManualPassOwner,
+	) {
+		this.#owner = owner;
+	}
+
+	get signal(): AbortSignal {
+		return this.controller.signal;
+	}
+
+	get settled(): Promise<ManualPassOutcome> {
+		return this.#settled.promise;
+	}
+
+	/** Resolves once the body ended (its agent subscription reconnected) or the record settled without one. */
+	get bodyEnded(): Promise<void> {
+		return this.#bodyEnded.promise;
+	}
+
+	resolveBodyEnded(): void {
+		this.#bodyEnded.resolve();
+	}
+
+	resolveSettled(outcome: ManualPassOutcome): void {
+		this.#settled.resolve(outcome);
+	}
+
+	abandonIfUnclaimed(outcome: "cancelled" | "no-op" = "cancelled"): void {
+		this.#owner.abandon(this, outcome);
+	}
+
+	release(walk: (context: ManualPassReleaseContext) => Promise<void>): Promise<void> {
+		return this.#owner.release(this, walk);
 	}
 }
 
@@ -570,6 +671,8 @@ export interface SessionMaintenanceHost {
 	/** The thinking level the main loop's requests send, which a compaction request sends too. */
 	thinkingLevel(): ThinkingLevel | undefined;
 	isDisposed(): boolean;
+	/** Aborted when the session starts to dispose, before its teardown awaits anything. */
+	disposeSignal(): AbortSignal;
 	/** Model fallback is disabled (a per-call `model` subagent) or held to one chain: no context promotion. */
 	modelFallbackDisabled?(): boolean;
 	isStreaming(): boolean;
@@ -618,6 +721,16 @@ export interface SessionMaintenanceHost {
 	disconnectFromAgent(): void;
 	reconnectToAgent(): void;
 	drainStrandedQueuedMessages(): void;
+	/**
+	 * A terminal release's walk completed with staged messages still queued on `hold`: deliver them first, with one
+	 * continuation at most once the run the release started has ended (`AgentSession`'s queued-message drain gate).
+	 */
+	continueReleasedBatch?(pass: ManualPass, hold: QueuedDeliveryHold, staged: readonly StagedReleaseMessage[]): void;
+	/**
+	 * Resolves once the run a release started has made its first model request (its run-start steering poll is behind
+	 * it) or ended; at once when nothing is in flight.
+	 */
+	whenReleasedRunStarted?(): Promise<void>;
 	/**
 	 * The stored context as `model` reads it (the active model when omitted); `measureOnly` for a build
 	 * that only measures and does not become the agent's context.
@@ -676,6 +789,11 @@ export interface SessionMaintenanceHost {
 	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined;
 	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
+	/**
+	 * Settle the stored prompt before a request sends it (`AgentSession.applyPendingPrompt`). A manual compaction or
+	 * handoff awaits it inside its barrier, so a prompt submitted during the apply waits for the pass.
+	 */
+	applyPendingPrompt(label: string): Promise<void>;
 	generateHandoffDocument(
 		customInstructions?: string,
 		options?: SessionHandoffOptions,
@@ -711,7 +829,11 @@ export interface SessionMaintenanceHost {
 		reason?: string;
 		preserveCompaction?: boolean;
 	}): Promise<void>;
-	abortHandoff(): void;
+	/**
+	 * Abort the handoff generation in flight, if any, with `reason` (none: "Handoff cancelled"). A manual handoff's
+	 * generation also ends from its record's signal.
+	 */
+	abortHandoff(reason?: Error): void;
 }
 
 /** How a model reads a snapcompact archive: whether it may read reasoning and whether it takes images. */
@@ -750,13 +872,24 @@ const SUMMARY_REREADS = 4;
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
-	#compactionAbortController: AbortController | undefined;
-	/** Resolves after an active manual compaction has reconnected the agent subscription. */
-	#manualCompactionCleanup: Promise<void> | undefined;
-	/** Resolves after a manual handoff commits or fails; blocks prompts and idle turn starters while its history snapshot is pending. */
-	#handoffCleanup: Promise<void> | undefined;
+	/**
+	 * The record of the manual compaction or handoff that holds the session, from its acquisition to its settle: the
+	 * prompt barrier, the cancel signal and the queued-input hold of that pass.
+	 */
+	#manualPass: ManualPassRecord | undefined;
+	#manualPassIds = 0;
+	readonly #manualPassSettledListeners = new Set<(pass: ManualPass) => void>();
+	readonly #manualPassAwaitingReleaseListeners = new Set<(pass: ManualPass) => void>();
+	/** Holds of completed releases that outlive their record while staged messages are still queued. */
+	readonly #releaseHolds = new Set<QueuedDeliveryHold>();
+	readonly #manualPassOwner: ManualPassOwner = {
+		abandon: (pass, outcome) => this.#abandonManualPass(pass, outcome),
+		release: (pass, walk) => this.#releaseManualPass(pass, walk),
+	};
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
+	/** Stops an idle pass while it only reads the older entries, before it shows anything (a manual handoff, an abort). */
+	#idleCompactionAbort: AbortController | undefined;
 	/** Dispatches holding an unreleased claim from {@link waitForMaintenanceCleanup}/{@link claimPendingResume}; any one may supersede the interrupted-turn resume. */
 	#promptsAwaitingCleanup = 0;
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
@@ -1065,13 +1198,410 @@ export class SessionMaintenance {
 		this.#prefixToolCalls.clear();
 	}
 
-	/** Whether compaction or a manual handoff is active. */
+	/** Whether a manual handoff runs, from its acquisition (before its generation) to its commit or failure. */
+	get isHandingOff(): boolean {
+		const pass = this.#manualPass;
+		return pass?.kind === "handoff" && (pass.phase === "reserved" || pass.phase === "writing");
+	}
+
+	/** Whether automatic compaction runs or a manual record is held, in any phase before its settle. */
 	get isCompacting(): boolean {
-		return (
-			this.#autoCompactionAbortController !== undefined ||
-			this.#compactionAbortController !== undefined ||
-			this.#handoffCleanup !== undefined
+		return this.#autoCompactionAbortController !== undefined || this.#manualPass !== undefined;
+	}
+
+	/** The record of the manual compaction or handoff that holds the session, if any. */
+	get currentManualPass(): ManualPass | undefined {
+		return this.#manualPass;
+	}
+
+	/**
+	 * Take the session's record for a manual compaction or handoff, synchronously. Refused, each before any side
+	 * effect, in this order: a disposed session (`MaintenanceRefusedError`), an already aborted `signal` (the kind's
+	 * cancellation), a held record or, for a handoff, an automatic pass that installed its controller
+	 * (`MaintenanceBusyError` naming it; a compaction supersedes an automatic pass instead). Then the record is
+	 * installed (barrier up, `isCompacting` true, queued delivery held), `signal` is linked to its cancel, an idle
+	 * pass still reading is stopped and speculation is cancelled. `releaseOwner` defaults to "terminal" for the
+	 * terminal's records and to "record" otherwise.
+	 */
+	beginManualPass(
+		kind: ManualPassKind,
+		initiator: ManualPassInitiator,
+		options?: { signal?: AbortSignal; releaseOwner?: "terminal" | "record" },
+	): ManualPass {
+		if (this.#host.isDisposed()) throw new MaintenanceRefusedError("Session disposed");
+		const signal = options?.signal;
+		if (signal?.aborted) throw manualPassCancellation(kind, signal.reason);
+		const held = this.#manualPass;
+		if (held) {
+			throw new MaintenanceBusyError(
+				held.kind === "handoff" ? "A handoff is already in progress" : "Compaction already in progress",
+			);
+		}
+		if (kind === "handoff" && this.#autoCompactionAbortController) {
+			throw new MaintenanceBusyError("Compaction already in progress");
+		}
+		return this.#installManualPass(
+			kind,
+			initiator,
+			options?.releaseOwner ?? (initiator === "terminal" ? "terminal" : "record"),
+			this.#host.agent.holdQueuedDelivery(),
+			signal,
 		);
+	}
+
+	/** Listen for every record's settle, once per record, synchronously at the settle. */
+	onManualPassSettled(listener: (pass: ManualPass) => void): () => void {
+		this.#manualPassSettledListeners.add(listener);
+		return () => this.#manualPassSettledListeners.delete(listener);
+	}
+
+	/**
+	 * Listen for a terminal-owned record's body reaching "awaiting-release", before its `compact`/`handoff` call
+	 * returns.
+	 */
+	onManualPassAwaitingRelease(listener: (pass: ManualPass) => void): () => void {
+		this.#manualPassAwaitingReleaseListeners.add(listener);
+		return () => this.#manualPassAwaitingReleaseListeners.delete(listener);
+	}
+
+	#installManualPass(
+		kind: ManualPassKind,
+		initiator: ManualPassInitiator,
+		releaseOwner: "terminal" | "record",
+		hold: QueuedDeliveryHold,
+		signal?: AbortSignal,
+	): ManualPassRecord {
+		const pass = new ManualPassRecord(
+			++this.#manualPassIds,
+			kind,
+			initiator,
+			releaseOwner,
+			hold,
+			this.#manualPassOwner,
+		);
+		this.#manualPass = pass;
+		if (signal) {
+			const onAbort = (): void => this.#cancelManualPass(pass, signal.reason, true);
+			signal.addEventListener("abort", onAbort, { once: true });
+			pass.unlinkCaller = () => signal.removeEventListener("abort", onAbort);
+		}
+		// An idle pass still reading the older entries has shown nothing yet: stop that read (the body waits for the
+		// pass to end). A manual pass supersedes background speculation; running both would double-bill the
+		// summarizer and race the commit.
+		this.#idleCompactionAbort?.abort();
+		this.cancelSpeculation();
+		return pass;
+	}
+
+	/**
+	 * The pass body's first statement: claim the record `pass` a caller took at dispatch, or take one now ("sdk", with
+	 * `signal` linked). Throws "Stale maintenance pass" for a record that is not the session's, of another kind, or
+	 * claimed, abandoned or settled, and the kind's cancellation for a cancelled record or a disposed session, before
+	 * the body disconnects or aborts anything. A record this call took is released here when its claim throws.
+	 */
+	#claimManualPassForBody(
+		kind: ManualPassKind,
+		pass: ManualPass | undefined,
+		signal: AbortSignal | undefined,
+	): ManualPassRecord {
+		const record = pass ?? this.beginManualPass(kind, "sdk", { signal });
+		try {
+			if (!(record instanceof ManualPassRecord) || record.kind !== kind) throw new Error("Stale maintenance pass");
+			// A record cancelled before its claim settled at the cancel; its claim reports the cancellation.
+			if (record.signal.aborted) throw manualPassCancellation(kind, record.signal.reason);
+			if (record !== this.#manualPass || record.phase !== "reserved") throw new Error("Stale maintenance pass");
+			if (this.#host.isDisposed()) throw this.#manualPassCancelledError(record);
+			record.phase = "writing";
+			record.writing = true;
+			return record;
+		} catch (error) {
+			if (!pass) record.abandonIfUnclaimed();
+			throw error;
+		}
+	}
+
+	#manualPassCancelledError(pass: ManualPassRecord): Error {
+		if (pass.signal.aborted) return manualPassCancellation(pass.kind, pass.signal.reason);
+		return pass.kind === "compact" ? new CompactionCancelledError() : new Error("Handoff cancelled");
+	}
+
+	/**
+	 * The append guard: a manual pass's entry is appended only while its record is the session's, writing, not
+	 * cancelled, and the session is not disposed. Otherwise the kind's cancellation: a summary or document that lands
+	 * after a cancel commits nothing.
+	 */
+	#throwIfManualPassMayNotCommit(pass: ManualPassRecord): void {
+		if (this.#manualPass === pass && pass.writing && !pass.signal.aborted && !this.#host.isDisposed()) return;
+		throw this.#manualPassCancelledError(pass);
+	}
+
+	/**
+	 * End a claimed record's body: its writing ends (`isRewritingHistory` false), `reconnect` runs, and then a
+	 * terminal-owned record waits for the terminal's release in "awaiting-release" while a record-owned one releases
+	 * the hold, settles, runs the core drain and decides the interrupted-turn resume, all in this synchronous span.
+	 */
+	#endManualPassBody(
+		pass: ManualPassRecord,
+		outcome: ManualPassOutcome,
+		resumeGeneration: number | undefined,
+		reconnect?: () => void,
+	): void {
+		pass.writing = false;
+		pass.bodyOutcome = outcome;
+		pass.resumeGeneration = resumeGeneration;
+		reconnect?.();
+		if (pass.phase !== "writing") return;
+		// A disposed session has no terminal left to release the record.
+		if (pass.releaseOwner === "terminal" && this.#manualPass === pass && !this.#host.isDisposed()) {
+			pass.phase = "awaiting-release";
+			pass.resolveBodyEnded();
+			for (const listener of Array.from(this.#manualPassAwaitingReleaseListeners)) {
+				this.#callManualPassListener(listener, pass, "awaiting-release");
+			}
+			return;
+		}
+		this.#settleManualPass(pass, outcome, "release", { drain: true, resume: true });
+	}
+
+	/**
+	 * Settle `pass` once: unlink the caller's signal, clear it as the session's record, then (3) end or complete its
+	 * agent hold ("keep" when a successor takes it over), (4) resolve its settle (barrier down, parked prompts resume
+	 * in park order) and tell the listeners, (5) run the one core drain, and decide the interrupted-turn resume.
+	 */
+	#settleManualPass(
+		pass: ManualPassRecord,
+		outcome: ManualPassOutcome,
+		hold: "release" | "complete" | "keep",
+		options: { drain: boolean; resume: boolean },
+	): void {
+		if (pass.phase === "settled") return;
+		pass.unlinkCaller?.();
+		pass.unlinkCaller = undefined;
+		pass.writing = false;
+		if (this.#manualPass === pass) this.#manualPass = undefined;
+		pass.phase = "settled";
+		pass.outcome = outcome;
+		pass.resolveBodyEnded();
+		if (hold === "release") pass.hold.release();
+		else if (hold === "complete") pass.hold.completeStaging();
+		pass.resolveSettled(outcome);
+		for (const listener of Array.from(this.#manualPassSettledListeners)) {
+			this.#callManualPassListener(listener, pass, "settled");
+		}
+		if (options.drain) this.#host.drainStrandedQueuedMessages();
+		const generation = pass.resumeGeneration;
+		pass.resumeGeneration = undefined;
+		// A turn the release started owns the session now: the interrupted turn is not resumed under it.
+		if (!options.resume || generation === undefined || pass.releaseStartedTurn) return;
+		if (this.#promptsAwaitingCleanup > 0) {
+			// A prompt parked on the barrier just resolved is the user's next
+			// intent and takes the session instead (its continuation is a
+			// microtask away). It reports back via `release`: a turn drops the
+			// resume, a locally handled command hands it back.
+			this.#deferredResumeGeneration = generation;
+		} else {
+			this.#scheduleInterruptedTurnResume(generation);
+		}
+	}
+
+	#callManualPassListener(listener: (pass: ManualPass) => void, pass: ManualPassRecord, event: string): void {
+		try {
+			listener(pass);
+		} catch (error) {
+			logger.warn("Maintenance record listener failed", {
+				event,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/** The caller's safety net: a record its body never claimed settles, its hold ends and the core drain runs. */
+	#abandonManualPass(pass: ManualPassRecord, outcome: "cancelled" | "no-op"): void {
+		if (pass.phase !== "reserved") return;
+		this.#settleManualPass(pass, outcome, "release", { drain: true, resume: false });
+	}
+
+	/**
+	 * Cancel `pass` with its kind's `reason`. Unclaimed: it settles "cancelled" at once (its claim then reports the
+	 * cancellation). Writing: its signal aborts, which ends the body's waits, its generation and its append. Awaiting
+	 * release: the release is revoked ({@link #revokeManualPass}).
+	 */
+	#cancelManualPass(pass: ManualPassRecord, reason: unknown, interruptReleaseTurn: boolean): void {
+		switch (pass.phase) {
+			case "settled":
+				return;
+			case "awaiting-release":
+				this.#revokeManualPass(pass, interruptReleaseTurn);
+				return;
+			case "reserved":
+				if (!pass.signal.aborted) pass.controller.abort(reason);
+				this.#settleManualPass(pass, "cancelled", "release", { drain: true, resume: false });
+				return;
+			case "writing":
+				if (!pass.signal.aborted) pass.controller.abort(reason);
+				return;
+		}
+	}
+
+	/**
+	 * A cancel in "awaiting-release" (Esc, /new, reset, a session switch, abort, dispose): the release's signal aborts
+	 * (the terminal returns its batch to the editor), the agent hold ends with session-queued input left queued, and
+	 * the record settles "cancelled" without delivering anything. A turn the release already started is interrupted.
+	 * A later `release()` is a no-op.
+	 */
+	#revokeManualPass(pass: ManualPassRecord, interruptReleaseTurn: boolean): void {
+		pass.revoked = true;
+		if (!pass.signal.aborted) pass.controller.abort(new Error("Maintenance release revoked"));
+		pass.releaseController?.abort(new Error("Maintenance release revoked"));
+		const interrupt = interruptReleaseTurn && pass.releaseStartedTurn && !this.#host.isDisposed();
+		this.#settleManualPass(pass, "cancelled", "release", { drain: false, resume: false });
+		if (interrupt) {
+			void this.#host.abort({ reason: USER_INTERRUPT_LABEL }).catch(error => {
+				logger.warn("Interrupting the turn of a revoked maintenance release failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+		}
+	}
+
+	/**
+	 * The kind's cancellation when `releasedBy` names a record whose release walk no longer runs (revoked by Esc,
+	 * /new or disposal, transferred, or settled): input it admits is dropped, with no queue or turn side effect.
+	 * Undefined without a token, or while that release runs.
+	 */
+	releasedByCancellation(releasedBy: ManualPass | undefined): Error | undefined {
+		if (!releasedBy) return undefined;
+		const pass = this.#manualPass;
+		if (pass?.id === releasedBy.id && this.#releaseRuns(pass)) return undefined;
+		return releasedBy.kind === "compact"
+			? new CompactionCancelledError(undefined, { cause: releasedBy.signal.reason })
+			: new Error("Handoff cancelled");
+	}
+
+	/** Whether a cancel revoked `releasedBy`'s release (Esc, /new, disposal while it awaited or ran its release). */
+	releaseRevoked(releasedBy: ManualPass): boolean {
+		return releasedBy instanceof ManualPassRecord && releasedBy.revoked;
+	}
+
+	/** Whether `pass`'s release walk runs: it is the session's record, awaiting release, released and not revoked. */
+	#releaseRuns(pass: ManualPassRecord): boolean {
+		return (
+			this.#manualPass === pass &&
+			pass.phase === "awaiting-release" &&
+			pass.releaseController !== undefined &&
+			!pass.releaseController.signal.aborted
+		);
+	}
+
+	/**
+	 * Stages a message of `releasedBy`'s release on its hold while that release walk runs (checked by id, R5.3);
+	 * undefined for any other token, whose input is queued as ordinary input.
+	 */
+	releaseStager(
+		releasedBy: ManualPass | undefined,
+	): ((queue: "steering" | "followUp", message: AgentMessage) => void) | undefined {
+		const pass = this.#manualPass;
+		if (!pass || releasedBy?.id !== pass.id || !this.#releaseRuns(pass)) return undefined;
+		return (queue, message) => this.#stageReleaseMessage(pass, queue, message);
+	}
+
+	#stageReleaseMessage(pass: ManualPassRecord, queue: "steering" | "followUp", message: AgentMessage): void {
+		pass.hold.stage(queue, message);
+		pass.staged.push({ queue, message });
+	}
+
+	/**
+	 * A prompt `releasedBy`'s release admitted starts a turn: the record's resume yields to it, and a revoke interrupts
+	 * it. False when `releasedBy` is no release that runs.
+	 */
+	noteReleasedTurn(releasedBy: ManualPass | undefined): boolean {
+		const pass = this.#manualPass;
+		if (!pass || releasedBy?.id !== pass.id || !this.#releaseRuns(pass)) return false;
+		pass.releaseStartedTurn = true;
+		return true;
+	}
+
+	/**
+	 * The terminal's release of a record in "awaiting-release", once: `walk` admits the terminal batch (its prompts
+	 * skip this record's barrier, its queued messages are staged on the hold). When `walk` returns or throws, staging
+	 * completes, the record settles, the core drain runs, the interrupted-turn resume is decided, and staged messages
+	 * still queued get their one continuation. A revoked release (a cancel meanwhile) settled at the revoke; a
+	 * transfer settled it at the transfer.
+	 */
+	async #releaseManualPass(
+		pass: ManualPassRecord,
+		walk: (context: ManualPassReleaseContext) => Promise<void>,
+	): Promise<void> {
+		if (pass.releaseOwner !== "terminal" || pass.phase !== "awaiting-release" || pass.releaseController) return;
+		const controller = new AbortController();
+		pass.releaseController = controller;
+		const context: ManualPassReleaseContext = {
+			signal: controller.signal,
+			stage: (queue, message) => {
+				if (this.#releaseRuns(pass)) this.#stageReleaseMessage(pass, queue, message);
+			},
+			transferTo: (kind, initiator) => this.#transferManualPass(pass, kind, initiator),
+		};
+		let walked = false;
+		try {
+			await walk(context);
+			walked = true;
+		} finally {
+			if (this.#releaseRuns(pass)) {
+				const hold = pass.hold;
+				// A run the release started takes no session-queued input at its start (R6.2): staging completes, and
+				// with nothing staged the hold ends, only once that run has passed its run-start poll (its first model
+				// request) or ended. A walk that threw ends the hold now: what it staged stays at the front of its
+				// queue as ordinary input.
+				const whenRunStarted = walked && pass.releaseStartedTurn ? this.#host.whenReleasedRunStarted : undefined;
+				this.#settleManualPass(
+					pass,
+					pass.bodyOutcome ?? "failed",
+					!walked ? "release" : whenRunStarted ? "keep" : "complete",
+					{ drain: true, resume: true },
+				);
+				if (whenRunStarted) void whenRunStarted().then(() => hold.completeStaging());
+				if (!hold.ended) {
+					// The staged messages go first; input queued during the pass is delivered once the hold ends.
+					this.#releaseHolds.add(hold);
+					void hold.whenEnded.then(() => {
+						this.#releaseHolds.delete(hold);
+						this.#host.drainStrandedQueuedMessages();
+					});
+					this.#host.continueReleasedBatch?.(pass, hold, pass.staged);
+				}
+			}
+		}
+	}
+
+	/**
+	 * End the holds of completed releases whose staged messages are still queued (disposal, a context reset): the
+	 * messages stay at the front of their queues as ordinary input. A held record's hold ends with its cancel.
+	 */
+	releaseQueuedDeliveryHolds(): void {
+		for (const hold of Array.from(this.#releaseHolds)) hold.release();
+	}
+
+	/**
+	 * A queued /compact or /handoff in the batch: in one synchronous span the successor is installed (taking over the
+	 * hold, the barrier and the rest of the batch) and `pass` settles without a core drain. Its owed resume moves to
+	 * the successor, as a resume withheld for a parked prompt does.
+	 */
+	#transferManualPass(pass: ManualPassRecord, kind: ManualPassKind, initiator: ManualPassInitiator): ManualPass {
+		if (!this.#releaseRuns(pass)) throw new Error("Stale maintenance pass");
+		if (pass.resumeGeneration !== undefined) {
+			this.#deferredResumeGeneration = pass.resumeGeneration;
+			pass.resumeGeneration = undefined;
+		}
+		const successor = this.#installManualPass(
+			kind,
+			initiator,
+			initiator === "terminal" ? "terminal" : "record",
+			pass.hold,
+		);
+		successor.staged = pass.staged;
+		this.#settleManualPass(pass, pass.bodyOutcome ?? "failed", "keep", { drain: false, resume: false });
+		return successor;
 	}
 
 	/** Background speculative-compaction state, for UI indicators. */
@@ -1092,9 +1622,16 @@ export class SessionMaintenance {
 		return run?.method === method && !run.armed ? run.promise : undefined;
 	}
 
-	/** Whether compaction or a non-speculative handoff owns a history rewrite. */
+	/**
+	 * Whether automatic compaction, a manual record's writing (from its claim to its commit or failure) or a
+	 * non-speculative handoff generation owns a history rewrite.
+	 */
 	get isRewritingHistory(): boolean {
-		return this.isCompacting || (this.#host.isGeneratingHandoff() && !this.runningSpeculationCompletion("handoff"));
+		return (
+			this.#autoCompactionAbortController !== undefined ||
+			this.#manualPass?.writing === true ||
+			(this.#host.isGeneratingHandoff() && !this.runningSpeculationCompletion("handoff"))
+		);
 	}
 
 	/** Abort and discard any in-flight or armed speculative compaction. */
@@ -1678,24 +2215,20 @@ export class SessionMaintenance {
 	 * the owning frame the moment the entry lands, so a late rejection (a
 	 * `session_compact` hook or `onComplete` throwing after the append) still
 	 * resumes the interrupted turn exactly as the direct path does.
+	 * @param nestedPass Internal: the owning frame's record, which a fallback frame reuses (it claims nothing and
+	 * settles nothing).
 	 */
 	async compact(
 		customInstructions?: string,
-		options?: CompactOptions,
+		options?: CompactOptions & { pass?: ManualPass },
 		methodOffset = 0,
-		retryController?: AbortController,
+		nestedPass?: ManualPassRecord,
 		onCommitted?: () => void,
 		visibleOnly = this.#requiresVisibleCompaction(),
 	): Promise<CompactionResult> {
-		const ownsCompactionController = retryController === undefined;
-		if (
-			this.#handoffCleanup ||
-			(this.#compactionAbortController && this.#compactionAbortController !== retryController)
-		) {
-			throw new Error("Compaction already in progress");
-		}
+		const ownsPass = nestedPass === undefined;
 		// Resolve the `/compact <mode>` subcommand up front so input validation
-		// runs before we disconnect/abort the active agent operation below.
+		// runs before the record is taken and before the active agent operation is aborted below.
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
 		// Modes that produce no LLM summary (snapcompact) have nothing to focus.
 		// Reject focus text loudly so programmatic callers don't silently lose
@@ -1722,15 +2255,14 @@ export class SessionMaintenance {
 		let rejectedAsNoOp = false;
 		// Set when this manual pass aborted a live turn — or inherited a resume an
 		// earlier pass withheld for a still-parked prompt (see
-		// `waitForManualCompactionCleanup`): the turn is resumed once the summary
-		// lands (see the `finally`). Generation is captured after the abort bump so
+		// `waitForMaintenanceCleanup`): the turn is resumed when the record settles
+		// (see the `finally`). Generation is captured after the abort bump so
 		// a reset/new-session in between skips the resume as stale. This pass's
 		// options gate both (a `suppressContinuation` caller owns whatever turn
 		// follows, e.g. plan-mode approve-and-compact); its outcome gates only the
 		// turn it interrupted itself — see the `finally`.
 		let resumeInterruptedTurn = false;
 		let interruptedTurnGeneration = 0;
-		let inheritedResume = false;
 		// The owning pass reports progress as one `manual_compaction_start`/`_end`
 		// pair; nested fallback passes return their result through it.
 		let manualCompactionStarted = false;
@@ -1740,23 +2272,18 @@ export class SessionMaintenance {
 			manualCompactionResult = result;
 			return result;
 		};
-		const compactionAbortController = retryController ?? new AbortController();
-		const manualCompactionCleanup = ownsCompactionController ? Promise.withResolvers<void>() : undefined;
-		if (ownsCompactionController) {
-			this.#compactionAbortController = compactionAbortController;
-			this.#manualCompactionCleanup = manualCompactionCleanup?.promise;
-			// A resume still withheld from an earlier pass belongs to this pass now:
-			// the earlier pass's abort already bumped the generation it captured, so
-			// re-decide with this pass's generation instead of stranding the turn.
-			inheritedResume = this.#deferredResumeGeneration !== undefined;
-			this.#deferredResumeGeneration = undefined;
-		}
-		// A manual pass supersedes any background speculation; running both would
-		// double-bill the summarizer and race the commit.
-		this.cancelSpeculation();
-
+		// The record a caller took at dispatch, or one taken now; claimed here, before anything is disconnected or
+		// aborted. Nothing between the claim and the `try` whose `finally` ends the record can throw.
+		const pass = nestedPass ?? this.#claimManualPassForBody("compact", options?.pass, options?.signal);
+		// The record's signal: every cancel source (abortCompaction, abort, the caller's signal, disposal) aborts it.
+		const compactionAbortController = pass.controller;
+		// A resume still withheld from an earlier pass belongs to this pass now:
+		// the earlier pass's abort already bumped the generation it captured, so
+		// re-decide with this pass's generation instead of stranding the turn.
+		const inheritedResume = ownsPass && this.#deferredResumeGeneration !== undefined;
+		if (ownsPass) this.#deferredResumeGeneration = undefined;
 		try {
-			if (ownsCompactionController) {
+			if (ownsPass) {
 				// A manual compaction aborts the live turn, tool loop included. Without a
 				// resume the agent sits idle on a half-finished loop (an autoresearch run,
 				// a pending tool result) until the user types "continue" by hand.
@@ -1766,12 +2293,23 @@ export class SessionMaintenance {
 				// its behalf would nudge the model on the previous transcript instead.
 				const interruptedActiveTurn = this.#host.agent.state.isStreaming;
 				this.#host.disconnectFromAgent();
+				// The old turn unwinds fully, unraced: this abort cancels no record, it stops the live turn and
+				// supersedes an automatic pass. The record is read right after it.
 				await this.#host.abort({ goalReason: "internal", preserveCompaction: true });
 				resumeInterruptedTurn =
 					(interruptedActiveTurn || inheritedResume) &&
 					options?.suppressContinuation !== true &&
 					cfgCompactionAutoContinue.get(this.#host.settings) !== false;
 				interruptedTurnGeneration = this.#host.promptGeneration();
+				if (compactionAbortController.signal.aborted || this.#host.isDisposed()) {
+					throw new CompactionCancelledError(undefined, { cause: compactionAbortController.signal.reason });
+				}
+				// An idle pass still reading the older entries was stopped when the record was taken: wait for it to
+				// end, so it cannot install its controller under this pass.
+				const idlePass = this.#idleCompactionCleanup;
+				if (idlePass) await this.#compactionStep(pass, idlePass);
+				// Inside this pass's barrier: a prompt submitted while the stored prompt settles parks for the pass.
+				await this.#compactionStep(pass, this.#host.applyPendingPrompt("stored prompt compact"));
 				manualCompactionStarted = true;
 				await this.#emitLifecycleEvent(
 					{ type: "manual_compaction_start", ...(compactMode ? { mode: compactMode.name } : {}) },
@@ -1790,12 +2328,7 @@ export class SessionMaintenance {
 				!customInstructions &&
 				!options?.internalGuidance
 			) {
-				const result = await this.#compactExperimentalContext(
-					activeModel,
-					compactionAbortController,
-					markCommitted,
-					visibleOnly,
-				);
+				const result = await this.#compactExperimentalContext(activeModel, pass, markCommitted, visibleOnly);
 				options?.onComplete?.(result);
 				return finish(result);
 			}
@@ -1864,21 +2397,21 @@ export class SessionMaintenance {
 					`remote compaction is unavailable for ${activeModel.id}; trying the next preferred method`,
 					"compaction",
 				);
-				// The nested call runs on this controller, so it never owns the resume;
+				// The nested call runs on this record, so it never owns the resume;
 				// it reports its commit back here instead.
 				return finish(
 					await this.compact(
 						customInstructions,
 						options,
 						selectedMethodIndex + 1,
-						compactionAbortController,
+						pass,
 						markCommitted,
 						visibleOnly,
 					),
 				);
 			}
 			if (!this.#host.sessionManager.isHistoryLoaded()) {
-				await this.#host.sessionManager.loadHistory();
+				await this.#compactionStep(pass, this.#host.sessionManager.loadHistory());
 			}
 			const pathEntries = this.#host.sessionManager.getBranch();
 			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
@@ -2108,13 +2641,7 @@ export class SessionMaintenance {
 				}
 			}
 
-			if (compactionAbortController.signal.aborted) {
-				throw new CompactionCancelledError(undefined, {
-					cause: compactionAbortController.signal.reason,
-				});
-			}
-
-			markCommitted();
+			// A summary that lands after a cancel or a disposal commits nothing: the append guard reads the record.
 			await this.#commitCompactionEntry({
 				summary,
 				shortSummary,
@@ -2127,6 +2654,8 @@ export class SessionMaintenance {
 				codexCompaction,
 				providerReplayThroughEntryId,
 				advisorResetReason: "compact",
+				pass,
+				onAppended: markCommitted,
 			});
 
 			const compactionResult: CompactionResult = {
@@ -2163,7 +2692,7 @@ export class SessionMaintenance {
 							customInstructions,
 							options,
 							selectedMethodIndex + 1,
-							compactionAbortController,
+							pass,
 							markCommitted,
 							visibleOnly,
 						),
@@ -2177,7 +2706,7 @@ export class SessionMaintenance {
 			options?.onError?.(err);
 			throw error;
 		} finally {
-			if (ownsCompactionController) {
+			if (ownsPass) {
 				if (manualCompactionStarted) {
 					await this.#emitManualCompactionEnd(
 						manualCompactionResult,
@@ -2185,35 +2714,27 @@ export class SessionMaintenance {
 						compactionAbortController.signal.aborted,
 					);
 				}
-				if (this.#compactionAbortController === compactionAbortController) {
-					this.#compactionAbortController = undefined;
-				}
-				this.#host.reconnectToAgent();
+				const outcome: ManualPassOutcome =
+					compactionCommitted || pass.committed
+						? "committed"
+						: rejectedAsNoOp
+							? "no-op"
+							: compactionAbortController.signal.aborted ||
+								  manualCompactionError instanceof CompactionCancelledError
+								? "cancelled"
+								: "failed";
+				// An inherited resume was earned by the pass that committed it; this
+				// pass's own outcome (hook cancel, summarizer failure) only decides the
+				// turn it interrupted itself, so the inherited one stays owed.
+				const owesResume = (compactionCommitted || rejectedAsNoOp || inheritedResume) && resumeInterruptedTurn;
 				// Compaction disconnected before `await abort()`, so abort's finally drain
 				// (and any steer/follow-up that arrived mid-compaction — async IRC, an
 				// `xd://` mount notice, an SDK/RPC steer) was suppressed while disconnected
 				// (issue #5800). Unlike `/new`/switchSession, compaction preserves the agent
-				// queues, so nothing else resumes them: re-drain now that the listener is back
-				// and `isCompacting` is false, or the queued turn hangs until the next prompt.
-				this.#host.drainStrandedQueuedMessages();
-				if (this.#manualCompactionCleanup === manualCompactionCleanup?.promise) {
-					this.#manualCompactionCleanup = undefined;
-				}
-				manualCompactionCleanup?.resolve();
-				// An inherited resume was earned by the pass that committed it; this
-				// pass's own outcome (hook cancel, summarizer failure) only decides the
-				// turn it interrupted itself, so the inherited one stays owed.
-				if ((compactionCommitted || rejectedAsNoOp || inheritedResume) && resumeInterruptedTurn) {
-					if (this.#promptsAwaitingCleanup > 0) {
-						// A prompt parked on the barrier just resolved is the user's next
-						// intent and takes the session instead (its continuation is a
-						// microtask away). It reports back via `release`: a turn drops the
-						// resume, a locally handled command hands it back.
-						this.#deferredResumeGeneration = interruptedTurnGeneration;
-					} else {
-						this.#scheduleInterruptedTurnResume(interruptedTurnGeneration);
-					}
-				}
+				// queues: the record's release drains them once the listener is back.
+				this.#endManualPassBody(pass, outcome, owesResume ? interruptedTurnGeneration : undefined, () =>
+					this.#host.reconnectToAgent(),
+				);
 			}
 		}
 	}
@@ -2238,17 +2759,39 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Await a manual compaction's step before it summarizes (an idle pass, the stored prompt, the older entries). An
+	 * abort or a disposal ends the wait at once, and the step goes on unwatched (each is shared and settles on its own);
+	 * either then ends the pass with the abort's reason, also when the step failed. A step that fails on its own reports
+	 * its error.
+	 */
+	async #compactionStep(pass: ManualPassRecord, work: Promise<void>): Promise<void> {
+		let failure: { error: unknown } | undefined;
+		try {
+			await untilAborted(AbortSignal.any([pass.signal, this.#host.disposeSignal()]), work);
+		} catch (error) {
+			failure = { error };
+		}
+		if (pass.signal.aborted || this.#host.isDisposed()) {
+			throw new CompactionCancelledError(undefined, { cause: pass.signal.reason });
+		}
+		if (failure) throw failure.error;
+	}
+
+	/**
 	 * Commit a notebook-backed boundary without generating, imaging, or otherwise
 	 * rewriting the canonical transcript. Explicit compact modes and focused
 	 * manual compactions deliberately bypass this path.
 	 */
 	async #compactExperimentalContext(
 		model: Model,
-		signalController: AbortController,
+		pass: ManualPassRecord,
 		onCommitted: () => void,
 		visibleOnly: boolean,
 	): Promise<CompactionResult> {
-		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
+		const signalController = pass.controller;
+		if (!this.#host.sessionManager.isHistoryLoaded()) {
+			await this.#compactionStep(pass, this.#host.sessionManager.loadHistory());
+		}
 		const entries = this.#host.sessionManager.getBranch();
 		const settings = this.#resolveCompactionSettings(visibleOnly || this.#requiresVisibleCompaction());
 		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
@@ -2316,17 +2859,18 @@ export class SessionMaintenance {
 						details: { kind: "experimental-context-rollover", version: 1 },
 						preserveData: prepared.preserveData,
 					};
-		// Report before `#commitCompactionEntry`, as the direct path does: it appends
-		// the entry and then awaits post-append bookkeeping and the `session_compact`
-		// hook, and a rejection there must still count as committed for the
-		// interrupted-turn resume.
-		onCommitted();
+		// Reported right after the append, as the direct path does: post-append bookkeeping
+		// and the `session_compact` hook follow, and a rejection there must still count as
+		// committed for the interrupted-turn resume. A result that lands after a cancel
+		// commits nothing (the append guard).
 		await this.#commitCompactionEntry({
 			...result,
 			fromExtension,
 			method: undefined,
 			codexCompaction: undefined,
 			advisorResetReason: "experimental-context-rollover",
+			pass,
+			onAppended: onCommitted,
 		});
 		this.#experimentalNotesReminderBoundaryId = undefined;
 		return {
@@ -2581,15 +3125,47 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Cancel in-progress context maintenance and return the active manual pass's
-	 * cleanup barrier. The barrier resolves only after its agent subscription reconnects.
+	 * Cancel in-progress context maintenance and return the held record's body barrier, which resolves only after its
+	 * agent subscription reconnects. The record is cancelled with its kind's reason: a compaction with `reason` as
+	 * its cancellation's cause, a handoff with "Handoff cancelled". Automatic and idle passes stop too.
 	 */
 	abortCompaction(reason?: unknown): Promise<void> | undefined {
-		const manualCompactionCleanup = this.#manualCompactionCleanup ?? this.#handoffCleanup;
-		this.#compactionAbortController?.abort(reason);
-		this.#autoCompactionAbortController?.abort(reason);
-		this.#host.abortHandoff();
-		return manualCompactionCleanup;
+		return this.#abortMaintenance(reason, new Error("Handoff cancelled"), true);
+	}
+
+	/**
+	 * `AgentSession.abort`'s cancel, which stops the live turn itself: a compaction with `reason` as its
+	 * cancellation's cause, a handoff with the reason as its error ("Handoff aborted by session" without one).
+	 */
+	abortForSessionAbort(reason?: string): Promise<void> | undefined {
+		return this.#abortMaintenance(reason, new Error(reason ?? "Handoff aborted by session"), false);
+	}
+
+	#abortMaintenance(
+		compactReason: unknown,
+		handoffReason: Error,
+		interruptReleaseTurn: boolean,
+	): Promise<void> | undefined {
+		const pass = this.#manualPass;
+		if (pass) {
+			this.#cancelManualPass(pass, pass.kind === "compact" ? compactReason : handoffReason, interruptReleaseTurn);
+		}
+		this.#autoCompactionAbortController?.abort(compactReason);
+		this.#idleCompactionAbort?.abort(compactReason);
+		// A generation outside a manual handoff (an automatic or speculative one), as before the record.
+		if (pass?.kind !== "handoff") this.#host.abortHandoff(interruptReleaseTurn ? undefined : handoffReason);
+		return pass?.bodyEnded;
+	}
+
+	/**
+	 * Cancel a manual handoff's record with `reason` ("Handoff cancelled" without one): its generation, or the steps
+	 * before it. A compaction's record is not touched; without a handoff record, a handoff generation in flight (an
+	 * automatic or speculative one) is aborted as before.
+	 */
+	abortHandoff(reason?: Error): void {
+		const pass = this.#manualPass;
+		if (pass?.kind === "handoff") this.#cancelManualPass(pass, reason ?? new Error("Handoff cancelled"), true);
+		else this.#host.abortHandoff(reason);
 	}
 
 	/**
@@ -2615,29 +3191,83 @@ export class SessionMaintenance {
 	 *
 	 * Returns `undefined` when neither maintenance pass nor a resume decision is
 	 * open. Otherwise the caller MUST invoke the returned `release` after dispatch.
+	 *
+	 * A record's barrier is its settle; the wait goes on while a record is held, so a prompt parked on a record that
+	 * hands over to a successor (R6.3) waits for the successor too. `releasedBy`, the record whose release walk admits
+	 * this prompt, skips that record's barrier while its release runs (any other token is stale and waits).
 	 */
-	async waitForMaintenanceCleanup(): Promise<((startedTurn: boolean) => void) | undefined> {
+	async waitForMaintenanceCleanup(releasedBy?: ManualPass): Promise<((startedTurn: boolean) => void) | undefined> {
 		while (this.#idleCompactionCleanup) await this.#idleCompactionCleanup;
-		const cleanup = this.#manualCompactionCleanup ?? this.#handoffCleanup;
 		// No compaction to wait for, but an earlier parked prompt is still settling:
 		// this prompt competes for the same session, so it takes part in the
 		// resume decision (a turn it starts must not be followed by the stale nudge).
-		if (!cleanup) return this.claimPendingResume();
+		if (!this.manualPassBarrier(releasedBy)) return this.claimPendingResume();
 		const release = this.#claimResume();
-		await cleanup;
-		return release;
+		for (;;) {
+			const pass = this.manualPassBarrier(releasedBy);
+			if (pass) await pass.settled;
+			else if (this.#idleCompactionCleanup) await this.#idleCompactionCleanup;
+			else return release;
+		}
 	}
 
 	/**
-	 * The active idle compaction's, manual compaction's or manual handoff's
-	 * history-replacement barrier, if any. Idle turn starters wait for it before
-	 * reading the agent's messages; the common path adds no await. Manual
-	 * compaction resolves it after reconnecting the persistence subscription, a
-	 * manual handoff once its compaction commits or fails: a run started while the
-	 * handoff generates would keep sending the replaced history until it ends.
+	 * The record a prompt submitted now waits for: the held record, unless `releasedBy` is that record and its
+	 * release walk runs (checked by id).
+	 */
+	manualPassBarrier(releasedBy?: ManualPass): ManualPass | undefined {
+		const pass = this.#manualPass;
+		if (!pass) return undefined;
+		if (releasedBy?.id === pass.id && this.#releaseRuns(pass)) return undefined;
+		return pass;
+	}
+
+	/**
+	 * The history-replacement barrier of an idle compaction or a held manual record, if any. Idle turn starters wait
+	 * for it before reading the agent's messages; the common path adds no await. A record's barrier is its settle
+	 * (after its reconnect and release), and the wait goes on while a record is held, so a successor record holds
+	 * the waiter too: a run started while a handoff generates would keep sending the replaced history until it ends.
 	 */
 	waitForContextReplacement(): Promise<void> | undefined {
-		return this.#manualCompactionCleanup ?? this.#handoffCleanup ?? this.#idleCompactionCleanup;
+		if (!this.#manualPass) return this.#idleCompactionCleanup;
+		return this.#waitWhileMaintenanceHeld();
+	}
+
+	/**
+	 * A turn's recovery or route fit waits while a record it may wait for holds the session: a handoff's record, or
+	 * any record awaiting its release (bounded by the release walk). The holder is read again after each record
+	 * settles: a compaction's record before its release (a successor a release transferred to, say) is never waited
+	 * for, since it stops this turn and awaits its end. The wait ends when the turn's `signal` aborts.
+	 * "clear": no record held (or only the release `walkAwaits`, whose walk awaits this turn); "exempt": a compaction's
+	 * record before its release holds; "aborted": `signal` aborted.
+	 */
+	async #waitForRecordsBeforeTurnMaintenance(
+		signal?: AbortSignal,
+		walkAwaits?: ManualPass,
+	): Promise<"clear" | "exempt" | "aborted"> {
+		for (;;) {
+			if (signal?.aborted) return "aborted";
+			const pass = this.#manualPass;
+			if (!pass) return "clear";
+			if (pass.kind === "compact" && pass.phase !== "awaiting-release") return "exempt";
+			// A turn the release walk itself awaits (an extension command it runs, `runReleasedBy`) cannot wait for
+			// that walk to complete: it goes on under the record.
+			if (walkAwaits?.id === pass.id && pass.phase === "awaiting-release") return "clear";
+			try {
+				await untilAborted(signal, pass.settled);
+			} catch {
+				return "aborted";
+			}
+		}
+	}
+
+	async #waitWhileMaintenanceHeld(): Promise<void> {
+		for (;;) {
+			const pass = this.#manualPass;
+			if (pass) await pass.settled;
+			else if (this.#idleCompactionCleanup) await this.#idleCompactionCleanup;
+			else return;
+		}
 	}
 
 	/**
@@ -2685,17 +3315,21 @@ export class SessionMaintenance {
 	/** Cancel only automatic maintenance while preserving a manual compaction. */
 	abortAutomaticCompaction(): void {
 		this.#autoCompactionAbortController?.abort();
+		this.#idleCompactionAbort?.abort();
 	}
 
 	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
 	async runIdleCompaction(): Promise<void> {
 		if (this.#host.isStreaming() || this.isCompacting || this.#idleCompactionCleanup) return;
 		const cleanup = Promise.withResolvers<void>();
+		const abort = new AbortController();
 		this.#idleCompactionCleanup = cleanup.promise;
+		this.#idleCompactionAbort = abort;
 		try {
-			await this.runAutoCompaction("idle", false);
+			await this.runAutoCompaction("idle", false, { readSignal: abort.signal });
 		} finally {
 			this.#idleCompactionCleanup = undefined;
+			if (this.#idleCompactionAbort === abort) this.#idleCompactionAbort = undefined;
 			cleanup.resolve();
 		}
 	}
@@ -2708,32 +3342,76 @@ export class SessionMaintenance {
 	 * messages through the cache-friendly side-request pipeline. Prompts wait
 	 * until the commit or failure completes.
 	 */
-	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
-		if (this.isCompacting) throw new Error("Compaction already in progress");
-		this.cancelSpeculation();
+	async handoff(
+		customInstructions?: string,
+		options?: SessionHandoffOptions & { pass?: ManualPass },
+	): Promise<HandoffResult | undefined> {
+		// A refusal that needs no record comes first and touches nothing.
 		const model = this.#model;
 		if (!model) throw new Error("No model selected for handoff");
-		// The handoff reads the whole branch: a session read from its newest compaction on reads the entries before
-		// the cut first, or the read meets its fence.
-		if (!this.#host.sessionManager.isHistoryLoaded()) {
-			await this.#host.sessionManager.loadHistory();
-			if (this.isCompacting) throw new Error("Compaction already in progress");
-		}
-		const entries = this.#host.sessionManager.getBranch();
-		const messageCount = entries.filter(e => e.type === "message").length;
-		if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
-		const compactionSettings = this.#compactionSettings;
-		const preparation = prepareCompaction(
-			entries,
-			resolveMethodSettings(compactionSettings, "handoff"),
-			model,
-			this.#tokenizer,
-		);
-		if (!preparation) throw new Error("Nothing to hand off (already compacted)");
-		const cleanup = Promise.withResolvers<void>();
-		this.#handoffCleanup = cleanup.promise;
+		// The record a caller took at dispatch, or one taken now: its barrier went up at acquisition, so a prompt
+		// submitted from the call on waits for the commit or failure. Claimed here, right before the `try` whose
+		// `finally` ends it.
+		const pass = this.#claimManualPassForBody("handoff", options?.pass, options?.signal);
+		let outcome: ManualPassOutcome = "failed";
 		try {
-			const result = await this.#host.generateHandoffDocument(customInstructions, options);
+			// Every cancel source (Esc, abort, the caller's signal, disposal) aborts the record's signal; disposal is
+			// read too, since it marks the session before it cancels maintenance.
+			const throwIfCancelled = (): void => {
+				throwIfHandoffAborted(pass.signal);
+				if (this.#host.isDisposed()) throw new Error("Handoff cancelled");
+			};
+			// Each step before the generation ends at once on a cancel or a disposal: the step itself goes on
+			// unwatched (the idle pass, the stored prompt's one apply and the manager's one history read are shared
+			// and settle on their own).
+			const stop = AbortSignal.any([pass.signal, this.#host.disposeSignal()]);
+			const step = (work: Promise<void>): Promise<void> => untilAborted(stop, work);
+			try {
+				// An idle pass still reading the older entries was stopped when the record was taken: wait for it to
+				// end. One that installed its controller showed its step, and the acquisition refused.
+				const idlePass = this.#idleCompactionCleanup;
+				if (idlePass) {
+					await step(idlePass);
+					throwIfCancelled();
+				}
+				await step(this.#host.applyPendingPrompt("stored prompt handoff"));
+				throwIfCancelled();
+				// The handoff reads the whole branch: a session read from its newest compaction on reads the entries
+				// before the cut first, or the read meets its fence.
+				if (!this.#host.sessionManager.isHistoryLoaded()) {
+					await step(this.#host.sessionManager.loadHistory());
+					throwIfCancelled();
+				}
+			} catch (error) {
+				// A step that fails after an abort reports the abort, as a generation that fails after one does.
+				throwIfCancelled();
+				throw error;
+			}
+			// An automatic pass that started before this record and was still reading installs its controller
+			// without looking for the barrier.
+			if (this.#autoCompactionAbortController) {
+				throw new MaintenanceBusyError("Compaction already in progress");
+			}
+			const entries = this.#host.sessionManager.getBranch();
+			const messageCount = entries.filter(e => e.type === "message").length;
+			if (messageCount < 2) throw new ManualPassNoOpError("Nothing to hand off (no messages yet)");
+			const compactionSettings = this.#compactionSettings;
+			const preparation = prepareCompaction(
+				entries,
+				resolveMethodSettings(compactionSettings, "handoff"),
+				model,
+				this.#tokenizer,
+			);
+			if (!preparation) throw new ManualPassNoOpError("Nothing to hand off (already compacted)");
+			// No await from the last cancellation check to here: the generation's own abort controller exists from
+			// this call on, and it follows the record's signal, so a cancel that lands later reaches the generation.
+			const { pass: _pass, signal: _signal, ...generationOptions } = options ?? {};
+			const result = await this.#host.generateHandoffDocument(customInstructions, {
+				...generationOptions,
+				signal: pass.signal,
+			});
+			// The generation clears its own abort controller before this frame resumes: a cancel that lands in
+			// between is read by the append guard, so a late document commits nothing.
 			if (!result) return undefined;
 			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);
 			await this.#commitCompactionEntry({
@@ -2747,11 +3425,21 @@ export class SessionMaintenance {
 				method: "handoff",
 				codexCompaction: undefined,
 				advisorResetReason: "handoff",
+				pass,
 			});
+			outcome = "committed";
 			return result;
+		} catch (error) {
+			outcome = pass.committed
+				? "committed"
+				: error instanceof ManualPassNoOpError
+					? "no-op"
+					: pass.signal.aborted || this.#host.isDisposed()
+						? "cancelled"
+						: "failed";
+			throw error;
 		} finally {
-			this.#handoffCleanup = undefined;
-			cleanup.resolve();
+			this.#endManualPassBody(pass, outcome, undefined);
 		}
 	}
 
@@ -2774,7 +3462,8 @@ export class SessionMaintenance {
 			return;
 		}
 		if (!settings.enabled || settings.asyncEnabled === false || !hasConfiguredCompactionMethod(settings)) return;
-		if (this.isRewritingHistory) return;
+		// No speculation while a history rewrite runs or a manual record is held (it would race that pass).
+		if (this.isRewritingHistory || this.#manualPass) return;
 		// Extensions that intercept compaction (cancel/replace) keep exact
 		// blocking semantics; a speculated result would bypass their veto.
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return;
@@ -2877,7 +3566,7 @@ export class SessionMaintenance {
 		if (this.#usesExperimentalContextManagement()) return false;
 		if (!settings.enabled || settings.asyncEnabled === false || !hasConfiguredCompactionMethod(settings))
 			return false;
-		if (this.isRewritingHistory) return false;
+		if (this.isRewritingHistory || this.#manualPass) return false;
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return false;
 		const model = this.#model;
 		if (!model) return false;
@@ -3149,7 +3838,12 @@ export class SessionMaintenance {
 		providerReplayThroughEntryId?: string;
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
+		/** The manual record this entry belongs to: the entry is appended only while it is current and not cancelled. */
+		pass?: ManualPassRecord;
+		/** Called right after the append, before the post-commit bookkeeping and hook. */
+		onAppended?: () => void;
 	}): Promise<CompactionEntry | undefined> {
+		if (args.pass) this.#throwIfManualPassMayNotCommit(args.pass);
 		const entryId = this.#host.sessionManager.appendCompaction(
 			args.summary,
 			args.shortSummary,
@@ -3167,6 +3861,9 @@ export class SessionMaintenance {
 						: this.#projectCompactedContextTokens(args),
 			},
 		);
+		// Marked before the post-commit hook runs: a rejection there still leaves the pass committed.
+		if (args.pass) args.pass.committed = true;
+		args.onAppended?.();
 		this.#host.persistEvalStateContext();
 		// A committed compaction starts a new cycle; native compaction gets a fresh try.
 		this.#failedNativeSpeculation = undefined;
@@ -5142,7 +5839,13 @@ export class SessionMaintenance {
 	 * off too, each handing on to the next when its result still does not fit. True when the context
 	 * fits `model`.
 	 */
-	async fitContextToRoute(model: Model): Promise<boolean> {
+	async fitContextToRoute(model: Model, signal?: AbortSignal, walkAwaits?: ManualPass): Promise<boolean> {
+		// A run that fits while a record is held (one the terminal's release started, or a run beside a handoff) waits
+		// for the record's settle first (for a release, bounded by its walk), then reads the history the record left.
+		// A compaction's record before its release is not waited for, after any wait either: it stops this run and
+		// awaits its end. Neither is a run whose own signal aborted: it goes no further (the fit is moot).
+		const wait = await this.#waitForRecordsBeforeTurnMaintenance(signal, walkAwaits);
+		if (wait !== "clear") return true;
 		if (this.contextFitsModel(model)) return true;
 		const methods = resolveCompactionMethodOrder(this.#compactionSettings.methodOrder);
 		let methodIndex = 0;
@@ -5155,6 +5858,8 @@ export class SessionMaintenance {
 				detachPostCommit: true,
 				methodIndex,
 				routeFit: true,
+				turnSignal: signal,
+				walkAwaits,
 			});
 			if (this.contextFitsModel(model)) return true;
 			const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
@@ -6286,9 +6991,42 @@ export class SessionMaintenance {
 			 * its route cannot take.
 			 */
 			routeFit?: boolean;
+			/**
+			 * An idle pass's: it ends the read of the older entries, and the pass then returns with no compaction and
+			 * no event, since it has shown nothing yet.
+			 */
+			readSignal?: AbortSignal;
+			/** The run this pass maintains: a wait for a held manual record ends when it aborts. */
+			turnSignal?: AbortSignal;
+			/** The release whose walk awaits the run this pass maintains: it is not waited for. */
+			walkAwaits?: ManualPass;
 		} = {},
 		visibleOnly = false,
 	): Promise<CompactionCheckResult> {
+		if (this.#manualPass) {
+			// No automatic pass starts while a manual record is held, in any phase. A recovery (an overflow or an
+			// incomplete turn, a route fit) is not dropped: it waits for the record to settle and then runs if still
+			// due. A compaction's record before its release has stopped the live turn and compacts itself; its
+			// unwind awaits this turn's `agent_end`, so a wait here would wait on itself (checked after each record).
+			const recovery = reason === "overflow" || reason === "incomplete";
+			if (!recovery) return COMPACTION_CHECK_NONE;
+			// The newest compaction sits at or after the cut, so the branch from the cut names it on a cold session too.
+			const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranchFromCut());
+			const generation = this.#host.promptGeneration();
+			const wait = await this.#waitForRecordsBeforeTurnMaintenance(options.turnSignal, options.walkAwaits);
+			if (wait !== "clear" || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) {
+				return COMPACTION_CHECK_NONE;
+			}
+			if (getLatestCompactionEntry(this.#host.sessionManager.getBranchFromCut())?.id !== compactionBefore?.id) {
+				// The record's commit replaced the history: a retry that now fits goes on it without a second
+				// compaction, and a route fit reads the new history itself.
+				if (willRetry && this.#compactionCreatedRetryFit()) {
+					this.#host.scheduleAgentContinue({ source: "compaction-retry", delayMs: 100, generation });
+					return COMPACTION_CHECK_CONTINUATION;
+				}
+				if (options.routeFit === true) return COMPACTION_CHECK_NONE;
+			}
+		}
 		visibleOnly ||= this.#requiresVisibleCompaction();
 		let compactionSettings = this.#resolveCompactionSettings(visibleOnly);
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
@@ -6298,10 +7036,16 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 		if (!this.#host.sessionManager.isHistoryLoaded()) {
-			await this.#host.sessionManager.loadHistory();
+			try {
+				await untilAborted(options.readSignal, this.#host.sessionManager.loadHistory());
+			} catch (error) {
+				if (options.readSignal?.aborted) return COMPACTION_CHECK_NONE;
+				throw error;
+			}
 			visibleOnly ||= this.#requiresVisibleCompaction();
 			compactionSettings = this.#resolveCompactionSettings(visibleOnly);
 		}
+		if (options.readSignal?.aborted) return COMPACTION_CHECK_NONE;
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
 		if (reason === "threshold" && !explicitNewContextRequest) {
 			const deadEnd = this.#thresholdFixedContextDeadEnd();
