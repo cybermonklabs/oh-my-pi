@@ -775,6 +775,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#subagentCount: number = 0;
 	#runningSubagentIds = new Set<string>();
 	#subagentTreeCost = 0;
+	#subagentTreePartial = false;
 	#pinnedSessionIds = new Set<string>();
 	/**
 	 * Active-processing accounting for the `time_spent` segment, keyed per
@@ -1060,11 +1061,15 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		return true;
 	}
 
-	/** Host-computed spend of the main session's whole subagent tree (Agent Hub projection). */
-	setSubagentTreeCost(cost: number): boolean {
+	/**
+	 * Host-computed spend of the main session's whole subagent tree (Agent Hub projection), and whether it misses
+	 * agents not read yet (`partial`: the cost segment labels it).
+	 */
+	setSubagentTreeCost(cost: number, partial = false): boolean {
 		const next = Number.isFinite(cost) && cost > 0 ? cost : 0;
-		if (next === this.#subagentTreeCost) return false;
+		if (next === this.#subagentTreeCost && partial === this.#subagentTreePartial) return false;
 		this.#subagentTreeCost = next;
+		this.#subagentTreePartial = partial;
 		this.#invalidateStatusLineRenderCache();
 		return true;
 	}
@@ -2793,6 +2798,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			// The tree total describes the main session; a focused subagent's
 			// view falls back to its own completed task results.
 			subagentTreeCost: this.#focusedAgentId ? 0 : this.#subagentTreeCost,
+			subagentTreePartial: this.#focusedAgentId ? false : this.#subagentTreePartial,
 			activeMs: this.getActiveMs(),
 			turnElapsedMs,
 			now: new Date(nowMs),

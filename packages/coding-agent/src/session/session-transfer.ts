@@ -51,7 +51,7 @@ import {
 } from "./session-loader";
 import { sessionFactsReducer } from "./open-facts";
 import { SessionManager } from "./session-manager";
-import { FileSessionStorage } from "./session-storage";
+import { FileSessionStorage, isSpendSidecarName } from "./session-storage";
 import {
 	SESSION_TRANSFER_MESSAGE_TYPE,
 	type SessionTransferDetails,
@@ -316,7 +316,10 @@ async function* digestedChunks(chunks: AsyncIterable<Uint8Array>, digest: Bun.SH
 	}
 }
 
-/** Files under `dir` as `/`-separated relative paths, sorted; empty when `dir` does not exist. Symlinks are skipped. */
+/**
+ * Files under `dir` as `/`-separated relative paths, sorted; empty when `dir` does not exist. Symlinks are skipped,
+ * and so are spend sidecars: one names its journal's file here, which an imported copy is not.
+ */
 async function listFilesRecursive(dir: string): Promise<string[]> {
 	const files: string[] = [];
 	const walk = async (relative: string): Promise<void> => {
@@ -331,7 +334,7 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
 		for (const entry of entries) {
 			const child = relative ? `${relative}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) await walk(child);
-			else if (entry.isFile()) files.push(child);
+			else if (entry.isFile() && !isSpendSidecarName(entry.name)) files.push(child);
 		}
 	};
 	await walk("");
@@ -830,6 +833,15 @@ export async function markSessionMoved(sessionFile: string, label: string): Prom
  * away, close it untouched and return a fork of it (in `sessionDir`, default:
  * the cwd's session directory) carrying a visible `forked` notice. Otherwise
  * return `manager` itself.
+ *
+ * The fork copies the source's subagent transcripts with its entries
+ * ({@link SessionManager.forkFrom}), so this resume reads the whole worker tree
+ * before it returns. That is the point of it, not a cost to cut: the session
+ * that moved belongs to the place it moved to, which this process must not
+ * write, while the fork's own entries name its workers by id under its own
+ * artifacts directory. Without the copy the resumed conversation would keep
+ * `task` results, `history://` and `agent://` lookups, a revive and a restore
+ * pointing at transcripts it does not own, or at nothing at all.
  */
 export async function forkIfMovedAway(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
 	const marker = await manager.withHistory(() => manager.readReducer(sessionFactsReducer).transfer);

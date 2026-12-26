@@ -56,6 +56,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { AgentViewToolSchema } from "../session/agent-session-handle";
+import type { SessionFinalUsage } from "../session/agent-session-types";
 import {
 	isHiddenUserCompanion,
 	isUserAuthoredQueuedMessage,
@@ -569,7 +570,16 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		return removed;
 	},
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
-	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
+	dispose: async (publisher, options) => {
+		// The session hands its drained run's usage to a callback; take it here and answer with it, so the
+		// caller's own `onFinalUsage` runs on its side when the dispose it awaited returns (`SessionHostProtocol`).
+		let final: SessionFinalUsage | undefined;
+		const handOff = (usage: SessionFinalUsage) => {
+			final = { cost: usage.cost, subagentCost: usage.subagentCost };
+		};
+		await settle(publisher, publisher.session.dispose({ ...options, onFinalUsage: handOff }));
+		return final;
+	},
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),

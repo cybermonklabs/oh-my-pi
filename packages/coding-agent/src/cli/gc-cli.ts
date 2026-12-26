@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { constants as fsConstants, type Stats } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Readable } from "node:stream";
@@ -19,7 +19,6 @@ import {
 	getSessionsDir,
 	getTerminalSessionsDir,
 	hashPath,
-	isPidAlive,
 	normalizePathForComparison,
 	readLines,
 	type FileLockHandle,
@@ -43,10 +42,17 @@ import {
 import { codeOf, statIfPresent, withGcLock } from "../session/gc-lock";
 import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import {
+	carrySpendSidecar,
+	copyTreeJournals,
 	FileSessionStorage,
+	heldJournalSpend,
+	moveSpendSidecar,
+	notJournalOrSidecar,
+	removeSpendSidecar,
 	retryRacedRead,
 	SESSION_STAGING_RE,
 	type SessionStorage,
+	spendSidecarBytes,
 	tryAcquireSessionLease,
 } from "../session/session-storage";
 import { resolveSessionStorage } from "../session/session-storage-config";
@@ -1288,10 +1294,15 @@ async function runStaleGc(options: ResolvedGcOptions, storage: SessionStorage): 
 		try {
 			result[candidate.kind] += 1;
 			result.wouldDelete += 1;
-			result.bytes += candidate.bytes;
+			// The sidecar beside a journal goes with it, so the bytes reported reclaimed count it, run or dry run.
+			result.bytes += candidate.bytes + candidate.paths.reduce((sum, p) => sum + spendSidecarBytes(p), 0);
 			if (!options.apply) continue;
 			try {
-				for (const target of candidate.paths) await fs.rm(target, { recursive: true, force: true });
+				for (const target of candidate.paths) {
+					await fs.rm(target, { recursive: true, force: true });
+					// A deleted journal's spend sidecar goes with it.
+					removeSpendSidecar(target);
+				}
 				result.deleted += 1;
 			} catch (error) {
 				result.errors.push(`${candidate.paths[0]}: ${errorMessage(error)}`);
@@ -1405,20 +1416,34 @@ function sessionCwdKey(sessionsRoot: string, session: SessionInfo): string {
 
 async function movePath(source: string, destination: string): Promise<void> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
+	// A rename keeps the file and moves its change time: a journal's summary, read before, is bound again after.
+	const held = heldJournalSpend(source);
 	try {
 		await fs.rename(source, destination);
+		moveSpendSidecar(source, destination, held);
 		return;
 	} catch (error) {
 		if (codeOf(error) !== "EXDEV") throw error;
 	}
 	const stat = await fs.stat(source);
 	if (stat.isDirectory()) {
-		await fs.cp(source, destination, { recursive: true });
+		// The journals are copied, and published for, by `copyTreeJournals`: a move owns its destination, so each
+		// journal there is overwritten by the source's bytes and takes the summary read of the source before them.
+		await fs.cp(source, destination, { recursive: true, filter: notJournalOrSidecar });
+		// A move deletes its source, so it may not go on from a copy that did part of the tree: each journal is its
+		// own best effort there, which is right for a fork and wrong here. `fs.cp` throws and skips the removal;
+		// this does the same with what the journal copy could not do.
+		const { failed } = await copyTreeJournals(source, destination, { replace: true });
+		if (failed.length > 0) {
+			throw new Error(`${source} is not fully copied to ${destination}, so it is kept: ${failed.join("; ")}`);
+		}
 		await fs.rm(source, { recursive: true, force: true });
 		return;
 	}
 	await fs.copyFile(source, destination);
+	carrySpendSidecar(source, destination, held);
 	await fs.unlink(source);
+	removeSpendSidecar(source);
 }
 
 function sessionArtifactsPath(sessionPath: string): string {
@@ -1494,6 +1519,8 @@ async function gzipSessionFile(source: string, destination: string): Promise<{ o
 			);
 		}
 		await fs.unlink(source);
+		// The archive keeps the bytes, not the journal's file: its spend sidecar goes.
+		removeSpendSidecar(source);
 		sourceGone = true;
 		return { orphanedTarget: sourceReal === source ? undefined : sourceReal };
 	} catch (error) {
@@ -1594,6 +1621,7 @@ async function moveSessionWithArtifacts(
 			const link = await fs.lstat(sourceSession).catch(() => undefined);
 			orphanedTarget = link?.isSymbolicLink() ? await fs.realpath(sourceSession).catch(() => undefined) : undefined;
 			await fs.unlink(sourceSession);
+			removeSpendSidecar(sourceSession);
 		} else {
 			orphanedTarget = (await gzipSessionFile(sourceSession, destSession)).orphanedTarget;
 		}
