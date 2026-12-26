@@ -7,7 +7,7 @@ import { describe, expect, vi } from "bun:test";
 import { m3CaseIt as it } from "./f1-m3-case";
 import { type } from "@oh-my-pi/omptype";
 import type { Agent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { Context, Message, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { MockHandler, MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as asyncUtils from "@oh-my-pi/pi-utils";
@@ -46,6 +46,7 @@ import {
 	userMessage,
 	writeLocalUrl,
 } from "./helpers/agent-session-8";
+import { createPrefixBindingModel } from "./helpers/Ucodingagen19";
 
 const PLAN_URL = "local://approved-plan.md";
 const BACKGROUND_TYPE = "reset-window-background";
@@ -184,6 +185,7 @@ describe("AgentSession run starts inside a session reset", () => {
 	const harness = useSessionHarness();
 
 	interface Setup {
+		model?: Model;
 		messages?: AgentMessage[];
 		settings?: Record<string, unknown>;
 		/** Model calls follow `responses`, then answer "answer". */
@@ -204,11 +206,14 @@ describe("AgentSession run starts inside a session reset", () => {
 		const answered = Promise.withResolvers<void>();
 		const created = harness.create({
 			sessionManager,
+			model: setup.model,
 			messages: setup.messages,
 			settings: setup.settings,
 			tools: setup.tools,
 			agent: { convertToLlm },
 			mock: {
+				id: setup.model?.id,
+				provider: setup.model?.provider,
 				responses: setup.responses,
 				handler: () => {
 					answered.resolve();
@@ -553,6 +558,7 @@ describe("AgentSession run starts inside a session reset", () => {
 	async function rosterNoticeSession(setupHold: Hold, continueStreaming: PromiseWithResolvers<void>) {
 		const hooks = setupHooks(setupHold, 2);
 		const created = await createSession({
+			model: createPrefixBindingModel(),
 			tools: [stubTool("read"), stubTool("bash")],
 			responses: [{ content: ["first answer"], usage: CACHE_WRITE }, callUntilAborted(continueStreaming)],
 			on: hooks.on,
@@ -2641,6 +2647,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		const releaseToolCall = Promise.withResolvers<void>();
 		const stepTaken = Promise.withResolvers<void>();
 		const created = await createSession({
+			model: createPrefixBindingModel(),
 			tools: [stubTool("read"), stubTool("bash"), stubTool("grep")],
 			responses: [
 				{ content: ["first answer"], usage: CACHE_WRITE },
@@ -2667,8 +2674,23 @@ describe("AgentSession run starts inside a session reset", () => {
 			{
 				afterParked: async () => {
 					await session.setActiveToolPresentation(["read", "bash", "grep"], []);
-					releaseToolCall.resolve();
-					await stepTaken.promise;
+					const rosterRecorded = Promise.withResolvers<void>();
+					const unsubscribe = session.agent.subscribe(event => {
+						if (
+							event.type === "message_end" &&
+							event.message.role === "custom" &&
+							event.message.customType === "tool-roster-notice"
+						) {
+							rosterRecorded.resolve();
+						}
+					});
+					try {
+						releaseToolCall.resolve();
+						await stepTaken.promise;
+						await rosterRecorded.promise;
+					} finally {
+						unsubscribe();
+					}
 					expect(occurrences(JSON.stringify(mock.calls.at(-1)?.context.messages), ROSTER_NOTICE)).toBe(1);
 					expect(occurrences(JSON.stringify(session.agent.state.messages), ROSTER_NOTICE)).toBe(1);
 				},
