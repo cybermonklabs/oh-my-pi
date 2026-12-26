@@ -351,11 +351,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 					claim,
 					writeFailed: outcome instanceof Error,
 					holderKept: after?.holder === before?.holder && (after?.ageMs ?? Infinity) < lease.expiryMs,
-				}).toEqual({ claim: null, writeFailed: true, holderKept: true });
+				}).toEqual({ claim: null, writeFailed: false, holderKept: true });
+				// The server ended the stalled append for idleness before its COMMIT, so nothing of it committed; the
+				// store re-ran it from its opening on a new connection and it landed. A later append lands after it.
 				await append(holder, file, "later append");
 				const row = await db.row(file);
+				expect(row?.content).toContain('"id":"stalled append"');
 				expect(row?.content).toContain('"id":"later append"');
-				expect(row?.content).not.toContain('"id":"stalled append"');
 			} finally {
 				gate.open();
 				await written;
