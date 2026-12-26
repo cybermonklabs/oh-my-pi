@@ -570,7 +570,18 @@ export interface TurnRecoveryHost {
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
-	abortInProgress(): boolean;
+	/**
+	 * Whether a stop that is still unwinding ended the work of `generation`. A stop names the
+	 * generation it closed, so a run admitted while it unwinds — which carries a newer generation —
+	 * is not its work and keeps its retry.
+	 */
+	stopEnded(generation: number): boolean;
+	/**
+	 * The generation of the run whose events are being handled, which is the live run's between runs.
+	 * A decision about the turn in hand asks about this, not about the session's newest generation: a
+	 * stop bumps that past the run it ended before the run's own end is handled.
+	 */
+	activeRunGeneration(): number;
 	streamingEditAbortTriggered(): boolean;
 	promptGeneration(): number;
 	promptSequence(): number;
@@ -899,9 +910,15 @@ export class TurnRecovery {
 	#modelCandidates: ModelCandidates | undefined;
 	#retryAbortController: AbortController | undefined;
 	/**
+	 * The prompt generation of the work the open retry attempt retries, recorded where the attempt is
+	 * announced. A stop names the generation it ended, so it can tell its own run's retry from one a
+	 * run admitted while it unwinds opened. Cleared whenever the attempt closes.
+	 */
+	#retryGeneration: number | undefined;
+	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
 	 * rather than cutting it off (a process exit or shutdown). Every cancelled wait
-	 * follows an `abortRetry` call: an abort raises `abortInProgress` first and calls
+	 * follows an `abortRetry` call: an abort records its stop first and calls
 	 * `abortRetry` after it, with nothing awaited between, so a saga that wakes sees
 	 * both and reads the call that cancelled it.
 	 */
@@ -1893,7 +1910,7 @@ export class TurnRecovery {
 			this.#malformedFunctionCallRetryCount = 0;
 			return false;
 		}
-		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) return false;
 
 		this.#malformedFunctionCallRetryCount++;
 		if (this.#malformedFunctionCallRetryCount > MALFORMED_FUNCTION_CALL_MAX_RETRIES) {
@@ -1963,7 +1980,9 @@ export class TurnRecovery {
 			this.#streamStallContinueCount = 0;
 			return false;
 		}
-		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (!this.autoRetryEnabled || this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) {
+			return false;
+		}
 		if (!this.#host.textOutputCommitted() || !isTextOnlyTurn(message)) return false;
 
 		this.#streamStallContinueCount++;
@@ -2008,7 +2027,9 @@ export class TurnRecovery {
 	 */
 	isCommittedTextRateLimit(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error" || !this.#isRateLimit(message)) return false;
-		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (!this.autoRetryEnabled || this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) {
+			return false;
+		}
 		if (!this.#host.textOutputCommitted()) return false;
 		return isTextOnlyTurn(message) || this.#toolCallsResolved(message);
 	}
@@ -3119,7 +3140,7 @@ export class TurnRecovery {
 	 * finalized it as `stopReason: "aborted"` or leaked it as `stopReason:
 	 * "error"` (a stalled/dropped stream reported as an error rather than an
 	 * abort — issue #5375). Only fires while the session is neither aborting nor
-	 * tearing down. A user/lifecycle abort (`#abortInProgress`), a dispose-driven
+	 * tearing down. A user/lifecycle abort (the stop that ended this run), a dispose-driven
 	 * abort (`#isDisposed`), or a session-induced streaming-edit guard abort
 	 * (`StreamingEditGuard.abortTriggered` — failed-patch
 	 * preview) is deliberate and MUST settle the turn instead: routing it through
@@ -3136,7 +3157,7 @@ export class TurnRecovery {
 			// which is as replay-safe to retry as an empty turn (`isEmptyErrorTurn`
 			// already counts the marker as no output).
 			message.content.some(block => block.type !== "fallback") ||
-			this.#host.abortInProgress() ||
+			this.#host.stopEnded(this.#host.activeRunGeneration()) ||
 			this.#host.isDisposed() ||
 			this.#host.streamingEditAbortTriggered()
 		) {
@@ -3176,7 +3197,7 @@ export class TurnRecovery {
 			!retrySettings.enabled ||
 			retrySettings.maxRetries <= this.#retryAttempt ||
 			this.#host.isDisposed() ||
-			this.#host.abortInProgress() ||
+			this.#host.stopEnded(this.#host.activeRunGeneration()) ||
 			this.#host.isCompacting() ||
 			replayUnsafe
 		) {
@@ -3198,7 +3219,7 @@ export class TurnRecovery {
 			!shook ||
 			this.#host.promptGeneration() !== generation ||
 			this.#host.isDisposed() ||
-			this.#host.abortInProgress()
+			this.#host.stopEnded(this.#host.activeRunGeneration())
 		) {
 			return this.#requestBodyTimeoutTerminal(message, replayUnsafe);
 		}
@@ -3346,7 +3367,7 @@ export class TurnRecovery {
 		const genericAbort =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage);
 		const reasonlessAbort =
-			!this.#host.abortInProgress() &&
+			!this.#host.stopEnded(this.#host.activeRunGeneration()) &&
 			!this.#host.isDisposed() &&
 			!this.#host.streamingEditAbortTriggered() &&
 			((message.stopReason === "aborted" && AIError.is(id, AIError.Flag.Abort)) || genericAbort);
@@ -3406,7 +3427,11 @@ export class TurnRecovery {
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
 		const errorMessage = message.errorMessage ?? "";
 		if (STREAM_STALL_ERROR_RE.test(errorMessage)) return true;
-		if (this.#host.abortInProgress() || this.#host.isDisposed() || this.#host.streamingEditAbortTriggered()) {
+		if (
+			this.#host.stopEnded(this.#host.activeRunGeneration()) ||
+			this.#host.isDisposed() ||
+			this.#host.streamingEditAbortTriggered()
+		) {
 			return false;
 		}
 		return (
@@ -3879,7 +3904,7 @@ export class TurnRecovery {
 		if (!isModelCooldownHold(message)) return false;
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled) return false;
-		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) return false;
 		const open = await this.#host
 			.modelRouter()
 			.choose({ ...this.routeRequest(this.#host.requestedModel() ?? serving), admits: undefined, key: false });
@@ -3888,7 +3913,7 @@ export class TurnRecovery {
 		// A reply answered the open retry: its end is published before this failure begins a retry of its own.
 		if (this.#answeredRetry) {
 			await this.#publishAnsweredRetryBeforeAttempt();
-			if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+			if (this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) return false;
 		}
 		const generation = this.#host.promptGeneration();
 		// The route choice awaited: the failure is decided here only while it is this decider's, with no newer run's
@@ -3900,6 +3925,7 @@ export class TurnRecovery {
 			const retryAbortController = new AbortController();
 			this.#retryAbortController?.abort();
 			this.#retryAbortController = retryAbortController;
+			this.#retryGeneration = generation;
 			this.#step({ type: "announced", attempt: attemptId });
 			await this.#host.emitSessionEvent({
 				type: "auto_retry_start",
@@ -3910,10 +3936,10 @@ export class TurnRecovery {
 				errorId: message.errorId,
 			});
 			if (this.#policyLost(attemptId, options)) return false;
-			if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
+			if (this.#host.stopEnded(generation) || this.#host.promptGeneration() !== generation) {
 				return this.#endCancelledRetry(
 					message,
-					this.#host.abortInProgress() && this.#retryCancelStopsTurn,
+					this.#host.stopEnded(generation) && this.#retryCancelStopsTurn,
 					attemptId,
 					options,
 				);
@@ -4859,11 +4885,11 @@ export class TurnRecovery {
 		policy: { id?: number },
 	): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
-		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) return false;
 		// A reply answered the open retry: its end is published before this failure counts an attempt of its own.
 		if (this.#answeredRetry) {
 			await this.#publishAnsweredRetryBeforeAttempt();
-			if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+			if (this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) return false;
 		}
 		// The Fireworks Fast→base degrade is an intrinsic model-selection safety net,
 		// not a retry loop, so it runs even when the user disabled retries: it switches
@@ -5515,6 +5541,7 @@ export class TurnRecovery {
 		const retryAbortController = new AbortController();
 		this.#retryAbortController?.abort();
 		this.#retryAbortController = retryAbortController;
+		this.#retryGeneration = generation;
 		this.#step({ type: "announced", attempt: attemptId });
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
@@ -5525,11 +5552,11 @@ export class TurnRecovery {
 			errorId: message.errorId,
 		});
 		if (this.#policyLost(attemptId, options)) return false;
-		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
+		if (this.#host.stopEnded(generation) || this.#host.promptGeneration() !== generation) {
 			// A newer prompt alone supersedes the retry: the turn goes on in that prompt.
 			return this.#endCancelledRetry(
 				message,
-				this.#host.abortInProgress() && this.#retryCancelStopsTurn,
+				this.#host.stopEnded(generation) && this.#retryCancelStopsTurn,
 				attemptId,
 				options,
 			);
@@ -5651,7 +5678,7 @@ export class TurnRecovery {
 						const cancelled =
 							reason === "aborted" ||
 							retryAbortController.signal.aborted ||
-							this.#host.abortInProgress() ||
+							this.#host.stopEnded(this.#host.activeRunGeneration()) ||
 							this.#host.isDisposed();
 						return cancelled
 							? this.#cancelClose(
@@ -5693,6 +5720,7 @@ export class TurnRecovery {
 		options: RetryPolicyOptions | undefined,
 	): Promise<false> {
 		this.#retryAbortController = undefined;
+		this.#retryGeneration = undefined;
 		const { settled, closed } = this.#step({ type: "settle", actor: { kind: "policy", attempt } }, (done, context) =>
 			this.#cancelClose(done, context, failed, stopped),
 		);
@@ -5831,9 +5859,20 @@ export class TurnRecovery {
 	 * attempt no live run owns closes now, and one a live run owns closes at that
 	 * run's next exit with this intent, unless `final` (a disposal past its drain).
 	 */
-	abortRetry(options: { cutOff?: boolean; final?: boolean } = {}): void {
+	abortRetry(options: { cutOff?: boolean; final?: boolean; upToGeneration?: number } = {}): void {
+		// A stop cancels only work it ended. An open attempt records the generation it retries, so a
+		// retry opened by a run admitted while this stop unwinds — a newer generation — is left alone.
+		// Before any attempt is announced there is no such record, and a failed run awaiting its end
+		// would then have every end cancelled by a stop that did not end it: with no record, ask about
+		// the run whose events are being handled instead. A caller that names no generation cancels
+		// whatever is open, as a disposal must.
+		if (options.upToGeneration !== undefined) {
+			const retried = this.#retryGeneration ?? this.#host.activeRunGeneration();
+			if (retried > options.upToGeneration) return;
+		}
 		this.#retryCancelStopsTurn = options.cutOff !== true;
 		this.#retryAbortController?.abort();
+		this.#retryGeneration = undefined;
 		this.#usageLimitFailedCredentialIds.clear();
 		this.#step({ type: "cancel", stopped: options.cutOff !== true, final: options.final === true });
 		// With no attempt open, no saga is left either: its walk and its promise go too.

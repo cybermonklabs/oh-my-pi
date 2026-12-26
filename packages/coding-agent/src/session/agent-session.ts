@@ -1299,6 +1299,24 @@ interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	requiresCompetingRun?: boolean;
 }
 
+/**
+ * A stop that is still unwinding, and the work it ended. `generation` is the prompt generation the
+ * stop closed: the stop owns every run admitted at or before it, and nothing newer. `abort()` bumps
+ * `#promptGeneration` past this number in the same synchronous step that records the entry, so a run
+ * admitted during the unwind carries a newer generation and is nobody's stopped work.
+ */
+interface StopUnwind {
+	readonly generation: number;
+	/** The prompt sequence the stop ended, for a gate that holds a sequence rather than a generation. */
+	readonly promptSequence: number;
+	/**
+	 * Queued input this stop took out of the agent's queues and has not put back yet. The stop's own
+	 * `finally` replays it, so the stranded-message drain is this stop's work until then and no other
+	 * settle point may run it. A stop that stranded nothing leaves the drain to whoever reaches it.
+	 */
+	stranded: number;
+}
+
 /** Hidden context held by a prompt or drain until its own run claims it or its setup ends. */
 interface NextTurnTake {
 	readonly clear: symbol;
@@ -2145,7 +2163,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planInternalAbortPending = false;
 	#pendingAbortErrorId?: number;
 
-	#postPromptTasks = new Set<Promise<unknown>>();
+	/**
+	 * Post-prompt work in flight, each against the generation of the run it belongs to where it has
+	 * one. A stop waits only for the work of runs it ended: a run admitted while the stop unwinds has
+	 * a newer generation, and waiting for its retry backoff would hold the stop open for a task the
+	 * stop does not own. Work with no generation belongs to no particular run and every stop waits
+	 * for it.
+	 */
+	#postPromptTasks = new Map<Promise<unknown>, number | undefined>();
 	#postPromptTasksPromise: Promise<void> | undefined = undefined;
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
 	/**
@@ -2153,7 +2178,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `startedTurn`.
 	 */
 	readonly #withoutTurnRecords = new WeakSet<AgentMessage>();
-	#postPromptTasksAbortController = new AbortController();
+	/**
+	 * Cancellation for scheduled post-prompt work, one controller per prompt generation. A stop
+	 * aborts only the generations it ended: one shared controller would abort the signal a newer
+	 * announced attempt holds, which scoping the stop's *wait* cannot prevent — the wait and the
+	 * signal are different objects, and the signal is what the work reads.
+	 */
+	readonly #postPromptTaskAborts = new Map<number, AbortController>();
 	/**
 	 * Cancels each turn's pre-dispatch setup (memory-backend auto-recall and other awaited
 	 * preparation in {@link #prepareAgentStart}) when {@link abort} runs. Bumping
@@ -2193,9 +2224,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * (`joinActiveTurn`), the dispatch-live park, and the defer-client drain
 	 * gate can key on real client ownership: a steer must never inject into a
 	 * run whose output the client has no prompt turn for (its events would be
-	 * dropped by the ACP host).
+	 * dropped by the ACP host). Each bracket is kept against the prompt generation it was admitted
+	 * at, so a stop can tell the brackets it ended from one a client opened while it was still
+	 * unwinding, and a steer can ask about the run it would actually reach rather than about
+	 * whichever run was live first.
 	 */
-	#clientPromptInFlightCount = 0;
+	readonly #clientPrompts = new Map<number, number>();
+	#nextClientPromptId = 0;
 	/**
 	 * Every dialog open and waiting for the user's answer, keyed by a per-wait
 	 * id, in the order the dialogs opened. While any is open the computer turn
@@ -2225,7 +2260,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A publication that arrived while one was being delivered, to be recomputed after it. */
 	#userWaitPublishPending = false;
 	#inFlightEpoch = 0;
-	#abortInProgress = false;
+	/**
+	 * The stops unwinding right now, each naming the work it ended: everything admitted at or before
+	 * its {@link StopUnwind.generation}. `abort()` records one before its first await and drops it in
+	 * the same `finally` that ends the unwind, and bumps `#promptGeneration` past that number in the
+	 * same synchronous step, so work admitted while a stop unwinds carries a newer generation and
+	 * belongs to no stop. Every read asks about work it is holding — a generation through
+	 * {@link #stopEnded}, or the queued input a stop stranded. Nothing asks "is a stop in progress"
+	 * of the session as a whole: a stop that ended an older run decides nothing about a newer one.
+	 */
+	readonly #stopUnwinds = new Set<StopUnwind>();
 	/** Forced sends still unwinding, including while their pending agent_end is flushed. */
 	#forcedQueuedMessageDeliveryCount = 0;
 	/** In-flight {@link abort} calls (and {@link resume} interrupt handoffs, and IRC wakes and agent-initiated messages until they dispatch their turn); each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
@@ -2398,6 +2442,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#acquirePowerAssertion();
 			this.#resumeComputerTurn();
 		}
+	}
+
+	/**
+	 * Whether a stop that is still unwinding ended the work of `generation`. The caller holds the
+	 * generation of the run it is about to start, continue or settle; a stop decides only about work
+	 * admitted at or before the generation it closed. Work admitted while a stop unwinds carries a
+	 * newer generation (`abort()` bumps `#promptGeneration` past its entry synchronously), so this
+	 * answers false for it: a stop that ended an older run never suppresses a newer one.
+	 */
+	#stopEnded(generation: number): boolean {
+		for (const stop of this.#stopUnwinds) {
+			if (generation <= stop.generation) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Whether a stop that is still unwinding ended the work this continuation would carry on. A
+	 * continuation names the generation of the work it carries on — a retry schedules under the
+	 * generation of the run whose failure it retries — and only that generation is asked about. A
+	 * continuation that names none carries on no particular run's work: a committed `/tree` `ask`
+	 * re-answer is the case, and asking about whatever run happens to be live consults the run the
+	 * stop ended and drops the re-answer, so it is not asked at all. A retry armed by a run admitted
+	 * while an older stop unwinds carries a newer generation than that stop and is not its work.
+	 */
+	#stopEndedContinue(request: ScheduledAgentContinueRequest): boolean {
+		const generation = request.options.generation;
+		return generation !== undefined && this.#stopEnded(generation);
 	}
 
 	#beginInFlight(): number {
@@ -2629,7 +2701,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Runs whenever the session settles; the guard makes it a no-op when the
 	 *  queue was consumed normally or a new turn already started. */
 	#drainStrandedQueuedMessages(): void {
-		if (this.#abortInProgress) return;
+		// The queued input a stop took out is that stop's work until its own `finally` puts it back:
+		// draining it first would auto-resume the run on work the stop withdrew.
+		for (const stop of this.#stopUnwinds) {
+			if (stop.stranded > 0) return;
+		}
 		// Session transitions (newSession/`/new`, compact, model-switch, session-switch,
 		// dispose) call #disconnectFromAgent() BEFORE `await abort()`, so abort's own
 		// finally lands here with no listener attached. Auto-resuming now would snapshot
@@ -3304,24 +3380,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  an abort is still tearing a live turn down do we park it hidden, so abort's
 	 *  settle step replays it once idle — never appended into a live streamMessage. */
 	#preserveAdvisorCard(card: CustomMessage): void {
-		if (this.#abortInProgress && this.isStreaming) {
+		if (this.#stopEnded(this.#activeAgentPromptGeneration) && this.isStreaming) {
 			this.#pushPendingNextTurnMessage(card);
 			return;
 		}
 		this.#recordWithoutTurn([card]);
 	}
 
-	#resetInFlight(): void {
+	/**
+	 * Whether a client-owned prompt bracket that no stop ended is in flight: the run a steer, a parked
+	 * dispatch wait or an ACP ownership question would actually reach. A bracket is kept against the
+	 * generation its prompt was admitted at, so this answers true for a client prompt opened while an
+	 * older stop is still unwinding — whether that prompt is still in setup, where no `agent_start`
+	 * has moved `#activeAgentPromptGeneration` onto it yet, or already streaming, where the older
+	 * stop's own completion must not take its bracket away.
+	 */
+	#hasLiveClientPrompt(): boolean {
+		for (const generation of this.#clientPrompts.values()) {
+			if (!this.#stopEnded(generation)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Clear the in-flight brackets a stop ended. With a stop, only the client-prompt brackets opened
+	 * at or before the generation it closed: a client prompt admitted while the stop unwound carries a
+	 * newer generation, still owns its run, and must keep answering a steer. Without one, every
+	 * bracket goes.
+	 */
+	#resetInFlight(stop?: StopUnwind): void {
 		this.#inFlightEpoch++;
 		this.#promptInFlightCount = 0;
-		this.#clientPromptInFlightCount = 0;
+		for (const [id, generation] of this.#clientPrompts) {
+			if (stop === undefined || generation <= stop.generation) this.#clientPrompts.delete(id);
+		}
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
 		this.#endComputerTurn();
 		this.#flushPendingAgentEnd();
 		// The abort/disposal cleared every in-flight bracket: wake steers
 		// parked on a dispatch that will never go live — they re-check
-		// `#abortInProgress` and keep their content.
+		// whether a stop ended the run they would join, and keep their content.
 		this.#wakeDispatchLiveWaiters();
 		if (this.#inFlightSettledCallbacks.length === 0) {
 			this.#drainStrandedQueuedMessages();
@@ -3847,11 +3946,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
-			abortInProgress: () => this.#abortInProgress,
+			stopEnded: generation => this.#stopEnded(generation),
+			activeRunGeneration: () => this.#activeAgentPromptGeneration,
 			streamingEditAbortTriggered: () => this.#streamingEditGuard.abortTriggered,
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
-			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
+			unexpectedStopAbortSignal: () => this.#postPromptTaskSignal(this.#activeAgentPromptGeneration),
 			sessionId: () => this.sessionId,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			queueHiddenNextTurnMessage: async message => {
@@ -4526,7 +4626,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
 			isDisposed: () => this.#isDisposed,
-			abortInProgress: () => this.#abortInProgress,
+			stopEndedActiveRun: () => this.#stopEnded(this.#activeAgentPromptGeneration),
 			allowAgentInitiatedTurns: () => this.#allowAcpAgentInitiatedTurns,
 			planModeState: () => this.#planModeState,
 			clientBridge: () => this.#clientBridge,
@@ -6544,11 +6644,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * In-flight `agent_end` maintenance dispatches — the only event handlers that
-	 * can schedule retries/continuations. `abort()` drains just these: other
-	 * handlers may sit in extension notification hooks for the full handler
-	 * timeout, and their post-notification work is fenced by `#promptGeneration`.
+	 * can schedule retries/continuations — each against the generation of the run
+	 * whose end it is. `abort()` drains just these, and only the ones its own stop
+	 * ended: other handlers may sit in extension notification hooks for the full
+	 * handler timeout, and a run admitted while the stop unwinds has a newer
+	 * generation, so waiting for its retry backoff would hold the stop open for a
+	 * task it does not own.
 	 */
-	#inFlightAgentEndMaintenance = new Set<Promise<void>>();
+	#inFlightAgentEndMaintenance = new Map<Promise<void>, number>();
 
 	/**
 	 * Subscriber entry point. Delegates to {@link #dispatchAgentEvent} and
@@ -6601,10 +6704,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Await every in-flight `agent_end` maintenance pass, including ones started while waiting. */
-	async #drainAgentEndMaintenance(): Promise<void> {
-		while (this.#inFlightAgentEndMaintenance.size > 0) {
-			await Promise.allSettled(this.#inFlightAgentEndMaintenance);
+	/**
+	 * Await in-flight `agent_end` maintenance, including passes started while waiting. With a stop,
+	 * only the passes of runs that stop ended; without one, every pass.
+	 */
+	async #drainAgentEndMaintenance(stop?: StopUnwind): Promise<void> {
+		for (;;) {
+			const owned = [...this.#inFlightAgentEndMaintenance]
+				.filter(([, generation]) => stop === undefined || generation <= stop.generation)
+				.map(([promise]) => promise);
+			if (owned.length === 0) return;
+			await Promise.allSettled(owned);
 		}
 	}
 
@@ -6683,8 +6793,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		endSnapshot.runEnd = endOrder !== undefined && !endOrder.external;
 		endSnapshot.ttsrInterrupted = this.#ttsr.bindToEnd(endToken, endSnapshot.runEnd ? endOrder?.run : undefined);
 		const { promise, resolve } = Promise.withResolvers<void>();
-		this.#trackPostPromptTask(promise);
-		this.#inFlightAgentEndMaintenance.add(promise);
+		this.#trackPostPromptTask(promise, generation);
+		this.#inFlightAgentEndMaintenance.set(promise, generation);
 		let maintenanceFailure: { error: unknown } | undefined;
 		try {
 			await this.#recovery.withinEnd(endToken, async () => {
@@ -7907,7 +8017,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (
 				runContinueSource &&
-				!this.#abortInProgress &&
+				!this.#stopEnded(eventPromptGeneration) &&
 				!this.#isDisposed &&
 				eventPromptGeneration === this.#promptGeneration
 			) {
@@ -7938,7 +8048,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						await handoffSpeculation.completion;
 						if (
 							!this.#isDisposed &&
-							!this.#abortInProgress &&
+							!this.#stopEnded(eventPromptGeneration) &&
 							this.#promptGeneration === eventPromptGeneration &&
 							this.#promptSequence === eventPromptSequence
 						) {
@@ -8475,8 +8585,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#postPromptTasksPromise = undefined;
 	}
 
-	#trackPostPromptTask(task: Promise<unknown>): void {
-		this.#postPromptTasks.add(task);
+	#trackPostPromptTask(task: Promise<unknown>, generation?: number): void {
+		this.#postPromptTasks.set(task, generation);
 		this.#ensurePostPromptTasksPromise();
 		void task
 			.catch(() => {})
@@ -8507,7 +8617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return undefined;
 		}
 		const delayMs = options?.delayMs ?? 0;
-		const signal = this.#postPromptTasksAbortController.signal;
+		const signal = this.#postPromptTaskSignal(options?.generation ?? this.#activeAgentPromptGeneration);
 		// Follow-up work of the end routine (or resume) whose scope schedules it: an attempt that end leaves to its
 		// follow-up work waits for this task's end.
 		const receipt = this.#recovery.registerSuccessor(scope);
@@ -8582,7 +8692,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordDroppedContinuation(stopState: AgentRunStopState, generation: number): void {
 		if (
 			generation !== this.#promptGeneration ||
-			this.#abortInProgress ||
+			this.#stopEnded(generation) ||
 			this.#isDisposed ||
 			stopState !== this.#agentRunStopState
 		) {
@@ -8696,6 +8806,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const pending = this.#pendingWithdrawnBatchRestore;
 			this.#pendingWithdrawnBatchRestore = undefined;
 			await pending();
+		}
+		// Ownership at the send: the run about to put a request on the wire must still be a run no stop
+		// ended. The loop's own hold reads `signal` in the same synchronous step as the transport send,
+		// so a stop that aborts this run's signal already stops it there; this gate covers the window
+		// where the stop has ended the run's generation but its signal has not been raised yet (a
+		// disconnect-first transition, a stop still unwinding its earlier awaits). A run admitted while
+		// an older stop unwinds carries a newer generation and passes.
+		if (this.#stopEnded(this.#activeAgentPromptGeneration)) {
+			signal?.throwIfAborted();
+			throw new DOMException("A stop ended this run before its request went out", "AbortError");
 		}
 		if (this.#isDisposed) {
 			this.agent.abort("Session disposed");
@@ -8842,7 +8962,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// No restore here: the continued run's route hook chooses its route, the requested model's
 			// first once its cooldown ended, and fits the context to it before the run's first request.
 			const isAutomaticRetry = request.options.source === "automatic-retry";
-			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
+			if (signal.aborted || this.#isDisposed || this.#stopEndedContinue(request)) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
 			}
 			// Apply a previous run's requested-model choice before probing usage. The probe itself never selects a route.
@@ -8865,7 +8985,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!preflight) return { status: "skipped", reason: "session-unavailable" };
 				}
 			}
-			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
+			if (signal.aborted || this.#isDisposed || this.#stopEndedContinue(request)) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
@@ -8936,7 +9056,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (
 						signal.aborted ||
 						this.#isDisposed ||
-						this.#abortInProgress ||
+						this.#stopEndedContinue(request) ||
 						this.#maintenance.isRewritingHistory
 					) {
 						return { status: "skipped", reason: "session-unavailable" };
@@ -8996,7 +9116,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (formatModelStringWithRouting(call.model) === requestedRoute) return undefined;
 		// A capped session stops at the cost cap's gate, whichever gate runs first, and starts nothing.
 		const mayStart = () =>
-			!signal?.aborted && !this.#isDisposed && !this.#abortInProgress && this.#costGate.check() === undefined;
+			!signal?.aborted &&
+			!this.#isDisposed &&
+			!this.#stopEnded(this.#activeAgentPromptGeneration) &&
+			this.#costGate.check() === undefined;
 		if (!mayStart()) return undefined;
 		const request = this.#recovery.routeRequest(requested);
 		const candidates = [...request.candidates];
@@ -9064,7 +9187,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// streaming turn — agent.continue() here would race the handoff's session
 				// reset. The first-class fix is in #checkCompaction/the agent_end handler,
 				// but this guard catches anything that bypasses that path.
-				if (signal.aborted || this.#isDisposed || this.#abortInProgress || this.#maintenance.isRewritingHistory) {
+				if (
+					signal.aborted ||
+					this.#isDisposed ||
+					this.#stopEndedContinue(request) ||
+					this.#maintenance.isRewritingHistory
+				) {
 					this.#skipAgentContinue("session-unavailable", request);
 					return;
 				}
@@ -9104,7 +9232,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (
 						signal.aborted ||
 						this.#isDisposed ||
-						this.#abortInProgress ||
+						this.#stopEndedContinue(request) ||
 						this.#maintenance.isRewritingHistory
 					) {
 						this.#skipAgentContinue("session-unavailable", request);
@@ -9273,20 +9401,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The cancellation scheduled post-prompt work of `generation` reads. One controller per
+	 * generation, made on first use: a stop aborts the generations it ended and leaves a newer
+	 * announced attempt's signal alone.
+	 */
+	#postPromptTaskSignal(generation: number): AbortSignal {
+		let controller = this.#postPromptTaskAborts.get(generation);
+		if (!controller) {
+			controller = new AbortController();
+			this.#postPromptTaskAborts.set(generation, controller);
+		}
+		return controller.signal;
+	}
+
+	/**
 	 * Cancel scheduled continuations. `reason` is the abort reason of a continuation already
 	 * running, as `agent.abort(reason)` gives its turn: its text labels the turn's end, and its
 	 * kind ({@link turnAbortKind}) stops a sync subagent of that turn or cuts it off. Give the
 	 * reason the turn's own abort gives, or the platform's reason marked with its kind.
 	 */
-	async #cancelPostPromptTasks(reason: string | DOMException): Promise<void> {
-		this.#postPromptTasksAbortController.abort(reason);
-		this.#postPromptTasksAbortController = new AbortController();
+	async #cancelPostPromptTasks(reason: string | DOMException, stop?: StopUnwind): Promise<void> {
+		// Abort only the generations this stop ended: a newer announced attempt keeps the signal its
+		// work reads. Without a stop (a disposal, a `/btw` branch) every generation goes.
+		for (const [generation, controller] of this.#postPromptTaskAborts) {
+			if (stop !== undefined && generation > stop.generation) continue;
+			controller.abort(reason);
+			this.#postPromptTaskAborts.delete(generation);
+		}
 		this.#agentRunStopState.deferredEnd = undefined;
 		this.#agentRunStopState.hiddenContinuationEnd = undefined;
 		this.#agentRunStopState = {};
 		this.#ttsr.resolveResume();
 
-		const pendingTasks = Array.from(this.#postPromptTasks);
+		// A stop waits for its own runs' work; every other caller waits for all of it.
+		const pendingTasks = [...this.#postPromptTasks]
+			.filter(([, generation]) => stop === undefined || generation === undefined || generation <= stop.generation)
+			.map(([task]) => task);
 		if (pendingTasks.length === 0) {
 			this.#resolvePostPromptTasks();
 			return;
@@ -9573,13 +9723,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#settleStoppedAgentEnd(stopState: AgentRunStopState, end: DeferredAgentEnd, route: StopRoute): Promise<void> {
 		// Abort excludes stop hooks. Publish before the prompt unwinds so its flush
 		// can mark this end non-terminal when queued input will resume the run.
-		if (this.#abortInProgress) return this.#runStoppedAgentEnd(stopState, end, route);
+		if (this.#stopEnded(end.generation)) return this.#runStoppedAgentEnd(stopState, end, route);
 		return this.#stopAgentEndSerial.run(() => this.#runStoppedAgentEnd(stopState, end, route));
 	}
 
 	async #runStoppedAgentEnd(stopState: AgentRunStopState, end: DeferredAgentEnd, route: StopRoute): Promise<void> {
 		const continuation = STOP_CONTINUATION[route];
-		if (this.#abortInProgress) {
+		if (this.#stopEnded(end.generation)) {
 			if (continuation === "allowed" || this.#promptSequence === end.promptSequence) {
 				this.#resetSessionStopContinuationState();
 			}
@@ -9644,7 +9794,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#maybeFinishDeferredAgentEnd(): void {
-		if (this.#isDisposed || this.#abortInProgress) return;
+		if (this.#isDisposed || this.#stopEnded(this.#activeAgentPromptGeneration)) return;
 		const stopState = this.#agentRunStopState;
 		const hiddenEnd = stopState.hiddenContinuationEnd;
 		if (hiddenEnd) {
@@ -9702,7 +9852,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const { event, messages, lastAssistantMessage, generation, promptSequence } = end;
 		const refused = continuation === "refused";
 		if (
-			this.#abortInProgress ||
+			this.#stopEnded(generation) ||
 			this.#isDisposed ||
 			this.#activeAgentPromptGeneration !== this.#promptGeneration ||
 			generation !== this.#promptGeneration
@@ -9726,7 +9876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				session_id: this.sessionId,
 				session_file: this.sessionFile,
 				stop_hook_active: (!refused || this.#promptSequence === promptSequence) && this.#sessionStopHookActive,
-				signal: this.#postPromptTasksAbortController.signal,
+				signal: this.#postPromptTaskSignal(this.#activeAgentPromptGeneration),
 			},
 			refused ? { runEveryHandler: true } : undefined,
 		);
@@ -9739,7 +9889,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			stopState !== this.#agentRunStopState ||
 			this.#promptGeneration !== generation ||
 			this.#promptSequence !== promptSequence ||
-			this.#abortInProgress ||
+			this.#stopEnded(generation) ||
 			this.#isDisposed
 		) {
 			this.#resetSessionStopContinuationState();
@@ -13467,7 +13617,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// from eating a later prompt's claim after #resetInFlight zeroed the
 		// count.
 		const claimEpoch = this.#inFlightEpoch;
-		this.#clientPromptInFlightCount++;
+		const clientPromptId = this.#nextClientPromptId++;
+		this.#clientPrompts.set(clientPromptId, this.#promptGeneration);
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
@@ -13489,13 +13640,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw error;
 		} finally {
 			if (claimEpoch === this.#inFlightEpoch) {
-				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
+				this.#clientPrompts.delete(clientPromptId);
 				// Dropped after the settle wake inside #endInFlight (this
 				// frame settles after #promptWithMessage returns): wake the
 				// parked steers again so they re-check against zero and
 				// refuse (keeping their content) instead of admitting after
 				// settle, mirroring #resetInFlight's wake.
-				if (this.#clientPromptInFlightCount === 0) {
+				if (this.#clientPrompts.size === 0) {
 					this.#wakeDispatchLiveWaiters();
 				}
 			}
@@ -15199,7 +15350,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						// live keeps none.
 						this.#models.commitAutoThinkingLevel();
 					},
-					options?.mayClaim,
+					// Every prompt's claim boundary is its own setup signal, which `abort()` aborts for the
+					// work it stops. The busy loop re-reads it before each claim, so a prompt parked behind
+					// another run while a stop revoked it claims nothing and sends nothing. A caller that
+					// passes its own boundary (follow-up work cancelled with its retry) is asked as well.
+					() => !setupAbort.signal.aborted && (options?.mayClaim?.() ?? true),
 				);
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
@@ -15520,30 +15675,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		images?: ImageContent[],
 		options?: { queue?: "steering" | "followUp" },
 	): Promise<boolean> {
-		// Liveness first: an idle session hands the content back
-		// (`promptRequired` at the ACP bridge) without validating it — the
-		// host resubmits through session/prompt, the only path that can
-		// execute an extension slash command anyway. `#abortInProgress` is
-		// set synchronously at abort() entry, before its first await, so this
-		// read is race-free against a concurrent cancel; a steer admitted
-		// during the abort window would land in the post-abort
-		// stranded-message drain, whose continuation has no owner on the
-		// client side (the ACP promptTurn has already settled and
-		// unsubscribed) — refuse instead so the caller keeps its content.
-		if (this.#abortInProgress) return false;
-		// A client-owned prompt must own the run: `#clientPromptInFlightCount`
-		// is raised by `#prompt` (the session.prompt — ACP session/prompt —
-		// path) synchronously at submission, before any dispatch
-		// preprocessing (commands, normalization, vision description), and
-		// held across setup and the live run. Autonomous in-flight brackets
-		// (IRC wakes, idle yield injections, scheduler continuations,
-		// agent-initiated turns, auto-continues, queued-hidden drains) raise
-		// the general `#promptInFlightCount` but never this one: their output
-		// has no client forwarder (`#handlePromptEvent` drops events with no
-		// promptTurn), so a steer admitted into one would answer invisibly
-		// and be reported `injected`. Refuse instead — the host keeps its
-		// content and resubmits through session/prompt.
-		if (this.#clientPromptInFlightCount === 0) return false;
+		// Liveness first: an idle session hands the content back (`promptRequired` at the ACP bridge)
+		// without validating it — the host resubmits through session/prompt, the only path that can
+		// execute an extension slash command anyway. The question is about the run this steer would
+		// reach, which is the client-owned prompt bracket that no stop ended: a client prompt admitted
+		// while an older stop unwinds owns its run, whether it is still in setup (no `agent_start` has
+		// moved `#activeAgentPromptGeneration` to it yet) or already streaming (the older stop's
+		// completion must not zero its bracket). A steer with no such bracket has no client forwarder
+		// — `#handlePromptEvent` drops events with no promptTurn, so it would answer invisibly and be
+		// reported `injected` — so it is refused and the host keeps its content.
+		if (!this.#hasLiveClientPrompt()) return false;
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -15562,7 +15703,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// failure, abort, disposal) or an abort took the window:
 				// keep the caller's content instead of injecting into a
 				// dead run.
-				if (this.#abortInProgress || this.#clientPromptInFlightCount === 0) return false;
+				if (!this.#hasLiveClientPrompt()) {
+					return false;
+				}
 				if (this.agent.state.isStreaming) break;
 				// The client prompt is still dispatching behind an
 				// autonomous run (e.g. an IRC wake its busy-retry is
@@ -15727,7 +15870,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// `joinActiveTurn` admission: after every await above, the run that was
 		// live at call time may have settled — or `abort()` may have started
-		// (its `#abortInProgress` flag is raised synchronously at entry, while
+		// (the stop that ends it is recorded synchronously at entry, while
 		// `isStreaming` can stay true until cleanup drains) — or, with
 		// `requireActiveRun`, the CLIENT turn that admitted this steer may
 		// have settled during the preprocessing awaits while an autonomous
@@ -15735,10 +15878,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// not-admitted so the caller (the ACP bridge) keeps its content for the
 		// host; the enqueue below is synchronous, so nothing interleaves
 		// between this check and the message landing on the queue.
-		if (
-			options?.requireActiveRun &&
-			(this.#abortInProgress || !this.isStreaming || this.#clientPromptInFlightCount === 0)
-		) {
+		if (options?.requireActiveRun && (!this.isStreaming || !this.#hasLiveClientPrompt())) {
 			this.#providerBoundary.discardImageDescriptionFiles(imageDescriptionNotice);
 			return false;
 		}
@@ -15933,7 +16073,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * wake alone).
 	 */
 	async #waitForPromptDispatchLive(): Promise<void> {
-		if (this.#clientPromptInFlightCount === 0) return;
+		if (!this.#hasLiveClientPrompt()) return;
 		const gate = Promise.withResolvers<void>();
 		const wake = (): void => {
 			this.#dispatchLiveWaiters.delete(wake);
@@ -15942,7 +16082,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#dispatchLiveWaiters.add(wake);
 		// Double-checked after registration: the client prompt may have
 		// settled between the caller's reads and this registration.
-		if (this.#clientPromptInFlightCount === 0) wake();
+		if (!this.#hasLiveClientPrompt()) wake();
 		else await gate.promise;
 	}
 
@@ -16088,7 +16228,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Whether an ACP client that defers agent-initiated turns holds turn ownership right now.
 	 *
-	 * `#clientPromptInFlightCount` covers exactly `#promptWithMessage` brackets, so work inside
+	 * `#clientPrompts` covers exactly `#promptWithMessage` brackets, so work inside
 	 * that bracket runs under the owning prompt — the client sees and can cancel it. Autonomous
 	 * brackets (IRC wakes, idle injections, scheduler continuations) do not count: a run there is
 	 * one the client can neither see nor cancel, and ACP v1 cannot represent it after the client
@@ -16098,7 +16238,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return (
 			this.#clientBridge?.deferAgentInitiatedTurns === true &&
 			!this.#allowAcpAgentInitiatedTurns &&
-			this.#clientPromptInFlightCount === 0
+			!this.#hasLiveClientPrompt()
 		);
 	}
 
@@ -18697,8 +18837,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const abortedRun = this.#preparedRun;
 		// Session switch/compact paths disconnect first; explicit aborts should
 		// leave any queued steer/follow-up visible for the user rather than
-		// auto-starting a fresh turn during cleanup.
-		this.#abortInProgress = true;
+		// auto-starting a fresh turn during cleanup. The entry names the work this stop ends — the
+		// generation and sequence it closes, and the queued input it took out — and is recorded before
+		// the first await, so every gate below can tell this stop's work from anything admitted while
+		// it unwinds. `#promptGeneration` is bumped past `generation` in the same synchronous step.
+		const stop: StopUnwind = {
+			generation: this.#promptGeneration,
+			promptSequence: this.#promptSequence,
+			stranded: strandedMessages.length,
+		};
+		this.#stopUnwinds.add(stop);
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
 		const unwind = Promise.withResolvers<void>();
@@ -18709,7 +18857,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#abortAutolearnCapture();
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#imageDescriptionAbortControllers) controller.abort(options?.reason);
-			this.#recovery.abortRetry({ cutOff });
+			this.#recovery.abortRetry({ cutOff, upToGeneration: stop.generation });
 			this.#promptGeneration++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
@@ -18737,7 +18885,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.abortBash();
 			this.abortEval(turnAbortReason);
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
-			const postPromptDrain = this.#cancelPostPromptTasks(turnAbortReason);
+			const postPromptDrain = this.#cancelPostPromptTasks(turnAbortReason, stop);
 			this.agent.abort(turnAbortReason);
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
@@ -18751,9 +18899,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// anything they scheduled before making the session revivable. Only
 			// agent_end is awaited: a message_end stalled in an extension hook would
 			// otherwise hold /new and every abort for the full handler timeout.
-			await this.#drainAgentEndMaintenance();
-			this.#recovery.abortRetry({ cutOff });
-			await this.#cancelPostPromptTasks(turnAbortReason);
+			await this.#drainAgentEndMaintenance(stop);
+			this.#recovery.abortRetry({ cutOff, upToGeneration: stop.generation });
+			await this.#cancelPostPromptTasks(turnAbortReason, stop);
 			// `/compact` disconnects the agent subscription until its finally block.
 			// Do not let abort-and-replace callers start a new prompt before that cleanup
 			// finishes, or the replacement turn's events are neither forwarded nor persisted.
@@ -18766,7 +18914,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Clear prompt-in-flight state: waitForIdle resolves when the agent loop's finally
 			// block runs, but nested prompt setup/finalizers may still be unwinding. Without this,
 			// a subsequent prompt() can incorrectly observe the session as busy after an abort.
-			this.#resetInFlight();
+			this.#resetInFlight(stop);
 			this.#resetSessionStopContinuationState();
 			this.#clearPendingSessionStopContinuations();
 			// Safety net: if the agent loop aborted without producing an assistant
@@ -18802,9 +18950,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.agent.followUp(message);
 				} else this.#recordWithoutTurn([message]);
 			}
+			// Every message this stop stranded is back where it belongs: the drain is nobody's work now.
+			stop.stranded = 0;
 		} finally {
 			if (this.#prewalkRollbacks.size > 0) await Promise.all(this.#prewalkRollbacks);
-			this.#abortInProgress = false;
+			this.#stopUnwinds.delete(stop);
 			this.#drainStrandedQueuedMessages();
 			if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount--;
 			this.#abortUnwinds.delete(unwind.promise);
@@ -22237,7 +22387,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * guards as every other post-prompt continuation.
 	 */
 	resumeAfterAskReanswer(): void {
-		this.#scheduleAgentContinue({ source: "ask-reanswer" });
+		// The continuation carries the generation of the work `/tree` has just committed, not of
+		// whatever run was live before it: an older stop still unwinding ended that run, and a
+		// continuation that named no generation was read against it and dropped, so a committed
+		// re-answer never reached the provider.
+		this.#scheduleAgentContinue({ source: "ask-reanswer", generation: this.#promptGeneration });
 	}
 
 	/**
