@@ -7132,7 +7132,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * staged byte is still there (a staging set another writer removed is a
 	 * conflict), and swaps the staged parts in for the session's. Staging parts
 	 * have no row, so no listing or index sees them. On failure it removes its
-	 * own. Each of these transactions writes under `path`'s lease, as
+	 * own when a staging INSERT was attempted, even if its commit was not confirmed.
+	 * Each of these transactions writes under `path`'s lease, as
 	 * {@link writeFull}'s one transaction does: behind the claim fence, so the
 	 * swap commits only while this store may write the session.
 	 */
@@ -7153,6 +7154,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#awaitClaims(fences);
 			await this.#fencedTransaction("writeFullStream", fences, work);
 		};
+		let stagingAttempted = false;
 		try {
 			let staged = 0;
 			let batch: Array<{ offset: number; content: string }> = [];
@@ -7165,6 +7167,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				batch = [];
 				await fenced(async transaction => {
 					for (const part of parts) {
+						stagingAttempted = true;
 						await run(transaction, this.#q.insertPart, { path: staging, ...part, now: Date.now() });
 					}
 				});
@@ -7209,6 +7212,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}),
 			);
 		} catch (err) {
+			if (!stagingAttempted) throw err;
 			try {
 				await fenced(transaction => this.#deleteParts(transaction, staging));
 			} catch {

@@ -676,6 +676,160 @@ describe("an entry that missed the journal while full rewrites fail", () => {
 	});
 });
 
+describe("ordinary notification admission during a synchronous persistence failure", () => {
+	for (const selectedBatch of [false, true]) {
+		it(`notifies a parent before the child its failure observer appends ${selectedBatch ? "inside selected batch delivery" : "outside entry delivery"}`, async () => {
+			const { manager, sessionDir, sessionFile } = await fileSession();
+			const refusal = Object.assign(new Error("ENOSPC: append remains refused"), { code: "ENOSPC" });
+			const notices: string[] = [];
+			const errors: Error[] = [];
+			const callbackFailures: unknown[] = [];
+			const writes = spyOn(fs, "writeSync");
+			let nId: string | undefined;
+			let childAdded = false;
+			let insideEntryObserver = false;
+			let reentered = false;
+			const appendParent = () => {
+				writes.mockImplementation(() => {
+					throw refusal;
+				});
+				nId = manager.appendCustomEntry("N", { from: "ordinary parent with refused persistence" });
+			};
+			const unsubscribe = manager.onPersistenceError(error => {
+				errors.push(error);
+				if (childAdded) return;
+				childAdded = true;
+				manager.appendCustomEntry("C", { from: "child appended by the live failure observer" });
+			});
+			manager.onEntryAppended = entry => {
+				if (entry.type !== "custom") return;
+				if (insideEntryObserver) reentered = true;
+				insideEntryObserver = true;
+				try {
+					notices.push(entry.customType);
+					if (selectedBatch && entry.customType === "A") appendParent();
+				} catch (error) {
+					callbackFailures.push(error);
+				} finally {
+					insideEntryObserver = false;
+				}
+			};
+			try {
+				if (selectedBatch) {
+					await manager.appendEntriesAtomically(() => {
+						manager.appendCustomEntry("A", { from: "selected entry A" });
+						manager.appendCustomEntry("B", { from: "selected entry B" });
+					});
+				} else appendParent();
+				const current = manager.getEntries().filter(entry => entry.type === "custom");
+				const storedBeforeRecovery = fs.readFileSync(sessionFile, "utf8");
+				expect({
+					notices,
+					reentered,
+					callbackFailures,
+					errors,
+					failure: manager.getPersistenceFailure(),
+					unsaved: manager.holdsUnsavedChange(),
+					current: current.map(entry => entry.customType),
+					childParent: current.find(entry => entry.customType === "C")?.parentId,
+					stored: ["N", "C"].map(type => storedBeforeRecovery.includes(`"customType":"${type}"`)),
+				}).toEqual({
+					notices: selectedBatch ? ["A", "B", "N", "C"] : ["N", "C"],
+					reentered: false,
+					callbackFailures: [],
+					errors: [refusal],
+					failure: refusal,
+					unsaved: true,
+					current: selectedBatch ? ["A", "B", "N", "C"] : ["N", "C"],
+					childParent: nId,
+					stored: [false, false],
+				});
+				await expect(manager.flush()).rejects.toBe(refusal);
+				writes.mockRestore();
+				await manager.flush();
+				const reopened = await reopen(sessionFile, sessionDir);
+				const persisted = reopened.getEntries().filter(entry => entry.type === "custom");
+				expect({
+					notices,
+					errors,
+					failure: manager.getPersistenceFailure(),
+					unsaved: manager.holdsUnsavedChange(),
+					persisted: persisted.map(entry => entry.customType),
+					childParent: persisted.find(entry => entry.customType === "C")?.parentId,
+				}).toEqual({
+					notices: selectedBatch ? ["A", "B", "N", "C"] : ["N", "C"],
+					errors: [refusal],
+					failure: undefined,
+					unsaved: false,
+					persisted: selectedBatch ? ["A", "B", "N", "C"] : ["N", "C"],
+					childParent: nId,
+				});
+			} finally {
+				writes.mockRestore();
+				unsubscribe();
+			}
+		});
+	}
+	it("preserves a reserved ordinary notification when a failure observer captures and replaces the journal", async () => {
+		const { manager, sessionDir, sessionFile } = await fileSession();
+		const earlier = manager.captureState();
+		const refusal = Object.assign(new Error("ENOSPC: append remains refused"), { code: "ENOSPC" });
+		const notices: string[] = [];
+		const errors: Error[] = [];
+		const writes = spyOn(fs, "writeSync");
+		let captured: typeof earlier | undefined;
+		let replaced = false;
+		const unsubscribe = manager.onPersistenceError(error => {
+			errors.push(error);
+			if (replaced) return;
+			replaced = true;
+			captured = manager.captureState();
+			manager.restoreState(earlier);
+		});
+		manager.onEntryAppended = entry => {
+			if (entry.type === "custom") notices.push(entry.customType);
+		};
+		try {
+			writes.mockImplementation(() => {
+				throw refusal;
+			});
+			const nId = manager.appendCustomEntry("N", { from: "captured during refused persistence" });
+			expect({
+				notices,
+				errors,
+				current: manager
+					.getEntries()
+					.filter(entry => entry.type === "custom")
+					.map(entry => entry.customType),
+			}).toEqual({
+				notices: [],
+				errors: [refusal, refusal],
+				current: [],
+			});
+			if (!captured) throw new Error("The failure observer did not capture the pending journal.");
+			writes.mockRestore();
+			manager.restoreState(captured);
+			expect(notices).toEqual([]);
+			await manager.ensureOnDisk();
+			await manager.flush();
+			expect(notices).toEqual(["N"]);
+			await manager.flush();
+			const reopened = await reopen(sessionFile, sessionDir);
+			const persisted = reopened.getEntries().filter(entry => entry.type === "custom");
+			expect({
+				notices,
+				persisted: persisted.map(entry => ({ id: entry.id, type: entry.customType })),
+			}).toEqual({
+				notices: ["N"],
+				persisted: [{ id: nId, type: "N" }],
+			});
+		} finally {
+			writes.mockRestore();
+			unsubscribe();
+		}
+	});
+});
+
 describe("an entry that missed the journal once storage recovers", () => {
 	it("is appended by flush(), which then resolves", async () => {
 		const { manager, sessionDir, sessionFile } = await fileSession();

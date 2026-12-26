@@ -529,6 +529,10 @@ function answer(
 		server.partBytes.set(first, (server.partBytes.get(first) ?? 0) + Buffer.byteLength(String(bound[2])));
 		return reply([]);
 	}
+	if (DELETE_PARTS.test(sql)) {
+		server.partBytes.delete(first);
+		return reply([]);
+	}
 	if (STAGED_BYTES.test(sql)) {
 		const staged = server.partBytes.get(first);
 		return reply(staged === undefined ? [] : [{ len: staged }]);
@@ -1909,6 +1913,153 @@ describe("the lease", () => {
 		expect(storage.sessionClaimLost?.(LEGACY_ID)).toBe(false);
 		release?.();
 	});
+});
+
+describe("streamed staging cleanup", () => {
+	const otherStaging = `${FILE}#staging-9999999999999-0000000000000000`;
+	const retainedParts = () =>
+		new Map([
+			[FILE, 7],
+			[otherStaging, 11],
+		]);
+	const fencedOpening = [
+		CLAIM_WRITE_OPENING,
+		READ_ONLY_SETTINGS,
+		FENCE_BOUND,
+		expect.stringMatching(HELD),
+		FENCE_RESET,
+	];
+
+	async function openFullWrite() {
+		const { fake, storage } = await openOnFake(
+			{ sessions: new Map([[FILE, 7]]), partBytes: retainedParts() },
+			{ claims: true },
+		);
+		const release = await storage.acquireSessionClaim?.(ID, FILE);
+		expect(release).toBeFunction();
+		return { fake, storage, release, from: fake.connections.length };
+	}
+
+	it("returns the first staging fence lock error without starting cleanup", async () => {
+		const { fake, storage, release, from } = await openFullWrite();
+		fake.script({ statement: { match: HELD, sqlstate: "55P03" } });
+		const error = await rejection(storage.writeLinesAtomic(FILE, [HEADER], { expectedSize: 7 }));
+		const connections = fake.connections.slice(from);
+		const writes = connections.filter(connection => sqls(connection)[0] === CLAIM_WRITE_OPENING);
+		const [refused, ...cleanup] = writes;
+		expect(error).toMatchObject({
+			errno: "55P03",
+			message: serverMessage("55P03", refused?.number ?? 0),
+		});
+		expect(error).not.toBeInstanceOf(SessionLeaseLostError);
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		expect(fake.server.claimed.has(ID)).toBe(true);
+		expect(cleanup).toEqual([]);
+		expect(sqls(refused)).toEqual([
+			CLAIM_WRITE_OPENING,
+			READ_ONLY_SETTINGS,
+			FENCE_BOUND,
+			expect.stringMatching(HELD),
+			"ROLLBACK",
+		]);
+		expect(connections.flatMap(connection => connection.messages).filter(({ sql }) => HELD.test(sql))).toHaveLength(
+			1,
+		);
+		expect(
+			connections
+				.flatMap(connection => connection.messages)
+				.filter(({ sql }) => INSERT_PART.test(sql) || DELETE_PARTS.test(sql) || DELETE_STAGING.test(sql)),
+		).toEqual([]);
+		expect(fake.server.sessions.get(FILE)).toBe(7);
+		expect(fake.server.partBytes).toEqual(retainedParts());
+		release?.();
+	});
+
+	it("cleans up after a refused first staging INSERT and keeps its error when cleanup fails", async () => {
+		const { fake, storage, release, from } = await openFullWrite();
+		fake.script(
+			{ statement: { match: INSERT_PART, sqlstate: "23514" } },
+			{ statement: { match: DELETE_PARTS, sqlstate: "XX000" } },
+		);
+		const error = await rejection(storage.writeLinesAtomic(FILE, [HEADER], { expectedSize: 7 }));
+		const [insert, cleanup, ...more] = fake.connections
+			.slice(from)
+			.filter(connection => sqls(connection)[0] === CLAIM_WRITE_OPENING);
+		expect(error).toMatchObject({
+			errno: "23514",
+			message: serverMessage("23514", insert?.number ?? 0),
+		});
+		expect(more).toEqual([]);
+		expect(sqls(insert)).toEqual([...fencedOpening, expect.stringMatching(INSERT_PART), "ROLLBACK"]);
+		expect(sqls(cleanup)).toEqual([...fencedOpening, expect.stringMatching(DELETE_PARTS), "ROLLBACK"]);
+		const staging = String(insert?.messages.find(({ sql }) => INSERT_PART.test(sql))?.values?.[0]);
+		expect(staging).toContain(`${FILE}#staging-`);
+		expect(cleanup?.messages.find(({ sql }) => DELETE_PARTS.test(sql))?.values).toEqual([staging]);
+		expect(fake.server.sessions.get(FILE)).toBe(7);
+		expect(fake.server.partBytes).toEqual(retainedParts());
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		release?.();
+	});
+
+	it("removes possible staging bytes after the first staging COMMIT loses its answer", async () => {
+		const { fake, storage, release, from } = await openFullWrite();
+		fake.script({ commit: "ends" });
+		const error = await rejection(storage.writeLinesAtomic(FILE, [HEADER], { expectedSize: 7 }));
+		const [insert, cleanup, ...more] = fake.connections
+			.slice(from)
+			.filter(connection => sqls(connection)[0] === CLAIM_WRITE_OPENING);
+		expect(error).toMatchObject({ code: CONNECTION_CLOSED });
+		expect(more).toEqual([]);
+		expect(sqls(insert)).toEqual([...fencedOpening, expect.stringMatching(INSERT_PART), "COMMIT"]);
+		expect(ends(insert)).toEqual({ releases: 0, closes: 1 });
+		expect(sqls(cleanup)).toEqual([...fencedOpening, expect.stringMatching(DELETE_PARTS), "COMMIT"]);
+		expect(ends(cleanup)).toEqual({ releases: 1, closes: 0 });
+		const staging = String(insert?.messages.find(({ sql }) => INSERT_PART.test(sql))?.values?.[0]);
+		expect(staging).toContain(`${FILE}#staging-`);
+		expect(cleanup?.messages.find(({ sql }) => DELETE_PARTS.test(sql))?.values).toEqual([staging]);
+		expect(fake.server.partBytes.has(staging)).toBe(false);
+		expect(fake.server.partBytes).toEqual(retainedParts());
+		expect(fake.server.sessions.get(FILE)).toBe(7);
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		release?.();
+	});
+
+	for (const stage of ["a later staging batch", "the final swap"] as const) {
+		it(`cleans only its own staging after ${stage} fails`, async () => {
+			const { fake, storage, release, from } = await openFullWrite();
+			const laterBatch = stage === "a later staging batch";
+			const failure = laterBatch ? INSERT_PART : LOCK_SIZE;
+			fake.script({}, { statement: { match: failure, sqlstate: "23514" } });
+			const lines = laterBatch ? Array<string>(17).fill(`${"x".repeat(1024 * 1024 - 1)}\n`) : [HEADER];
+			const error = await rejection(storage.writeLinesAtomic(FILE, lines, { expectedSize: 7 }));
+			const [staged, failed, cleanup, ...more] = fake.connections
+				.slice(from)
+				.filter(connection => sqls(connection)[0] === CLAIM_WRITE_OPENING);
+			expect(error).toMatchObject({
+				errno: "23514",
+				message: serverMessage("23514", failed?.number ?? 0),
+			});
+			expect(more).toEqual([]);
+			expect(sqls(staged)).toEqual([
+				...fencedOpening,
+				...Array.from({ length: laterBatch ? 16 : 1 }, () => expect.stringMatching(INSERT_PART)),
+				"COMMIT",
+			]);
+			expect(sqls(failed)).toEqual([...fencedOpening, expect.stringMatching(failure), "ROLLBACK"]);
+			expect(sqls(cleanup)).toEqual([...fencedOpening, expect.stringMatching(DELETE_PARTS), "COMMIT"]);
+			const staging = String(staged?.messages.find(({ sql }) => INSERT_PART.test(sql))?.values?.[0]);
+			expect(staging).toContain(`${FILE}#staging-`);
+			if (laterBatch) {
+				expect(failed?.messages.find(({ sql }) => INSERT_PART.test(sql))?.values?.[0]).toBe(staging);
+			}
+			expect(cleanup?.messages.find(({ sql }) => DELETE_PARTS.test(sql))?.values).toEqual([staging]);
+			expect(fake.server.partBytes.has(staging)).toBe(false);
+			expect(fake.server.partBytes).toEqual(retainedParts());
+			expect(fake.server.sessions.get(FILE)).toBe(7);
+			expect(storage.sessionClaimLost?.(ID)).toBe(false);
+			release?.();
+		});
+	}
 });
 
 describe("a read-only default the session keeps", () => {
