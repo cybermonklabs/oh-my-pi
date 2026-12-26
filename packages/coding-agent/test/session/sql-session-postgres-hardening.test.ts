@@ -192,6 +192,8 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.startsWith("SELECT holder FROM") && sql.includes(" AND NOT substr(holder, 1, 16) = ")) return [];
 		if (sql.startsWith("SELECT holder FROM")) return [{ holder: "fake" }];
 		if (sql.includes("SET heartbeat_at = ")) return [{ session_id: ID }];
+		// The heartbeat's read beside its update, in the same one query: the rows its claims still hold.
+		if (sql.startsWith(`SELECT session_id FROM "public".${LEASE_TABLE} `)) return [{ session_id: ID }];
 		if (sql.endsWith("RETURNING path")) return [{ path: "renamed" }];
 		// The index load: each session's path, time and size.
 		if (sql.startsWith("SELECT path, mtime_ms, byte_len")) {
@@ -655,8 +657,9 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
  * `COMMIT` or `ROLLBACK` that ended one and before the next; and an opening
  * sent inside a transaction. Each opening locks `search_path` to
  * `pg_catalog, pg_temp`; an append's first round trip begins with one, then
- * the read-only read, in the same simple query. Tracked per connection, in
- * the order sent.
+ * the read-only read, in the same simple query, and a one-shot (the lease
+ * heartbeat) also ends there, with its own `COMMIT` as that query's last
+ * statement. Tracked per connection, in the order sent.
  */
 function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): string[] {
 	const problems: string[] = [];
@@ -671,7 +674,7 @@ function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): s
 		const text = sql.trim();
 		if (begins(text)) {
 			if (open.get(connection)) problems.push(`connection ${connection} (${protocol}), an opening in a transaction`);
-			open.set(connection, true);
+			open.set(connection, !/; COMMIT$/i.test(text));
 		} else if (!open.get(connection)) {
 			problems.push(`connection ${connection} (${protocol}), outside a transaction: ${text}`);
 		} else if (/^(COMMIT|ROLLBACK)$/i.test(text)) {

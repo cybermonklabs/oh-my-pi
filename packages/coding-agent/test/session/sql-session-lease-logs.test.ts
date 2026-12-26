@@ -106,6 +106,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 const BACKEND_PID = "SELECT pg_catalog.pg_backend_pid() AS pid";
 /** The store's read of the session's read-only default, which it refuses on (`setting` and `reset_val` both on). */
 const READ_ONLY_SETTINGS = "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'";
+/**
+ * The lock bound inside the heartbeat's one query, which carries its whole transaction, `COMMIT` included: a
+ * statement put right after it runs in the store's own open transaction, before the lease statements.
+ */
+const HEARTBEAT_BOUND = /; SET LOCAL lock_timeout = \d+; /;
+/** The condition of the read-only check the store runs inside such a query, on the session's own settings. */
+const READ_ONLY_CHECK_CONDITION = "WHEN setting = 'on' AND reset_val = 'on'";
 /** PostgreSQL's own word for a cancelled statement, in every 57014 message: no log may hold it. */
 const CANCEL_TEXT = "canceling statement";
 const POSTGRES = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -122,17 +129,28 @@ postgresTest(
 		const failingLeases = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			async unsafe(query, values) {
 				if (fail === "none" || !query.includes(db.leaseTable)) return executor.unsafe(query, values);
+				// The heartbeat's one query gets the failing statements inside it, after its lock bound; a lease
+				// statement sent on its own runs in a transaction already open, so they go just before it there.
+				const oneShot = values === undefined && HEARTBEAT_BOUND.test(query);
+				const sleep = "SELECT pg_catalog.pg_sleep(5)";
 				if (fail === "timeout") {
-					await executor.unsafe("SET LOCAL statement_timeout = '60ms'");
-					return executor.unsafe("SELECT pg_catalog.pg_sleep(5)");
+					const timeout = "SET LOCAL statement_timeout = '60ms'";
+					if (oneShot) {
+						return executor.unsafe(query.replace(HEARTBEAT_BOUND, bound => `${bound}${timeout}; ${sleep}; `));
+					}
+					await executor.unsafe(timeout);
+					return executor.unsafe(sleep);
 				}
 				const [{ pid }] = (await executor.unsafe(BACKEND_PID)) as Array<{ pid: number }>;
 				const cancelling = (async () => {
+					// By its wait event, not its text: pg_stat_activity keeps only the first
+					// track_activity_query_size bytes of a query, and in the heartbeat's one query the sleep comes
+					// after the whole opening.
 					await until(
 						async () =>
 							(
 								await db.sql(
-									"SELECT 1 FROM pg_stat_activity WHERE pid = @1 AND state = 'active' AND query LIKE '%pg_sleep%'",
+									"SELECT 1 FROM pg_stat_activity WHERE pid = @1 AND state = 'active' AND wait_event = 'PgSleep'",
 									[pid],
 								)
 							).length > 0,
@@ -142,7 +160,9 @@ postgresTest(
 					await db.sql("SELECT pg_catalog.pg_cancel_backend(@1)", [pid]);
 				})();
 				try {
-					return await executor.unsafe("SELECT pg_catalog.pg_sleep(5)");
+					return await executor.unsafe(
+						oneShot ? query.replace(HEARTBEAT_BOUND, bound => `${bound}${sleep}; `) : sleep,
+					);
 				} finally {
 					await cancelling.catch(() => undefined);
 				}
@@ -205,11 +225,15 @@ postgresTest(
 	async () => {
 		await using db = await openLeaseDb("postgres", POSTGRES!);
 		const id = "01a1f000-0000-7000-8000-00000000c1a3";
-		// The answer a session that keeps a read-only default gives the store's check, from the store's own read.
+		// The answer a session that keeps a read-only default gives the store's check: to the store's own read, and
+		// to the check the heartbeat's one query runs inside itself, which then raises the server's refusal.
 		let readOnly = false;
 		const refusing = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			unsafe(query, values) {
 				if (readOnly && query === READ_ONLY_SETTINGS) return Promise.resolve([{ setting: "on", reset_val: "on" }]);
+				if (readOnly && values === undefined && query.includes(READ_ONLY_CHECK_CONDITION)) {
+					return executor.unsafe(query.replace(READ_ONLY_CHECK_CONDITION, "WHEN true"));
+				}
 				return executor.unsafe(query, values);
 			},
 		});
