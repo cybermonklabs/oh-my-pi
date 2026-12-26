@@ -119,6 +119,7 @@ import { createSdkStreamRequestOptions } from "../utils/sdk-stream-timeout";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import { isForcedToolChoice } from "../utils/tool-choice";
 import {
+	AnthropicApiRequest,
 	AnthropicConnectionTimeoutError,
 	type AnthropicFetchOptions,
 	AnthropicMessagesClient,
@@ -159,6 +160,13 @@ import {
 	resolveCopilotRequestIdentity,
 	wrapFetchForCopilotFallback,
 } from "./github-copilot-headers";
+import {
+	type CacheAdmissionOutcome,
+	type CacheAdmissionSkip,
+	type CacheRestoreDecision,
+	type CacheRestoreObservation,
+	getAnthropicCacheTrace,
+} from "./anthropic-cache-trace";
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
@@ -2438,6 +2446,8 @@ const streamAnthropicOnce = (
 					]),
 					"hex",
 				);
+			const cacheTrace = getAnthropicCacheTrace(sourceModel.id);
+			let cacheTraceRestore: CacheRestoreObservation | undefined;
 			let rememberCachePrefix = false;
 			const prepareParams = async (): Promise<MessageCreateParamsStreaming> => {
 				if (transport) rawRequestDump = undefined;
@@ -2533,14 +2543,28 @@ const streamAnthropicOnce = (
 						? retainedAnthropicCacheMarkers(nextParams, built.cacheMarkers)
 						: undefined;
 				rememberCachePrefix = !!cacheMarkers?.length;
+				const checkpoint =
+					cachePrefixes && cacheSessionId && (cacheTrace || cacheMarkers?.length)
+						? cachePrefixes.get(cacheSessionId)
+						: undefined;
+				const beforeRestore = nextParams;
+				const observation: { restore: CacheRestoreDecision } | undefined = cacheTrace
+					? { restore: cacheSessionId ? "no_owned_marker" : "disabled" }
+					: undefined;
 				if (cachePrefixes && cacheSessionId && cacheMarkers?.length) {
 					nextParams =
-						restoreAnthropicCachePrefix(
-							nextParams,
-							cacheMarkers,
-							cachePrefixes.get(cacheSessionId),
-							cacheRoute(),
-						) ?? nextParams;
+						restoreAnthropicCachePrefix(nextParams, cacheMarkers, checkpoint, cacheRoute(), observation) ??
+						nextParams;
+				}
+				if (cacheTrace && observation) {
+					// The diagnostic walk must follow the restore decision and its expiry check.
+					cacheTraceRestore = observeCacheRestore(
+						beforeRestore,
+						checkpoint,
+						cacheTrace.identity(providerSessionState?.cachePrefixes),
+						cacheTrace.identity(checkpoint),
+						observation.restore,
+					);
 				}
 				if (transport) {
 					const preparedRequest = await transport.prepareRequest(nextParams, requestExtraBetas);
@@ -2901,6 +2925,44 @@ const streamAnthropicOnce = (
 				let anthropicRequest: unknown;
 				const cacheRequestStartedAt = cacheSessionId && rememberCachePrefix ? Date.now() : undefined;
 				const sentCacheRoute = cacheRequestStartedAt === undefined ? undefined : cacheRoute();
+				const traceAttempt = cacheTrace?.nextAttempt();
+				const traceRestore = usingFallbackCredit || threadRequest ? undefined : cacheTraceRestore;
+				let traceAdmissionPending = false;
+				const recordTraceAttempt =
+					cacheTrace && traceAttempt !== undefined
+						? (status: number | undefined) => {
+								try {
+									const { markers, boundaryPosition } = anthropicCachePositions(
+										wireParams,
+										traceRestore?.boundary
+											? { messageIndex: traceRestore.boundary[0], blockIndex: traceRestore.boundary[1] }
+											: undefined,
+									);
+									cacheTrace.write({
+										...traceRestore,
+										phase: "attempt",
+										attempt: traceAttempt,
+										status:
+											status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599
+												? status
+												: null,
+										state: traceRestore?.state ?? cacheTrace.identity(providerSessionState?.cachePrefixes),
+										checkpoint: traceRestore?.checkpoint ?? null,
+										restore: traceRestore?.restore ?? "bypassed",
+										boundary: traceRestore?.boundary ?? null,
+										distanceBefore: traceRestore?.distanceBefore ?? null,
+										distanceSent: cacheMarkerDistance(markers, boundaryPosition),
+										positions: markers.slice(0, ANTHROPIC_MAX_BREAKPOINTS).map(marker => marker.position),
+										markerCount:
+											countHeadBreakpoints(wireParams) +
+											markers.length +
+											Number("cache_control" in wireParams && !!wireParams.cache_control),
+									});
+								} catch {
+									// Extension-owned wire objects may be unreadable to a diagnostic observer.
+								}
+							}
+						: undefined;
 				try {
 					// Each pass of this loop sends again (after a provider retry's backoff, a slow-mode or
 					// fallback-credit wait, a cache-control or thread recovery): each send reads the model-call
@@ -2931,6 +2993,11 @@ const streamAnthropicOnce = (
 							recordsRawSseEvents,
 						} = await getAnthropicStreamResponse(anthropicRequest, requestSignal, rawSseObserver));
 					} catch (error) {
+						recordTraceAttempt?.(
+							anthropicRequest instanceof AnthropicApiRequest && error instanceof AIError.AnthropicApiError
+								? error.status
+								: undefined,
+						);
 						if (error instanceof AnthropicConnectionTimeoutError && !activeAbortTracker.wasCallerAbort()) {
 							throw firstEventTimeoutAbortError;
 						}
@@ -2942,6 +3009,8 @@ const streamAnthropicOnce = (
 					// guard spent the part before headers, and the event iterator below
 					// waits on what it left, not on a fresh budget.
 					const firstEventBudgetLeftMs = requestGuard.remaining() ?? firstEventTimeoutMs;
+					recordTraceAttempt?.(response.status);
+					traceAdmissionPending = traceAttempt !== undefined;
 					await notifyProviderResponse(options, response, sourceModel, requestId);
 					if (slowMode) {
 						const slowSignal = parseAnthropicSlowModeHeaders(response.headers);
@@ -2951,6 +3020,7 @@ const streamAnthropicOnce = (
 					let sawMessageStart = false;
 					let sawTerminalEnvelope = false;
 					let sawCompletedStopReason = false;
+					let traceRawStop: "absent" | "recognized" | "other" = "absent";
 					let sawMessageStop = false;
 					let messageStopAtMs: number | undefined;
 					let cacheExtentIsAmbiguous = false;
@@ -3391,6 +3461,7 @@ const streamAnthropicOnce = (
 									rawStopReason === "tool_use" ||
 									rawStopReason === "stop_sequence" ||
 									rawStopReason === "max_tokens";
+								if (cacheTrace) traceRawStop = sawCompletedStopReason ? "recognized" : "other";
 								// On-demand compaction ends with no ordinary assistant content.
 								// A non-compaction stop (e.g. max_tokens) is not a usable summary.
 								if (rawStopReason === "compaction") {
@@ -3500,6 +3571,7 @@ const streamAnthropicOnce = (
 						// gateway). Degrade to best-effort instead of discarding the turn.
 						reportAnthropicEnvelopeAnomaly("stream ended before message_stop");
 					}
+					const traceOpenBlocks = openBlocks.size;
 					const completeCacheResponse =
 						sawCompletedStopReason && sawMessageStop && !sawSplicedEnvelope && openBlocks.size === 0;
 					if (openBlocks.size > 0) {
@@ -3520,6 +3592,7 @@ const streamAnthropicOnce = (
 							kind: "output",
 						});
 					}
+					let cacheAdmissionOutcome: CacheAdmissionOutcome | "skipped" = "skipped";
 					if (
 						cachePrefixes &&
 						cacheSessionId &&
@@ -3532,7 +3605,7 @@ const streamAnthropicOnce = (
 						!output.inputTransformations?.length &&
 						!output.content.some(block => block.type === "fallback")
 					) {
-						rememberAnthropicCachePrefix(
+						cacheAdmissionOutcome = rememberAnthropicCachePrefix(
 							cachePrefixes,
 							cacheSessionId,
 							sentCacheRoute,
@@ -3542,8 +3615,56 @@ const streamAnthropicOnce = (
 							cacheExtentIsAmbiguous,
 						);
 					}
+					if (cacheTrace && traceAttempt !== undefined) {
+						traceAdmissionPending = false;
+						const candidate = cacheTraceCandidate(wireParams);
+						let reason: CacheAdmissionSkip | null = null;
+						if (cacheAdmissionOutcome === "skipped") {
+							if (!cachePrefixes || !cacheSessionId || !sentCacheRoute || cacheRequestStartedAt === undefined)
+								reason = "disabled";
+							else if (!completeCacheResponse) reason = "framing";
+							else if (!(output.usage.cacheWrite > 0 || output.usage.cacheRead > 0)) reason = "no_usage";
+							else if (output.model !== sourceModel.id) reason = "model_changed";
+							else if (output.inputTransformations?.length) reason = "transformed";
+							else reason = "fallback";
+						}
+						cacheTrace.write({
+							phase: "admission",
+							attempt: traceAttempt,
+							state: cacheTrace.identity(providerSessionState?.cachePrefixes),
+							checkpoint: cacheTrace.identity(
+								cachePrefixes && cacheSessionId ? cachePrefixes.get(cacheSessionId) : undefined,
+							),
+							outcome: cacheAdmissionOutcome,
+							reason,
+							candidate,
+							rawStop: traceRawStop,
+							messageStop: sawMessageStop,
+							spliced: sawSplicedEnvelope,
+							openBlocks: traceOpenBlocks,
+							transformations: !!output.inputTransformations?.length,
+						});
+					}
 					break;
 				} catch (streamError) {
+					if (cacheTrace && traceAttempt !== undefined && traceAdmissionPending) {
+						cacheTrace.write({
+							phase: "admission",
+							attempt: traceAttempt,
+							state: cacheTrace.identity(providerSessionState?.cachePrefixes),
+							checkpoint: cacheTrace.identity(
+								cachePrefixes && cacheSessionId ? cachePrefixes.get(cacheSessionId) : undefined,
+							),
+							outcome: "skipped",
+							reason: "stream_error",
+							candidate: null,
+							rawStop: null,
+							messageStop: null,
+							spliced: null,
+							openBlocks: null,
+							transformations: null,
+						});
+					}
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
 					const preserveTransportStatus = transport && AIError.status(streamError) !== undefined;
 					const caughtFailure = preserveTransportStatus ? streamError : (localAbortReason ?? streamError);
@@ -4691,6 +4812,54 @@ function anthropicCachePositions(params: MessageCreateParamsStreaming, boundary?
 	return { markers, boundaryPosition };
 }
 
+function cacheMarkerDistance(
+	markers: ReturnType<typeof anthropicCachePositions>["markers"],
+	boundary: number | undefined,
+): number | null {
+	if (boundary === undefined) return null;
+	const nearest = markers.find(marker => marker.position >= boundary);
+	return nearest ? nearest.position - boundary : null;
+}
+
+function observeCacheRestore(
+	params: MessageCreateParamsStreaming,
+	checkpoint: AnthropicCachePrefix | undefined,
+	state: number | null,
+	id: number | null,
+	restore: CacheRestoreDecision,
+): CacheRestoreObservation {
+	let boundary: CacheRestoreObservation["boundary"] = null;
+	let distanceBefore: number | null = null;
+	if (checkpoint) {
+		try {
+			const { markers, boundaryPosition } = anthropicCachePositions(params, checkpoint);
+			if (boundaryPosition !== undefined)
+				boundary = [checkpoint.messageIndex, checkpoint.blockIndex, boundaryPosition];
+			distanceBefore = cacheMarkerDistance(markers, boundaryPosition);
+		} catch {
+			// A diagnostic scan does not reject an extension-owned payload.
+		}
+	}
+	return { state, checkpoint: id, restore, boundary, distanceBefore };
+}
+
+function cacheTraceCandidate(params: MessageCreateParamsStreaming): [number, number, number] | null {
+	try {
+		const candidate = anthropicCachePositions(params).markers.at(-1);
+		return candidate ? [candidate.messageIndex, candidate.blockIndex, candidate.position] : null;
+	} catch {
+		return null;
+	}
+}
+
+function observeRestoreDecision(
+	observation: { restore: CacheRestoreDecision } | undefined,
+	restore: CacheRestoreDecision,
+): undefined {
+	if (observation) observation.restore = restore;
+	return undefined;
+}
+
 function withoutAnthropicCacheControl(block: unknown): unknown {
 	if (!isRecord(block) || !("cache_control" in block)) return block;
 	const { cache_control: _control, ...content } = block;
@@ -4730,11 +4899,11 @@ function rememberAnthropicCachePrefix(
 	usage: Pick<Usage, "cacheRead" | "cacheWrite">,
 	startedAt: number,
 	cacheExtentIsAmbiguous: boolean,
-): void {
+): CacheAdmissionOutcome {
 	const prior = prefixes.get(sessionId);
-	if (prior && prior.startedAt > startedAt) return;
+	if (prior && prior.startedAt > startedAt) return "superseded";
 	const tail = anthropicCachePositions(params).markers.at(-1);
-	if (!tail) return;
+	if (!tail) return "no_boundary";
 	const { messageIndex, blockIndex, control } = tail;
 	// Automatic markers and multi-iteration usage can include cache activity outside the explicit prefix.
 	const tokenExtent = usage.cacheRead + usage.cacheWrite;
@@ -4760,13 +4929,13 @@ function rememberAnthropicCachePrefix(
 			cachedTokens === undefined ||
 			prior.cachedTokens !== cachedTokens)
 	) {
-		return;
+		return "read_unverified";
 	}
 	// The provider measures TTL from the beginning of the request, including streaming time.
 	const expiresAt = startedAt + (control.ttl === "1h" ? 3_600_000 : 300_000);
-	if (expiresAt <= Date.now()) return;
+	if (expiresAt <= Date.now()) return "expired";
 	const digest = anthropicCachePrefixDigest(params, messageIndex);
-	if (!digest || (!wroteCache && digest !== prior?.digest)) return;
+	if (!digest || (!wroteCache && digest !== prior?.digest)) return "prefix_unavailable";
 	prefixes.set(sessionId, {
 		messageIndex,
 		blockIndex,
@@ -4777,6 +4946,7 @@ function rememberAnthropicCachePrefix(
 		startedAt,
 		expiresAt,
 	});
+	return wroteCache ? "stored" : "renewed";
 }
 
 function restoreAnthropicCachePrefix(
@@ -4784,25 +4954,35 @@ function restoreAnthropicCachePrefix(
 	selected: AnthropicCacheMarker[],
 	prefix: AnthropicCachePrefix | undefined,
 	route: string,
+	observation?: { restore: CacheRestoreDecision },
 ): MessageCreateParamsStreaming | undefined {
-	if (!prefix || prefix.route !== route || prefix.expiresAt <= Date.now()) return;
+	if (!prefix) return observeRestoreDecision(observation, "no_checkpoint");
+	if (prefix.route !== route) return observeRestoreDecision(observation, "route_mismatch");
+	if (prefix.expiresAt <= Date.now()) return observeRestoreDecision(observation, "expired");
 	const { markers, boundaryPosition } = anthropicCachePositions(params, prefix);
 	const tail = markers.at(-1);
-	if (!tail || boundaryPosition === undefined || boundaryPosition >= tail.position) return;
+	if (!tail || boundaryPosition === undefined) return observeRestoreDecision(observation, "boundary_missing");
+	if (boundaryPosition >= tail.position)
+		return observeRestoreDecision(
+			observation,
+			boundaryPosition === tail.position ? "already_reachable" : "boundary_after_tail",
+		);
 	if (
 		markers.some(
 			marker => marker.position >= boundaryPosition && marker.position - boundaryPosition < ANTHROPIC_CACHE_LOOKBACK,
 		)
 	) {
-		return;
+		return observeRestoreDecision(observation, "already_reachable");
 	}
 	const { control } = tail;
-	if (prefix.control.ttl !== control.ttl || prefix.control.scope !== control.scope) return;
-	if (anthropicCachePrefixDigest(params, prefix.messageIndex) !== prefix.digest) return;
+	if (prefix.control.ttl !== control.ttl || prefix.control.scope !== control.scope)
+		return observeRestoreDecision(observation, "control_mismatch");
+	if (anthropicCachePrefixDigest(params, prefix.messageIndex) !== prefix.digest)
+		return observeRestoreDecision(observation, "prefix_mismatch");
 
 	const count =
 		countHeadBreakpoints(params) + markers.length + ("cache_control" in params && params.cache_control ? 1 : 0);
-	if (count > ANTHROPIC_MAX_BREAKPOINTS) return;
+	if (count > ANTHROPIC_MAX_BREAKPOINTS) return observeRestoreDecision(observation, "no_slot");
 	const spare =
 		count === ANTHROPIC_MAX_BREAKPOINTS
 			? selected.findLast(marker => {
@@ -4816,7 +4996,7 @@ function restoreAnthropicCachePrefix(
 					);
 				})
 			: undefined;
-	if (count === ANTHROPIC_MAX_BREAKPOINTS && !spare) return;
+	if (count === ANTHROPIC_MAX_BREAKPOINTS && !spare) return observeRestoreDecision(observation, "no_slot");
 	// A short breakpoint cannot precede a retained one-hour breakpoint.
 	if (
 		control.ttl !== "1h" &&
@@ -4828,11 +5008,11 @@ function restoreAnthropicCachePrefix(
 				(marker.messageIndex !== spare?.messageIndex || marker.blockIndex !== spare.blockIndex),
 		)
 	) {
-		return;
+		return observeRestoreDecision(observation, "lifetime_order");
 	}
 	const target = params.messages[prefix.messageIndex];
 	if (!target || lastAnthropicCacheableBlockIndex(anthropicMessageBlocks(target.content)) !== prefix.blockIndex)
-		return;
+		return observeRestoreDecision(observation, "boundary_changed");
 
 	// Extension hooks can return shared or frozen wire objects.
 	const messages = params.messages.slice();
@@ -4841,12 +5021,17 @@ function restoreAnthropicCachePrefix(
 		content: typeof target.content === "string" ? target.content : target.content.slice(),
 	};
 	const restored = { ...params, messages };
-	if (!applyCacheControlToMessage(restored, prefix.messageIndex, control)) return;
-	if (!spare) return restored;
+	if (!applyCacheControlToMessage(restored, prefix.messageIndex, control))
+		return observeRestoreDecision(observation, "boundary_changed");
+	if (!spare) {
+		observeRestoreDecision(observation, "used");
+		return restored;
+	}
 
 	const message = messages[spare.messageIndex]!;
 	const content = message.content;
-	if (!Array.isArray(content) || !("cache_control" in spare.block)) return;
+	if (!Array.isArray(content) || !("cache_control" in spare.block))
+		return observeRestoreDecision(observation, "no_slot");
 	const { cache_control: _control, ...block } = spare.block;
 	messages[spare.messageIndex] = {
 		...message,
@@ -4855,6 +5040,7 @@ function restoreAnthropicCachePrefix(
 				? spare.block.text
 				: content.with(spare.blockIndex, block),
 	};
+	observeRestoreDecision(observation, "used");
 	return restored;
 }
 
