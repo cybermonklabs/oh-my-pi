@@ -595,8 +595,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	},
 	/** KR9: an element of a snapcompact archive's `frames[]`. */
 	snapcompactFrame: { strings: ["data", "mimeType", "detail", "font", "variant"] },
-	/** KR9. */
-	snapcompactView: { objects: { archive: "snapcompact" } },
+	/** KR9: `forEntry`, the id of the compaction entry a stored no-reasoning variant was made for, is kept. */
+	snapcompactView: { strings: ["forEntry"], objects: { archive: "snapcompact" } },
 	/** KR11: a `/btw` record. `question`, `answer` and `error` are masked. */
 	btwRecord: { strings: ["id", "leafId", "status"], elements: { images: "btwImage", followUps: "btwTurn" } },
 	/** KR11: an element of a `/btw` record's `followUps[]`. `question`, `answer` and `error` are masked. */
