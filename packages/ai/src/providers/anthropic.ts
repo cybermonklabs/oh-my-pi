@@ -1174,6 +1174,7 @@ async function* iterateAnthropicEvents(
 	response: Response,
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
+	onUnusableEnvelope?: () => void,
 ): AsyncGenerator<AnthropicStreamEvent> {
 	if (!response.body) {
 		throw new AIError.AnthropicStreamEnvelopeError("Attempted to iterate over an Anthropic response with no body");
@@ -1209,12 +1210,14 @@ async function* iterateAnthropicEvents(
 		}
 
 		if (!ANTHROPIC_MESSAGE_EVENTS.has(sse.event ?? "")) {
+			if (sawMessageStart && sse.data.length > 0) onUnusableEnvelope?.();
 			continue;
 		}
 
 		try {
 			const event = JSON.parse(sse.data) as RawMessageStreamEvent;
 			if (event.type !== sse.event) {
+				onUnusableEnvelope?.();
 				reportAnthropicEnvelopeAnomaly(`event type ${event.type} does not match SSE event ${sse.event}`);
 			}
 			if (event.type === "message_start") {
@@ -1226,6 +1229,7 @@ async function* iterateAnthropicEvents(
 			}
 			yield event;
 		} catch (error) {
+			onUnusableEnvelope?.();
 			const message = error instanceof Error ? error.message : String(error);
 			reportAnthropicEnvelopeAnomaly(
 				`could not parse SSE event ${sse.event}: ${message}; skipping frame; data=${sse.data}`,
@@ -1262,6 +1266,7 @@ async function getAnthropicStreamResponse(
 	request: unknown,
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
+	onUnusableEnvelope?: () => void,
 ): Promise<{
 	events: AsyncIterable<AnthropicStreamEvent>;
 	response: Response;
@@ -1271,7 +1276,7 @@ async function getAnthropicStreamResponse(
 	if (hasAnthropicRawResponseRequest(request)) {
 		const response = await request.asResponse();
 		return {
-			events: iterateAnthropicEvents(response, signal, onSseEvent),
+			events: iterateAnthropicEvents(response, signal, onSseEvent, onUnusableEnvelope),
 			response,
 			requestId: response.headers.get("request-id"),
 			recordsRawSseEvents: true,
@@ -1896,6 +1901,42 @@ function reportedDropKey(params: MessageCreateParamsStreaming, path: string | un
 	return `path:${path}`;
 }
 
+function replayableCacheThinkingDropPath(
+	params: MessageCreateParamsStreaming,
+	report: ProviderInputTransformation,
+): string | undefined {
+	const thinking = params.thinking;
+	if (
+		!thinking ||
+		!("block_binding" in thinking) ||
+		thinking.block_binding?.prefix_mismatch_behavior !== "drop_block"
+	) {
+		return;
+	}
+	if (
+		report.type !== "thinking_dropped" ||
+		report.reason !== "prefix_binding_mismatch" ||
+		typeof report.path !== "string" ||
+		Object.keys(report).length !== 3
+	) {
+		return;
+	}
+	const path = INPUT_TRANSFORMATION_PATH_PATTERN.exec(report.path);
+	if (!path) return;
+	const messageIndex = Number(path[1]);
+	const blockIndex = Number(path[2]);
+	const message = params.messages[messageIndex];
+	if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
+	const block = message.content[blockIndex];
+	if (!block || !thinkingReplayKey(block)) return;
+
+	// Only admit drops strictly before the earliest cached message boundary.
+	const first = anthropicCachePositions(params).markers[0];
+	if (!first || messageIndex > first.messageIndex) return;
+	if (messageIndex === first.messageIndex && blockIndex >= first.blockIndex) return;
+	return report.path;
+}
+
 /**
  * Warn once for the signed thinking blocks the API dropped from one request
  * after the conversation prefix changed: the count and first path at warn,
@@ -1928,20 +1969,22 @@ function applyReportedInputTransformations(
 	params: MessageCreateParamsStreaming,
 	state: AnthropicProviderSessionState | undefined,
 	replace = false,
-): void {
+): ProviderInputTransformation[] | null | undefined {
 	if (value === undefined || value === null) return;
 	if (replace) {
 		seen.clear();
 		output.inputTransformations = [];
 	}
+	const reports = parseAnthropicInputTransformations(value);
+	const completeReports = Array.isArray(value) && reports.length === value.length ? reports : null;
 	const fresh: ProviderInputTransformation[] = [];
-	for (const transformation of parseAnthropicInputTransformations(value)) {
+	for (const transformation of reports) {
 		const key = JSON.stringify(transformation);
 		if (seen.has(key)) continue;
 		seen.add(key);
 		fresh.push(transformation);
 	}
-	if (fresh.length === 0) return;
+	if (fresh.length === 0) return completeReports;
 	output.inputTransformations = [...(output.inputTransformations ?? []), ...fresh];
 	const dropped: Array<string | undefined> = [];
 	let repeated = 0;
@@ -1964,6 +2007,7 @@ function applyReportedInputTransformations(
 			count: repeated,
 		});
 	}
+	return completeReports;
 }
 
 /**
@@ -2919,6 +2963,15 @@ const streamAnthropicOnce = (
 				let streamedReplayUnsafeContent = false;
 
 				try {
+					let sawMessageStop = false;
+					let cacheEnvelopeIsCoherent = true;
+					const markUnusableEnvelope = () => {
+						if (!sawMessageStop) cacheEnvelopeIsCoherent = false;
+					};
+					const reportUnusableEnvelope = (detail: string) => {
+						markUnusableEnvelope();
+						reportAnthropicEnvelopeAnomaly(detail);
+					};
 					let anthropicStream: AsyncIterable<AnthropicStreamEvent>;
 					let response: Response;
 					let requestId: string | null;
@@ -2929,7 +2982,12 @@ const streamAnthropicOnce = (
 							response,
 							requestId,
 							recordsRawSseEvents,
-						} = await getAnthropicStreamResponse(anthropicRequest, requestSignal, rawSseObserver));
+						} = await getAnthropicStreamResponse(
+							anthropicRequest,
+							requestSignal,
+							rawSseObserver,
+							sentCacheRoute === undefined ? undefined : markUnusableEnvelope,
+						));
 					} catch (error) {
 						if (error instanceof AnthropicConnectionTimeoutError && !activeAbortTracker.wasCallerAbort()) {
 							throw firstEventTimeoutAbortError;
@@ -2951,9 +3009,33 @@ const streamAnthropicOnce = (
 					let sawMessageStart = false;
 					let sawTerminalEnvelope = false;
 					let sawCompletedStopReason = false;
-					let sawMessageStop = false;
 					let messageStopAtMs: number | undefined;
 					let cacheExtentIsAmbiguous = false;
+					let cacheThinkingDrop: string | false | undefined;
+					const reportInputTransformations = (value: unknown, replace = false): void => {
+						const reports = applyReportedInputTransformations(
+							output,
+							value,
+							seenInputTransformations,
+							params,
+							providerSessionState,
+							replace,
+						);
+						if (!cachePrefixes || cacheThinkingDrop === false) return;
+						if (value === null) markUnusableEnvelope();
+						if (reports === undefined) return;
+						if (reports?.length === 0 && cacheThinkingDrop === undefined) {
+							return;
+						}
+						// A later terminal report can replace the visible list, but cannot make an earlier
+						// unrecognized rewrite safe for the cache.
+						const path =
+							reports?.length === 1 ? replayableCacheThinkingDropPath(wireParams, reports[0]!) : undefined;
+						cacheThinkingDrop =
+							path !== undefined && (cacheThinkingDrop === undefined || cacheThinkingDrop === path)
+								? path
+								: false;
+					};
 					// Set when a duplicate message_start splices a second envelope onto
 					// the stream; closed indexes then refuse to reopen so replayed
 					// content cannot duplicate (see content_block_start guard).
@@ -3031,6 +3113,9 @@ const streamAnthropicOnce = (
 							: drainedAnthropicStream;
 					for await (const event of observedAnthropicStream) {
 						sawEvent = true;
+						if (sawTerminalEnvelope && event.type !== "ping" && event.type !== "message_stop") {
+							markUnusableEnvelope();
+						}
 
 						if (event.type === "message_start") {
 							if (sawMessageStart) {
@@ -3044,14 +3129,10 @@ const streamAnthropicOnce = (
 							}
 							sawMessageStart = true;
 							const startMessage = event.message;
+							// Opening content bypasses the block loop, including its cache evidence checks.
+							if (startMessage?.content?.length) markUnusableEnvelope();
 							if (startMessage?.id) output.responseId = startMessage.id;
-							applyReportedInputTransformations(
-								output,
-								startMessage?.input_transformations,
-								seenInputTransformations,
-								params,
-								providerSessionState,
-							);
+							reportInputTransformations(startMessage?.input_transformations);
 							const startUsage = startMessage?.usage;
 							if (startUsage) {
 								cacheExtentIsAmbiguous = isAnthropicCacheExtentAmbiguous(startUsage);
@@ -3074,7 +3155,7 @@ const streamAnthropicOnce = (
 									calculateCost(sourceModel, output.usage, output.timestamp);
 								}
 							} else {
-								reportAnthropicEnvelopeAnomaly("message_start missing usage");
+								reportUnusableEnvelope("message_start missing usage");
 							}
 							continue;
 						}
@@ -3092,7 +3173,7 @@ const streamAnthropicOnce = (
 								continue;
 							}
 							if (openBlocks.has(event.index)) {
-								reportAnthropicEnvelopeAnomaly(`duplicate content_block_start index ${event.index}`);
+								reportUnusableEnvelope(`duplicate content_block_start index ${event.index}`);
 								continue;
 							}
 							if (sawSplicedEnvelope && closedBlockIndexes.has(event.index)) {
@@ -3105,8 +3186,9 @@ const streamAnthropicOnce = (
 								openBlocks.set(event.index, { contentIndex: -1, kind: "ignored" });
 								continue;
 							}
+							if (closedBlockIndexes.has(event.index)) markUnusableEnvelope();
 							if (!event.content_block?.type) {
-								reportAnthropicEnvelopeAnomaly("content_block_start missing content_block payload");
+								reportUnusableEnvelope("content_block_start missing content_block payload");
 								continue;
 							}
 							if (!firstTokenTime) firstTokenTime = performance.now();
@@ -3119,7 +3201,7 @@ const streamAnthropicOnce = (
 								// apart (see `collapseFallbackSegments`).
 								const fallback = parseAnthropicFallbackWireBlock(event.content_block);
 								if (!fallback) {
-									reportAnthropicEnvelopeAnomaly("fallback content_block missing model refs");
+									reportUnusableEnvelope("fallback content_block missing model refs");
 									openBlocks.set(event.index, { contentIndex: -1, kind: "ignored" });
 									continue;
 								}
@@ -3233,9 +3315,11 @@ const streamAnthropicOnce = (
 									partial: output,
 								});
 							} else if (event.content_block.type === "compaction") {
+								markUnusableEnvelope();
 								compactionPayload = parseAnthropicCompactionBlock(event.content_block, sourceModel.provider);
 								openBlocks.set(event.index, { contentIndex: -1, kind: "compaction" });
 							} else {
+								markUnusableEnvelope();
 								// A server-tool call (`server_tool_use`, `mcp_tool_use`) or result
 								// (`*_tool_result`) the turn leaves out, such as a gateway web search
 								// or a code execution, still ran its tool: a resend would run and
@@ -3258,20 +3342,18 @@ const streamAnthropicOnce = (
 							}
 							const openBlock = openBlocks.get(event.index);
 							if (!openBlock) {
-								reportAnthropicEnvelopeAnomaly(
-									`received content_block_delta for unopened index ${event.index}`,
-								);
+								reportUnusableEnvelope(`received content_block_delta for unopened index ${event.index}`);
 								continue;
 							}
 							if (openBlock.kind === "ignored") continue;
 							if (!event.delta?.type) {
-								reportAnthropicEnvelopeAnomaly("content_block_delta missing delta payload");
+								reportUnusableEnvelope("content_block_delta missing delta payload");
 								continue;
 							}
 							const block = blocks[openBlock.contentIndex];
 							if (event.delta.type === "text_delta") {
 								if (openBlock.kind !== "text" || block?.type !== "text") {
-									reportAnthropicEnvelopeAnomaly(`received text_delta for ${openBlock.kind} block`);
+									reportUnusableEnvelope(`received text_delta for ${openBlock.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -3284,7 +3366,7 @@ const streamAnthropicOnce = (
 								});
 							} else if (event.delta.type === "thinking_delta") {
 								if (openBlock.kind !== "thinking" || block?.type !== "thinking") {
-									reportAnthropicEnvelopeAnomaly(`received thinking_delta for ${openBlock.kind} block`);
+									reportUnusableEnvelope(`received thinking_delta for ${openBlock.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -3306,7 +3388,7 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								if (openBlock.kind !== "toolCall" || block?.type !== "toolCall") {
-									reportAnthropicEnvelopeAnomaly(`received input_json_delta for ${openBlock.kind} block`);
+									reportUnusableEnvelope(`received input_json_delta for ${openBlock.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -3327,7 +3409,7 @@ const streamAnthropicOnce = (
 								});
 							} else if (event.delta.type === "signature_delta") {
 								if (openBlock.kind !== "thinking" || block?.type !== "thinking") {
-									reportAnthropicEnvelopeAnomaly(`received signature_delta for ${openBlock.kind} block`);
+									reportUnusableEnvelope(`received signature_delta for ${openBlock.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -3337,6 +3419,8 @@ const streamAnthropicOnce = (
 									? `${block.thinkingSignature ?? ""}${event.delta.signature}`
 									: event.delta.signature;
 								openBlock.signatureDeltaStarted = true;
+							} else {
+								markUnusableEnvelope();
 							}
 						} else if (event.type === "content_block_stop") {
 							if (sawTerminalEnvelope) {
@@ -3345,7 +3429,7 @@ const streamAnthropicOnce = (
 							}
 							const openBlock = openBlocks.get(event.index);
 							if (!openBlock) {
-								reportAnthropicEnvelopeAnomaly(`received content_block_stop for unopened index ${event.index}`);
+								reportUnusableEnvelope(`received content_block_stop for unopened index ${event.index}`);
 								continue;
 							}
 							if (openBlock.kind === "ignored") {
@@ -3359,7 +3443,7 @@ const streamAnthropicOnce = (
 							}
 							const block = blocks[openBlock.contentIndex];
 							if (!block || block.type !== openBlock.kind) {
-								reportAnthropicEnvelopeAnomaly(`content_block_stop kind mismatch for index ${event.index}`);
+								reportUnusableEnvelope(`content_block_stop kind mismatch for index ${event.index}`);
 								openBlocks.delete(event.index);
 								continue;
 							}
@@ -3374,14 +3458,7 @@ const streamAnthropicOnce = (
 								continue;
 							}
 							const delta = event.delta;
-							applyReportedInputTransformations(
-								output,
-								event.input_transformations,
-								seenInputTransformations,
-								params,
-								providerSessionState,
-								true,
-							);
+							reportInputTransformations(event.input_transformations, true);
 							const rawStopReason = delta?.stop_reason;
 							if (rawStopReason) {
 								output.stopReason = mapStopReason(rawStopReason);
@@ -3529,9 +3606,17 @@ const streamAnthropicOnce = (
 						completeCacheResponse &&
 						(output.usage.cacheWrite > 0 || output.usage.cacheRead > 0) &&
 						output.model === sourceModel.id &&
-						!output.inputTransformations?.length &&
+						(cacheThinkingDrop === undefined
+							? !output.inputTransformations?.length
+							: cacheThinkingDrop !== false &&
+								recordsRawSseEvents &&
+								cacheEnvelopeIsCoherent &&
+								output.usage.cacheWrite > 0 &&
+								!cacheExtentIsAmbiguous &&
+								!("cache_control" in wireParams && wireParams.cache_control != null)) &&
 						!output.content.some(block => block.type === "fallback")
 					) {
+						// Usage for a rewritten prefix cannot verify a later read of the original input.
 						rememberAnthropicCachePrefix(
 							cachePrefixes,
 							cacheSessionId,
@@ -3539,7 +3624,7 @@ const streamAnthropicOnce = (
 							wireParams,
 							output.usage,
 							cacheRequestStartedAt,
-							cacheExtentIsAmbiguous,
+							cacheExtentIsAmbiguous || typeof cacheThinkingDrop === "string",
 						);
 					}
 					break;

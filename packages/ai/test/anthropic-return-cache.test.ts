@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type {
 	MessageCreateParams,
 	MessageParam,
@@ -8,6 +8,7 @@ import type {
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { AssistantMessage, Context, Message, ProviderSessionState, StreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { withEnv } from "./helpers";
 
 const messagesModelId = "claude-opus-5-6";
@@ -153,6 +154,408 @@ describe("Anthropic cache breakpoints on return", () => {
 		const { reply } = await fixture.seed();
 		const { body } = await fixture.sendMessages(continuedHistory(user(prefix), reply));
 		expectBreakpoints(body, [21, 22]);
+	});
+
+	const thinkingDrop = {
+		type: "thinking_dropped",
+		reason: "prefix_binding_mismatch",
+		path: "messages.1.content.0",
+	};
+	const dropReports = { delta: [thinkingDrop] };
+	const lateUnknownReports = [{ ...thinkingDrop, type: "unknown" }];
+	it.each([
+		{ name: "restores after the first drop report", reports: dropReports, marks: [3, 25] },
+		{
+			name: "restores after an opening drop report with no terminal report",
+			reports: { start: [thinkingDrop] },
+			marks: [3, 25],
+		},
+		{
+			name: "restores after an identical repeat report",
+			reports: { start: [thinkingDrop], ...dropReports },
+			marks: [3, 25],
+		},
+		{
+			name: "does not seed a checkpoint after a conflicting empty terminal report",
+			reports: { start: [thinkingDrop], delta: [] },
+			reportCount: 0,
+			marks: [24, 25],
+		},
+		{
+			name: "rejects a null terminal report after a recognized opening drop",
+			reports: { start: [thinkingDrop], delta: null },
+			marks: [24, 25],
+		},
+		{
+			name: "rejects a null opening report before a recognized terminal drop",
+			reports: { start: null, ...dropReports },
+			marks: [24, 25],
+		},
+		{
+			name: "retains ordinary admission for null-only reports",
+			reports: { start: null, delta: null },
+			reportCount: null,
+			marks: [3, 25],
+		},
+		{
+			name: "rejects a late transformation report after the terminal delta",
+			reports: { start: [thinkingDrop], late: { frame: "delta" as const, reports: lateUnknownReports } },
+			marks: [24, 25],
+		},
+		{
+			name: "keeps message_stop as the response boundary despite a later transformation report",
+			reports: { start: [thinkingDrop], late: { frame: "post-stop" as const, reports: lateUnknownReports } },
+			marks: [3, 25],
+		},
+		{
+			name: "keeps a late transformation report from changing ordinary admission",
+			reports: { late: { frame: "delta" as const, reports: lateUnknownReports } },
+			reportCount: null,
+			marks: [3, 25],
+		},
+		{
+			name: "rejects a late transformation report on a duplicate opening frame",
+			reports: { start: [thinkingDrop], late: { frame: "start" as const, reports: lateUnknownReports } },
+			marks: [24, 25],
+		},
+		{
+			name: "ignores a write with an unknown initial report even if the terminal report is recognized",
+			reports: { start: [{ ...thinkingDrop, type: "unknown" }], ...dropReports },
+			marks: [24, 25],
+		},
+		{
+			name: "ignores a write with a malformed report entry",
+			reports: { delta: [thinkingDrop, { reason: "missing type" }] },
+			marks: [24, 25],
+		},
+		{
+			name: "ignores a drop report naming ordinary text",
+			reports: { delta: [{ ...thinkingDrop, path: "messages.1.content.1" }] },
+			marks: [24, 25],
+		},
+		{ name: "ignores a drop overlapping a message marker", reports: dropReports, overlap: true, marks: [24, 25] },
+		{ name: "ignores a drop without a complete response", reports: dropReports, incomplete: true, marks: [24, 25] },
+		{ name: "leaves the marker after changing the earlier input", reports: dropReports, edit: true, marks: [24, 25] },
+		{
+			name: "leaves the marker on a different route",
+			reports: dropReports,
+			scope: "route" as const,
+			marks: [24, 25],
+		},
+		{
+			name: "leaves the marker with a different issuer",
+			reports: dropReports,
+			scope: "credential" as const,
+			marks: [24, 25],
+		},
+	])("$name", async ({ reports, reportCount, marks, overlap, incomplete, edit, scope }) => {
+		const fixture = startFixture(incomplete ? "incomplete" : "write", {
+			seedReports: reports,
+			onPayload(payload, model) {
+				const body = payload as MessageCreateParams;
+				if (overlap && model?.api === "anthropic-messages" && body.messages.length === 3) {
+					const first = body.messages[0]!;
+					const content = body.messages[1]?.content;
+					const text = Array.isArray(content) ? content[1] : undefined;
+					if (text?.type === "text") delete text.cache_control;
+					first.content = [{ type: "text", text: textOf(first), cache_control: cacheControl }];
+				}
+				return body;
+			},
+		});
+		const history = replayThinkingHistory();
+		const { body: initial, reply } = await fixture.sendMessages(history);
+		expect(initial.thinking).toMatchObject({ block_binding: { prefix_mismatch_behavior: "drop_block" } });
+		expect(reply.usage.cacheWrite).toBe(writtenTokens);
+		expect(reply.inputTransformations?.length).toBe(reportCount === null ? undefined : (reportCount ?? 1));
+		expectBreakpoints(initial, overlap ? [0, 3] : [2, 3]);
+		history.push(reply);
+		await fixture.detour(history, 10);
+		if (edit) history[0] = user("Edited earlier question.");
+		const { body } = await fixture.sendMessages([...history, user(returnText)], scope);
+		expect(fixture.requests).toHaveLength(12);
+		expect(body.messages[1]?.content).toMatchObject([
+			{ type: "thinking", thinking: "Synthetic earlier thinking.", signature: "synthetic-bound-thinking" },
+			{ type: "text", text: replyText },
+		]);
+		expectBreakpoints(body, [...marks]);
+	});
+
+	const lateUsage = JSON.stringify({
+		type: "message_delta",
+		usage: { iterations: [{ type: "compaction", cache_creation_input_tokens: 7_000 }] },
+	});
+	const serverToolBlock = {
+		type: "server_tool_use",
+		id: "srvtoolu_fixture",
+		name: "bash_code_execution",
+		input: { command: "printf fixture" },
+	};
+	const serverStart = (index: number) =>
+		JSON.stringify({
+			type: "content_block_start",
+			index,
+			content_block: serverToolBlock,
+		});
+	const envelopeCases: {
+		name: string;
+		event: string;
+		data: string;
+		phase?: "content" | "active" | "post-stop";
+		coherent?: boolean;
+	}[] = [
+		{ name: "usage after terminal delta", event: "message_delta", data: lateUsage },
+		{
+			name: "server tool counters after terminal delta",
+			event: "message_delta",
+			data: JSON.stringify({ type: "message_delta", usage: { server_tool_use: { web_search_requests: 1 } } }),
+		},
+		{ name: "server tool start after terminal delta", event: "content_block_start", data: serverStart(1) },
+		{
+			name: "discarded duplicate server tool start",
+			event: "content_block_start",
+			data: serverStart(0),
+			phase: "content",
+		},
+		{
+			name: "content delta after terminal delta",
+			event: "content_block_delta",
+			data: JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "late" } }),
+		},
+		{
+			name: "content stop after terminal delta",
+			event: "content_block_stop",
+			data: JSON.stringify({ type: "content_block_stop", index: 1 }),
+		},
+		{ name: "malformed payload dropped by decoder", event: "message_delta", data: "{", phase: "active" },
+		{
+			name: "discarded unknown delta on an open block",
+			event: "content_block_delta",
+			data: '{"type":"content_block_delta","index":0,"delta":{"type":"future_delta","data":"fixture"}}',
+			phase: "content",
+		},
+		{ name: "mismatched payload type", event: "content_block_delta", data: '{"type":"ping"}' },
+		{ name: "unclassified payload", event: "future_payload", data: '{"type":"future_payload"}' },
+		{
+			name: "regular usage before terminal delta",
+			event: "message_delta",
+			data: '{"type":"message_delta","delta":{},"usage":{"output_tokens":1}}',
+			phase: "active",
+			coherent: true,
+		},
+		{ name: "ping before message_stop", event: "ping", data: '{"type":"ping"}', coherent: true },
+		{ name: "usage after message_stop", event: "message_delta", data: lateUsage, phase: "post-stop", coherent: true },
+	];
+	it.each(envelopeCases.flatMap(row => [true, false].map(transformed => ({ ...row, transformed }))))(
+		"preserves cache admission boundaries for $name (transformed=$transformed)",
+		async ({ event, data, phase, coherent, transformed }) => {
+			const delivered = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const fixture = startFixture("write", {
+				seedReports: transformed ? dropReports : {},
+				seedStreamOptions: {
+					waitForTerminalDrain: phase === "post-stop",
+					onSseEvent(frame) {
+						if (frame.event === event && frame.data === data) {
+							seen.push("injected");
+							delivered.resolve();
+						} else {
+							seen.push(frame.event ?? "unnamed");
+						}
+					},
+				},
+				seedWire(wire, headers) {
+					const injected = `event: ${event}\ndata: ${data}\n\n`;
+					if (phase === "post-stop") return new Response(wire + injected, { headers });
+					const stop = wire.indexOf("event: message_stop\n");
+					const insertion =
+						phase === "content"
+							? wire.indexOf("event: content_block_stop\n")
+							: phase === "active"
+								? wire.indexOf("event: message_delta\n")
+								: stop;
+					expect(insertion).toBeGreaterThan(0);
+					expect(insertion).toBeLessThanOrEqual(stop);
+					const encoder = new TextEncoder();
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							async start(controller) {
+								controller.enqueue(
+									encoder.encode(wire.slice(0, insertion) + injected + wire.slice(insertion, stop)),
+								);
+								// Wait for delivery, with a deadline only to fail an unobserved fixture frame.
+								const deadline = AbortSignal.timeout(1_000);
+								const fail = () => delivered.reject(new Error("Seed did not receive the injected frame"));
+								deadline.addEventListener("abort", fail, { once: true });
+								try {
+									await delivered.promise;
+								} finally {
+									deadline.removeEventListener("abort", fail);
+								}
+								controller.enqueue(encoder.encode(wire.slice(stop)));
+								controller.close();
+							},
+						}),
+						{ headers },
+					);
+				},
+			});
+			const history = replayThinkingHistory();
+			const { body: initial, reply } = await fixture.sendMessages(history);
+			expectBreakpoints(initial, [2, 3]);
+			const injected = seen.indexOf("injected");
+			const stop = seen.indexOf("message_stop");
+			expect(seen.filter(frame => frame === "injected")).toHaveLength(1);
+			expect(stop).toBeGreaterThan(0);
+			if (phase === "post-stop") expect(injected).toBeGreaterThan(stop);
+			else expect(injected).toBeLessThan(stop);
+			expect(reply.content).toMatchObject([{ type: "text", text: replyText }]);
+			expect(reply.content).toHaveLength(1);
+			expect(reply.usage.cacheWrite).toBe(writtenTokens);
+			expect(reply.inputTransformations).toEqual(transformed ? [thinkingDrop] : undefined);
+			history.push(reply);
+			await fixture.detour(history, 10);
+			const { body } = await fixture.sendMessages([...history, user(returnText)]);
+			expect(fixture.requests).toHaveLength(12);
+			expectBreakpoints(body, !transformed || coherent ? [3, 25] : [24, 25]);
+		},
+	);
+
+	it.each([{ transformed: true }, { transformed: false }])(
+		"preserves admission boundaries for discarded opening content (transformed=$transformed)",
+		async ({ transformed }) => {
+			const openingContent = `"content":${JSON.stringify([serverToolBlock])}`;
+			let sawOpeningContent = false;
+			const fixture = startFixture("write", {
+				seedReports: transformed ? dropReports : {},
+				seedStreamOptions: {
+					onSseEvent(frame) {
+						if (frame.event === "message_start" && frame.data.includes(openingContent)) {
+							sawOpeningContent = true;
+						}
+					},
+				},
+				seedWire(wire, headers) {
+					const firstFrameEnd = wire.indexOf("\n\n");
+					expect(firstFrameEnd).toBeGreaterThan(0);
+					const opening = wire.slice(0, firstFrameEnd);
+					expect(opening).toContain('"content":[]');
+					return new Response(opening.replace('"content":[]', openingContent) + wire.slice(firstFrameEnd), {
+						headers,
+					});
+				},
+			});
+			const history = replayThinkingHistory();
+			const { body: initial, reply } = await fixture.sendMessages(history);
+			expect(sawOpeningContent).toBe(true);
+			expectBreakpoints(initial, [2, 3]);
+			expect(reply.content).toMatchObject([{ type: "text", text: replyText }]);
+			expect(reply.content).toHaveLength(1);
+			expect(reply.usage.cacheWrite).toBe(writtenTokens);
+			expect(reply.inputTransformations).toEqual(transformed ? [thinkingDrop] : undefined);
+			history.push(reply);
+			await fixture.detour(history, 10);
+			const { body } = await fixture.sendMessages([...history, user(returnText)]);
+			expect(fixture.requests).toHaveLength(12);
+			expectBreakpoints(body, transformed ? [24, 25] : [3, 25]);
+		},
+	);
+
+	it("does not renew a reported drop write from a later read without a report", async () => {
+		const fixture = startFixture("write", { seedReports: dropReports, repeatCacheRead: writtenTokens });
+		const startedAt = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(startedAt);
+		try {
+			const history = replayThinkingHistory();
+			const { body: initial, reply } = await fixture.sendMessages(history);
+			expectBreakpoints(initial, [2, 3]);
+			expect(reply.inputTransformations).toEqual([thinkingDrop]);
+			expect(reply.usage.cacheWrite).toBe(writtenTokens);
+			clock.mockReturnValue(startedAt + 55 * 60_000);
+			const { body: repeated, reply: read } = await fixture.sendMessages(history);
+			expect(repeated).toEqual(initial);
+			expect(read.inputTransformations).toBeUndefined();
+			expect(read.usage.cacheRead).toBe(writtenTokens);
+			expect(read.usage.cacheWrite).toBe(0);
+			clock.mockReturnValue(startedAt + 65 * 60_000);
+			history.push(reply);
+			await fixture.detour(history, 10);
+			const { body } = await fixture.sendMessages([...history, user(returnText)]);
+			expect(fixture.requests).toHaveLength(13);
+			expectBreakpoints(body, [24, 25]);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	const iterationOnlyWrite = {
+		cache_creation_input_tokens: 0,
+		cache_read_input_tokens: 0,
+		iterations: [
+			{ type: "compaction", cache_creation_input_tokens: writtenTokens },
+			{ type: "message", cache_creation_input_tokens: 0 },
+		],
+	} as const;
+	it.each([
+		{
+			name: "does not seed from a transformed iteration-only write",
+			reports: dropReports,
+			usage: iterationOnlyWrite,
+			iterationOnly: true,
+			marks: [24, 25],
+		},
+		{
+			name: "does not seed a transformed write with server-tool usage",
+			reports: dropReports,
+			usage: { server_tool_use: { web_search_requests: 1 } },
+			marks: [24, 25],
+		},
+		{
+			name: "does not seed a transformed write when an omitted raw server tool ran",
+			reports: dropReports,
+			omittedTool: true,
+			marks: [24, 25],
+		},
+		{
+			name: "does not seed a transformed write with automatic top-level cache control",
+			reports: dropReports,
+			automatic: true,
+			marks: [24, 25],
+		},
+		{
+			name: "retains the ordinary checkpoint from a write reported in iterations",
+			reports: {},
+			usage: iterationOnlyWrite,
+			iterationOnly: true,
+			marks: [3, 25],
+		},
+	])("$name", async ({ reports, usage, iterationOnly, omittedTool, automatic, marks }) => {
+		const fixture = startFixture(iterationOnly ? "read-only" : "write", {
+			seedReports: reports,
+			seedCacheRead: 0,
+			seedUsageDelta: usage,
+			seedOmittedTool: omittedTool,
+			onPayload(payload, model) {
+				const body = payload as MessageCreateParams;
+				if (!automatic || model?.api !== "anthropic-messages" || body.messages.length !== 3) return body;
+				const earlier = body.messages[1]?.content;
+				const text = Array.isArray(earlier) ? earlier[1] : undefined;
+				if (text?.type === "text") delete text.cache_control;
+				return { ...body, cache_control: cacheControl };
+			},
+		});
+		const history = replayThinkingHistory();
+		const { body: initial, reply } = await fixture.sendMessages(history);
+		expect(initial.thinking).toMatchObject({ block_binding: { prefix_mismatch_behavior: "drop_block" } });
+		if (automatic) expect(initial).toHaveProperty("cache_control", cacheControl);
+		expectBreakpoints(initial, automatic ? [3] : [2, 3]);
+		expect(reply.inputTransformations).toEqual("delta" in reports ? [thinkingDrop] : undefined);
+		expect(reply.usage.cacheWrite).toBe(writtenTokens);
+		history.push(reply);
+		await fixture.detour(history, 10);
+		const { body } = await fixture.sendMessages([...history, user(returnText)]);
+		expect(fixture.requests).toHaveLength(12);
+		expectBreakpoints(body, [...marks]);
 	});
 
 	it("uses the earlier write after a complete token-limit response", async () => {
@@ -388,6 +791,16 @@ function savedReply(text: string): AssistantMessage {
 	};
 }
 
+function replayThinkingHistory(): Message[] {
+	const assistant = savedReply(replyText);
+	assistant.content.unshift({
+		type: "thinking",
+		thinking: "Synthetic earlier thinking.",
+		thinkingSignature: "synthetic-bound-thinking",
+	});
+	return [user("An earlier question."), assistant, user(prefix)];
+}
+
 function continuedHistory(first: Message, reply: AssistantMessage): Message[] {
 	const history = [first, reply];
 	for (let turn = 1; turn <= 10; turn++) {
@@ -401,6 +814,12 @@ type FixtureUsageDelta = Omit<AnthropicWireUsage, "iterations"> & {
 	iterations?: Readonly<AnthropicWireUsage["iterations"]>;
 };
 
+type FixtureTransformations = {
+	start?: readonly unknown[] | null;
+	delta?: readonly unknown[] | null;
+	late?: { frame: "delta" | "post-stop" | "start"; reports: readonly unknown[] };
+};
+
 function messagesResponse(
 	model: string,
 	id: number,
@@ -410,7 +829,14 @@ function messagesResponse(
 	complete: boolean,
 	usageDelta?: FixtureUsageDelta,
 	omittedTool = false,
+	transformations?: FixtureTransformations,
+	wrapWire?: (wire: string, headers: Record<string, string>) => Response,
 ): Response {
+	const late = transformations?.late;
+	const lateFrame =
+		late?.frame === "start"
+			? { type: "message_start", message: { input_transformations: late.reports } }
+			: { type: "message_delta", input_transformations: late?.reports };
 	const events = [
 		{
 			type: "message_start",
@@ -422,6 +848,7 @@ function messagesResponse(
 				content: [],
 				stop_reason: null,
 				stop_sequence: null,
+				input_transformations: transformations?.start,
 				usage: {
 					input_tokens: 12,
 					output_tokens: 0,
@@ -467,13 +894,16 @@ function messagesResponse(
 		{
 			type: "message_delta",
 			delta: { stop_reason: stop, stop_sequence: null },
+			input_transformations: transformations?.delta,
 			usage: { output_tokens: 1, ...usageDelta },
 		},
+		...(late && late.frame !== "post-stop" ? [lateFrame] : []),
 		...(complete ? [{ type: "message_stop" }] : []),
+		...(late?.frame === "post-stop" ? [lateFrame] : []),
 	];
-	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-		headers: { "content-type": "text/event-stream" },
-	});
+	const wire = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	const headers = { "content-type": "text/event-stream" };
+	return wrapWire ? wrapWire(wire, headers) : new Response(wire, { headers });
 }
 
 function responsesResponse(id: number): Response {
@@ -520,8 +950,12 @@ function startFixture(
 		seedCacheRead?: number;
 		repeatCacheRead?: number;
 		seedUsageDelta?: FixtureUsageDelta;
+		seedOmittedTool?: boolean;
 		repeatUsageDelta?: FixtureUsageDelta;
 		repeatOmittedTool?: boolean;
+		seedReports?: FixtureTransformations;
+		seedStreamOptions?: Pick<AnthropicOptions, "onSseEvent" | "waitForTerminalDrain">;
+		seedWire?: (wire: string, headers: Record<string, string>) => Response;
 	} & Pick<StreamOptions, "cacheRetention" | "onPayload">,
 ) {
 	const requests: { path: string; model: string }[] = [];
@@ -561,7 +995,11 @@ function startFixture(
 				id === 1 && seedResponse === "length" ? "max_tokens" : "end_turn",
 				id !== 1 || seedResponse !== "incomplete",
 				id === 1 ? fixtureOptions?.seedUsageDelta : id === 2 ? fixtureOptions?.repeatUsageDelta : undefined,
-				id === 2 && fixtureOptions?.repeatOmittedTool === true,
+				id === 1
+					? fixtureOptions?.seedOmittedTool === true
+					: id === 2 && fixtureOptions?.repeatOmittedTool === true,
+				id === 1 ? fixtureOptions?.seedReports : undefined,
+				id === 1 ? fixtureOptions?.seedWire : undefined,
 			);
 		},
 	});
@@ -585,7 +1023,11 @@ function startFixture(
 			api: "anthropic-messages",
 			provider: fixtureOptions?.provider ?? "loopback-messages",
 			baseUrl: `${server.url.origin}${path}`,
-			compat: { supportsLongCacheRetention: true },
+			reasoning: fixtureOptions?.seedReports !== undefined,
+			compat: {
+				supportsLongCacheRetention: true,
+				...(fixtureOptions?.seedReports ? { supportsThinkingBindingControls: true } : {}),
+			},
 			promptCacheConfig: { long: 3600 },
 		});
 	const responsesModel = buildModel({
@@ -617,12 +1059,15 @@ function startFixture(
 		],
 	});
 
-	async function sendMessages(history: Message[], scope?: "session" | "model" | "route") {
+	async function sendMessages(history: Message[], scope?: "session" | "model" | "route" | "credential") {
 		const modelId = scope === "model" ? otherMessagesModelId : messagesModelId;
 		const model = messagesModel(modelId, scope === "route" ? "/mirror" : "");
 		const before = messageBodies.length;
 		const reply = await streamAnthropic(model, context(history), {
 			...options,
+			...(before === 0 ? fixtureOptions?.seedStreamOptions : undefined),
+			apiKey: scope === "credential" ? "sk-other-fixture" : options.apiKey,
+			reasoning: fixtureOptions?.seedReports ? Effort.Medium : undefined,
 			sessionId: scope === "session" ? "other-return-cache-session" : options.sessionId,
 		}).result();
 		const body = messageBodies[before];
