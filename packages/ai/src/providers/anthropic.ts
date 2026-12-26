@@ -18,6 +18,7 @@ import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import {
 	$env,
 	$flag,
@@ -90,7 +91,6 @@ import {
 	clearStreamingPartialJson,
 	copyPerCallContextMessage,
 	type ConversationalUserCarrier,
-	isConversationalUser,
 	isDemotedThinking,
 	isPerCallContextMessage,
 	isSyntheticUser,
@@ -148,6 +148,7 @@ import {
 	type MessageCreateParamsStreaming,
 	type MessageParam,
 	type OutputConfig,
+	parseAnthropicInputTransformationPath,
 	parseAnthropicInputTransformations,
 	type AnthropicStreamEvent,
 	type RawMessagePingEvent,
@@ -240,6 +241,12 @@ import {
 	settleClaudeCacheKeepalive,
 	stopClaudeCacheKeepalive,
 } from "./anthropic-cache-keepalive";
+import {
+	applyPromptCaching,
+	type AnthropicReturnCacheSessions,
+	type SecondaryCacheMarker,
+	prepareAnthropicReturnCache,
+} from "./anthropic-return-cache";
 import { AnthropicRefusalCapture } from "./anthropic-refusal-timeline";
 import {
 	type ClaudeCodeTurn,
@@ -402,6 +409,7 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	rejectedBetas: Set<string>;
 	/** Routing session ID → request ID of the cache-keepalive sender armed through this state. */
 	keepaliveSessions: Map<string, string>;
+	returnCache: AnthropicReturnCacheSessions;
 	/**
 	 * Whether a request crossed the many-image threshold: the tighter cap then stays for the session so
 	 * images already sent capped never grow back (the first re-encode is reported as the `image-cap` latch).
@@ -417,10 +425,12 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		threads: new Map(),
 		rejectedBetas: new Set(),
 		keepaliveSessions: new Map(),
+		returnCache: new Map(),
 		manyImageCapEngaged: false,
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
 			state.keepaliveSessions.delete(sessionId);
+			state.returnCache.delete(sessionId);
 			stopClaudeCacheKeepalive(sessionId);
 		},
 		close: () => {
@@ -429,6 +439,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			state.reportedPrefixDroppedThinking.clear();
 			state.threads.clear();
 			state.rejectedBetas.clear();
+			state.returnCache.clear();
 			// Another state sharing the session ID may have armed a newer sender since: leave that one running.
 			for (const [sessionId, requestId] of state.keepaliveSessions) stopClaudeCacheKeepalive(sessionId, requestId);
 			state.keepaliveSessions.clear();
@@ -497,6 +508,7 @@ function getAnthropicProviderSessionState(
 		existing.threads ??= new Map();
 		existing.rejectedBetas ??= new Set();
 		existing.keepaliveSessions ??= new Map();
+		existing.returnCache ??= new Map();
 		existing.manyImageCapEngaged ??= false;
 	} else {
 		store.set(key, state);
@@ -864,6 +876,7 @@ async function* iterateAnthropicEvents(
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
 	capture?: AnthropicRefusalCapture,
+	onMalformedEnvelope?: () => void,
 ): AsyncGenerator<AnthropicStreamEvent> {
 	if (!response.body) {
 		throw new AIError.AnthropicStreamEnvelopeError("Attempted to iterate over an Anthropic response with no body");
@@ -896,8 +909,14 @@ async function* iterateAnthropicEvents(
 		if (!ANTHROPIC_MESSAGE_EVENTS.has(sse.event ?? "")) continue;
 		try {
 			const event = JSON.parse(sse.data) as RawMessageStreamEvent;
+			if (!isRecord(event)) {
+				if (!sawMessageEnd) onMalformedEnvelope?.();
+				reportAnthropicEnvelopeAnomaly(`SSE event ${sse.event} did not carry a JSON object`);
+				continue;
+			}
 			if (row) capture?.decoded(row, event);
 			if (event.type !== sse.event) {
+				if (!sawMessageEnd) onMalformedEnvelope?.();
 				reportAnthropicEnvelopeAnomaly(`event type ${event.type} does not match SSE event ${sse.event}`);
 			}
 			if (event.type === "message_start") sawMessageStart = true;
@@ -905,6 +924,7 @@ async function* iterateAnthropicEvents(
 			else if (event.type === "message_delta" && event.delta?.stop_reason) sawTerminalDelta = true;
 			yield event;
 		} catch (error) {
+			if (!sawMessageEnd) onMalformedEnvelope?.();
 			const message = error instanceof Error ? error.message : String(error);
 			reportAnthropicEnvelopeAnomaly(
 				`could not parse SSE event ${sse.event}: ${message}; skipping frame; data=${sse.data}`,
@@ -1000,6 +1020,7 @@ async function getAnthropicStreamResponse(
 	onSseEvent?: AnthropicOptions["onSseEvent"],
 	clientStart?: number,
 	fetchStarts?: WeakMap<Response, number>,
+	onMalformedEnvelope?: () => void,
 ): Promise<AnthropicStreamResponse> {
 	if (hasAnthropicRawResponseRequest(request)) {
 		const response = await request.asResponse();
@@ -1009,7 +1030,7 @@ async function getAnthropicStreamResponse(
 				? undefined
 				: new AnthropicRefusalCapture("sse", clientStart, fetchStarts?.get(response));
 		return {
-			events: iterateAnthropicEvents(response, requestId, signal, onSseEvent, capture),
+			events: iterateAnthropicEvents(response, requestId, signal, onSseEvent, capture, onMalformedEnvelope),
 			response,
 			requestId,
 			capture,
@@ -1368,7 +1389,6 @@ export function isInvalidThinkingSignatureError(message: string): boolean {
 	return AIError.INVALID_THINKING_SIGNATURE_PATTERN.test(message) || MISSING_THINKING_SIGNATURE_PATTERN.test(message);
 }
 
-const INPUT_TRANSFORMATION_PATH_PATTERN = /^messages\.(\d+)\.content\.(\d+)$/;
 const PREFIX_BINDING_ERROR_PATH_PATTERN = /messages\.(\d+)\.content\.(\d+)/;
 
 function thinkingReplayKey(block: ContentBlockParam): string | undefined {
@@ -1443,10 +1463,10 @@ function rememberPrefixBindingFailure(
 /** Identify a reported drop by the dropped block's replay key, falling back to its wire path. */
 function reportedDropKey(params: MessageCreateParamsStreaming, path: string | undefined): string | undefined {
 	if (path === undefined) return undefined;
-	const match = INPUT_TRANSFORMATION_PATH_PATTERN.exec(path);
-	if (match) {
-		const content = params.messages[Number(match[1])]?.content;
-		const block = Array.isArray(content) ? content[Number(match[2])] : undefined;
+	const coordinate = parseAnthropicInputTransformationPath(path);
+	if (coordinate) {
+		const content = params.messages[coordinate.messageIndex]?.content;
+		const block = Array.isArray(content) ? content[coordinate.blockIndex] : undefined;
 		const key = block ? thinkingReplayKey(block) : undefined;
 		if (key) return key;
 	}
@@ -1898,6 +1918,19 @@ const streamAnthropicOnce = (
 							resendSystemAndTools: isOAuthToken,
 						})
 					: undefined;
+			const cacheSessionId =
+				!transport &&
+				!threadTurn &&
+				!options?.client &&
+				!isCopilot &&
+				!vertexRawPredict &&
+				!model.compat.bedrockMessagesApi &&
+				!options?.prewarm &&
+				providerSessionState
+					? options?.sessionId
+					: undefined;
+			const cacheLookback = cacheSessionId ? resolvePromptCacheLookback(model) : undefined;
+			let secondaryCacheMarker: SecondaryCacheMarker | undefined;
 			let replayResponse: AnthropicResponseReplay | undefined;
 			const wireRequestDump = (body: MessageCreateParamsStreaming): RawHttpRequestDump => ({
 				provider: model.provider,
@@ -1964,6 +1997,7 @@ const streamAnthropicOnce = (
 				if (built.requestControls) output.requestControls = built.requestControls;
 				else delete output.requestControls;
 				replayResponse = built.replayResponse;
+				secondaryCacheMarker = built.secondaryCacheMarker;
 				// Counted by the encoder before `onPayload`: on the wire a demoted block is plain text.
 				demotedReasoningBlocks = built.demotedReasoningBlocks;
 				if (disableStrictTools) {
@@ -2330,6 +2364,39 @@ const streamAnthropicOnce = (
 					output.stopReason = "length";
 					break;
 				}
+				const cacheAttempt =
+					cacheLookback !== undefined &&
+					cacheSessionId &&
+					providerSessionState &&
+					!cacheKeepalive &&
+					!usingFallbackCredit &&
+					!serverSideFallback &&
+					!dropCacheControl &&
+					getCacheControl(model, options?.cacheRetention, isOAuthToken).cacheControl
+						? prepareAnthropicReturnCache(
+								providerSessionState.returnCache,
+								cacheSessionId,
+								Bun.SHA256.hash(
+									JSON.stringify([
+										model.provider,
+										baseUrl,
+										isOAuthToken,
+										apiKey,
+										options?.credentialId,
+										wireParams.model,
+										cacheRouteHeaders(clientDefaultHeaders, requestHeaders, isOAuthToken && !!claudeCodeTurn),
+									]),
+									"hex",
+								),
+								wireParams,
+								cacheLookback,
+								secondaryCacheMarker,
+								isOAuthToken,
+							)
+						: undefined;
+				const sentParams = cacheAttempt?.body ?? wireParams;
+				if (cacheAttempt && rawRequestDump) rawRequestDump.body = sentParams;
+				let envelopeIsCoherent = true;
 				const sendStream = (body: MessageCreateParams): Promise<AnthropicStreamResponse> => {
 					const clientStart = options?.dumpRefusals ? performance.now() : undefined;
 					return getAnthropicStreamResponse(
@@ -2338,6 +2405,11 @@ const streamAnthropicOnce = (
 						rawSseObserver,
 						clientStart,
 						fetchStarts,
+						cacheAttempt
+							? () => {
+									envelopeIsCoherent = false;
+								}
+							: undefined,
 					);
 				};
 				let capture: AnthropicRefusalCapture | undefined;
@@ -2357,7 +2429,7 @@ const streamAnthropicOnce = (
 					// Cleared per attempt: one that throws before its response must not keep the last id.
 					output.requestId = undefined;
 					try {
-						streamResponse = await sendStream({ ...wireParams, stream: true });
+						streamResponse = await sendStream({ ...sentParams, stream: true });
 					} catch (error) {
 						if (error instanceof AnthropicConnectionTimeoutError && !activeAbortTracker.wasCallerAbort()) {
 							throw firstEventTimeoutAbortError;
@@ -2423,6 +2495,10 @@ const streamAnthropicOnce = (
 					};
 					// A compaction block is complete at content_block_start; held until the stop reason confirms it.
 					let compactionPayload: AnthropicCompactionPayload | undefined;
+					const reportUnusableEnvelope = (detail: string): void => {
+						envelopeIsCoherent = false;
+						reportAnthropicEnvelopeAnomaly(detail);
+					};
 
 					// Pings count as progress only after a real event and within a bounded window (#4900).
 					let sawNonPingEvent = false;
@@ -2470,17 +2546,25 @@ const streamAnthropicOnce = (
 					});
 					for await (const event of drainedAnthropicStream) {
 						sawEvent = true;
+						if (
+							cacheAttempt &&
+							event.type !== "ping" &&
+							((event.type !== "message_delta" && Object.hasOwn(event, "input_transformations")) ||
+								("index" in event && (!Number.isSafeInteger(event.index) || event.index < 0)))
+						)
+							envelopeIsCoherent = false;
 
 						if (event.type === "message_start") {
 							if (sawMessageStart) {
 								// A transparent reconnect spliced a fresh envelope onto the stream:
 								// keep the original message; replayed blocks are dropped below.
-								reportAnthropicEnvelopeAnomaly("duplicate message_start event");
+								reportUnusableEnvelope("duplicate message_start event");
 								sawSplicedEnvelope = true;
 								continue;
 							}
 							sawMessageStart = true;
 							const startMessage = event.message;
+							cacheAttempt?.observeStart(startMessage);
 							if (startMessage?.id) output.responseId = startMessage.id;
 							applyReportedInputTransformations(
 								output,
@@ -2516,13 +2600,13 @@ const streamAnthropicOnce = (
 						if (!ANTHROPIC_MESSAGE_EVENTS.has(event.type)) continue;
 						if (sawTerminalEnvelope) {
 							// E.g. a spliced reconnect's second envelope must not overwrite the completed message.
-							reportAnthropicEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
+							reportUnusableEnvelope(`received ${event.type} after terminal stop signal`);
 							continue;
 						}
 
 						if (event.type === "content_block_start") {
 							if (openBlocks.has(event.index)) {
-								reportAnthropicEnvelopeAnomaly(`duplicate content_block_start index ${event.index}`);
+								reportUnusableEnvelope(`duplicate content_block_start index ${event.index}`);
 								continue;
 							}
 							if (sawSplicedEnvelope && closedBlockIndexes.has(event.index)) {
@@ -2532,14 +2616,16 @@ const streamAnthropicOnce = (
 								openBlock(event.index, "ignored");
 								continue;
 							}
+							if (closedBlockIndexes.has(event.index)) envelopeIsCoherent = false;
 							const contentBlock = event.content_block;
 							if (!contentBlock?.type) {
-								reportAnthropicEnvelopeAnomaly("content_block_start missing content_block payload");
+								reportUnusableEnvelope("content_block_start missing content_block payload");
 								continue;
 							}
 							if (!firstTokenTime) firstTokenTime = performance.now();
 							const blockIndex = { [kStreamingBlockIndex]: event.index };
 							if (contentBlock.type === "fallback") {
+								envelopeIsCoherent = false;
 								// Persisted even without the opt-in (a gateway can opt in for the
 								// client): replay needs it to tell the two models' reasoning apart.
 								const fallback = parseAnthropicFallbackWireBlock(contentBlock);
@@ -2569,6 +2655,7 @@ const streamAnthropicOnce = (
 								if (thinking)
 									stream.push({ type: "thinking_delta", contentIndex, delta: thinking, partial: output });
 							} else if (contentBlock.type === "redacted_thinking") {
+								if (typeof contentBlock.data !== "string") envelopeIsCoherent = false;
 								openBlock(event.index, "redactedThinking", {
 									type: "redactedThinking",
 									data: contentBlock.data,
@@ -2581,6 +2668,7 @@ const streamAnthropicOnce = (
 										? contentBlock.name !== "web_search"
 										: contentBlock.type !== "web_search_tool_result"))
 							) {
+								envelopeIsCoherent = false;
 								openBlock(event.index, "anthropicServerTool", {
 									type: "anthropicServerTool",
 									block: { ...contentBlock },
@@ -2601,40 +2689,43 @@ const streamAnthropicOnce = (
 								});
 								pushToolCallEvent({ type: "toolcall_start", contentIndex, partial: output });
 							} else if (contentBlock.type === "compaction") {
+								envelopeIsCoherent = false;
 								compactionPayload = parseAnthropicCompactionBlock(contentBlock, sourceModel.provider);
 								openBlock(event.index, "compaction");
 							} else {
+								envelopeIsCoherent = false;
 								openBlock(event.index, "ignored");
 							}
 						} else if (event.type === "content_block_delta") {
+							if (event.replayed) envelopeIsCoherent = false;
 							const open = openBlocks.get(event.index);
 							if (!open) {
-								reportAnthropicEnvelopeAnomaly(
-									`received content_block_delta for unopened index ${event.index}`,
-								);
+								reportUnusableEnvelope(`received content_block_delta for unopened index ${event.index}`);
 								continue;
 							}
 							if (open.kind === "ignored") continue;
 							const delta = event.delta;
 							if (!delta?.type) {
-								reportAnthropicEnvelopeAnomaly("content_block_delta missing delta payload");
+								reportUnusableEnvelope("content_block_delta missing delta payload");
 								continue;
 							}
 							const block = blocks[open.contentIndex];
 							const contentIndex = open.contentIndex;
 							if (delta.type === "text_delta") {
 								if (block?.type !== "text") {
-									reportAnthropicEnvelopeAnomaly(`received text_delta for ${open.kind} block`);
+									reportUnusableEnvelope(`received text_delta for ${open.kind} block`);
 									continue;
 								}
+								if (typeof delta.text !== "string") envelopeIsCoherent = false;
 								streamedReplayUnsafeContent = true;
 								block.text += delta.text;
 								stream.push({ type: "text_delta", contentIndex, delta: delta.text, partial: output });
 							} else if (delta.type === "thinking_delta") {
 								if (block?.type !== "thinking") {
-									reportAnthropicEnvelopeAnomaly(`received thinking_delta for ${open.kind} block`);
+									reportUnusableEnvelope(`received thinking_delta for ${open.kind} block`);
 									continue;
 								}
+								if (typeof delta.thinking !== "string") envelopeIsCoherent = false;
 								streamedReplayUnsafeContent = true;
 								block.thinking += delta.thinking;
 								stream.push({ type: "thinking_delta", contentIndex, delta: delta.thinking, partial: output });
@@ -2644,9 +2735,10 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								if (block?.type !== "toolCall") {
-									reportAnthropicEnvelopeAnomaly(`received input_json_delta for ${open.kind} block`);
+									reportUnusableEnvelope(`received input_json_delta for ${open.kind} block`);
 									continue;
 								}
+								if (typeof delta.partial_json !== "string") envelopeIsCoherent = false;
 								streamedReplayUnsafeContent = true;
 								block[kStreamingPartialJson] += delta.partial_json;
 								const throttled = parseStreamingJsonThrottled(
@@ -2665,9 +2757,10 @@ const streamAnthropicOnce = (
 								});
 							} else if (delta.type === "signature_delta") {
 								if (block?.type !== "thinking") {
-									reportAnthropicEnvelopeAnomaly(`received signature_delta for ${open.kind} block`);
+									reportUnusableEnvelope(`received signature_delta for ${open.kind} block`);
 									continue;
 								}
+								if (typeof delta.signature !== "string") envelopeIsCoherent = false;
 								streamedReplayUnsafeContent = true;
 								// A block-start signature (some compatible endpoints) is a fallback
 								// the first native delta replaces, not a prefix of it.
@@ -2675,23 +2768,32 @@ const streamAnthropicOnce = (
 									? `${block.thinkingSignature ?? ""}${delta.signature}`
 									: delta.signature;
 								open.signatureDeltaStarted = true;
+							} else {
+								envelopeIsCoherent = false;
 							}
 						} else if (event.type === "content_block_stop") {
+							if (event.incomplete) envelopeIsCoherent = false;
 							const open = openBlocks.get(event.index);
 							if (!open) {
-								reportAnthropicEnvelopeAnomaly(`received content_block_stop for unopened index ${event.index}`);
+								reportUnusableEnvelope(`received content_block_stop for unopened index ${event.index}`);
 								continue;
 							}
 							openBlocks.delete(event.index);
 							if (open.kind === "ignored") continue;
 							const block = blocks[open.contentIndex];
 							if (open.kind !== "compaction" && (!block || block.type !== open.kind)) {
-								reportAnthropicEnvelopeAnomaly(`content_block_stop kind mismatch for index ${event.index}`);
+								reportUnusableEnvelope(`content_block_stop kind mismatch for index ${event.index}`);
 								continue;
 							}
 							closedBlockIndexes.add(event.index);
 							if (block) finalizeStreamBlock(block, open.contentIndex);
+							if (
+								block?.type === "toolCall" &&
+								(!isRecord(block.arguments) || Object.hasOwn(block.arguments, "__parseError"))
+							)
+								envelopeIsCoherent = false;
 						} else if (event.type === "message_delta") {
+							cacheAttempt?.observeDelta(event);
 							// Copilot reports the per-request charge as a top-level `copilot_usage` field.
 							if (resolveCatalogPolicy(model).reportsAiu === true) applyCopilotUsageFrame(output.usage, event);
 							const delta = event.delta;
@@ -2725,7 +2827,7 @@ const streamAnthropicOnce = (
 										output.fallbackCreditHandle = {
 											token: stopDetails.fallback_credit_token,
 											prefillClaim: stopDetails.fallback_has_prefill_claim,
-											params: structuredClone(params),
+											params: structuredClone(cacheAttempt ? sentParams : params),
 											betas: Array.from(requestExtraBetas),
 											betaHeader: sentBetaHeader,
 											expiresAt: Date.now() + FALLBACK_CREDIT_TTL_MS,
@@ -2772,6 +2874,7 @@ const streamAnthropicOnce = (
 					}
 					// A stop_reason arrived, only the trailing frame is missing: best-effort.
 					if (!sawMessageStop) reportAnthropicEnvelopeAnomaly("stream ended before message_stop");
+					envelopeIsCoherent &&= sawMessageStop && openBlocks.size === 0;
 					for (const [openIndex, open] of openBlocks) {
 						reportAnthropicEnvelopeAnomaly(
 							`stream ended with an unterminated ${open.kind} block at index ${openIndex}`,
@@ -2793,6 +2896,7 @@ const streamAnthropicOnce = (
 						}
 						throw error;
 					}
+					if (envelopeIsCoherent) cacheAttempt?.confirm();
 					capture?.discard();
 					break;
 				} catch (streamError) {
@@ -2909,7 +3013,9 @@ const streamAnthropicOnce = (
 							model: model.id,
 							version: sentClaudeCodeVersion,
 						});
-						client = createClient(model, { ...clientArgs, disableStrictTools }).client;
+						const rebuilt = createClient(model, { ...clientArgs, disableStrictTools });
+						client = rebuilt.client;
+						clientDefaultHeaders = rebuilt.defaultHeaders;
 						// The version only changes client headers; a redemption keeps its frozen body.
 						if (!usingFallbackCredit) params = await prepareParams();
 						resetStreamOutputState("keepTransformations");
@@ -3131,6 +3237,7 @@ const streamAnthropicOnce = (
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
 					resetStreamOutputState("transient");
 				} finally {
+					cacheAttempt?.settle();
 					if (armedKeepalive) settleClaudeCacheKeepalive(armedKeepalive.sessionId, armedKeepalive.requestId);
 				}
 			}
@@ -3617,115 +3724,22 @@ function ensureMaxTokensForThinking(params: MessageCreateParamsStreaming, maxAll
 	thinking.budget_tokens = output.budgetTokens;
 }
 
-/** Whether `block` accepts a breakpoint: not reasoning, fallback or tool controls. */
-function isCacheableBlock(
-	block: ContentBlockParam,
-): block is Exclude<
-	ContentBlockParam,
-	{ type: "thinking" | "redacted_thinking" | "fallback" | "tool_addition" | "tool_removal" }
-> {
-	return (
-		block.type !== "thinking" &&
-		block.type !== "redacted_thinking" &&
-		block.type !== "fallback" &&
-		block.type !== "tool_addition" &&
-		block.type !== "tool_removal"
-	);
-}
-
-/** Put a breakpoint on `message`'s last cacheable block. */
-function applyCacheControlToMessage(message: MessageParam, cacheControl: AnthropicCacheControl): boolean {
-	if (typeof message.content === "string") {
-		message.content = [{ type: "text", text: message.content, cache_control: { ...cacheControl } }];
-		return true;
-	}
-	const blocks = message.content;
-	for (let index = blocks.length - 1; index >= 0; index--) {
-		const block = blocks[index];
-		if (!isCacheableBlock(block)) continue;
-		if ("cache_control" in block && block.cache_control != null) return false;
-		blocks[index] = { ...block, cache_control: { ...cacheControl } };
-		return true;
-	}
-	return false;
-}
-
-const ANTHROPIC_MAX_BREAKPOINTS = 4;
-const ANTHROPIC_DECIMATION_INTERVAL = 15;
-
-/**
- * Spend the breakpoints the head left on the message tail: newest message, every
- * 15th conversational turn, the newest before a per-call/turn-scoped mark, then the second-newest.
- */
-function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?: AnthropicCacheControl): void {
-	if (!cacheControl) return;
-	let headBreakpoints = 0;
-	for (const block of Array.isArray(params.system) ? params.system : []) {
-		if (typeof block !== "string" && block?.cache_control != null) headBreakpoints++;
-	}
-	for (const tool of Array.isArray(params.tools) ? params.tools : []) {
-		if (tool?.cache_control != null) headBreakpoints++;
-	}
-	const messageBudget = Math.max(0, ANTHROPIC_MAX_BREAKPOINTS - headBreakpoints);
-	if (messageBudget <= 0 || params.messages.length === 0) return;
-	// The `Continue.` pad after a trailing assistant is absent from the next
-	// turn, so the rolling window anchors on the real assistant before it.
-	const trailingIndex = params.messages.length - 1;
-	const trailingMessage = params.messages[trailingIndex];
-	const hasTrailingAssistantPad =
-		trailingMessage?.role === "user" &&
-		trailingMessage.content === "Continue." &&
-		!isConversationalUser(trailingMessage) &&
-		params.messages[trailingIndex - 1]?.role === "assistant";
-	const messageEnd = hasTrailingAssistantPad ? trailingIndex - 1 : trailingIndex;
-
-	// One backward walk finds the first mark and counts conversational turns before it.
-	let markIndex = -1;
-	let stableUserTurns = 0;
-	const trailingCandidates: number[] = [];
-	for (let index = messageEnd; index >= 0; index--) {
-		const message = params.messages[index];
-		if (!message) continue;
-		if (message.clear_at === "next_user_message" || isPerCallContextMessage(message)) {
-			markIndex = index;
-			stableUserTurns = 0;
-			continue;
-		}
-		// Control messages and reasoning-only replies hold no breakpoint: neither may take a tail slot.
-		if (
-			trailingCandidates.length < 2 &&
-			(typeof message.content === "string" || message.content.some(isCacheableBlock))
-		) {
-			trailingCandidates.push(index);
-		}
-		if (isConversationalUser(message)) stableUserTurns++;
-	}
-	const stableMessageEnd = markIndex === -1 ? messageEnd : markIndex - 1;
-
-	let appliedCount = 0;
-	const decorate = (index: number): void => {
-		const message = params.messages[index];
-		if (appliedCount < messageBudget && message && applyCacheControlToMessage(message, cacheControl)) {
-			appliedCount++;
-		}
-	};
-	if (trailingCandidates.length > 0) decorate(trailingCandidates[0]);
-	// Checkpoints are generated newest-first on demand; re-decorating a message is a no-op.
-	if (stableUserTurns >= ANTHROPIC_DECIMATION_INTERVAL) {
-		let turnsSinceCheckpoint = stableUserTurns % ANTHROPIC_DECIMATION_INTERVAL;
-		for (let index = stableMessageEnd; index >= 0 && appliedCount < messageBudget; index--) {
-			const message = params.messages[index];
-			if (!message || !isConversationalUser(message)) continue;
-			if (turnsSinceCheckpoint > 0) {
-				turnsSinceCheckpoint--;
-				continue;
-			}
-			turnsSinceCheckpoint = ANTHROPIC_DECIMATION_INTERVAL - 1;
-			decorate(index);
-		}
-	}
-	if (stableMessageEnd < messageEnd && stableMessageEnd >= 0) decorate(stableMessageEnd);
-	for (const index of trailingCandidates) decorate(index);
+function cacheRouteHeaders(
+	defaults: Record<string, string> | undefined,
+	overrides: Record<string, string> | undefined,
+	claudeCodeAttribution: boolean,
+): [string, string][] {
+	const headers = mergeHeaders(defaults, overrides);
+	return Object.entries(headers)
+		.map(([name, value]): [string, string] => [name.toLowerCase(), value])
+		.filter(
+			([name]) =>
+				!claudeCodeAttribution ||
+				(name !== "x-client-request-id" &&
+					name !== "x-claude-code-prompt-id" &&
+					name !== "x-claude-code-sandy-plover"),
+		)
+		.sort(([a], [b]) => a.localeCompare(b));
 }
 
 /** Anchor cache_control on the stable head (last non-deferred tool, last stable system block). */
@@ -4115,6 +4129,7 @@ type AnthropicResponseReplay = (message: AssistantMessage) => MessageParam | und
 /** A built request body plus what its turn needs after the response. */
 type AnthropicBuiltParams = {
 	params: MessageCreateParamsStreaming;
+	secondaryCacheMarker?: SecondaryCacheMarker;
 	requestControls: AnthropicRequestControls | undefined;
 	/** Other models' reasoning blocks the history replays as text, reported on a refusal. */
 	demotedReasoningBlocks: number;
@@ -4583,10 +4598,11 @@ function buildParams(
 
 	disableThinkingIfToolChoiceForced(params, model);
 	ensureMaxTokensForThinking(params, maxOutputTokens);
-	applyPromptCaching(params, cacheControl);
+	const secondaryCacheMarker = applyPromptCaching(params, cacheControl);
 
 	return {
 		params,
+		secondaryCacheMarker,
 		requestControls,
 		demotedReasoningBlocks,
 		replayResponse: message =>

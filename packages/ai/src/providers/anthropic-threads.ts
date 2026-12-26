@@ -38,15 +38,16 @@ import * as AIError from "../error";
 import type { Model } from "../types";
 import { normalizeExtraBetas } from "./anthropic-headers";
 import { claudeBillingHeaderPrefix } from "./claude-code-fingerprint";
-import type {
-	CacheControlEphemeral,
-	ContentBlockParam,
-	ImageBlockParam,
-	MessageCreateParamsStreaming,
-	MessageParam,
-	TextBlockParam,
-	ToolResultBlockParam,
-	ToolUseBlockParam,
+import {
+	ANTHROPIC_MAX_BREAKPOINTS,
+	type CacheControlEphemeral,
+	type ContentBlockParam,
+	type ImageBlockParam,
+	type MessageCreateParamsStreaming,
+	type MessageParam,
+	type TextBlockParam,
+	type ToolResultBlockParam,
+	type ToolUseBlockParam,
 } from "./anthropic-wire";
 
 /**
@@ -475,9 +476,6 @@ function continueBreakpoints(appended: MessageParam[]): MessageParam[] {
 	);
 }
 
-/** Cache breakpoints Anthropic counts per request, system and tools included. */
-const MAX_REQUEST_BREAKPOINTS = 4;
-
 function headBreakpoints(params: MessageCreateParamsStreaming): number {
 	let count = 0;
 	if (Array.isArray(params.system)) {
@@ -547,7 +545,7 @@ function bridgeBreakpoints(params: MessageCreateParamsStreaming, storedLength: n
 			}
 		}
 	}
-	const budget = MAX_REQUEST_BREAKPOINTS - headBreakpoints(params);
+	const budget = ANTHROPIC_MAX_BREAKPOINTS - headBreakpoints(params);
 	if (!template || !first || marks.length === 0 || budget < 2) return messages;
 	const [fm, fb] = first;
 	if (marks.some(([m, b]) => m === fm && b === fb)) return messages;

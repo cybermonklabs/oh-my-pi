@@ -23,6 +23,9 @@ export const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-1
 /** Gates `thinking.display: "titles"`. */
 export const THINKING_DISPLAY_TITLES_BETA = "thinking-display-titles-2026-12-01";
 
+/** Cache breakpoints Anthropic counts per request, including system and tools. */
+export const ANTHROPIC_MAX_BREAKPOINTS = 4;
+
 /** Ephemeral prefix-cache breakpoint marker. */
 export type CacheControlEphemeral = {
 	type: "ephemeral";
@@ -465,6 +468,15 @@ export function parseAnthropicInputTransformations(value: unknown): ProviderInpu
 		transformations.push({ ...entry, type: entry.type });
 	}
 	return transformations;
+}
+
+const INPUT_TRANSFORMATION_PATH = /^messages\.(\d+)\.content\.(\d+)$/;
+
+export function parseAnthropicInputTransformationPath(
+	path: string,
+): { messageIndex: number; blockIndex: number } | undefined {
+	const match = INPUT_TRANSFORMATION_PATH.exec(path);
+	if (match) return { messageIndex: Number(match[1]), blockIndex: Number(match[2]) };
 }
 
 export type ResponseMessage = {
