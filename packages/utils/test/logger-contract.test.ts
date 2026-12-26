@@ -254,6 +254,10 @@ describe("central logger file level and batching", () => {
 			["info", "before-crash-info"],
 			["debug", "before-crash-debug"],
 			["error", "Uncaught exception"],
+			// The hard exit arms the kernel's shutdown watchdog and says so before it flushes, so this
+			// record is on disk and is last: written before the flush on purpose, since the flush
+			// itself writes to a descriptor that can block.
+			["debug", "Hard exit; kernel watchdog armed"],
 		]);
 	});
 
@@ -262,6 +266,7 @@ describe("central logger file level and batching", () => {
 		expect((await readLogEntries(result.primaryDir)).map(entry => [entry.level, entry.message])).toEqual([
 			["info", "before-exit-info"],
 			["debug", "before-exit-debug"],
+			["debug", "Hard exit; kernel watchdog armed"],
 		]);
 	});
 });

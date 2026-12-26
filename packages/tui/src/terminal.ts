@@ -3283,14 +3283,14 @@ export class ProcessTerminal implements Terminal {
 		}
 
 		if (process.platform === "win32") {
-			void postmortem.quit(129, { drainStdout: false });
+			void postmortem.exitAfterCleanup(129, { exit: "native", drainStdout: false });
 			return;
 		}
 		try {
 			process.kill(process.pid, "SIGHUP");
 		} catch (signalErr) {
 			logger.error("Failed to deliver terminal disconnect signal; exiting directly", { err: signalErr });
-			void postmortem.quit(129);
+			void postmortem.exitAfterCleanup(129, { exit: "native" });
 		}
 	}
 

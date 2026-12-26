@@ -8937,11 +8937,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #quitHostOwned(code: number): Promise<void> {
+		if (postmortem.isProcessExitGuarded()) return postmortem.exitAfterCleanup(code, { exit: "native" });
 		try {
 			await postmortem.quit(code);
 		} catch {
-			// Extension loading guards process.exit; cleanup already ran before
-			// the guarded exit throws, so host shutdown can use the native exit.
+			// This host-owned exit still has to terminate if the graceful path fails.
 			postmortem.exitProcess(code);
 		}
 	}
@@ -9094,11 +9094,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (activeProfile) cmd.push("--profile", activeProfile);
 		await postmortem.cleanup();
 		await postmortem.drainStdout();
+		// A signal can claim shutdown while stdout drains. Leave the process to its exit cleanup.
+		if (postmortem.isShutdownRequested()) return;
 		if (process.platform !== "win32") {
+			// `alarm(2)` survives exec. If exec returns, restore the time left on any suspended alarm.
+			// See `postmortem.suspendShutdownWatchdog` for the limit of the final exec window.
+			const suspended = postmortem.suspendShutdownWatchdog();
 			try {
 				execReplace(cmd); // never returns on success
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${err instanceof Error ? err.message : err}`)}\n`);
+			} finally {
+				postmortem.resumeShutdownWatchdog(suspended);
 			}
 		}
 		try {

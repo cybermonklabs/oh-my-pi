@@ -6,11 +6,16 @@
  * allow reliably releasing resources or shutting down subprocesses, files, sockets, etc.
  */
 
+import { dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
 import { APP_NAME } from "./dirs";
 import * as logger from "./logger";
 import { restoreTerminalStderr } from "./stderr-guard";
 import { toError } from "./type-guards";
+
+/** `SIGALRM`, and the handler value that restores a signal's default action. */
+const SIGALRM = 14;
+const SIG_DFL = 0;
 
 // Cleanup reasons, in order of priority/meaning.
 export enum Reason {
@@ -41,13 +46,40 @@ interface CleanupRegistration {
 /** The deadline of one cleanup pass, which callbacks with their own `deadlineMs` hold open. */
 interface CleanupPassDeadline {
 	/**
-	 * Keep the pass open until `pending` settles, for at most `deadlineMs`. A
-	 * `waitMessage` is printed to stderr if the pass is still waiting on it once
-	 * every other callback has finished.
+	 * Open a hold of `deadlineMs` on the pass, before the work it covers starts: a callback's
+	 * synchronous work runs under its own allowance, not under whatever bound the pass had before it
+	 * was registered. Returns a function to bind the hold to the work's promise, which closes it when
+	 * that settles; binding nothing closes it at once. A `waitMessage` is printed to stderr if the
+	 * pass is still waiting on this hold once every other callback has finished.
+	 * `openHold` returns a no-op binding function and grants no time if the pass has settled or
+	 * ended, or if `deadlineMs` is non-finite or non-positive.
 	 */
-	extend(pending: Promise<unknown>, deadlineMs: number, waitMessage?: string): void;
+	openHold(deadlineMs: number, waitMessage?: string): (pending: Promise<unknown> | void) => void;
 	/** Whether a callback with its own deadline still holds the pass open. */
 	extended(): boolean;
+}
+
+type CleanupDiagnostic = { kind: "failure"; reason: unknown; id?: string } | { kind: "timeout"; reason: Reason };
+
+function reportCleanupDiagnostic(diagnostic: CleanupDiagnostic): void {
+	try {
+		if (diagnostic.kind === "timeout") {
+			logger.error("Cleanup deadline exceeded; proceeding with exit", { reason: diagnostic.reason });
+			return;
+		}
+		const { reason, id } = diagnostic;
+		const err = toError(reason);
+		const context: Record<string, unknown> = { err, stack: err.stack };
+		if (id !== undefined) context.id = id;
+		logger.error("Cleanup callback failed", context);
+	} catch {
+		// An unreportable callback error cannot replace the pass's outcome.
+	}
+}
+
+function recordCleanupDiagnostic(diagnostic: CleanupDiagnostic): void {
+	if (activeCleanupDiagnostics) activeCleanupDiagnostics.push(diagnostic);
+	else reportCleanupDiagnostic(diagnostic);
 }
 
 // Active cleanup callbacks in registration order. Registrations survive
@@ -63,10 +95,18 @@ let activeCleanupKeepAlive = false;
 let activeLatePromises: Promise<void>[] | undefined;
 // The late callbacks of the running pass that are not `afterOthers`: its `afterOthers` callbacks wait for them too.
 let activeLateOthers: Promise<void>[] | undefined;
+// Hold raw diagnostics until the active pass or its reserved exit continuation settles.
+let activeCleanupDiagnostics: CleanupDiagnostic[] | undefined;
 // Settles once every callback of the running pass that is not `afterOthers` has settled, late ones included.
 let activeOthersSettled: Promise<void> | undefined;
 // Deadline of the running pass, so callbacks invoked late can extend it too.
 let activePassDeadline: CleanupPassDeadline | undefined;
+interface ActiveCleanupPass {
+	watchdog: CleanupWatchdog;
+	diagnostics: CleanupDiagnostic[];
+	arm(): void;
+}
+let activePass: ActiveCleanupPass | undefined;
 const CLEANUP_DEADLINE_MS = 10_000;
 /**
  * Symbol stamped by the extension-load guard onto the throwing replacement it
@@ -104,6 +144,234 @@ function nativeHardExit(fn: HardExitFn | undefined): HardExitFn | undefined {
 }
 
 /**
+ * How long the shutdown may take past the allowance its cleanup pass asked for, before the kernel
+ * ends the process: the report and the exit, and nothing else, happen in this time.
+ *
+ * A shutdown is bounded by its pass's allowance plus this. The JavaScript deadline bounds only
+ * callbacks that give the thread back, and nothing bounded the rest until #16683: the runtime's own
+ * teardown runs inside the exit primitive (its SQLite databases are checkpointed and closed there),
+ * a synchronous callback can hold the thread through every timer, and a final write to a full pipe
+ * blocks where no timer runs either. Measured on release c849ea34: 6 of 36 omp processes stopped
+ * with SIGTERM were still alive 60 s later and needed SIGKILL, each with `[Stopped by SIGTERM]` and
+ * the recovery hint on its screen, which `exitAfterSignal` writes once its pass has settled.
+ */
+const HARD_EXIT_DEADLINE_SECONDS = 10;
+const HARD_EXIT_DEADLINE_MS = HARD_EXIT_DEADLINE_SECONDS * 1000;
+
+/**
+ * The longest a cleanup pass can hold the kernel's deadline open, however many holds it admits.
+ *
+ * Holds open one after another could otherwise postpone the exit for ever: each one re-arms the
+ * alarm as it opens, and a successor registered before the pass expires starts the count again.
+ * Nothing in this tree does that today — the OAuth refresher stops admitting work while it drains —
+ * so this bounds the registration API rather than a caller that exists. It leaves room for the
+ * longest allowance any caller registers (125 s) to open well into a pass.
+ *
+ * It is a cap on a chain, not on one hold, so it does not bring a stop under a supervisor's cutoff:
+ * the OAuth refresher's single 125 s hold arms the kernel at about 135 s, and a supervisor that
+ * reaches for SIGKILL at 60 s (systemd's `TimeoutStopSec`, the CLI restart's own wait) kills a
+ * process that is draining a refresh. That allowance is deliberate — losing a rotation in flight
+ * costs more than the kill — and it is the one case where a stop can outlast such a cutoff:
+ * everything else ends within the pass's 10 s deadline plus the 10 s exit window. An operator
+ * sizing a stop cutoff sizes it against the longest `deadlineMs` any registration asks for.
+ */
+const SHUTDOWN_WATCHDOG_MAX_MS = 180_000;
+
+interface CleanupWatchdog {
+	readonly baseDeadlineAt: number;
+	readonly capAt: number;
+	/** The selected absolute deadline before rounding or applying the floor. */
+	deadlineAt: number;
+}
+
+/**
+ * An expired deadline still arms for one second. `alarm(0)` would cancel the watchdog.
+ */
+const EXIT_WATCHDOG_MIN_SECONDS = 1;
+
+interface ExitWatchdogOps {
+	alarm(seconds: number): number;
+	signal(signal: number, handler: number): number;
+}
+
+let exitWatchdogOpsCache: ExitWatchdogOps | null | undefined;
+/** A test override of the libc ops; a fake records the seconds each arm requests. `undefined` reads libc. */
+let exitWatchdogOpsOverride: ExitWatchdogOps | null | undefined;
+/** The expiry requested from the kernel, after rounding up to whole seconds. */
+let armedWatchdog: { expiresAt: number; capAt: number | undefined } | undefined;
+
+/** `alarm(2)` and `signal(2)`; `null` where they cannot be reached, which leaves the watchdog inert. */
+function exitWatchdogOps(): ExitWatchdogOps | null {
+	if (exitWatchdogOpsOverride !== undefined) return exitWatchdogOpsOverride;
+	if (exitWatchdogOpsCache !== undefined) return exitWatchdogOpsCache;
+	exitWatchdogOpsCache = null;
+	// Windows has no alarm(2); a hard exit there ends the process without this.
+	if (process.platform === "win32") return exitWatchdogOpsCache;
+	// The platform loader's search path and preload rules apply, including LD_LIBRARY_PATH and LD_PRELOAD.
+	const candidates =
+		process.platform === "darwin" ? ["libSystem.B.dylib", "/usr/lib/libSystem.B.dylib"] : ["libc.so.6", "libc.so"];
+	for (const candidate of candidates) {
+		try {
+			const libc = dlopen(candidate, {
+				alarm: { args: [FFIType.u32], returns: FFIType.u32 },
+				signal: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.ptr },
+			});
+			exitWatchdogOpsCache = libc.symbols as unknown as ExitWatchdogOps;
+			return exitWatchdogOpsCache;
+		} catch {
+			// Try the next candidate; the watchdog stays inert if none load.
+		}
+	}
+	return exitWatchdogOpsCache;
+}
+
+/** Substitute the kernel-alarm ops, for a test that asserts the seconds each arm requests. Restores on `undefined`. */
+export function setExitWatchdogOpsForTest(ops: ExitWatchdogOps | null | undefined): void {
+	exitWatchdogOpsOverride = ops;
+	armedWatchdog = undefined;
+}
+
+/**
+ * Ask the kernel to end this process in `seconds`, or cancel at `0`: `SIGALRM` restored to its
+ * default action, which terminates, then `alarm(seconds)`, which replaces any alarm pending.
+ *
+ * No timer of this process can bound its own shutdown. A synchronous cleanup callback blocks the
+ * thread that would run the deadline, and the exit primitive does not return at all, so no callback,
+ * worker message or `setTimeout` of ours runs again (measured: a worker thread armed and
+ * acknowledged before the exit still never fired). The kernel's timer needs no thread, no event loop
+ * and no allocation, and it keeps running while this process is blocked in an interruptible syscall.
+ * A process that ends first never reaches the alarm, so a normal exit keeps its own status; one the
+ * alarm ends dies by `SIGALRM` (status 142), which a parent waiting for the process reads as gone,
+ * as `SIGKILL` is.
+ *
+ * Two FFI details are load-bearing. `signal(SIGALRM, SIG_DFL)` must come first: in Bun 1.4.5 an
+ * `alarm()` with no handler installed is a no-op, and it also undoes a `trap "" ALRM` this process
+ * could have inherited, which would otherwise swallow the signal. What it cannot beat: a caller that
+ * blocks `SIGALRM` in its signal mask defers the kill (no code in this tree does); a thread parked in
+ * an uninterruptible `D`-state syscall takes neither `SIGALRM` nor `SIGKILL` until it leaves that
+ * state; and a synchronous callback blocks the work that would register a longer allowance, so a
+ * block past the bound then running ends the process before that allowance exists (measured: a 3 s
+ * block, then the drain's 125 s hold arming at 3.002 s — a 20 s block would not have got there).
+ *
+ * Only a process that installed the signal handlers arms this, and only from its main thread: a host
+ * that embeds this module keeps its own lifecycle, and `alarm(2)` is process-wide, so a worker's
+ * teardown must not set a deadline for the process around it.
+ */
+function setWatchdogSeconds(seconds: number, mode: "set" | "tighten" = "set", capAt = armedWatchdog?.capAt): void {
+	if (!processHandlersInstalled || !Bun.isMainThread) return;
+	const libc = exitWatchdogOps();
+	if (!libc) return;
+	const wanted = Math.max(0, Math.ceil(seconds));
+	const now = performance.now();
+	if (wanted > 0 && armedWatchdog && capAt !== undefined && now >= capAt) return;
+	if (
+		wanted > 0 &&
+		mode === "tighten" &&
+		armedWatchdog &&
+		armedWatchdog.expiresAt > now &&
+		armedWatchdog.expiresAt <= now + wanted * 1000
+	) {
+		// Keep an earlier alarm. Reading and restoring it rounds up and could renew a one-second arm.
+		return;
+	}
+	try {
+		libc.signal(SIGALRM, SIG_DFL);
+		// A hard exit can inherit an alarm we did not arm. Reading it cancels it, so restore
+		// the shorter bound. An alarm we armed ourselves already has a known expiry.
+		const remaining = mode === "tighten" && !armedWatchdog ? libc.alarm(0) : 0;
+		const armed = remaining > 0 ? Math.min(remaining, wanted) : wanted;
+		libc.alarm(armed);
+		armedWatchdog = armed > 0 ? { expiresAt: performance.now() + armed * 1000, capAt } : undefined;
+	} catch {
+		// A watchdog that cannot be armed must not stop the shutdown it guards.
+	}
+}
+
+function createCleanupWatchdog(): CleanupWatchdog {
+	const startedAt = performance.now();
+	const baseDeadlineAt = startedAt + CLEANUP_DEADLINE_MS + HARD_EXIT_DEADLINE_MS;
+	const capAt = startedAt + SHUTDOWN_WATCHDOG_MAX_MS + HARD_EXIT_DEADLINE_MS;
+	return { baseDeadlineAt, capAt, deadlineAt: baseDeadlineAt };
+}
+
+/** Apply a deadline already selected by the pass. A spent deadline may only tighten the alarm. */
+function armWatchdogForPass(watchdog: CleanupWatchdog): void {
+	const remainingSeconds = (watchdog.deadlineAt - performance.now()) / 1000;
+	setWatchdogSeconds(
+		Math.max(EXIT_WATCHDOG_MIN_SECONDS, remainingSeconds),
+		remainingSeconds <= 0 ? "tighten" : "set",
+		watchdog.capAt,
+	);
+}
+
+/** Give the report and exit up to 10 s from the time that remains on the pass's deadline. */
+function armExitWindow(deadlineAt: number): void {
+	const remainingSeconds = (deadlineAt - performance.now()) / 1000;
+	setWatchdogSeconds(
+		Math.min(HARD_EXIT_DEADLINE_SECONDS, Math.max(EXIT_WATCHDOG_MIN_SECONDS, remainingSeconds)),
+		"tighten",
+	);
+}
+
+export interface SuspendedShutdownWatchdog {
+	readonly seconds: number;
+	readonly capAt: number | undefined;
+}
+
+/**
+ * Cancel the kernel alarm and return its remaining seconds and original cap. `alarm(2)` survives
+ * `execvp(3)`, so the restart suspends it immediately before replacing the process image.
+ *
+ * `execvp` does not return on success, so every return from it is a failure, and the caller gives
+ * the deadline back with {@link resumeShutdownWatchdog}: a shutdown already running must not lose
+ * its bound because a restart tried to exec and could not (measured: a missing executable left a
+ * pending callback blocked and the process alive to its supervisor's kill).
+ *
+ * A signal delivered between the suspend and `execve` is lost with the old image, and this does not
+ * close that: the replacement keeps the pid and runs on. Blocking the signal across the gap would
+ * make it worse rather than better, because `execve` keeps both the signal mask and any pending
+ * signal: the replacement would start with that signal blocked and pending, unable to be stopped by
+ * it at all, and a restart that execs a different build (a version switch, which is what restarts
+ * are for) could not be relied on to unblock it. The gap is one syscall wide and the caller that
+ * opens it is the restart, which is itself a stop-and-start; what the operator loses is the
+ * distinction between the two.
+ */
+export function suspendShutdownWatchdog(): SuspendedShutdownWatchdog | undefined {
+	if (!processHandlersInstalled || !Bun.isMainThread) return undefined;
+	const libc = exitWatchdogOps();
+	if (!libc) return undefined;
+	try {
+		const seconds = libc.alarm(0);
+		const capAt = armedWatchdog?.capAt;
+		armedWatchdog = undefined;
+		return seconds > 0 ? { seconds, capAt } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Give back the deadline {@link suspendShutdownWatchdog} took, still subject to its original cap. */
+export function resumeShutdownWatchdog(suspended: SuspendedShutdownWatchdog | undefined): void {
+	if (!suspended) return;
+	const { seconds, capAt } = suspended;
+	const remaining =
+		capAt === undefined
+			? seconds
+			: Math.min(seconds, Math.max(EXIT_WATCHDOG_MIN_SECONDS, (capAt - performance.now()) / 1000));
+	setWatchdogSeconds(remaining, "set", capAt);
+}
+
+/**
+ * Bound the hard exit without lengthening a window the shutdown is already in: the report and the
+ * exit share one {@link HARD_EXIT_DEADLINE_SECONDS}, so a report that spent 7 s of it leaves the
+ * exit 3, not another 10. A caller that exits on its own, with no shutdown window running, gets the
+ * full bound.
+ */
+function armHardExitWatchdog(): void {
+	setWatchdogSeconds(HARD_EXIT_DEADLINE_SECONDS, "tighten");
+}
+
+/**
  * Hard-exit the process through the native primitive, resolved on every call.
  *
  * The native exit is deliberately re-resolved here rather than bound at module
@@ -125,9 +393,13 @@ function nativeHardExit(fn: HardExitFn | undefined): HardExitFn | undefined {
  *
  * Buffered log records are written first: `reallyExit` skips the `exit` event
  * the logger otherwise flushes on, which would drop the last batch on every
- * signal and fatal exit.
+ * signal and fatal exit. The watchdog is armed before that flush, which writes
+ * to a file descriptor that can itself block, and the record it writes names
+ * the bound, so a process the kernel ends here says so in its log.
  */
 export function exitProcess(code: number): never {
+	armHardExitWatchdog();
+	logger.debug("Hard exit; kernel watchdog armed", { code, deadlineSeconds: HARD_EXIT_DEADLINE_SECONDS });
 	logger.flush();
 	const reallyExit = nativeHardExit(typeof process.reallyExit === "function" ? process.reallyExit : undefined);
 	const exit = nativeHardExit(process.exit as HardExitFn);
@@ -145,6 +417,9 @@ export function exitProcess(code: number): never {
 	throw new Error(`exitProcess(${code}) failed to terminate the process`);
 }
 let cleanupPromise: Promise<void> | undefined;
+// Published before starting exit callbacks or scheduling the handoff from a running manual pass.
+let shutdownCleanup: Promise<void> | undefined;
+let invokingCleanupCallback = false;
 let stdioDisconnectRegistrations = 0;
 
 /** User-facing command printed after fatal or SIGTERM cleanup so interrupted work can be resumed. */
@@ -158,6 +433,12 @@ export interface FatalRecoveryHint {
 type FatalRecoveryHintProvider = () => FatalRecoveryHint | undefined;
 const fatalRecoveryHintProviders = new Set<FatalRecoveryHintProvider>();
 
+/** Whether {@link invokeCleanup} will run this registration in this pass, rather than skip it. */
+function willInvoke(registration: CleanupRegistration, keepAlive: boolean, pass: number): boolean {
+	if (registration.cancelled || registration.lastPass === pass) return false;
+	return !(registration.exitOnly && keepAlive);
+}
+
 function invokeCleanup(
 	registration: CleanupRegistration,
 	reason: Reason,
@@ -167,7 +448,13 @@ function invokeCleanup(
 	if (registration.cancelled || registration.lastPass === pass) return;
 	if (registration.exitOnly && keepAlive) return;
 	registration.lastPass = pass;
-	return registration.callback(reason);
+	const wasInvoking = invokingCleanupCallback;
+	invokingCleanupCallback = true;
+	try {
+		return registration.callback(reason);
+	} finally {
+		invokingCleanupCallback = wasInvoking;
+	}
 }
 
 /**
@@ -184,25 +471,87 @@ function invokeCleanup(
  * Returns a Promise that settles after all cleanups complete or error out.
  */
 function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
+	if (shutdownCleanup) return shutdownCleanup;
 	switch (cleanupStage) {
 		case "idle":
-			cleanupStage = "running";
-			break;
-		case "running":
-			return cleanupPromise ?? Promise.resolve();
+			return startCleanup(reason, keepAlive);
+		case "running": {
+			const running = cleanupPromise ?? Promise.resolve();
+			if (keepAlive) return running;
+			// Reserve the exit pass before the manual pass can return to idle. The reserved
+			// pass inherits the manual deadline and runs the exit-only callbacks it skipped.
+			const active = activePass;
+			shutdownCleanup = running.then(() => startCleanup(reason, false, active));
+			active?.arm();
+			return shutdownCleanup;
+		}
 		case "complete":
 			return Promise.resolve();
 	}
+}
+
+function startCleanup(reason: Reason, keepAlive: boolean, inherited?: ActiveCleanupPass): Promise<void> {
+	// A callback can request cleanup or exit synchronously. Publish this pass before invoking any.
+	const completion = Promise.withResolvers<void>();
+	cleanupPromise = completion.promise;
+	if (!keepAlive) shutdownCleanup ??= completion.promise;
+	cleanupStage = "running";
 
 	const pass = ++cleanupPass;
 	activeCleanupReason = reason;
 	activeCleanupKeepAlive = keepAlive;
+	// An exit-driven pass arms the kernel's deadline before any callback runs: a synchronous callback
+	// that holds the thread (a store's own checkpoint, whose fsync stalls) runs before the pass
+	// installs its JavaScript deadline and through every timer that deadline would use.
+	//
+	// A manual pass can be followed by an exec. Track its deadline without arming a kernel
+	// alarm until an exit joins, since alarm(2) survives exec.
+	const watchdog = inherited?.watchdog ?? createCleanupWatchdog();
+	const openHolds = new Set<{ endsAt: number }>();
+	let passDone = false;
+	let watchdogArmed = !keepAlive;
+	const rearmWatchdog = (): void => {
+		if (passDone) return;
+		let deadlineAt = watchdog.baseDeadlineAt;
+		for (const hold of openHolds) deadlineAt = Math.max(deadlineAt, hold.endsAt + HARD_EXIT_DEADLINE_MS);
+		deadlineAt = Math.min(deadlineAt, watchdog.capAt);
+		if (deadlineAt === watchdog.deadlineAt) return;
+		watchdog.deadlineAt = deadlineAt;
+		if (watchdogArmed) armWatchdogForPass(watchdog);
+	};
+	const diagnostics = inherited?.diagnostics ?? [];
+	const passState: ActiveCleanupPass = {
+		watchdog,
+		diagnostics,
+		arm(): void {
+			if (watchdogArmed) return;
+			watchdogArmed = true;
+			armWatchdogForPass(watchdog);
+		},
+	};
+	activePass = passState;
+	activeCleanupDiagnostics = diagnostics;
+	if (inherited) rearmWatchdog();
+	else if (watchdogArmed) armWatchdogForPass(watchdog);
 	const late: Promise<void>[] = [];
 	const lateOthers: Promise<void>[] = [];
 	activeLatePromises = late;
 	activeLateOthers = lateOthers;
+	const reportDiagnostics = (): void => {
+		// A reserved exit continuation still owns the same queue.
+		if (activeCleanupDiagnostics === diagnostics) return;
+		for (const diagnostic of diagnostics.splice(0)) recordCleanupDiagnostic(diagnostic);
+	};
+	let settled = false;
 	const settle = (): void => {
+		// Once per pass: `settle()` runs from the deadline race and from the callbacks' own completion,
+		// and a pass that the deadline ended can reach it again when its last callback finishes.
+		if (settled) return;
+		settled = true;
 		if (activeLatePromises === late) activeLatePromises = undefined;
+		if (activeCleanupDiagnostics === diagnostics && !(keepAlive && shutdownCleanup)) {
+			activeCleanupDiagnostics = undefined;
+		}
 		if (activeLateOthers === lateOthers) {
 			activeLateOthers = undefined;
 			activeOthersSettled = undefined;
@@ -213,6 +562,8 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 			activeCleanupReason = undefined;
 			activeCleanupKeepAlive = false;
 		}
+		// A joined manual pass has exit callbacks left to run under the inherited watchdog.
+		if (!keepAlive) armExitWindow(watchdog.deadlineAt);
 	};
 
 	// The pass ends once every callback settles, or at the deadline: CLEANUP_DEADLINE_MS,
@@ -220,14 +571,13 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 	const deadline = Promise.withResolvers<void>();
 	const deadlineTimers: NodeJS.Timeout[] = [];
 	let baseDeadlineElapsed = false;
-	let openExtensions = 0;
-	let passDone = false;
 	const expireIfDue = (): void => {
-		if (passDone || !baseDeadlineElapsed || openExtensions > 0) return;
+		if (passDone || !baseDeadlineElapsed || openHolds.size > 0) return;
 		passDone = true;
-		logger.error("Cleanup deadline exceeded; proceeding with exit", { reason });
+		diagnostics.push({ kind: "timeout", reason });
 		settle();
 		deadline.resolve();
+		reportDiagnostics();
 	};
 	// Holds that still keep the pass open and have a message for the user. The
 	// message is printed once the pass waits on nothing else, so a terminal owner
@@ -238,48 +588,71 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 		if (passDone || !othersSettled) return;
 		for (const hold of announced.splice(0)) {
 			if (!hold.open()) continue;
-			const seconds = Math.max(1, Math.ceil((hold.until - Date.now()) / 1000));
+			const seconds = Math.max(1, Math.ceil((hold.until - performance.now()) / 1000));
 			try {
 				fs.writeSync(2, `${hold.message} (up to ${seconds} s)…\n`);
 			} catch {}
 		}
 	};
 	const passDeadline: CleanupPassDeadline = {
-		extend(pending, deadlineMs, waitMessage) {
-			if (passDone || deadlineMs <= 0) return;
-			openExtensions++;
-			let open = true;
+		openHold(deadlineMs, waitMessage) {
+			// settle() can arm the exit window before the pass promise's finally marks passDone.
+			if (settled || passDone || !Number.isFinite(deadlineMs) || deadlineMs <= 0) return () => {};
+			// The hold opens before the work it covers runs, so that work's own synchronous part is
+			// under this allowance: an allowance registered while the pass runs (an OAuth refresh that
+			// starts after the signal) is honoured, which a bound sized before it existed would cut off.
+			const hold = { endsAt: performance.now() + deadlineMs };
+			openHolds.add(hold);
+			rearmWatchdog();
 			const close = (): void => {
-				if (!open) return;
-				open = false;
-				openExtensions--;
+				if (!openHolds.delete(hold)) return;
+				rearmWatchdog();
 				// Check on a later macrotask: when this was the last pending callback, the
 				// pass completes first and no deadline is reported.
 				deadlineTimers.push(setTimeout(expireIfDue, 0));
 			};
 			deadlineTimers.push(setTimeout(close, deadlineMs));
-			pending.then(close, close);
 			if (waitMessage !== undefined) {
-				announced.push({ message: waitMessage, until: Date.now() + deadlineMs, open: () => open });
+				announced.push({ message: waitMessage, until: hold.endsAt, open: () => openHolds.has(hold) });
 				// On a later macrotask, so a callback that is already done closes first.
 				if (othersSettled) deadlineTimers.push(setTimeout(announce, 0));
 			}
+			return pending => {
+				if (!pending) {
+					close();
+					return;
+				}
+				pending.then(close, close);
+			};
 		},
-		extended: () => !passDone && openExtensions > 0,
+		extended: () => !passDone && openHolds.size > 0,
 	};
 	activePassDeadline = passDeadline;
 
 	// Snapshot the pass. Registrations added while a keep-alive cleanup runs are
 	// invoked by register() when appropriate and remain active for later passes.
 	const snapshot = callbackList.toReversed();
-	const invoke = (registration: CleanupRegistration): Promise<void> =>
-		Promise.try(() => {
-			const pending = invokeCleanup(registration, reason, keepAlive, pass);
-			if (pending && registration.deadlineMs !== undefined) {
-				passDeadline.extend(pending, registration.deadlineMs, registration.waitMessage);
+	const invoke = (registration: CleanupRegistration): Promise<void> => {
+		const pending = Promise.try(() => {
+			// The hold opens first: a callback that does synchronous work before it returns a promise
+			// spends its own allowance on that work, not the bound the pass had without it.
+			const bind =
+				registration.deadlineMs !== undefined && willInvoke(registration, keepAlive, pass)
+					? passDeadline.openHold(registration.deadlineMs, registration.waitMessage)
+					: undefined;
+			try {
+				const pending = invokeCleanup(registration, reason, keepAlive, pass);
+				bind?.(pending);
+				return pending;
+			} catch (error) {
+				bind?.();
+				throw error;
 			}
-			return pending;
 		});
+		// Capture the raw reason even if a peer is still pending when the deadline expires.
+		void pending.catch(reason => recordCleanupDiagnostic({ kind: "failure", reason }));
+		return pending;
+	};
 	const others = snapshot.filter(registration => !registration.afterOthers);
 	const lastOnes = snapshot.filter(registration => registration.afterOthers);
 	// `afterOthers` callbacks start once every other callback of this pass has
@@ -305,17 +678,14 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 		deadlineTimers.push(setTimeout(announce, 0));
 	});
 
-	const cleanupSettled = Promise.allSettled(promises).then(async results => {
-		for (const result of results) {
-			if (result.status === "rejected") {
-				const err = toError(result.reason);
-				logger.error("Cleanup callback failed", { err, stack: err.stack });
-			}
+	const cleanupSettled = Promise.allSettled(promises).then(async () => {
+		try {
+			// Join any work registered while callbacks were running before closing admission.
+			while (late.length > 0) await Promise.allSettled(late.splice(0));
+		} finally {
+			settle();
+			reportDiagnostics();
 		}
-		// Join callbacks registered while this pass ran (already error-caught);
-		// each batch may register more. The deadline race still bounds the pass.
-		while (late.length > 0) await Promise.allSettled(late.splice(0));
-		settle();
 	});
 	deadlineTimers.push(
 		setTimeout(() => {
@@ -331,12 +701,13 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 		passDone = true;
 		for (const timer of deadlineTimers) clearTimeout(timer);
 		if (activePassDeadline === passDeadline) activePassDeadline = undefined;
+		if (activePass === passState) activePass = undefined;
 		// A re-armed pass must drop only its own settled promise; an older
 		// deadline-limited pass may finish after a newer one has already started.
-		if (keepAlive && cleanupPass === pass && cleanupPromise === passPromise) cleanupPromise = undefined;
+		if (keepAlive && cleanupPass === pass && cleanupPromise === completion.promise) cleanupPromise = undefined;
 	});
-	cleanupPromise = passPromise;
-	return cleanupPromise;
+	completion.resolve(passPromise);
+	return completion.promise;
 }
 
 // CLI-owned main threads handle signals and fatal errors; workers handle exit only.
@@ -899,6 +1270,17 @@ export interface CleanupRegistrationOptions {
 	 * ends its hold at once. An `afterOthers` callback starts late, so its bound
 	 * counts from its own start, and can run past the 10 s deadline when another
 	 * callback's `deadlineMs` held the pass open that long.
+	 *
+	 * This also lengthens the kernel's shutdown deadline, so it is the one thing
+	 * that can hold a stop open past a supervisor's cutoff. The longest in this
+	 * tree is the OAuth refresher's 125 s drain, which arms the kernel at about
+	 * 135 s; a supervisor that reaches for SIGKILL at 60 s (systemd's
+	 * `TimeoutStopSec`, the CLI restart's own wait) therefore kills a process
+	 * draining a refresh. The {@link SHUTDOWN_WATCHDOG_MAX_MS} cap bounds a
+	 * chain of holds, not one hold: an operator setting a stop cutoff must size
+	 * it against the longest `deadlineMs` registered, not against the 10 s
+	 * default. Register a `deadlineMs` longer than that cutoff only for work
+	 * whose loss is worse than the kill.
 	 */
 	deadlineMs?: number;
 	/**
@@ -965,9 +1347,26 @@ export function register(
 		if (index >= 0) callbackList.splice(index, 1);
 	};
 	const invokeLate = (reason: Reason, keepAlive: boolean): void => {
+		const recordFailure = (reason: unknown): void => recordCleanupDiagnostic({ kind: "failure", reason, id });
 		try {
 			const pass = cleanupPass;
-			const run = (): Promise<void> | void => invokeCleanup(registration, reason, keepAlive, pass);
+			// The hold opens before the callback runs, and only if it will run: a late callback's own
+			// synchronous work then spends its allowance, not the bound the pass had before it joined.
+			// An `afterOthers` callback's allowance counts from its own start, so its hold opens there.
+			const run = (): Promise<void> | void => {
+				const bind =
+					registration.deadlineMs !== undefined && willInvoke(registration, keepAlive, pass)
+						? activePassDeadline?.openHold(registration.deadlineMs, registration.waitMessage)
+						: undefined;
+				try {
+					const started = invokeCleanup(registration, reason, keepAlive, pass);
+					bind?.(started);
+					return started;
+				} catch (error) {
+					bind?.();
+					throw error;
+				}
+			};
 			// An `afterOthers` callback registered while a pass runs waits for that pass's others too,
 			// and does not start once the pass has ended.
 			const othersSettled = registration.afterOthers ? activeOthersSettled : undefined;
@@ -975,20 +1374,13 @@ export function register(
 				? othersSettled.then(() => (cleanupPass === pass && cleanupStage === "running" ? run() : undefined))
 				: run();
 			if (!pending) return;
-			const tracked = pending.catch(error => {
-				const err = toError(error);
-				logger.error("Cleanup callback failed", { err, id, stack: err.stack });
-			});
+			const tracked = pending.catch(recordFailure);
 			// Join the active pass so cleanup()/signal exits await it; after a
 			// completed exit pass there is nothing left to join.
 			activeLatePromises?.push(tracked);
 			if (!registration.afterOthers) activeLateOthers?.push(tracked);
-			if (registration.deadlineMs !== undefined) {
-				activePassDeadline?.extend(tracked, registration.deadlineMs, registration.waitMessage);
-			}
 		} catch (error) {
-			const err = toError(error);
-			logger.error("Cleanup callback failed", { err, id, stack: err.stack });
+			recordFailure(error);
 		}
 	};
 
@@ -1008,7 +1400,6 @@ export function register(
 
 	// A real exit is running or complete. There is no later pass to arm for, so
 	// invoke every late registration now, including exit-only callbacks.
-	logger.debug("Cleanup already started; running late callback once", { id });
 	invokeLate(reason, false);
 	return cancel;
 }
@@ -1016,10 +1407,18 @@ export function register(
 /**
  * Runs all cleanup callbacks without exiting, then re-arms the system so
  * resources opened afterwards are still cleaned at the eventual real exit.
+ * If shutdown joins this pass, callers also wait for the exit callbacks to finish.
  * Use this in workers or when you need to clean up but continue execution.
  */
 export function cleanup(): Promise<void> {
-	return runCleanup(Reason.MANUAL, true);
+	// A callback already running in this pass cannot wait for its own completion.
+	if (invokingCleanupCallback) return Promise.resolve();
+	return runCleanup(Reason.MANUAL, true).then(() => shutdownCleanup);
+}
+
+/** Whether exit cleanup owns shutdown, including a handoff it reserved during manual cleanup. */
+export function isShutdownRequested(): boolean {
+	return shutdownCleanup !== undefined;
 }
 
 /** Controls how manual process shutdown handles terminal output. */
@@ -1040,29 +1439,36 @@ export async function drainStdout(): Promise<void> {
 	await Promise.race([promise, Bun.sleep(5000)]);
 }
 
-async function runQuit(code: number, exitMode: "guarded" | "native", options: QuitOptions = {}): Promise<void> {
-	await runCleanup(Reason.MANUAL);
+/** Whether an extension load currently guards the process exit primitive. */
+export function isProcessExitGuarded(): boolean {
+	return typeof Reflect.get(process.exit, NATIVE_PROCESS_EXIT) === "function";
+}
 
+async function runQuit(code: number, exitMode: "guarded" | "native", options: QuitOptions = {}): Promise<void> {
 	if (!Bun.isMainThread) {
+		await runCleanup(Reason.MANUAL);
 		return; // Workers: cleanup done, let worker exit naturally
 	}
 
-	if (options.drainStdout !== false) {
-		await drainStdout();
-	}
+	// Let the guard refuse a quit before it can claim shutdown or arm the kernel alarm.
+	if (exitMode === "guarded" && isProcessExitGuarded()) return process.exit(code);
 
-	switch (exitMode) {
-		case "guarded":
-			return process.exit(code);
-		case "native":
-			return exitProcess(code);
+	try {
+		await runCleanup(Reason.MANUAL);
+		if (options.drainStdout !== false) await drainStdout();
+		if (exitMode === "guarded" && !isProcessExitGuarded()) return process.exit(code);
+	} catch {
+		// An accepted quit must still exit if cleanup or the exit primitive throws.
 	}
+	// A guard installed while the accepted quit was waiting cannot leave the watchdog behind.
+	return exitProcess(code);
 }
 
 /**
  * Runs all cleanup callbacks and exits through the current `process.exit`.
  *
  * In main thread: waits for stdout drain unless disabled, then calls `process.exit()`.
+ * A guarded request is rejected before cleanup starts.
  * In workers: runs cleanup only (process.exit would kill entire process).
  */
 export function quit(code: number = 0, options: QuitOptions = {}): Promise<void> {
