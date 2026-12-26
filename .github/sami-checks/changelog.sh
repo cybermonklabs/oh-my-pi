@@ -2,8 +2,8 @@
 # The changelog row: `bun scripts/fix-changelogs.ts --check` in the tree after `bun install`, with the
 # tree's full history and tags (the workflow's checkout), since the tool reads its baseline from the
 # latest v* tag and the archive links from `git rev-list`. It runs as ts.sh runs bun: env -i with bun
-# on PATH and a fresh HOME, so an archive link names the tree's default repository as on the release
-# owner's box, not this runner's GITHUB_REPOSITORY. When the check says it would rewrite a CHANGELOG,
+# on PATH and a fresh HOME, so an archive link names the tool's own default repository, as a run outside
+# Actions does, not this runner's GITHUB_REPOSITORY. When the check says it would rewrite a CHANGELOG,
 # the tool's write mode runs once in the same tree, and a `diff -u` of each CHANGELOG against its
 # state before gives the first lines the rewrite changes. sc.py changelog reads both. SC_PLANT=changelog
 # first adds sc.py's planted empty heading (the row's control). The verdict is the summary's: this

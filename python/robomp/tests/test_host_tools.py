@@ -4865,9 +4865,9 @@ def _release_bindings(
     _release_git("add", "README.md", cwd=seed)
     _release_git(
         "-c",
-        "user.name=release-owner",
+        "user.name=release-seed",
         "-c",
-        "user.email=release-owner@example.invalid",
+        "user.email=release-seed@example.invalid",
         "commit",
         "-m",
         "chore: bump version to 1.2.3",
