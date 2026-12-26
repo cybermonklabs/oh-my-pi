@@ -41,7 +41,10 @@ describe("InteractiveMode restart", () => {
 		resetSettingsForTest();
 	});
 
-	async function restart(argv: string[]): Promise<string[]> {
+	/** What the restart did around the process replacement, in the order it did it. */
+	const execOrder: string[] = [];
+
+	async function restart(argv: string[], stopDuringDrain = false): Promise<string[]> {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected bundled model");
@@ -56,12 +59,36 @@ describe("InteractiveMode restart", () => {
 		mode.ui.terminal.drainInput = async () => {};
 		process.argv = [originalArgv[0], originalArgv[1], ...argv];
 		// Stop only at the process replacement boundary; teardown and argv production run for real.
-		const exec = vi.spyOn(natives, "execReplace").mockImplementation(() => undefined as never);
+		execOrder.length = 0;
+		const exec = vi.spyOn(natives, "execReplace").mockImplementation(() => {
+			execOrder.push("exec");
+			return undefined as never;
+		});
+		// The shutdown deadline survives an exec, so the restart takes it before replacing the image
+		// and gives it back when the exec returns, which it only does on failure.
+		vi.spyOn(postmortem, "suspendShutdownWatchdog").mockImplementation(() => {
+			execOrder.push("suspend");
+			return { seconds: 7, capAt: 190_000 };
+		});
+		vi.spyOn(postmortem, "resumeShutdownWatchdog").mockImplementation(suspended => {
+			execOrder.push(`resume ${suspended?.seconds} ${suspended?.capAt}`);
+		});
 		const spawn = vi.spyOn(Bun, "spawn").mockReturnValue({ exited: Promise.resolve(0) } as never);
 		vi.spyOn(postmortem, "cleanup").mockResolvedValue();
-		vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
+		let shutdownRequested = false;
+		if (typeof postmortem.isShutdownRequested === "function") {
+			vi.spyOn(postmortem, "isShutdownRequested").mockImplementation(() => shutdownRequested);
+		}
+		vi.spyOn(postmortem, "drainStdout").mockImplementation(async () => {
+			shutdownRequested = stopDuringDrain;
+		});
 		vi.spyOn(postmortem, "quit").mockResolvedValue();
 		await mode.restart();
+		if (stopDuringDrain) {
+			expect(execOrder).toEqual([]);
+			expect(spawn).not.toHaveBeenCalled();
+			return [];
+		}
 		const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[0];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
 		return command;
@@ -144,6 +171,19 @@ describe("InteractiveMode restart", () => {
 		} finally {
 			await resumed.close();
 		}
+	});
+
+	it("suspends the shutdown deadline around the exec and gives it back when the exec returns", async () => {
+		await restart(["--model", "anthropic/claude-sonnet-4-5", "initial request"]);
+		if (process.platform === "win32") {
+			expect(execOrder).toEqual([]);
+			return;
+		}
+		expect(execOrder).toEqual(["suspend", "exec", "resume 7 190000"]);
+	});
+
+	it("skips both replacement paths when shutdown starts during the stdout drain", async () => {
+		await restart(["--model", "anthropic/claude-sonnet-4-5", "initial request"], true);
 	});
 
 	it("does not resume a journal that has never materialized", async () => {

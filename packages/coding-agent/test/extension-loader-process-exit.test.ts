@@ -159,17 +159,53 @@ void withHostGuard(async () => {
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
 
+postmortem.installProcessHandlers();
+postmortem.register("quit-probe", reason => {
+	if (reason === postmortem.Reason.MANUAL) process.stdout.write("MANUAL-CLEANUP\\n");
+});
+
 try {
 	await withHostGuard(() => postmortem.quit(37));
 } catch (err) {
 	process.stdout.write(\`\${err instanceof Error ? err.name : "UnknownError"}:\${String(err)}\\n\`);
 }
+process.stdout.write("SHUTDOWN-REQUESTED=" + postmortem.isShutdownRequested() + "\\n");
+// Keep the main loop alive past the 10 s exit window that a refused quit used to arm.
+await Bun.sleep(12_000);
+process.stdout.write("HOST-STILL-RUNNING\\n");
+await postmortem.exitAfterCleanup(17, { exit: "native" });
 `);
 
-		expect(exitCode).toBe(0);
+		expect(exitCode).toBe(17);
 		expect(stdout).toContain("ExtensionExitError:ExtensionExitError: Module called process.exit(37)");
+		expect(stdout).toContain("SHUTDOWN-REQUESTED=false");
+		expect(stdout).toContain("HOST-STILL-RUNNING\nMANUAL-CLEANUP\n");
+		expect(stdout.match(/MANUAL-CLEANUP/g)).toHaveLength(1);
 		expect(stderr).toBe("");
+	}, 30_000);
+
+	it("finishes an accepted quit when an extension guard opens during cleanup", async () => {
+		const { exitCode, stdout, stderr } = await runProbe(`
+import { postmortem } from "@oh-my-pi/pi-utils";
+import { withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
+
+postmortem.installProcessHandlers();
+postmortem.register("quit-probe", () => {
+	void withHostGuard(async () => {
+		process.stdout.write("GUARD-OPEN\\n");
+		await Bun.sleep(12_000);
 	});
+});
+try {
+	await postmortem.quit(19);
+} catch (error) {
+	process.stdout.write(String(error) + "\\n");
+}
+`);
+		expect(exitCode).toBe(19);
+		expect(stdout).toBe("GUARD-OPEN\n");
+		expect(stderr).toBe("");
+	}, 30_000);
 
 	it("exits cleanly on Ctrl+D while deferred extension loading guards process.exit", async () => {
 		const { exitCode, stdout, stderr } = await runProbe(`
@@ -184,6 +220,8 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+
+postmortem.installProcessHandlers();
 
 const dir = TempDir.createSync("@omp-deferred-quit-");
 await Settings.init({ inMemory: true, cwd: dir.path() });
@@ -218,6 +256,38 @@ void withHostGuard(async () => {
 		expect(stderr).not.toContain("[Unhandled Rejection]");
 		expect(stderr).not.toContain("ExtensionExitError");
 	});
+
+	it("keeps terminal disconnect status when a deferred extension guards process.exit", async () => {
+		const { exitCode, stdout, stderr } = await runProbe(`
+import { withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
+import { ProcessTerminal } from "@oh-my-pi/pi-tui/terminal";
+import { postmortem, setTerminalHeadless } from "@oh-my-pi/pi-utils";
+
+setTerminalHeadless(false);
+postmortem.installProcessHandlers();
+const cleanup = Promise.withResolvers<void>();
+postmortem.register("disconnect-cleanup", async () => {
+	await cleanup.promise;
+	process.stdout.write("DISCONNECT-CLEANUP\\n");
+});
+const terminal = new ProcessTerminal();
+terminal.start(() => {}, () => {}, () => {
+	terminal.stop();
+	process.stdout.write("DISCONNECTED\\n");
+});
+const kill = process.kill.bind(process);
+process.kill = (pid, signal) => {
+	if (signal === "SIGHUP") throw new Error("could not deliver SIGHUP");
+	return kill(pid, signal);
+};
+await withHostGuard(async () => { process.stdin.emit("end"); });
+cleanup.resolve();
+`);
+		// Terminal restore may write escape sequences between the two callbacks.
+		expect(stdout).toMatch(/DISCONNECTED\n[\s\S]*DISCONNECT-CLEANUP\n/);
+		expect(exitCode).toBe(129);
+		expect(stderr).not.toContain("ExtensionExitError");
+	}, 30_000);
 
 	// Windows cannot deliver a catchable SIGINT via process.kill: libuv terminates the process outright.
 	it.skipIf(process.platform === "win32")(
