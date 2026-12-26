@@ -9,8 +9,8 @@
  * `init.tls.ca`. A request a variable redirects carries the CA, as chat's
  * requests do (`ca`); the same request to the vendor's own address (`ca-unset`),
  * and a request of another provider on a shared path (the `X` rows), carry no
- * CA of this change. Only the O2 rows open a socket, a Responses WebSocket to a
- * local fixture.
+ * extra CA. Only the O2 rows open a socket, a Responses WebSocket to a local
+ * fixture.
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
@@ -465,7 +465,7 @@ const READ_TOOL: Tool = {
 	parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
 };
 
-function searchFixture(provider: Vendor, key: string) {
+function searchFixture(provider: string, key: string) {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime(provider, key);
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
@@ -715,8 +715,7 @@ async function checkState(pathCase: PathCase, state: State): Promise<void> {
 		}
 		case "ca":
 		case "ca-unset": {
-			// `ca`: the variable sends the request away, so it trusts the CA. `ca-unset`: the request goes to the
-			// vendor's own address, which keeps the fetch it has without this change: no CA of `NODE_EXTRA_CA_CERTS`.
+			// Vendor-host requests keep their original trust roots; only an environment redirect adds the extra CA.
 			const redirected = state === "ca";
 			const sent = await captureWithCa(pathCase.respond, redirected ? variableSet : {}, () =>
 				pathCase.send(undefined, NO_FETCH),
@@ -1175,12 +1174,8 @@ const PATHS: readonly PathCase[] = [
 // ---------------------------------------------------------------------------
 
 /**
- * One Responses turn over a WebSocket (`preferWebsockets: true`) to a local
- * Responses server. `set`: the built-in model at OpenAI's address, with
- * `OPENAI_BASE_URL` at the server. `unset`: the variable deleted and the model
- * a provider file builds at the server's address, the path that opens the
- * socket today. Either way the server gets one upgrade on `/v1/responses` that
- * carries the key, and the turn goes over that socket.
+ * Socket-local continuation must survive both an environment redirect and a
+ * provider-file address: it needs no server-side stored response.
  */
 async function responsesWebSocket(state: "set" | "unset"): Promise<void> {
 	const wire = responsesEndpoint((socket, _body, index) => send(socket, textEvents("WS", `resp_ws_${index}`)));
@@ -1190,14 +1185,19 @@ async function responsesWebSocket(state: "set" | "unset"): Promise<void> {
 		const model =
 			state === "set" ? catalogModel("openai", OPENAI_CHAT_ID) : catalogModel("openai", OPENAI_CHAT_ID, serverUrl);
 		const variables: Variables = state === "set" ? { OPENAI_BASE_URL: serverUrl } : {};
-		let result: AssistantMessage | undefined;
+		const results: AssistantMessage[] = [];
 		await withEnv(exactly(variables), async () => {
-			result = await stream(model, chatContext(), {
+			const context = chatContext();
+			const options = {
 				apiKey: OPENAI_KEY,
 				sessionId: `vendor-base-url-websocket-${state}`,
 				providerSessionState,
 				preferWebsockets: true,
-			}).result();
+			};
+			const first = await stream(model, context, options).result();
+			results.push(first);
+			context.messages.push(first, { role: "user", content: "Continue", timestamp: 2 });
+			results.push(await stream(model, context, options).result());
 		});
 		expect({
 			modelBaseUrl: model.baseUrl,
@@ -1205,17 +1205,22 @@ async function responsesWebSocket(state: "set" | "unset"): Promise<void> {
 				path: upgrade.path,
 				authorization: upgrade.headers.get("authorization"),
 			})),
-			frames: wire.requests.length,
+			connections: wire.requests.map(request => request.connection),
+			anchors: wire.requests.map(request => request.body.previous_response_id),
+			secondInput: wire.requests[1]?.body.input,
 			httpRequests: wire.httpRequests.length,
-			stopReason: result?.stopReason,
-			errorMessage: result?.errorMessage,
+			outcomes: results.map(result => ({ stopReason: result.stopReason, errorMessage: result.errorMessage })),
 		}).toEqual({
 			modelBaseUrl: state === "set" ? OPENAI_VENDOR_URL : serverUrl,
 			upgrades: [{ path: "/v1/responses", authorization: `Bearer ${OPENAI_KEY}` }],
-			frames: 1,
+			connections: [1, 1],
+			anchors: [undefined, "resp_ws_1"],
+			secondInput: [{ role: "user", content: [{ type: "input_text", text: "Continue" }] }],
 			httpRequests: 0,
-			stopReason: "stop",
-			errorMessage: undefined,
+			outcomes: [
+				{ stopReason: "stop", errorMessage: undefined },
+				{ stopReason: "stop", errorMessage: undefined },
+			],
 		});
 	} finally {
 		for (const entry of providerSessionState.values()) entry.close();
@@ -1407,11 +1412,7 @@ async function captureWithCa(
 
 const carriesTestCa = (request: SentRequest): boolean => Array.isArray(request.ca) && request.ca.includes(TEST_CA);
 
-/**
- * A model of another provider on a path `openai` shares. With both variables set and the test CA named, its
- * requests go to its own address and carry no CA of `NODE_EXTRA_CA_CERTS`: its fetch is the one it has without
- * this change.
- */
+/** Vendor-specific trust must not leak onto another provider's request path. */
 interface OtherProviderCase {
 	readonly name: string;
 	readonly respond: Responder;
@@ -1501,6 +1502,41 @@ const OTHER_PROVIDER_CASES: readonly OtherProviderCase[] = [
 				{ apiKey: OTHER_PROVIDER_KEY, carrier: codexModel("gpt-5.5", "chat") },
 			),
 		route: [`POST ${CODEX_TEST_URL}/codex/responses`],
+	},
+	{
+		name: "X4 Copilot-hosted Claude web search",
+		respond: () =>
+			Response.json({
+				id: "msg_copilot_search",
+				model: "claude-sonnet-4.5",
+				content: [],
+				usage: { input_tokens: 1, output_tokens: 2 },
+			}),
+		send: async () => {
+			const fixture = searchFixture(
+				"github-copilot",
+				// Account discovery is not awaited by key resolution, so this credential supplies its billing mode.
+				JSON.stringify({
+					token: "tid=test-copilot-token",
+					apiEndpoint: "https://copilot.example.test",
+					tokenBasedBilling: false,
+				}),
+			);
+			try {
+				await searchAnthropic({
+					query: "bun release",
+					systemPrompt: "Search the web.",
+					...fixture,
+					model: catalogModel("anthropic", ANTHROPIC_CHAT_ID, "https://api.individual.githubcopilot.com", {
+						id: "claude-sonnet-4.5",
+						provider: "github-copilot",
+					}),
+				});
+			} finally {
+				fixture.authStorage.close();
+			}
+		},
+		route: ["POST https://copilot.example.test/v1/messages"],
 	},
 ];
 
