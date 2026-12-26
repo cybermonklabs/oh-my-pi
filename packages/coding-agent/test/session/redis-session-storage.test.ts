@@ -43,7 +43,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadSessionFile, probeSessionFile, visitSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionReadConflictError, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	sessionBodyDigest,
+	SessionReadConflictError,
+	SessionWriteConflictError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createFakeRedis, type FakeRedis, type FakeRedisCall } from "../helpers/fake-redis";
@@ -1642,6 +1646,31 @@ describe.skipIf(!process.env.OMP_TEST_REDIS_URL)("RedisSessionStorage on a Redis
 		});
 	}, 30_000);
 	afterEach(() => cleanup.disposeAsync(), 30_000);
+
+	it("compares destination and ancestor title fields regardless of stored JSON field order", async () => {
+		const { storage } = await open();
+		const root = "/s/root.jsonl";
+		const child = "/s/root/child.jsonl";
+		const body = rewriteLines("original").join("");
+		const size = Buffer.byteLength(body);
+		const title = { title: "Renamed", source: "user", updatedAt: "t2" } as const;
+		const reordered = { updatedAt: title.updatedAt, source: title.source, title: title.title };
+		const fingerprint = { digest: sessionBodyDigest(body), title };
+		const expectedAncestors = [{ path: root, size, fingerprint }];
+		await storage.writeText(root, body);
+		await storage.updateSessionTitle(root, reordered);
+		await storage.writeTextAtomic(child, body, { expectedSize: null, expectedAncestors });
+		await storage.updateSessionTitle(child, reordered);
+		const next = rewriteLines("next").join("");
+		await storage.writeTextAtomic(child, next, { expectedSize: size, expectedBody: fingerprint, expectedAncestors });
+
+		await storage.updateSessionTitle(root, { ...reordered, source: "auto" });
+		await expect(
+			storage.writeTextAtomic("/s/root/extra.jsonl", body, { expectedSize: null, expectedAncestors }),
+		).rejects.toBeInstanceOf(SessionWriteConflictError);
+		expect(await storage.readText(child, "stored")).toMatchObject({ text: next });
+		expect(await storage.exists("/s/root/extra.jsonl")).toBe(false);
+	});
 
 	titledReadCases(async () => (await open()).storage);
 

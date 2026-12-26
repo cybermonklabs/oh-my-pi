@@ -1,3 +1,4 @@
+import type { SubagentLifecyclePayload } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
 export {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
@@ -12,6 +13,12 @@ import { $env, isRecord } from "@oh-my-pi/pi-utils";
 
 import type { AgentSessionEvent } from "../session/agent-session";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+
+/** Internal lifecycle event before the RPC layer publishes its wire payload. */
+export interface SubagentLifecycleEvent extends SubagentLifecyclePayload {
+	/** The starting path identifies the run when its confirmed transcript path changed or is unavailable. */
+	initialSessionFile?: string;
+}
 
 const parseNumber = (value: string | undefined, defaultValue: number): number => {
 	if (value) {

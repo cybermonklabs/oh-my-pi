@@ -15,6 +15,8 @@ import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { SessionStorageBackend } from "./indexed-session-storage";
 import {
 	LINE_STREAM_CHUNK,
+	type SessionAncestorCondition,
+	type SessionBodyFingerprint,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
@@ -487,7 +489,12 @@ export class FullBodies {
 		this.#storedChunks = storedChunks;
 	}
 
-	text(path: string, content: string): FullBody {
+	text(
+		path: string,
+		content: string,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
+	): FullBody {
 		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
@@ -495,7 +502,16 @@ export class FullBodies {
 			publish: async (mtimeMs, expectedSize, mayPublish, spendCost) => {
 				if (mayPublish?.() === false) return;
 				const spend = spendOver(spendCost, Buffer.byteLength(content, "utf-8"));
-				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize, spend);
+				await this.#backend.writeFull(
+					path,
+					content,
+					mtimeMs,
+					title,
+					expectedSize,
+					spend,
+					expectedBody,
+					expectedAncestors,
+				);
 			},
 			// The stored text as it is: the title metadata the read returns beside it is not the body's.
 			isStored: async () => (await this.#backend.readFull(path))?.text === content,

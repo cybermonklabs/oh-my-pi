@@ -20,6 +20,20 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("Bob")).toBe("Bob");
 	});
 
+	it("hands each allocation to one spawn, and to no id it never allocated", async () => {
+		const mgr = new AgentOutputManager(() => null);
+		const allocated = await mgr.allocate("Anna");
+
+		// The first spawn under an allocated id is the one it was allocated for; a second is not.
+		expect(mgr.claimAllocation(allocated)).toBe(true);
+		expect(mgr.claimAllocation(allocated)).toBe(false);
+		// An id this manager never handed out: a caller's own name, a reserved one, another manager's.
+		expect(mgr.claimAllocation("Anna-2")).toBe(false);
+		expect(mgr.claimAllocation("NamedByItsCaller")).toBe(false);
+		await mgr.reserve(["Reserved"]);
+		expect(mgr.claimAllocation("Reserved")).toBe(false);
+	});
+
 	it("nests ids under a parent prefix and still suffixes repeats", async () => {
 		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
 

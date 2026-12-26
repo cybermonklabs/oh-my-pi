@@ -195,6 +195,7 @@ import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
 	MAX_OUTPUT_LINES,
+	type SubagentLifecycleEvent,
 	TASK_SUBAGENT_EVENT_CHANNEL,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
@@ -597,6 +598,21 @@ export interface ExecutorOptions {
 	sessionStorage?: SessionStorage;
 	persistArtifacts?: boolean;
 	artifactsDir?: string;
+	/**
+	 * Whether `<artifactsDir>/<id>.jsonl` is a path this spawn's caller made for a transcript that starts now: this
+	 * spawn's own allocation from `AgentOutputManager`, which took every id already in that directory, so no
+	 * session is stored there. The child's session then opens without reading that path and without waiting for
+	 * its header to be stored (`SessionManager.open`'s `fresh`). A caller that names an id of its own (a direct
+	 * `runSubprocess`, a revive, an id another spawn allocated) leaves it unset, and the child's session opens as
+	 * it always has.
+	 *
+	 * The child's header is then as durable as its first entry: a flush or a close that resolves has stored both,
+	 * while a `process.exit()`, a signal or a crash in the milliseconds before the first write lands loses the
+	 * header and any entry recorded with it. The executor's own run flushes, so a subagent that ran at all keeps
+	 * its transcript; one whose process dies inside that window leaves none, where it would have left a
+	 * header-only transcript before.
+	 */
+	newTranscript?: boolean;
 	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
 	contextFiles?: ContextFileEntry[];
@@ -3271,6 +3287,7 @@ interface FinalizeRunArgs {
 	followUpTurn?: boolean;
 	publishMessageResult?: boolean;
 	sessionFile?: string;
+	initialSessionFile?: string;
 	startTime: number;
 	/**
 	 * Settings whose `secrets.maskSessionStore` masks the `<id>.md` and `<id>.json` written here, and
@@ -3456,7 +3473,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 
 	if (!done.refused) {
 		// Emit lifecycle end event after finalization so yield status is reflected
-		const settledPayload = {
+		const settledPayload: SubagentLifecycleEvent = {
 			id,
 			agent: agent.name,
 			parentToolCallId: args.parentToolCallId,
@@ -3465,6 +3482,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			description: progress.description,
 			status: progress.status as "completed" | "failed" | "aborted",
 			sessionFile: args.sessionFile,
+			initialSessionFile: args.initialSessionFile,
 			index,
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
@@ -4875,6 +4893,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 	let reviveSession: AgentReviveState<WarmReviveState> | null = null;
 	let pendingSessionManager: Promise<SessionManager> | undefined;
 	let openedSessionManager: SessionManager | undefined;
+	let completedSessionFile = subtaskSessionFile;
 	let untrackedSession: AgentSession | undefined;
 	let pendingSessionDisposal: Promise<void> | undefined;
 	const wakeOptions: IrcWakeTurnMonitorOptions = {
@@ -5182,6 +5201,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 							initialCwd: effectiveCwd,
 							parentSession: options.sessionFile ?? undefined,
 							suppressBreadcrumb: true,
+							fresh: options.newTranscript === true,
 						})
 					: Promise.resolve(SessionManager.inMemory(effectiveCwd));
 			if (preparedSession) pendingSessionManager = sessionManagerPromise;
@@ -5775,6 +5795,26 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 						deferCleanup(completion);
 					},
 				});
+				if (subtaskSessionFile) {
+					const manager = session.sessionManager;
+					if (options.newTranscript) {
+						// Finalization can accept a yield even when the drive's provisional exit code is nonzero.
+						// Let the first write and any recovery settle before publishing the transcript path.
+						completedSessionFile = undefined;
+						const flushing = manager.flush();
+						const deadline = AbortSignal.timeout(Math.max(0, cleanupDeadlineAt - Date.now()));
+						try {
+							await untilAborted(deadline, () => flushing);
+							completedSessionFile = manager.getSessionFile();
+						} catch (error) {
+							// Keep the launch reserved while a timed-out flush might still publish.
+							if (deadline.aborted) lateCleanups.push(flushing.catch(() => undefined));
+							logger.warn("Subagent transcript was unavailable at completion", { id, error: String(error) });
+						}
+					} else {
+						completedSessionFile = manager.getSessionFile();
+					}
+				}
 			}
 			if (jobManager) {
 				if (deferredSessionShutdown) {
@@ -5926,7 +5966,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			subagentEventBus: options.subagentEventBus,
 			parentToolCallId: options.parentToolCallId,
 			detached: options.detached,
-			sessionFile: subtaskSessionFile,
+			sessionFile: completedSessionFile,
+			initialSessionFile: completedSessionFile !== subtaskSessionFile ? subtaskSessionFile : undefined,
 			startTime,
 			storeMaskSettings: settings,
 			storeMaskCwd,
