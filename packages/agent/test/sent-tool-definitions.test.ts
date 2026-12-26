@@ -6,7 +6,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Agent } from "../src/agent";
 import { normalizeTools } from "../src/agent-loop";
 import { toolSpecsFingerprint } from "../src/append-only-context";
-import { latestToolDeclaration } from "../src/sent-tool-definitions";
+import { invalidateMessageCache } from "../src/compaction/message-cache";
+import { latestToolDeclaration, ToolDeclarationScan } from "../src/sent-tool-definitions";
 import { withNativeDialectEnv } from "./helpers";
 import { clearDialectPerTest, okReply, okTool, recordingAgent, toLlm } from "./helpers/uagent2";
 
@@ -227,5 +228,42 @@ describe("latestToolDeclaration — the failed turns a session rebuild left out"
 		const perCall = user("transient context");
 		markPerCallContextMessage(perCall);
 		expect(latestToolDeclaration([...history, perCall, okReply()])?.declared).toEqual(["probe"]);
+	});
+
+	it("gives latestToolDeclaration's answer at each step of one growing transcript", () => {
+		const scan = new ToolDeclarationScan();
+		const live: Message[] = [];
+		const step = (message: Message | undefined, names: string[] | undefined) => {
+			if (message) live.push(message);
+			expect(scan.latest(live)).toEqual(latestToolDeclaration(live));
+			expect(scan.latest(live)?.declared).toEqual(names);
+		};
+		const failedTurn = (names: string[], messageIndex: number): AssistantMessage => ({
+			...okReply(declaring(names, messageIndex)),
+			content: [],
+			stopReason: "error",
+		});
+		const prompt = user("prompt whose request failed");
+		setLeftOutTurns(prompt, [failedTurn(["probe", "read"], 2)]);
+		const perCall = user("transient context");
+		markPerCallContextMessage(perCall);
+		const retried = user("second prompt whose request failed");
+		setLeftOutTurns(retried, [failedTurn(["grep"], 5)]);
+
+		step(user("first prompt"), undefined);
+		step(okReply(declaring(["probe"], 1)), ["probe"]);
+		step(prompt, ["probe", "read"]);
+		step(perCall, ["probe", "read"]);
+		// The retry's answer drops the failed turn a message before it left out.
+		step(okReply(), ["probe"]);
+		step(retried, ["grep"]);
+		step(user("next prompt"), ["grep"]);
+		live.pop();
+		const answered = okReply();
+		step(answered, ["probe"]);
+		// An in-place rewrite that hides the answer puts the left-out turn back.
+		Object.assign(answered, { excludeFromContext: true });
+		invalidateMessageCache(answered);
+		step(undefined, ["grep"]);
 	});
 });

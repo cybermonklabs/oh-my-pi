@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { isAscii, isUtf8 } from "node:buffer";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -735,6 +736,66 @@ function hasPayload(bytes: Uint8Array, start: number, end: number): boolean {
 }
 
 /**
+ * The offset where each run of `input`'s lines starts, the first at 0, where lines that are all ASCII and lines that
+ * hold a non-ASCII byte fall in runs of their own. `input` is halved at a line break until each part is ASCII or one
+ * line, so a run costs native scans in proportion to the depth of its halving: no step per byte, nor a call per line
+ * of an ASCII stretch. Undefined when a line is not valid UTF-8.
+ */
+function lineRunStarts(input: Uint8Array): number[] | undefined {
+	const starts: number[] = [];
+	let wide: boolean | undefined;
+	const mark = (start: number, lineWide: boolean): void => {
+		if (wide === lineWide) return;
+		wide = lineWide;
+		starts.push(start);
+	};
+	const split = (start: number, end: number): boolean => {
+		const part = input.subarray(start, end);
+		if (isAscii(part)) {
+			mark(start, false);
+			return true;
+		}
+		const middle = start + ((end - start) >>> 1);
+		let cut = input.indexOf(0x0a, middle) + 1;
+		if (cut === 0 || cut >= end) cut = input.lastIndexOf(0x0a, middle - 1) + 1;
+		if (cut > start) return split(start, cut) && split(cut, end);
+		if (!isUtf8(part)) return false;
+		mark(start, true);
+		return true;
+	};
+	return split(0, input.length) ? starts : undefined;
+}
+
+/**
+ * `Bun.JSONL.parseChunk(input)`: the same values, `read`, `done` and error. When the content left after the input's
+ * leading byte-order mark is non-ASCII, parseChunk decodes the input as UTF-16, so ASCII and non-ASCII line runs are
+ * parsed separately. Each run is parsed at its offset in `input`, so only the input's leading byte-order mark is
+ * stripped. An incomplete value is parsed again with the rest of `input`. An input that is not valid UTF-8 is parsed
+ * whole, to keep the offsets of replacement decoding.
+ */
+export function parseTranscriptInput(input: Uint8Array): Bun.JSONL.ParseChunkResult {
+	if (isAscii(input)) return Bun.JSONL.parseChunk(input);
+	const starts = lineRunStarts(input);
+	if (!starts || starts.length === 1) return Bun.JSONL.parseChunk(input);
+	const values: unknown[] = [];
+	let read = 0;
+	for (let run = 0; run < starts.length; run++) {
+		const start = starts[run];
+		const end = run + 1 < starts.length ? starts[run + 1] : input.length;
+		const parsed = Bun.JSONL.parseChunk(input, start, end);
+		for (const value of parsed.values) values.push(value);
+		// The whole input's `read` is where its last value ends; with none, past a byte-order mark at its start.
+		if (run === 0 || parsed.values.length > 0) read = parsed.read;
+		if (parsed.done) continue;
+		if (parsed.error || end === input.length) return { values, read, done: false, error: parsed.error };
+		const rest = Bun.JSONL.parseChunk(input, parsed.values.length > 0 ? parsed.read : start);
+		for (const value of rest.values) values.push(value);
+		return { values, read: rest.values.length > 0 ? rest.read : read, done: rest.done, error: rest.error };
+	}
+	return { values, read, done: true, error: null };
+}
+
+/**
  * The lenient JSONL parse of a transcript's bytes behind
  * {@link visitEntriesFromFileStream} and {@link visitEntriesFromChunksSync}.
  * Bytes, not text: a multibyte UTF-8 sequence straddling a chunk boundary
@@ -742,7 +803,7 @@ function hasPayload(bytes: Uint8Array, start: number, end: number): boolean {
  * unconsumed remainder is held (≤ one record + a chunk), so the ≥8MiB memory
  * guard holds — the file is never fully loaded. A record whose line starts
  * with a byte-order mark is taken as {@link MarkedRecords} says: by default
- * by where its line falls among the inputs parseChunk is given, else skipped.
+ * by where its line falls among the inputs {@link parseTranscriptInput} is given, else skipped.
  */
 class TranscriptRecordParser {
 	titleSlot: SessionTitleUpdate | undefined;
@@ -869,7 +930,7 @@ class TranscriptRecordParser {
 					if (cut !== -1) input = buffer.subarray(0, cut + 1);
 				}
 				const partial = input.length < buffer.length;
-				const { values, error, read, done } = Bun.JSONL.parseChunk(input);
+				const { values, error, read, done } = parseTranscriptInput(input);
 				visitJsonlValueRanges(input, values, 0, (value, start, end) => {
 					if (typeof value !== "object" || value === null) return;
 					const lineStart = start === 0 ? 0 : input.lastIndexOf(0x0a, start - 1) + 1;

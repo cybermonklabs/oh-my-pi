@@ -13,6 +13,7 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -671,7 +672,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			manager.onPersistenceError(error => failures.push(error.message));
 			const turn = manager.getEntries().findLast(entry => entry.type === "message");
 			if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected the user turn");
-			turn.message.content = "pruned before the rewrite";
+			(turn.message as UserMessage).content = "pruned before the rewrite";
 			const writes = recordFullWrites(storage, file);
 
 			gate.close();

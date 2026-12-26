@@ -16,7 +16,12 @@ import {
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type {
+	SessionEntry,
+	SessionMessageEntry,
+	UsageStatistics,
+	WritableEntry,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SESSION_TAIL_APPEND_CHUNK_BYTES, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -558,12 +563,13 @@ function failNextFileWrite(): void {
 	});
 }
 
-function firstUserEntry(manager: SessionManager): SessionEntry & { type: "message" } {
+/** The first user entry, writable: these tests edit it in place and announce the edit themselves. */
+function firstUserEntry(manager: SessionManager): WritableEntry<SessionMessageEntry> {
 	const entry = manager
 		.getEntries()
 		.find(candidate => candidate.type === "message" && candidate.message.role === "user");
 	if (!entry || entry.type !== "message") throw new Error("Expected a user entry");
-	return entry;
+	return entry as WritableEntry<SessionMessageEntry>;
 }
 
 describe("session turns while every full rewrite fails", () => {

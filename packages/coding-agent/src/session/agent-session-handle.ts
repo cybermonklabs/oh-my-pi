@@ -55,6 +55,7 @@ import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { SessionEntryIndexHooks, SessionEntryIndexKind } from "./session-entry-indexes";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -209,6 +210,13 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getSessionName(): string | undefined;
 	/** Every entry of the session file. */
 	getEntries(): SessionEntry[];
+	/**
+	 * The index of kind `kind` the session keeps current over its entries (`SessionManager.entryIndex`). Absent on a
+	 * worker-homed mirror, whose readers read its entries.
+	 */
+	entryIndex?<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T;
+	/** The loaded branch, without the copy (`SessionManager.getLoadedBranch`). Absent on a mirror. */
+	getLoadedBranch?(): readonly SessionEntry[];
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
 	/**

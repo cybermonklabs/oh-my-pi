@@ -86,6 +86,24 @@ const REDUCED: Record<string, Read> = {
 	// The branch as far back as the manager holds it, never fenced: a partial open holds fewer entries before the cut
 	// by design, and each ends with the branch from the cut.
 	getLoadedBranch: manager => manager.getLoadedBranch().slice(-manager.getBranchFromCut().length),
+	// The facts of that branch as the entries they name. Their indices are positions in `getLoadedBranch()`, which a
+	// partial open starts later by design, so each is read on the branch from the cut; a newest entry of a kind before
+	// it, or none, reads as null.
+	getLoadedBranchFacts: manager => {
+		const branch = manager.getLoadedBranch();
+		const facts = manager.getLoadedBranchFacts();
+		const from = branch.length - manager.getBranchFromCut().length;
+		const named = (index: number) => (index >= from ? branch[index]!.id : null);
+		const namedFromCut = (indices: readonly number[]) => indices.filter(index => index >= from).map(named);
+		return {
+			compactions: namedFromCut(facts.compactions),
+			positions: branch.slice(from).map(entry => [entry.id, facts.positions.get(entry.id)! - from]),
+			newestKept: Object.fromEntries(Object.entries(facts.newestKept).map(([kind, index]) => [kind, named(index)])),
+			newestReset: named(facts.newestReset),
+			notes: namedFromCut(facts.notes),
+			requests: namedFromCut(facts.requests),
+		};
+	},
 	buildTranscriptSinceCompaction: manager => manager.buildTranscriptSinceCompaction(),
 	// A read time after the records were built, the same for both opens: the answer's document time is the read's.
 	readReducerWindow: manager =>

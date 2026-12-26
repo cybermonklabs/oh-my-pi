@@ -6,6 +6,7 @@
  */
 
 import { describe, expect, it, spyOn } from "bun:test";
+import type { UserMessage } from "@oh-my-pi/pi-ai";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
@@ -244,7 +245,7 @@ describe("SessionManager + indexed backend durability", () => {
 			throw new Error("expected durable user entry");
 		}
 		// Maintenance mutates a turn in place before it requests a full rewrite.
-		durableEntry.message.content = "rewritten durable turn";
+		(durableEntry.message as UserMessage).content = "rewritten durable turn";
 
 		backend.failWrites = 1;
 		await expect(manager.rewriteEntries()).rejects.toThrow("transient backend write failure");
@@ -363,7 +364,7 @@ describe("SessionManager + indexed backend durability", () => {
 				if (durable?.type !== "message" || durable.message.role !== "user") {
 					throw new Error("expected durable user entry");
 				}
-				durable.message.content = "pruned before rewrite";
+				(durable.message as UserMessage).content = "pruned before rewrite";
 			}
 			const hold = Promise.withResolvers<void>();
 			backend.holdNextWrite = hold;
@@ -410,7 +411,7 @@ describe("SessionManager + indexed backend durability", () => {
 		if (!durable || durable.type !== "message" || durable.message.role !== "user") {
 			throw new Error("expected durable user entry");
 		}
-		durable.message.content = "pruned before rewrite";
+		(durable.message as UserMessage).content = "pruned before rewrite";
 
 		const fullWritesBefore = backend.fullWriteCalls;
 		const hold = Promise.withResolvers<void>();
@@ -582,7 +583,7 @@ describe("indexed session turns while every whole-journal publish fails", () => 
 			apply: async (manager: SessionManager) => {
 				const entry = manager.getEntries().find(e => e.type === "message" && e.message.role === "user");
 				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("expected a user entry");
-				entry.message.content = "edited in place";
+				(entry.message as UserMessage).content = "edited in place";
 				await manager.rewriteEntries().catch(() => {});
 			},
 		},

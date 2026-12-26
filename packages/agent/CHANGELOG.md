@@ -42,6 +42,7 @@
 
 - Compaction summaries and native OpenAI history serialize tool arguments nested past the native JSON writer's stack.
 - Image token estimates validate optional resolution hints on unchecked image blocks, while blocked images keep their placeholder-text charge.
+- Reading the tools the next request declares (`Agent.declaredTools`, which every context estimate reads) no longer walks a transcript whose responses recorded no tool declaration from its first message: the latest declaration is kept as the transcript grows.
 - Tool-free turns on Messages keep the tool inventory for cache reuse, decline every client tool call, start no argument previews or speculation, and make at most one hard-none continuation after a tool-call ending or an output-limit cut after a call
 - Handoff requests mirror live thinking settings, preserve cached tools, discard stray tool calls and use one hard-none continuation on Messages when a reply ends on a tool call; auto-only refusals keep their bounded retry behavior
 - Provider-native compaction with thinking off now forwards `disableReasoning`, rather than reusing the effort earlier requests left in force

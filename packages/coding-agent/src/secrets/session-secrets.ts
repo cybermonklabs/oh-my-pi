@@ -11,18 +11,21 @@ import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
 import { UserSecretStore } from "./store";
 
-/** The saved secret ids `entry` references: a user message's rich text, or a user-invoked skill prompt's. */
-function referencedSecretIds(entry: SessionEntry): Iterable<string> {
+/**
+ * The saved secret ids `entry` references: a user message's rich text, or a user-invoked skill prompt's. Undefined,
+ * not an empty list, for an entry that can reference none: a fold steps every entry of the session.
+ */
+function referencedSecretIds(entry: SessionEntry): Iterable<string> | undefined {
 	if (entry.type === "message") {
 		const message = entry.message;
-		return message.role === "user" && message.richText ? collectSecretIdsFromRichText(message.richText) : [];
+		return message.role === "user" && message.richText ? collectSecretIdsFromRichText(message.richText) : undefined;
 	}
 	if (
 		entry.type !== "custom_message" ||
 		entry.customType !== SKILL_PROMPT_MESSAGE_TYPE ||
 		entry.attribution !== "user"
 	) {
-		return [];
+		return undefined;
 	}
 	const details = readSkillPromptDetails(entry.details);
 	const ids = new Set<string>();
@@ -48,7 +51,8 @@ export const secretIdsReducer: SessionReducer<SecretIdsState, string[]> = {
 	retains: "each saved secret id the branch's user messages and user-invoked skill prompts reference",
 	init: () => ({ ids: [] }),
 	step(state, entry) {
-		for (const id of referencedSecretIds(entry)) if (!state.ids.includes(id)) state.ids.push(id);
+		const ids = referencedSecretIds(entry);
+		if (ids) for (const id of ids) if (!state.ids.includes(id)) state.ids.push(id);
 	},
 	read: state => [...state.ids],
 	validate: (state): state is SecretIdsState =>

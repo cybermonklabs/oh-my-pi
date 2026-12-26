@@ -59,6 +59,12 @@ export function joinTextContent(content: unknown, limit = Number.POSITIVE_INFINI
 	return result;
 }
 
+/** Whether the entry list hides reply `message`: it has no text and stopped neither on an error nor on an abort. */
+export function isToolCallOnlyReply(message: { readonly content?: unknown; readonly stopReason?: string }): boolean {
+	const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
+	return !joinTextContent(message.content).trim() && !stopped;
+}
+
 /**
  * Collapse untrusted session metadata to one safe row field: strip
  * ANSI/control characters, then fold preserved tabs/newlines into spaces.

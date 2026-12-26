@@ -60,7 +60,7 @@ import type {
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
+import type { ModelUsageRecord, SessionSpend, UsageStatistics, WritableEntry } from "../session/session-entries";
 import type { SubagentParentInputs } from "../task/persisted-revive";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -236,10 +236,13 @@ export type SessionMessagesDelta =
 /** Run-state transition reported by `subscribeRunState`. */
 export type SessionRunState = "running" | "idle";
 
-/** Change to a mirrored session entry list. */
+/**
+ * Change to a mirrored session entry list. Each entry is a structured clone the receiver owns (`postMessage`): it
+ * keeps no cold mark, a symbol-keyed slot no clone copies, so a write to it is no write to a session manager's entry.
+ */
 export type SessionEntriesDelta =
-	| { readonly kind: "append"; readonly entries: SessionEntry[] }
-	| { readonly kind: "replace"; readonly entries: SessionEntry[] };
+	| { readonly kind: "append"; readonly entries: WritableEntry[] }
+	| { readonly kind: "replace"; readonly entries: WritableEntry[] };
 
 /**
  * Where a worker session's settings come from: the main instance its worker

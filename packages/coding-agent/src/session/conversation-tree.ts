@@ -48,19 +48,75 @@ function excerpt(text: string): string | undefined {
 	return singleLine(stripControl(text)).trim().slice(0, CONVERSATION_EXCERPT_CHARS) || undefined;
 }
 
+function messageOf(entry: ConversationEntry): { readonly role: string; readonly stopReason?: string } | undefined {
+	return entry.type === "message" && "message" in entry ? entry.message : undefined;
+}
+
+function contentOf(holder: object): unknown {
+	return "content" in holder ? holder.content : undefined;
+}
+
+function promptOf(entry: ConversationEntry): string | undefined {
+	return isUserRequestEntry(entry) ? excerpt(recordText(contentOf(messageOf(entry) ?? entry))) : undefined;
+}
+
+function replyOf(entry: ConversationEntry): string | undefined {
+	const message = messageOf(entry);
+	return message?.role === "assistant" ? excerpt(recordText(contentOf(message))) : undefined;
+}
+
+function midTurnOf(entry: ConversationEntry): boolean {
+	const message = messageOf(entry);
+	return message?.role === "toolResult" || (message?.role === "assistant" && message.stopReason === "toolUse");
+}
+
 /** What the conversation tree keeps of `entry`: whether it is a prompt or a reply, and whether it is mid-turn. */
 export function conversationStep(entry: ConversationEntry): ConversationStep {
-	const message = entry.type === "message" && "message" in entry ? entry.message : undefined;
-	const content = (holder: object): unknown => ("content" in holder ? holder.content : undefined);
-	const prompt = isUserRequestEntry(entry) ? excerpt(recordText(content(message ?? entry))) : undefined;
-	const reply = message?.role === "assistant" ? excerpt(recordText(content(message))) : undefined;
+	const prompt = promptOf(entry);
+	const reply = replyOf(entry);
 	return {
 		id: entry.id,
 		parentId: entry.parentId,
 		...(prompt !== undefined ? { prompt } : {}),
 		...(reply !== undefined ? { reply } : {}),
-		midTurn: message?.role === "toolResult" || (message?.role === "assistant" && message.stopReason === "toolUse"),
+		midTurn: midTurnOf(entry),
 	};
+}
+
+const UNREAD: unique symbol = Symbol("unread");
+
+/**
+ * {@link conversationStep} of an entry the caller holds, each field read from the entry when first asked: building a
+ * tree asks for the text of the entries where its branches part and end, not of every entry between them.
+ */
+class EntryStep implements ConversationStep {
+	readonly id: string;
+	readonly #entry: ConversationEntry;
+	#prompt: string | undefined | typeof UNREAD = UNREAD;
+	#reply: string | undefined | typeof UNREAD = UNREAD;
+
+	constructor(id: string, entry: ConversationEntry) {
+		this.id = id;
+		this.#entry = entry;
+	}
+
+	get parentId(): string | null {
+		return this.#entry.parentId;
+	}
+
+	get prompt(): string | undefined {
+		if (this.#prompt === UNREAD) this.#prompt = promptOf(this.#entry);
+		return this.#prompt;
+	}
+
+	get reply(): string | undefined {
+		if (this.#reply === UNREAD) this.#reply = replyOf(this.#entry);
+		return this.#reply;
+	}
+
+	get midTurn(): boolean {
+		return midTurnOf(this.#entry);
+	}
 }
 
 /** A conversation's tree (see {@link buildConversationTree}): where its branches part, and where each ended. */
@@ -211,14 +267,15 @@ export function sessionConversationPaths(
 		const path: ConversationStep[] = [];
 		for (let id: string | null | undefined = leaf; id; id = parentOf.get(id)) {
 			let step = steps.get(id);
-			if (!step) steps.set(id, (step = conversationStep(entryOf.get(id)!)));
+			if (!step) steps.set(id, (step = new EntryStep(id, entryOf.get(id)!)));
 			path.push(step);
 		}
 		return { key: leaf, steps: path.reverse() };
 	});
 }
 
-interface TreeNode extends ConversationStep {
+interface TreeNode {
+	readonly step: ConversationStep;
 	readonly children: string[];
 	/** Keys of the paths ending here. */
 	readonly ends: string[];
@@ -244,7 +301,7 @@ export function buildConversationTree(paths: readonly ConversationPath[]): Conve
 		for (const step of path.steps) {
 			let node = nodes.get(step.id);
 			if (!node) {
-				node = { ...step, children: [], ends: [] };
+				node = { step, children: [], ends: [] };
 				nodes.set(step.id, node);
 				if (!parent) roots.push(step.id);
 			}
@@ -260,21 +317,27 @@ export function buildConversationTree(paths: readonly ConversationPath[]): Conve
 		for (let at: string | null = id; at !== null;) {
 			const node = nodes.get(at);
 			if (!node) break;
-			if (node.prompt !== undefined) return { prompt: node.prompt, ...(reply !== undefined ? { reply } : {}) };
-			reply ??= node.reply;
-			at = node.parentId;
+			const { step } = node;
+			if (step.prompt !== undefined) return { prompt: step.prompt, ...(reply !== undefined ? { reply } : {}) };
+			reply ??= step.reply;
+			at = step.parentId;
 		}
 		return reply !== undefined ? { reply } : {};
 	};
 	/** Walks a branch down from `start` to where it ends or parts: the first prompt and newest reply on the way. */
 	const follow = (start: string): { end: string; first?: string; ownReply?: string } => {
 		let first: string | undefined;
-		let ownReply: string | undefined;
+		const walked: TreeNode[] = [];
 		for (let id = start; ;) {
 			const node = nodes.get(id)!;
-			first ??= node.prompt;
-			if (node.reply !== undefined) ownReply = node.reply;
-			if (node.children.length !== 1 || node.ends.length > 0) return { end: id, first, ownReply };
+			walked.push(node);
+			first ??= node.step.prompt;
+			if (node.children.length !== 1 || node.ends.length > 0) {
+				// Back from the end, so no reply but the newest is read.
+				let ownReply: string | undefined;
+				for (let at = walked.length - 1; ownReply === undefined && at >= 0; at--) ownReply = walked[at]!.step.reply;
+				return { end: id, first, ownReply };
+			}
 			id = node.children[0]!;
 		}
 	};
@@ -299,7 +362,7 @@ export function buildConversationTree(paths: readonly ConversationPath[]): Conve
 		for (const child of node.children) {
 			const branch = follow(child);
 			const end = nodes.get(branch.end)!;
-			if (end.children.length === 0) out.push(leafAt(branch.end, branch, node.midTurn));
+			if (end.children.length === 0) out.push(leafAt(branch.end, branch, node.step.midTurn));
 			else if (branch.first === undefined) out.push(...branches(branch.end));
 			else {
 				const prompt = exchangeAt(branch.end).prompt;
@@ -312,7 +375,7 @@ export function buildConversationTree(paths: readonly ConversationPath[]): Conve
 				});
 			}
 		}
-		if (node.ends.length > 0) out.push(leafAt(id, {}, node.midTurn));
+		if (node.ends.length > 0) out.push(leafAt(id, {}, node.step.midTurn));
 		return out;
 	};
 	const top = (root: string): ConversationNode => {

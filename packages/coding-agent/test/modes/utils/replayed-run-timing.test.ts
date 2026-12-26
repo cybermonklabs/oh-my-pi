@@ -1,15 +1,21 @@
 /**
  * Contract: a transcript rebuild times what ran from history, as live: a tool card from its
  * persisted `tool_execution_start` to its result's time (playing none of the live result's
- * effects), a thought by the duration the stream stamped on its block. Tern's work fold reads
- * those times as its steps' and runs'.
+ * effects), wherever on the branch that marker lies, before the newest compaction's kept start
+ * too, a thought by the duration the stream stamped on its block. Tern's work fold reads
+ * those times as its steps' and runs'. A rebuild that yields between messages draws every card
+ * from the session as it stood when the rebuild began.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import {
+	TOOL_EXECUTION_START_CUSTOM_TYPE,
+	toolExecutionStartTimes,
+} from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { isSettled, type UiNode } from "@oh-my-pi/pi-tui";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
@@ -26,12 +32,12 @@ afterEach(() => {
 	resetSettingsForTest();
 });
 
-/** One call of `name` and its result 1.5s after `STARTED`, the request having begun 4s before it. */
-function turn(name: string, args: Record<string, unknown>, details?: unknown): AgentMessage[] {
+/** One call `id` of `name` and its result 1.5s after `STARTED`, the request having begun 4s before it. */
+function turn(name: string, args: Record<string, unknown>, details?: unknown, id = "call-1"): AgentMessage[] {
 	return [
 		{
 			role: "assistant",
-			content: [{ type: "toolCall", id: "call-1", name, arguments: args }],
+			content: [{ type: "toolCall", id, name, arguments: args }],
 			api: "anthropic-messages",
 			provider: "anthropic",
 			model: "claude-sonnet",
@@ -41,7 +47,7 @@ function turn(name: string, args: Record<string, unknown>, details?: unknown): A
 		},
 		{
 			role: "toolResult",
-			toolCallId: "call-1",
+			toolCallId: id,
 			toolName: name,
 			content: [{ type: "text", text: "ok" }],
 			details,
@@ -82,6 +88,68 @@ describe("replayed tool cards", () => {
 		const todo = replay(turn("todo", { ops: [] }, details), true);
 		expect(todo.call?.state().elapsedMs).toBe(1_500);
 		expect(isSettled(todo.block.node)).toBe(true);
+	});
+
+	it("time a call whose start marker lies before the newest compaction's kept start", () => {
+		const ctx = createInteractiveModeContext();
+		const manager = ctx.sessionManager;
+		manager.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, {
+			toolCallId: "call-1",
+			toolName: "bash",
+			startedAt: new Date(STARTED).toISOString(),
+		});
+		const kept = manager.appendMessage({ role: "user", content: "run it", timestamp: STARTED - 5_000 });
+		manager.appendCompaction("Summary", undefined, kept, 1_000);
+		const messages = turn("bash", { command: "make" });
+		for (const message of messages) manager.appendMessage(message as Message);
+		// Control: a walk over the transcript's window, from the kept start on, finds no start for the call.
+		const branch = manager.getLoadedBranch();
+		expect(toolExecutionStartTimes(branch.slice(branch.findIndex(entry => entry.id === kept))).has("call-1")).toBe(
+			false,
+		);
+		expect(toolExecutionStartTimes(branch).get("call-1")).toBe(STARTED);
+
+		new UiHelpers(ctx).renderSessionContext({ messages } as SessionContext);
+		const elapsed: unknown[] = [];
+		for (const block of ctx.shell.transcript.blocks()) {
+			const entry = ctx.transcriptEntry(block);
+			if (entry?.kind === "tool") elapsed.push(entry.tool.call?.state().elapsedMs);
+		}
+		expect(elapsed).toEqual([1_500]);
+	});
+});
+
+describe("a rebuild that yields between messages", () => {
+	it("times every card from the start markers as they stood when it began", () => {
+		const ctx = createInteractiveModeContext();
+		const manager = ctx.sessionManager;
+		const startedAt = (at: number) => new Date(at).toISOString();
+		for (const id of ["call-1", "call-2"]) {
+			manager.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, {
+				toolCallId: id,
+				toolName: "bash",
+				startedAt: startedAt(STARTED),
+			});
+		}
+		const second = manager.getEntries().at(-1)!.id;
+		const messages = [
+			...turn("bash", { command: "make" }, undefined, "call-1"),
+			...turn("bash", { command: "test" }, undefined, "call-2"),
+		];
+		const steps = new UiHelpers(ctx).replaySteps(ctx, { messages });
+		// The first step draws the first message, then yields; the session changes while the rebuild waits.
+		steps.next();
+		manager.updateEntryBody(second, entry => {
+			if (entry.type === "custom")
+				entry.data = { toolCallId: "call-2", toolName: "bash", startedAt: startedAt(STARTED - 60_000) };
+		});
+		while (!steps.next().done) {}
+		const elapsed: unknown[] = [];
+		for (const block of ctx.shell.transcript.blocks()) {
+			const entry = ctx.transcriptEntry(block);
+			if (entry?.kind === "tool") elapsed.push(entry.tool.call?.state().elapsedMs);
+		}
+		expect(elapsed).toEqual([1_500, 1_500]);
 	});
 });
 

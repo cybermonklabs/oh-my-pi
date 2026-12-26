@@ -1,13 +1,18 @@
 /**
  * `core.secret-ids` against the scan `SessionSecrets.load` made of the whole branch ({@link referencedSecretIds}),
  * with saved secret ids on both sides of a compaction's cut: read from the record plus the entries from its cut on,
- * and through a resume that reads the session from its newest compaction on.
+ * and through a resume that reads the session from its newest compaction on; and its step over a long session.
  */
 import { describe, expect, it } from "bun:test";
+import { heapStats } from "bun:jsc";
+import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { secretIdsReducer } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { migrateSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-migrations";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { compareRecordReads, readFromRecord, referencedSecretIds } from "./reducer-readers";
@@ -145,4 +150,127 @@ describe("core.secret-ids against the whole-branch scan", () => {
 			}
 		}
 	}, 120_000);
+});
+
+const ON_PATH = { onPath: true };
+
+/** The 1,019 entries of a long recorded session, none of which references a saved secret. */
+async function largeSessionEntries(): Promise<SessionEntry[]> {
+	const content = await Bun.file(path.join(import.meta.dir, "../fixtures/large-session.jsonl")).text();
+	const entries = parseSessionEntries(content);
+	migrateSessionEntries(entries);
+	return entries.filter((entry): entry is SessionEntry => entry.type !== "session");
+}
+
+/** The array cells made while `run` runs: heapStats counts each cell made since the last collection, garbage too. */
+function arraysMadeBy(run: () => void): number {
+	Bun.gc(true);
+	const before = heapStats().objectTypeCounts.Array ?? 0;
+	run();
+	return (heapStats().objectTypeCounts.Array ?? 0) - before;
+}
+
+/** `entries` with user requests and skill prompts spread through them, some referencing saved secrets. */
+function withSecretReferences(entries: readonly SessionEntry[]): SessionEntry[] {
+	const base = (n: number) => ({
+		id: `secret-reference-${n}`,
+		parentId: null,
+		timestamp: new Date(NOW).toISOString(),
+	});
+	const references: SessionEntry[] = [
+		{
+			...base(0),
+			type: "message",
+			message: {
+				role: "user",
+				content: "deploy",
+				richText: ["deploy ", { type: "secret", id: "deploy-token" }],
+				timestamp: NOW,
+			},
+		},
+		{
+			...base(1),
+			type: "message",
+			message: {
+				role: "user",
+				content: "pasted",
+				richText: [
+					{ type: "paste", n: 1, content: ["inner ", { type: "secret", id: "pasted-key" }] },
+					{ type: "secret", id: "paste-1", ephemeral: true, n: 1 },
+				],
+				timestamp: NOW,
+			},
+		},
+		{ ...base(2), type: "message", message: { role: "user", content: "plain", richText: ["plain"], timestamp: NOW } },
+		{
+			...base(3),
+			type: "custom_message",
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: "follow the review skill",
+			display: true,
+			details: {
+				richText: [
+					{ type: "skill", name: "review" },
+					{ type: "secret", id: "review-key" },
+				],
+				argsRichText: ["check ", { type: "secret", id: "args-key" }, { type: "secret", id: "deploy-token" }],
+			},
+			attribution: "user",
+		},
+		{
+			...base(4),
+			type: "custom_message",
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: "follow the review skill",
+			display: true,
+			details: {
+				richText: [
+					{ type: "skill", name: "review" },
+					{ type: "secret", id: "agent-key" },
+				],
+			},
+			attribution: "agent",
+		},
+		{
+			...base(5),
+			type: "message",
+			message: {
+				role: "user",
+				content: "again",
+				richText: [
+					{ type: "secret", id: "deploy-token" },
+					{ type: "secret", id: "tail-key" },
+				],
+				timestamp: NOW,
+			},
+		},
+	];
+	const mixed = [...entries];
+	for (let n = references.length - 1; n >= 0; n--) {
+		mixed.splice(Math.floor(((n + 1) * entries.length) / (references.length + 1)), 0, references[n]!);
+	}
+	return mixed;
+}
+
+describe("core.secret-ids over a long session", () => {
+	it("steps every entry that references no saved secret without making an array", async () => {
+		const entries = await largeSessionEntries();
+		expect(entries.length).toBeGreaterThanOrEqual(1_000);
+		const state = secretIdsReducer.init();
+		const arrays = arraysMadeBy(() => {
+			for (const entry of entries) secretIdsReducer.step(state, entry, ON_PATH);
+		});
+		expect(state.ids).toEqual([]);
+		expect(arrays, `${arrays} arrays over ${entries.length} entries`).toBeLessThan(entries.length / 10);
+	});
+
+	it("folds the ids the whole-branch scan reads from user requests and skill prompts among its entries", async () => {
+		const entries = withSecretReferences(await largeSessionEntries());
+		const state = secretIdsReducer.init();
+		for (const entry of entries) secretIdsReducer.step(state, entry, ON_PATH);
+		const expected = referencedSecretIds(entries);
+		expect(expected).toEqual(["deploy-token", "pasted-key", "review-key", "args-key", "tail-key"]);
+		expect(state.ids).toEqual(expected);
+		expect(secretIdsReducer.read(state, NOW, undefined)).toEqual(expected);
+	});
 });

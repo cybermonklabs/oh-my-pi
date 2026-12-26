@@ -106,6 +106,12 @@ export interface SessionReducerOptions {
 	readonly moduleHash?: string;
 	/** The settings `bound` and `read` depend on: a value, or a function read each time the digest is taken. */
 	readonly settings?: unknown;
+	/**
+	 * Entry kinds that can change the state; a resume record's fold steps the reducer over these alone. Omit to step
+	 * every entry; an empty list steps none. A kind is an entry type, optionally followed by ":" and its customType or
+	 * message role. Every kind left out must leave the state unchanged, so the list is not part of the digest.
+	 */
+	readonly reads?: readonly string[];
 }
 
 /** States are compressed independently; strict record admission validates every one before consumption. */
@@ -119,11 +125,18 @@ interface RegisteredReducer {
 	readonly owner: string | undefined;
 	readonly moduleHash: string | undefined;
 	readonly settings: unknown;
+	readonly reads: readonly string[] | undefined;
 }
 
 const registry = new Map<string, RegisteredReducer>();
 /** Registrations of older reducer objects remain valid only for a rebind of the same owner and declaration. */
 const registrations = new WeakMap<object, RegisteredReducer>();
+/** Bumped by every registration, the one change to the registry's identities other than a settings function's value. */
+let registryGeneration = 0;
+/** The last digest taken, with the generation and the canonical text of each settings function's value it read. */
+let lastDigest:
+	| { readonly generation: number; readonly settings: readonly string[]; readonly digest: string }
+	| undefined;
 
 interface ValidatedReducerState {
 	readonly encoded: string;
@@ -187,16 +200,15 @@ export function registerSessionReducer<State, Answer, Query>(
 		owner: options.owner,
 		moduleHash: options.moduleHash,
 		settings: options.settings,
+		reads: options.reads,
 	};
 	registry.set(reducer.id, registration);
 	registrations.set(reducer, registration);
+	registryGeneration++;
 }
 
-/**
- * Each registered reducer's identity, in id order: its id, owner, version, scope, retention, module hash and settings
- * (a settings function is read now). The digest a record stores is taken over these.
- */
-export function sessionReducerIdentities(): {
+/** A registered reducer's identity: what a record's digest is taken over ({@link sessionReducerIdentities}). */
+export interface SessionReducerIdentity {
 	id: string;
 	owner: string | undefined;
 	version: number;
@@ -204,8 +216,13 @@ export function sessionReducerIdentities(): {
 	retains: string;
 	moduleHash: string | undefined;
 	settings: unknown;
-}[] {
-	const reducers = registered();
+}
+
+/** `reducers`' identities in id order, each with the settings `settingsOf` gives for its registration. */
+function identitiesOf(
+	reducers: ReadonlyMap<string, RegisteredReducer>,
+	settingsOf: (id: string, settings: unknown) => unknown,
+): SessionReducerIdentity[] {
 	return [...reducers.keys()].sort().map(id => {
 		const { reducer, owner, moduleHash, settings } = reducers.get(id)!;
 		return {
@@ -215,17 +232,48 @@ export function sessionReducerIdentities(): {
 			scope: reducer.scope,
 			retains: reducer.retains,
 			moduleHash,
-			settings: typeof settings === "function" ? settings() : settings,
+			settings: settingsOf(id, settings),
 		};
 	});
 }
 
 /**
+ * Each registered reducer's identity, in id order: its id, owner, version, scope, retention, module hash and settings
+ * (a settings function is read now). The digest a record stores is taken over these.
+ */
+export function sessionReducerIdentities(): SessionReducerIdentity[] {
+	return identitiesOf(registered(), (_id, settings) => (typeof settings === "function" ? settings() : settings));
+}
+
+/**
  * A digest of every registered reducer's identity ({@link sessionReducerIdentities}): a record stores the digest it
- * was built under, and its states are read, and built on, only under the same.
+ * was built under, and its states are read, and built on, only under the same. Each settings function is read on every
+ * call; the hash is taken again only when a registration or the canonical text of a settings value (a function's
+ * value, or a value given at registration, which can change in place) changed since the last call.
  */
 export function sessionReducersDigest(): string {
-	return new Bun.CryptoHasher("sha256").update(canonical(sessionReducerIdentities())).digest("hex");
+	const reducers = registered();
+	const values = new Map<string, unknown>();
+	const settings: string[] = [];
+	for (const [id, registration] of reducers) {
+		if (registration.settings === undefined) continue;
+		const value: unknown =
+			typeof registration.settings === "function" ? registration.settings() : registration.settings;
+		values.set(id, value);
+		settings.push(canonical(value));
+	}
+	const last = lastDigest;
+	if (
+		last?.generation === registryGeneration &&
+		last.settings.length === settings.length &&
+		last.settings.every((text, at) => text === settings[at])
+	) {
+		return last.digest;
+	}
+	const identities = identitiesOf(reducers, id => values.get(id));
+	const digest = new Bun.CryptoHasher("sha256").update(canonical(identities)).digest("hex");
+	lastDigest = { generation: registryGeneration, settings, digest };
+	return digest;
 }
 
 export function encodeReducerState(state: unknown): string {
@@ -246,11 +294,14 @@ export function decodeReducerState(snapshot: SessionReducerSnapshot, id: string)
 }
 
 /**
- * Whether `value` is a snapshot of the registered reducers under the current digest; with `validateStates`, also
- * whether every state decodes and its reducer takes it.
+ * Whether `value` is a snapshot of the registered reducers under the current digest (`digest`, when the caller took it
+ * for this read already); with `validateStates`, also whether every state decodes and its reducer takes it.
  */
-export function validReducerSnapshot(value: unknown, validateStates = false): value is SessionReducerSnapshot {
-	const digest = sessionReducersDigest();
+export function validReducerSnapshot(
+	value: unknown,
+	validateStates = false,
+	digest = sessionReducersDigest(),
+): value is SessionReducerSnapshot {
 	if (!isRecord(value) || value.digest !== digest || !isRecord(value.states)) return false;
 	const reducers = registered();
 	if (Object.keys(value.states).length !== reducers.size) return false;
@@ -282,15 +333,127 @@ export function validReducerSnapshot(value: unknown, validateStates = false): va
 	return true;
 }
 
+/**
+ * The two contexts `step` is handed, shared by every step: a context made for each step would be garbage that grows
+ * with the steps a fold takes. Frozen, since every reducer reads the same object.
+ */
+const ON_PATH: { readonly onPath: boolean } = Object.freeze({ onPath: true });
+const OFF_PATH: { readonly onPath: boolean } = Object.freeze({ onPath: false });
+
+function stepContext(onPath: boolean): { readonly onPath: boolean } {
+	return onPath ? ON_PATH : OFF_PATH;
+}
+
 function startState(reducer: AnySessionReducer, base: SessionReducerSnapshot | undefined): unknown {
 	const state = base ? decodeReducerState(base, reducer.id) : reducer.init();
 	if (!reducer.validate(state)) throw new Error(`Invalid state of session reducer ${reducer.id}`);
 	return state;
 }
 
+/** The indexes of a fold's entries of one `type`: all of them, and by custom type or message role. */
+interface EntryTypeIndex {
+	readonly all: number[];
+	readonly bySubkind: Map<string, number[]>;
+}
+
+/** A fold's entry indexes by `type` ({@link SessionReducerOptions.reads}), each list in file order. */
+export type EntryKindIndex = Map<string, EntryTypeIndex>;
+
+/**
+ * The indexes of `entries` by kind. Every entry of a type is also in its type's one list, so a read of the whole type
+ * merges one list however many custom types or roles the session holds.
+ */
+export function entryKindIndex(entries: readonly SessionEntry[]): EntryKindIndex {
+	const byType: EntryKindIndex = new Map();
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		let type = byType.get(entry.type);
+		if (!type) {
+			type = { all: [], bySubkind: new Map() };
+			byType.set(entry.type, type);
+		}
+		type.all.push(index);
+		const subkind =
+			entry.type === "message"
+				? entry.message.role
+				: entry.type === "custom" || entry.type === "custom_message"
+					? entry.customType
+					: undefined;
+		if (subkind === undefined) continue;
+		const list = type.bySubkind.get(subkind);
+		if (list) list.push(index);
+		else type.bySubkind.set(subkind, [index]);
+	}
+	return byType;
+}
+
+/**
+ * The lists of `index` that hold the entries of the kinds `reads` names, no index in two: a custom type or role of a
+ * type `reads` also names whole is in that type's list already.
+ */
+export function readLists(index: EntryKindIndex, reads: readonly string[]): number[][] {
+	const lists = new Set<number[]>();
+	for (const kind of reads) {
+		const colon = kind.indexOf(":");
+		const name = colon === -1 ? kind : kind.slice(0, colon);
+		const type = index.get(name);
+		if (!type) continue;
+		if (colon === -1) {
+			lists.add(type.all);
+			continue;
+		}
+		if (reads.includes(name)) continue;
+		const list = type.bySubkind.get(kind.slice(colon + 1));
+		if (list) lists.add(list);
+	}
+	return [...lists];
+}
+
+function stepAt(
+	reducer: AnySessionReducer,
+	state: unknown,
+	entries: readonly SessionEntry[],
+	onPathAt: Uint8Array,
+	index: number,
+): void {
+	const entryOnPath = onPathAt[index] === 1;
+	if (reducer.scope === "file" || entryOnPath) reducer.step(state, entries[index]!, stepContext(entryOnPath));
+}
+
+/**
+ * Step `reducer` over the entries at the indexes `lists` hold, each list ascending and no index in two: the lowest
+ * index left in any list next, so the reducer meets its entries in the order a walk of every entry does.
+ */
+function stepInFileOrder(
+	reducer: AnySessionReducer,
+	state: unknown,
+	entries: readonly SessionEntry[],
+	onPathAt: Uint8Array,
+	lists: readonly (readonly number[])[],
+): void {
+	const next = new Int32Array(lists.length);
+	for (;;) {
+		let from = -1;
+		let index = entries.length;
+		for (let at = 0; at < lists.length; at++) {
+			const list = lists[at]!;
+			const position = next[at]!;
+			if (position < list.length && list[position]! < index) {
+				index = list[position]!;
+				from = at;
+			}
+		}
+		if (from === -1) return;
+		next[from]!++;
+		stepAt(reducer, state, entries, onPathAt, index);
+	}
+}
+
 /**
  * Every registered reducer's state after `entries` (file order; `onPath` holds the ids on the branch), started from
- * `base` (a previous record's states) or from `init()`, each bounded as a record built at `builtAt` stores it.
+ * `base` (a previous record's states) or from `init()`, each bounded as a record built at `builtAt` stores it. A
+ * reducer with `reads` is stepped over the entries of those kinds alone. Each state is encoded before the next
+ * reducer starts, so the fold holds one reducer's state at a time.
  */
 export function foldSessionReducers(
 	entries: readonly SessionEntry[],
@@ -300,11 +463,15 @@ export function foldSessionReducers(
 ): SessionReducerSnapshot {
 	const digest = sessionReducersDigest();
 	const states: Record<string, string> = Object.create(null);
-	for (const [id, { reducer }] of registered()) {
+	const onPathAt = new Uint8Array(entries.length);
+	for (let index = 0; index < entries.length; index++) if (onPath.has(entries[index]!.id)) onPathAt[index] = 1;
+	let kinds: EntryKindIndex | undefined;
+	for (const [id, { reducer, reads }] of registered()) {
 		let state = startState(reducer, base);
-		for (const entry of entries) {
-			const entryOnPath = onPath.has(entry.id);
-			if (reducer.scope === "file" || entryOnPath) reducer.step(state, entry, { onPath: entryOnPath });
+		if (reads === undefined) {
+			for (let index = 0; index < entries.length; index++) stepAt(reducer, state, entries, onPathAt, index);
+		} else {
+			stepInFileOrder(reducer, state, entries, onPathAt, readLists((kinds ??= entryKindIndex(entries)), reads));
 		}
 		if (reducer.bound) state = reducer.bound(state, builtAt);
 		states[id] = encodeReducerState(state);
@@ -353,7 +520,8 @@ export interface ReducerResumeBase {
  * The newest record on `path` whose states a read at `now` can start from, with the index in `entries` of its cut
  * entry: one built under the current digest, no later than `now`, whose cut entry `entries` holds, and after whose cut
  * no patch or prune record changes an entry before the cut (its states were folded from that entry as it was). With
- * `only`, the record of the compaction of that id alone.
+ * `only`, the record of the compaction of that id alone. `digest` is the current digest when the caller took it for
+ * this read already: each record admitted is checked against it.
  */
 export function reducerResumeBase(
 	entries: readonly SessionEntry[],
@@ -361,6 +529,7 @@ export function reducerResumeBase(
 	now: number,
 	sessionId: string,
 	only?: string,
+	digest?: string,
 ): ReducerResumeBase | undefined {
 	for (let index = path.length - 1; index >= 0; index--) {
 		const entry = path[index]!;
@@ -368,7 +537,7 @@ export function reducerResumeBase(
 		// without a resume record has no `resume` key, and is passed over without that read.
 		if (entry.type !== "compaction" || !Object.hasOwn(entry, "resume")) continue;
 		if (only !== undefined && entry.id !== only) continue;
-		const record = validatedResumeRecord(entry.resume, sessionId);
+		const record = validatedResumeRecord(entry.resume, sessionId, digest === undefined ? undefined : { digest });
 		if (!record || !(now >= record.builtAt)) continue;
 		const start = entries.findIndex(candidate => candidate.id === record.cutEntryId);
 		if (start !== -1 && !changesBeforeCut(entries, start)) return { record, start };
@@ -389,16 +558,70 @@ export function foldSessionReducer<State, Answer, Query>(
 	const state = startState(reducer, base?.record.reducers) as State;
 	if (reducer.scope === "path") {
 		const from = base ? path.findIndex(entry => entry.id === base.record.cutEntryId) : 0;
-		for (let index = Math.max(from, 0); index < path.length; index++)
-			reducer.step(state, path[index]!, { onPath: true });
+		for (let index = Math.max(from, 0); index < path.length; index++) reducer.step(state, path[index]!, ON_PATH);
 		return state;
 	}
 	const ids = new Set(path.map(entry => entry.id));
 	for (let index = base?.start ?? 0; index < entries.length; index++) {
 		const entry = entries[index]!;
-		reducer.step(state, entry, { onPath: ids.has(entry.id) });
+		reducer.step(state, entry, stepContext(ids.has(entry.id)));
 	}
 	return state;
+}
+
+/**
+ * {@link foldSessionReducer} of `reducer` and of each of `others`, all from `base`: one walk over the path steps the
+ * path-scope reducers and one walk over the entries the file-scope ones, each as {@link foldSessionReducer} would. One
+ * of `others` whose start or step throws is left out of `others` in the result; a throw of `reducer`'s propagates.
+ */
+function foldSessionReducersTogether(
+	reducer: AnySessionReducer,
+	others: readonly AnySessionReducer[],
+	entries: readonly SessionEntry[],
+	path: readonly SessionEntry[],
+	base: ReducerResumeBase | undefined,
+): { state: unknown; others: Map<AnySessionReducer, unknown> } {
+	const all = [reducer, ...others];
+	const states: unknown[] = [];
+	const live: boolean[] = [];
+	for (let at = 0; at < all.length; at++) {
+		try {
+			states.push(startState(all[at]!, base?.record.reducers));
+			live.push(true);
+		} catch (error) {
+			if (at === 0) throw error;
+			states.push(undefined);
+			live.push(false);
+		}
+	}
+	const step = (scope: "path" | "file", entry: SessionEntry, onPath: boolean): void => {
+		const context = stepContext(onPath);
+		for (let at = 0; at < all.length; at++) {
+			const folding = all[at]!;
+			if (!live[at] || folding.scope !== scope) continue;
+			try {
+				folding.step(states[at], entry, context);
+			} catch (error) {
+				if (at === 0) throw error;
+				live[at] = false;
+				states[at] = undefined;
+			}
+		}
+	};
+	if (all.some(folding => folding.scope === "path")) {
+		const from = base ? path.findIndex(entry => entry.id === base.record.cutEntryId) : 0;
+		for (let index = Math.max(from, 0); index < path.length; index++) step("path", path[index]!, true);
+	}
+	if (all.some(folding => folding.scope === "file")) {
+		const ids = new Set(path.map(entry => entry.id));
+		for (let index = base?.start ?? 0; index < entries.length; index++) {
+			const entry = entries[index]!;
+			step("file", entry, ids.has(entry.id));
+		}
+	}
+	const folded = new Map<AnySessionReducer, unknown>();
+	for (let at = 1; at < all.length; at++) if (live[at]) folded.set(all[at]!, states[at]);
+	return { state: states[0], others: folded };
 }
 
 /**
@@ -431,7 +654,7 @@ export function captureSessionReducer<State, Answer, Query>(
 	sessionId: string,
 	only?: string,
 ): State {
-	const base = reducerResumeBase(entries, path, now, sessionId, only);
+	const base = reducerResumeBase(entries, path, now, sessionId, only, sessionReducersDigest());
 	if (!base || !servesReducer(base, reducer)) throw pastReducerBound(reducer, "no usable resume record");
 	return foldSessionReducer(reducer, entries, path, base);
 }
@@ -481,7 +704,29 @@ interface CachedRead {
 	pathLength: number;
 	/** The build time of the record the state started from; undefined for a fold from `init()`. */
 	readonly builtAt: number | undefined;
+	/** The index in the entry list of that record's cut entry; undefined for a fold from `init()`. */
+	readonly start: number | undefined;
 	readonly state: unknown;
+}
+
+/**
+ * Whether a patch or prune record among `entries` from `from` on changes an entry before `start` (or one `entries`
+ * does not hold), as {@link changesBeforeCut} asks of every record from `start` on. `lastIndex` gives each id's last
+ * index in `entries`: an id held at or after `start` is in the suffix that check builds.
+ */
+function changesBeforeCutFrom(
+	entries: readonly SessionEntry[],
+	start: number,
+	from: number,
+	lastIndex: ReadonlyMap<string, number>,
+): boolean {
+	for (let at = from; at < entries.length; at++) {
+		for (const id of changedEntryIds(entries[at]!)) {
+			const index = lastIndex.get(id);
+			if (index === undefined || index < start) return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -503,6 +748,27 @@ interface CachedRead {
  */
 export class SessionReducerReads {
 	readonly #reads = new WeakMap<readonly SessionEntry[], Map<object, CachedRead>>();
+	/**
+	 * Each id's last index in an entry list a state started from a record was folded from: built with that fold,
+	 * extended as the list grows, so the check of a later patch or prune record's targets reads only them.
+	 */
+	readonly #lastIndices = new WeakMap<
+		readonly SessionEntry[],
+		{ readonly byId: Map<string, number>; length: number }
+	>();
+	#together: readonly AnySessionReducer[];
+
+	/**
+	 * `together`: the reducers that the first fold of any one of them folds too, in the same walks, where they hold no
+	 * state for the same entries, branch, revision and digest, so the first read of each after the first extends over
+	 * the entries appended since instead of folding the session again. Those states stay cached whether or not their
+	 * reducers are ever read, which is why the session manager passes the core reducers (`coreSessionReducers`) without
+	 * the memory transcript. After the first shared fold, a cache miss folds only the requested reducer, so branch moves
+	 * and compaction writes do not rebuild unused states.
+	 */
+	constructor(together: readonly AnySessionReducer[] = []) {
+		this.#together = together;
+	}
 
 	read<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
@@ -518,6 +784,8 @@ export class SessionReducerReads {
 	): Answer {
 		const digest = sessionReducersDigest();
 		let cached = this.#reads.get(entries)?.get(reducer);
+		// `#extend` folds nothing where a state started from a record cannot carry on: a patch or prune record changed an
+		// entry before the record's cut, which the record's states folded as it was, so a fresh read refuses the record.
 		if (
 			!cached ||
 			cached.path.deref() !== path ||
@@ -525,24 +793,33 @@ export class SessionReducerReads {
 			entries.length < cached.entriesLength ||
 			cached.digest !== digest ||
 			path.length < cached.pathLength ||
-			(cached.builtAt !== undefined && now < cached.builtAt)
+			(cached.builtAt !== undefined && now < cached.builtAt) ||
+			!this.#extend(reducer, entries, path, cached)
 		) {
 			const records = useRecords();
 			const found =
 				records === false
 					? undefined
-					: reducerResumeBase(entries, path, now, sessionId, records === true ? undefined : records);
+					: reducerResumeBase(entries, path, now, sessionId, records === true ? undefined : records, digest);
 			const base = found && servesReducer(found, reducer) ? found : undefined;
 			if (!base && !holdsEveryEntry) throw pastReducerBound(reducer, "no usable resume record");
+			let others: readonly AnySessionReducer[] = [];
+			if (this.#together.includes(reducer as unknown as AnySessionReducer)) {
+				others = this.#together.filter(
+					other =>
+						other !== (reducer as unknown) &&
+						!this.#holds(other, entries, path, revision, digest, now) &&
+						(base === undefined || servesReducer(base, other)),
+				);
+				this.#together = [];
+			}
 			try {
-				cached = this.#fold(reducer, entries, path, revision, digest, base);
+				cached = this.#fold(reducer, entries, path, revision, digest, base, others);
 			} catch (error) {
 				if (!base) throw error;
 				if (!holdsEveryEntry) throw pastReducerBound(reducer, "the stored state cannot be folded");
-				cached = this.#fold(reducer, entries, path, revision, digest, undefined);
+				cached = this.#fold(reducer, entries, path, revision, digest, undefined, []);
 			}
-		} else {
-			this.#extend(reducer, entries, path, cached);
 		}
 		try {
 			return reducer.read(cached.state as State, now, query, history);
@@ -550,11 +827,33 @@ export class SessionReducerReads {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !holdsEveryEntry || cached.builtAt === undefined) {
 				throw error;
 			}
-			const full = this.#fold(reducer, entries, path, revision, digest, undefined);
+			const full = this.#fold(reducer, entries, path, revision, digest, undefined, []);
 			return reducer.read(full.state as State, now, query);
 		}
 	}
 
+	/** Whether `reducer` holds a state over `entries` that a read with these inputs extends rather than folds again. */
+	#holds(
+		reducer: object,
+		entries: readonly SessionEntry[],
+		path: readonly SessionEntry[],
+		revision: string,
+		digest: string,
+		now: number,
+	): boolean {
+		const cached = this.#reads.get(entries)?.get(reducer);
+		return (
+			cached !== undefined &&
+			cached.path.deref() === path &&
+			cached.revision === revision &&
+			entries.length >= cached.entriesLength &&
+			cached.digest === digest &&
+			path.length >= cached.pathLength &&
+			(cached.builtAt === undefined || now >= cached.builtAt)
+		);
+	}
+
+	/** Fold `reducer`, and each of `others` in the same walks ({@link #together}), from `base`, keeping every state. */
 	#fold<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
 		entries: readonly SessionEntry[],
@@ -562,43 +861,67 @@ export class SessionReducerReads {
 		revision: string,
 		digest: string,
 		base: ReducerResumeBase | undefined,
+		others: readonly AnySessionReducer[],
 	): CachedRead {
-		const cached: CachedRead = {
+		const folded =
+			others.length === 0
+				? { state: foldSessionReducer(reducer, entries, path, base) as unknown, others: new Map<object, unknown>() }
+				: foldSessionReducersTogether(reducer as unknown as AnySessionReducer, others, entries, path, base);
+		const byReducer = this.#reads.get(entries) ?? new Map<object, CachedRead>();
+		this.#reads.set(entries, byReducer);
+		const keep = (state: unknown): CachedRead => ({
 			path: new WeakRef(path),
 			revision,
 			entriesLength: entries.length,
 			pathLength: path.length,
 			builtAt: base?.record.builtAt,
-			state: foldSessionReducer(reducer, entries, path, base),
+			start: base?.start,
+			state,
 			digest,
-		};
-		let byReducer = this.#reads.get(entries);
-		if (!byReducer) {
-			byReducer = new Map();
-			this.#reads.set(entries, byReducer);
-		}
+		});
+		for (const [other, state] of folded.others) byReducer.set(other, keep(state));
+		const cached = keep(folded.state);
 		byReducer.set(reducer, cached);
+		if (base) this.#lastIndexOf(entries);
 		return cached;
 	}
 
+	/** {@link #lastIndices} of `entries`, brought up to its length. */
+	#lastIndexOf(entries: readonly SessionEntry[]): ReadonlyMap<string, number> {
+		let known = this.#lastIndices.get(entries);
+		if (!known || known.length > entries.length) {
+			known = { byId: new Map(), length: 0 };
+			this.#lastIndices.set(entries, known);
+		}
+		for (; known.length < entries.length; known.length++) known.byId.set(entries[known.length]!.id, known.length);
+		return known.byId;
+	}
+
+	/** Fold `cached` over the entries appended since it was folded; false, folding nothing, where it cannot carry on. */
 	#extend<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
 		entries: readonly SessionEntry[],
 		path: readonly SessionEntry[],
 		cached: CachedRead,
-	): void {
+	): boolean {
+		if (
+			cached.start !== undefined &&
+			changesBeforeCutFrom(entries, cached.start, cached.entriesLength, this.#lastIndexOf(entries))
+		)
+			return false;
 		const { state } = cached;
 		const added = path.slice(cached.pathLength);
 		if (reducer.scope === "path") {
-			for (const entry of added) reducer.step(state as State, entry, { onPath: true });
+			for (const entry of added) reducer.step(state as State, entry, ON_PATH);
 		} else {
 			const onPath = new Set(added.map(entry => entry.id));
 			for (let index = cached.entriesLength; index < entries.length; index++) {
 				const entry = entries[index]!;
-				reducer.step(state as State, entry, { onPath: onPath.has(entry.id) });
+				reducer.step(state as State, entry, stepContext(onPath.has(entry.id)));
 			}
 		}
 		cached.entriesLength = entries.length;
 		cached.pathLength = path.length;
+		return true;
 	}
 }

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	AppendOnlySystemPrompt,
@@ -144,8 +144,8 @@ describe("cold entries after load-time passes", () => {
 			if (u1?.type !== "message" || u1.message.role !== "user") throw new Error("u1 missing");
 			if (a1?.type !== "message" || a1.message.role !== "assistant") throw new Error("a1 missing");
 			// A pass on a cold target writes through the accessor, which makes the entry whole.
-			u1.message.content = `patched u1 ${BODY}`;
-			a1.message.content = [{ type: "text", text: `patched a1 ${BODY}` }];
+			(u1.message as UserMessage).content = `patched u1 ${BODY}`;
+			(a1.message as AssistantMessage).content = [{ type: "text", text: `patched a1 ${BODY}` }];
 		});
 
 		const stats = manager.coldStoreStats();
@@ -171,7 +171,7 @@ describe("cold entries after load-time passes", () => {
 		const pass = (byId: Map<string, SessionEntry>) => {
 			const found = byId.get("a2");
 			if (found?.type !== "message" || found.message.role !== "assistant") throw new Error("a2 missing");
-			found.message.content = signed("a2");
+			(found.message as AssistantMessage).content = signed("a2");
 		};
 		const manager = await openWithPass(file, pass);
 

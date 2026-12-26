@@ -66,7 +66,12 @@ import { agentPauseGate } from "./pause";
 import { filterProviderReplayMessages } from "./replay-policy";
 import { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { RepeatedPerCallMessages } from "./repeated-per-call-messages";
-import { latestToolDeclaration, type RecordedToolDeclaration, SentToolDefinitions } from "./sent-tool-definitions";
+import {
+	latestToolDeclaration,
+	type RecordedToolDeclaration,
+	SentToolDefinitions,
+	ToolDeclarationScan,
+} from "./sent-tool-definitions";
 import { Tokenizer } from "./tokenizer";
 import {
 	createAdditionalContextMessage,
@@ -517,6 +522,8 @@ export class Agent {
 	#transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	#transformProviderContext?: AgentOptions["transformProviderContext"];
 	#sentToolDefinitions = new SentToolDefinitions();
+	/** The transcript's latest declaration, which every context estimate reads through {@link declaredTools}. */
+	#transcriptDeclaration = new ToolDeclarationScan();
 	#standbyTools: AgentTool[] = [];
 	/**
 	 * {@link declaredToolsFingerprint} for the active tools and the other inputs it was last computed from, the tools
@@ -1091,7 +1098,10 @@ export class Agent {
 		anthropic: Model<"anthropic-messages"> | undefined,
 		messages: readonly AgentMessage[],
 	): RecordedToolDeclaration | undefined {
-		return anthropic && anthropicKeepsToolDeclaration(anthropic) ? latestToolDeclaration(messages) : undefined;
+		if (!anthropic || !anthropicKeepsToolDeclaration(anthropic)) return undefined;
+		return messages === this.#state.messages
+			? this.#transcriptDeclaration.latest(messages)
+			: latestToolDeclaration(messages);
 	}
 
 	/**

@@ -8,6 +8,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { CustomEntry, WritableEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -167,7 +168,7 @@ describe("AgentSession persistence failure context", () => {
 		const durableEntryId = sessionManager.appendCustomEntry("durable-before-rewrite");
 		const durableEntry = sessionManager.getEntry(durableEntryId);
 		if (!durableEntry || durableEntry.type !== "custom") throw new Error("Expected durable custom entry");
-		durableEntry.data = { rewritten: true };
+		(durableEntry as WritableEntry<CustomEntry>).data = { rewritten: true };
 		storage.failNextRewrite = true;
 		await expect(sessionManager.rewriteEntries()).rejects.toThrow("synthetic session rewrite failure");
 		expect(sessionManager.getPersistenceFailure()).toBeDefined();

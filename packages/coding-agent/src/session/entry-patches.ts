@@ -42,7 +42,7 @@
  */
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantRetryRecovery, ContextSnapshot, Message } from "@oh-my-pi/pi-ai";
-import { cloneJsonTree, logger } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
 	applyEntryPatches as applyPatchRecords,
 	type EntryFieldsPatch as StoredEntryFieldsPatch,
@@ -222,6 +222,11 @@ export const NO_PATCHES: EntryPatchData = { patches: [] };
  */
 export function withoutEntryPatches(entry: FileEntry): FileEntry {
 	return isEntryPatchRecord(entry) ? { ...entry, data: NO_PATCHES } : entry;
+}
+
+/** Whether `data`, an `entry_patch` record's, is the form a full rewrite writes ({@link withoutEntryPatches}). */
+export function holdsNoPatches(data: unknown): boolean {
+	return isRecord(data) && Object.keys(data).length === 1 && Array.isArray(data.patches) && data.patches.length === 0;
 }
 
 /**

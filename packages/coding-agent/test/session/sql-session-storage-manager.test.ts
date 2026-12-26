@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
@@ -141,7 +142,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		await storage.drain();
 		const turn = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "user");
 		if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected user turn");
-		turn.message.content = "pruned before rewrite";
+		(turn.message as UserMessage).content = "pruned before rewrite";
 
 		// The size-checked replace opens with the session row's size lock, then rewrites the parts.
 		heldClient.holdQueryPrefix = "SELECT byte_len FROM omp_session_files WHERE path";
@@ -347,7 +348,7 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			async holdRewriteWithWaitingEntry(): Promise<{ rewrite: Promise<unknown> }> {
 				const turn = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "user");
 				if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected user turn");
-				turn.message.content = "annotated before rewrite";
+				(turn.message as UserMessage).content = "annotated before rewrite";
 				client.holdNextReplace = true;
 				const rewrite = manager.rewriteEntries().catch(() => undefined);
 				await client.replaceStarted.promise;

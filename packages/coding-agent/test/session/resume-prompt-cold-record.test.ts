@@ -26,7 +26,7 @@ import {
 	systemPromptDigest,
 } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionEntry, WritableEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager, type SessionReducerBranchSnapshot } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -88,7 +88,7 @@ const cachedAnswer = (turn: number) => answer(turn, { cacheWriteTokens: 100, cac
 const answerFrom = (base: number) => (turn: number) => cachedAnswer(base + turn);
 
 /** Deliberately damaged responses of an exact-range reader; the fallback sees the real stored transcript. */
-const DAMAGED_PROMPT_RANGES: Record<string, (entry: SessionEntry) => void> = {
+const DAMAGED_PROMPT_RANGES: Record<string, (entry: WritableEntry) => void> = {
 	"another entry id": entry => {
 		entry.id = "bad-id00";
 	},

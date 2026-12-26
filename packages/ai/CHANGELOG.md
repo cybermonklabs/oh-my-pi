@@ -40,6 +40,7 @@
 - Added `ContextSnapshot.imagePlaceholder` for context counts that follow the request's image policy.
 - `withoutUnreplayedBlocks` and `latestHistoryRewriteAt` in `providers/transform-messages`: an assistant turn without the blocks `transformMessages` drops from it, its credential-shaped tokens redacted under the active policy, and the newest history rewrite before a turn, so callers outside `transformMessages` can count what a request sends
 - Added `isImageBlock` for unchecked persisted image blocks and `defaultImageFetch` for callers that wrap an image client's default transport.
+- Added `historyRewriteAt()` to `@oh-my-pi/pi-ai/providers/transform-messages`: the time one message rewrote the history before it, for callers that keep `latestHistoryRewriteAt` as a transcript grows
 - Added `StreamOptions.toolFreeTurn`: on Anthropic Messages with `toolChoice: "none"`, the adapter drops `tool_choice` unless the request body as finally shaped (after `onPayload`) declares a tool the provider runs itself (a gateway's own `web_search` while its header is on, a typed server tool, or `mcp_servers`)
 - Added `isEmptyErrorTurn()` to `@oh-my-pi/pi-ai/providers/transform-messages`: the rule the Anthropic provider counts request controls by, for hosts that leave such turns out of a rebuilt context
 

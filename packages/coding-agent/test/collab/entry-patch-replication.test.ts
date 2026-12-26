@@ -41,6 +41,10 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	registerSessionEntryIndex,
+	type SessionEntryIndexHooks,
+} from "@oh-my-pi/pi-coding-agent/session/session-entry-indexes";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __saveDirsForTests, TempDir } from "@oh-my-pi/pi-utils";
 import { isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
@@ -51,6 +55,22 @@ import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memor
 
 const HEAVY = "heavy tool output";
 const ELIDED = "[elided]";
+
+/** A view an entry index keeps over a session: each compaction's `preserveData.archive`, as it last heard. */
+class PreservedArchives implements SessionEntryIndexHooks {
+	readonly archives = new Map<string, unknown>();
+
+	note(entry: SessionEntry): void {
+		if (entry.type === "compaction") this.archives.set(entry.id, entry.preserveData?.archive);
+	}
+
+	changed(entry: SessionEntry): void {
+		this.note(entry);
+	}
+}
+
+const preservedArchives = { id: "test.collab-preserved-archives", create: () => new PreservedArchives() };
+registerSessionEntryIndex(preservedArchives);
 
 /** Minimal host `InteractiveModeContext`: only the members `CollabHost` reads. */
 function makeHostContext(manager: SessionManager): InteractiveModeContext {
@@ -431,6 +451,31 @@ describe("collab host entry_patch → live guests", () => {
 			{ role: "user", content: HEAVY },
 			{ role: "user", content: "after" },
 		]);
+	}, 30_000);
+
+	it("tells the TUI guest's entry indexes and body revision about a replicated preserveData patch", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: HEAVY, timestamp: 1 });
+		const kept = hostManager.appendMessage({ role: "user", content: "kept", timestamp: 2 });
+		const compactionId = hostManager.appendCompaction("Summary", undefined, kept, 1_000, {
+			preserveData: { archive: "before" },
+		});
+		const harness = await joinTuiGuest(hostManager);
+		await settleFrames(() => harness.session.sessionManager.getEntry(compactionId) !== undefined);
+		const replica = harness.session.sessionManager;
+		expect(replica.entryIndex(preservedArchives).archives.get(compactionId)).toBe("before");
+		const revision = replica.bodyRevision;
+
+		await hostManager.patchEntries([{ entryId: compactionId, entry: { preserveData: { archive: "after" } } }]);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after", timestamp: 3 });
+		await settleFrames(() => replica.getEntry(lastId) !== undefined);
+
+		// Control: the host announces its own patch, so its view moves.
+		expect(hostManager.entryIndex(preservedArchives).archives.get(compactionId)).toBe("after");
+		const patched = replica.getEntry(compactionId);
+		expect(patched?.type === "compaction" ? patched.preserveData : undefined).toEqual({ archive: "after" });
+		expect(replica.entryIndex(preservedArchives).archives.get(compactionId)).toBe("after");
+		expect(replica.bodyRevision).toBeGreaterThan(revision);
 	}, 30_000);
 });
 

@@ -527,10 +527,30 @@ export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],
 	model: Model | undefined,
 ): CompactionEntry | null {
-	for (let i = path.length - 1; i >= 0; i--) {
-		const entry = path[i];
+	return readableCompactionAt(path, model)?.entry ?? null;
+}
+
+/** A compaction and its position on the path it was found on. */
+export interface CompactionAt {
+	readonly entry: CompactionEntry;
+	readonly index: number;
+}
+
+/**
+ * {@link getReadableCompactionEntry} with its position on `path`. `positions`, the positions on `path` of its
+ * compactions oldest first (`SessionEntryIndex.branchCompactions`), spares the scan of the entries between them.
+ */
+export function readableCompactionAt(
+	path: readonly SessionEntry[],
+	model: Model | undefined,
+	positions?: readonly number[],
+): CompactionAt | null {
+	const count = positions ? positions.length : path.length;
+	for (let at = count - 1; at >= 0; at--) {
+		const index = positions ? positions[at]! : at;
+		const entry = path[index]!;
 		if (entry.type !== "compaction") continue;
-		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
+		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return { entry, index };
 	}
 	return null;
 }

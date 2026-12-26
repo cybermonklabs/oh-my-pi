@@ -22,25 +22,45 @@
  * Accessor functions are shared per field name and find their entry's record
  * through a symbol-keyed property, so a cold entry costs no closure.
  */
-import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isProxy } from "node:util/types";
+import { isBunTestRuntime, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
+import { TOOL_COMMAND_TRANSPORT_TOOLS } from "../tools/tool-commands";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
 import { isBlobRef } from "./blob-store";
+import { semanticToolResult } from "./checkpoint-entries";
 import {
 	approvedPlanFileOf,
 	COLD_APPROVED_PLAN_FILE,
+	COLD_CHECKPOINT_TOOL,
 	COLD_ENTRY_MARKS,
+	COLD_MARKS_AGAIN,
 	COLD_EVAL_CALL,
 	COLD_LIVE_VOICE_SCOPE,
 	COLD_OWNER,
 	COLD_ROLLOVER_REQUEST,
 	COLD_STORED_PROMPT_SUMMARY,
+	COLD_TOOL_CALLS,
+	COLD_TOOL_START,
+	COLD_TOOL_START_DETAIL,
+	COLD_TOOL_START_NAME,
 	type ColdEntryMarkSlots,
+	type ColdMarksAgainSlots,
 	type ColdMessageSlots,
+	type ColdToolCall,
+	type ColdToolStart,
+	dropColdMarks,
 	isEvalActivityEntry,
+	packColdToolCalls,
+	packColdToolStartDetail,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
-import { type ColdEntryStore, type ColdRecord, paceCollection } from "./cold-entry-store";
+import { type ColdEntryStore, type ColdRecord, freezeAndMeasure, paceCollection } from "./cold-entry-store";
 import type { EntryPatchTargets } from "./entry-patches";
+import {
+	readToolExecutionStart,
+	TOOL_EXECUTION_START_CUSTOM_TYPE,
+	type ToolExecutionStartData,
+} from "./exit-diagnostics";
 import { forgetConvertMemo } from "./messages";
 import { customMessageLiveVoiceScope, isRolloverRequestEntry } from "./session-context";
 import type { FileEntry, SessionEntry } from "./session-entries";
@@ -61,6 +81,23 @@ export const COLD_STRING_MAX_UNITS = 64;
  * long measured session) fits, as do small tool and card details.
  */
 export const COLD_JSON_MAX_BYTES = 320;
+/**
+ * An assistant turn's tool calls mark (`COLD_TOOL_CALLS` in `cold-message.ts`)
+ * stays in memory on its cold entry while its JSON text, each call's `type`,
+ * `id` and `name` and each other block of the turn's `content` counted as
+ * null, fits in this many bytes. The calls' arguments are never in it, so a
+ * call that carries a file's text gets a mark as small as one running `ls`.
+ * The bound keeps each count of the packed mark within one UTF-16 unit.
+ */
+export const COLD_TOOL_CALLS_MAX_BYTES = 1024;
+/**
+ * A tool start marker's start, without its `args`, stays in memory on its
+ * cold entry (`COLD_TOOL_START` in `cold-message.ts`) while its JSON text fits
+ * in this many bytes: a start whose intent carries long text does not, and
+ * its readers read the marker's record back. The bound keeps each count of
+ * the packed mark within one UTF-16 unit.
+ */
+export const COLD_TOOL_START_MAX_BYTES = 1024;
 
 /** Fields that always stay data: the tree structure every walk reads. */
 const ENTRY_FIELDS_IN_MEMORY: ReadonlySet<string> = new Set(["type", "id", "parentId", "timestamp", "activeLeafId"]);
@@ -132,6 +169,84 @@ const COLD_LENGTH = Symbol("omp.coldLength");
 const COLD_MESSAGE = Symbol("omp.coldMessage");
 /** On an entry made whole again: the record it had, which it takes back if it goes cold unchanged. */
 const COLD_FORMER = Symbol("omp.coldFormer");
+
+/**
+ * Under test, a cold entry refuses a direct write to a field its marks are derived from while that field stays plain
+ * data on it: such a write leaves the marks and every cache of the entry stale, since only the announcing APIs
+ * (`updateEntryBody`, `patchEntries`, which make the entry whole first) reach the entry indexes. A product write
+ * that bypasses them then fails the test that runs it, whatever a census of writes lists. A write to a stored field
+ * goes through its accessor, which makes the entry whole.
+ */
+const REFUSES_MARK_FIELD_WRITES = isBunTestRuntime();
+/** The entry fields each kind's marks read, `type` for every kind. */
+const ENTRY_MARK_FIELDS: Readonly<Record<string, readonly string[]>> = {
+	custom_message: ["type", "customType", "content", "display", "details", "attribution", "excludeFromContext"],
+	mode_change: ["type", "mode", "data"],
+	custom: ["type", "customType", "data"],
+	message: ["type", "message"],
+};
+/** The message fields the marks of a message entry read. */
+const MESSAGE_MARK_FIELDS: readonly string[] = ["role", "customType", "attribution", "details"];
+
+/**
+ * Make each of `keys` that is a writable data field of `target` refuse an assignment, and freeze its plain nested
+ * values (objects and arrays) all the way down: a write inside a `details` or `data` value is a write to the entry.
+ * The entry's `message` is left to {@link MESSAGE_MARK_FIELDS}: freezing it would fix its accessors in place.
+ */
+function refuseWrites(target: object, keys: readonly string[]): void {
+	for (const key of keys) {
+		const field = Object.getOwnPropertyDescriptor(target, key);
+		if (!field || !("value" in field) || !field.writable || !field.configurable) continue;
+		if (key !== "message") deepFreezePlain(field.value);
+		Object.defineProperty(target, key, { writable: false });
+	}
+}
+
+/** Freeze `value` and every plain object (null-prototype records included) and array it holds, below frozen ones too. */
+function deepFreezePlain(value: unknown): void {
+	const visited = new Set<object>();
+	const pending = [value];
+	while (pending.length > 0) {
+		const next = pending.pop();
+		if (typeof next !== "object" || next === null || visited.has(next)) continue;
+		const prototype: unknown = Object.getPrototypeOf(next);
+		if (!Array.isArray(next) && prototype !== Object.prototype && prototype !== null) continue;
+		visited.add(next);
+		Object.freeze(next);
+		for (const child of Object.values(next)) pending.push(child);
+	}
+}
+
+/**
+ * Take back {@link refuseWrites} from every data field of `target`; a frozen nested value becomes an unfrozen copy,
+ * since a freeze cannot be undone.
+ */
+function allowWrites(target: object): void {
+	for (const key of Object.keys(target)) {
+		const field = Object.getOwnPropertyDescriptor(target, key);
+		if (!field || !("value" in field) || field.writable || !field.configurable) continue;
+		const value: unknown = field.value;
+		setOwnField(
+			target,
+			key,
+			typeof value === "object" && value !== null && Object.isFrozen(value) ? structuredClone(value) : value,
+		);
+	}
+}
+
+/** {@link REFUSES_MARK_FIELD_WRITES} for cold `entry` and its message (a cold message's accessor reads no record). */
+function refuseMarkFieldWrites(entry: object): void {
+	refuseWrites(entry, ENTRY_MARK_FIELDS[(entry as { type?: string }).type ?? ""] ?? ["type"]);
+	const message: unknown = Reflect.get(entry, "message");
+	if (isRecord(message)) refuseWrites(message, MESSAGE_MARK_FIELDS);
+}
+
+/** {@link allowWrites} for `entry`, made whole, and its message. */
+function allowMarkFieldWrites(entry: object): void {
+	allowWrites(entry);
+	const message: unknown = Reflect.get(entry, "message");
+	if (isRecord(message)) allowWrites(message);
+}
 
 interface ColdEntrySlots {
 	[COLD_STORE]?: ColdEntryStore;
@@ -240,6 +355,19 @@ function isAccessorFrom(target: object, key: string, accessors: ReadonlyMap<stri
 }
 
 /**
+ * Whether `entry.message` gives one object for as long as the entry lives, whole or cold: the message a cold entry
+ * keeps as its shell or as a value small enough to stay, or a whole entry's message, which becomes that shell when the
+ * entry goes cold. A message that is no extensible object gets no shell: a cold entry reads it back whole from its
+ * record on every read, and the object a reader took before the entry went cold keeps the whole body.
+ */
+export function keepsMessageObject(entry: object): boolean {
+	if (isAccessorFrom(entry, "message", entryFieldAccessors)) return false;
+	if (isColdEntry(entry)) return true;
+	const message: unknown = Reflect.get(entry, "message");
+	return typeof message === "object" && message !== null && !Array.isArray(message) && Object.isExtensible(message);
+}
+
+/**
  * Fields of `holder` a cold entry reads back from the store, in key order:
  * every one not in `inMemory` that is too large to keep, and every one not in
  * `whileSmall` whatever its size (with `whileSmall` undefined, any field stays
@@ -321,6 +449,344 @@ export function jsonTextMayFit(value: object, limit: number, rejects?: (text: st
 }
 
 /**
+ * The tree fields the marks' answers do not depend on: a mark may be recorded whatever their values, while each is a
+ * data property, `timestamp` a string or a number. The computation of a custom message's answers reads `timestamp` to
+ * date the message it restores (`customMessageEntryMessage`), which never throws for such a value and does not change
+ * the answers.
+ */
+const FIELDS_ANSWERS_IGNORE: ReadonlySet<string> = new Set(["id", "parentId", "timestamp", "activeLeafId"]);
+
+interface PlainDataAllowance {
+	left: number;
+}
+
+function spend(out: PlainDataAllowance, units: number): boolean {
+	out.left -= units;
+	return out.left >= 0;
+}
+
+/** Whether `value` is no proxy and its prototype is `Object.prototype` or none. */
+function isPlainObject(value: object): boolean {
+	if (isProxy(value)) return false;
+	const prototype: unknown = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * The length of `JSON.stringify(text)` in UTF-16 units, counted without building the string: deciding a mark only
+ * measures the text, once for each field of each entry going cold.
+ */
+export function quotedJsonLength(text: string): number {
+	let length = text.length + 2;
+	for (let index = 0; index < text.length; index++) {
+		const unit = text.charCodeAt(index);
+		if (unit < 0x20) length += unit >= 0x08 && unit <= 0x0d && unit !== 0x0b ? 1 : 5;
+		else if (unit === 0x22 || unit === 0x5c) length += 1;
+		else if (unit < 0xd800 || unit > 0xdfff) continue;
+		else if (unit < 0xdc00 && (text.charCodeAt(index + 1) & 0xfc00) === 0xdc00) index++;
+		else length += 5;
+	}
+	return length;
+}
+
+/**
+ * Counts `item`'s text against `out` while `item` is plain data: a string, a finite number, a boolean, null, undefined,
+ * an array (no proxy, `Array.prototype`, no hole, no other own property) or an object (no proxy, `Object.prototype`
+ * or none, no `toJSON`) whose own properties all are enumerable data properties with string keys, each value plain
+ * data. The text is the JSON text but for undefined, counted as `undefined`: a session stamps each entry it writes with
+ * a `runtime` whose unset `label` is undefined. False for anything else, and as soon as the text would pass `out.left`.
+ * A proxy is refused before anything of it is read. Each own key is counted against the allowance before its property
+ * is read, and either counts toward the text or rejects the value, so the walk reads no property past the allowance
+ * and calls no getter and no `toJSON`; listing an object's own keys still costs their number.
+ */
+function measurePlainData(item: unknown, out: PlainDataAllowance): boolean {
+	switch (typeof item) {
+		case "string":
+			return item.length + 2 <= out.left && spend(out, quotedJsonLength(item));
+		case "number":
+			return Number.isFinite(item) && spend(out, String(item).length);
+		case "boolean":
+		case "undefined":
+			return spend(out, String(item).length);
+		case "object":
+			break;
+		default:
+			return false;
+	}
+	if (item === null) return spend(out, "null".length);
+	if (Array.isArray(item)) {
+		if (isProxy(item) || Object.getPrototypeOf(item) !== Array.prototype) return false;
+		const length: number = item.length;
+		// Its brackets and a unit for each element at least, before its keys are listed: `length` and one per index.
+		if (length + 2 > out.left || Reflect.ownKeys(item).length !== length + 1 || !spend(out, 1)) return false;
+		for (let index = 0; index < length; index++) {
+			if (index > 0 && !spend(out, 1)) return false;
+			const field = Reflect.getOwnPropertyDescriptor(item, String(index));
+			if (!field?.enumerable || !("value" in field) || !measurePlainData(field.value, out)) return false;
+		}
+		return spend(out, 1);
+	}
+	if (!isPlainObject(item) || !spend(out, 1)) return false;
+	let comma = 0;
+	for (const key of Reflect.ownKeys(item)) {
+		// The key's quotes, a colon and a value of a unit at least.
+		if (typeof key !== "string" || key === "toJSON" || key.length + 4 > out.left) return false;
+		const field = Reflect.getOwnPropertyDescriptor(item, key);
+		if (!field?.enumerable || !("value" in field)) return false;
+		if (!spend(out, comma + quotedJsonLength(key) + 1) || !measurePlainData(field.value, out)) return false;
+		comma = 1;
+	}
+	return spend(out, 1);
+}
+
+/**
+ * Whether the data field `field` named `name`, of an entry or a message going cold, is one a mark may be decided from:
+ * plain data within {@link COLD_JSON_MAX_BYTES} ({@link measurePlainData}), or for a tree field
+ * ({@link FIELDS_ANSWERS_IGNORE}) a data property.
+ */
+function fieldIsPlain(name: string, field: PropertyDescriptor): boolean {
+	if (!("value" in field)) return false;
+	const value: unknown = field.value;
+	if (FIELDS_ANSWERS_IGNORE.has(name)) {
+		return name !== "timestamp" || typeof value === "string" || typeof value === "number";
+	}
+	return measurePlainData(value, { left: COLD_JSON_MAX_BYTES });
+}
+
+/** The message a `message` entry going cold keeps in memory, and its fields about to become accessors. */
+interface HeldMessage {
+	readonly message: object;
+	readonly storeBacked: readonly string[];
+}
+
+/**
+ * Whether `holder`'s marks may be recorded as it goes cold, `storeBacked` its fields about to become accessors and
+ * `held` the message it keeps in memory behind its `message` accessor: `holder`, and that message, is no proxy, its
+ * prototype is `Object.prototype` or none, its own names are all enumerable, and each field the store does not take is
+ * plain ({@link fieldIsPlain}). A mark decided while a getter, a proxy or a `toJSON` answered could differ from what the
+ * record holds, and so from what a reader computes once the mark is dropped. A throw is a refusal. The fields the
+ * store takes are read for the marks as the cold accessors read them ({@link recordHoldsAsWritten}).
+ */
+function marksMayBeRecorded(holder: object, storeBacked: readonly string[], held?: HeldMessage): boolean {
+	try {
+		if (!isPlainObject(holder)) return false;
+		for (const name of Object.getOwnPropertyNames(holder)) {
+			const field = Object.getOwnPropertyDescriptor(holder, name);
+			if (!field?.enumerable) return false;
+			if (storeBacked.includes(name)) continue;
+			if (held && name === "message") {
+				const message: unknown = "value" in field ? field.value : undefined;
+				if (message !== held.message || !marksMayBeRecorded(held.message, held.storeBacked)) return false;
+			} else if (!fieldIsPlain(name, field)) {
+				return false;
+			}
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * {@link marksMayBeRecorded} of a cold entry, for marks recorded again ({@link recordColdMarksAgain}), from descriptors
+ * alone, so no getter or proxy trap runs: each field still the store's accessor counts as one the store took, and the
+ * message it keeps behind its `message` accessor must be an own data slot, still the one that accessor reads, owned
+ * by `entry`.
+ */
+function marksMayBeRecordedAgain(entry: object): boolean {
+	try {
+		if (!isPlainObject(entry)) return false;
+		const storeBacked = Object.getOwnPropertyNames(entry).filter(name =>
+			isAccessorFrom(entry, name, entryFieldAccessors),
+		);
+		const slot = Object.getOwnPropertyDescriptor(entry, COLD_MESSAGE);
+		if (!slot) return marksMayBeRecorded(entry, storeBacked);
+		const shell: unknown = "value" in slot ? slot.value : undefined;
+		if (typeof shell !== "object" || shell === null || !isPlainObject(shell)) return false;
+		const message = Object.getOwnPropertyDescriptor(entry, "message");
+		const owner = Object.getOwnPropertyDescriptor(shell, COLD_OWNER);
+		if (message?.get !== entryMessageAccessor.get || !owner || !("value" in owner) || owner.value !== entry) {
+			return false;
+		}
+		const messageBacked = Object.getOwnPropertyNames(shell).filter(name =>
+			isAccessorFrom(shell, name, messageFieldAccessors),
+		);
+		return marksMayBeRecorded(entry, [...storeBacked, "message"]) && marksMayBeRecorded(shell, messageBacked);
+	} catch {
+		return false;
+	}
+}
+
+/** Whether `holder` has a property named `toJSON`, its own or along its prototypes, found from descriptors alone. */
+function hasToJSON(holder: object): boolean {
+	for (let at: object | null = holder; at !== null; at = Object.getPrototypeOf(at)) {
+		if (isProxy(at) || Object.getOwnPropertyDescriptor(at, "toJSON") !== undefined) return true;
+	}
+	return false;
+}
+
+/**
+ * Whether `value` is data its JSON text gives back unchanged: a well-formed string, a boolean, null, a finite number
+ * other than -0, an array (no proxy, `Array.prototype`, no hole, no other own property) of such values, or an object
+ * (no proxy, `Object.prototype`, as JSON gives every object it reads) whose own properties all are enumerable data
+ * properties with string keys, each such a value, while no `toJSON` is found on either prototype or on the value.
+ * Undefined is not: JSON drops it from an object and writes null for it in an array. A string with a lone surrogate is
+ * not either: JSON keeps it, but a persisted image data URL goes to the blob store as UTF-8, which writes U+FFFD for
+ * it, and reads back so. The walk calls no getter and no `toJSON`, and goes into an object it met before no more: a
+ * shared value is checked once, and a cycle ends.
+ */
+function isJsonData(value: unknown): boolean {
+	const objectsSerialize = hasToJSON(Object.prototype);
+	const arraysSerialize = objectsSerialize || hasToJSON(Array.prototype);
+	const met = new Set<object>();
+	const pending: unknown[] = [value];
+	while (pending.length > 0) {
+		const item = pending.pop();
+		switch (typeof item) {
+			case "string":
+				if (item.isWellFormed()) continue;
+				return false;
+			case "boolean":
+				continue;
+			case "number":
+				if (Number.isFinite(item) && !Object.is(item, -0)) continue;
+				return false;
+			case "object":
+				break;
+			default:
+				return false;
+		}
+		if (item === null || met.has(item)) continue;
+		met.add(item);
+		if (isProxy(item)) return false;
+		if (Array.isArray(item)) {
+			if (arraysSerialize || Object.getPrototypeOf(item) !== Array.prototype) return false;
+			const length: number = item.length;
+			if (Reflect.ownKeys(item).length !== length + 1) return false;
+			for (let index = 0; index < length; index++) {
+				const field = Reflect.getOwnPropertyDescriptor(item, String(index));
+				if (!field?.enumerable || !("value" in field)) return false;
+				pending.push(field.value);
+			}
+			continue;
+		}
+		if (objectsSerialize || Object.getPrototypeOf(item) !== Object.prototype) return false;
+		for (const key of Reflect.ownKeys(item)) {
+			if (typeof key !== "string" || key === "toJSON") return false;
+			const field = Reflect.getOwnPropertyDescriptor(item, key);
+			if (!field?.enumerable || !("value" in field)) return false;
+			pending.push(field.value);
+		}
+	}
+	return true;
+}
+
+/** Whether each of `keys` of `holder` is a data property holding {@link isJsonData}. */
+function heldAsWritten(holder: object, keys: readonly string[]): boolean {
+	for (const key of keys) {
+		const field = Object.getOwnPropertyDescriptor(holder, key);
+		if (!field || !("value" in field) || !isJsonData(field.value)) return false;
+	}
+	return true;
+}
+
+/**
+ * Whether the cold accessors of `entry`, going cold, will read back the values it holds now, as far as any mark reads
+ * them: neither the entry nor the message `shell` it keeps in memory has a `toJSON` (checked before any value they
+ * hold is walked, as one can leave out a part JSON could not write), and each field the store takes (`entryKeys`, and
+ * `messageKeys` of the message) holds data its JSON gives back unchanged ({@link isJsonData}).
+ *
+ * The accessors also resolve what the record holds (`resolveBlobRefsInEntriesSync` in `session-loader.ts`): image
+ * payloads, provider `image_url`s and Cursor server records named by a blob reference become the blob's data, now or
+ * once the store's tier restores it. Each of those is a string `isBlobRef` matches, the test the resolver's own site
+ * collectors use. The marks that keep a value (a turn's call ids and names, a tool start) refuse a value holding any
+ * such string ({@link jsonFits}); the stored-prompt summary is a projection of the prompt's digest and request
+ * switches, fields the resolver never writes, recorded without that bound; and the others answer from fields the
+ * resolver never writes either, so JSON identity is enough. The one transform without a blob reference, the repair of
+ * legacy truncated snapcompact frames, changes compaction entries only, which carry no mark.
+ */
+function recordHoldsAsWritten(
+	entry: object,
+	entryKeys: readonly string[],
+	shell: object | undefined,
+	messageKeys: readonly string[],
+): boolean {
+	if (hasToJSON(entry) || (shell !== undefined && hasToJSON(shell))) return false;
+	return heldAsWritten(entry, entryKeys) && (shell === undefined || heldAsWritten(shell, messageKeys));
+}
+
+/** Record the marks of `entry` ({@link COLD_ENTRY_MARKS}) from what it holds or, cold, from what its accessors read. */
+function recordColdMarks(entry: SessionEntry): void {
+	const message: unknown = entry.type === "message" ? entry.message : undefined;
+	if (entry.type === "custom_message") {
+		setHiddenSlot(entry, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(entry));
+		setHiddenSlot(entry, COLD_LIVE_VOICE_SCOPE, customMessageLiveVoiceScope(entry));
+	} else if (entry.type === "mode_change") {
+		setHiddenSlot(entry, COLD_APPROVED_PLAN_FILE, approvedPlanFileOf(entry));
+	} else if (entry.type === "message" && isRecord(message) && message.role === "assistant") {
+		setHiddenSlot(entry, COLD_EVAL_CALL, isEvalActivityEntry(entry));
+		const calls = toolCallsMark(message.content);
+		if (calls !== undefined) setHiddenSlot(entry, COLD_TOOL_CALLS, calls);
+	} else if (entry.type === "message" && isRecord(message) && entry.message.role === "toolResult") {
+		const { toolName } = entry.message;
+		if (toolName !== undefined && Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, toolName)) {
+			setHiddenSlot(entry, COLD_CHECKPOINT_TOOL, semanticToolResult(toolName, entry.message)?.toolName ?? null);
+		}
+	} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
+		const summary = summarizeStoredPrompt(entry);
+		// copyColdEntry hands this mark to every copy, so a write through one copy's answer would reach the others'.
+		freezeAndMeasure(summary);
+		setHiddenSlot(entry, COLD_STORED_PROMPT_SUMMARY, summary);
+	} else if (entry.type === "custom" && entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE) {
+		const start = readToolExecutionStart(entry);
+		if (start === undefined) {
+			setHiddenSlot(entry, COLD_TOOL_START, null);
+		} else {
+			const mark = toolStartMark(start, isRecord(entry.data) && typeof entry.data.startedAt === "string");
+			if (jsonFits(mark, COLD_TOOL_START_MAX_BYTES)) {
+				setHiddenSlot(entry, COLD_TOOL_START, mark.toolCallId);
+				setHiddenSlot(entry, COLD_TOOL_START_NAME, mark.toolName);
+				const detail = packColdToolStartDetail(mark);
+				if (detail !== undefined) setHiddenSlot(entry, COLD_TOOL_START_DETAIL, detail);
+			}
+		}
+	}
+}
+
+/**
+ * Record the marks of cold `entry` from the entry itself, each field the store holds read through its accessor, once
+ * it is admitted ({@link marksMayBeRecordedAgain}), which reads no field: a refused entry keeps no mark.
+ */
+function recordMarksOfColdEntry(entry: object): void {
+	if (isColdEntry(entry) && marksMayBeRecordedAgain(entry)) recordColdMarks(entry as SessionEntry);
+}
+
+/**
+ * {@link COLD_MARKS_AGAIN}: the marks a change dropped from cold `entry`, recorded again from its fields
+ * ({@link recordMarksOfColdEntry}). A refused entry leaves each reader called to compute its own answer from the
+ * fields, so a getter one of them runs is a throw of that reader only.
+ */
+function recordColdMarksAgain(entry: object): void {
+	const slots: ColdMarksAgainSlots = entry;
+	delete slots[COLD_MARKS_AGAIN];
+	recordMarksOfColdEntry(entry);
+}
+
+/**
+ * Drop the marks of `entry` for a change the session announced (`cold-mark-changes.ts`). A cold entry that had marks
+ * records them again at the first read of one ({@link COLD_MARKS_AGAIN}), so a change costs the readers one
+ * computation of each such entry rather than one per read, as long as the entry is admitted then: one refused keeps no
+ * mark, and every later read computes its answer from the fields.
+ */
+export function dropChangedColdMarks(entry: object): void {
+	const slots: ColdEntryMarkSlots & ColdMarksAgainSlots = entry;
+	let marked = slots[COLD_MARKS_AGAIN] !== undefined;
+	for (const mark of COLD_ENTRY_MARKS) if (Object.hasOwn(entry, mark)) marked = true;
+	dropColdMarks(entry);
+	if (marked && isColdEntry(entry)) setHiddenSlot(entry, COLD_MARKS_AGAIN, recordColdMarksAgain);
+}
+
+/**
  * Make a cold `entry` whole again, in place: parse its record unfrozen and turn
  * every accessor back into a data property, `entry.message` staying the same
  * object. Without `resolveBlobs: false` image data are read back from the blob
@@ -349,10 +815,10 @@ export function hydrateColdEntry(entry: object, options?: { resolveBlobs?: boole
 	delete slots[COLD_STORE];
 	delete slots[COLD_OFFSET];
 	delete slots[COLD_LENGTH];
-	const marks: ColdEntryMarkSlots = entry;
-	for (const mark of COLD_ENTRY_MARKS) delete marks[mark];
+	dropColdMarks(entry);
 	setHiddenSlot(entry, COLD_FORMER, record);
-	record.store.noteHydration();
+	if (REFUSES_MARK_FIELD_WRITES) allowMarkFieldWrites(entry);
+	record.store.noteHydration(entry);
 	return true;
 }
 
@@ -458,11 +924,13 @@ export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<s
 		if (!Object.hasOwn(copy, key)) setOwnField(copy, key, overrides?.[key]);
 	}
 	setRecordSlots(copy, record);
-	const marks: ColdEntryMarkSlots = entry as object;
+	if (REFUSES_MARK_FIELD_WRITES) refuseMarkFieldWrites(copy);
+	const marks: ColdEntryMarkSlots & ColdMarksAgainSlots = entry as object;
 	for (const mark of COLD_ENTRY_MARKS) {
 		const value = marks[mark];
 		if (value !== undefined) setHiddenSlot(copy, mark, value);
 	}
+	if (marks[COLD_MARKS_AGAIN]) setHiddenSlot(copy, COLD_MARKS_AGAIN, marks[COLD_MARKS_AGAIN]);
 	return copy as unknown as SessionEntry;
 }
 
@@ -525,17 +993,13 @@ export function convertToColdEntry(
 	const former = slots[COLD_FORMER];
 	const record = former && store.holds(former, data) ? former : store.append(data);
 	delete slots[COLD_FORMER];
-	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST, COLD_LIVE_VOICE_SCOPE,
-	// COLD_APPROVED_PLAN_FILE, COLD_EVAL_CALL and COLD_STORED_PROMPT_SUMMARY.
-	if (entry.type === "custom_message") {
-		setHiddenSlot(entry, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(entry));
-		setHiddenSlot(entry, COLD_LIVE_VOICE_SCOPE, customMessageLiveVoiceScope(entry));
-	} else if (entry.type === "mode_change") setHiddenSlot(entry, COLD_APPROVED_PLAN_FILE, approvedPlanFileOf(entry));
-	else if (entry.type === "message" && isRecord(message) && message.role === "assistant") {
-		setHiddenSlot(entry, COLD_EVAL_CALL, isEvalActivityEntry(entry));
-	} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
-		setHiddenSlot(entry, COLD_STORED_PROMPT_SUMMARY, summarizeStoredPrompt(entry));
-	}
+	// Decided from what the cold entry's accessors read back, and only from plain data in memory (marksMayBeRecorded):
+	// from the values held now while the record gives back each the store takes unchanged, else from the cold entry once
+	// every accessor is in place. See COLD_ENTRY_MARKS for how long each answers.
+	const heldMessage = shell && messageKeys.length > 0 ? { message: shell, storeBacked: messageKeys } : undefined;
+	const admitted = marksMayBeRecorded(entry, entryKeys, heldMessage);
+	const asWritten = admitted && recordHoldsAsWritten(entry, entryKeys, shell, messageKeys);
+	if (asWritten) recordColdMarks(entry);
 	setRecordSlots(entry, record);
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));
 	if (shell && messageKeys.length > 0) {
@@ -547,8 +1011,50 @@ export function convertToColdEntry(
 		// keep the bodies it held in memory; none is kept while it is cold.
 		forgetConvertMemo(shell);
 	}
+	if (admitted && !asWritten) {
+		// The marks read the record back through the accessors, and no field read follows: kept for one, the record
+		// would hold the entry's bodies in memory until other reads push it out.
+		const kept = store.keepsMaterialized(record);
+		recordMarksOfColdEntry(entry);
+		if (!kept) store.forgetMaterialized(record);
+	}
+	if (REFUSES_MARK_FIELD_WRITES) refuseMarkFieldWrites(entry);
 	if (options?.paced) paceCollection(data.length);
 	return true;
+}
+
+/**
+ * {@link COLD_TOOL_CALLS} of an assistant turn's `content`, packed ({@link packColdToolCalls}): at each call's content
+ * index its `type`, `id` and `name`, every other block null; undefined when the content is no array, a call has no
+ * `arguments` or null ones (which a reader of the turn tells apart only by its record), an `id` or a `name` that is
+ * present and no string (which the packed text cannot hold), or the mark passes {@link COLD_TOOL_CALLS_MAX_BYTES}.
+ */
+function toolCallsMark(content: unknown): string | undefined {
+	if (!Array.isArray(content)) return undefined;
+	const calls: (ColdToolCall | null)[] = [];
+	for (const block of content) {
+		if (!isRecord(block) || block.type !== "toolCall") calls.push(null);
+		else if (block.arguments === undefined || block.arguments === null) return undefined;
+		else if (
+			(block.id !== undefined && typeof block.id !== "string") ||
+			(block.name !== undefined && typeof block.name !== "string")
+		) {
+			return undefined;
+		} else calls.push({ type: "toolCall", id: block.id, name: block.name } as ColdToolCall);
+	}
+	return jsonFits(calls, COLD_TOOL_CALLS_MAX_BYTES) ? packColdToolCalls(calls) : undefined;
+}
+
+/** What the mark of a start ({@link COLD_TOOL_START}) keeps of `start`; `ownTime` when its data names its start time. */
+function toolStartMark(start: ToolExecutionStartData, ownTime: boolean): ColdToolStart {
+	const mark: { -readonly [Key in keyof ColdToolStart]: ColdToolStart[Key] } = {
+		toolCallId: start.toolCallId,
+		toolName: start.toolName,
+	};
+	if (ownTime) mark.startedAt = start.startedAt;
+	if (start.intent !== undefined) mark.intent = start.intent;
+	if (start.args !== undefined) mark.argsStored = true;
+	return mark;
 }
 
 /** {@link hydrateColdEntry} with `options` for each of `entries` that `boundary` keeps whole ({@link belongsCold}). */

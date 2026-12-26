@@ -14,7 +14,7 @@ This page states the contract — what the mode guarantees, what it does not, an
 | `/autoresearch clear [--keep-tree\|--reset-tree]` | Close the session and reset (see [Clearing](#clearing)). |
 | `Ctrl+X`, `Ctrl+Shift+X` | Toggle the dashboard widget and open its overlay. Display only. |
 
-Entering appends an `autoresearch-control` session entry (`{ mode, goal? }`) and attaches the four tools; leaving appends the same entry with `mode: "off"`, carrying the goal when one is set, and detaches them. Those entries are the durable record: `reconstructControlState` replays them on `session_start`, `session_switch`, `session_branch`, and `session_tree`, so the mode survives a resume.
+Entering appends an `autoresearch-control` session entry (`{ mode, goal? }`) and attaches the four tools; leaving appends the same entry with `mode: "off"`, carrying the goal when one is set, and detaches them. Those entries are the durable record: on `session_start`, `session_switch`, `session_branch`, and `session_tree` the extension reads them through the session's `autoresearchControlReducer` (`readReducer`), so the mode survives a resume.
 
 **Who can activate it.** Two gates, and nothing else — no setting, no role, no allow-list:
 

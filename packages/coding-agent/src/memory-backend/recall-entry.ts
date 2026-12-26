@@ -561,7 +561,13 @@ export const recallReducer: SessionReducer<
 			setOwnField(state.texts, recall.text, recall.scope);
 			return;
 		}
-		if (entry.type !== "custom_message" || typeof entry.content !== "string") return;
+		if (
+			entry.type !== "custom_message" ||
+			(entry.customType !== MEMORY_RECALL_CHANGES_MESSAGE_TYPE && entry.customType !== MEMORY_RECALL_MESSAGE_TYPE) ||
+			typeof entry.content !== "string"
+		) {
+			return;
+		}
 		if (entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE) {
 			if (!isMemoryRecallChangesDetails(entry.details)) return;
 			const scope = scopeState(state, entry.details.scope);
@@ -572,7 +578,6 @@ export const recallReducer: SessionReducer<
 			}
 			return;
 		}
-		if (entry.customType !== MEMORY_RECALL_MESSAGE_TYPE) return;
 		const hidden = { text: entry.content, at: state.at };
 		state.newestHidden = hidden;
 		if (Object.hasOwn(state.texts, entry.content)) scopeState(state, state.texts[entry.content]!).hidden = hidden;

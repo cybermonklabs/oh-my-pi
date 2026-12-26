@@ -7,6 +7,8 @@ import { validReducerSnapshot } from "./session-reducers";
 export interface ResumeRecordValidation {
 	readonly rules?: string;
 	readonly deferDeclarations?: boolean;
+	/** The reducer digest the caller took for this read; taken again when absent. */
+	readonly digest?: string;
 }
 
 /** Validate the persisted record before either its builder or a reducer consumes it. */
@@ -36,7 +38,7 @@ export function validatedResumeRecord(
 			return undefined;
 	} else if (
 		record.rules !== (expected?.rules ?? carryRulesDigest()) ||
-		!validReducerSnapshot(record.reducers, true)
+		!validReducerSnapshot(record.reducers, true, expected?.digest)
 	) {
 		return undefined;
 	}

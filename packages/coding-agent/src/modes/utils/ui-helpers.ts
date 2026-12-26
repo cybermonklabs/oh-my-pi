@@ -12,7 +12,7 @@ import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import type { QueueSnapshot } from "../../session/agent-session-types";
-import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
+import { ToolFactsIndex, toolFactsIndex, toolStartTimesOnBranch } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
@@ -29,7 +29,6 @@ import { ServedModelTracker } from "../../session/transcript/served-model-marker
 import {
 	followsViewportOnly,
 	isSettledJobFrame,
-	jobResults,
 	parksAsBackground,
 	readMediaPath,
 	settleWithJobFrame,
@@ -134,6 +133,39 @@ const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
 /** The assistant replies of `context` (their prose links resolve before a replay). */
 function assistantMessages(context: SessionContext): AssistantMessage[] {
 	return context.messages.filter((message): message is AssistantMessage => message.role === "assistant");
+}
+
+/** The ids of the tool calls and tool results among `messages`. */
+function toolCallIdsOf(messages: readonly AgentMessage[]): Set<string> {
+	const ids = new Set<string>();
+	for (const message of messages) {
+		if (message.role === "toolResult") ids.add(message.toolCallId);
+		else if (message.role === "assistant")
+			for (const block of message.content) if (block.type === "toolCall") ids.add(block.id);
+	}
+	return ids;
+}
+
+/**
+ * The calls of `messages` whose start a replay reads, among those the index says may have a start marker (`marked`):
+ * each with a result, and each without one that the live session saw start (`running`). Asked for, a call without a
+ * marker would make the walk read the whole branch for nothing.
+ */
+function startedCallIdsOf(
+	messages: readonly AgentMessage[],
+	marked: (id: string) => boolean,
+	running: (id: string) => boolean,
+): Set<string> {
+	const ids = new Set<string>();
+	for (const message of messages) {
+		if (message.role === "toolResult") {
+			if (marked(message.toolCallId)) ids.add(message.toolCallId);
+		} else if (message.role === "assistant") {
+			for (const block of message.content)
+				if (block.type === "toolCall" && running(block.id) && marked(block.id)) ids.add(block.id);
+		}
+	}
+	return ids;
 }
 
 function waitForImmediate(): Promise<void> {
@@ -456,11 +488,28 @@ export class UiHelpers {
 		}
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
-		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const entries = ctx.viewSession.sessionManager.getEntries();
-		const toolStarts = toolExecutionStartTimes(entries);
-		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
-		const settledJobs = jobResults(entries);
+		const sessionManager = ctx.viewSession.sessionManager;
+		// When each replayed call began running (with its result's time it dates the card's run, as live), and the last
+		// frames of jobs that settled after their calls returned (the calls' results predate them). Both are taken for the
+		// calls this replay draws before it draws any, so a change while it yields leaves every card as the session stood
+		// when it began. The transcript draws calls of the active branch only: the journal also holds the branches a
+		// rewind left, so a start is taken from there, in branch order, by a walk back from the branch's end that stops
+		// once every call it asks for has one. It asks only for calls the index says may have a marker: one with none has
+		// no start to find. A job can settle while another branch is shown, so its frame may lie off the branch. The
+		// session keeps those frames by call id and a hash of each marked call's id; a worker-homed mirror keeps neither,
+		// so its entries are read.
+		const toolFacts = sessionManager.entryIndex?.(toolFactsIndex) ?? ToolFactsIndex.of(sessionManager.getEntries());
+		const branch = sessionManager.getLoadedBranch?.() ?? sessionManager.getBranch();
+		const starts = toolStartTimesOnBranch(
+			branch,
+			0,
+			startedCallIdsOf(
+				sessionContext.messages,
+				id => toolFacts.started(id),
+				id => ctx.eventController?.hasToolExecutionStarted(id) === true,
+			),
+		);
+		const settledFrames = toolFacts.snapshot(toolCallIdsOf(sessionContext.messages));
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -754,7 +803,7 @@ export class UiHelpers {
 					continue;
 				}
 
-				const recorded = settledJobs.get(message.toolCallId)?.result;
+				const recorded = settledFrames.get(message.toolCallId)?.result;
 				const pending = ctx.pendingTools.get(message.toolCallId);
 				if (pending) {
 					const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
@@ -780,7 +829,7 @@ export class UiHelpers {
 					} else {
 						// History dates the run, from its persisted start to its result (a call shown with its
 						// turn's error settled when it was drawn).
-						const startedAt = errored ? undefined : toolStarts.get(message.toolCallId);
+						const startedAt = errored ? undefined : starts.get(message.toolCallId);
 						if (startedAt !== undefined) pending.setExecutionStarted(message.toolCallId, startedAt);
 						pending.updateResult(message, partial, message.toolCallId, message.timestamp);
 					}
@@ -870,7 +919,6 @@ export class UiHelpers {
 		// The idle recap is journaled only in history.db, never in the session file, so a replay
 		// (resume, /restart, rebuild) would drop it. Re-show the newest one while the conversation
 		// has not moved since it was recorded and the view still stands at that point.
-		const sessionManager = ctx.viewSession.sessionManager;
 		// A replica shows history only.
 		const tip = replica || ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
 		if (tip) {
@@ -898,7 +946,7 @@ export class UiHelpers {
 			for (const [toolCallId, pending] of ctx.pendingTools) {
 				pending.setArgsComplete(toolCallId);
 				if (ctx.eventController?.hasToolExecutionStarted(toolCallId))
-					pending.setExecutionStarted(toolCallId, toolStarts.get(toolCallId));
+					pending.setExecutionStarted(toolCallId, starts.get(toolCallId));
 			}
 		} else {
 			for (const [toolCallId, pending] of ctx.pendingTools) {

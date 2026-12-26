@@ -229,9 +229,21 @@ export interface SessionEntryBase {
 	copyOf?: string;
 }
 
+/**
+ * The fields of a message a cold entry's marks read. Through every session entry type these, and the entry fields
+ * the marks read, are readonly: an assignment, an added optional field or a `delete` of one fails the type check
+ * outside the announcing paths, which write through {@link WritableEntry}. Not caught: a write through another,
+ * mutable type the value is passed as (an `AgentMessage` parameter), an `as` or `any` cast, and a `defineProperty`
+ * with a computed key.
+ */
+type MarkInputMessageField = "role" | "customType" | "attribution" | "content" | "details" | "toolName" | "isError";
+type MarkInputsReadonly<M> = M extends unknown
+	? Omit<M, MarkInputMessageField> & Readonly<Pick<M, Extract<keyof M, MarkInputMessageField>>>
+	: never;
+
 export interface SessionMessageEntry extends SessionEntryBase {
-	type: "message";
-	message: AgentMessage;
+	readonly type: "message";
+	readonly message: MarkInputsReadonly<AgentMessage>;
 }
 
 /**
@@ -511,9 +523,9 @@ export interface ResetBoundaryEntry extends SessionEntryBase {
  * For injecting content into context, see CustomMessageEntry.
  */
 export interface CustomEntry<T = unknown> extends SessionEntryBase {
-	type: "custom";
-	customType: string;
-	data?: T;
+	readonly type: "custom";
+	readonly customType: string;
+	readonly data?: T;
 }
 
 /** Label entry for user-defined bookmarks/markers on entries. */
@@ -691,11 +703,11 @@ export interface SessionInitEntry extends SessionEntryBase, Omit<PersistedSessio
 
 /** Mode change entry - tracks agent mode transitions (e.g. plan mode). */
 export interface ModeChangeEntry extends SessionEntryBase {
-	type: "mode_change";
+	readonly type: "mode_change";
 	/** Current mode name, or "none" when exiting a mode */
-	mode: string;
+	readonly mode: string;
 	/** Optional mode-specific data (e.g. plan file path) */
-	data?: Record<string, unknown>;
+	readonly data?: Record<string, unknown>;
 }
 
 /**
@@ -711,15 +723,15 @@ export interface ModeChangeEntry extends SessionEntryBase {
  * - true: rendered with distinct styling (different from user messages)
  */
 export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
-	type: "custom_message";
-	customType: string;
-	content: string | (TextContent | ImageContent)[];
-	details?: T;
-	display: boolean;
+	readonly type: "custom_message";
+	readonly customType: string;
+	readonly content: string | (TextContent | ImageContent)[];
+	readonly details?: T;
+	readonly display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
-	attribution?: MessageAttribution;
+	readonly attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
-	excludeFromContext?: boolean;
+	readonly excludeFromContext?: boolean;
 	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
 	/** True only when this custom message was an actual input to a model turn, not a stored note. */
@@ -745,6 +757,17 @@ export type SessionEntry =
 	| ModeChangeEntry
 	| CredentialPinEntry
 	| ResetBoundaryEntry;
+
+type Writable<T> = { -readonly [K in keyof T]: T[K] };
+
+/**
+ * `E` with its mark-input fields writable (see {@link MarkInputMessageField}). Only the paths that announce the
+ * change to the entry indexes name it (`updateEntryBody`'s callback and the session manager's own publication and
+ * sanitize writes), and the entry copies a mirror owns, which carry no cold mark (`SessionEntriesDelta`).
+ */
+export type WritableEntry<E extends SessionEntry = SessionEntry> = E extends SessionMessageEntry
+	? Writable<Omit<E, "message">> & { message: AgentMessage }
+	: Writable<E>;
 
 /** Leaf selected when replaying one entry; an off-branch entry restores the active leaf captured at append time. */
 export function sessionEntryLeafId(entry: SessionEntry): string | null {

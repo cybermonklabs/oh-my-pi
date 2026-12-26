@@ -4,11 +4,21 @@
  * found without reading either list.
  */
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { transformAssistantReplayText } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
-import type { SessionEntry, SessionMessageEntry } from "../../src/session/session-entries";
+import { isColdEntry } from "../../src/session/cold-entries";
+import { buildSessionContext } from "../../src/session/session-context";
+import {
+	CURRENT_SESSION_VERSION,
+	type SessionEntry,
+	type SessionMessageEntry,
+} from "../../src/session/session-entries";
+import { SessionManager } from "../../src/session/session-manager";
+import { FileSessionStorage } from "../../src/session/session-storage";
 import {
 	emptyMirrorState,
 	emptyViewState,
@@ -16,7 +26,7 @@ import {
 	SessionHostClient,
 } from "../../src/thread/remote-agent-session";
 import type { RemoteObject } from "../../src/thread/rpc";
-import type { SessionHostProtocol } from "../../src/thread/session-mirror";
+import { type SessionHostProtocol, toWireData } from "../../src/thread/session-mirror";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 /** Messages the history tests append before they measure. */
@@ -318,4 +328,86 @@ describe("worker session mirror: one object for a message both lists hold", () =
 
 		expect(sharedAt(remote)).toEqual([true, false, true, false, false]);
 	}, 30_000);
+});
+
+/** Larger than any value an entry before the cut keeps in memory. */
+const BODY = "x".repeat(4096);
+
+/**
+ * A worker's session from its file: `irc`, a peer's message (not the parent's), lies before the cut of an
+ * `experimental-context-rollover` compaction, whose context recovers the newest request before its kept entries.
+ */
+async function rolloverSession(dir: string): Promise<SessionManager> {
+	const file = path.join(dir, "session.jsonl");
+	const timestamp = new Date(BASE).toISOString();
+	const lines = [
+		{ type: "session", version: CURRENT_SESSION_VERSION, id: "mirror-marks", timestamp, cwd: dir },
+		{
+			type: "message",
+			id: "u0",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: `u0 ${BODY}`, timestamp: 1 },
+		},
+		{
+			type: "custom_message",
+			id: "irc",
+			parentId: "u0",
+			timestamp,
+			customType: "irc:incoming",
+			content: `irc ${BODY}`,
+			display: true,
+			details: { fromParent: false },
+		},
+		{ type: "message", id: "k0", parentId: "irc", timestamp, message: createAssistantMessage(`k0 ${BODY}`) },
+		{
+			type: "compaction",
+			id: "c1",
+			parentId: "k0",
+			timestamp,
+			summary: "summary",
+			firstKeptEntryId: "k0",
+			tokensBefore: 1000,
+			details: { kind: "experimental-context-rollover" },
+		},
+		{ type: "message", id: "a1", parentId: "c1", timestamp, message: createAssistantMessage("a1") },
+	];
+	await Bun.write(file, lines.map(line => `${JSON.stringify(line)}\n`).join(""));
+	return SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true });
+}
+
+/** The first words of each message the agent context built from `entries` at `leafId` holds. */
+function contextHeads(entries: SessionEntry[], leafId: string | null): string[] {
+	return buildSessionContext(entries, leafId).messages.map(message => textOf(message).split(" ")[0] ?? "");
+}
+
+describe("worker session mirror: no cold mark crosses to main", () => {
+	// Every path to a mirror is a worker's link, a structured clone (`postMessage`); a cold mark is a symbol-keyed slot
+	// no clone copies, so the mirror reads each mark-input field as it is now.
+	it("holds no cold entry, and answers after a delta that changes a mark-input field as fresh entries do", async () => {
+		using dir = TempDir.createSync("@omp-mirror-marks-");
+		const worker = await rolloverSession(dir.path());
+		try {
+			const irc = worker.getEntry("irc");
+			expect(irc && isColdEntry(irc)).toBe(true);
+			const remote = openMirror();
+			const publish = () => remote.applyEntries({ kind: "replace", entries: note(toWireData(worker.getEntries())) });
+			publish();
+			remote.applyViewPatch({ leafId: worker.getLeafId() });
+			const mirrored = () => contextHeads(remote.sessionManager.getEntries(), remote.sessionManager.getLeafId());
+			expect(mirrored()).toContain("u0");
+
+			// The parent's message now: the worker announces it, and its publisher sends the whole list again.
+			worker.updateEntryBody("irc", entry => {
+				if (entry.type === "custom_message") entry.details = { fromParent: true };
+			});
+			publish();
+			expect(remote.sessionManager.getEntries().filter(entry => isColdEntry(entry))).toEqual([]);
+			const fresh: SessionEntry[] = JSON.parse(JSON.stringify(worker.getEntries()));
+			expect(mirrored()).toEqual(contextHeads(fresh, worker.getLeafId()));
+			expect(mirrored()).toContain("irc");
+		} finally {
+			await worker.close();
+		}
+	});
 });

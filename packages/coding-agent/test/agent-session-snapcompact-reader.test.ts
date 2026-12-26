@@ -3,11 +3,15 @@
 // A model without image input must get the archive's kept text in place of frames, as must one whose catalog rule says
 // it reads that text better (DeepSeek V4.1 Flash), and a model that reads another frame shape best the archive
 // re-rendered in its own. The original stays intact.
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { Agent, type CompactionSummaryMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -178,6 +182,100 @@ async function setup(
 	return { ...startSession(sessionManager, model), ...seeded };
 }
 
+/** A one-frame archive whose kept source carries `marker`: a reader of its text in place of frames reads it, while the
+ *  summary as built for frames shows only the frame. */
+function frameArchive(marker: string): Record<string, unknown> {
+	const text = `archived history line: ${marker}\n`;
+	const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 4, rows: 2, chars: 8 };
+	return { [snapcompact.PRESERVE_KEY]: { frames: [frame], text, totalChars: text.length + 8, truncatedChars: 0 } };
+}
+
+/** An archive of forty turns whose user text carries `marker`, rendered for `model`. With `thinking` its replies carry
+ *  reasoning and its summary declares it; without, neither does, as in a stored no-reasoning view. */
+async function renderArchive(marker: string, model: Model, thinking = true): Promise<snapcompact.CompactionResult> {
+	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
+	const messagesToSummarize = Array.from({ length: 40 }, (_, i): Message[] => [
+		{ role: "user", content: `turn ${i}: ${marker} ${filler}`, timestamp: Date.now() },
+		gptReply([
+			...(thinking ? [{ type: "thinking" as const, thinking: `${REASONING} ${i}: ${filler}` }] : []),
+			{ type: "text", text: `reply ${i}: ${filler}` },
+		]),
+	]).flat();
+	const fileOps = snapcompact.createFileOps();
+	return snapcompact.compact(
+		{ firstKeptEntryId: "kept", messagesToSummarize, turnPrefixMessages: [], tokensBefore: 100_000, fileOps },
+		{ model, includeThinking: thinking },
+	);
+}
+
+function liveSummary(session: AgentSession): CompactionSummaryMessage {
+	const summary = session.messages.find(message => message.role === "compactionSummary");
+	if (summary?.role !== "compactionSummary") throw new Error("Expected a compaction summary in the live context");
+	return summary;
+}
+
+/** The text `model`, by default a reader of an archive's text in place of its frames, reads for `summary`. */
+async function textRead(session: AgentSession, summary: CompactionSummaryMessage, model = deepseek): Promise<string> {
+	return requestContent(await session.convertMessagesToLlm([summary], undefined, model)).text;
+}
+
+/** Counts, from now on, the entries of `branch` the archive lookup visits: each read of an entry's type it makes. */
+function countArchiveLookupVisits(branch: readonly SessionEntry[]): () => number {
+	let visits = 0;
+	for (const entry of branch) {
+		const { type } = entry;
+		Object.defineProperty(entry, "type", {
+			get() {
+				if (new Error().stack?.includes("archiveEntry")) visits++;
+				return type;
+			},
+			configurable: true,
+			enumerable: true,
+		});
+	}
+	return () => visits;
+}
+
+/** Appends a compaction holding `archived`'s archive after a kept turn, and a reply; the compaction's id. */
+function appendArchive(sessionManager: SessionManager, archived: snapcompact.CompactionResult): string {
+	const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+	const compactionId = sessionManager.appendCompaction(
+		archived.summary,
+		archived.shortSummary,
+		keptId,
+		archived.tokensBefore,
+		{ details: archived.details, preserveData: archived.preserveData, method: "snapcompact" },
+	);
+	sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+	return compactionId;
+}
+
+/** A session on GPT whose compaction holds `archived`'s archive, with the compaction's id and the live summary. */
+function archivedSession(archived: snapcompact.CompactionResult) {
+	const sessionManager = SessionManager.inMemory();
+	const compactionId = appendArchive(sessionManager, archived);
+	const started = startSession(sessionManager, gpt);
+	return { ...started, compactionId, summary: liveSummary(started.session) };
+}
+
+/** Counts the archive renders from now on. */
+function countRenders(): () => number {
+	const compact = snapcompact.compact;
+	let renders = 0;
+	vi.spyOn(snapcompact, "compact").mockImplementation(async (...args) => {
+		renders++;
+		return compact(...args);
+	});
+	return () => renders;
+}
+
+/** The archive slot `compactionId`'s compaction holds now. */
+function archiveSlot(sessionManager: SessionManager, compactionId: string): Record<string, unknown> {
+	const entry = sessionManager.getEntry(compactionId);
+	if (entry?.type !== "compaction") throw new Error("Expected the compaction");
+	return entry.preserveData![snapcompact.PRESERVE_KEY] as Record<string, unknown>;
+}
+
 describe("snapcompact archive read by another model", () => {
 	let cleanup: AsyncDisposableStack;
 	beforeEach(() => {
@@ -270,9 +368,387 @@ describe("snapcompact archive read by another model", () => {
 		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
 		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
 		const { session } = startSession(sessionManager, gpt);
-		const branchLookups = vi.spyOn(sessionManager.getBranchView(), "findLast");
-		for (let call = 0; call < 3; call++) expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
-		expect(branchLookups).toHaveBeenCalledTimes(1);
+		const lookupVisits = countArchiveLookupVisits(sessionManager.getBranchView());
+		expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
+		const first = lookupVisits();
+		expect(first).toBeGreaterThan(0);
+		for (let call = 0; call < 2; call++) expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
+		expect(lookupVisits()).toBe(first);
+	});
+
+	it("visits only the branch's compactions to find the archive behind a summary, however long the branch", async () => {
+		const lookupVisits = async (turns: number) => {
+			const sessionManager = SessionManager.inMemory();
+			const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+			sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+				method: "snapcompact",
+				preserveData: frameArchive("ARCHIVED-MARKER"),
+			});
+			for (let turn = 0; turn < turns; turn++) {
+				sessionManager.appendMessage({ role: "user", content: `request ${turn}`, timestamp: Date.now() });
+				sessionManager.appendMessage(gptReply([{ type: "text", text: `answer ${turn}` }]));
+			}
+			const { session } = startSession(sessionManager, gpt);
+			const branch = sessionManager.getLoadedBranch();
+			const visits = countArchiveLookupVisits(branch);
+			expect(await textRead(session, liveSummary(session))).toContain("ARCHIVED-MARKER");
+			expect(sessionManager.getLoadedBranch()).toBe(branch);
+			return visits();
+		};
+
+		expect({ short: await lookupVisits(100), long: await lookupVisits(1_000) }).toEqual({ short: 1, long: 1 });
+	});
+
+	it("finds an archive a patch added to a summary's compaction after a lookup found none", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const compactionId = sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+			method: "snapcompact",
+		});
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		expect(await textRead(session, summary)).not.toContain("PATCHED-MARKER");
+
+		await sessionManager.patchEntries([
+			{ entryId: compactionId, entry: { preserveData: frameArchive("PATCHED-MARKER") } },
+		]);
+
+		expect(await textRead(session, summary)).toContain("PATCHED-MARKER");
+	});
+
+	it("drops the archive it found once the branch moves off that compaction", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+			method: "snapcompact",
+			preserveData: frameArchive("LEFT-MARKER"),
+		});
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		expect(await textRead(session, summary)).toContain("LEFT-MARKER");
+
+		sessionManager.branch(keptId);
+		sessionManager.appendMessage({ role: "user", content: "Another direction.", timestamp: Date.now() });
+
+		expect(sessionManager.getLoadedBranch().some(entry => entry.type === "compaction")).toBe(false);
+		expect(await textRead(session, summary)).not.toContain("LEFT-MARKER");
+	});
+
+	it("finds the newest compaction a summary matches once a newer one joins the branch", async () => {
+		const sessionManager = SessionManager.inMemory();
+		// Both compactions get one timestamp, the summary's, so the summary matches each.
+		const at = new Date();
+		const compactAt = (keptId: string, marker: string) => {
+			setSystemTime(at);
+			try {
+				return sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+					method: "snapcompact",
+					preserveData: frameArchive(marker),
+				});
+			} finally {
+				setSystemTime();
+			}
+		};
+		compactAt(sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() }), "OLDER");
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		expect(await textRead(session, summary)).toContain("OLDER");
+
+		const newer = compactAt(
+			sessionManager.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() }),
+			"NEWER",
+		);
+
+		const matching = sessionManager
+			.getLoadedBranch()
+			.findLast(
+				entry =>
+					entry.type === "compaction" &&
+					entry.summary === summary.summary &&
+					new Date(entry.timestamp).getTime() === summary.timestamp,
+			);
+		expect(matching?.id).toBe(newer);
+		const text = await textRead(session, summary);
+		expect(text).toContain("NEWER");
+		expect(text).not.toContain("OLDER");
+	});
+
+	it.each([
+		["the text in place of its frames", deepseek],
+		["the no-reasoning view", claude],
+		["the frames in its own shape", gemini],
+	] as const)("gives a reader %s of an archive a patch replaced after it read the one before", async (_, model) => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const first = await renderArchive("FIRST-SOURCE", gpt);
+		const compactionId = sessionManager.appendCompaction(
+			first.summary,
+			first.shortSummary,
+			keptId,
+			first.tokensBefore,
+			{ details: first.details, preserveData: first.preserveData, method: "snapcompact" },
+		);
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		expect(await textRead(session, summary, model)).toContain("FIRST-SOURCE");
+
+		const second = await renderArchive("SECOND-SOURCE", gpt);
+		await sessionManager.patchEntries([{ entryId: compactionId, entry: { preserveData: second.preserveData } }]);
+
+		expectText(await textRead(session, summary, model), ["SECOND-SOURCE"], ["FIRST-SOURCE"]);
+	});
+
+	it.each([
+		["variant", (frame: snapcompact.Frame): object => ({ ...frame, variant: "metadata-test" })],
+		["lineRepeat", (frame: snapcompact.Frame): object => ({ ...frame, lineRepeat: 7 })],
+		["columns", (frame: snapcompact.Frame): object => ({ ...frame, columns: 9 })],
+		["stopwordDim", (frame: snapcompact.Frame): object => ({ ...frame, stopwordDim: !(frame.stopwordDim ?? false) })],
+	] as const)(
+		"decides again how a reader of another shape reads frames whose %s a patch changed",
+		async (_, change) => {
+			const { session, sessionManager, compactionId, summary } = archivedSession(
+				await renderArchive("GEMINI-SOURCE", gemini, false),
+			);
+			await textRead(session, summary, gemini);
+			const renders = countRenders();
+			const slot = archiveSlot(sessionManager, compactionId) as unknown as snapcompact.Archive;
+			await sessionManager.patchEntries([
+				{
+					entryId: compactionId,
+					entry: { preserveData: { [snapcompact.PRESERVE_KEY]: { ...slot, frames: slot.frames.map(change) } } },
+				},
+			]);
+
+			await textRead(session, summary, gemini);
+
+			// Frames no longer drawn in the reader's shape are drawn again in it.
+			expect(renders()).toBe(1);
+		},
+	);
+
+	it.each([
+		["replaced", true],
+		["removed", false],
+	] as const)("gives Claude the archive's stored no-reasoning view after a patch %s it", async (_, replace) => {
+		const other = await renderArchive("OTHER-SOURCE", claude, false);
+		const { session, sessionManager, compactionId, summary } = archivedSession(
+			await renderArchive("FIRST-SOURCE", gpt),
+		);
+		expectText(await textRead(session, summary, claude), ["FIRST-SOURCE"], NO_REASONING);
+		const { withoutThinking, ...archive } = archiveSlot(sessionManager, compactionId);
+		expect(withoutThinking).toBeDefined();
+		const renders = countRenders();
+		const otherVariant = { summary: other.summary, archive: other.preserveData![snapcompact.PRESERVE_KEY] };
+		await sessionManager.patchEntries([
+			{
+				entryId: compactionId,
+				entry: {
+					preserveData: {
+						[snapcompact.PRESERVE_KEY]: replace ? { ...archive, withoutThinking: otherVariant } : archive,
+					},
+				},
+			},
+		]);
+
+		const text = await textRead(session, summary, claude);
+
+		if (replace) {
+			expectText(text, ["OTHER-SOURCE"], [...NO_REASONING, "FIRST-SOURCE"]);
+			expect(renders()).toBe(0);
+		} else {
+			expectText(text, ["FIRST-SOURCE"], NO_REASONING);
+			expect(renders()).toBe(1);
+		}
+	});
+
+	it("keeps the no-reasoning view it stored beside an archive: the next read renders nothing", async () => {
+		const { session, summary } = archivedSession(await renderArchive("FIRST-SOURCE", gpt));
+		const renders = countRenders();
+		const read = await textRead(session, summary, claude);
+		expect(renders()).toBe(1);
+
+		expect(await textRead(session, summary, claude)).toBe(read);
+		expect(renders()).toBe(1);
+	});
+
+	it("keeps an archive's views across a prune and a patch of another entry", async () => {
+		const { session, sessionManager, summary } = archivedSession(await renderArchive("FIRST-SOURCE", gpt));
+		const renders = countRenders();
+		const read = await textRead(session, summary, claude);
+		const reply = sessionManager.appendMessage(gptReply([{ type: "text", text: "Another reply." }]));
+		sessionManager.notifyPruned([{ entryId: reply }]);
+		await sessionManager.patchEntries([{ entryId: reply, message: { continued: true } }]);
+
+		expect(await textRead(session, summary, claude)).toBe(read);
+		expect(renders()).toBe(1);
+	});
+
+	it("stores no no-reasoning view beside an archive a patch put in place while the view rendered, and reads the new one", async () => {
+		const second = await renderArchive("SECOND-SOURCE", gpt);
+		const { session, sessionManager, compactionId, summary } = archivedSession(
+			await renderArchive("FIRST-SOURCE", gpt),
+		);
+		// The first render, the no-reasoning view of the first archive, waits until the patch below has landed.
+		const compact = snapcompact.compact;
+		const rendering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let renders = 0;
+		vi.spyOn(snapcompact, "compact").mockImplementation(async (...args) => {
+			if (renders++ === 0) {
+				rendering.resolve();
+				await release.promise;
+			}
+			return compact(...args);
+		});
+
+		const pending = textRead(session, summary, claude);
+		await rendering.promise;
+		await sessionManager.patchEntries([{ entryId: compactionId, entry: { preserveData: second.preserveData } }]);
+		release.resolve();
+
+		expectText(await pending, ["SECOND-SOURCE"], [...NO_REASONING, "FIRST-SOURCE"]);
+		const variant = storedArchive(sessionManager).archive.withoutThinking;
+		expect(variant ? snapcompact.archiveSourceText(variant.archive) : "").not.toContain("FIRST-SOURCE");
+		expectText(await textRead(session, summary, claude), ["SECOND-SOURCE"], [...NO_REASONING, "FIRST-SOURCE"]);
+	});
+
+	it.each([
+		["as the flush starts", false],
+		["once the flush has yielded", true],
+	] as const)(
+		"reads the archive a patch put in place %s, while the no-reasoning view it rendered was being stored",
+		async (_, yielded) => {
+			const second = await renderArchive("SECOND-SOURCE", gpt);
+			const { session, sessionManager, compactionId, summary } = archivedSession(
+				await renderArchive("FIRST-SOURCE", gpt),
+			);
+			// The write of the stored view flushes once the view is set; the other patch lands during that flush,
+			// before the write's call returns or after.
+			const flush = sessionManager.flush.bind(sessionManager);
+			let replaced = false;
+			vi.spyOn(sessionManager, "flush").mockImplementation(async () => {
+				if (!replaced && archiveSlot(sessionManager, compactionId).withoutThinking) {
+					replaced = true;
+					if (yielded) await Promise.resolve();
+					await sessionManager.patchEntries([
+						{ entryId: compactionId, entry: { preserveData: second.preserveData } },
+					]);
+				}
+				return flush();
+			});
+
+			expectText(await textRead(session, summary, claude), ["SECOND-SOURCE"], [...NO_REASONING, "FIRST-SOURCE"]);
+			expect(replaced).toBe(true);
+			const variant = storedArchive(sessionManager).archive.withoutThinking;
+			expect(variant ? snapcompact.archiveSourceText(variant.archive) : "").not.toContain("FIRST-SOURCE");
+		},
+	);
+
+	it("leaves a re-drawn view settled before a frame was written in place out of a synchronous count", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const compactionId = appendArchive(sessionManager, await renderArchive("FIRST-SOURCE", gpt));
+		const messages = sessionManager.buildSessionContext().messages;
+		const summary = messages.find(message => message.role === "compactionSummary");
+		if (summary?.role !== "compactionSummary") throw new Error("Expected a compaction summary");
+		const agent = new Agent({ initialState: { model: gpt, systemPrompt: [], tools: [], messages } });
+		const maintenance = new SessionMaintenance({
+			agent,
+			settings: Settings.isolated(),
+			model: () => gpt,
+			messages: () => agent.state.messages,
+			nonMessageTokenSource: () => ({}),
+			sessionManager,
+			buildDisplaySessionContext: (model: Model = gpt) => sessionManager.buildSessionContext({ model }),
+			getContextUsage: () => undefined,
+			getContextAnswer: () => undefined,
+		} as unknown as SessionMaintenanceHost);
+		// Re-drawn in Gemini's frame shape, and settled for synchronous counts.
+		await maintenance.messagesForModel([summary], gemini);
+		const counts = vi.spyOn(Tokenizer.prototype, "countMessages");
+		const countedSummary = () =>
+			counts.mock.calls.flatMap(([counted]) => counted).findLast(message => message.role === "compactionSummary");
+		maintenance.contextFitsModel(gemini);
+		expect(countedSummary()).not.toBe(summary);
+		counts.mockClear();
+
+		sessionManager.updateEntryBody(compactionId, entry => {
+			if (entry.type !== "compaction") throw new Error("Expected the compaction");
+			(entry.preserveData![snapcompact.PRESERVE_KEY] as snapcompact.Archive).frames[0]!.data = "ZmFrZQ==";
+		});
+		maintenance.contextFitsModel(gemini);
+
+		expect(countedSummary()).toBe(summary);
+		const renders = countRenders();
+		await maintenance.messagesForModel([summary], gemini);
+		expect(renders()).toBe(1);
+	});
+
+	it("gives Claude the no-reasoning view of a newer archive with reasoning that a legendless summary matches", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const older = await renderArchive("OLDER-SOURCE", claude, false);
+		const newer = await renderArchive("NEWER-SOURCE", claude);
+		// Both compactions get one timestamp and the extension's summary, so the live summary matches each.
+		const at = new Date();
+		const compactAt = (keptId: string, preserveData: Record<string, unknown> | undefined) => {
+			setSystemTime(at);
+			try {
+				sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100_000, {
+					preserveData,
+					method: "snapcompact",
+				});
+			} finally {
+				setSystemTime();
+			}
+		};
+		compactAt(
+			sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() }),
+			older.preserveData,
+		);
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		expect(await textRead(session, summary, claude)).toContain("OLDER-SOURCE");
+
+		compactAt(
+			sessionManager.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() }),
+			newer.preserveData,
+		);
+
+		expectText(await textRead(session, summary, claude), ["NEWER-SOURCE"], [...NO_REASONING, "OLDER-SOURCE"]);
+	});
+
+	it("sends the archive a patch adds to the summary's compaction during a tool loop at the loop's next model call", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const compactionId = sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+			method: "snapcompact",
+		});
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session, mock } = startSession(sessionManager, deepseek);
+		const sent: string[] = [];
+		let patched: Promise<void> | undefined;
+		mock.push(context => {
+			sent.push(requestContent(context.messages).text);
+			patched = sessionManager.patchEntries([
+				{ entryId: compactionId, entry: { preserveData: frameArchive("LOOP-MARKER") } },
+			]);
+			return { content: [{ type: "toolCall" as const, name: "missing_tool", arguments: {} }] };
+		});
+		mock.push(context => {
+			sent.push(requestContent(context.messages).text);
+			return { content: ["done"] };
+		});
+
+		await session.prompt("Continue.");
+		await patched;
+
+		expect(sent).toHaveLength(2);
+		expect(sent[0]).not.toContain("LOOP-MARKER");
+		expect(sent[1]).toContain("LOOP-MARKER");
 	});
 
 	it("sends text without reasoning and no frames when the variant cannot be rendered", async () => {

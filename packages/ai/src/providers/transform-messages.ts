@@ -632,7 +632,8 @@ export interface HistoryRewriteMarker {
 	prunedAt?: number;
 }
 
-function historyRewriteAt(message: HistoryRewriteMarker): number | undefined {
+/** When `message` rewrote the history before it: a user turn's `historyRewriteAt`, a tool result's `prunedAt`. */
+export function historyRewriteAt(message: HistoryRewriteMarker): number | undefined {
 	if (message.role === "user") return message.historyRewriteAt;
 	if (message.role === "toolResult") return message.prunedAt;
 	return undefined;

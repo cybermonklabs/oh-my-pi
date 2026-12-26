@@ -42,7 +42,11 @@ import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundle
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { messageVersions } from "../hindsight/transcript";
-import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../hindsight/memory-transcript";
+import {
+	hasStoredMemoryTranscriptRanges,
+	memoryTranscriptReducer,
+	sealMemoryTranscriptRanges,
+} from "../hindsight/memory-transcript";
 import { hasStoredPromptRanges, sealStoredPromptRanges } from "./session-tools";
 import {
 	coalesceStoredSessionLines,
@@ -73,14 +77,26 @@ import {
 	wholeTargetsOf,
 } from "./cold-entries";
 import {
+	type BranchFacts,
+	type BranchPositions,
+	belongsCold,
+	belongsColdUnder,
+	branchFactsHoldFor,
 	carryRulesDigest,
 	type ColdBoundary,
+	type ColdRules,
 	coldBoundary,
+	coldBoundaryUnder,
 	coldCutPathIndex,
+	coldRules,
 	coldKindOf,
+	type KeptWholeKind,
+	keptWholeKindOf,
+	newestKeptOnPath,
 	readCompactions,
 	streamedKeptStart,
 } from "./cold-entry-policy";
+import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
 import {
@@ -101,6 +117,7 @@ import {
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
+	isRolloverRequestEntry,
 	modelContextReducer,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
@@ -152,6 +169,7 @@ import {
 	type TitleChangeEntry,
 	type TtsrInjectionEntry,
 	type UsageStatistics,
+	type WritableEntry,
 } from "./session-entries";
 import { readSessionHeaderIdSync, readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
@@ -244,8 +262,16 @@ import {
 	SessionReducerReads,
 	sessionReducersDigest,
 } from "./session-reducers";
+// Registers the compaction-change and cold-mark indexes before any manager creates its indexes.
+import "./cold-mark-changes";
+import "./compaction-changes";
+import {
+	type SessionEntryIndexHooks,
+	type SessionEntryIndexKind,
+	sessionEntryIndexKinds,
+} from "./session-entry-indexes";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import "./core-reducers";
+import { coreReducers, isCoreReducer } from "./core-reducers";
 import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
 import {
 	branchFactsReducer,
@@ -318,7 +344,9 @@ import {
 	applyEntryPatches,
 	ENTRY_PATCH_CUSTOM_TYPE,
 	type EntryPatch,
+	type EntryPatchTargets,
 	entryAcceptsPatch,
+	holdsNoPatches,
 	isEntryPatchRecord,
 	maskEntryPatchRecord,
 	setPatchedFields,
@@ -778,6 +806,158 @@ export function newestCopiedEntryId(path: readonly SessionEntry[]): string | und
 	return path.findLast(entry => !isLeftOutOfBranchCopy(entry))?.id;
 }
 
+const MIN_POSITION_SLOTS = 16;
+
+/**
+ * {@link BranchFacts.positions} of a memo's branch: an open-addressed table of 32-bit id hashes and positions that
+ * doubles past three quarters full. A collection does not scan typed storage for pointers. A slot whose hash matches
+ * answers only when the entry at its position in `branch` has the asked id, which holds because the ids of a branch's
+ * entries never change and an append at the leaf pushes its entry onto `branch` before it sets that entry's position.
+ * A journal's load checks no id field and the hash refuses `undefined` and `null`, so ids that are not strings go to a
+ * Map, which answers them exactly.
+ */
+class BranchPositionTable implements BranchPositions {
+	readonly #branch: readonly SessionEntry[];
+	/** Slot `i` holds a hash at `2 * i` and a position plus one at `2 * i + 1`, 0 for an empty slot. */
+	#slots: Uint32Array;
+	#count = 0;
+	/** Made for the first id that is not a string, so a session of string ids allocates none. */
+	#others: Map<unknown, number> | undefined;
+
+	constructor(branch: readonly SessionEntry[]) {
+		this.#branch = branch;
+		let capacity = MIN_POSITION_SLOTS;
+		while (branch.length * 4 > capacity * 3) capacity *= 2;
+		this.#slots = new Uint32Array(capacity * 2);
+	}
+
+	get(id: string): number | undefined {
+		if (typeof id !== "string") return this.#others?.get(id);
+		const slots = this.#slots;
+		const mask = slots.length / 2 - 1;
+		const hash = Bun.hash.xxHash32(id);
+		for (let at = hash & mask; slots[2 * at + 1] !== 0; at = (at + 1) & mask) {
+			if (slots[2 * at] !== hash) continue;
+			const position = slots[2 * at + 1]! - 1;
+			if (this.#branch[position]!.id === id) return position;
+		}
+		return undefined;
+	}
+
+	set(id: string, position: number): void {
+		if (typeof id !== "string") {
+			(this.#others ??= new Map<unknown, number>()).set(id, position);
+			return;
+		}
+		const slots = this.#slots;
+		const mask = slots.length / 2 - 1;
+		const hash = Bun.hash.xxHash32(id);
+		let at = hash & mask;
+		for (; slots[2 * at + 1] !== 0; at = (at + 1) & mask) {
+			if (slots[2 * at] === hash && this.#branch[slots[2 * at + 1]! - 1]!.id === id) {
+				slots[2 * at + 1] = position + 1;
+				return;
+			}
+		}
+		slots[2 * at] = hash;
+		slots[2 * at + 1] = position + 1;
+		this.#count++;
+		if (this.#count * 8 > slots.length * 3) this.#grow();
+	}
+
+	#grow(): void {
+		const old = this.#slots;
+		const slots = new Uint32Array(old.length * 2);
+		const mask = slots.length / 2 - 1;
+		for (let from = 0; from < old.length; from += 2) {
+			if (old[from + 1] === 0) continue;
+			let at = old[from]! & mask;
+			while (slots[2 * at + 1] !== 0) at = (at + 1) & mask;
+			slots[2 * at] = old[from]!;
+			slots[2 * at + 1] = old[from + 1]!;
+		}
+		this.#slots = slots;
+	}
+}
+
+/**
+ * The active branch as {@link SessionEntryIndex} keeps it, with the positions its readers would otherwise scan for
+ * ({@link BranchFacts}), built with the branch and extended with it on an append at the leaf.
+ */
+interface BranchMemo extends BranchFacts {
+	leaf: string | null | undefined;
+	generation: number;
+	readonly branch: SessionEntry[];
+	readonly compactions: number[];
+	readonly positions: BranchPositionTable;
+	readonly newestKept: Record<KeptWholeKind, number>;
+	newestReset: number;
+	notes: readonly number[];
+	readonly requests: number[];
+	/**
+	 * Position in `branch` of its deepest fork, -1 for none, undefined until a scan finds it again. A fork stays one:
+	 * the index only ever adds siblings and user turns.
+	 */
+	fork: number | undefined;
+}
+
+/** The facts of {@link BranchMemo} found by a walk over `branch`. */
+function branchFactsOf(
+	branch: readonly SessionEntry[],
+): Pick<BranchMemo, "compactions" | "positions" | "newestKept" | "newestReset" | "notes" | "requests"> {
+	const positions = new BranchPositionTable(branch);
+	const compactions: number[] = [];
+	const requests: number[] = [];
+	let newestReset = -1;
+	for (let index = 0; index < branch.length; index++) {
+		const entry = branch[index]!;
+		positions.set(entry.id, index);
+		if (entry.type === "compaction") compactions.push(index);
+		else if (entry.type === "reset_boundary") newestReset = index;
+		if (isRolloverRequestEntry(entry)) requests.push(index);
+	}
+	return {
+		compactions,
+		positions,
+		newestKept: newestKeptOnPath(branch),
+		newestReset,
+		notes: contextNotesEntriesRead(branch).map(entry => positions.get(entry.id)!),
+		requests,
+	};
+}
+
+/** Whether `entry` itself, not another entry of its id, lies on `memo`'s branch. */
+function onBranch(memo: BranchMemo, entry: SessionEntry): boolean {
+	const at = memo.positions.get(entry.id);
+	return at !== undefined && memo.branch[at] === entry;
+}
+
+/** One instance of each registered {@link SessionEntryIndexKind}, by kind ({@link SessionManager.entryIndex}). */
+type EntryIndexes = ReadonlyMap<SessionEntryIndexKind<SessionEntryIndexHooks>, SessionEntryIndexHooks>;
+
+function freshEntryIndexes(entries: readonly SessionEntry[]): EntryIndexes {
+	return new Map(sessionEntryIndexKinds().map(kind => [kind, kind.create(entries)]));
+}
+
+function noteEntry(indexes: EntryIndexes, entry: SessionEntry, position: number): void {
+	for (const index of indexes.values()) index.note(entry, position);
+}
+
+function noteChanged(indexes: EntryIndexes, changed: Iterable<SessionEntry>): void {
+	for (const entry of changed) for (const index of indexes.values()) index.changed?.(entry);
+}
+
+/** `targets`, adding each entry a patch or prune record looks up to `looked`. */
+function targetsNoting(targets: EntryPatchTargets, looked: Set<SessionEntry>): EntryPatchTargets {
+	return {
+		get(id) {
+			const target = targets.get(id);
+			if (target) looked.add(target);
+			return target;
+		},
+	};
+}
+
 /**
  * Maintains the derived views over a session's entry list: id lookup, the
  * parent→children adjacency, the resolved label map, the active leaf, and the
@@ -802,20 +982,20 @@ export class SessionEntryIndex {
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
 	// An insert that extends the current leaf appends to the memo in place
-	// (O(1)) instead of discarding it. `branchView()` hands the memo out
-	// read-only and live: it grows when such an insert lands, while a leaf
-	// change or rebuild starts a fresh array (the old one is never mutated).
+	// (O(1)) instead of discarding it, and one that leaves the leaf where it
+	// was keeps it. `branchView()` hands the memo out read-only and live: it
+	// grows when such an insert lands, while a leaf change or rebuild starts a
+	// fresh array (the old one is never mutated).
 	#generation = 0;
-	#branchCache: { leaf: string | null | undefined; generation: number; branch: SessionEntry[] } | undefined;
+	#branchCache: BranchMemo | undefined;
 	/**
-	 * Ids of the entries whose subtree holds a user turn ({@link isUserRequestEntry}): the
-	 * branches a fork counts. Recovery paths that drop a failed reply branch the
-	 * session too, but leave no user turn behind, so they never read as forks.
+	 * Ids of entries that have a sibling and whose own subtree contains a user turn ({@link isUserRequestEntry}). Fork
+	 * readers need only these marks. When an only child gains a sibling, {@link #holdsUserTurn} finds its state from
+	 * the subtree. Recovery paths that drop a failed reply branch the session too, but leave no user turn behind, so
+	 * they never read as forks.
 	 */
 	#withUserTurn = new Set<string>();
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
-	/** Compactions counted over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
-	#compactionMemo: { branch: readonly SessionEntry[]; scanned: number; count: number } | undefined;
 
 	/** Empty the index, its fence too. */
 	clear(): void {
@@ -829,21 +1009,28 @@ export class SessionEntryIndex {
 		this.#fence = undefined;
 		this.#generation++;
 		this.#branchCache = undefined;
-		this.#compactionMemo = undefined;
 	}
 
 	/**
-	 * Index `entries` afresh, fenced by `fence`. Throws {@link SessionHistoryNotLoadedError} for a fenced index rebuilt
-	 * without a fence: its walks would end at the cut. {@link clear} first drops the fence, once the entries before the
-	 * cut are among `entries`.
+	 * Index `entries` afresh, fenced by `fence`; `each` is called with each entry and its position as the pass inserts
+	 * it. Throws {@link SessionHistoryNotLoadedError} for a fenced index rebuilt without a fence: its walks would end at
+	 * the cut. {@link clear} first drops the fence, once the entries before the cut are among `entries`.
 	 */
-	rebuild(entries: readonly SessionEntry[], fence?: PathFence): void {
+	rebuild(
+		entries: readonly SessionEntry[],
+		fence?: PathFence,
+		each?: (entry: SessionEntry, position: number) => void,
+	): void {
 		if (this.#fence && !fence) {
 			throw new SessionHistoryNotLoadedError("rebuild the entry index without its fence at the cut");
 		}
 		this.clear();
 		this.#fence = fence;
-		for (const entry of entries) this.insert(entry);
+		for (let position = 0; position < entries.length; position++) {
+			const entry = entries[position]!;
+			this.insert(entry);
+			each?.(entry, position);
+		}
 		this.settleLeaf(entries);
 	}
 
@@ -876,17 +1063,28 @@ export class SessionEntryIndex {
 		this.#leaf = nextLeaf;
 		this.#generation++;
 		const cache = this.#branchCache;
-		if (
-			isNew &&
-			nextLeaf === entry.id &&
-			cache !== undefined &&
-			cache.generation === this.#generation - 1 &&
-			cache.leaf === previousLeaf &&
-			entry.parentId === previousLeaf &&
-			entry.parentId !== null
-		) {
-			cache.branch.push(entry);
+		const current =
+			isNew && cache !== undefined && cache.generation === this.#generation - 1 && cache.leaf === previousLeaf;
+		let extended = false;
+		if (current && nextLeaf === entry.id && entry.parentId === previousLeaf && entry.parentId !== null) {
+			const position = cache.branch.push(entry) - 1;
+			cache.positions.set(entry.id, position);
+			if (entry.type === "compaction") cache.compactions.push(position);
+			const kind = keptWholeKindOf(entry);
+			if (kind) cache.newestKept[kind] = position;
+			if (entry.type === "reset_boundary") cache.newestReset = position;
+			cache.notes = contextNotesReadAfter(cache.notes, entry, position);
+			if (isRolloverRequestEntry(entry)) cache.requests.push(position);
 			cache.leaf = entry.id;
+			cache.generation = this.#generation;
+			extended = true;
+		} else if (
+			current &&
+			nextLeaf === previousLeaf &&
+			nextLeaf !== entry.id &&
+			// A walk from the leaf would now reach the entry only as the parent the branch's first entry lacks.
+			cache.branch[0]?.parentId !== entry.id
+		) {
 			cache.generation = this.#generation;
 		} else {
 			this.#branchCache = undefined;
@@ -895,13 +1093,21 @@ export class SessionEntryIndex {
 		const bucket = this.#children.get(entry.parentId);
 		if (bucket === undefined) this.#children.set(entry.parentId, entry);
 		else if (Array.isArray(bucket)) bucket.push(entry);
-		else this.#children.set(entry.parentId, [bucket, entry]);
-		// A child indexed before its parent (an out-of-order journal) already holds a user turn.
-		const children = this.#children.get(entry.id);
-		const childHasUserTurn = Array.isArray(children)
-			? children.some(child => this.#withUserTurn.has(child.id))
-			: children !== undefined && this.#withUserTurn.has(children.id);
-		if (isUserRequestEntry(entry) || childHasUserTurn) this.#markUserTurn(entry);
+		else {
+			this.#children.set(entry.parentId, [bucket, entry]);
+			// The only child until now gains a sibling: from here on a fork may count it.
+			if (this.#holdsUserTurn(bucket)) this.#withUserTurn.add(bucket.id);
+		}
+		// A child indexed before its parent (an out-of-order journal) can already hold a user turn.
+		const marksUserTurn = this.#holdsUserTurn(entry);
+		const memo = this.#branchCache;
+		const joins = marksUserTurn ? this.#markUserTurn(entry, extended ? undefined : memo) : undefined;
+		// An extended branch can gain a fork only at the appended entry. A user turn that lands off the branch can make
+		// one entry already on it a fork: the branch's child of the parent the newly marked entries join it at.
+		if (extended && memo?.fork !== undefined && this.#forkBranches(entry)) memo.fork = memo.branch.length - 1;
+		else if (joins !== undefined && memo?.fork !== undefined && joins > memo.fork) {
+			if (this.#forkBranches(memo.branch[joins]!)) memo.fork = joins;
+		}
 
 		if (entry.type === "label") {
 			if (entry.label) this.#labels.set(entry.targetId, entry.label);
@@ -951,13 +1157,58 @@ export class SessionEntryIndex {
 		this.#branchCache = undefined;
 	}
 
-	/** Mark `entry` and its ancestors as holding a user turn, stopping at the first already marked. */
-	#markUserTurn(entry: SessionEntry): void {
+	/**
+	 * Mark `entry` and its ancestors that have a sibling as holding a user turn, up to the first one marked already or
+	 * the first ancestor that is a user turn itself: every ancestor of a user turn indexed before was marked then, or
+	 * when it gained a sibling. With `memo`, the position in its branch of the entry whose siblings gained a newly
+	 * marked one: the branch's child of the parent a newly marked entry off the branch hangs from, or the branch's root
+	 * for a new root; undefined for none. An entry off the branch whose parent lies on it before the branch's end has a
+	 * sibling there, so it is newly marked exactly when the walk passes it.
+	 */
+	#markUserTurn(entry: SessionEntry, memo?: BranchMemo): number | undefined {
+		let joins: number | undefined;
 		let cursor: SessionEntry | undefined = entry;
-		while (cursor && !this.#withUserTurn.has(cursor.id)) {
-			this.#withUserTurn.add(cursor.id);
-			cursor = cursor.parentId === null ? undefined : this.#entriesById.get(cursor.parentId);
+		// The bound ends a walk round a parent cycle of a corrupt journal.
+		for (let steps = this.#entriesById.size; cursor && steps > 0; steps--) {
+			if (this.#hasSibling(cursor)) {
+				if (this.#withUserTurn.has(cursor.id)) break;
+				this.#withUserTurn.add(cursor.id);
+			} else if (cursor !== entry && isUserRequestEntry(cursor)) break;
+			const parent: SessionEntry | undefined =
+				cursor.parentId === null ? undefined : this.#entriesById.get(cursor.parentId);
+			if (memo && joins === undefined && !onBranch(memo, cursor)) {
+				if (parent) {
+					const at = memo.positions.get(parent.id);
+					if (at !== undefined && memo.branch[at] === parent && at + 1 < memo.branch.length) joins = at + 1;
+				} else if (cursor.parentId === null && memo.branch[0]?.parentId === null) {
+					joins = 0;
+				}
+			}
+			cursor = parent;
 		}
+		return joins;
+	}
+
+	/** Whether `entry` shares its parent with another entry. */
+	#hasSibling(entry: SessionEntry): boolean {
+		const siblings = this.#children.get(entry.parentId);
+		return Array.isArray(siblings) && siblings.length > 1;
+	}
+
+	/**
+	 * Whether `entry`'s subtree, itself included, holds a user turn: found down its line of only children, at a user
+	 * turn, at a fork (whose branches {@link #withUserTurn} answers for) or at the line's end.
+	 */
+	#holdsUserTurn(entry: SessionEntry): boolean {
+		let cursor = entry;
+		for (let steps = this.#entriesById.size; steps > 0; steps--) {
+			if (isUserRequestEntry(cursor)) return true;
+			const children = this.#children.get(cursor.id);
+			if (children === undefined) return false;
+			if (Array.isArray(children)) return children.some(child => this.#withUserTurn.has(child.id));
+			cursor = children;
+		}
+		return false;
 	}
 
 	/**
@@ -977,25 +1228,38 @@ export class SessionEntryIndex {
 
 	/** Compaction entries on the active branch: how many times its context was compacted. */
 	compactionCount(): number {
-		const branch = this.branchView();
-		let memo = this.#compactionMemo;
-		if (memo?.branch !== branch) memo = this.#compactionMemo = { branch, scanned: 0, count: 0 };
-		for (; memo.scanned < branch.length; memo.scanned++) {
-			if (branch[memo.scanned]!.type === "compaction") memo.count++;
-		}
-		return memo.count;
+		return this.#memo(true).compactions.length;
+	}
+
+	/** What the cold policy and the cut search read of the active branch ({@link BranchFacts}); unfenced. */
+	branchFacts(): BranchFacts {
+		return this.#memo(false);
+	}
+
+	/**
+	 * The branches at the parent of `entry` that make it a fork: its own and each sibling whose subtree holds a user
+	 * turn; undefined for fewer than two.
+	 */
+	#forkBranches(entry: SessionEntry): SessionEntry[] | undefined {
+		const siblings = this.#children.get(entry.parentId);
+		if (!Array.isArray(siblings) || siblings.length < 2) return undefined;
+		const branches = siblings.filter(sibling => sibling === entry || this.#withUserTurn.has(sibling.id));
+		return branches.length < 2 ? undefined : branches;
+	}
+
+	/** Position in `path` of its deepest fork ({@link #forkBranches}), -1 for none. */
+	#deepestFork(path: readonly SessionEntry[]): number {
+		for (let index = path.length - 1; index >= 0; index--) if (this.#forkBranches(path[index]!)) return index;
+		return -1;
 	}
 
 	#computeTreePosition(): SessionTreePosition | undefined {
-		const path = this.branchView();
+		const memo = this.#memo(true);
+		memo.fork ??= this.#deepestFork(memo.branch);
 		let branch: SessionTreePosition["branch"];
-		for (let index = path.length - 1; index >= 0 && branch === undefined; index--) {
-			const entry = path[index]!;
-			const siblings = this.#children.get(entry.parentId);
-			if (!Array.isArray(siblings) || siblings.length < 2) continue;
-			const branches = siblings.filter(sibling => sibling === entry || this.#withUserTurn.has(sibling.id));
-			if (branches.length < 2) continue;
-			branches.sort(entriesByTimestamp);
+		if (memo.fork !== -1) {
+			const entry = memo.branch[memo.fork]!;
+			const branches = this.#forkBranches(entry)!.sort(entriesByTimestamp);
 			branch = { index: branches.indexOf(entry) + 1, count: branches.length };
 		}
 
@@ -1003,15 +1267,15 @@ export class SessionEntryIndex {
 		const seen = new Set<string>();
 		let cursor = this.#leaf;
 		while (true) {
+			// An only child is taken unasked: it holds a user turn when any entry below it does, and a line that holds
+			// none adds no turn to the count.
 			const children = this.#children.get(cursor);
 			const next: SessionEntry | undefined = Array.isArray(children)
 				? children
 						.filter(child => this.#withUserTurn.has(child.id))
 						.sort(entriesByTimestamp)
 						.at(-1)
-				: children !== undefined && this.#withUserTurn.has(children.id)
-					? children
-					: undefined;
+				: children;
 			if (!next || seen.has(next.id)) break;
 			seen.add(next.id);
 			if (isUserRequestEntry(next)) ahead++;
@@ -1064,13 +1328,62 @@ export class SessionEntryIndex {
 	 * loaded suffix without claiming it is a whole branch.
 	 */
 	branchView(fenced = true): readonly SessionEntry[] {
-		if (fenced && this.#fence) this.#walk(this.#leaf);
-		const cache = this.#branchCache;
-		if (cache !== undefined && cache.generation === this.#generation) return cache.branch;
-		const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
-		const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
-		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
-		return branch;
+		return this.#memo(fenced).branch;
+	}
+
+	/**
+	 * The branch memo, built by one walk from the leaf when the last one no longer holds. Fenced, it meets the fence
+	 * where a walk would: a walk from the leaf ends early only at an entry whose parent the index lacks, which is the
+	 * branch's first entry.
+	 */
+	#memo(fenced: boolean): BranchMemo {
+		let memo = this.#branchCache;
+		if (memo === undefined || memo.generation !== this.#generation) {
+			const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
+			const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
+			let fork = -1;
+			for (let index = branch.length - 1; index >= 0 && fork === -1; index--) {
+				if (this.#forkBranches(branch[index]!)) fork = index;
+			}
+			memo = this.#branchCache = {
+				leaf: this.#leaf,
+				generation: this.#generation,
+				branch,
+				...branchFactsOf(branch),
+				fork,
+			};
+		}
+		const head = memo.branch[0];
+		if (fenced && this.#fence && head?.parentId && !this.#entriesById.has(head.parentId)) this.#fence.crossed(head);
+		return memo;
+	}
+
+	/**
+	 * Find the branch facts again over the same branch, after held entries changed in place in a way that can change
+	 * an input of theirs ({@link recheckBranchFacts}, or a change no announcement names).
+	 */
+	refreshBranchFacts(): void {
+		const memo = this.#branchCache;
+		if (memo !== undefined && memo.generation === this.#generation) {
+			this.#branchCache = { ...memo, ...branchFactsOf(memo.branch) };
+		}
+	}
+
+	/**
+	 * Find the branch facts again when an in-place change of one of `changed` left them wrong for it
+	 * ({@link branchFactsHoldFor}); an entry off the branch is in no fact.
+	 */
+	recheckBranchFacts(changed: Iterable<SessionEntry>): void {
+		const memo = this.#branchCache;
+		if (memo === undefined || memo.generation !== this.#generation) return;
+		for (const entry of changed) {
+			const position = memo.positions.get(entry.id);
+			if (position === undefined || memo.branch[position] !== entry) continue;
+			if (!branchFactsHoldFor(memo, entry, position)) {
+				this.refreshBranchFacts();
+				return;
+			}
+		}
 	}
 
 	#walk(leaf: string | null): SessionEntry[] {
@@ -1430,6 +1743,8 @@ interface LoadedTranscript extends SessionFileVisit {
 	header: SessionHeader | undefined;
 	entries: SessionEntry[];
 	index: SessionEntryIndex;
+	/** The entry indexes, noted in the load's pass ({@link SessionManager.entryIndex}). */
+	entryIndexes: EntryIndexes;
 	coldStore: ColdEntryStore | undefined;
 	/** Whether a migration changed the entries, so the file needs a rewrite. */
 	migrated: boolean;
@@ -1573,9 +1888,9 @@ interface AtomicEntryBatch {
  * The state a full-file body was serialized from, cheap to compare against
  * the live state. Entries change only by append, array replacement (which
  * bumps the entries generation), or an in-place update announced through
- * `notifyBodyMutated()` (also called by `rewriteEntries()`) or `patchEntries()`
- * (which bump the revision); the title slot and header are small and compared
- * by value.
+ * `notifyBodyMutated()` (also called by `rewriteEntries()`), `notifyPruned()`
+ * or `patchEntries()` (which bump the revision); the title slot and header are
+ * small and compared by value.
  */
 interface SessionBodyStamp {
 	generation: number;
@@ -2246,6 +2561,16 @@ type SessionRecovery =
 	| { kind: "live"; failure: Error };
 
 /**
+ * Reducer reads for a session this manager opens. Only a memory backend reads the memory transcript, and its live state
+ * keeps a journal item for every entry it folds, so sharing the first fold with it would keep an unused journal in a
+ * session without a memory backend. A memory backend folds it on its own first read; the other core reducers share
+ * their first fold.
+ */
+function openReducerReads(): SessionReducerReads {
+	return new SessionReducerReads(coreReducers().filter(reducer => reducer !== memoryTranscriptReducer));
+}
+
+/**
  * Stores and navigates an append-only conversation journal.
  *
  * A session is a JSONL file: one header line followed by entries. Entries form a
@@ -2362,12 +2687,20 @@ export class SessionManager {
 	#branchNavigationRevision = 0;
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
+	/**
+	 * Bumped with {@link #bodyRevision} by every in-place update but a prune's ({@link notifyPruned}), which changes
+	 * nothing a core reducer folds: the key of the core reducers' cached states ({@link readReducer}).
+	 */
+	#coreFoldRevision = 0;
 	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
 	#loadRevision = 0;
 	/** Bumped each time the entries are replaced by entries read in whole ({@link readRevision}). */
 	#readRevision = 0;
-	/** The session reducers' states over this session's entries ({@link readReducer}). */
-	readonly #reducerReads = new SessionReducerReads();
+	/**
+	 * The session reducers' states over this session's entries ({@link readReducer}), replaced with each session this
+	 * manager opens ({@link openReducerReads}).
+	 */
+	#reducerReads = openReducerReads();
 	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
 	readonly #readEntries: SessionEntryReader = ids => ids.map(id => this.#index.get(id));
 	#sessionFile: string | undefined;
@@ -2375,6 +2708,8 @@ export class SessionManager {
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
 	#entriesArray: SessionEntry[] = [];
+	/** The registered entry indexes over `#entries` ({@link entryIndex}); replaced with every replacement of the list. */
+	#entryIndexes = freshEntryIndexes(this.#entriesArray);
 	#storedLines = new Map<string, StoredSessionLine>();
 	/**
 	 * Bumped by every replacement of the entry array. The durable frontier and
@@ -2414,11 +2749,32 @@ export class SessionManager {
 	 * The leaf, the entries, the newest compaction or the model changed since
 	 * the cut was last applied: set by {@link #setLeaf} when the leaf moves,
 	 * {@link #reindexEntries}, {@link #recordEntry} for a compaction,
-	 * {@link #staleColdBoundary} when it adopts a model, and
+	 * {@link #staleColdBoundary} when it adopts a model, {@link #coldRulesMoved}
+	 * when a named change moved what the cut keeps whole, and
 	 * {@link #resetColdCut} when asked; cleared by {@link buildSessionContext}
 	 * once the build that applies the cut made its entries whole and returned.
 	 */
 	#coldCutStale = false;
+	/**
+	 * Where the cut last applied lay on the branch, by a context build or a re-cool that decided every entry: its index
+	 * and that of the oldest compaction a build reads ({@link ColdRules}). Unset until one applies it.
+	 */
+	#appliedCut: { readonly cut: number; readonly firstReadCompaction: number } | undefined;
+	/**
+	 * The entries changes named since the cut was last checked ({@link #coldRulesMoved}). The check drains it; the
+	 * re-cool candidates keep each entry until a re-cool, so a build after every change checks only the new one.
+	 */
+	readonly #uncheckedChanges = new Set<SessionEntry>();
+	/**
+	 * What the last re-cool, or the last cut a context build applied, left ({@link recoolEntries}): the entry list and
+	 * its length then, and the entries the cut kept whole by position. Unset until one of them runs, and when the cold
+	 * store is replaced.
+	 */
+	#recooled:
+		| { readonly entries: SessionEntry[]; readonly length: number; readonly kept: ReadonlySet<SessionEntry> }
+		| undefined;
+	/** The entries the next re-cool checks beyond those appended since: made whole by a write, or not stored. */
+	readonly #recoolCandidates = new Set<SessionEntry>();
 
 	/** A full body reached the session file and nothing has replaced it since; crosses the lazy file-creation gate. */
 	#fileIsCurrent = false;
@@ -3762,18 +4118,22 @@ export class SessionManager {
 		}
 		this.#index.setLeaf(leaf);
 		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		// The spliced entries move every later one: the indexes start afresh over the whole list.
+		this.#renoteEntries();
 		this.#expectedDiskSize = diskSize;
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
 		const hydrated: SessionEntry[] = [];
-		const targets = wholeTargetsOf(this.#index, hydrated);
+		const replayed = new Set<SessionEntry>();
+		const targets = targetsNoting(wholeTargetsOf(this.#index, hydrated), replayed);
 		const pruned = applyToolResultPrunes(kept, targets);
 		const patched = applyEntryPatches(kept, targets);
+		this.#noteChanged(replayed);
 		for (const target of hydrated) {
 			if (!convertToColdEntry(target, () => this.#openColdStore()))
 				resolveBlobRefsInEntriesSync([target], this.#blobs);
 		}
-		if (pruned || patched) this.#bodyRevision++;
+		if (pruned || patched) this.#noteBodyChanged();
 		this.#durable =
 			found.extendsFrontier && durable && kept.length === found.foreign.length
 				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
@@ -5071,10 +5431,18 @@ export class SessionManager {
 			}
 		}
 		this.#storedLines = new Map(stamp.layout.lines);
+		let emptiedPatchRecords = false;
 		for (let index = 0; index < stamp.entryCount; index++) {
 			const entry = this.#entries[index]!;
 			const line = this.#storedLines.get(entry.id);
 			if (line) rememberStoredSessionLine(entry, line);
+			// A whole body writes each patch record empty (`withoutEntryPatches`): its patches are in their targets'
+			// lines. The record this manager holds takes the same form, so its readers agree with the file's.
+			if (isEntryPatchRecord(entry) && !holdsNoPatches(entry.data)) {
+				(entry as WritableEntry<CustomEntry>).data = { patches: [] };
+				emptiedPatchRecords = true;
+				this.#notePublished(entry);
+			}
 			const maskEpoch = stamp.layout.maskEpochs.get(entry.id);
 			if (maskEpoch !== undefined && refreshProvenance) {
 				this.#lineMaskEpochs.set(entry, { epoch: maskEpoch, wholeRevision: refreshedRev });
@@ -5103,6 +5471,7 @@ export class SessionManager {
 					delete entry.resume;
 					this.#recordMaskEpochs.delete(entry);
 				}
+				this.#notePublished(entry);
 			}
 		}
 		if (refreshProvenance && stamp.revision === this.#bodyRevision) {
@@ -5116,6 +5485,7 @@ export class SessionManager {
 			}
 		}
 		if (stamp.layout.resumes.size > 0) this.#loadRevision++;
+		if (emptiedPatchRecords) this.#coreFoldRevision++;
 		this.#durable = durableFrontier(stamp.generation, stamp.entryCount, bytes);
 		if (
 			stamp.entryCount === this.#entries.length &&
@@ -5996,6 +6366,7 @@ export class SessionManager {
 						if (resume) entry.resume = resume;
 						else delete entry.resume;
 						this.#loadRevision++;
+						this.#notePublished(entry);
 					}
 				}
 				from = to;
@@ -6205,6 +6576,10 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 
 		this.#entries = [];
+		this.#reducerReads = openReducerReads();
+		this.#entryIndexes = freshEntryIndexes(this.#entries);
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
 		this.#storedEntries = undefined;
 		this.#history = undefined;
 		this.#historyLoad = undefined;
@@ -6251,6 +6626,8 @@ export class SessionManager {
 	}
 
 	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
+		// Restoring the session this manager already holds (a failed move's rollback) opens no session.
+		if (header.id !== this.#sessionId) this.#reducerReads = openReducerReads();
 		this.#adoptHeader(header);
 		this.#entries = entries;
 		this.#loadRevision++;
@@ -6267,8 +6644,15 @@ export class SessionManager {
 	 * index of a session read from its newest compaction on is fenced at the cut ({@link #pathFence}).
 	 */
 	#reindexEntries(): void {
-		this.#index.rebuild(this.#entries, this.#history ? this.#pathFence : undefined);
+		const indexes = freshEntryIndexes(this.#entries);
+		this.#index.rebuild(this.#entries, this.#history ? this.#pathFence : undefined, (entry, position) =>
+			noteEntry(indexes, entry, position),
+		);
+		this.#entryIndexes = indexes;
 		this.#coldCutStale = true;
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
+		this.#uncheckedChanges.clear();
 	}
 
 	/**
@@ -6312,21 +6696,40 @@ export class SessionManager {
 	/**
 	 * Start over with `store` as the cold store: the cut is computed again, for
 	 * no model yet, at the next context build when `stale`, else once a trigger
-	 * marks it stale.
+	 * marks it stale. A cut that is not stale is the one the load applied, for
+	 * no model, to the entries it read (a cleared session holds none).
 	 */
 	#resetColdCut(store: ColdEntryStore | undefined, stale: boolean): void {
 		this.#adoptColdStore(store);
 		this.#coldCutModel = undefined;
 		this.#coldCutStale = stale;
+		if (stale || !this.#coldStoreEnabled) {
+			this.#appliedCut = undefined;
+		} else {
+			const rules = coldRules(this.#index.branchView(false), undefined, this.#index.branchFacts());
+			this.#appliedCut = { cut: rules.cut, firstReadCompaction: rules.firstReadCompaction };
+		}
+		this.#uncheckedChanges.clear();
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
 	}
 
 	/** Make `store` the one new cold entries go to, holding it in place of the previous one. */
 	#adoptColdStore(store: ColdEntryStore | undefined): void {
 		if (store === this.#coldStore) return;
-		this.#coldStore?.release(false);
+		if (this.#coldStore) {
+			// The entries the left store and the re-cool name belong to the list this manager is leaving; another
+			// manager's that share the store stay for it.
+			this.#coldStore.takeHydrated(this.#owns);
+			this.#coldStore.release(false);
+			this.#recoolCandidates.clear();
+			this.#uncheckedChanges.clear();
+		}
 		this.#closeLeftColdStore = false;
 		store?.retain();
 		this.#coldStore = store;
+		// Entries cold in the previous store note their hydrations there, out of reach of the next re-cool.
+		this.#recooled = undefined;
 	}
 
 	/**
@@ -6363,16 +6766,18 @@ export class SessionManager {
 	}
 
 	/**
-	 * The boundary to apply before the next context build, or undefined when
-	 * the last one still holds. A trigger (load, compaction, branch move) marks
-	 * it stale. A build that names a model whose provider or API differs from
-	 * the model the cut was computed for adopts that model, whose readable
-	 * compaction can start the context earlier, and computes the cut again: the
-	 * first build for a model switched to reads no cold entry. A build that only
-	 * measures (`measureOnly`) changes neither. The cut stays stale until the
-	 * build applies it ({@link buildSessionContext}).
+	 * The boundary to apply before the next context build, with the rules it was
+	 * found by, or undefined when the last one still holds. A trigger (load,
+	 * compaction, branch move) marks it stale. A build that names a model whose
+	 * provider or API differs from the model the cut was computed for adopts
+	 * that model, whose readable compaction can start the context earlier, and
+	 * computes the cut again: the first build for a model switched to reads no
+	 * cold entry. A build that only measures (`measureOnly`) changes neither.
+	 * The cut stays stale until the build applies it ({@link buildSessionContext}).
 	 */
-	#staleColdBoundary(options: SessionContextBuildOptions | undefined): ColdBoundary | undefined {
+	#staleColdBoundary(
+		options: SessionContextBuildOptions | undefined,
+	): { boundary: ColdBoundary; rules: ColdRules } | undefined {
 		if (!this.#coldStoreEnabled || options?.measureOnly) return undefined;
 		const model = options?.transcript ? undefined : options?.model;
 		const current = this.#coldCutModel;
@@ -6380,9 +6785,63 @@ export class SessionManager {
 			this.#coldCutModel = model;
 			this.#coldCutStale = true;
 		}
-		if (!this.#coldCutStale) return undefined;
-		return coldBoundary(this.#entries, this.#index.branchView(false), this.#coldCutModel);
+		this.#takeHydrated();
+		if (!this.#coldCutStale && this.#uncheckedChanges.size === 0) return undefined;
+		const path = this.#index.branchView(false);
+		const rules = coldRules(path, this.#coldCutModel, this.#index.branchFacts());
+		if (!this.#coldCutStale) {
+			if (!this.#coldRulesMoved(path, rules)) return undefined;
+			this.#coldCutStale = true;
+		}
+		return { boundary: coldBoundaryUnder(this.#entries, path, rules), rules };
 	}
+
+	/**
+	 * Whether the changes named since the cut was last applied moved what it keeps whole under `rules`, found for
+	 * `path`: the cut or the oldest compaction a build reads lies elsewhere, an entry the rules keep whole by position
+	 * is cold, or a cold entry a change named belongs whole under them. A change of no input of the cold policy (a
+	 * compaction's warning, an archive view kept in its preserved data) moves none of them, and the applied cut holds.
+	 */
+	#coldRulesMoved(path: readonly SessionEntry[], rules: ColdRules): boolean {
+		try {
+			const applied = this.#appliedCut;
+			if (applied?.cut !== rules.cut || applied.firstReadCompaction !== rules.firstReadCompaction) return true;
+			for (const entry of rules.kept) if (isColdEntry(entry)) return true;
+			const positions = this.#index.branchFacts().positions;
+			for (const entry of this.#uncheckedChanges) {
+				if (!isColdEntry(entry) || this.#index.get(entry.id) !== entry) continue;
+				const position = positions.get(entry.id);
+				if (
+					!belongsColdUnder(
+						rules,
+						entry,
+						position !== undefined && path[position] === entry ? position : undefined,
+					)
+				)
+					return true;
+			}
+			return false;
+		} finally {
+			this.#uncheckedChanges.clear();
+		}
+	}
+
+	/**
+	 * Take this manager's entries a write made whole from the cold store as re-cool candidates, check the branch facts
+	 * against them and tell the entry indexes they changed: a write to a cold entry that no announcement names can
+	 * change an input of either. Taken at a re-cool and before each context build checks the cut, not at the write.
+	 */
+	#takeHydrated(): void {
+		const hydrated = this.#coldStore?.takeHydrated(this.#owns);
+		if (!hydrated?.size) return;
+		const entries = hydrated as ReadonlySet<SessionEntry>;
+		// The indexes hear first: a fact found again may read what they keep of the entry.
+		this.#noteChanged(entries);
+		this.#index.recheckBranchFacts(entries);
+	}
+
+	/** Whether `entry` is one this manager holds; managers that share a cold store take only their own hydrations. */
+	readonly #owns = (entry: object): boolean => this.#index.get((entry as SessionEntry).id) === entry;
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
 		return {
@@ -6416,6 +6875,7 @@ export class SessionManager {
 		}
 		this.#recordedHere.add(entry);
 		this.#entries.push(entry);
+		noteEntry(this.#entryIndexes, entry, this.#entries.length - 1);
 		this.#index.insert(entry);
 		// A compaction moves the cut once the agent's context is rebuilt from it
 		// (the next context build). A model change moves it at the first build
@@ -7607,7 +8067,7 @@ export class SessionManager {
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
-		if (loaded.sanitized) this.#bodyRevision++;
+		if (loaded.sanitized) this.#noteBodyChanged();
 		// Before the claim adoption below: a move off a session another process holds clears the notice.
 		this.#setArchiveRestoreNotice(archiveNotice);
 		// Adopt a lease taken before the load with the id, before any await:
@@ -7675,9 +8135,11 @@ export class SessionManager {
 		this.#history = loaded.history;
 		this.#historyLoad = undefined;
 		this.#entries = loaded.entries;
+		this.#reducerReads = openReducerReads();
 		this.#loadRevision++;
 		this.#readRevision++;
 		this.#index = loaded.index;
+		this.#entryIndexes = loaded.entryIndexes;
 		// The load built the index unfenced, to place the cold boundary on the entries it read; walks now meet the cut.
 		if (loaded.history) this.#index.setFence(this.#pathFence);
 		this.#resetColdCut(loaded.coldStore, false);
@@ -7688,11 +8150,13 @@ export class SessionManager {
 	/**
 	 * Empty a {@link LoadedTranscript} its manager took over. The promise that
 	 * delivered it can stay referenced by an engine cache after the load, and
-	 * would keep every entry alive after the manager released them.
+	 * would keep every entry alive after the manager released them, also through
+	 * the entry indexes noted in the load, which may hold entries.
 	 */
 	static #releaseLoadedTranscript(loaded: LoadedTranscript): void {
 		loaded.entries = [];
 		loaded.index = new SessionEntryIndex();
+		loaded.entryIndexes = new Map();
 		loaded.coldStore = undefined;
 	}
 
@@ -8054,25 +8518,33 @@ export class SessionManager {
 		if (leaf !== null && this.#index.has(leaf)) this.#index.setLeaf(leaf);
 		this.#loadRevision++;
 		const hydrated: SessionEntry[] = [];
-		const targets = wholeTargetsOf(new Map(older.entries.map(entry => [entry.id, entry])), hydrated);
+		const replayed = new Set<SessionEntry>();
+		const targets = targetsNoting(
+			wholeTargetsOf(new Map(older.entries.map(entry => [entry.id, entry])), hydrated),
+			replayed,
+		);
 		const pruned = applyToolResultPrunes(this.#entries, targets);
 		const patched = applyEntryPatches(this.#entries, targets);
 		let sanitized = false;
 		for (const entry of older.unsanitized) {
 			if (hydrateColdEntry(entry, { resolveBlobs: false })) hydrated.push(entry);
-			if (SessionManager.#sanitizeLoadedEntry(entry)) sanitized = true;
+			if (SessionManager.#sanitizeLoadedEntry(entry)) {
+				sanitized = true;
+				replayed.add(entry);
+			}
 		}
+		this.#noteChanged(replayed);
 		if (this.#coldStoreEnabled) {
 			for (const entry of hydrated) convertToColdEntry(entry, () => this.#openColdStore());
 		}
-		if (pruned || patched) this.#bodyRevision++;
+		if (pruned || patched) this.#noteBodyChanged();
 		this.#loadedMalformedRecords += older.malformedRecords;
 		// As on a full open, migrations and malformed records invalidate the append frontier; sanitization also
 		// requires the next write to republish, but does not change which stored entries the frontier accounts for.
 		const republish = older.migrated || older.malformedRecords > 0;
 		if (republish) this.#durable = undefined;
 		if (republish || sanitized) {
-			this.#bodyRevision++;
+			this.#noteBodyChanged();
 			this.#rewriteRequired = true;
 		}
 		warnRepairedUsage(older.repairedUsage);
@@ -8184,18 +8656,24 @@ export class SessionManager {
 		const intake: {
 			entries: SessionEntry[];
 			index: SessionEntryIndex;
+			/** Fresh entry indexes, noted in this pass and adopted with the entries. */
+			indexes: EntryIndexes;
 			store: ColdEntryStore | undefined;
 			/** Entries before this index were offered to the store by a compaction's kept start. */
 			cooled: number;
 			/** Entries carrying replay metadata a resume strips, sanitized once the load-time passes ran. */
 			unsanitized: SessionEntry[];
-		} = {
-			entries: [],
-			index: new SessionEntryIndex(),
-			store: undefined,
-			cooled: 0,
-			unsanitized: [],
-		};
+		} = (() => {
+			const entries: SessionEntry[] = [];
+			return {
+				entries,
+				index: new SessionEntryIndex(),
+				indexes: freshEntryIndexes(entries),
+				store: undefined,
+				cooled: 0,
+				unsanitized: [],
+			};
+		})();
 		const openStore = () => {
 			intake.store ??= ColdEntryStore.open(this.#blobs);
 			return intake.store;
@@ -8260,6 +8738,7 @@ export class SessionManager {
 				interner.intern(entry, entry.parentId === null ? undefined : intake.index.get(entry.parentId));
 				intake.entries.push(entry);
 				intake.index.insert(entry);
+				noteEntry(intake.indexes, entry, intake.entries.length - 1);
 				// Before the entry can go cold: the blobs it names, which the open writes back and references.
 				if (named) collectBlobRefNames(entry, named);
 				if (this.#coldStoreEnabled && entry.type === "compaction") {
@@ -8289,13 +8768,14 @@ export class SessionManager {
 			if (header && !migration) migration = startMigration(header);
 			intake.index.settleLeaf(intake.entries);
 			const boundary = this.#coldStoreEnabled
-				? coldBoundary(intake.entries, intake.index.branchView(), undefined)
+				? coldBoundary(intake.entries, intake.index.branchView(), undefined, intake.index.branchFacts())
 				: undefined;
 			if (boundary) hydrateKeptEntries(intake.entries, boundary, { resolveBlobs: false });
 			// Prune records, then patch records, apply after migration, to targets
 			// made whole without their images (wholeTargetsOf); convertColdEntries
 			// below returns those to the store.
-			const targets = wholeTargetsOf(intake.index);
+			const replayed = new Set<SessionEntry>();
+			const targets = targetsNoting(wholeTargetsOf(intake.index), replayed);
 			applyToolResultPrunes(intake.entries, targets);
 			applyEntryPatches(intake.entries, targets);
 			// Sanitize after the load-time passes, as a load of the whole transcript
@@ -8304,14 +8784,20 @@ export class SessionManager {
 			for (const entry of intake.unsanitized) hydrateColdEntry(entry, { resolveBlobs: false });
 			intake.unsanitized = [];
 			for (const entry of intake.entries) {
-				if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) sanitized = true;
+				if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) {
+					sanitized = true;
+					replayed.add(entry);
+				}
 			}
+			noteChanged(intake.indexes, replayed);
 			// Put in the store every entry the boundary leaves cold that the load
 			// holds whole: one the stream kept whole after the newest compaction's
 			// kept start that the leaf's path leaves, and one a load-time pass
 			// (writing through an accessor) or the replay-metadata stripping made
 			// whole, which goes back with the values it now holds.
 			if (boundary) convertColdEntries(intake.entries, boundary, openStore, { paced: true });
+			// The load decided every entry against the boundary: what it made whole is no write for a re-cool to take.
+			intake.store?.takeHydrated(entry => intake.index.get((entry as SessionEntry).id) === entry);
 			// The blobs this session names get its reference rows, so another session's delete keeps them: those
 			// of every entry the stream read (`named`), the ones now cold included. A fork's come with its own write.
 			// The active snapcompact compaction is looked up among every entry, since a cold entry (a patch record)
@@ -8331,6 +8817,7 @@ export class SessionManager {
 				header: visited.invalidHeader ? undefined : header,
 				entries: intake.entries,
 				index: intake.index,
+				entryIndexes: intake.indexes,
 				coldStore: intake.store,
 				migrated: migration?.needed ?? false,
 				sanitized,
@@ -8340,6 +8827,7 @@ export class SessionManager {
 			};
 			intake.entries = [];
 			intake.index = new SessionEntryIndex();
+			intake.indexes = new Map();
 			intake.store = undefined;
 			return loaded;
 		} catch (error) {
@@ -10222,6 +10710,9 @@ export class SessionManager {
 		this.#coldStore?.release(true);
 		this.#coldStore = undefined;
 		this.#closeLeftColdStore = false;
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
+		this.#uncheckedChanges.clear();
 	}
 
 	/**
@@ -10274,6 +10765,9 @@ export class SessionManager {
 	releaseRetainedEntries(): void {
 		this.seal();
 		this.#entries = [];
+		this.#entryIndexes = freshEntryIndexes(this.#entries);
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
 		this.#storedEntries = undefined;
 		this.#durable = undefined;
 		this.#refusedSessionSwitch = undefined;
@@ -10463,7 +10957,12 @@ export class SessionManager {
 		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
 		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().
 		const records = this.storeMask() === null ? true : (this.#history?.compactionId ?? false);
-		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${records}`;
+		// The read compares the declaration/settings digest itself, so the revision leaves it out: one digest per read.
+		// A prune moves only the body revision, which the core reducers leave out ({@link notifyPruned}); any other
+		// reducer, whose contract does not promise that a prune reaches it as its record alone, folds again.
+		const revision = isCoreReducer(reducer)
+			? `${this.#coreFoldRevision}:${this.#loadRevision}:${records}`
+			: `${this.#bodyRevision}:${this.#coreFoldRevision}:${this.#loadRevision}:${records}`;
 		const branch = this.#index.branchView(false);
 		try {
 			const record = this.#history?.record;
@@ -11269,8 +11768,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Bumped when entries change in place (`notifyBodyMutated`, `rewriteEntries`, `patchEntries`, replay
-	 * sanitizing); appends do not bump it.
+	 * Bumped when entries change in place (`notifyBodyMutated`, `notifyPruned`, `rewriteEntries`, `patchEntries`,
+	 * replay sanitizing); appends do not bump it.
 	 */
 	get bodyRevision(): number {
 		return this.#bodyRevision;
@@ -11427,6 +11926,7 @@ export class SessionManager {
 		if (previousTitle) entry.previousTitle = previousTitle;
 		if (trigger) entry.trigger = trigger;
 		this.#entries.push(entry);
+		noteEntry(this.#entryIndexes, entry, this.#entries.length - 1);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
 		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
@@ -11677,6 +12177,25 @@ export class SessionManager {
 	}
 
 	/**
+	 * Apply the patches of a replicated `entry_patch` record, ingested before ({@link ingestReplicatedEntry}), to the
+	 * entries this session holds, and announce each target it changed as {@link patchEntries} does: the body and core
+	 * fold revisions move and the entry indexes are told (no field a patch sets is a branch-fact input). A cold target
+	 * is made whole for the patch and goes back to the store with the values it now holds. Whether any changed.
+	 */
+	applyReplicatedPatches(record: SessionEntry): boolean {
+		const hydrated: SessionEntry[] = [];
+		const replayed = new Set<SessionEntry>();
+		const patched = applyEntryPatches([record], targetsNoting(wholeTargetsOf(this.#index, hydrated), replayed));
+		this.#noteChanged(replayed);
+		for (const target of hydrated) {
+			if (!convertToColdEntry(target, () => this.#openColdStore()))
+				resolveBlobRefsInEntriesSync([target], this.#blobs);
+		}
+		if (patched) this.#noteBodyChanged();
+		return patched;
+	}
+
+	/**
 	 * The live header and entries, for collab replication. Nothing is copied:
 	 * the host mutates entries in place on rewrite paths, so callers must not
 	 * mutate what this returns and must serialize it synchronously, before any
@@ -11738,10 +12257,10 @@ export class SessionManager {
 			message,
 			...(options?.preserveActiveLeaf === false ? {} : { activeLeafId }),
 		};
-		// The entry never joins the active branch; keep it out of any branch view
-		// already handed out. Recording `activeLeafId` leaves the index's leaf on
-		// the active branch, as the in-memory contract requires.
-		this.#index.detachBranchView();
+		// Recording `activeLeafId` leaves the index's leaf on the active branch, as the in-memory contract requires,
+		// and a branch view already handed out stays the active branch. An entry selected as the leaf instead starts a
+		// new view: it never grows one handed out for the branch it leaves.
+		if (options?.preserveActiveLeaf === false) this.#index.detachBranchView();
 		this.#recordEntry(entry);
 		return entry.id;
 	}
@@ -11974,9 +12493,87 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Announce in-place entry updates whose persistence is handled separately, such as append-only prune records. */
+	/**
+	 * Announce in-place entry updates whose persistence is handled separately. A prune announces itself through
+	 * {@link notifyPruned} instead. The changed entries are not named, so the branch facts are found again, the cut is
+	 * computed again and the next re-cool decides every entry.
+	 */
 	notifyBodyMutated(): void {
+		this.#noteBodyChanged();
+		// The indexes hear first: the facts found again read what they keep of the entries.
+		this.#renoteEntries();
+		this.#index.refreshBranchFacts();
+		this.#coldCutStale = true;
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
+		this.#uncheckedChanges.clear();
+	}
+
+	/**
+	 * The current instance of the registered entry index `kind` over this session's entries. A replacement of the
+	 * entries (a load, a reload, a fork copy, a splice of another writer's lines) or an in-place change that names no
+	 * entry replaces it, so read it where it is used.
+	 */
+	entryIndex<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T {
+		const index = this.#entryIndexes.get(kind);
+		if (!index) throw new Error(`Session entry index "${kind.id}" is not registered`);
+		return index as T;
+	}
+
+	/**
+	 * Fresh entry indexes over every entry, for a change of the entries that names none of them: the current
+	 * instances hear of it first ({@link SessionEntryIndexHooks.unknownChange}).
+	 */
+	#renoteEntries(): void {
+		for (const index of this.#entryIndexes.values()) index.unknownChange?.();
+		const indexes = freshEntryIndexes(this.#entries);
+		for (let position = 0; position < this.#entries.length; position++) {
+			noteEntry(indexes, this.#entries[position]!, position);
+		}
+		this.#entryIndexes = indexes;
+	}
+
+	/**
+	 * Tell the entry indexes that `changed` changed in place, and take each as a re-cool candidate: the re-cool
+	 * decides again every entry the indexes hear about. The next build or re-cool checks whether the change moved what
+	 * the applied cut keeps whole ({@link #coldRulesMoved}).
+	 */
+	#noteChanged(changed: Iterable<SessionEntry>): void {
+		for (const entry of changed) {
+			this.#recoolCandidates.add(entry);
+			this.#uncheckedChanges.add(entry);
+			for (const index of this.#entryIndexes.values()) index.changed?.(entry);
+		}
+	}
+
+	/**
+	 * {@link #noteChanged} for a change a write's publication makes (a patch record emptied, a compaction's resume
+	 * record set): it leaves the values the cold rules read as they were, so the cut holds.
+	 */
+	#notePublished(changed: SessionEntry): void {
+		this.#recoolCandidates.add(changed);
+		for (const index of this.#entryIndexes.values()) index.changed?.(changed);
+	}
+
+	/**
+	 * Announce tool results a prune blanked in place (their `content` and `prunedAt`), each named by its entry id,
+	 * ahead of the `tool_result_prune` record that persists it. Worker mirrors, body stamps, snapshot checks,
+	 * every reducer outside the core set and the entry indexes see the change; the core reducers fold the record and
+	 * read neither field, so their states carry on over it.
+	 */
+	notifyPruned(pruned: readonly { readonly entryId: string }[]): void {
 		this.#bodyRevision++;
+		const changed: SessionEntry[] = [];
+		for (const { entryId } of pruned) {
+			const entry = this.#index.get(entryId);
+			if (entry) changed.push(entry);
+		}
+		this.#noteChanged(changed);
+	}
+
+	#noteBodyChanged(): void {
+		this.#bodyRevision++;
+		this.#coreFoldRevision++;
 	}
 
 	/**
@@ -12072,8 +12669,9 @@ export class SessionManager {
 		let writeSucceeded = false;
 		try {
 			for (const { target, patch } of changes) setPatchedFields(target, patch);
+			this.#noteChanged(changes.map(change => change.target));
 			if (!rewrite) {
-				this.#bodyRevision++;
+				this.#noteBodyChanged();
 				const record: CustomEntry = {
 					type: "custom",
 					customType: ENTRY_PATCH_CUSTOM_TYPE,
@@ -12337,7 +12935,8 @@ export class SessionManager {
 	getBranchFromCut(): SessionEntry[] {
 		if (this.#history) this.readReducer(modelContextReducer, { model: this.#coldCutModel });
 		const branch = this.#index.branchView(false);
-		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel)));
+		const facts = this.#index.branchFacts();
+		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel, facts), facts));
 	}
 
 	/**
@@ -12355,6 +12954,15 @@ export class SessionManager {
 	}
 
 	/**
+	 * What the manager keeps of {@link getLoadedBranch} ({@link BranchFacts}): indices in that array, its compactions
+	 * and each entry's by id among them. Live and read-only: an append at the leaf extends it, any other change of the
+	 * branch or its facts replaces it, so read it at the call and never hold it.
+	 */
+	getLoadedBranchFacts(): BranchFacts {
+		return this.#index.branchFacts();
+	}
+
+	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path. Of a
 	 * session read from its newest compaction on, the walk of the path meets
@@ -12364,8 +12972,12 @@ export class SessionManager {
 	buildSessionContext(options?: SessionContextBuildOptions): SessionContext {
 		// Entries the new cut keeps become whole before the build reads them;
 		// the ones it leaves behind go cold once the context no longer holds them.
-		const boundary = this.#staleColdBoundary(options);
-		if (boundary) this.#applyColdBoundary(boundary, "hydrate");
+		const stale = this.#staleColdBoundary(options);
+		if (stale) {
+			this.#applyColdBoundary(stale.boundary, "hydrate");
+			// The entries the cut keeps, made whole just now: no write made them whole.
+			this.#coldStore?.takeHydrated(this.#owns);
+		}
 		const buildOptions = { resolveFrameData: (data: string) => this.resolveFrameData(data), ...options };
 		const context = options?.transcript
 			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
@@ -12373,12 +12985,24 @@ export class SessionManager {
 					fence: this.#index.fence(),
 				})
 			: this.readReducer(modelContextReducer, buildOptions);
-		if (boundary) {
+		if (stale) {
 			// Applied: a hydration or a build that throws leaves the cut stale, so
 			// the next build applies it again instead of reading the entries it
 			// keeps through their accessors.
 			this.#coldCutStale = false;
-			if (this.#coldStoreTakesRecords()) this.#applyColdBoundary(boundary, "convert");
+			this.#appliedCut = { cut: stale.rules.cut, firstReadCompaction: stale.rules.firstReadCompaction };
+			this.#uncheckedChanges.clear();
+			if (this.#coldStoreTakesRecords()) {
+				// Every entry is decided here; one whose record could not be made stays a candidate for the next re-cool.
+				const entries = this.#entries;
+				const failed: SessionEntry[] = [];
+				for (let index = 0; index < entries.length; index++) {
+					if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!)) failed.push(entries[index]!);
+				}
+				this.#recoolCandidates.clear();
+				for (const entry of failed) this.#recoolCandidates.add(entry);
+				this.#recooled = { entries, length: entries.length, kept: stale.rules.kept };
+			}
 		}
 		return context;
 	}
@@ -12416,14 +13040,16 @@ export class SessionManager {
 		let changed = false;
 		// A cold entry was sanitized when it was loaded, before it went cold.
 		for (const entry of this.#entries) {
-			if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) changed = true;
+			if (isColdEntry(entry) || !SessionManager.#sanitizeLoadedEntry(entry)) continue;
+			changed = true;
+			this.#noteChanged([entry]);
 		}
-		if (changed) this.#bodyRevision++;
+		if (changed) this.#noteBodyChanged();
 		return changed;
 	}
 
 	/** {@link sanitizeLoadedOpenAIResponsesReplayMetadata} for one entry; whether it changed. */
-	static #sanitizeLoadedEntry(entry: SessionEntry): boolean {
+	static #sanitizeLoadedEntry(entry: WritableEntry): boolean {
 		if (entry.type !== "message" || entry.message.role !== "assistant") return false;
 		const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
 		if (sanitized === entry.message) return false;
@@ -12502,14 +13128,23 @@ export class SessionManager {
 	/**
 	 * Change nested values of the entry `id` in place: a cold entry's values
 	 * read back frozen, so it is made whole first, `update` runs on it, and it
-	 * goes back to the store with its new body. Persist with
-	 * {@link rewriteEntries} afterwards, as for any in-place update.
+	 * goes back to the store with its new body. The change is announced as an
+	 * in-place update ({@link notifyBodyMutated}), also when `update` throws
+	 * after changing some values. Persist with {@link rewriteEntries}
+	 * afterwards, as for any in-place update.
 	 */
-	updateEntryBody<T>(id: string, update: (entry: SessionEntry) => T): T {
+	updateEntryBody<T>(id: string, update: (entry: WritableEntry) => T): T {
 		const entry = this.#index.get(id);
 		if (!entry) throw new Error(`Entry ${id} not found`);
 		const wasCold = hydrateColdEntry(entry);
-		const result = update(entry);
+		let result: T;
+		try {
+			result = update(entry);
+		} finally {
+			this.#noteBodyChanged();
+			this.#noteChanged([entry]);
+			this.#index.recheckBranchFacts([entry]);
+		}
 		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
 		return result;
 	}
@@ -12520,13 +13155,70 @@ export class SessionManager {
 	 * field of a cold entry makes it whole: a prune pass blanking a result
 	 * before the cut, or a failed persist restoring the previous values; this
 	 * returns the entry to the store, to its former record when the values are
-	 * unchanged.
+	 * unchanged. Since the last re-cool or applied cut, only these can belong in
+	 * the store while whole: the entries a write made whole (the cold store
+	 * names them), the entries appended since (off the branch, or records past
+	 * the cut), the entries the cut no longer keeps whole by position, and the
+	 * ones whose record could not be made then; each is decided as the full
+	 * boundary decides it. With the cut stale, the entry list replaced or no
+	 * such baseline, every entry is decided.
 	 */
 	recoolEntries(): void {
 		if (!this.#coldStoreEnabled || !this.#coldStoreTakesRecords()) return;
 		// A session read from its newest compaction on holds no entry before the cut for a write to have made whole.
 		if (this.#history) return;
-		this.#applyColdBoundary(coldBoundary(this.#entries, this.#index.branchView(), this.#coldCutModel), "convert");
+		this.#takeHydrated();
+		const last = this.#recooled;
+		const entries = this.#entries;
+		const path = this.#index.branchView(false);
+		const facts = this.#index.branchFacts();
+		const rules = coldRules(path, this.#coldCutModel, facts);
+		if (!this.#coldCutStale && this.#uncheckedChanges.size > 0 && this.#coldRulesMoved(path, rules)) {
+			this.#coldCutStale = true;
+		}
+		if (this.#coldCutStale || last === undefined || last.entries !== entries || last.length > entries.length) {
+			this.#recoolEverything(path, rules);
+			return;
+		}
+		const candidates = this.#recoolCandidates;
+		for (let index = last.length; index < entries.length; index++) candidates.add(entries[index]!);
+		for (const entry of last.kept) if (!rules.kept.has(entry)) candidates.add(entry);
+		const failed: SessionEntry[] = [];
+		for (const entry of candidates) {
+			if (isColdEntry(entry) || this.#index.get(entry.id) !== entry) continue;
+			const position = facts.positions.get(entry.id);
+			if (!belongsColdUnder(rules, entry, position !== undefined && path[position] === entry ? position : undefined))
+				continue;
+			if (!this.#recool(entry)) failed.push(entry);
+		}
+		candidates.clear();
+		for (const entry of failed) candidates.add(entry);
+		this.#recooled = { entries, length: entries.length, kept: rules.kept };
+	}
+
+	/**
+	 * {@link recoolEntries} deciding every entry, as the published build's re-cool does on every call: after a change
+	 * of the cut, of the entry list or of the cold store. A record that could not be made leaves no baseline, so the
+	 * next re-cool decides every entry again.
+	 */
+	#recoolEverything(path: readonly SessionEntry[], rules: ColdRules): void {
+		const entries = this.#entries;
+		const failures = this.#coldStore?.recordFailures ?? 0;
+		this.#recoolCandidates.clear();
+		this.#applyColdBoundary(coldBoundaryUnder(entries, path, rules), "convert");
+		this.#appliedCut = { cut: rules.cut, firstReadCompaction: rules.firstReadCompaction };
+		this.#uncheckedChanges.clear();
+		this.#recooled =
+			(this.#coldStore?.recordFailures ?? 0) === failures
+				? { entries, length: entries.length, kept: rules.kept }
+				: undefined;
+	}
+
+	/** Put `entry` in the store; false when it stays whole because its record could not be made. */
+	#recool(entry: SessionEntry): boolean {
+		const failures = this.#coldStore?.recordFailures ?? 0;
+		if (convertToColdEntry(entry, () => this.#openColdStore())) return true;
+		return (this.#coldStore?.recordFailures ?? 0) === failures;
 	}
 
 	/** {@link conversationTip} of the session at its active leaf. */
@@ -12796,6 +13488,7 @@ export class SessionManager {
 
 		this.#header = header;
 		this.#entries = [...entriesToKeep, ...labels];
+		this.#reducerReads = openReducerReads();
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
@@ -13101,15 +13794,20 @@ export class SessionManager {
 		manager.#hasTitleSlot = true;
 		manager.#entries = history;
 		manager.#loadRevision++;
-		if (loaded.sanitized) manager.#bodyRevision++;
+		if (loaded.sanitized) manager.#noteBodyChanged();
 		manager.#readRevision++;
 		manager.#index = loaded.index;
+		manager.#entryIndexes = loaded.entryIndexes;
 		manager.#resetColdCut(loaded.coldStore, false);
 		SessionManager.#releaseLoadedTranscript(loaded);
 		if (options?.repairInterruptedTail) {
 			const repairedFrom = history.length;
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
-			for (const entry of history.slice(repairedFrom)) manager.#index.insert(entry);
+			for (let position = repairedFrom; position < history.length; position++) {
+				const entry = history[position]!;
+				manager.#index.insert(entry);
+				noteEntry(manager.#entryIndexes, entry, position);
+			}
 		}
 		try {
 			await manager.#writeNewSessionFile();

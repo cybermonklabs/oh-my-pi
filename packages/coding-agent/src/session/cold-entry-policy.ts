@@ -26,7 +26,7 @@ import {
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import { MEMORY_SNAPSHOT_ENTRY_TYPE } from "./open-facts";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "./provider-refusal";
-import { getReadableCompactionEntry, isRolloverRequestEntry } from "./session-context";
+import { type CompactionAt, isRolloverRequestEntry, readableCompactionAt } from "./session-context";
 import {
 	type CompactionEntry,
 	GOAL_COMPLETED_CUSTOM_TYPE,
@@ -507,17 +507,97 @@ export function carryOf(entry: SessionEntry, context: CarryContext = NO_CONTEXT)
 export interface ReadCompactions {
 	/**
 	 * The newest compaction on the path, the one a build with no model starts
-	 * from, then the newest the model can replay when that is another one;
-	 * null where the path has no compaction, or none the model can replay.
+	 * from, then the newest the model can replay when that is another one,
+	 * each with its position on the path; null where the path has no
+	 * compaction, or none the model can replay.
 	 */
-	readonly distinct: readonly (CompactionEntry | null)[];
+	readonly distinct: readonly (CompactionAt | null)[];
 }
 
-/** {@link ReadCompactions} of `path` for `model`. */
-export function readCompactions(path: readonly SessionEntry[], model: Model | undefined): ReadCompactions {
-	const newest = getReadableCompactionEntry(path, undefined);
-	const readable = model ? getReadableCompactionEntry(path, model) : newest;
-	return { distinct: readable === newest ? [newest] : [newest, readable] };
+/** The kinds of entry the newest of which on a path is kept whole before the cut ({@link entriesKeptWholeOnPath}). */
+export type KeptWholeKind = "sessionInit" | "modeChange" | "hudState" | "todo";
+
+/** The {@link KeptWholeKind} of `entry`, undefined for none. */
+export function keptWholeKindOf(entry: SessionEntry): KeptWholeKind | undefined {
+	if (entry.type === "session_init") return "sessionInit";
+	if (entry.type === "mode_change") return "modeChange";
+	if (entry.type === "custom" && entry.customType === TODO_HUD_STATE_CUSTOM_TYPE) return "hudState";
+	return todoSnapshotPhases(entry) ? "todo" : undefined;
+}
+
+/** Each entry of a branch by id: its index in the branch, undefined for an id no entry of the branch has. */
+export interface BranchPositions {
+	get(id: string): number | undefined;
+}
+
+/**
+ * What the cold policy and the cut search read of a branch, kept with the branch by `SessionEntryIndex` so a reader
+ * looks it up instead of scanning the branch. Positions are indices in the branch, -1 for none.
+ */
+export interface BranchFacts {
+	/** The branch's compactions, oldest first. */
+	readonly compactions: readonly number[];
+	/** Each entry on the branch, by id. */
+	readonly positions: BranchPositions;
+	/** The newest entry of each {@link KeptWholeKind}. */
+	readonly newestKept: Readonly<Record<KeptWholeKind, number>>;
+	/** The newest `/clear` boundary. */
+	readonly newestReset: number;
+	/** The notebook entries a context build reads ({@link contextNotesEntriesRead}), newest first. */
+	readonly notes: readonly number[];
+	/** The rollover requests ({@link isRolloverRequestEntry}), oldest first. */
+	readonly requests: readonly number[];
+}
+
+/** {@link BranchFacts.newestKept} of `path`, found by a walk back from its newest entry. */
+export function newestKeptOnPath(path: readonly SessionEntry[]): Record<KeptWholeKind, number> {
+	const newest: Record<KeptWholeKind, number> = { sessionInit: -1, modeChange: -1, hudState: -1, todo: -1 };
+	for (let index = path.length - 1; index >= 0; index--) {
+		if (newest.sessionInit !== -1 && newest.modeChange !== -1 && newest.hudState !== -1 && newest.todo !== -1) break;
+		const entry = path[index]!;
+		if (entry.type === "session_init") {
+			if (newest.sessionInit === -1) newest.sessionInit = index;
+		} else if (entry.type === "mode_change") {
+			if (newest.modeChange === -1) newest.modeChange = index;
+		} else if (entry.type === "custom" && entry.customType === TODO_HUD_STATE_CUSTOM_TYPE) {
+			if (newest.hudState === -1) newest.hudState = index;
+		} else if (newest.todo === -1 && todoSnapshotPhases(entry)) {
+			newest.todo = index;
+		}
+	}
+	return newest;
+}
+
+/**
+ * Whether `facts` still hold for `entry`, at `position` on their branch, after a change of its values in place: what
+ * kind of entry it is now agrees with what the facts recorded at its position (a compaction, the newest `/clear`
+ * boundary, the newest of a {@link KeptWholeKind}, a rollover request). A notebook entry, now or as the facts recorded
+ * it, never reads as holding: whether a build reads it depends on the revisions before it.
+ */
+export function branchFactsHoldFor(facts: BranchFacts, entry: SessionEntry, position: number): boolean {
+	if (entry.type === "custom" && entry.customType === CONTEXT_NOTES_ENTRY_TYPE) return false;
+	if (facts.notes.includes(position)) return false;
+	if (entry.type === "reset_boundary" ? position > facts.newestReset : position === facts.newestReset) return false;
+	if ((entry.type === "compaction") !== (newestBefore(facts.compactions, position + 1) === position)) return false;
+	const kind = keptWholeKindOf(entry);
+	for (const [held, at] of Object.entries(facts.newestKept)) {
+		if (at === position ? held !== kind : held === kind && at < position) return false;
+	}
+	return isRolloverRequestEntry(entry) === (newestBefore(facts.requests, position + 1) === position);
+}
+
+/**
+ * {@link ReadCompactions} of `path` for `model`. `facts`, kept with `path` ({@link BranchFacts}), spares the scan of
+ * the entries between its compactions.
+ */
+export function readCompactions(
+	path: readonly SessionEntry[],
+	model: Model | undefined,
+	facts?: BranchFacts,
+): ReadCompactions {
+	const newest = readableCompactionAt(path, undefined, facts?.compactions);
+	const readable = model ? readableCompactionAt(path, model, facts?.compactions) : newest;
+	return { distinct: readable?.entry === newest?.entry ? [newest] : [newest, readable] };
 }
 
 /**
@@ -530,32 +610,19 @@ export function readCompactions(path: readonly SessionEntry[], model: Model | un
  * in memory: `COLD_APPROVED_PLAN_FILE` in cold-message.ts), the notebook revisions every
  * context build reads ({@link contextNotesEntriesRead}), and the request the
  * context of an `experimental-context-rollover` compaction takes from before
- * its kept entries ({@link rolloverRequest}), for each of `compactions`.
+ * its kept entries ({@link compactionRolloverRequest}), for each of `compactions`.
  */
-export function entriesKeptWholeOnPath(path: readonly SessionEntry[], compactions: ReadCompactions): Set<SessionEntry> {
-	const kept = new Set<SessionEntry>(contextNotesEntriesRead(path));
-	let sessionInit = false;
-	let todo = false;
-	let hudState = false;
-	let modeChange = false;
-	for (let index = path.length - 1; index >= 0 && !(sessionInit && todo && hudState && modeChange); index--) {
-		const entry = path[index]!;
-		if (entry.type === "session_init") {
-			if (!sessionInit) kept.add(entry);
-			sessionInit = true;
-		} else if (entry.type === "mode_change") {
-			if (!modeChange) kept.add(entry);
-			modeChange = true;
-		} else if (entry.type === "custom" && entry.customType === TODO_HUD_STATE_CUSTOM_TYPE) {
-			if (!hudState) kept.add(entry);
-			hudState = true;
-		} else if (!todo && todoSnapshotPhases(entry)) {
-			kept.add(entry);
-			todo = true;
-		}
+export function entriesKeptWholeOnPath(
+	path: readonly SessionEntry[],
+	compactions: ReadCompactions,
+	facts?: BranchFacts,
+): Set<SessionEntry> {
+	const kept = new Set<SessionEntry>(facts ? facts.notes.map(index => path[index]!) : contextNotesEntriesRead(path));
+	for (const index of Object.values(facts?.newestKept ?? newestKeptOnPath(path))) {
+		if (index !== -1) kept.add(path[index]!);
 	}
 	for (const compaction of compactions.distinct) {
-		const request = compaction ? compactionRolloverRequest(path, compaction, path.indexOf(compaction)) : -1;
+		const request = compaction ? compactionRolloverRequest(path, compaction.entry, compaction.index, facts) : -1;
 		if (request !== -1) kept.add(path[request]!);
 	}
 	return kept;
@@ -569,17 +636,24 @@ export function entriesKeptWholeOnPath(path: readonly SessionEntry[], compaction
  * ({@link isRolloverRequestEntry}) between the newest `/clear` boundary and
  * the compaction, when it lies before `firstKeptEntryId`. -1 for any other
  * compaction, and when a `/clear` boundary after the compaction starts the
- * context instead.
+ * context instead. `facts` as in {@link readCompactions}.
  */
 export function compactionRolloverRequest(
 	path: readonly SessionEntry[],
 	compaction: CompactionEntry,
 	compactionIndex: number,
+	facts?: BranchFacts,
 ): number {
 	if (!isRecord(compaction.details) || compaction.details.kind !== "experimental-context-rollover") return -1;
-	const resetIndex = path.findLastIndex(entry => entry.type === "reset_boundary");
+	const resetIndex = facts ? facts.newestReset : path.findLastIndex(entry => entry.type === "reset_boundary");
 	if (resetIndex > compactionIndex) return -1;
-	const firstKeptIndex = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
+	const firstKeptIndex = facts
+		? (facts.positions.get(compaction.firstKeptEntryId) ?? -1)
+		: path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
+	if (facts) {
+		const request = newestBefore(facts.requests, compactionIndex);
+		return request > resetIndex && request < firstKeptIndex ? request : -1;
+	}
 	for (let index = compactionIndex - 1; index > resetIndex; index--) {
 		if (!isRolloverRequestEntry(path[index]!)) continue;
 		return index < firstKeptIndex ? index : -1;
@@ -587,16 +661,53 @@ export function compactionRolloverRequest(
 	return -1;
 }
 
+/** The greatest of ascending `positions` below `before`, -1 for none. */
+function newestBefore(positions: readonly number[], before: number): number {
+	let low = 0;
+	let high = positions.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if (positions[middle]! < before) low = middle + 1;
+		else high = middle;
+	}
+	return low === 0 ? -1 : positions[low - 1]!;
+}
+
+/**
+ * Index in `path` of the first entry the context keeps from `compaction`, at `compactionIndex` on `path`:
+ * {@link compactionKeptStart}, looked up in `facts` when given. Ids are unique on a path, so the kept entry found
+ * before the compaction there is the one the backward search finds.
+ */
+function keptStartOf(
+	path: readonly SessionEntry[],
+	compaction: CompactionEntry,
+	compactionIndex: number,
+	facts: BranchFacts | undefined,
+): number {
+	if (!facts) return compactionKeptStart(path, compaction, compactionIndex);
+	const { firstKeptEntryId, providerReplayThroughEntryId } = compaction;
+	const keptId = firstKeptEntryId === "" ? providerReplayThroughEntryId : firstKeptEntryId;
+	if (!keptId) return compactionIndex;
+	const at = facts.positions.get(keptId);
+	if (at === undefined || at >= compactionIndex) return compactionIndex;
+	return keptId === firstKeptEntryId ? at : at + 1;
+}
+
 /**
  * Index in `path` of the cut for the leaf that `path` ends at: the first entry
  * the context keeps ({@link compactionKeptStart}) of each of `compactions`,
  * whichever comes first. 0 (nothing cold) when the context uses no compaction.
+ * `facts` as in {@link readCompactions}.
  */
-export function coldCutPathIndex(path: readonly SessionEntry[], compactions: ReadCompactions): number {
+export function coldCutPathIndex(
+	path: readonly SessionEntry[],
+	compactions: ReadCompactions,
+	facts?: BranchFacts,
+): number {
 	let start = path.length;
 	for (const compaction of compactions.distinct) {
 		if (!compaction) return 0;
-		start = Math.min(start, compactionKeptStart(path, compaction, path.indexOf(compaction)));
+		start = Math.min(start, keptStartOf(path, compaction.entry, compaction.index, facts));
 	}
 	return start;
 }
@@ -631,6 +742,41 @@ export interface ColdBoundary {
 	readonly cold: Uint8Array;
 }
 
+/** What {@link coldBoundary} decides each entry by, for one leaf and model ({@link coldRules}). */
+export interface ColdRules {
+	/** Index in the path of the cut; 0 (nothing cold on the path) when the context uses no compaction. */
+	readonly cut: number;
+	/** The entries kept whole by position ({@link entriesKeptWholeOnPath}), on either side of the cut; none without one. */
+	readonly kept: ReadonlySet<SessionEntry>;
+	/** Index in the path of the oldest compaction a build reads ({@link firstReadCompactionIndex}). */
+	readonly firstReadCompaction: number;
+}
+
+/** The {@link ColdRules} of the leaf `path` ends at, for `model`. `facts` as in {@link readCompactions}. */
+export function coldRules(path: readonly SessionEntry[], model: Model | undefined, facts?: BranchFacts): ColdRules {
+	const compactions = readCompactions(path, model, facts);
+	const cut = coldCutPathIndex(path, compactions, facts);
+	return {
+		cut,
+		kept: cut > 0 ? entriesKeptWholeOnPath(path, compactions, facts) : new Set(),
+		firstReadCompaction: cut > 0 ? firstReadCompactionIndex(path, compactions) : 0,
+	};
+}
+
+/**
+ * Whether `entry` belongs in the store under `rules`, as {@link coldBoundary} decides: `position` is its index on the
+ * path the rules were found for, undefined for an entry off it.
+ */
+export function belongsColdUnder(rules: ColdRules, entry: SessionEntry, position: number | undefined): boolean {
+	if (coldKindOf(entry).wholeByKind || rules.kept.has(entry)) return false;
+	if (position === undefined) return true;
+	if (position < rules.cut) return true;
+	return (
+		rules.cut > 0 &&
+		(coldKindOf(entry).storedPastCut || (entry.type === "compaction" && position < rules.firstReadCompaction))
+	);
+}
+
 /**
  * Which of `entries` (file order) belong in the store while the leaf ends
  * `path`: every entry except those the context reads (the current path from
@@ -639,17 +785,25 @@ export interface ColdBoundary {
  * build reads, as the stale entry a snapcompact frame rescue replaces), those
  * kept whole by kind (`wholeByKind` of {@link coldKindOf}) and those kept whole by
  * position on the path ({@link entriesKeptWholeOnPath}). An entry off the
- * current path is cold wherever it lies.
+ * current path is cold wherever it lies. `facts` as in {@link readCompactions}.
  */
 export function coldBoundary(
 	entries: readonly SessionEntry[],
 	path: readonly SessionEntry[],
 	model: Model | undefined,
+	facts?: BranchFacts,
 ): ColdBoundary {
-	const compactions = readCompactions(path, model);
-	const cut = coldCutPathIndex(path, compactions);
-	const whole = cut > 0 ? entriesKeptWholeOnPath(path, compactions) : new Set<SessionEntry>();
-	const firstReadCompaction = cut > 0 ? firstReadCompactionIndex(path, compactions) : 0;
+	return coldBoundaryUnder(entries, path, coldRules(path, model, facts));
+}
+
+/** {@link coldBoundary} under `rules`, found for `path`. */
+export function coldBoundaryUnder(
+	entries: readonly SessionEntry[],
+	path: readonly SessionEntry[],
+	rules: ColdRules,
+): ColdBoundary {
+	const { cut, firstReadCompaction } = rules;
+	const whole = new Set(rules.kept);
 	for (let index = cut; index < path.length; index++) {
 		const entry = path[index]!;
 		if (cut > 0 && (coldKindOf(entry).storedPastCut || (entry.type === "compaction" && index < firstReadCompaction)))
@@ -674,7 +828,7 @@ export function coldBoundary(
  */
 function firstReadCompactionIndex(path: readonly SessionEntry[], compactions: ReadCompactions): number {
 	let first = path.length;
-	for (const compaction of compactions.distinct) first = Math.min(first, compaction ? path.indexOf(compaction) : 0);
+	for (const compaction of compactions.distinct) first = Math.min(first, compaction ? compaction.index : 0);
 	return first;
 }
 
