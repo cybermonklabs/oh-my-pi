@@ -125,7 +125,7 @@ import {
 	turnAbortKind,
 } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
-import { SessionManager } from "../session/session-manager";
+import { SessionManager, type SessionPersistenceView } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
 import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -162,6 +162,7 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
+import { errorClassOf, errorTextOf, logSubagentRunDeath, newSubagentLaunchToken } from "./run-death";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import {
 	evalToolDescriptor,
@@ -490,6 +491,11 @@ export interface ExecutorOptions {
 	 * to the caller.
 	 */
 	launchReservation?: string;
+	/**
+	 * Token of the death watch the thread that placed this run holds ({@link watchSubagentRunDeath}):
+	 * the run's death line carries it, so the placing thread knows this launch was already named.
+	 */
+	launchToken?: string;
 	parentToolCallId?: string;
 	/**
 	 * The parent's top-level tool call this spawn was requested under: the `task` call, or the
@@ -2710,6 +2716,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 interface DriveOutcome {
 	exitCode: number;
 	error?: string;
+	/** The error object the drive caught, when it caught one: a provider reports its failure as text. */
+	failure?: unknown;
 	aborted: boolean;
 	abortReasonText?: string;
 }
@@ -2772,6 +2780,8 @@ async function driveSessionToResult(
 	const abortSignal = monitor.abortSignal;
 	let exitCode = 0;
 	let error: string | undefined;
+	/** The error object this drive caught, when it caught one; see {@link DriveOutcome.failure}. */
+	let failure: unknown;
 	let aborted = false;
 	let abortReasonText: string | undefined;
 	// Cost-cap refusals are terminal: no retry or reminder can be sent until the cap is raised.
@@ -3178,6 +3188,8 @@ async function driveSessionToResult(
 		} else {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
+				// Kept as the object too: the parent's death line names the error's class.
+				failure = err;
 				// A cost-cap refusal is a reason for the parent, not a crash to diagnose.
 				error =
 					err instanceof CostCapError
@@ -3198,7 +3210,7 @@ async function driveSessionToResult(
 		}
 	}
 
-	return { exitCode, error, aborted, abortReasonText };
+	return { exitCode, error, failure, aborted, abortReasonText };
 }
 
 function truncateResultOutput(
@@ -4168,10 +4180,9 @@ export async function finalizeSubagentLifecycle(args: {
 				args.onCleanupDeferred?.(disposal);
 				return;
 			}
-			logger.warn("Subagent session cleanup failed", {
-				id: args.id,
-				error: error instanceof Error ? error.message : String(error),
-			});
+			// Described through the total reader: a disposal rejection whose own `message` throws must
+			// not end a run its cleanup had already finished, nor be reported in place of it.
+			logger.warn("Subagent session cleanup failed", { id: args.id, error: errorTextOf(error) });
 		}
 	};
 	const releaseOwnedResources = async (): Promise<void> => {
@@ -4669,6 +4680,26 @@ function withLocalSignal<T extends { signal?: AbortSignal }>(options: T): T {
 }
 
 /**
+ * What one call of a run's death reporter knows. Discriminated on the stage so a `teardown` failure
+ * cannot be reported without saying what its caller held: the field is the only thing that tells a
+ * lost run from a run whose caller had its result before its cleanup failed, and a path that forgot
+ * it would be counted as a loss. A run that never reached its drive or died in it carries neither.
+ */
+type RunDeathCause = {
+	/** The error object, when the failure arrived as one; its class and message are read by the reporter. */
+	failure: unknown;
+	/** The failure's text when it arrived without an object, as a provider's does. */
+	text?: string;
+} & (
+	| { stage: "setup" | "drive"; missingYield?: SingleResult["missingYield"] }
+	| {
+			stage: "teardown";
+			/** Whether the caller already held this run's result; see {@link SubagentRunDeath.callerHeldResult}. */
+			callerHeldResult: boolean;
+	  }
+);
+
+/**
  * Run a single agent on the calling thread: create the child session here, drive and
  * monitor it, and finalize its lifecycle. {@link runSubprocess} routes here.
  */
@@ -4909,6 +4940,113 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 	let heldReservation: { registry: AgentRegistryApi; token: string } | undefined;
 	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
 	let lateCleanupsSettled: Promise<void> | undefined;
+	/**
+	 * The transcript this run opened, for the death line below: its session's id and file, and a weak
+	 * handle to the manager, asked at the run's end for what the store holds then. Weak so that this
+	 * closure, which the lifecycle's reviver keeps alive for a parked agent, pins no transcript (see
+	 * test/agent-session-dispose-releases-memory.test.ts).
+	 */
+	let runTranscript:
+		| { sessionId: string; sessionFile: string | undefined; manager: WeakRef<SessionManager> }
+		| undefined;
+	/**
+	 * The transcript this run set out to open, from the moment it asks for it: the store it opens in
+	 * and the key it opens. An open that rejects leaves this set and {@link runTranscript} unset, and
+	 * the store is asked whether anything of the run is there.
+	 */
+	let plannedTranscript: { sessionFile: string | undefined; storage: SessionStorage } | undefined;
+	/** What the run threw, when it died on a thrown error rather than on one its drive reported. */
+	let failure: unknown;
+	/** Whether the run reached its drive: a failure before it is its setup's, one after it the run's own. */
+	let driveStarted = false;
+	/**
+	 * The launch this run's death lines belong to: the token of the watch the thread that placed it
+	 * holds, else one of its own, so a counter can tell one launch's lines from another's on every
+	 * route — a run placed in a worker, one the pool kept here, and one that reached
+	 * {@link runSubprocess} with no pool at all.
+	 */
+	const launchToken = options.launchToken ?? newSubagentLaunchToken();
+	/** Whether the caller holds this run's result now: an end that throws takes it back. */
+	let callerGotResult = false;
+	/**
+	 * What the run's own end settled on, recorded before any of its cleanup could fail: whether it
+	 * was aborted (its caller, its budget, its wall clock) and whether its launch was refused.
+	 */
+	let settledOutcome: { aborted: boolean; refused: boolean } | undefined;
+	/**
+	 * What the store holds of this run's transcript. Nothing here may throw: an instrument that
+	 * replaces the failure it reports is worse than one that says nothing, so a store that cannot
+	 * answer, or answers by throwing, reads `unknown`.
+	 *
+	 * A session that opened answers for itself. An open that rejected answers only `absent` or
+	 * `unknown`: the write may have landed and lost its acknowledgement, so a rejected open never
+	 * reads as a stored transcript. `absent` needs the store's own answer about its content, and
+	 * there are two ways not to have one. A store that keeps an index answers from the index,
+	 * which a write the backend took can be ahead of, so it reads `unknown`. A store that answers
+	 * about its own content can still fail to look — no permission on the transcript's directory,
+	 * an I/O fault — and `presenceSync` says so rather than reporting the key empty, because a
+	 * lead told `absent` stops looking for a transcript that is there. A run that never asked for
+	 * a transcript stored nothing.
+	 */
+	const transcriptView = (): SessionPersistenceView => {
+		try {
+			const opened = runTranscript?.manager.deref();
+			if (opened) return opened.persistenceView();
+			if (runTranscript) return "unknown";
+			if (!plannedTranscript) {
+				// The run never reached its transcript: it stored nothing, but a key it planned to open
+				// may already hold one, and nothing here read the store.
+				return subtaskSessionFile === undefined ? "absent" : "unknown";
+			}
+			const { sessionFile: planned, storage } = plannedTranscript;
+			if (!planned) return "absent";
+			// An indexed store (`isLoaded`) answers from its index and a deferring one may still be
+			// publishing: neither can say the backend holds nothing.
+			if (storage.isLoaded !== undefined || storage.defersSyncPublish) return "unknown";
+			return storage.presenceSync(planned) === "absent" ? "absent" : "unknown";
+		} catch {
+			return "unknown";
+		}
+	};
+	/**
+	 * Name one end of this run in the parent's log; see {@link logSubagentRunDeath}. Each reporting
+	 * site calls it once for its own fact, and nothing suppresses a later one: a flag saying "a line
+	 * was already written" would have to know the write landed, and the logger swallows both a
+	 * record its serializer refuses and a file it cannot open, so the flag would be a blind
+	 * instrument choosing silence. A run whose drive failed and whose teardown then failed is named
+	 * twice, which `stage` separates; two lines are a counting nuisance, none is the fault this line
+	 * exists to prevent.
+	 *
+	 * Fail-safe in the other direction too: it never throws in place of the failure it reports.
+	 */
+	const reportRunDeath = (cause: RunDeathCause, durationMs: number): void => {
+		try {
+			// Described inside this guard and only through the total readers, never by asking the
+			// thrown value anything here: a value that refuses `instanceof`, `message` or `name` would
+			// otherwise cost this line, and the line is the record of last resort.
+			const failed = cause.failure;
+			const common = {
+				id,
+				agent: agent.name,
+				sessionId: runTranscript?.sessionId,
+				// The transcript the run opened, else the one it planned: where a lead looks for it.
+				sessionFile: runTranscript?.sessionFile ?? subtaskSessionFile,
+				transcript: transcriptView(),
+				errorClass: errorClassOf(failed),
+				error: errorTextOf(failed, cause.text),
+				launch: launchToken,
+				durationMs,
+			};
+			// The stage decides the fields it owns, as SubagentRunDeath's type requires.
+			logSubagentRunDeath(
+				cause.stage === "teardown"
+					? { ...common, stage: "teardown", callerHeldResult: cause.callerHeldResult }
+					: { ...common, stage: cause.stage, missingYield: cause.missingYield },
+			);
+		} catch {
+			// The run's own failure is what the caller must see, not this line's.
+		}
+	};
 
 	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
 		const sessionAbortController = new AbortController();
@@ -5168,6 +5306,12 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				throw new Error("The prepared session fork requires a persisted child session file.");
 			}
 			const sessionStorage = options.sessionStorage ?? defaultSessionStorage();
+			// From here the run has asked its store for a transcript: an open that rejects still has to
+			// say what the store holds of it (see transcriptView).
+			plannedTranscript = {
+				sessionFile: fork || sessionFile ? subtaskSessionFile : undefined,
+				storage: sessionStorage,
+			};
 			const sessionManagerPromise = fork
 				? SessionManager.forkFrom(fork.sourceFile, effectiveCwd, undefined, sessionStorage, {
 						seance: true,
@@ -5370,6 +5514,11 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
 			if (preparedSession) openedSessionManager = sessionManager;
 			sessionOpenedAt = performance.now();
+			runTranscript = {
+				sessionId: sessionManager.getSessionId(),
+				sessionFile: sessionManager.getSessionFile(),
+				manager: new WeakRef(sessionManager),
+			};
 			// A seance fork inherits the source's model roles; they describe the
 			// source run, not this consult, so the consult still pins its own chain.
 			const hasExistingModelRole = !preparedSession && sessionManager.getLastModelChangeRole() !== undefined;
@@ -5653,6 +5802,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// agent has wake turns left to answer held messages in.
 			if (options.keepAlive !== false) releaseIrcWakes = session.holdIrcWakes();
 			let outcome: DriveOutcome;
+			// From here a failure is the run's own, not its setup's.
+			driveStarted = true;
 			try {
 				outcome = await driveSessionToResult(session, monitor, task, {
 					solutionSpace: options.solutionSpace,
@@ -5672,6 +5823,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			}
 			exitCode = outcome.exitCode;
 			error = outcome.error;
+			// A failure the drive caught, when it caught an object: a provider's error reaches it as
+			// text alone, and the death line then names no class (see SubagentRunDeath).
+			if (outcome.failure !== undefined) failure = outcome.failure;
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
 		} catch (err) {
@@ -5680,6 +5834,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			if (err instanceof AgentIdOwnedError) refused = true;
 			exitCode = 1;
 			if (!abortSignal.aborted) {
+				// Kept as the object, not only as its text: the death line names the error's class.
+				failure = err;
 				error = err instanceof Error ? err.stack || err.message : String(err);
 			}
 		} finally {
@@ -5712,6 +5868,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				}
 				if (exitCode === 0) exitCode = 1;
 			}
+			// The run's own classification, settled before any of the cleanup below can fail: what the
+			// end reports when that cleanup, or the building of the result, throws instead.
+			settledOutcome = { aborted, refused };
 			sessionAbortController.abort();
 			const activeSessionAbort = monitor.waitForActiveSessionAbort();
 			try {
@@ -5907,49 +6066,98 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		};
 	};
 
-	try {
-		const done = await runSubagent();
-		monitor.finish();
+	/**
+	 * The run ended with no result at all: building its result, its cleanups, or the release of its
+	 * id threw, and the caller gets that error instead of a result, so nothing else names the
+	 * subagent. Judged on the run's own classification, settled before any of that could fail
+	 * ({@link settledOutcome}), together with the state of its signal now: a run its caller
+	 * cancelled, one its request budget stopped, one cancelled while it was being cleaned up, and a
+	 * launch refused for another agent's id stay what they are. A run that was never aborted and
+	 * whose teardown threw is this run ending on an error, whether or not a result was built.
+	 */
+	const reportEndFailure = (endError: unknown, callerHeldResult: boolean): void => {
+		if (settledOutcome?.refused === true) return;
+		// The run's own outcome, and a cancellation by its caller that arrived while the end ran. Not
+		// the monitor's signal: a drive that stopped itself (six invalid yields, a terminal error)
+		// aborts that signal and is no cancellation — it is a run that produced no result, so a
+		// teardown that then throws is its end failing. Both are plain reads that cannot throw in
+		// place of the end's own error.
+		if (settledOutcome?.aborted === true || signal?.aborted === true) return;
+		reportRunDeath({ stage: "teardown", failure: endError, callerHeldResult }, Date.now() - startTime);
+	};
 
-		const result = await finalizeRunResult({
-			monitor,
-			done,
-			index,
-			id,
-			agent,
-			task,
-			assignment,
-			modelOverride,
-			modelRole,
-			structured,
-			outputSchema,
-			outputSchemaMode: options.outputSchemaMode,
-			outputSchemaSource: options.outputSchemaSource,
-			signal,
-			artifactsDir: options.artifactsDir,
-			eventBus: options.eventBus,
-			subagentEventBus: options.subagentEventBus,
-			parentToolCallId: options.parentToolCallId,
-			detached: options.detached,
-			sessionFile: subtaskSessionFile,
-			startTime,
-			storeMaskSettings: settings,
-			storeMaskCwd,
-		});
-		// A launch that never held its id records nothing on the agent that holds it.
-		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
-		return result;
-	} finally {
-		// The result is published: messages held during the run get their own
-		// turns, unless the caller still has work to finish first.
-		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
-		else releaseIrcWakes?.();
-		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
-		const held = heldReservation;
-		if (held) {
-			const release = () => held.registry.releaseLaunch(id, held.token);
-			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
-			else release();
+	try {
+		try {
+			const done = await runSubagent();
+			monitor.finish();
+			const result = await finalizeRunResult({
+				monitor,
+				done,
+				index,
+				id,
+				agent,
+				task,
+				assignment,
+				modelOverride,
+				modelRole,
+				structured,
+				outputSchema,
+				outputSchemaMode: options.outputSchemaMode,
+				outputSchemaSource: options.outputSchemaSource,
+				signal,
+				artifactsDir: options.artifactsDir,
+				eventBus: options.eventBus,
+				subagentEventBus: options.subagentEventBus,
+				parentToolCallId: options.parentToolCallId,
+				detached: options.detached,
+				sessionFile: subtaskSessionFile,
+				startTime,
+				storeMaskSettings: settings,
+				storeMaskCwd,
+			});
+			// Judged on the result the caller gets, not on the drive's own reading: the finalize above
+			// settles a yield that async results invalidated, a schema the output broke, and a timer
+			// that fired during teardown. A thrown error names its class; a provider's has its text.
+			if (!done.refused && result.aborted !== true && result.error !== undefined) {
+				reportRunDeath(
+					{
+						stage: driveStarted ? "drive" : "setup",
+						failure,
+						text: result.error,
+						missingYield: result.missingYield,
+					},
+					result.durationMs,
+				);
+			}
+			// A launch that never held its id records nothing on the agent that holds it.
+			if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+			// Read by a deferred cleanup's own failure below, which lands after this: from here the
+			// caller has the result, unless the end still throws and takes it back.
+			callerGotResult = true;
+			return result;
+		} finally {
+			// The result is published: messages held during the run get their own
+			// turns, unless the caller still has work to finish first.
+			if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
+			else releaseIrcWakes?.();
+			// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
+			const held = heldReservation;
+			if (held) {
+				const release = () => held.registry.releaseLaunch(id, held.token);
+				// A release deferred behind late cleanups fails after the result: its rejection is
+				// this run's end failing too, and belongs in the log rather than nowhere. What the
+				// caller holds by then is read, not assumed: an end that threw took the result back.
+				if (lateCleanupsSettled)
+					void lateCleanupsSettled.then(release).catch(error => reportEndFailure(error, callerGotResult));
+				else release();
+			}
 		}
+	} catch (endError) {
+		// Every way out of this end: the drive's own cleanups, the building of the result, the record
+		// of the run's history, and the release of its id, which runs in the finally above.
+		// Nothing reaches the caller but this error, whatever was built before it.
+		callerGotResult = false;
+		reportEndFailure(endError, false);
+		throw endError;
 	}
 }

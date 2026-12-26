@@ -11849,13 +11849,26 @@ export class SessionManager {
 	 * a close let go of a file outside the directories it loaded), never `"absent"`; local file storage answers from
 	 * its own synchronous check, as it always has. Every other caller awaits {@link isSessionOnDisk} or
 	 * {@link isSessionConfirmedOnDisk}, which read the store by its key then.
+	 *
+	 * `"absent"` is the store's own answer that the key is empty, never a look that could not be made:
+	 * {@link SessionStorage.presenceSync} keeps those apart (`fs.existsSync` does not — it answers `false` for a
+	 * directory this process has no permission on exactly as for a file that was never written), so a transcript
+	 * nobody could look at reads `"unknown"`. A caller reporting this to a reader — a subagent's death line — would
+	 * otherwise send that reader away from a transcript that is there.
 	 */
 	persistenceView(): SessionPersistenceView {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return "absent";
 		if (this.#storage.isLoaded?.(sessionFile) === false) return "unknown";
 		if (this.#confirmedSync(sessionFile)) return "confirmed";
-		return this.#storage.existsSync(sessionFile) ? "pending" : "absent";
+		switch (this.#storage.presenceSync(sessionFile)) {
+			case "present":
+				return "pending";
+			case "absent":
+				return "absent";
+			default:
+				return "unknown";
+		}
 	}
 
 	/**

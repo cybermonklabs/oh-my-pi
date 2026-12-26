@@ -29,6 +29,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import {
 	MemorySessionStorage,
 	type SessionStorage,
+	type SessionStoragePresence,
 	type SessionStorageWriter,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -80,6 +81,9 @@ class CloseHoldingStorage implements SessionStorage {
 	}
 	existsSync(p: string): boolean {
 		return this.#inner.existsSync(p);
+	}
+	presenceSync(p: string): SessionStoragePresence {
+		return this.#inner.presenceSync(p);
 	}
 	writeTextSync(p: string, content: string): void {
 		this.#inner.writeTextSync(p, content);

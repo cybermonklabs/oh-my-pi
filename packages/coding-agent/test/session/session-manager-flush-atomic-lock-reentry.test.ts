@@ -26,6 +26,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import {
 	SessionWriteConflictError,
 	type SessionStorage,
+	type SessionStoragePresence,
 	type SessionStorageStat,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
@@ -59,6 +60,10 @@ class BackgroundFailureStorage implements SessionStorage {
 
 	existsSync(path: string): boolean {
 		return this.#files.has(path);
+	}
+
+	presenceSync(path: string): SessionStoragePresence {
+		return this.#files.has(path) ? "present" : "absent";
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
