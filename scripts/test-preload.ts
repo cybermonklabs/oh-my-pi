@@ -32,7 +32,11 @@
  * broker variables, `OTEL_*` collector and home directory from that child.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { resetSamplingProfilerForTest } from "@oh-my-pi/pi-tui/diag/loop-sampler";
 import { createTestChildEnv } from "./test-env";
+
+// The scrub removes startup profiling options; the reset must see them before any environment changes.
+resetSamplingProfilerForTest();
 
 /**
  * Sets or removes a variable in the environment of the process, which `process.env` does not
