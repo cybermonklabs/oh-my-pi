@@ -35,12 +35,21 @@ const posixIt = it.skipIf(process.platform === "win32");
 
 /**
  * A command that holds the session shell until {@link release} is called, so the overlap does not depend on how
- * long the calls in between take.
+ * long the calls in between take. A call counts as running before it has the shell, and a call that takes the shell
+ * first overlaps nothing: {@link started} resolves once the command runs, after `prefix`, and so has the shell.
  */
-function heldCommand(prefix = ""): { command: string; release: () => Promise<void> } {
+function heldCommand(prefix = ""): {
+	command: string;
+	started: () => Promise<void>;
+	release: () => Promise<void>;
+} {
+	const marker = `${cwd}/held-call-runs`;
 	const gate = `${cwd}/release-held-call`;
 	return {
-		command: `${prefix}while [ ! -e '${gate}' ]; do sleep 0.02; done`,
+		command: `${prefix}: > '${marker}'; while [ ! -e '${gate}' ]; do sleep 0.02; done`,
+		started: async () => {
+			while (!(await Bun.file(marker).exists())) await Bun.sleep(5);
+		},
 		release: async () => {
 			await Bun.write(gate, "");
 		},
@@ -105,6 +114,7 @@ posixIt(
 		await run(tool, "PI_STATE_VAR=kept; PI_BOTH_VAR=before");
 		const held = heldCommand("PI_BOTH_VAR=owner; ");
 		expect((await run(backgrounding, held.command)).async?.state).toBe("running");
+		await held.started();
 
 		const overlapping = await run(
 			tool,
@@ -131,6 +141,7 @@ posixIt(
 		expect((await run(bashTool({ "bash.autoBackground.thresholdMs": 100 }), held.command)).async?.state).toBe(
 			"running",
 		);
+		await held.started();
 
 		const overlapping = await run(bashTool(), "/bin/sleep 30 & printf %s $!");
 		expect(overlapping.text).toContain("[jobs invisible to later calls]");
