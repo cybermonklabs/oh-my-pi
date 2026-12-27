@@ -11,7 +11,7 @@
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { type EntryPatchRecord, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type {
 	BusChannel,
@@ -587,7 +587,13 @@ export class CollabHost {
 			for (const channel of COLLAB_BUS_CHANNELS) {
 				this.#busUnsubscribers.push(
 					observabilityBus.on(channel, data => {
-						if (this.#broadcastAllowed()) this.#send({ t: "bus", channel, data });
+						if (!this.#broadcastAllowed()) return;
+						if (channel === TASK_SUBAGENT_LIFECYCLE_CHANNEL && isRecord(data)) {
+							const { initialSessionFile: _initialSessionFile, ...payload } = data;
+							this.#send({ t: "bus", channel, data: payload });
+						} else {
+							this.#send({ t: "bus", channel, data });
+						}
 					}),
 				);
 			}
