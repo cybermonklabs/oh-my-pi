@@ -32,6 +32,8 @@ describe("published native runtime closure", () => {
 				"native/loader-state.d.ts",
 				"native/file-poll.js",
 				"native/file-poll.d.ts",
+				"native/fs-publication.js",
+				"native/fs-publication.d.ts",
 				"native/path.js",
 				"native/path.d.ts",
 				"native/natives-dir.js",
