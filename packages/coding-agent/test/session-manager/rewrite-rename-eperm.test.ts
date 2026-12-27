@@ -162,7 +162,7 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 
 	it("discards the staged temp when the EPERM move-aside fallback's commitGuard rejects", async () => {
 		let epermAttempted = false;
-		let guardCalls = 0;
+		let guardAfterEperm = 0;
 		class EpermThenGuardStorage extends FileSessionStorage {
 			override renameSync(source: string, targetPath: string): void {
 				if (source.includes(".tmp") && targetPath.endsWith(".jsonl") && !epermAttempted) {
@@ -177,16 +177,18 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		await fsp.writeFile(target, "seed\n");
 
 		await storage.writeTextAtomic(target, "next\n", {
+			// Pass until the EPERM rename has been attempted, then reject: the fallback's own check is the
+			// one under test. How often a publication asks before it publishes is each storage's business —
+			// this one asks once before taking its lock and again under it — so the guard reads the phase,
+			// not a call count.
 			commitGuard: () => {
-				guardCalls += 1;
-				// First call (before primary rename): pass so we hit EPERM.
-				// Second call (inside EPERM fallback, after move-aside): reject.
-				return guardCalls === 1;
+				if (epermAttempted) guardAfterEperm += 1;
+				return !epermAttempted;
 			},
 		});
 
 		expect(epermAttempted).toBe(true);
-		expect(guardCalls).toBe(2);
+		expect(guardAfterEperm).toBeGreaterThan(0);
 		expect(await listTempFiles()).toEqual([]);
 		// Backup was restored, so target still holds the seed content.
 		expect(await Bun.file(target).text()).toBe("seed\n");
@@ -196,7 +198,7 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 
 	it("discards the staged temp when the ENOENT move-aside branch's commitGuard rejects", async () => {
 		let epermAttempted = false;
-		let guardCalls = 0;
+		let guardAfterEperm = 0;
 		class EpermMissingTargetStorage extends FileSessionStorage {
 			override renameSync(source: string, targetPath: string): void {
 				if (source.includes(".tmp") && targetPath.endsWith(".jsonl") && !epermAttempted) {
@@ -211,13 +213,13 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		// Target does not exist, so the move-aside step raises ENOENT.
 		await storage.writeTextAtomic(target, "next\n", {
 			commitGuard: () => {
-				guardCalls += 1;
-				return guardCalls === 1;
+				if (epermAttempted) guardAfterEperm += 1;
+				return !epermAttempted;
 			},
 		});
 
 		expect(epermAttempted).toBe(true);
-		expect(guardCalls).toBe(2);
+		expect(guardAfterEperm).toBeGreaterThan(0);
 		expect(await listTempFiles()).toEqual([]);
 		expect(await Bun.file(target).exists()).toBe(false);
 	});
