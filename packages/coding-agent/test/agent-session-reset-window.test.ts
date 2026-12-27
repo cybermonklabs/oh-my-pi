@@ -1540,6 +1540,60 @@ describe("AgentSession run starts inside a session reset", () => {
 		}
 	});
 
+	/** A peer's IRC message parked under two wake holds; `releaseInner` resumes the stranded records while the outer stands. */
+	async function peerParkedUnderNestedHolds(marker: string) {
+		const created = await createSession();
+		const releaseOuter = created.session.holdIrcWakes();
+		const releaseInner = created.session.holdIrcWakes();
+		const wake = ircEntryRefusal(created.session, marker);
+		await created.session.deliverIrcMessage({
+			id: `irc-${marker}`,
+			from: "Peer",
+			to: "Sub",
+			body: marker,
+			ts: Date.now(),
+		});
+		await wake.refused;
+		return { ...created, releaseOuter, releaseInner };
+	}
+
+	it("keeps a peer's IRC message deferred behind an outer wake hold across /clear after an inner hold releases", async () => {
+		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
+		try {
+			const { session, sessionManager, mock, releaseOuter, releaseInner } =
+				await peerParkedUnderNestedHolds("FROM_PEER_NESTED");
+			releaseInner();
+			await session.resetSessionContext();
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(0);
+			releaseOuter();
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(1);
+			expect(JSON.stringify(mock.calls[0].context.messages)).toContain("FROM_PEER_NESTED");
+			expect(messagesWith(sessionManager.buildSessionContext().messages, "FROM_PEER_NESTED")).toBe(1);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
+	it("folds a peer's IRC message parked under an outer wake hold into the cleared conversation in plan mode", async () => {
+		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
+		try {
+			const { session, sessionManager, mock, releaseOuter, releaseInner } =
+				await peerParkedUnderNestedHolds("FROM_PEER_PLAN");
+			session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+			releaseInner();
+			await session.resetSessionContext();
+			await session.waitForIdle();
+			releaseOuter();
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(0);
+			expect(messagesWith(sessionManager.buildSessionContext().messages, "FROM_PEER_PLAN")).toBe(1);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("keeps a pooled worker's peer wake delivered before /clear's reset for exactly one later turn", async () => {
 		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
 		try {

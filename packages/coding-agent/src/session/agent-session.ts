@@ -2684,9 +2684,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#acpDefersAgentInitiatedTurns()) return;
 			if (this.#canAutoContinueForFollowUp() && this.#hasDrainableQueuedMessages()) return;
 			// Parked and windowed wake records resume alongside ordinary stranded asides;
-			// they were already decided wake-intended when queued.
+			// they were already decided wake-intended when queued. A peer's wake stays parked
+			// while a wake hold stands: the idle window would hand it to a /clear that discards it.
 			const records = [
-				...this.#irc.drainDeferredWakes(),
+				...this.#parkHeldPeerWakes(this.#irc.drainDeferredWakes()),
 				...this.#irc.drainPending(),
 				...this.#irc.drainIdleWakes(),
 			];
