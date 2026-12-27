@@ -1991,7 +1991,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#endNextTurnTake(take: NextTurnTake): void {
 		if (this.#resetWindowDepth > 0) {
-			if (this.#nextTurnTakes.has(take)) take.resetHeld = true;
+			if (!this.#nextTurnTakes.has(take)) return;
+			// A disposed session puts nothing back, so no reset settlement is left to hold the take for.
+			if (this.#isDisposed) this.#nextTurnTakes.delete(take);
+			else take.resetHeld = true;
 			return;
 		}
 		if (!this.#nextTurnTakes.delete(take) || take.messages.length === 0) return;
@@ -10323,8 +10326,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("Reset window held paint failed", { error: String(error) });
 			}
 		}
-		// A disposed session starts no turn for the records a refused wake held.
+		// A disposed session starts no turn and puts back nothing the window held: its refused wakes and ended takes go.
 		if (this.#isDisposed) {
+			for (const take of this.#nextTurnTakes) if (take.resetHeld) this.#nextTurnTakes.delete(take);
 			for (const wake of wakes) this.#discardIrcRecords(wake.records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 			return;
 		}
