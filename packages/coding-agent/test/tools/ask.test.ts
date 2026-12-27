@@ -150,6 +150,26 @@ describe("AskTool form dialog", () => {
 		expect(timeouts).toEqual([undefined, 30_000, undefined]);
 	});
 
+	it("promises no timeout submission in its description when the form has no deadline", async () => {
+		// The model reads the description. At the default `ask.timeout` the tool gives the form no deadline, so
+		// nothing is submitted until the user acts. A line saying the preselected values are submitted or used
+		// when the user is slow makes the model wait for an answer that never comes. The deadline check below
+		// is this test's precondition: if a default deadline is ever added, the description contract changes too.
+		const timeouts: (number | undefined)[] = [];
+		const formDialog: FormDialog = async (_html, options) => {
+			timeouts.push(options?.timeout);
+			return { data: { store: "sqlite" } };
+		};
+		const tool = new AskTool(createSession());
+		await tool.execute("d", { html: DB_FORM }, undefined, undefined, createContext({ formDialog }));
+		expect(timeouts).toEqual([undefined]);
+
+		const timeoutPromises = tool.description
+			.split("\n")
+			.filter(line => /submit|preselect/i.test(line) && /\btime|deadline|slow|expire/i.test(line));
+		expect(timeoutPromises).toEqual([]);
+	});
+
 	it("reports a timed-out submission as the form's current values", async () => {
 		const result = await new AskTool(createSession()).execute(
 			"call-timeout",
