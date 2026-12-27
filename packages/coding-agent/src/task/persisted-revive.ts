@@ -1199,18 +1199,23 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		}
 	} catch (error) {
 		// Disposal seals and closes the reopened manager, which gives the claim back — but a disposer of the
-		// session can itself fail, and then the dispose chain stops before the close. The claim this revive took
-		// must not depend on every disposer succeeding, so the close runs in its own `finally`; a close the
-		// disposal already made answers with its own result. The failure that ended the revive stays the one the
-		// caller sees, with a teardown failure logged rather than put in its place.
+		// session can itself fail, and then the dispose chain stops before the seal and the close, and before the
+		// cancel of the exit callback the session registered. The claim this revive took must not depend on every
+		// disposer succeeding, so the seal and the close run in a `finally` of their own; a close the disposal
+		// already made answers with its own result. The seal goes first and matters as much as the close: closing
+		// only gives the claim back, while a write this process still has queued for that journal — the session
+		// exit record its own `postmortem` cleanup appends — would take the claim again, and a sealed manager
+		// refuses it instead. The failure that ended the revive stays the one the caller sees, with a teardown
+		// failure logged rather than put in its place.
 		try {
 			await session.dispose();
 		} catch (teardown) {
-			logger.warn("Revived subagent could not be disposed after its revive failed; its journal is closed anyway", {
+			logger.warn("Revived subagent could not be disposed after its revive failed; its journal is sealed anyway", {
 				subagent: spec.id,
 				error: teardown instanceof Error ? teardown.message : String(teardown),
 			});
 		} finally {
+			reopened.seal();
 			await reopened.close().catch((closing: unknown) => {
 				logger.warn("Revived subagent's reopened journal could not be closed after its revive failed", {
 					subagent: spec.id,

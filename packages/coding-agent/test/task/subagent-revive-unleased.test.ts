@@ -27,7 +27,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, SessionLeaseUnavailableError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, postmortem } from "@oh-my-pi/pi-utils";
 import {
 	editSessionRecords,
 	fixtureAgent,
@@ -252,4 +252,13 @@ it("frees the journal when the failed revive's own disposal fails, and keeps the
 	await expect(env.revive(spawned.id)).rejects.toThrow("unavailable-tools notice refused by the test");
 
 	expect(journalIsFree(spawned.sessionFile)).toBe(true);
+	// Freeing the claim is not enough on its own. The failed disposal skipped the cancel of the session's exit
+	// callback, so this process still has that session's exit record to write; a journal that was closed but not
+	// sealed takes the claim back when it lands. Nothing of this revive may write to that journal again.
+	const transcript = fs.readFileSync(spawned.sessionFile, "utf8");
+	await postmortem.cleanup();
+	expect({
+		free: journalIsFree(spawned.sessionFile),
+		unchanged: fs.readFileSync(spawned.sessionFile, "utf8") === transcript,
+	}).toEqual({ free: true, unchanged: true });
 });

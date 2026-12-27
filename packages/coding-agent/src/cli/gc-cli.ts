@@ -39,6 +39,7 @@ import {
 	listArchivedSessionFiles,
 	liveSessionPathForArchive,
 	restoreArchivedSessionLocked,
+	restoreIdentity,
 } from "../session/session-archive";
 import { codeOf, statIfPresent, withGcLock } from "../session/gc-lock";
 import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
@@ -2273,6 +2274,13 @@ async function runRestoreGc(options: ResolvedGcOptions, query: string): Promise<
 			await inflateArchivedBytes(archiveFile);
 		} catch (error) {
 			result.errors.push(`${archiveFile} cannot be read: ${errorMessage(error)}`);
+			return result;
+		}
+		// The same decision `--apply` makes about which session this archive is: a dry run that promised a
+		// restore the apply refuses would be a report of work that cannot happen.
+		const identity = await restoreIdentity(archiveFile, sessionPath);
+		if (identity instanceof Error) {
+			result.errors.push(identity.message);
 			return result;
 		}
 		result.sessionPath = sessionPath;

@@ -596,8 +596,62 @@ test("a restore refuses an archive whose session id cannot be read at all, rathe
 	const live = path.join(getSessionsDir(root), "--work--", "no-header.jsonl");
 	await Bun.write(archive, gzipSync(Buffer.from(`${JSON.stringify({ type: "message", id: "m1" })}\n`)));
 
-	await expect(restoreArchivedSession(archive, root)).rejects.toThrow("names the session");
+	await expect(restoreArchivedSession(archive, root)).rejects.toThrow("names no session");
 
 	expect(await Bun.file(live).exists()).toBe(false);
+	expect(await Bun.file(archive).exists()).toBe(true);
+});
+
+/** The two ids of the archive below: the one its name carries, and the one its own header names. */
+const NAME_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4e";
+const HEADER_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4d";
+
+/**
+ * An archive `gc --archive` itself wrote, whose stamped name carries one session id while the transcript's
+ * header names another. Returns the archive and the live path it would be restored to.
+ */
+async function mismatchedIdArchive(): Promise<{ archive: string; live: string }> {
+	const live = await writeSession("2026-02-02T00-00-00-000Z", NAME_ID);
+	// The name keeps its id; the bytes name another session, which is the one a restore would publish.
+	await Bun.write(live, sessionBody(HEADER_ID, PROMPT, root));
+	await archiveEverything();
+	const archive = archivePathFor(live);
+	expect(await Bun.file(archive).exists()).toBe(true);
+	return { archive, live };
+}
+
+test("a restore refuses an archive whose name and header name different sessions, and reports both", async () => {
+	const { archive, live } = await mismatchedIdArchive();
+	// A writer holds the session the header names, which is the one the restore would publish: a claim keyed to
+	// the name's id would be taken freely and guard nothing.
+	const held = new FileSessionStorage().claimSession(HEADER_ID, live, { writer: true });
+	expect(held).not.toBeNull();
+	try {
+		await expect(restoreArchivedSession(archive, root)).rejects.toThrow(
+			`its name says session ${NAME_ID} and the header of its transcript says session ${HEADER_ID}`,
+		);
+	} finally {
+		held?.();
+	}
+	// Nothing was published over the writer, and the archive copy is still the only one.
+	expect(await Bun.file(live).exists()).toBe(false);
+	expect(await Bun.file(archive).exists()).toBe(true);
+});
+
+test("the gc --restore dry run reports the identity the apply refuses, instead of promising a restore", async () => {
+	const { archive } = await mismatchedIdArchive();
+
+	const dry = await runGcCommand({ flags: { agentDir: root, restore: archive, json: true } });
+
+	expect(dry.restore?.sessionPath).toBeUndefined();
+	expect(dry.restore?.errors.join("\n")).toContain(
+		`its name says session ${NAME_ID} and the header of its transcript says session ${HEADER_ID}`,
+	);
+	// The control: the apply says the same thing, which is what makes the dry run's report true.
+	const applied = await runGcCommand({ flags: { agentDir: root, restore: archive, apply: true, json: true } });
+	expect(applied.restore?.sessionPath).toBeUndefined();
+	expect(applied.restore?.errors.join("\n")).toContain(
+		`its name says session ${NAME_ID} and the header of its transcript says session ${HEADER_ID}`,
+	);
 	expect(await Bun.file(archive).exists()).toBe(true);
 });

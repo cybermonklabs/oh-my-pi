@@ -26,7 +26,7 @@ import { getAgentDir, getSessionsDir, isEexist, isEnoent } from "@oh-my-pi/pi-ut
 import { withGcLock } from "./gc-lock";
 // The loader imports `isArchivedSessionPath` from here in turn; both uses are calls made long after the module
 // graph is evaluated, so the cycle costs nothing and the program keeps one header search.
-import { HEADER_INCOMPLETE, sessionHeaderIdFromPrefix } from "./session-loader";
+import { HEADER_INCOMPLETE, readSessionHeaderId, sessionHeaderIdFromPrefix } from "./session-loader";
 import {
 	FileSessionStorage,
 	SessionHeldElsewhereError,
@@ -210,7 +210,9 @@ export async function inflateArchivedTranscript(source: string, destination: str
 
 /**
  * Put `file` at `destination` unless something is there already (`EEXIST`): a hard link, which the kernel refuses
- * over an existing name, or, on a filesystem without hard links, an exclusive copy.
+ * over an existing name, or, on a filesystem without hard links, an exclusive copy. A copy that fails after it made
+ * `destination` (a full disk) removes what it wrote, so a failed publish leaves no partial transcript at the real
+ * path; one refused with `EEXIST` made nothing, and the file there is left alone.
  */
 async function publishWithoutReplacing(file: string, destination: string): Promise<void> {
 	try {
@@ -218,7 +220,12 @@ async function publishWithoutReplacing(file: string, destination: string): Promi
 	} catch (error) {
 		const code = error instanceof Error && "code" in error ? error.code : undefined;
 		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "ENOSYS") throw error;
-		await fs.copyFile(file, destination, fsConstants.COPYFILE_EXCL);
+		try {
+			await fs.copyFile(file, destination, fsConstants.COPYFILE_EXCL);
+		} catch (copyError) {
+			if (!isEexist(copyError)) await fs.rm(destination, { force: true });
+			throw copyError;
+		}
 	}
 }
 
@@ -326,14 +333,10 @@ function isAbortError(error: unknown): boolean {
 }
 
 /**
- * The session id this restore is about: the one the live path's name carries, else the one the archived
- * transcript's own header names, so an archive whose name does not carry an id is covered too. `undefined` when
- * neither answers, which refuses the restore: nothing else tells this process whether a live writer holds the
- * path it would publish over.
+ * The session id the archived transcript's own header names, or `undefined` when its head holds no header this
+ * program's readers would find. The header is what the restore publishes, so it is what the restore is about.
  */
-async function archivedSessionId(archiveFile: string, sessionPath: string): Promise<string | undefined> {
-	const fromName = sessionLeaseId(sessionPath);
-	if (fromName !== undefined) return fromName;
+async function archivedHeaderId(archiveFile: string): Promise<string | undefined> {
 	// Inflate the head of the transcript and read it with the search a reader of a stored transcript runs, over
 	// the same bound: a header can span inflate chunks and can be a pretty-printed record over several lines, so
 	// the bytes are kept as bytes and the parse decides when they are whole. The head is kept outside the stream,
@@ -359,28 +362,53 @@ async function archivedSessionId(archiveFile: string, sessionPath: string): Prom
 }
 
 /**
+ * The session a restore of `archiveFile` to `sessionPath` would publish, or the reason it cannot be decided.
+ * One decision for both the restore and the dry run that reports what the restore would do, so neither can
+ * promise what the other refuses.
+ *
+ * The id is the header's of the transcript the restore stands on, because that header is what is at
+ * `sessionPath` when it is done: the archived transcript's, or — when an earlier restore already moved it and
+ * this one only finishes the artifact tree — the live one's. A claim keyed to anything else guards a session the
+ * restore is not publishing. An archive this program named carries an id in its name too; the two naming
+ * different sessions leaves the identity ambiguous, and an ambiguous identity refuses with nothing published
+ * rather than publishing one of them under the claim of the other.
+ */
+export async function restoreIdentity(archiveFile: string, sessionPath: string): Promise<string | Error> {
+	const fromHeader = (await pathExists(archiveFile))
+		? await archivedHeaderId(archiveFile)
+		: await readSessionHeaderId(sessionPath, new FileSessionStorage());
+	if (fromHeader === undefined) {
+		return new Error(
+			`Cannot restore "${archiveFile}": the head of its transcript names no session, so the session's writer ` +
+				`claim cannot be taken and a live omp process may be writing ${sessionPath} now. Inflate it yourself ` +
+				`with \`gunzip -c "${archiveFile}" > <file>.jsonl\` if you know no session is live there.`,
+		);
+	}
+	const fromName = sessionLeaseId(sessionPath);
+	if (fromName !== undefined && fromName !== fromHeader) {
+		return new Error(
+			`Cannot restore "${archiveFile}": its name says session ${fromName} and the header of its transcript ` +
+				`says session ${fromHeader}, so which session it is cannot be decided. Nothing was restored. Inflate ` +
+				`it yourself with \`gunzip -c "${archiveFile}" > <file>.jsonl\` and give it the name of the session ` +
+				`its header holds.`,
+		);
+	}
+	return fromHeader;
+}
+
+/**
  * Take the writer claim of the session this restore is about and hold it until `publish` has run, so the transcript
  * is published and the archive dropped under the same lease the refusal checks. Nothing is touched unless the claim
  * is this process's own: a claim the store refuses because another live process holds the session ends the restore
  * ({@link SessionHeldElsewhereError}), since that process writes the live transcript and its artifacts, and a
  * claim counted held without its lease ends it with the reason ({@link unleasedClaimError}).
  *
- * A restore whose session id cannot be established ends too, with nothing published. The id is what the claim is
- * keyed on, so without it this process cannot ask whether a live writer holds the path the transcript would land
- * at; publishing anyway would overwrite that writer's session. The id is missing only for an archive this program
- * did not name (its own names carry the id) whose header is unreadable or further in than
- * {@link SESSION_HEADER_READ_LIMIT}, which is the bound every header search shares, so the refusal costs
- * nothing a reader of the live transcript would have read.
+ * A restore whose session cannot be decided ends too, with nothing published and the archive left where it is
+ * (see {@link restoreIdentity}).
  */
 async function underRestoreLease<T>(archiveFile: string, sessionPath: string, publish: () => Promise<T>): Promise<T> {
-	const sessionId = await archivedSessionId(archiveFile, sessionPath);
-	if (sessionId === undefined) {
-		throw new Error(
-			`Cannot restore "${archiveFile}": neither its name nor the head of its transcript names the session, so ` +
-				`the session's writer claim cannot be taken and a live omp process may be writing ${sessionPath} now. ` +
-				`Inflate it yourself with \`gunzip -c "${archiveFile}" > <file>.jsonl\` if you know no session is live there.`,
-		);
-	}
+	const sessionId = await restoreIdentity(archiveFile, sessionPath);
+	if (sessionId instanceof Error) throw sessionId;
 	const release = new FileSessionStorage().claimSession(sessionId, sessionPath, { writer: true });
 	if (!release) {
 		throw new SessionHeldElsewhereError(
