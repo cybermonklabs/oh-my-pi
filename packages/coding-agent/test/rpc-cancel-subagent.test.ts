@@ -798,7 +798,12 @@ describe("handleRpcCancelSubagent", () => {
 	test("cancel_subagent leaves a subagent idle whose IRC wake turn ended while the turn's end is processed", async () => {
 		const id = "Worker";
 		let observer: ((records: unknown[]) => ((turnError?: unknown) => Promise<void>) | undefined) | undefined;
-		let cancelled: Promise<boolean> | undefined;
+		// Armed only for the turn's end, so the cancel lands in the cleanup's salvage read and not in
+		// the monitor's reply boundary, which reads the same method when the turn starts. The probe is
+		// bound to a step of the cleanup, never to the run-ended stamp the case is about: a probe hung
+		// off that stamp travels with it and cannot see it move.
+		let ending = false;
+		let atCleanup: { listed: string | undefined; cancelled: Promise<boolean> } | undefined;
 		const session = {
 			...createSessionDefaults(),
 			subscribe: () => () => {},
@@ -806,6 +811,15 @@ describe("handleRpcCancelSubagent", () => {
 				observer = next;
 			},
 			trackIrcReply: () => {},
+			getLastAssistantMessage: () => {
+				if (ending) {
+					atCleanup ??= {
+						listed: registry.getSubagents().find(row => row.id === id)?.status,
+						cancelled: handleRpcCancelSubagent(registry, id),
+					};
+				}
+				return undefined;
+			},
 		} as unknown as AgentSession;
 		AgentRegistry.global().register({
 			id,
@@ -814,15 +828,6 @@ describe("handleRpcCancelSubagent", () => {
 			session,
 			sessionFile: path.join(sessionDir, `${id}.jsonl`),
 			status: "idle",
-		});
-		// The host's cancel lands exactly where the turn's end is processed: once the executor has
-		// stamped the run as ended, and before the terminal lifecycle frame prunes the roster.
-		const agents = AgentRegistry.global();
-		const markRunEnded = agents.markRunEnded.bind(agents);
-		vi.spyOn(agents, "markRunEnded").mockImplementation((endedId, expected) => {
-			const stamped = markRunEnded(endedId, expected);
-			if (endedId === id) cancelled ??= handleRpcCancelSubagent(registry, id);
-			return stamped;
 		});
 		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 		attachIrcWakeTurnMonitor(session, { id, agent, eventBus, storeMaskCwd: "/tmp" });
@@ -833,10 +838,13 @@ describe("handleRpcCancelSubagent", () => {
 		AgentRegistry.global().setStatus(id, "running", session);
 		AgentRegistry.global().setStatus(id, "idle", session);
 
+		ending = true;
 		await turnEnded();
-		if (!cancelled) throw new Error("the wake turn's end did not stamp the run as ended");
 
-		await expect(cancelled).resolves.toBe(false);
+		// The roster still lists the agent, so the cancel landed before the terminal lifecycle frame
+		// pruned it: a probe that never fired, or fired after the prune, reads something else here.
+		expect(atCleanup?.listed).toBe("running");
+		await expect(atCleanup?.cancelled).resolves.toBe(false);
 		expect(AgentRegistry.global().get(id)?.status).toBe("idle");
 	}, 30_000);
 

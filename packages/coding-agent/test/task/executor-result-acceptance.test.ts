@@ -913,9 +913,10 @@ describe("runSubprocess result acceptance", () => {
 	async function peerWakeRelay(turn: (harness: SessionHarness) => void): Promise<string | undefined> {
 		const harness = createHarness();
 		const registry = AgentRegistry.global();
-		// The session instance the peer's message came from. A delivered `irc:incoming` record names it
-		// (IrcBridge records `IrcMessage.fromInstance` in its details), and the wake relay answers that
-		// instance alone: a record naming none is answered by nobody.
+		// The session instance the peer's message came from. `IrcBridge` copies it into the
+		// `irc:incoming` record when the send carried one (`IrcMessage.fromInstance`), which a send
+		// from a registered peer does; a send from a name the registry does not hold carries none.
+		// The wake relay answers that instance alone, so a record naming none is answered by nobody.
 		const peerInstance = "OtherAgent-instance";
 		registry.register({
 			id: "OtherAgent",
