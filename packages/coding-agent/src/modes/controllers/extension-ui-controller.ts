@@ -1802,7 +1802,9 @@ export class ExtensionUiController {
 		return held ? Promise.resolve() : task.then(() => {});
 	};
 
-	#sendExtensionMessageConfirmed: SendMessageConfirmedHandler = (message, options) => {
+	#sendExtensionMessageConfirmed: SendMessageConfirmedHandler = (message, given) => {
+		// The send reads its options long after the guest check, and the extension can still change its own object then.
+		const options = { ...given };
 		if (this.#extensionMessageStartsTurn(options) && this.#rejectGuestExtensionTurn()) {
 			const denied = Promise.reject(new Error("Extension-initiated turns are host-only during a collab session"));
 			denied.catch(() => {});

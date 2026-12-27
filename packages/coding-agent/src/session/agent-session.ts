@@ -1952,8 +1952,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
-	/** Messages a confirmed send stored before their delivery, with the journal and the entry id of their rows. */
-	readonly #storedMessages = new Map<AgentMessage, { readonly binding: JournalBinding; readonly entryId: string }>();
+	/**
+	 * Messages a confirmed send stored before their delivery, with the journal and the entry id of their rows. Weak, so a
+	 * message that is withdrawn or dropped leaves with its queue, and one that a rolled-back switch puts back is known.
+	 */
+	readonly #storedMessages = new WeakMap<
+		AgentMessage,
+		{ readonly binding: JournalBinding; readonly entryId: string }
+	>();
 	#watchesStoredMessages = false;
 	#persistedMessageKeys: PersistedMessageKeys | undefined;
 	#settlingJournalCapture?: AssistantMessage;
@@ -2702,7 +2708,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
 	 *  (extension-ui-controller's #applyCustomMessageDisplay). A background delivery's receipt settles
 	 *  here, where its record reaches the transcript. */
-	#recordWithoutTurn(records: readonly AgentMessage[]): void {
+	#recordWithoutTurn(candidates: readonly AgentMessage[]): void {
+		const records = candidates.filter(record => !this.#leftWithJournal(record));
 		if (records.length === 0) return;
 		if (!this.#unsubscribeAgent) {
 			this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
@@ -2948,6 +2955,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				releaseOpeners?.();
 				logger.debug("IRC wake turn dropped with its session");
 				this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
+				return;
+			}
+			// The records are in no queue here, so a conflict that moved the session to a sibling withdrew none of them.
+			records = records.filter(record => !this.#leftWithJournal(record));
+			if (records.length === 0) {
+				releaseOpeners?.();
 				return;
 			}
 			// A dispose during the wait above leaves no turn to take the records: a disposed session resumes none,
@@ -14535,6 +14548,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (eager >= 0) messages.splice(eager, 1);
 				}
 			}
+			// A conflict since these messages left their queue can have moved the session to a sibling.
+			if (this.#leftWithJournal(message)) return false;
 			// Each hidden notice is derived from the context after maintenance: a
 			// rebuild it ran (promotion, a summary) absorbs what the rebuilt prompt
 			// lists, so the request never carries both a rebuilt roster or catalog and
@@ -14568,6 +14583,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...(isUserQueuedMessage(message) ? this.#tools.historyNotices() : []),
 			].filter(notice => notice !== undefined);
 			if (hiddenNotices.length > 0) messages.splice(hiddenNoticeIndex, 0, ...hiddenNotices);
+			// The claim can wait behind another run, and a conflict can move the session to a sibling until then.
+			const dropLeftMessages = (): boolean => {
+				for (let index = messages.length - 1; index >= 0; index--) {
+					if (this.#leftWithJournal(messages[index]!)) messages.splice(index, 1);
+				}
+				return messages.includes(message);
+			};
+			dropLeftMessages();
 
 			const agentPromptOptions = options?.toolChoice ? { toolChoice: options.toolChoice } : undefined;
 			const nonMessageTokens = computeNonMessageTokens(this, this.agent.tokenizer, this.settings.revision);
@@ -14583,22 +14606,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nonMessageTokens,
 				cutoffCount: this.messages.length + messages.length,
 			});
+			let sent: boolean;
 			try {
-				await this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-					// Only this prompt's successful claim wakes steers parked on its dispatch.
-					this.#wakeDispatchLiveWaiters();
-					unstartedRun = undefined;
-					if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
-					if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
-					options?.followUpBatch?.release();
-					this.#promptSentWithheldChanges = true;
-					// The level this turn's classification resolved is kept now: a turn canceled before its run went
-					// live keeps none.
-					this.#models.commitAutoThinkingLevel();
-				});
+				sent = await this.#recovery.promptAgentWithIdleRetry(
+					messages,
+					agentPromptOptions,
+					() => {
+						// Only this prompt's successful claim wakes steers parked on its dispatch.
+						this.#wakeDispatchLiveWaiters();
+						unstartedRun = undefined;
+						if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
+						if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
+						options?.followUpBatch?.release();
+						this.#promptSentWithheldChanges = true;
+						// The level this turn's classification resolved is kept now: a turn canceled before its run went
+						// live keeps none.
+						this.#models.commitAutoThinkingLevel();
+					},
+					dropLeftMessages,
+				);
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
 			}
+			if (!sent) return false;
 			if (!options?.skipPostPromptRecoveryWait) {
 				await this.#waitForPostPromptRecovery(generation);
 			}
@@ -15837,9 +15867,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
 				}
 			}
-			// No await may separate these checks from the dispatch. A run that started during the preparation keeps
-			// its own system prompt: the message goes to it as an aside, as an IRC wake's records do, and has a turn of
-			// its own if that run ends before taking it.
+			// No await may separate these checks from the dispatch. A conflict during the preparation can have moved the
+			// session to a sibling. A run that started during the preparation keeps its own system prompt: the message
+			// goes to it as an aside, as an IRC wake's records do, and has a turn of its own if that run ends before
+			// taking it.
+			if (this.#leftWithJournal(message)) return false;
 			if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
 				runStartedMeanwhile = true;
 				if (!options?.callerKeepsMessage) {
@@ -16110,17 +16142,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.sessionManager.confirmEntry(reference);
 	}
 
+	/** Whether `message` is stored in a journal this session has left: it stays there, neither sent nor recorded here. */
+	#leftWithJournal(message: AgentMessage): boolean {
+		const stored = this.#storedMessages.get(message);
+		return stored !== undefined && !this.sessionManager.holdsJournal(stored.binding);
+	}
+
 	/** Take out of every queue the stored messages of a journal this session has left: they stay in that journal. */
 	#withdrawLeftMessages(): void {
-		const left = new Set<AgentMessage>();
-		for (const [message, { binding }] of this.#storedMessages) {
-			if (!this.sessionManager.holdsJournal(binding)) left.add(message);
-		}
-		if (left.size === 0) return;
-		this.agent.removePendingQueuedMessages(left);
-		this.#filterPendingNextTurnMessages(message => !left.has(message));
+		const isLeft = (message: AgentMessage): boolean => this.#leftWithJournal(message);
+		const queued = [
+			...this.agent.peekSteeringQueue(),
+			...this.agent.peekFollowUpQueue(),
+			...this.agent.peekUndeliveredQueuedMessages(),
+		];
+		this.agent.removePendingQueuedMessages(new Set(queued.filter(isLeft)));
+		this.#filterPendingNextTurnMessages(message => !isLeft(message));
+		for (const records of this.#parkedIrcWakes) takeQueuedGroups(records, isLeft);
 		// An aside sent with `triggerTurn` can hold the end of an earlier run open for the turn it no longer gets.
-		if (this.#irc.withdrawAsides(record => left.has(record)).length > 0) this.#settleCancelledContinuation();
+		if (this.#irc.withdrawAsides(isLeft).length > 0) this.#settleCancelledContinuation();
 	}
 
 	async #submitCustomMessage<T>(
@@ -16268,6 +16308,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (options?.deliverAs === "aside") {
 				if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
+				if (this.#leftWithJournal(normalizedAppMessage)) return false;
 				// Past the awaits above the record lands below, where agent_end can see it: close the
 				// admission window so this send no longer holds an agent_end open on its own.
 				admission?.settle();
@@ -16328,6 +16369,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the await, synchronously with the dispatch — a transition that starts while this await
 			// yields would otherwise pass a check made before it.
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
+			if (this.#leftWithJournal(normalizedAppMessage)) return false;
 			// A transition (/new, a switch, a context reset) aborts and disconnects the agent long
 			// before it bumps the generation, so the check above passes while one is still applying
 			// and the dispatch below would run the turn against the replacement transcript. Waiting
@@ -16399,7 +16441,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// for a turn and the user stopped it, which is the documented fold: keep it, once, instead
 				// of dropping it. A session change takes it with the outgoing transcript, as above (a
 				// rolled-back switch restores the generation, so wait that out first).
-				if (!outcome.sessionClaimed && !(await this.#sessionGenerationChanged(sessionGeneration))) {
+				if (
+					!outcome.sessionClaimed &&
+					!(await this.#sessionGenerationChanged(sessionGeneration)) &&
+					!this.#leftWithJournal(normalizedAppMessage)
+				) {
 					// A transition that has disconnected the agent but not yet cleared the queues takes
 					// this record the way the transition branch above hands one over: it clears the
 					// queue on commit and restores it on rollback, and the park resumes it there.

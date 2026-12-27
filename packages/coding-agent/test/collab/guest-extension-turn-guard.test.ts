@@ -25,7 +25,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, type ConfirmedMessageOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -49,25 +49,12 @@ describe("collab guest extension turn guard", () => {
 		tempDir.removeSync();
 	});
 
-	it("refuses extension-initiated turns triggered by a mirrored agent_end, and allows them after leaving", async () => {
+	/** A guest's session with one extension, whose actions the interactive host binds. */
+	async function joinAsGuest(sessionManager: SessionManager, register: (pi: ExtensionAPI) => void) {
 		const modelRegistry = new ModelRegistry(authStorage);
-		const sessionManager = SessionManager.inMemory(tempDir.path());
 		const runtime = new ExtensionRuntime();
-
-		// One-shot reaction per mirrored settle: the extension's own local turn
-		// (after leaving) emits an agent_end too and must not re-trigger.
-		let onAgentEnd: ((pi: ExtensionAPI) => void) | undefined;
-		let handled = Promise.withResolvers<void>();
 		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("agent_end", () => {
-					const react = onAgentEnd;
-					onAgentEnd = undefined;
-					if (!react) return;
-					react(pi);
-					handled.resolve();
-				});
-			},
+			register,
 			tempDir.path(),
 			new EventBus(),
 			runtime,
@@ -106,6 +93,26 @@ describe("collab guest extension turn guard", () => {
 			syncExtensionLinks: () => {},
 		} as unknown as InteractiveModeContext;
 		new ExtensionUiController(ctx).initializeHookRunner({} as ExtensionUIContext, false);
+		return { agentSession, runner, ctx, mock, statuses, errors };
+	}
+
+	it("refuses extension-initiated turns triggered by a mirrored agent_end, and allows them after leaving", async () => {
+		// One-shot reaction per mirrored settle: the extension's own local turn
+		// (after leaving) emits an agent_end too and must not re-trigger.
+		let onAgentEnd: ((pi: ExtensionAPI) => void) | undefined;
+		let handled = Promise.withResolvers<void>();
+		const { agentSession, runner, ctx, mock, statuses, errors } = await joinAsGuest(
+			SessionManager.inMemory(tempDir.path()),
+			pi => {
+				pi.on("agent_end", () => {
+					const react = onAgentEnd;
+					onAgentEnd = undefined;
+					if (!react) return;
+					react(pi);
+					handled.resolve();
+				});
+			},
+		);
 
 		const mirror = new GuestLifecycleEmitter();
 		const mirrorHostRun = async (): Promise<void> => {
@@ -151,6 +158,25 @@ describe("collab guest extension turn guard", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(mock.calls[0].context.messages)).toContain("EXECUTE_PLAN");
+		expect(errors).toEqual([]);
+	});
+
+	it("starts no turn for a confirmed card whose options ask for one after the send", async () => {
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		let api: ExtensionAPI | undefined;
+		const { agentSession, mock, errors } = await joinAsGuest(sessionManager, pi => {
+			api = pi;
+		});
+		if (!api?.sendMessageConfirmed) throw new Error("Expected the host to wire sendMessageConfirmed");
+		const options: ConfirmedMessageOptions = { binding: sessionManager.getJournalBinding() };
+		const receipt = api.sendMessageConfirmed({ customType: "card", content: "CARD", display: false }, options);
+		Object.assign(options, { triggerTurn: true });
+		await receipt.durable;
+		await agentSession.waitForAdmittedSubmissions();
+		await agentSession.waitForIdle();
+
+		expect(mock.calls).toHaveLength(0);
+		expect(JSON.stringify(agentSession.messages)).toContain("CARD");
 		expect(errors).toEqual([]);
 	});
 });

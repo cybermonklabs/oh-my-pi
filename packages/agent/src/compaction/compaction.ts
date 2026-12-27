@@ -69,7 +69,7 @@ import {
 	storeCompactionV2PreserveData,
 	V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 } from "./compaction-v2-streaming";
-import type { CompactionEntry, SessionEntry } from "./entries";
+import { type CompactionEntry, isWithheldEntry, type SessionEntry } from "./entries";
 import { NativeCompactionError } from "./errors";
 import {
 	type ConvertToLlm,
@@ -1478,6 +1478,12 @@ export interface CompactionPreparation {
 	recentEntryIds?: string[];
 	/** Last entry before the kept tail; a remote compaction that cannot fit the tail covers history through it. */
 	lastSummarizedEntryId?: string;
+	/**
+	 * How many of `recentMessages` come before the oldest entry the host withholds, which is in none of these lists. A
+	 * lane that covers more history than `firstKeptEntryId` says loses that entry once it covers all of them. Absent when
+	 * the host withholds none.
+	 */
+	recentBeforeWithheld?: number;
 	/** Whether this is a split turn (cut point in middle of turn) */
 	isSplitTurn: boolean;
 	tokensBefore: number;
@@ -1661,8 +1667,10 @@ export function prepareCompaction(
 	// and all three output regions share one sequence without journal metadata.
 	const compactionEntries: SessionEntry[] = [];
 	const compactionMessages: AgentMessage[] = [];
+	let withheldIndex: number | undefined;
 	for (let i = boundaryStart; i < pathEntries.length; i++) {
 		const entry = pathEntries[i];
+		if (isWithheldEntry(entry)) withheldIndex ??= compactionEntries.length;
 		const message = getMessageFromEntry(entry);
 		if (!message) continue;
 		compactionEntries.push(entry);
@@ -1699,7 +1707,11 @@ export function prepareCompaction(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	let cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	// No summary holds a withheld entry, so the model reads it after its release only from the kept tail.
+	if (withheldIndex !== undefined && cutPoint.firstKeptEntryIndex >= withheldIndex) {
+		cutPoint = findCutPoint(compactionEntries, tokenizer, 0, withheldIndex, 0);
+	}
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
@@ -1742,6 +1754,7 @@ export function prepareCompaction(
 		recentMessages,
 		recentEntryIds,
 		lastSummarizedEntryId: compactionEntries[cutPoint.firstKeptEntryIndex - 1]?.id,
+		...(withheldIndex !== undefined && { recentBeforeWithheld: withheldIndex - cutPoint.firstKeptEntryIndex }),
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary: previousCompaction?.summary,
@@ -1885,6 +1898,7 @@ export async function compact(
 		recentMessages,
 		recentEntryIds,
 		lastSummarizedEntryId,
+		recentBeforeWithheld,
 		isSplitTurn,
 		tokensBefore,
 		previousSummary,
@@ -2000,33 +2014,41 @@ export async function compact(
 	 * normally after the native history, as a speculative snapshot's later
 	 * turns do. While that fallback exists, the whole-history attempt must not
 	 * rewrite the tail's trailing tool outputs: the prefix keeps them intact.
+	 * A tail with a withheld entry is never sent: native history would stand
+	 * for that entry too, and does not hold it. Resolves false with nothing sent.
 	 */
 	const canCompactBeforeTail = lastSummarizedEntryId !== undefined && recentMessages.length > 0;
 	const sendRemoteCompaction = async (
 		sendWhole: () => Promise<void>,
 		sendPrefix: () => Promise<boolean>,
-	): Promise<void> => {
-		try {
-			await sendWhole();
-		} catch (err) {
-			if (
-				signal?.aborted ||
-				!canCompactBeforeTail ||
-				// OpenAI's `cyber_policy` refusal ends the request it answers, whatever else its text reads as.
-				AIError.isCyberPolicyRefusal(err) ||
-				!AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)
-			) {
-				throw err;
+	): Promise<boolean> => {
+		if (recentBeforeWithheld === undefined) {
+			try {
+				await sendWhole();
+				return true;
+			} catch (err) {
+				if (
+					signal?.aborted ||
+					!canCompactBeforeTail ||
+					// OpenAI's `cyber_policy` refusal ends the request it answers, whatever else its text reads as.
+					AIError.isCyberPolicyRefusal(err) ||
+					!AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)
+				) {
+					throw err;
+				}
+				logger.info("Remote compaction history overflows the context window; compacting before the kept tail", {
+					model: model.id,
+					provider: model.provider,
+					keptMessages: recentMessages.length,
+					error: err instanceof Error ? err.message : String(err),
+				});
+				if (!(await sendPrefix())) throw err;
 			}
-			logger.info("Remote compaction history overflows the context window; compacting before the kept tail", {
-				model: model.id,
-				provider: model.provider,
-				keptMessages: recentMessages.length,
-				error: err instanceof Error ? err.message : String(err),
-			});
-			if (!(await sendPrefix())) throw err;
-			remoteReplayThroughEntryId = lastSummarizedEntryId;
+		} else if (!(await sendPrefix())) {
+			return false;
 		}
+		remoteReplayThroughEntryId = lastSummarizedEntryId;
+		return true;
 	};
 	if (
 		settings.remoteEnabled !== false &&
@@ -2181,7 +2203,7 @@ export async function compact(
 		const whole = await buildV2Input(true);
 		if (whole.remoteHistory.length > 0) {
 			try {
-				await sendRemoteCompaction(
+				usedRemoteCompaction = await sendRemoteCompaction(
 					() => sendV2(whole, !canCompactBeforeTail),
 					async () => {
 						const prefix = await buildV2Input(false);
@@ -2190,7 +2212,6 @@ export async function compact(
 						return true;
 					},
 				);
-				usedRemoteCompaction = true;
 			} catch (err) {
 				// A user/session abort is a cancellation, not a remote failure —
 				// swallowing it here would downgrade Esc into "fall back to local
@@ -2259,7 +2280,7 @@ export async function compact(
 		);
 		if (whole.length > 0) {
 			try {
-				await sendRemoteCompaction(
+				usedRemoteCompaction = await sendRemoteCompaction(
 					() => sendV1(whole, !canCompactBeforeTail),
 					async () => {
 						const prefix = buildOpenAiNativeHistory(
@@ -2273,7 +2294,6 @@ export async function compact(
 						return true;
 					},
 				);
-				usedRemoteCompaction = true;
 			} catch (err) {
 				// A user/session abort is a cancellation, not a remote failure —
 				// swallowing it here would downgrade Esc into "fall back to local
@@ -2299,7 +2319,16 @@ export async function compact(
 	let nativeUsedTokens: number | undefined;
 	let nativeRetainedFiles: AnthropicCompactionFiles[] | undefined;
 	let nativeToolChanges: Record<string, unknown>[] | undefined;
-	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseAnthropicNativeCompaction(model)) {
+	const allMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
+	const originalCut = messagesToSummarize.length + turnPrefixMessages.length;
+	if (
+		!usedRemoteCompaction &&
+		settings.remoteEnabled !== false &&
+		shouldUseAnthropicNativeCompaction(model) &&
+		// This lane may move the cut on. Where that passes the withheld entry, the local summary keeps the prepared cut.
+		(recentBeforeWithheld === undefined ||
+			findAnthropicCompactionCut(allMessages, originalCut) < originalCut + recentBeforeWithheld)
+	) {
 		const previousNative = getPreservedAnthropicCompactionData(previousPreserveData);
 		// Lead with the previous summary as the live context renders it:
 		// natively when this provider wrote it, as text otherwise.
@@ -2334,8 +2363,6 @@ export async function compact(
 					},
 				)
 			: undefined;
-		const allMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
-		const originalCut = messagesToSummarize.length + turnPrefixMessages.length;
 		const nativeCut = findAnthropicCompactionCut(allMessages, originalCut);
 		// Hand-built preparations lacking entry IDs cannot move their persisted
 		// boundary into the tail. Summarizing all is still safe.

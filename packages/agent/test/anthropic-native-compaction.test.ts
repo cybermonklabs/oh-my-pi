@@ -14,6 +14,7 @@ import {
 	shouldUseAnthropicNativeCompaction,
 	shouldUseProviderNativeCompaction,
 	withAnthropicCompactionPreserveData,
+	withholdEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
@@ -488,6 +489,54 @@ describe("compact() Anthropic native lane", () => {
 		);
 		expect(none.firstKeptEntryId).toBe("");
 		expect(calls[0]?.ctx.messages.map(message => message.content)).toEqual(["long history", "no safe boundary"]);
+	});
+
+	test("never advances the cut past an entry the host withholds", async () => {
+		const model = makeAnthropicModel();
+		const { completeImpl } = recordingCompleteImpl(() =>
+			assistantMessage(model, {
+				providerPayload: {
+					type: "anthropicCompaction",
+					provider: "anthropic",
+					content: "summary",
+					signature: "sig",
+				},
+				stopDetails: { type: "compaction" },
+			}),
+		);
+		const timestamp = new Date(0).toISOString();
+		const entry = (id: string, message: AgentMessage): SessionEntry => ({
+			type: "message",
+			id,
+			parentId: null,
+			timestamp,
+			message,
+		});
+		const card: SessionEntry = {
+			type: "custom_message",
+			id: "card",
+			parentId: null,
+			timestamp,
+			customType: "card",
+			content: "undelivered words",
+			display: true,
+		};
+		withholdEntry(card);
+		const preparation = prepareCompaction(
+			[
+				entry("u1", { role: "user", content: "first question", timestamp: 1 }),
+				entry("a1", assistantMessage(model, { content: [{ type: "text", text: "first answer" }], timestamp: 2 })),
+				entry("u2", { role: "user", content: "second question", timestamp: 3 }),
+				card,
+				entry("u3", { role: "user", content: "an addition to it", timestamp: 4 }),
+				entry("a2", assistantMessage(model, { content: [{ type: "text", text: "second answer" }], timestamp: 5 })),
+			],
+			{ ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 },
+			model,
+		);
+		if (!preparation) throw new Error("Expected a compaction preparation");
+		const result = await compact(preparation, model, "sk-ant-test", undefined, undefined, { completeImpl });
+		expect(result.firstKeptEntryId).toBe("u2");
 	});
 
 	test("leads a follow-up compaction with a legacy replay block and replaces it with a signature", async () => {

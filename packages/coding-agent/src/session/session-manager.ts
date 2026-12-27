@@ -1175,6 +1175,8 @@ export interface DurableEntry extends EntryReference {
 
 /** The live journal each binding was made for: ids alone would accept a journal this process has since left. */
 const boundJournals = new WeakMap<JournalBinding, Journal>();
+/** The `journalId` minted for each live journal: a reload before its first confirmation reads a header without it. */
+const mintedJournalIds = new WeakMap<Journal, string>();
 /** The stored line each reference names. */
 const referencedLines = new WeakMap<EntryReference, string>();
 
@@ -1614,6 +1616,10 @@ interface SyncedJournal {
 interface WithheldRow {
 	readonly binding: JournalBinding;
 	readonly rows: SessionEntry[];
+	/** Confirmations of the row under way. While one is, the rows after it wait for their delivery. */
+	confirming: number;
+	confirmed: boolean;
+	/** Delivers the row; unset once it did. */
 	onConfirmed: (() => void) | undefined;
 }
 
@@ -6638,6 +6644,7 @@ export class SessionManager {
 		// Replace (never merge) provenance cell and per-entry provenance classes from the snapshot.
 		this.#journalProvenance = snapshot.provenance;
 		this.#journal = snapshot.journal;
+		this.#keepMintedJournalId();
 		this.#provenanceWholeRevision = snapshot.provenanceWholeRevision;
 		this.#provenancePatchRevision = snapshot.provenancePatchRevision;
 		this.#provenanceInvalid = snapshot.provenanceInvalid;
@@ -7245,6 +7252,7 @@ export class SessionManager {
 	/** Make a {@link LoadedTranscript} this manager's entries, under `header`. */
 	#adoptLoadedTranscript(header: SessionHeader, loaded: LoadedTranscript): void {
 		this.#adoptHeader(header);
+		this.#keepMintedJournalId();
 		this.#history = loaded.history;
 		this.#historyLoad = undefined;
 		this.#entries = loaded.entries;
@@ -7263,7 +7271,8 @@ export class SessionManager {
 			for (let index = 0, count = rows.length; index < count; index++) {
 				const row = rows[index]!;
 				const loadedRow = this.#index.get(row.id);
-				if (!loadedRow || loadedRow === row) continue;
+				// Withheld already: the row itself, or the copy that another row of the same id found.
+				if (!loadedRow || isWithheldEntry(loadedRow)) continue;
 				withholdEntry(loadedRow);
 				rows.push(loadedRow);
 			}
@@ -9066,19 +9075,38 @@ export class SessionManager {
 	 * for before gets its `journalId` here; the first confirmation stores it.
 	 */
 	getJournalBinding(): JournalBinding {
-		this.#header.journalId ??= Bun.randomUUIDv7();
+		let { journalId } = this.#header;
+		if (journalId === undefined) {
+			journalId = mintedJournalIds.get(this.#journal) ?? Bun.randomUUIDv7();
+			mintedJournalIds.set(this.#journal, journalId);
+			this.#header.journalId = journalId;
+		}
 		const binding: JournalBinding = Object.freeze({
 			sessionId: this.#sessionId,
-			journalId: this.#header.journalId,
+			journalId,
 			[journalBindingBrand]: true as const,
 		});
 		boundJournals.set(binding, this.#journal);
 		return binding;
 	}
 
-	/** Whether this manager still writes the journal `binding` names: false after a switch, a fork or a move to a sibling. */
+	/** Give a header read, or copied, before a write stored it the id that bindings of this journal name. */
+	#keepMintedJournalId(): void {
+		const minted = mintedJournalIds.get(this.#journal);
+		if (minted !== undefined) this.#header.journalId ??= minted;
+	}
+
+	/**
+	 * Whether this manager still writes the journal `binding` names: false after a switch, a fork or a move to a sibling,
+	 * and after a reload that found another writer's `journalId` stored.
+	 */
 	holdsJournal(binding: JournalBinding): boolean {
-		return boundJournals.get(binding) === this.#journal && !this.#released && !this.#pendingDrop;
+		return (
+			boundJournals.get(binding) === this.#journal &&
+			binding.journalId === this.#header.journalId &&
+			!this.#released &&
+			!this.#pendingDrop
+		);
 	}
 
 	#assertHoldsJournal(binding: JournalBinding): void {
@@ -9106,14 +9134,24 @@ export class SessionManager {
 	async confirmEntry(reference: EntryReference): Promise<DurableEntry> {
 		const line = referencedLines.get(reference);
 		if (line === undefined) throw new Error("The entry reference was not made by a session manager");
-		await this.#confirmRow(() => {
-			this.#assertHoldsJournal(reference.binding);
-			const entry = this.#index.get(reference.entryId);
-			if (!entry || this.#lineFor(entry) !== line) {
-				throw new Error(`Entry ${reference.entryId} changed after it was referenced`);
+		const withheld = this.#withheldRows.get(this.#index.get(reference.entryId)?.copyOf ?? reference.entryId);
+		if (withheld) withheld.confirming++;
+		try {
+			await this.#confirmRow(() => {
+				this.#assertHoldsJournal(reference.binding);
+				const entry = this.#index.get(reference.entryId);
+				if (!entry || this.#lineFor(entry) !== line) {
+					throw new Error(`Entry ${reference.entryId} changed after it was referenced`);
+				}
+				return { entry, line };
+			});
+			if (withheld) withheld.confirmed = true;
+		} finally {
+			if (withheld) {
+				withheld.confirming--;
+				this.#deliverConfirmedRows();
 			}
-			return { entry, line };
-		});
+		}
 		const durable: DurableEntry = Object.freeze({
 			binding: reference.binding,
 			entryId: reference.entryId,
@@ -9121,14 +9159,13 @@ export class SessionManager {
 			[durableEntryBrand]: true as const,
 		});
 		referencedLines.set(durable, line);
-		this.#reportConfirmed(reference.entryId);
 		return durable;
 	}
 
 	/**
 	 * Append `message` to the journal `binding` names, with its words withheld from every context, compaction and
-	 * summary built from the entries until {@link releaseWithheldRow}. `onConfirmed` runs once, when
-	 * {@link confirmEntry} first finds the row durable, whoever asked.
+	 * summary built from the entries until {@link releaseWithheldRow}. `onConfirmed` runs once, after
+	 * {@link confirmEntry} first finds the row durable, whoever asked, and no earlier row is still being confirmed.
 	 */
 	appendWithheldMessage(
 		binding: JournalBinding,
@@ -9140,7 +9177,7 @@ export class SessionManager {
 		const row = this.#customMessageEntry(message, message.timestamp, message.tag, startsTurn);
 		// Before it is recorded: the append can find a conflict and move this manager to a sibling at once.
 		withholdEntry(row);
-		this.#withheldRows.set(row.id, { binding, rows: [row], onConfirmed });
+		this.#withheldRows.set(row.id, { binding, rows: [row], confirming: 0, confirmed: false, onConfirmed });
 		this.#recordEntry(row);
 		return this.getEntryReference(binding, row.id);
 	}
@@ -9157,12 +9194,18 @@ export class SessionManager {
 		return true;
 	}
 
-	#reportConfirmed(entryId: string): void {
-		const withheld = this.#withheldRows.get(this.#index.get(entryId)?.copyOf ?? entryId);
-		const onConfirmed = withheld?.onConfirmed;
-		if (!withheld || !onConfirmed || !this.holdsJournal(withheld.binding)) return;
-		withheld.onConfirmed = undefined;
-		onConfirmed();
+	/** Deliver the confirmed rows in stored order. A row whose confirmation failed holds up none after it. */
+	#deliverConfirmedRows(): void {
+		for (const withheld of this.#withheldRows.values()) {
+			if (!withheld.confirmed) {
+				if (withheld.confirming > 0) return;
+				continue;
+			}
+			const { onConfirmed } = withheld;
+			if (!onConfirmed || !this.holdsJournal(withheld.binding)) continue;
+			withheld.onConfirmed = undefined;
+			onConfirmed();
+		}
 	}
 
 	/** Take the rows still withheld out of the entries, for another journal to go on without them. */

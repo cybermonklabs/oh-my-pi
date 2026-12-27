@@ -8,6 +8,7 @@ import {
 	findCutPoint,
 	prepareCompaction,
 	type SessionMessageEntry,
+	withholdEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import { createAssistantMessage, createUserMessage } from "./helpers";
@@ -145,5 +146,52 @@ describe("findCutPoint backward scan boundaries", () => {
 			const cut = findCutPoint(entries, new Tokenizer(opus), 0, entries.length, 20_000);
 			expect(cut.firstKeptEntryIndex).toBe(4);
 		});
+	});
+});
+
+describe("prepareCompaction with a withheld entry on the branch", () => {
+	const settings = { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 };
+	const message = (content: SessionMessageEntry["message"]): SessionMessageEntry => ({
+		...base("message"),
+		type: "message",
+		message: content,
+	});
+	const withheldCard = (): CustomMessageEntry => {
+		const card = customMessageEntry("undelivered words");
+		withholdEntry(card);
+		return card;
+	};
+
+	test("keeps the tool call and the result a withheld entry was stored between", () => {
+		const question = message(createUserMessage("first question"));
+		const answer = assistantEntry("first answer");
+		const request = message(createUserMessage("read the file"));
+		const call = message(
+			createAssistantMessage(
+				[{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } }],
+				"toolUse",
+			),
+		);
+		const result = message({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "bytes" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+
+		const preparation = prepareCompaction(
+			[question, answer, request, call, withheldCard(), result, assistantEntry("done")],
+			settings,
+		);
+		expect(preparation?.firstKeptEntryId).toBe(call.id);
+		expect(preparation?.messagesToSummarize).toEqual([question.message, answer.message]);
+		expect(preparation?.turnPrefixMessages).toEqual([request.message]);
+	});
+
+	test("finds nothing to summarize when every message comes after the withheld entry", () => {
+		const entries = [withheldCard(), message(createUserMessage("question")), assistantEntry("answer")];
+		expect(prepareCompaction(entries, settings)).toBeUndefined();
 	});
 });

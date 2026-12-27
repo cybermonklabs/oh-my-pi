@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { redactMemorySecrets } from "../memory-backend/redact";
-import { syncDirectory, writeFileAtomically } from "../utils/atomic-file";
+import { writeFileAtomically } from "../utils/atomic-file";
 import { type HindsightClientApi, HindsightError, REJECTED_PAYLOAD_STATUSES } from "./client";
 
 const QUARANTINE_DIR = "quarantine";
@@ -435,5 +435,16 @@ async function readEvent(file: string, now: number): Promise<Pending | undefined
 		return valid ? { file, event, published } : undefined;
 	} catch {
 		return undefined;
+	}
+}
+
+async function syncDirectory(dir: string): Promise<void> {
+	// Windows cannot open a directory for fsync; file contents are still synced before rename.
+	if (process.platform === "win32") return;
+	const handle = await fs.open(dir, "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
 	}
 }

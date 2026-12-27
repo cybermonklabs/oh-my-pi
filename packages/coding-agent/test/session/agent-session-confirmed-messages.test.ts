@@ -1,12 +1,13 @@
 /**
  * `pi.sendMessageConfirmed` receipts, withheld-until-durable isolation, and pending-row recovery on real file storage.
- * Only the store's sync and the model's replies are scripted, so a case can inspect the session while a row is not
- * durable yet, fails, or recovers.
+ * Only the store's sync and read-back and the model's replies are scripted, so a case can inspect the session while a
+ * row is not durable yet, fails, or recovers.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import { setImmediate } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { getMessageFromEntry } from "@oh-my-pi/pi-agent-core/compaction";
+import { type CompactionPreparation, getMessageFromEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -41,12 +42,13 @@ const TEARDOWN_TIMEOUT_MS = 30_000;
 
 type Delivery = Omit<ConfirmedMessageOptions, "binding">;
 
-/** File storage whose sync waits while it is stalled, or fails while `failure` is set. */
+/** File storage whose sync waits while it is stalled, or fails while `failure` is set, and whose read-back can be held. */
 class ScriptedSyncStorage extends FileSessionStorage {
 	failure: Error | undefined;
 	#stall: PromiseWithResolvers<void> | undefined;
 	#entered = 0;
 	#wanted: { count: number; reached: PromiseWithResolvers<void> } | undefined;
+	#readHold: { words: string; entered: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 
 	stall(): void {
 		this.#stall = Promise.withResolvers<void>();
@@ -56,6 +58,7 @@ class ScriptedSyncStorage extends FileSessionStorage {
 		this.failure = undefined;
 		this.#stall?.resolve();
 		this.#stall = undefined;
+		this.#readHold?.release.resolve();
 	}
 
 	/** Resolves once `count` more syncs have begun. */
@@ -63,6 +66,24 @@ class ScriptedSyncStorage extends FileSessionStorage {
 		const reached = Promise.withResolvers<void>();
 		this.#wanted = { count: this.#entered + count, reached };
 		return reached.promise;
+	}
+
+	/** Hold each read-back of a row that says `words` until `release` settles; its rejection fails the read. */
+	holdReadBack(words: string): { entered: Promise<void>; release: PromiseWithResolvers<void> } {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		this.#readHold = { words, entered, release };
+		return { entered: entered.promise, release };
+	}
+
+	override async readBytesRange(fpath: string, start: number, bytes: number): Promise<Uint8Array> {
+		const read = await super.readBytesRange(fpath, start, bytes);
+		const hold = this.#readHold;
+		if (hold && Buffer.from(read).includes(hold.words)) {
+			hold.entered.resolve();
+			await hold.release.promise;
+		}
+		return read;
 	}
 
 	override async syncDurable(fpath: string): Promise<void> {
@@ -148,6 +169,7 @@ describe("AgentSession confirmed messages", () => {
 			/** Start with a store whose syncs hang. */
 			stalled?: boolean;
 			drainSends?: boolean;
+			keepRecentTokens?: number;
 		} = {},
 	): Promise<Omit<Harness, "send"> & { send: Harness["send"] | undefined }> {
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -185,7 +207,13 @@ describe("AgentSession confirmed messages", () => {
 					streamFn: model.mock.stream,
 				}),
 				sessionManager: manager,
-				settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"todo.enabled": false,
+					...(options.keepRecentTokens !== undefined && {
+						"compaction.keepRecentTokens": options.keepRecentTokens,
+					}),
+				}),
 				modelRegistry: registry,
 				extensionRunner: new ExtensionRunner([extension], runtime, dir.path(), manager, registry),
 				sideStreamFn: async (requestModel, context, streamOptions) => {
@@ -224,6 +252,52 @@ describe("AgentSession confirmed messages", () => {
 	/** The probe rows the transcript file holds. */
 	function storedProbes(manager: SessionManager): FileEntry[] {
 		return parseSessionContent(fs.readFileSync(manager.getSessionFile()!, "utf8")).entries.filter(isProbe);
+	}
+
+	/** The words of the probes the model reads, in its order. */
+	function deliveredProbes(session: AgentSession): unknown[] {
+		return session.messages.flatMap(message =>
+			message.role === "custom" && message.customType === CUSTOM_TYPE ? [message.content] : [],
+		);
+	}
+
+	/** Let another writer take the transcript, so the session's next write moves it to a sibling. */
+	async function moveToSibling(manager: SessionManager): Promise<void> {
+		const file = manager.getSessionFile()!;
+		await Bun.write(
+			file,
+			`${JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "0197f3a0-0000-7000-8000-00000000000e",
+				timestamp: new Date().toISOString(),
+				cwd: dir.path(),
+			})}\n`,
+		);
+		manager.appendCustomEntry("bookkeeping");
+		expect(manager.getSessionFile()).not.toBe(file);
+	}
+
+	/** A session that can lose its journal to another writer while a turn is prepared. */
+	async function startWithContestedPreparation(extension?: ExtensionFactory) {
+		let loseJournal: (() => Promise<void>) | undefined;
+		const started = await start({
+			extension: async pi => {
+				pi.on("before_agent_start", async () => {
+					const lose = loseJournal;
+					loseJournal = undefined;
+					await lose?.();
+				});
+				await extension?.(pi);
+			},
+		});
+		/** Resolves once the next preparation has moved the session to a sibling. */
+		const contestNextPreparation = (): Promise<void> => {
+			const moved = Promise.withResolvers<void>();
+			loseJournal = () => moveToSibling(started.manager).then(moved.resolve, moved.reject);
+			return moved.promise;
+		};
+		return { ...started, contestNextPreparation };
 	}
 
 	const idle: { name: string; delivery: Delivery }[] = [
@@ -321,6 +395,40 @@ describe("AgentSession confirmed messages", () => {
 			{ id: entries[1]!.entryId, details: { id: "two" } },
 			{ id: entries[2]!.entryId, details: { id: "three" } },
 		]);
+	});
+
+	it("delivers confirmed messages in the order of their rows when an earlier one is read back late", async () => {
+		const { session, manager, storage, send } = await start();
+		const binding = manager.getJournalBinding();
+		const readBack = storage.holdReadBack("first card");
+		const first = send({ ...CARD, content: "first card" }, { binding });
+		await readBack.entered;
+		const second = send({ ...CARD, content: "second card" }, { binding });
+		await second.durable;
+		await session.waitForAdmittedSubmissions();
+		expect(deliveredProbes(session)).toEqual([]);
+
+		readBack.release.resolve();
+		await first.durable;
+		await session.waitForAdmittedSubmissions();
+		expect(deliveredProbes(session)).toEqual(["first card", "second card"]);
+	});
+
+	it("delivers a confirmed message once the confirmation of an earlier row has failed", async () => {
+		const { session, manager, storage, send } = await start();
+		const binding = manager.getJournalBinding();
+		const readBack = storage.holdReadBack("first card");
+		const first = send({ ...CARD, content: "first card" }, { binding });
+		await readBack.entered;
+		const second = send({ ...CARD, content: "second card" }, { binding });
+		await second.durable;
+		await session.waitForAdmittedSubmissions();
+		expect(deliveredProbes(session)).toEqual([]);
+
+		readBack.release.reject(Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" }));
+		await expect(first.durable).rejects.toThrow("EIO");
+		await session.waitForAdmittedSubmissions();
+		expect(deliveredProbes(session)).toEqual(["second card"]);
 	});
 
 	it("lets a session_start handler await the row of the turn it starts", async () => {
@@ -499,19 +607,7 @@ describe("AgentSession confirmed messages", () => {
 		await send(CARD, { binding, deliverAs: "steer", triggerTurn: true }).durable;
 		await queued.promise;
 
-		const file = manager.getSessionFile()!;
-		await Bun.write(
-			file,
-			`${JSON.stringify({
-				type: "session",
-				version: 3,
-				id: "0197f3a0-0000-7000-8000-00000000000e",
-				timestamp: new Date().toISOString(),
-				cwd: dir.path(),
-			})}\n`,
-		);
-		manager.appendCustomEntry("bookkeeping");
-		expect(manager.getSessionFile()).not.toBe(file);
+		await moveToSibling(manager);
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
 
 		model.reply(0);
@@ -519,6 +615,104 @@ describe("AgentSession confirmed messages", () => {
 		await session.waitForIdle();
 		expect(model.mock.calls).toHaveLength(1);
 		expect(JSON.stringify(session.messages)).not.toContain(CARD.content);
+		expect(storedProbes(manager)).toEqual([]);
+	});
+
+	const prepared: { name: string; delivery: Delivery }[] = [
+		{ name: "a triggering message", delivery: { triggerTurn: true } },
+		{ name: "an idle aside", delivery: { deliverAs: "aside" } },
+	];
+	for (const { name, delivery } of prepared) {
+		it(`drops ${name} when a conflict moves the session to a sibling while its turn is prepared`, async () => {
+			const { session, manager, model, send, contestNextPreparation } = await startWithContestedPreparation();
+			model.releaseAll();
+			const moved = contestNextPreparation();
+			await send(CARD, { binding: manager.getJournalBinding(), ...delivery }).durable;
+			await moved;
+			await session.waitForIdle();
+			await manager.flush();
+			expect(model.mock.calls).toHaveLength(0);
+			expect(deliveredProbes(session)).toEqual([]);
+			expect(storedProbes(manager)).toEqual([]);
+		});
+	}
+
+	it("drops a next-turn message when a conflict moves the session to a sibling while its turn is prepared", async () => {
+		const { session, manager, model, send, contestNextPreparation } = await startWithContestedPreparation();
+		const prompt = session.prompt("first question");
+		await model.arrived(0);
+		// A queued next-turn message has its turn prepared at once, while the first run still goes on.
+		const moved = contestNextPreparation();
+		await send(CARD, {
+			binding: manager.getJournalBinding(),
+			deliverAs: "nextTurn",
+			triggerTurn: true,
+		}).durable;
+		await moved;
+		model.releaseAll();
+		await prompt;
+		await session.waitForIdle();
+		await manager.flush();
+		expect(model.mock.calls).toHaveLength(1);
+		expect(deliveredProbes(session)).toEqual([]);
+		expect(storedProbes(manager)).toEqual([]);
+	});
+
+	it("drops a next-turn message when a conflict moves the session to a sibling while its prepared turn waits for a run", async () => {
+		const { session, manager, model, send } = await start();
+		const prompt = session.prompt("first question");
+		await model.arrived(0);
+		const waiting = Promise.withResolvers<void>();
+		const waitForIdle = session.agent.waitForIdle.bind(session.agent);
+		const idleWaits = spyOn(session.agent, "waitForIdle").mockImplementation(() => {
+			waiting.resolve();
+			return waitForIdle();
+		});
+		await send(CARD, {
+			binding: manager.getJournalBinding(),
+			deliverAs: "nextTurn",
+			triggerTurn: true,
+		}).durable;
+		await waiting.promise;
+		idleWaits.mockRestore();
+		await moveToSibling(manager);
+		model.releaseAll();
+		await prompt;
+		await session.waitForIdle();
+		await manager.flush();
+		expect(model.mock.calls).toHaveLength(1);
+		expect(deliveredProbes(session)).toEqual([]);
+		expect(storedProbes(manager)).toEqual([]);
+	});
+
+	it("drops an aside when a conflict moves the session to a sibling while its wake turn is prepared", async () => {
+		let atStop: (() => Promise<void>) | undefined;
+		const { session, manager, model, send, contestNextPreparation } = await startWithContestedPreparation(pi => {
+			pi.on("session_stop", async () => {
+				const act = atStop;
+				atStop = undefined;
+				await act?.();
+			});
+		});
+		model.releaseAll();
+		const moved = Promise.withResolvers<void>();
+		// The run has polled for asides for the last time, so this one waits for a turn of its own.
+		atStop = async () => {
+			const receipt = send(CARD, {
+				binding: manager.getJournalBinding(),
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			await receipt.durable;
+			await setImmediate();
+			contestNextPreparation().then(moved.resolve, moved.reject);
+		};
+		await session.prompt("first question");
+		await moved.promise;
+		await session.waitForIdle();
+		await manager.flush();
+		expect(model.mock.calls).toHaveLength(1);
+		expect(deliveredProbes(session)).toEqual([]);
 		expect(storedProbes(manager)).toEqual([]);
 	});
 
@@ -581,4 +775,49 @@ describe("AgentSession confirmed messages", () => {
 		await session.waitForIdle();
 		expect(storedProbes(manager)).toMatchObject([{ id: entry.entryId }]);
 	});
+
+	const cuts: { name: string; firstKept: (preparation: CompactionPreparation) => string }[] = [
+		{ name: "a compaction", firstKept: preparation => preparation.firstKeptEntryId },
+		{
+			name: "an extension's later cut",
+			firstKept: preparation => preparation.recentEntryIds?.at(-1) ?? preparation.firstKeptEntryId,
+		},
+	];
+	for (const { name, firstKept } of cuts) {
+		it(`keeps a card that ${name} finds withheld in the context a resume reads`, async () => {
+			const { session, manager, storage, model, send } = await start({
+				keepRecentTokens: 1,
+				extension: pi => {
+					pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "earlier work",
+							firstKeptEntryId: firstKept(preparation),
+							tokensBefore: preparation.tokensBefore,
+						},
+					}));
+				},
+			});
+			model.releaseAll();
+			await session.prompt("first question");
+			storage.stall();
+			const receipt = send(CARD, { binding: manager.getJournalBinding() });
+			await receipt.admitted;
+			await session.prompt("second question");
+			await session.compact();
+			storage.resume();
+			await receipt.durable;
+			await session.waitForAdmittedSubmissions();
+			await manager.flush();
+
+			const resumed = await SessionManager.open(manager.getSessionFile()!, undefined, new FileSessionStorage());
+			try {
+				const context = JSON.stringify(resumed.buildSessionContext().messages);
+				expect(context).toContain("earlier work");
+				expect(context).not.toContain("first question");
+				expect(context.split(CARD.content)).toHaveLength(2);
+			} finally {
+				await resumed.close();
+			}
+		});
+	}
 });

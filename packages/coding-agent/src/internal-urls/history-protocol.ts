@@ -18,6 +18,7 @@
  * - history://current/full - Full, caller-bound current branch history (experimental)
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { isWithheldEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -386,7 +387,8 @@ function renderRawEntry(lines: string[], entry: SessionEntry): void {
  * Render every persisted entry on the caller's live branch without the
  * compaction filters that shape model context. Each block begins with the
  * durable session-entry id, making references unambiguous across compactions
- * and branch rewinds.
+ * and branch rewinds. An entry the session still withholds from the model is
+ * left out: the agent reads this view.
  */
 export function formatCurrentBranchFullHistory(entries: readonly SessionEntry[]): string {
 	const lines = [
@@ -396,6 +398,7 @@ export function formatCurrentBranchFullHistory(entries: readonly SessionEntry[])
 		"",
 	];
 	for (const entry of entries) {
+		if (isWithheldEntry(entry)) continue;
 		renderRawEntry(lines, entry);
 		lines.push("");
 	}

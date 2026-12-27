@@ -8,7 +8,7 @@ import * as fsp from "node:fs/promises";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionDurabilityUnsupportedError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
@@ -164,6 +164,19 @@ describe("confirmed entries", () => {
 		expect((await open(file)).getJournalBinding().journalId).toBe(binding.journalId);
 	});
 
+	it("stores the id a binding names when the journal is reloaded before its first confirmation", async () => {
+		const manager = create(new FileSessionStorage());
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		const binding = manager.getJournalBinding();
+		await manager.setSessionFile(file);
+
+		await manager.appendEntryConfirmed(binding, "effect");
+		expect(storedRecords(file)[0]).toMatchObject({ type: "session", journalId: binding.journalId });
+		expect(manager.getJournalBinding().journalId).toBe(binding.journalId);
+	});
+
 	it("rejects a row that a conflict recovery stored in a sibling instead", async () => {
 		const manager = create(new FileSessionStorage());
 		const binding = manager.getJournalBinding();
@@ -209,7 +222,7 @@ describe("confirmed entries", () => {
 	});
 
 	it("resolves on SQL storage once the row is committed", async () => {
-		const client = new SQL("sqlite::memory:");
+		const client = new SQL(`sqlite:${dir.join("sessions.db")}`);
 		try {
 			const storage = await SqlSessionStorage.create({ client });
 			const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
@@ -220,6 +233,22 @@ describe("confirmed entries", () => {
 				customType: "effect",
 				data: { id: "42" },
 			});
+			await manager.close();
+		} finally {
+			await client.end();
+		}
+	});
+
+	it("refuses confirmations on a SQLite database that lives in memory", async () => {
+		const client = new SQL("sqlite::memory:");
+		try {
+			const storage: SessionStorage = await SqlSessionStorage.create({ client });
+			const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+			expect(storage.volatile).toBe(true);
+			expect(manager.confirmsRows).toBe(false);
+			await expect(manager.appendEntryConfirmed(manager.getJournalBinding(), "effect")).rejects.toBeInstanceOf(
+				SessionDurabilityUnsupportedError,
+			);
 			await manager.close();
 		} finally {
 			await client.end();

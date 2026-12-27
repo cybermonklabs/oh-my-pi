@@ -3377,6 +3377,8 @@ function appendedHead(lines: readonly string[]): string {
 export class SqlSessionStorage extends IndexedSessionStorage {
 	/** Always set: the SQL backend reads a session part by part. */
 	declare readonly readChunks: NonNullable<IndexedSessionStorage["readChunks"]>;
+	/** `true` on a private SQLite database, which ends with its connection. */
+	readonly volatile: boolean;
 	readonly #backend: SqlSessionStorageBackend;
 	/**
 	 * Set only when the store claims sessions (`claims` on a database other
@@ -3400,6 +3402,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	private constructor(backend: SqlSessionStorageBackend) {
 		super(backend);
 		this.#backend = backend;
+		this.volatile = backend.volatile;
 		// Claims and blob statements run outside the indexed queue, so they wait for a deferred open there.
 		backend.awaitOpen(() => this.pendingOpen());
 		if (!backend.claims) return;
@@ -4109,6 +4112,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Whether this store claims sessions. */
 	get claims(): boolean {
 		return this.#gate !== undefined;
+	}
+
+	/** Whether the database ends with its connection ({@link isPrivateSqliteDatabase}). */
+	get volatile(): boolean {
+		return this.#sqlitePrivate;
 	}
 
 	/** {@link SessionStorageBackend.scopeReads}: `"scan"` on PostgreSQL without an index on `path COLLATE "C"`. */
