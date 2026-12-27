@@ -448,7 +448,7 @@ export class PythonKernel extends BaseKernel {
 					const probed = await probePythonKernelAvailabilityCached(options.cwd, undefined, { settings, signal });
 					throwIfAborted(signal, "Python kernel start");
 					if (!probed.ok || !probed.runtime) throw new Error(probed.reason ?? "Python kernel unavailable");
-					runtime = probed.runtime;
+					runtime = rebasePythonRuntime(probed.runtime, settingsPythonEnv(settings));
 				}
 			}
 		}

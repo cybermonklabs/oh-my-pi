@@ -9,6 +9,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import * as probe from "@oh-my-pi/pi-coding-agent/eval/probe";
 import { executePythonWithKernel } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
+import * as pythonRuntime from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
 import { __resetShellConfigCacheForTests, refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
@@ -53,8 +54,10 @@ describe.skipIf(!PYTHON)("Python kernel environment from the shell config", () =
 		tempDir.removeSync();
 	});
 
-	async function readKernelEnv(): Promise<Record<string, string | null>> {
-		const kernel = await PythonKernel.start({ cwd: tempDir.path(), interpreter: PYTHON ?? undefined });
+	async function readKernelEnv(
+		options: { interpreter?: string } = { interpreter: PYTHON ?? undefined },
+	): Promise<Record<string, string | null>> {
+		const kernel = await PythonKernel.start({ cwd: tempDir.path(), ...options });
 		try {
 			const result = await executePythonWithKernel(kernel, READ_KEYS);
 			expect(result.exitCode).toBe(0);
@@ -83,17 +86,34 @@ describe.skipIf(!PYTHON)("Python kernel environment from the shell config", () =
 		expect((await readKernelEnv()).ALPHA_SESSION_ID).toBe("ses_second");
 	}, 30_000);
 
-	it("uses refreshed session values when the shell config changes during availability probing", async () => {
-		const probeCandidates = probe.probeCandidates;
-		vi.spyOn(probe, "probeCandidates").mockImplementationOnce(async (candidates, options) => {
-			const result = await probeCandidates(candidates, options);
-			expect(candidates[0].env.ALPHA_SESSION_ID).toBe("ses_first");
-			// Refresh before the awaited probe returns, after it captured the old environment.
-			process.env.ALPHA_SESSION_ID = "ses_second";
-			refreshShellConfigCache();
-			return result;
-		});
+	it.each([
+		["availability probing", false],
+		["multi-interpreter probing after a skipped availability check", true],
+	] as const)(
+		"uses refreshed session values when the shell config changes during %s",
+		async (_phase, skipAvailabilityCheck) => {
+			if (skipAvailabilityCheck) {
+				process.env.PI_PYTHON_SKIP_CHECK = "1";
+				vi.spyOn(pythonRuntime, "enumeratePythonRuntimes").mockImplementation((cwd, baseEnv) => {
+					const runtime = pythonRuntime.resolveExplicitPythonRuntime(PYTHON!, cwd, baseEnv);
+					// Both candidates use the installed Python so this branch needs no second installation.
+					return [runtime, { ...runtime, env: { ...runtime.env } }];
+				});
+			}
 
-		expect((await readKernelEnv()).ALPHA_SESSION_ID).toBe("ses_second");
-	}, 30_000);
+			const probeCandidates = probe.probeCandidates;
+			vi.spyOn(probe, "probeCandidates").mockImplementationOnce(async (candidates, options) => {
+				const result = await probeCandidates(candidates, options);
+				expect(candidates[0].env.ALPHA_SESSION_ID).toBe("ses_first");
+				// Refresh before the awaited probe returns, after it captured the old environment.
+				process.env.ALPHA_SESSION_ID = "ses_second";
+				refreshShellConfigCache();
+				return result;
+			});
+
+			const options = skipAvailabilityCheck ? {} : { interpreter: PYTHON ?? undefined };
+			expect((await readKernelEnv(options)).ALPHA_SESSION_ID).toBe("ses_second");
+		},
+		30_000,
+	);
 });
