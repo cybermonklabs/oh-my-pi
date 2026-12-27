@@ -89,8 +89,10 @@ function sessionIdArgs(dir: string, id = SESSION_ID) {
 /**
  * Run the real CLI entry point with `sessionDir` as its session store and a home of its own: the agent
  * directory, `HOME` and the XDG roots all point into one temporary directory, so the launch writes
- * nothing (presence records, logs, caches) under the developer's real home. Pass `home` to share one
- * home across launches, and `env` for extra variables.
+ * nothing (presence records, logs, caches) under the developer's real home. It inherits no other
+ * variable: provider keys, an auth broker's address or a shared session store would have the launch
+ * ask a real model and store its session there. HTTPS goes to a port that answers nothing. Pass `home`
+ * to share one home across launches, and `env` for extra variables.
  */
 async function launch(
 	args: string[],
@@ -102,13 +104,18 @@ async function launch(
 	const proc = Bun.spawn([process.execPath, cliEntry, "--no-extensions", "--session-dir", sessionDir, ...args], {
 		cwd: sessionDir,
 		env: {
-			...process.env,
+			PATH: process.env.PATH,
+			TMPDIR: process.env.TMPDIR,
 			HOME: root,
 			PI_CODING_AGENT_DIR: path.join(root, "agent"),
 			XDG_CONFIG_HOME: path.join(root, "config"),
 			XDG_DATA_HOME: path.join(root, "data"),
 			XDG_STATE_HOME: path.join(root, "state"),
 			XDG_CACHE_HOME: path.join(root, "cache"),
+			// The directory of the session locks: this test process holds one that the launch must meet.
+			PI_TEST_SESSION_OWNERS_DIR: process.env.PI_TEST_SESSION_OWNERS_DIR,
+			HTTPS_PROXY: "http://127.0.0.1:1",
+			NO_PROXY: "127.0.0.1",
 			...options.env,
 		},
 		stdin: "ignore",
