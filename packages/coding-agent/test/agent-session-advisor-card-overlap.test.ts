@@ -855,8 +855,12 @@ it("a stop that begins after queueing keeps the card out of a later prompt befor
  *
  * `stops` runs the same hand-back under overlapping stops, which do not close the window by
  * themselves: each stop's sweep ran while the take, not the queue, still held the card.
+ *
+ * `rollback` reaches the queue's FOURTH way in. A session switch clears the queue first, so the
+ * take's card goes to that switch's rollback snapshot rather than the queue; a switch that then
+ * fails to open its target restores the snapshot to the live queue, while the stop is unwinding.
  */
-async function handbackScene(options: { interveningPrompt: boolean; stops: number }) {
+async function handbackScene(options: { interveningPrompt: boolean; rollback?: boolean; stops: number }) {
 	const temp = TempDir.createSync("@pi-advisor-card-handback-");
 	const auth = await AuthStorage.create(":memory:");
 	auth.keys.setRuntime("anthropic", "test-key");
@@ -872,6 +876,10 @@ async function handbackScene(options: { interveningPrompt: boolean; stops: numbe
 	const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 	let stops = 0;
 	const callLog: string[] = [];
+	// The switch's open, held so its rollback lands while the stop is still unwinding.
+	const opening = Promise.withResolvers<void>();
+	const releaseOpen = Promise.withResolvers<void>();
+	const refusedOpen = new Error("Synthetic failure opening the switch target");
 
 	const compaction = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
 	const compactionSpy = spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded");
@@ -881,10 +889,13 @@ async function handbackScene(options: { interveningPrompt: boolean; stops: numbe
 		this: GoalRuntime,
 		abortOptions?: { reason?: "interrupted" | "internal" },
 	): Promise<void> {
-		const index = stops++;
-		if (index < options.stops) {
-			settling[index]?.resolve();
-			await release[index]?.promise;
+		// A switch's own internal abort is not one of the stops this scene holds.
+		if (!options.rollback || abortOptions?.reason !== "internal") {
+			const index = stops++;
+			if (index < options.stops) {
+				settling[index]?.resolve();
+				await release[index]?.promise;
+			}
 		}
 		return onTaskAborted.call(this, abortOptions);
 	});
@@ -914,6 +925,7 @@ async function handbackScene(options: { interveningPrompt: boolean; stops: numbe
 
 	const sessionManager = SessionManager.inMemory();
 	const append = spyOn(sessionManager, "appendCustomMessageEntry");
+	const openSpy = spyOn(sessionManager, "setSessionFile");
 	const session = new AgentSession({
 		agent,
 		sessionManager,
@@ -926,6 +938,7 @@ async function handbackScene(options: { interveningPrompt: boolean; stops: numbe
 		temp,
 		restore: () => {
 			append.mockRestore();
+			openSpy.mockRestore();
 			compactionSpy.mockRestore();
 			stopSpy.mockRestore();
 		},
@@ -958,6 +971,18 @@ async function handbackScene(options: { interveningPrompt: boolean; stops: numbe
 		queued: 0,
 	});
 
+	let switching: Promise<boolean | Error> | undefined;
+	if (options.rollback) {
+		openSpy.mockImplementationOnce(async () => {
+			opening.resolve();
+			await releaseOpen.promise;
+			throw refusedOpen;
+		});
+		switching = session.switchSession(temp.join("other-session.jsonl")).catch((error: Error) => error);
+		void switching.catch(noop);
+		await withTimeout(opening.promise, BOUND_MS, "The switch never reached its target's open");
+	}
+
 	const aborts: Promise<void>[] = [];
 	for (let index = 0; index < options.stops; index++) {
 		const abort = session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -969,6 +994,13 @@ async function handbackScene(options: { interveningPrompt: boolean; stops: numbe
 	// The held prompt ends unclaimed and hands the card back while the stops are still unwinding.
 	releaseTake.resolve();
 	await withTimeout(holding, BOUND_MS, "The unclaimed prompt never returned its take");
+	if (switching) {
+		// The switch's clear came after the take, so the card went to its rollback snapshot, not the
+		// queue. The failed open puts it back in the queue - the entry this row is here for.
+		expect({ queued: session.queuedMessageCount, recorded: advice() }).toEqual({ queued: 0, recorded: [] });
+		releaseOpen.resolve();
+		expect(await withTimeout(switching, BOUND_MS, "The switch never rolled back")).toBe(refusedOpen);
+	}
 	expect({ queued: session.queuedMessageCount, recorded: advice() }).toEqual({ queued: 1, recorded: [] });
 
 	if (options.interveningPrompt) {
@@ -1001,6 +1033,14 @@ it("an unclaimed take returned during a stop remains reserved for replay despite
 
 it("an unclaimed take returned while two stops overlap stays reserved for the replay", async () => {
 	expect(await handbackScene({ interveningPrompt: true, stops: 2 })).toEqual({
+		calls: "queued,next",
+		recordedAfterReplay: [undefined],
+		recordedBeforeReplay: [],
+	});
+}, 30_000);
+
+it("a failed switch restores a card during a stop and a later prompt leaves it for the replay", async () => {
+	expect(await handbackScene({ interveningPrompt: true, rollback: true, stops: 1 })).toEqual({
 		calls: "queued,next",
 		recordedAfterReplay: [undefined],
 		recordedBeforeReplay: [],
