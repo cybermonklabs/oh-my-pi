@@ -893,6 +893,12 @@ export interface LeaseProcessConfig {
 	durable?: boolean;
 	/** Child-local killed-holder transition: keep the caller's wait, then age by `ms` after its real wait callback. */
 	ageLeaseOnWait?: { adapter: "postgres" | "mysql"; ms: number };
+	/**
+	 * The wait of each claim whose caller asked for one, in place of the caller's. A case sets it to its own limit when
+	 * no claim may wait and a waiting one would say nothing: the limit starts before the claim's wait and is no longer
+	 * than it, so a claim that waited ends the case at the limit, never by its success.
+	 */
+	claimWaitMs?: number;
 }
 
 /** What a {@link LeaseProcess} answers each command with. */
