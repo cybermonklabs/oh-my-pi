@@ -92,6 +92,20 @@ describe("subagent warning injection", () => {
 		expect(message.missingYield).toBeUndefined();
 	});
 
+	it.each([
+		["initial", SUBAGENT_WARNING_MISSING_YIELD],
+		["wake", SUBAGENT_WARNING_MISSING_YIELD_WAKE],
+	] as const)("keeps malformed-schema prose successful with %s warning metadata", (missingYield, warning) => {
+		const result = finalize({ rawOutput: "plain text notes", outputSchema: "", missingYield });
+		expect(result).toMatchObject({
+			exitCode: 0,
+			rawOutput: `${warning}\n\nplain text notes`,
+			stderr: warning,
+			hasYield: false,
+			missingYield,
+		});
+	});
+
 	it("does not inject missing-submit warning when execution exits non-zero", () => {
 		const result = finalize({
 			exitCode: 1,

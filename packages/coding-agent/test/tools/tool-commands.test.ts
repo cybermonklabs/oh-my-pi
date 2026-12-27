@@ -315,6 +315,29 @@ describe("dispatchToolCommand", () => {
 		expect(dispatch).toMatchObject({ tool: "lenient_closed", exitCode: 0 });
 	});
 
+	it("executes original lenient closed-schema arguments after repair still fails", async () => {
+		const closedSchema = type({ q: "string", "+": "reject" });
+		const seen: unknown[] = [];
+		const lenient: AgentTool<typeof closedSchema> = {
+			name: "lenient_mismatch",
+			label: "lenient_mismatch",
+			description: "lenient_mismatch fixture",
+			parameters: closedSchema,
+			lenientArgValidation: true,
+			async execute(_id, args) {
+				seen.push(args);
+				return { content: [{ type: "text", text: "tool-owned refusal" }] };
+			},
+		};
+		const original = { wrong: 1 };
+		// Repair deletes `wrong`, but cannot supply required `q`, so the tool must judge the original arguments.
+		const { result, dispatch } = await fixture(lenient).run(original);
+		expect(seen).toEqual([{ wrong: 1 }]);
+		expect(original).toEqual({ wrong: 1 });
+		expect(result.content).toEqual([{ type: "text", text: "tool-owned refusal" }]);
+		expect(dispatch).toMatchObject({ tool: "lenient_mismatch", exitCode: 0 });
+	});
+
 	it("records validated args and the effective tier when a decorator changes execution", async () => {
 		const peek = queryTool("peek", [], {
 			approval: args =>
