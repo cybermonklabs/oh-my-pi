@@ -273,6 +273,10 @@ describe.skipIf(!REDIS_URL)("/restart on a store that takes no ownership lease",
 
 		const relaunch = await restartLaunchArgv(launch, manager, launchArgv);
 		expect(relaunch).toContain(`--allow-unleased-resume=${launch.id}`);
+		// A real `/restart` execs this process away, so nothing of it is a live writer when the next one opens
+		// the session. The teardown ran above; this ends the manager too, and the check is the control for it.
+		await manager.close();
+		expect(SessionManager.holdsJournalForWriting(launch.file, storage)).toBe(false);
 
 		// Between the teardown and the reopen another session lands at the key the relaunch names. The opt-in
 		// was for the session that was there, and says so, so the new process refuses this one.
@@ -280,9 +284,54 @@ describe.skipIf(!REDIS_URL)("/restart on a store that takes no ownership lease",
 		await storage.writeText(launch.file, transcript(replacement, "replacement", launch.cwd));
 		await storage.drain();
 
-		await expect(createSessionManager(parseArgs(relaunch), launch.cwd, launch.settings)).rejects.toThrow(
-			refusal(replacement),
+		// Named rather than asserted as a rejection, so a failure says which session was opened instead.
+		const outcome = await createSessionManager(parseArgs(relaunch), launch.cwd, launch.settings).then(
+			opened => `opened ${opened?.getSessionId()}`,
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
 		);
+		expect(outcome).toBe(refusal(replacement));
 		expect(await storage.readText(launch.file)).toBe(transcript(replacement, "replacement", launch.cwd));
+	});
+});
+
+describe.skipIf(!REDIS_URL)("a fork of a session resumed with the opt-in", () => {
+	it("keeps no consent for the session it forked off, so a switch back to it is refused", async () => {
+		const launch = await leaselessLaunch();
+		const manager = await createSessionManager(
+			parseArgs(["--resume", launch.id, "--allow-unleased-resume"]),
+			launch.cwd,
+			launch.settings,
+		);
+		if (!manager) throw new Error("expected the opted-in resume to open the stored session");
+		const modelRegistry = new ModelRegistry(launch.authStorage);
+		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+		// A session built here, not through the SDK: the SDK's own writer takes an entry-point claim that judges
+		// the switch a second time, and this is the route whose only leaseless check is the stored consent.
+		const session = new AgentSession({
+			agent: new core.Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: manager,
+			settings: launch.settings,
+			modelRegistry,
+			toolRegistry: new Map(),
+			rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
+		});
+		cleanups.push(() => session.dispose());
+		await appendTurn(manager);
+		// The control: while this session holds the one its opt-in was for, going back to it is allowed, so the
+		// refusal below is the fork's doing and not a switch this session could never make.
+		expect(await session.switchSession(launch.file, { keepModel: true })).toBe(true);
+		expect(manager.getSessionId()).toBe(launch.id);
+
+		// A fork mints a new session; the opt-in that opened its source was for the source alone.
+		expect(await manager.fork()).toBeDefined();
+		expect(manager.getSessionId()).not.toBe(launch.id);
+
+		// Named rather than asserted as a rejection, so a failure says what the switch did instead.
+		const outcome = await session.switchSession(launch.file, { keepModel: true }).then(
+			switched => `switched ${switched} onto ${manager.getSessionId()}`,
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		expect(outcome).toBe(refusal(launch.id));
 	});
 });
