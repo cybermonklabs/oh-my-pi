@@ -4,6 +4,7 @@ import { getLogsDir, postmortem } from "@oh-my-pi/pi-utils";
 import { AgentSideConnection, ndJsonStream, type Stream } from "@oh-my-pi/pi-utils/acp";
 import type { ExtensionUIContext } from "../../extensibility/extensions/types";
 import type { AgentSession } from "../../session/agent-session";
+import type { SessionManager } from "../../session/session-manager";
 import { AcpAgent } from "./acp-agent";
 
 /** Session and deferred tool UI hook created for an ACP client workspace. */
@@ -12,16 +13,20 @@ export interface AcpSessionHandle {
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 }
 
+/** What an ACP request asks of the session created for it. */
+export interface AcpSessionRequest {
+	interactivePrompts?: boolean;
+	/** Creates the session's storage in the factory's session directory, in place of a new session under a new ID. */
+	createSessionManager?: (sessionDir: string | undefined) => Promise<SessionManager>;
+}
+
 /**
  * Creates sessions requested by an ACP client.
  *
  * Session-only results remain supported for embedders that do not need the
  * deferred interactive-prompt bridge.
  */
-export type AcpSessionFactory = (
-	cwd: string,
-	options?: { interactivePrompts?: boolean },
-) => Promise<AgentSession | AcpSessionHandle>;
+export type AcpSessionFactory = (cwd: string, options?: AcpSessionRequest) => Promise<AgentSession | AcpSessionHandle>;
 
 /** Creates an ACP connection and exposes its agent when process-level teardown must own it. */
 export function createAcpConnection(

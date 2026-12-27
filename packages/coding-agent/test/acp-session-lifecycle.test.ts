@@ -5,6 +5,7 @@
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { Api } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -353,6 +354,95 @@ describe("reopening a stored session", () => {
 		expect(refused).toMatchObject({ code: -32603, data: { reason: "session_unreadable" } });
 		expect(refused?.message).toContain("header is missing or malformed");
 		expect(await Bun.file(file).text()).toBe(damaged);
+	});
+});
+
+describe("opening a session under an ID the client chose", () => {
+	const CHOSEN = "019ea530-5e55-7000-8000-00000000ac01";
+	const chosen = (sessionId: unknown) => ({ mcpServers: [], _meta: { omp: { sessionId } } });
+
+	it("has that ID when its plugins start, and is resumed by it after a restart", async () => {
+		// A host that registers the ID before it starts the agent has its plugins refused under any other.
+		const world = await createWorld();
+		const heard: Heard[] = [];
+		const host = world.start({ plugin: recorder(heard) });
+		const opened = await host.agent.newSession({ cwd: world.dirA, ...chosen(CHOSEN) });
+		expect(opened.sessionId).toBe(CHOSEN);
+		expect(heard).toEqual([{ event: "session_start", session: CHOSEN, cwd: world.dirA, wrote: true }]);
+		await host.prompt(CHOSEN, "remember the word PELICAN");
+		await host.agent.dispose();
+
+		const next = world.start();
+		await next.agent.resumeSession({ sessionId: CHOSEN, cwd: world.dirA, mcpServers: [] });
+		await next.prompt(CHOSEN, "which word?");
+		expect(world.requests.at(-1)?.text).toContain("PELICAN");
+	});
+
+	it("is refused when a stored session has the ID, and that session is left as it was", async () => {
+		// Opening a second one would split the conversation, and a resume by the ID could then find either.
+		const world = await createWorld();
+		const sessionId = await storeSession(world);
+		const file = await world.fileOf(sessionId);
+		const before = await Bun.file(file).text();
+		const host = world.start();
+		const error = await refusal(host.agent.newSession({ cwd: world.dirB, ...chosen(sessionId) }));
+		expect(error).toMatchObject({ code: -32602, data: { reason: "session_exists" } });
+		expect(await world.fileOf(sessionId)).toBe(file);
+		expect(await Bun.file(file).text()).toBe(before);
+	});
+
+	it("is refused as unreadable when the ID names a stored session that is damaged", async () => {
+		// The listing skips a damaged file, so the ID looks free while its conversation is still on disk.
+		const world = await createWorld();
+		const sessionId = await storeSession(world);
+		const file = await world.fileOf(sessionId);
+		await Bun.write(file, (await Bun.file(file).text()).slice(0, 40));
+		const host = world.start();
+		const error = await refusal(host.agent.newSession({ cwd: world.dirA, ...chosen(sessionId) }));
+		expect(error).toMatchObject({ code: -32603, data: { reason: "session_unreadable" } });
+		expect(await findSessionFiles(sessionId)).toEqual([file]);
+	});
+
+	it("is refused while another process has the ID, and nothing is stored under it", async () => {
+		// After a restart the old agent can still be alive: two that write one session would each lose the other's turns.
+		const world = await createWorld();
+		const storage = path.resolve(import.meta.dir, "../src/session/session-storage.ts");
+		const holder = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import { tryAcquireSessionLease } from ${JSON.stringify(storage)};
+				console.log(tryAcquireSessionLease("${CHOSEN}") ? "held" : "refused");
+				await Bun.stdin.text();`,
+			],
+			// Named, so that the child gets the directory of the session locks, which this process set after it started.
+			{ env: { ...process.env }, stdin: "pipe", stdout: "pipe" },
+		);
+		try {
+			const { value } = await holder.stdout.getReader().read();
+			expect(new TextDecoder().decode(value).trim()).toBe("held");
+			const host = world.start();
+			const error = await refusal(host.agent.newSession({ cwd: world.dirA, ...chosen(CHOSEN) }));
+			expect(error).toMatchObject({ code: -32603, data: { reason: "session_open_elsewhere" } });
+			expect(await findSessionFiles(CHOSEN)).toEqual([]);
+		} finally {
+			holder.kill();
+			await holder.exited;
+		}
+	});
+
+	it.each([
+		["a number", 7],
+		["a path", "../../outside"],
+		["an upper-case UUID", CHOSEN.toUpperCase()],
+		["an empty string", ""],
+	])("refuses %s as an ID and creates no session", async (_kind, sessionId) => {
+		// The ID becomes part of a file name, and a stored ID is matched exactly, so a near miss is never found again.
+		const world = await createWorld();
+		const host = world.start();
+		const error = await refusal(host.agent.newSession({ cwd: world.dirA, ...chosen(sessionId) }));
+		expect(error?.code).toBe(-32602);
+		expect(host.created()).toBe(0);
 	});
 });
 

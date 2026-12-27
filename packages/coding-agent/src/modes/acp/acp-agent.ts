@@ -73,6 +73,7 @@ import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "
 import type { UsageStatistics } from "../../session/session-entries";
 import { findSessionFiles, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { readSessionHeaderId } from "../../session/session-loader";
+import { CANONICAL_SESSION_ID_RE } from "../../session/session-id-format";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -103,6 +104,7 @@ import {
 } from "../../tts/models";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
+import type { AcpSessionRequest } from "./acp-mode";
 import {
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
@@ -225,6 +227,20 @@ function requestedModelId(meta: LoadSessionRequest["_meta"]): string | undefined
 		throw RequestError.invalidParams({ param: "_meta.omp.model" }, "_meta.omp.model must be a provider/id string");
 	}
 	return model;
+}
+
+/** `_meta.omp.sessionId` of `session/new`: the ID the client chose for the session. */
+function requestedSessionId(meta: NewSessionRequest["_meta"]): string | undefined {
+	const omp = meta?.omp;
+	const sessionId = typeof omp === "object" && omp !== null && "sessionId" in omp ? omp.sessionId : undefined;
+	if (sessionId === undefined || sessionId === null) return undefined;
+	if (typeof sessionId !== "string" || !CANONICAL_SESSION_ID_RE.test(sessionId)) {
+		throw RequestError.invalidParams(
+			{ param: "_meta.omp.sessionId" },
+			"_meta.omp.sessionId must be a lowercase UUID",
+		);
+	}
+	return sessionId;
 }
 
 /**
@@ -622,10 +638,7 @@ type AcpSessionHandle = {
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 };
 
-type CreateAcpSession = (
-	cwd: string,
-	options?: { interactivePrompts?: boolean },
-) => Promise<AgentSession | AcpSessionHandle>;
+type CreateAcpSession = (cwd: string, options?: AcpSessionRequest) => Promise<AgentSession | AcpSessionHandle>;
 
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
 	session: AgentSession;
@@ -1276,7 +1289,8 @@ export class AcpAgent implements Agent {
 
 	async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#createNewSessionRecord(params.cwd, params.mcpServers);
+		const sessionId = requestedSessionId(params._meta);
+		const record = await this.#createNewSessionRecord(params.cwd, params.mcpServers, sessionId);
 		const response: NewSessionResponse = {
 			sessionId: record.protocolSessionId,
 			configOptions: this.#buildConfigOptions(record.session),
@@ -2283,10 +2297,49 @@ export class AcpAgent implements Agent {
 		);
 	}
 
-	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+	/** Create the storage of a new session under the ID its client chose, or say why the ID is not free. */
+	async #createSessionManager(
+		cwd: string,
+		sessionDir: string | undefined,
+		sessionId: string,
+	): Promise<SessionManager> {
+		// The listing skips a damaged file, so its ID would look free here and never be found again.
+		const damage = await storedSessionDamage(sessionId);
+		if (damage) throw sessionUnreadable(sessionId, damage);
+		const creation = await SessionManager.createWithSessionId(
+			cwd,
+			sessionDir,
+			sessionId,
+			async () => (await this.#findStoredSession(sessionId, cwd)) !== undefined,
+		);
+		switch (creation.status) {
+			case "created":
+				return creation.manager;
+			case "held":
+				throw RequestError.invalidParams(
+					{ uri: sessionId, reason: "session_exists" },
+					`session ${sessionId} exists; open it with session/resume or session/load`,
+				);
+			case "owned-elsewhere":
+				throw RequestError.internalError(
+					{ uri: sessionId, reason: "session_open_elsewhere" },
+					`session ${sessionId} is open in another running omp process`,
+				);
+		}
+	}
+
+	async #createNewSessionRecord(
+		cwd: string,
+		mcpServers: McpServer[],
+		sessionId: string | undefined,
+	): Promise<ManagedSessionRecord> {
+		const directory = path.resolve(cwd);
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#createSession(path.resolve(cwd), {
+			await this.#createSession(directory, {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
+				...(sessionId === undefined
+					? {}
+					: { createSessionManager: dir => this.#createSessionManager(directory, dir, sessionId) }),
 			}),
 		);
 		try {

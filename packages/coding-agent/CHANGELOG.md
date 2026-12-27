@@ -7,6 +7,7 @@
 - ACP: a client that declares `_meta.omp.turnReports` in `initialize` is told the start and end of every turn with `_omp/turn/start` and `_omp/turn/end`, including whether more work is owed and a typed reason when the turn failed; declaring `_meta.omp.agentTurns` as well lets the turns the agent starts by itself — a plugin's message, a finished background job, an IRC wake — run and stream to the client, where before they were held back because ACP has no update that says a turn began without a prompt. A client that declares neither sees no change.
 - ACP: `session/load` and `session/resume` take `_meta.omp.model` (`provider/id`) and reopen the session under that model instead of its saved one
 - Added `--session-id <uuid>` to resume the session with that id or start a new one under it, so a launcher can record the id before the first launch and run the same command every time; it is refused before any model call while another running omp has that session open, and beside `--resume`, `--restore`, `--continue`, `--fork`, `--no-session`, `--from-claude`, `--from-codex` or `--mode acp`
+- ACP: `session/new` takes `_meta.omp.sessionId`, a lowercase UUID, and opens the session under that ID, so a client can record the ID before the agent starts; an ID that a stored session has is refused with `data.reason` `session_exists`
 - ACP: `_omp/session/compact` and `_omp/session/handoff` shorten a session and answer with a typed result, so a client can tell a refusal from a success without reading the text `/compact` and `/handoff` print
 
 ### Fixed
