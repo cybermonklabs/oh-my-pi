@@ -1132,7 +1132,9 @@ impl GitRepo {
 		// nonrelocatable-directory policy to every backend's disposable copy,
 		// independently of Git's ignore rules.
 		let mut excluded = prune_nonrelocatable_clone_dirs(path, &current)?;
-		// Restore target-tracked entries beneath checkouts the clone omitted.
+		// What the target tracks below a checkout the clone left out (a
+		// submodule's gitlink, files tracked beside a nested `.git`) is
+		// restored like a nonrelocatable directory's tracked files.
 		excluded.extend(left_out.iter().cloned());
 		if keep_changes {
 			// Environment artifacts and other checkouts are never carried,
@@ -1314,7 +1316,8 @@ impl GitRepo {
 			.map_err(|err| Error::backend("git worktree add", err))?;
 		// The clone carried only what the source tracks or ignores, and the
 		// target can leave unignored a path the source ignores. Only now are
-		// the target's ignore files and index in place. Keep target-ignored
+		// the target's ignore files and index in place. Clean this fresh clone
+		// through the existing repository-safe walk; keep target-ignored
 		// caches, including those with read-only entries.
 		linked.clean_with(&CleanOptions::default(), |full| force_remove(path, full))
 	}
@@ -1370,12 +1373,11 @@ impl GitRepo {
 	}
 
 	/// Prune linked-worktree administration entries whose back-reference
-	/// vanished. As `git worktree prune`, a locked entry is kept and a
-	/// relative `gitdir` is read from the entry's own directory. Stricter
-	/// than git, a final symlink is never followed (git follows one in a
-	/// relative `gitdir`), and an entry it cannot judge (an unreadable
-	/// `gitdir`, a target whose lookup fails other than with "not found")
-	/// and a file in place of an entry's directory are kept.
+	/// vanished. As `git worktree prune`, a locked entry is kept. Stricter
+	/// than git, an entry is pruned only when its back-reference is known to
+	/// be gone: a relative `gitdir`, an unreadable one, a target whose lookup
+	/// fails other than with "not found", and a file in place of an entry's
+	/// directory keep it, and a final symlink is never followed.
 	pub fn worktree_prune(&self) -> Result<()> {
 		let root = self.info().common_dir.join("worktrees");
 		let Ok(entries) = fs::read_dir(&root) else {
@@ -1393,12 +1395,13 @@ impl GitRepo {
 
 /// Whether a `worktrees/<id>` administration entry may be pruned.
 ///
-/// `locked` and the `gitdir` target are tested without following a final
-/// symlink: a dangling link is something there, not something gone. Git does
-/// the same for `locked` and an absolute target, but resolves a relative
-/// target through its last symlink first. A relative `gitdir` (git writes one
-/// with `worktree.useRelativePaths`) is joined to the entry's directory, as
-/// git joins it. Anything under `worktrees/` that is not a directory is kept.
+/// `locked` and an absolute `gitdir` target are tested without following a
+/// final symlink, as git tests them: a dangling link is something there, not
+/// something gone. A relative `gitdir` (git writes one with
+/// `worktree.useRelativePaths`) keeps the entry: git resolves it through its
+/// last symlink, which this check never follows, so the check cannot tell
+/// that its checkout is gone. Anything under `worktrees/` that is not a
+/// directory is kept.
 fn worktree_entry_is_dead(entry: &Path) -> bool {
 	if !entry.is_dir() || !is_not_found(fs::symlink_metadata(entry.join("locked"))) {
 		return false;
@@ -1411,7 +1414,7 @@ fn worktree_entry_is_dead(entry: &Path) -> bool {
 	if back.as_os_str().is_empty() {
 		return true;
 	}
-	is_not_found(fs::symlink_metadata(entry.join(back)))
+	back.is_absolute() && is_not_found(fs::symlink_metadata(back))
 }
 
 /// Whether a metadata lookup found nothing at its path (any other error means
@@ -2539,7 +2542,9 @@ fn is_dotenv(name: &OsStr) -> bool {
 		.is_some_and(|name| name == ".env" || name.starts_with(".env."))
 }
 
-/// Whether a directory contains source-bound environment or build paths.
+/// Whether `dir` is a directory a clone cannot relocate, as its files name
+/// their own path: a Python virtual environment (`pyvenv.cfg`) or a build
+/// directory holding `CMakeCache.txt`.
 fn is_nonrelocatable_dir(dir: &Path) -> bool {
 	dir.join("pyvenv.cfg").is_file() || dir.join("CMakeCache.txt").is_file()
 }
@@ -6682,13 +6687,13 @@ mod tests {
 
 	/// `worktree_prune` drops only an entry whose checkout is known to be
 	/// gone and that nobody locked. As `git worktree prune`, it keeps a
-	/// locked entry (a worktree on a disk that is not mounted here) and
-	/// reads a relative `gitdir` from the entry's directory. It does not
-	/// follow a final symlink: a dangling `locked`, or a dangling `.git`
+	/// locked entry (a worktree on a disk that is not mounted here). It does
+	/// not follow a final symlink: a dangling `locked`, or a dangling `.git`
 	/// where the checkout's `.git` was, keeps the entry (git keeps both as
 	/// well for an absolute `gitdir`). Stricter than git, it also keeps an
-	/// entry it cannot judge: a `gitdir` it cannot read, a target it cannot
-	/// check, or a file in place of the entry's directory.
+	/// entry it cannot judge: a relative `gitdir`, whether or not it names a
+	/// checkout, a `gitdir` it cannot read, a target it cannot check, or a
+	/// file in place of the entry's directory.
 	#[test]
 	fn worktree_prune_keeps_locked_and_unsure_entries() {
 		let (_temp, repo) = fixture();
@@ -6765,7 +6770,7 @@ mod tests {
 		assert!(live.exists(), "a live worktree's entry was pruned");
 		assert!(!dead.exists(), "a dead worktree's entry was kept");
 		assert!(locked.exists(), "a locked dead worktree's entry was pruned");
-		assert!(!relative.exists(), "an entry whose relative gitdir names nothing was kept");
+		assert!(relative.exists(), "an entry whose relative gitdir names nothing was pruned");
 		assert!(relative_live.exists(), "an entry whose relative gitdir names a checkout was pruned");
 		assert!(!no_gitdir.exists(), "an entry with no gitdir file was kept");
 		assert!(!empty_gitdir.exists(), "an entry with an empty gitdir was kept");

@@ -87,11 +87,7 @@ function rewriteSegment(
 	return argv.map(shellQuote).join(" ");
 }
 
-/**
- * Rewrites supported `git worktree add` shell segments through omp so worktree
- * creation uses clone-first materialization. Unsupported shell syntax and git
- * flags are deliberately left for git to handle unchanged.
- */
+/** Route supported `git worktree add` segments through omp (clone-first materialization); anything else is left to git. */
 export function rewriteGitWorktreeAdd(
 	command: string,
 	ompCmd: readonly string[],

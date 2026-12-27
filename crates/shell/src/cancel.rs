@@ -248,11 +248,6 @@ impl CancelToken {
 		flag.wait().await
 	}
 
-	#[must_use]
-	pub const fn has_deadline(&self) -> bool {
-		self.deadline.is_some()
-	}
-
 	pub fn abort_token(&self) -> AbortToken {
 		AbortToken(self.flag.as_ref().map(Arc::downgrade))
 	}
