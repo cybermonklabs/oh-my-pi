@@ -771,7 +771,11 @@ export interface SessionMaintenanceHost {
 	observedPromptCacheEntry(): ObservedPromptCacheEntry | undefined;
 	/** Whether any model keeps an append-only prefix in the branch's current compaction epoch. */
 	retainsAppendOnlyPrefix(): boolean;
-	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
+	/** Maintenance's own shake: it never revokes an idle pass, which checks its own lease (`isCurrent`). */
+	shake(
+		mode: ShakeMode,
+		options?: { config?: ShakeConfig; signal?: AbortSignal; isCurrent?: () => boolean; onPublish?: () => void },
+	): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions: string | undefined,
@@ -974,6 +978,21 @@ interface ArchiveViews {
 	readonly shapedViews: Map<string, Promise<snapcompact.ArchiveView | null>>;
 }
 
+/**
+ * One idle compaction pass's authority to change history ({@link SessionMaintenance.runIdleCompaction}). Taken before
+ * the pass reads anything; every attempt of the pass, method fallbacks included, runs under its one controller.
+ */
+interface IdleCompactionLease {
+	readonly controller: AbortController;
+	/** The session and branch leaf the pass reads: publication checks that both are still the live ones. */
+	readonly sessionId: string;
+	readonly sourceLeafId: string | undefined;
+	/** Set by {@link SessionMaintenance.revokeIdleCompaction}: the pass publishes nothing and emits nothing more. */
+	revoked: boolean;
+	/** The action of the attempt whose start was announced and whose end was not, for a revocation to end. */
+	announced: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>["action"] | undefined;
+}
+
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
 	readonly #prefixToolCalls = new PrefixToolCallCache(() => this.#host.sessionManager.bodyRevision);
@@ -984,8 +1003,8 @@ export class SessionMaintenance {
 	#watchingForIdleCompaction = false;
 	/** Resolves once a background compaction commits or fails. Cards, IRC wakes and deliveries wait for it ({@link waitForContextReplacement}); prompts do not. */
 	#backgroundCompactionCleanup: Promise<void> | undefined;
-	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
-	#idleCompactionCleanup: Promise<void> | undefined;
+	/** The running idle pass's lease ({@link runIdleCompaction}); foreground work revokes it instead of waiting. */
+	#idleLease: IdleCompactionLease | undefined;
 	/** Dispatches holding an unreleased claim from {@link waitForMaintenanceCleanup}/{@link claimPendingResume}; any one may supersede the interrupted-turn resume. */
 	#promptsAwaitingCleanup = 0;
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
@@ -1195,7 +1214,7 @@ export class SessionMaintenance {
 		this.#incompleteRecoveryAttempts = 0;
 	}
 
-	/** Whether blocking compaction owns prompt admission. */
+	/** Whether blocking compaction owns prompt admission. An idle pass never does: foreground work revokes it. */
 	get isCompacting(): boolean {
 		return this.#autoCompactionAbortController !== undefined || this.#manualCompactionCleanup !== undefined;
 	}
@@ -1203,6 +1222,85 @@ export class SessionMaintenance {
 	/** Whether a manual compaction is preparing or waiting to apply without blocking turns. */
 	get isBackgroundCompacting(): boolean {
 		return this.#compactionAbortController !== undefined && this.#manualCompactionCleanup === undefined;
+	}
+
+	/**
+	 * Whether an idle compaction pass holds its lease: from its start until it publishes its history change or is
+	 * revoked. It blocks nothing ({@link revokeIdleCompaction}).
+	 */
+	get isIdleCompacting(): boolean {
+		return this.#idleLease !== undefined;
+	}
+
+	/**
+	 * Revoke the running idle pass's lease, synchronously, and wait for nothing. The pass publishes no history change
+	 * after this call and emits no further lifecycle event; if its start was announced, its end is announced here, as
+	 * aborted. Every foreground entry that starts a turn, changes the session or rewrites history calls this before
+	 * its first await, so none waits behind an idle summary or acts on a view of the session the summary replaces.
+	 * Returns whether a pass held the lease.
+	 */
+	revokeIdleCompaction(reason?: unknown): boolean {
+		const lease = this.#idleLease;
+		if (!lease) return false;
+		this.#idleLease = undefined;
+		lease.revoked = true;
+		lease.controller.abort(reason);
+		const action = lease.announced;
+		lease.announced = undefined;
+		if (!action) return true;
+		this.#emitLifecycleEvent(
+			{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
+			true,
+		).catch(error => logger.warn("Idle compaction end event failed", { error: String(error) }));
+		return true;
+	}
+
+	/**
+	 * Whether `lease` still holds: not revoked, and the session and branch its pass read are still the live ones. A
+	 * pass whose source changed without a revocation (a writer no entry point covers) loses its lease here.
+	 */
+	#checkIdleLease(lease: IdleCompactionLease): boolean {
+		if (this.#idleLease !== lease || lease.controller.signal.aborted) return false;
+		if (this.#host.sessionId() === lease.sessionId && !this.#branchRewrittenSince(lease.sourceLeafId)) return true;
+		this.revokeIdleCompaction(new CompactionCancelledError("The conversation changed while idle compaction ran"));
+		return false;
+	}
+
+	/**
+	 * The pass publishes its one history change now, in the same synchronous step as its last {@link #checkIdleLease}.
+	 * It holds no lease after this, so nothing revokes it: what remains is its announcement.
+	 */
+	#publishIdleLease(lease: IdleCompactionLease): void {
+		if (this.#idleLease === lease) this.#idleLease = undefined;
+	}
+
+	/**
+	 * Emits one automatic pass's lifecycle events. An idle pass's stop once its lease is revoked: the revocation
+	 * announced its end, and a late event would end whatever runs by then.
+	 */
+	#lifecycleEmitter(
+		lease: IdleCompactionLease | undefined,
+	): (event: AgentSessionEvent, detach: boolean) => Promise<void> {
+		if (!lease) return (event, detach) => this.#emitLifecycleEvent(event, detach);
+		return (event, detach) => {
+			if (lease.revoked) return Promise.resolve();
+			if (event.type === "auto_compaction_start") lease.announced = event.action;
+			else if (event.type === "auto_compaction_end") lease.announced = undefined;
+			return this.#emitLifecycleEvent(event, detach);
+		};
+	}
+
+	/**
+	 * The abort controller of one automatic attempt. An idle pass's attempts, fallbacks included, all run under its
+	 * lease's controller and stay out of the automatic slot ({@link isCompacting}); any other attempt supersedes the
+	 * one in that slot.
+	 */
+	#openAutomaticAttempt(idleLease: IdleCompactionLease | undefined): AbortController {
+		if (idleLease) return idleLease.controller;
+		this.#autoCompactionAbortController?.abort();
+		const controller = new AbortController();
+		this.#autoCompactionAbortController = controller;
+		return controller;
 	}
 
 	/** Background speculative-compaction state, for UI indicators. */
@@ -1550,6 +1648,8 @@ export class SessionMaintenance {
 			signal?: AbortSignal;
 			requireArtifact?: boolean;
 			isCurrent?: () => boolean;
+			/** Called once the pass rewrites entries, in the step of the last `isCurrent` check. */
+			onPublish?: () => void;
 			toolResultsOnly?: boolean;
 		} = {},
 	): Promise<ShakeResult> {
@@ -1690,8 +1790,10 @@ export class SessionMaintenance {
 		};
 		let replacements: string[];
 		let replacementTokenCounts: number[];
-		// The reservation is an empty `<id>.log` until written; any exit that leaves it empty removes it.
+		// The reservation is an empty `<id>.log` until written. It is kept only when written and the pass publishes the
+		// patch that cites it: any other exit removes it, so a pass cancelled after the write leaves no orphan artifact.
 		let reservationFilled = false;
+		let published = false;
 		try {
 			assertCurrent();
 			let savings: number;
@@ -1719,19 +1821,24 @@ export class SessionMaintenance {
 					return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
 				}
 			}
+			// The last check and the publication share one step with the patch below.
+			assertCurrent();
+			opts.onPublish?.();
+			published = true;
 		} finally {
 			const reservedPath = reservedArtifact.path;
-			if (!reservationFilled && reservedPath) {
-				await fs.rm(reservedPath, { force: true }).catch((error: unknown) => {
+			if (!(reservationFilled && published) && reservedPath) {
+				const removal = fs.rm(reservedPath, { force: true }).catch((error: unknown) => {
 					logger.warn("Failed to remove unused shake artifact reservation", {
 						path: reservedPath,
 						error: toError(error).message,
 					});
 				});
+				// Once published, nothing awaits before the patch below.
+				if (!published) await removal;
 			}
 		}
 
-		assertCurrent();
 		const { isAnchored } = branchUsageAnchor(branchEntries, latestCompaction);
 		const entryIndexes = new Map(branchEntries.map((entry, index) => [entry, index]));
 
@@ -1774,12 +1881,16 @@ export class SessionMaintenance {
 			}
 		}
 		// Persists the pass as one appended `entry_patch` record; a failed write
-		// keeps it live and the next successful write lands it.
-		await this.#host.sessionManager.patchEntries(patches);
+		// keeps it live and the next successful write lands it. The record's fields
+		// are set before its first await, so the live context is rebuilt from them
+		// in this same step: work that starts while the record is written never has
+		// its context replaced under it.
+		const persisted = this.#host.sessionManager.patchEntries(patches);
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes("shake");
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
+		await persisted;
 
 		return {
 			mode,
@@ -1857,12 +1968,14 @@ export class SessionMaintenance {
 		methodOrder?: readonly CompactionMethod[],
 		visibleOnly = this.#requiresVisibleCompaction(),
 	): Promise<CompactionResult> {
+		// A manual pass supersedes an idle one; once its controller is installed below, no idle pass starts.
+		this.revokeIdleCompaction();
 		const ownsCompactionController = retryController === undefined;
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
 		const background = compactMode?.background === true;
 		if (
 			(this.#compactionAbortController && this.#compactionAbortController !== retryController) ||
-			(background && (this.isCompacting || this.#idleCompactionCleanup))
+			(background && this.isCompacting)
 		) {
 			throw new Error("Compaction already in progress");
 		}
@@ -1943,7 +2056,7 @@ export class SessionMaintenance {
 				if (background) {
 					// A background pass leaves the session's prompts and auto compaction running: either can have
 					// started another compaction or a session change while the reads above waited.
-					if (this.isCompacting || this.#idleCompactionCleanup) throw new Error("Compaction already in progress");
+					if (this.isCompacting) throw new Error("Compaction already in progress");
 					if (this.#host.isSessionTransitioning() || this.#host.isDisposed()) {
 						throw new ManualCompactionNoOpError("Conversation is changing; cannot compact");
 					}
@@ -2662,6 +2775,7 @@ export class SessionMaintenance {
 			triggerContextTokens?: number;
 			explicitNewContextRequest?: boolean;
 			detachPostCommit?: boolean;
+			idleLease?: IdleCompactionLease;
 		},
 		settings: CompactionSettings,
 	): Promise<CompactionCheckResult> {
@@ -2675,10 +2789,9 @@ export class SessionMaintenance {
 		const sourceModel = `${model.provider}/${model.id}`;
 
 		this.cancelSpeculation();
-		this.#autoCompactionAbortController?.abort();
-		const controller = new AbortController();
-		this.#autoCompactionAbortController = controller;
+		const controller = this.#openAutomaticAttempt(options.idleLease);
 		const signal = controller.signal;
+		const emitLifecycle = this.#lifecycleEmitter(options.idleLease);
 		const generation = this.#host.promptGeneration();
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
@@ -2687,9 +2800,9 @@ export class SessionMaintenance {
 			options.terminalTextAnswer ?? isTerminalTextAssistantAnswer(this.#host.findLastAssistantMessage());
 		const detachPostCommit = options.detachPostCommit === true;
 		try {
-			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action: "context-full" }, false);
+			await emitLifecycle({ type: "auto_compaction_start", reason, action: "context-full" }, false);
 			if (signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
@@ -2713,7 +2826,7 @@ export class SessionMaintenance {
 					signal,
 				})) as SessionBeforeCompactResult | undefined;
 				if (hookResult?.cancel) {
-					await this.#emitLifecycleEvent(
+					await emitLifecycle(
 						{
 							type: "auto_compaction_end",
 							action: "context-full",
@@ -2731,7 +2844,7 @@ export class SessionMaintenance {
 				}
 			}
 			if (signal.aborted || !this.#usesExperimentalContextManagement()) {
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
@@ -2752,9 +2865,10 @@ export class SessionMaintenance {
 				!this.#usesExperimentalContextManagement() ||
 				this.#host.sessionId() !== sourceSessionId ||
 				branchRewritten ||
-				(this.#model && `${this.#model.provider}/${this.#model.id}` !== sourceModel)
+				(this.#model && `${this.#model.provider}/${this.#model.id}` !== sourceModel) ||
+				(options.idleLease !== undefined && !this.#checkIdleLease(options.idleLease))
 			) {
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
@@ -2806,6 +2920,9 @@ export class SessionMaintenance {
 							details: { kind: "experimental-context-rollover", version: 1 },
 							preserveData: prepared.preserveData,
 						};
+			if (options.idleLease) this.#publishIdleLease(options.idleLease);
+			// Cleared with the append, before its awaits: a turn that starts meanwhile can queue its own reminder.
+			this.#experimentalNotesReminderBoundaryId = undefined;
 			await this.#commitCompactionEntry({
 				...result,
 				fromExtension,
@@ -2814,7 +2931,6 @@ export class SessionMaintenance {
 				advisorResetReason: "experimental-context-rollover",
 				detachExtensionEmit: detachPostCommit,
 			});
-			this.#experimentalNotesReminderBoundaryId = undefined;
 
 			const compactionResult: CompactionResult = {
 				...result,
@@ -2823,7 +2939,7 @@ export class SessionMaintenance {
 			const safeToContinue = willRetry
 				? this.#compactionCreatedRetryFit()
 				: reason === "idle" || this.#compactionCreatedHeadroom();
-			await this.#emitLifecycleEvent(
+			await emitLifecycle(
 				{
 					type: "auto_compaction_end",
 					action: "context-full",
@@ -2860,7 +2976,7 @@ export class SessionMaintenance {
 				historyRewritten: true,
 			};
 		} catch (error) {
-			await this.#emitLifecycleEvent(
+			await emitLifecycle(
 				{
 					type: "auto_compaction_end",
 					action: "context-full",
@@ -2913,10 +3029,11 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Cancel in-progress context maintenance and return the active manual pass's
+	 * Cancel in-progress context maintenance, an idle pass's lease included, and return the active manual pass's
 	 * cleanup barrier. The barrier resolves only after its agent subscription reconnects.
 	 */
 	abortCompaction(reason?: unknown): Promise<void> | undefined {
+		this.revokeIdleCompaction(reason);
 		this.#compactionAbortController?.abort(reason);
 		this.#autoCompactionAbortController?.abort(reason);
 		this.cancelSpeculation();
@@ -2942,13 +3059,13 @@ export class SessionMaintenance {
 	 * Park prompt setup until blocking compaction finishes rewriting history.
 	 * A prompt parked by a manual pass supersedes its
 	 * interrupted-turn resume; local commands and failed dispatches release that
-	 * claim so the interrupted turn is not stranded.
+	 * claim so the interrupted turn is not stranded. An idle pass parks nothing:
+	 * the prompt revoked it on entry ({@link revokeIdleCompaction}).
 	 *
 	 * Returns `undefined` when neither maintenance pass nor a resume decision is
 	 * open. Otherwise the caller MUST invoke the returned `release` after dispatch.
 	 */
 	async waitForMaintenanceCleanup(): Promise<((startedTurn: boolean) => void) | undefined> {
-		while (this.#idleCompactionCleanup) await this.#idleCompactionCleanup;
 		const cleanup = this.#manualCompactionCleanup;
 		// No compaction to wait for, but an earlier parked prompt is still settling:
 		// this prompt competes for the same session, so it takes part in the
@@ -2960,17 +3077,17 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The active manual, background or idle compaction's history-replacement barrier, if any.
+	 * The active manual or background compaction's history-replacement barrier, if any.
 	 * Cards, IRC wakes and background-job deliveries wait for it before reading the agent's
 	 * messages; the common path adds no await. Manual compaction resolves it after
 	 * reconnecting the persistence subscription, a background compaction (`/handoff`) once it
 	 * commits or fails: a run started while the handoff generates would keep sending the replaced
 	 * history until it ends. A prompt does not wait for a background compaction
 	 * ({@link waitForMaintenanceCleanup}): its turn starts at once and the summary applies at the
-	 * next safe boundary.
+	 * next safe boundary. An idle pass is no barrier: the turn such a delivery starts revokes it.
 	 */
 	waitForContextReplacement(): Promise<void> | undefined {
-		return this.#manualCompactionCleanup ?? this.#backgroundCompactionCleanup ?? this.#idleCompactionCleanup;
+		return this.#manualCompactionCleanup ?? this.#backgroundCompactionCleanup;
 	}
 
 	/**
@@ -3015,23 +3132,31 @@ export class SessionMaintenance {
 		this.#deferredResumeGeneration = undefined;
 	}
 
-	/** Cancel only automatic maintenance while preserving a manual compaction. */
+	/** Cancel only automatic maintenance, an idle pass's lease included, while preserving a manual compaction. */
 	abortAutomaticCompaction(): void {
+		this.revokeIdleCompaction();
 		this.#autoCompactionAbortController?.abort();
 	}
 
-	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
+	/**
+	 * Run one idle compaction pass through the automatic flow (with UI events), under a lease taken before the pass
+	 * reads anything ({@link IdleCompactionLease}). Nothing waits for the pass: foreground work revokes it, and it
+	 * publishes its history change only while the lease holds.
+	 */
 	async runIdleCompaction(): Promise<void> {
-		if (this.#host.isStreaming() || this.isCompacting || this.isBackgroundCompacting || this.#idleCompactionCleanup) {
-			return;
-		}
-		const cleanup = Promise.withResolvers<void>();
-		this.#idleCompactionCleanup = cleanup.promise;
+		if (this.#host.isStreaming() || this.isCompacting || this.isBackgroundCompacting || this.#idleLease) return;
+		const lease: IdleCompactionLease = {
+			controller: new AbortController(),
+			sessionId: this.#host.sessionId(),
+			sourceLeafId: this.#host.sessionManager.getLeafId() ?? undefined,
+			revoked: false,
+			announced: undefined,
+		};
+		this.#idleLease = lease;
 		try {
-			await this.runAutoCompaction("idle", false);
+			await this.runAutoCompaction("idle", false, { idleLease: lease });
 		} finally {
-			this.#idleCompactionCleanup = undefined;
-			cleanup.resolve();
+			if (this.#idleLease === lease) this.#idleLease = undefined;
 		}
 	}
 
@@ -4801,10 +4926,19 @@ export class SessionMaintenance {
 
 	/**
 	 * Reporter for the spend of one compaction attempt under `method`. Only the
-	 * spend needs journaling: the summary lands on the compaction entry.
+	 * spend needs journaling: the summary lands on the compaction entry. An idle
+	 * pass's reporter writes nothing once its lease is revoked: the pass has
+	 * announced its end, and a reply that lands later leaves no trace.
 	 */
-	#journalCompaction(method: CompactionMethod): CompletionJournal | undefined {
-		return journalCompletion(this.#host.sessionManager, { purpose: `compaction:${method}`, usageOnly: true });
+	#journalCompaction(method: CompactionMethod, idleLease?: IdleCompactionLease): CompletionJournal | undefined {
+		const journal = journalCompletion(this.#host.sessionManager, {
+			purpose: `compaction:${method}`,
+			usageOnly: true,
+		});
+		if (!journal || !idleLease) return journal;
+		return (message, prompt) => {
+			if (!idleLease.revoked) journal(message, prompt);
+		};
 	}
 
 	/**
@@ -4996,7 +5130,9 @@ export class SessionMaintenance {
 		let hookPrompt: string | undefined;
 		let preserveData: Record<string, unknown> | undefined;
 
-		if (!hookCompaction && this.#host.extensionRunner?.hasHandlers("session.compacting")) {
+		// A pass aborted meanwhile (an idle pass whose lease was revoked has announced its end) invokes no more hooks; the
+		// caller sees the abort.
+		if (!hookCompaction && !signal.aborted && this.#host.extensionRunner?.hasHandlers("session.compacting")) {
 			const compactMessages = preparation.messagesToSummarize.concat(preparation.turnPrefixMessages);
 			const result = (await this.#host.extensionRunner.emit({
 				type: "session.compacting",
@@ -6868,6 +7004,11 @@ export class SessionMaintenance {
 			 * the route cannot hold.
 			 */
 			routeFit?: boolean;
+			/**
+			 * The idle pass's lease ({@link runIdleCompaction}): every attempt, method fallbacks included, runs under
+			 * its controller, and none starts or publishes once it no longer holds.
+			 */
+			idleLease?: IdleCompactionLease;
 		} = {},
 		visibleOnly = false,
 	): Promise<CompactionCheckResult> {
@@ -6879,8 +7020,12 @@ export class SessionMaintenance {
 		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest && options.routeFit !== true) {
 			return COMPACTION_CHECK_NONE;
 		}
+		const idleLease = options.idleLease;
+		// A fallback attempt, too, starts only while the pass holds its lease.
+		if (idleLease && !this.#checkIdleLease(idleLease)) return COMPACTION_CHECK_NONE;
 		if (!this.#host.sessionManager.isHistoryLoaded()) {
 			await this.#host.sessionManager.loadHistory();
+			if (idleLease && !this.#checkIdleLease(idleLease)) return COMPACTION_CHECK_NONE;
 			visibleOnly ||= this.#requiresVisibleCompaction();
 			compactionSettings = this.#resolveCompactionSettings(visibleOnly);
 		}
@@ -6989,6 +7134,7 @@ export class SessionMaintenance {
 				options.triggerContextTokens,
 				suppressContinuation,
 				options.detachPostCommit === true,
+				idleLease,
 			);
 			if (outcome !== "fallback") return outcome;
 			return await this.runAutoCompaction(
@@ -7008,18 +7154,18 @@ export class SessionMaintenance {
 					: method === "handoff"
 						? "handoff"
 						: "context-full");
-		// Abort any older auto-compaction before installing this run's controller.
-		this.#autoCompactionAbortController?.abort();
-		const autoCompactionAbortController = new AbortController();
-		this.#autoCompactionAbortController = autoCompactionAbortController;
+		// Abort any older auto-compaction before installing this run's controller; an idle pass runs under its lease's.
+		const autoCompactionAbortController = this.#openAutomaticAttempt(idleLease);
 		const autoCompactionSignal = autoCompactionAbortController.signal;
+		const emitLifecycle = this.#lifecycleEmitter(idleLease);
 
 		let compactionCommitted = false;
 		try {
 			// Install the controller before announcing the pass so new input
 			// waits for the context rewrite instead of entering the live loop.
+			// Input revokes an idle pass instead.
 			const startEvent = { type: "auto_compaction_start" as const, reason, action };
-			await this.#emitLifecycleEvent(startEvent, false);
+			await emitLifecycle(startEvent, false);
 			if (armedSpec) {
 				// A background speculation already produced this compaction's
 				// summary; splice it in instead of paying for a blocking
@@ -7066,6 +7212,7 @@ export class SessionMaintenance {
 					detachPostCommit: options.detachPostCommit === true,
 					pendingContextTokens: options.pendingContextTokens,
 					autoCompactionSignal,
+					idleLease,
 					onCommitted: () => {
 						compactionCommitted = true;
 					},
@@ -7073,7 +7220,7 @@ export class SessionMaintenance {
 			}
 
 			if (!this.#model) {
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -7089,7 +7236,7 @@ export class SessionMaintenance {
 
 			const availableModels = this.#host.modelRegistry.getAvailable();
 			if (availableModels.length === 0) {
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -7202,7 +7349,7 @@ export class SessionMaintenance {
 					// compaction entry — surface it as a real (non-skipped) result so
 					// the TUI rebuilds the transcript instead of treating the pass as
 					// a benign no-op.
-					await this.#emitLifecycleEvent(
+					await emitLifecycle(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7270,7 +7417,7 @@ export class SessionMaintenance {
 						phase: options.phase,
 						triggerContextTokens: options.triggerContextTokens,
 					});
-					await this.#emitLifecycleEvent(
+					await emitLifecycle(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7289,6 +7436,10 @@ export class SessionMaintenance {
 				}
 			}
 
+			// A pass whose lease was revoked while the hook ran has announced its end: it invokes no more hooks and
+			// sends no summary request.
+			if (idleLease && !this.#checkIdleLease(idleLease)) return COMPACTION_CHECK_NONE;
+
 			const compactionPrep = await this.#prepareCompactionFromHooks(
 				preparation,
 				hookCompaction,
@@ -7305,9 +7456,10 @@ export class SessionMaintenance {
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					autoTriggered: true,
 					signal: autoCompactionSignal,
+					...(idleLease && { mayJournal: () => !idleLease.revoked }),
 				});
 				if (autoCompactionSignal.aborted) {
-					await this.#emitLifecycleEvent(
+					await emitLifecycle(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7323,7 +7475,7 @@ export class SessionMaintenance {
 					logger.warn("Auto-handoff returned no document; trying next preferred compaction method", {
 						reason,
 					});
-					await this.#emitLifecycleEvent(
+					await emitLifecycle(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7517,7 +7669,7 @@ export class SessionMaintenance {
 				}
 				if (snapcompactBlocker) {
 					this.#host.emitNotice("warning", snapcompactBlocker, "compaction");
-					await this.#emitLifecycleEvent(
+					await emitLifecycle(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7571,7 +7723,7 @@ export class SessionMaintenance {
 				let compactResult: CompactionResult | undefined;
 				let lastError: unknown;
 				let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
-				const journal = this.#journalCompaction(method);
+				const journal = this.#journalCompaction(method, idleLease);
 				codexCompaction = createCodexCompactionContext({
 					trigger: "auto",
 					reason: "context_limit",
@@ -7907,7 +8059,7 @@ export class SessionMaintenance {
 					? `${action} compaction would not reduce context; trying the next preferred compaction method.`
 					: `${action} compaction would not reduce context.`;
 				this.#host.emitNotice("warning", noReductionMessage, "compaction");
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -7957,13 +8109,14 @@ export class SessionMaintenance {
 				detachPostCommit: options.detachPostCommit === true,
 				pendingContextTokens: options.pendingContextTokens,
 				autoCompactionSignal,
+				idleLease,
 				onCommitted: () => {
 					compactionCommitted = true;
 				},
 			});
 		} catch (error) {
 			if (autoCompactionSignal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -7987,7 +8140,7 @@ export class SessionMaintenance {
 					method,
 					error: errorMessage,
 				});
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -8005,7 +8158,7 @@ export class SessionMaintenance {
 					visibleOnly,
 				);
 			}
-			await this.#emitLifecycleEvent(
+			await emitLifecycle(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -8055,10 +8208,13 @@ export class SessionMaintenance {
 		onCommitted: () => void;
 		/** A pre-prompt pass's prompt, not yet in the session. */
 		pendingContextTokens?: number;
+		/** An idle pass's lease: the result is appended only while it holds, in the same step as the check. */
+		idleLease?: IdleCompactionLease;
 	}): Promise<CompactionCheckResult> {
-		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
-		if (autoCompactionSignal.aborted) {
-			await this.#emitLifecycleEvent(
+		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal, idleLease } = args;
+		const emitLifecycle = this.#lifecycleEmitter(idleLease);
+		if (autoCompactionSignal.aborted || (idleLease && !this.#checkIdleLease(idleLease))) {
+			await emitLifecycle(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -8071,6 +8227,8 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 
+		// From the check above to the append in #commitCompactionEntry, nothing awaits.
+		if (idleLease) this.#publishIdleLease(idleLease);
 		args.onCommitted();
 		const savedCompactionEntry = await this.#commitCompactionEntry({
 			summary: args.summary,
@@ -8195,10 +8353,7 @@ export class SessionMaintenance {
 			}
 		}
 
-		await this.#emitLifecycleEvent(
-			{ type: "auto_compaction_end", action, result, aborted: false, willRetry },
-			detachPostCommit,
-		);
+		await emitLifecycle({ type: "auto_compaction_end", action, result, aborted: false, willRetry }, detachPostCommit);
 
 		if (retryFits) {
 			this.#host.scheduleAgentContinue({
@@ -8261,17 +8416,25 @@ export class SessionMaintenance {
 		triggerContextTokens?: number,
 		suppressContinuation = false,
 		detachPostCommit = false,
+		idleLease?: IdleCompactionLease,
 	): Promise<CompactionCheckResult | "fallback"> {
 		const action = "shake";
-		this.#autoCompactionAbortController?.abort();
-		const controller = new AbortController();
-		this.#autoCompactionAbortController = controller;
+		const controller = this.#openAutomaticAttempt(idleLease);
 		const signal = controller.signal;
+		const emitLifecycle = this.#lifecycleEmitter(idleLease);
 		try {
-			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
-			const result = await this.#host.shake("elide", { config: DEFAULT_SHAKE_CONFIG, signal });
+			await emitLifecycle({ type: "auto_compaction_start", reason, action }, false);
+			const result = await this.#host.shake("elide", {
+				config: DEFAULT_SHAKE_CONFIG,
+				signal,
+				// An idle pass rewrites entries only while its lease holds, checked in the step that rewrites them.
+				...(idleLease && {
+					isCurrent: () => this.#checkIdleLease(idleLease),
+					onPublish: () => this.#publishIdleLease(idleLease),
+				}),
+			});
 			if (signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -8323,7 +8486,7 @@ export class SessionMaintenance {
 				const errorMessage = reclaimed
 					? `Auto-shake reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
 					: "Auto-shake found nothing eligible to drop; trying the next preferred compaction method.";
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -8337,7 +8500,7 @@ export class SessionMaintenance {
 				);
 				return "fallback";
 			}
-			await this.#emitLifecycleEvent(
+			await emitLifecycle(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -8382,7 +8545,7 @@ export class SessionMaintenance {
 			};
 		} catch (error) {
 			if (signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitLifecycle(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -8395,7 +8558,7 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 			const message = error instanceof Error ? error.message : "shake failed";
-			await this.#emitLifecycleEvent(
+			await emitLifecycle(
 				{
 					type: "auto_compaction_end",
 					action,

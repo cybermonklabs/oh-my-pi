@@ -44,6 +44,11 @@ export interface HandoffGenerationOptions {
 	autoTriggered?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
+	/**
+	 * Whether the pass may still write: an idle pass whose lease was revoked has announced its end, so a reply that
+	 * lands later is journaled nowhere. Unset, every attempt is journaled.
+	 */
+	mayJournal?: () => boolean;
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -92,7 +97,7 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
+		{ signal: cancelSignal, messages, autoTriggered, onAttempt, mayJournal }: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -168,7 +173,7 @@ export class SessionHandoff {
 						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 						const message = await stream.result();
 						// One call per provider attempt, so a retried or failed one is billed too.
-						journal?.(message);
+						if (mayJournal?.() !== false) journal?.(message);
 						onAttempt?.(message);
 						return message;
 					},

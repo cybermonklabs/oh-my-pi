@@ -38,6 +38,7 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 			queuedMessageCount: 0,
 			customCommands: [],
 			promptTemplates: [],
+			revokeIdleCompaction: () => false,
 			extensionRunner: {
 				hasHandlers: (event: string) => event === "input",
 				emitInput: vi.fn(async () => inputResult),
@@ -51,6 +52,7 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 		updatePendingMessagesDisplay: vi.fn(),
 		showStatus: vi.fn(),
 		showWarning: vi.fn(),
+		syncIdleMaintenanceView: vi.fn(),
 		showError,
 		...handlers,
 	} as unknown as InteractiveModeContext;

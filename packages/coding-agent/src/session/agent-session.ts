@@ -2511,7 +2511,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * Open the in-flight bracket of a turn about to start. Every turn launch (a prompt, a continuation, a queue drain,
+	 * a wake or a delivery) passes here, so it also revokes an idle compaction pass: no turn runs beside one.
+	 */
 	#beginInFlight(): number {
+		this.#maintenance.revokeIdleCompaction();
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
@@ -4824,7 +4829,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			observedPromptCacheEntry: () => this.observedPromptCacheEntry(),
 			retainsAppendOnlyPrefix: () => this.#appendOnlyResponses.retainsPrefix(),
-			shake: (mode, options) => this.shake(mode, options),
+			// An idle pass's own shake carries its lease checks (`onPublish`) and must not revoke that lease; every
+			// other maintenance shake takes the public entry, as before.
+			shake: (mode, options) =>
+				options?.onPublish ? this.#shakeHistory(mode, options) : this.shake(mode, options ?? {}),
 			dropImages: () => this.dropImages(),
 			generateHandoffDocument: (customInstructions, options) =>
 				this.#handoff.generateDocument(customInstructions, options),
@@ -5037,6 +5045,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	refreshIdleMaintenance(): void {
 		this.#idleMaintenance?.refresh();
+	}
+
+	/**
+	 * Input that ended an idle compaction pass ({@link revokeIdleCompaction}) has been handled. It may have started no
+	 * turn (an empty prompt, a local command): the idle stretch then owes its compaction again, with a fresh delay. A
+	 * turn that did start supersedes this as any turn does. No-op until enabled.
+	 */
+	reopenIdleMaintenance(): void {
+		this.#idleMaintenance?.reopen();
 	}
 
 	/**
@@ -10378,8 +10395,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#beginSessionTransition(): Disposable {
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
-		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
+		// a pending idle check, an in-flight recap or an idle compaction pass that belong to the transcript being
+		// replaced.
 		this.#idleMaintenance?.invalidate();
+		this.#maintenance.revokeIdleCompaction();
 		if (this.#sessionTransitionDepth++ === 0) {
 			const settled = Promise.withResolvers<void>();
 			this.#sessionTransitionSettled = settled.promise;
@@ -10868,6 +10887,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		this.#maintenance.revokeIdleCompaction();
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
 		this.#disposeAbortController.abort(new Error("Session disposed"));
@@ -12839,12 +12859,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.isBackgroundCompacting;
 	}
 
+	/**
+	 * Whether an idle compaction pass holds its lease, from its start until it publishes its summary or is revoked.
+	 * It blocks nothing: a prompt, resume, abort or session change revokes it instead of waiting for it.
+	 */
+	get isIdleCompacting(): boolean {
+		return this.#maintenance.isIdleCompacting;
+	}
+
+	/**
+	 * End a running idle compaction pass at once, without waiting for it: it writes nothing more and ends with
+	 * `aborted: true`. Hosts call it as input that will start a turn arrives, before that input's own awaits, and
+	 * call {@link reopenIdleMaintenance} once that input is handled when this returns true. No-op, returning false,
+	 * when no pass runs.
+	 */
+	revokeIdleCompaction(): boolean {
+		return this.#maintenance.revokeIdleCompaction();
+	}
+
 	/** Background speculative-compaction state, for UI indicators. */
 	get compactionSpeculation(): "idle" | "running" | "armed" {
 		return this.#maintenance.speculationState;
 	}
 	/** Strip image content from the current branch and persist the rewrite. */
 	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+		this.#maintenance.revokeIdleCompaction();
 		// The rewrite writes every entry: those before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		return this.#maintenance.dropImages();
@@ -12852,6 +12891,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Reduce stored context with the selected shake strategy. */
 	async shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
+		this.#maintenance.revokeIdleCompaction();
+		return this.#shakeHistory(mode, opts);
+	}
+
+	/** {@link shake} for maintenance's own passes: an idle pass's checks its lease itself (`isCurrent`). */
+	async #shakeHistory(
+		mode: ShakeMode,
+		opts: { config?: ShakeConfig; signal?: AbortSignal; isCurrent?: () => boolean; onPublish?: () => void },
+	): Promise<ShakeResult> {
 		// A shake rewrites stored entries: those before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
@@ -13803,6 +13851,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `holdUntilNextRun` holds it, and resolves `true`.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
+		// Foreground input never waits for an idle compaction pass: it ends the pass's lease, before any await.
+		this.#maintenance.revokeIdleCompaction();
 		const idleSteer = options?.streamingBehavior === "steer" && !this.isStreaming ? options.idleSteer : undefined;
 		if (idleSteer) {
 			await this.steer(text, options?.images, {
@@ -13857,6 +13907,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *   for the next turn.
 	 */
 	async resume(options?: { onAdmitted?: () => void; origin?: InputOrigin }): Promise<void> {
+		// Before `prepareResume` reads the conversation: a revoked idle pass leaves it as it is and counts as no compaction.
+		this.#maintenance.revokeIdleCompaction();
 		const onAdmitted = options?.onAdmitted;
 		if (!this.isStreaming) return this.#resumeIdle(onAdmitted, onAdmitted);
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
@@ -14509,6 +14561,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
+		// As prompt(): a skill, goal or peer prompt never waits for an idle compaction pass, it ends the pass's lease.
+		this.#maintenance.revokeIdleCompaction();
 		// Disposal rejects new work at once ({@link beginDispose}): a custom prompt made after it is dropped here, as
 		// prompt() drops one. One admitted before disposal still runs to a settled turn.
 		if (this.#isDisposed) {
@@ -16283,6 +16337,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
+		// Queued input, too, ends an idle compaction pass's lease rather than following its summary.
+		this.#maintenance.revokeIdleCompaction();
 
 		const expanded = expandPromptTemplate(text, [...this.#promptTemplates]);
 		// Stamp before image preprocessing so a queued image steer measures from
@@ -16352,6 +16408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
+		this.#maintenance.revokeIdleCompaction();
 
 		const expandedText =
 			options?.expandPromptTemplates === false ? text : expandPromptTemplate(text, [...this.#promptTemplates]);
@@ -16560,6 +16617,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			refuseWhileDisposing?: boolean;
 		},
 	): Promise<boolean> {
+		// Every queued user message (an extension's `deliverAs` included) ends an idle compaction pass's lease.
+		this.#maintenance.revokeIdleCompaction();
 		const attribution = options?.attribution ?? "user";
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
@@ -17797,6 +17856,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		admission: TurnRequestingAsideAdmission | undefined,
 	): Promise<boolean> {
+		// A message that asks for a turn ends an idle compaction pass's lease before it waits for anything; a plain
+		// append does not, and the pass's commit check sees the entry it adds.
+		if (options?.triggerTurn || options?.deliverAs === "aside") this.#maintenance.revokeIdleCompaction();
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
 		// The record belongs to the session current here, after any startup-deferred extension load
@@ -17854,8 +17916,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
+		const turnRequested = options?.triggerTurn === true || options?.deliverAs === "aside";
+		const promptGenerationBeforeImages = this.#promptGeneration;
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
 		if (options?.isCurrent?.() === false) return false;
+		if (turnRequested) {
+			// The image await can span a session change, a disposal or an abort, as the context-replacement wait
+			// above can, and nothing waits behind an idle compaction pass any more to catch them: apply the same
+			// checks here, once a transition under way has settled.
+			if (this.isSessionTransitioning) await this.waitForSessionTransition();
+			if (
+				this.#isDisposed ||
+				(this.#sessionGeneration !== sessionGeneration && (await this.#sessionGenerationChanged(sessionGeneration)))
+			) {
+				return false;
+			}
+			if (
+				this.#promptGeneration !== promptGenerationBeforeImages &&
+				!(options?.deliverAs === "aside" && options.triggerTurn === true)
+			) {
+				options = { ...options, triggerTurn: false, deliverAs: undefined };
+			}
+		}
 		if (!this.#confirmed.accept(message, normalizedAppMessage)) return false;
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
@@ -19882,6 +19964,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #abortOperation(options?: Parameters<AgentSession["abort"]>[0], activeOnly = false): Promise<void> {
+		// Every abort, an extension's `ctx.abort()` and `preserveCompaction` included, ends an idle pass's lease.
+		this.#maintenance.revokeIdleCompaction(options?.reason);
 		const userInterrupt = isInterruptReason(options?.reason);
 		const cutOff = options?.cutOff === true || options?.reason === INTERRUPTED_TURN_ERROR;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
@@ -21468,6 +21552,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
+		// A retry rewrites the failed turn before its continuation starts a turn: end an idle pass first, as a prompt
+		// does, before the first await.
+		this.#maintenance.revokeIdleCompaction();
 		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.

@@ -88,6 +88,8 @@ While output spills, a `tool_execution_update` that the reader has not begun is 
 
 Clients MUST keep reading stdout, including after closing stdin. Normal EOF and extension-requested shutdown wait for pending output delivery as long as the reader keeps accepting it; once no write completes for **30 seconds**, delivery fails (exit code `1`). The deadline applies only to output delivery at shutdown, not to active output, accepted commands or session disposal.
 
+An extension's shutdown request (`ctx.shutdown()`) takes effect once the serial command that runs when it comes is answered; later serial commands are not run, as for a shutdown requested during startup. A request that comes while no command runs (an event handler, a timer) takes effect at once: the server does not wait for another frame from the client.
+
 ### Outbound frame categories (stdout)
 
 1. Ready frame (`{ type: "ready" }`)
@@ -1056,6 +1058,30 @@ A `compact` call refused before it starts (another compaction is running, or
 { "type": "retry_fallback_applied", "from": "anthropic/claude-sonnet-4-5:high", "to": "openai/gpt-4o-mini", "role": "default", "reason": "Request failed: overloaded_error: provider returned error 503" }
 { "type": "ttsr_triggered", "rules": [{ "name": "no-forbidden", "path": "/repo/.omp/rules/no-forbidden.md", "content": "Never write the forbidden word." }] }
 ```
+
+With `compaction.idleEnabled` on, an RPC session compacts while idle as the TUI
+does (`auto_compaction_start` with `reason: "idle"`), once startup has ended and
+until the client closes stdin or a shutdown is requested. No pass starts while the
+server handles a session change (`new_session`, `switch_session`, `branch`, `fork`,
+`open_session`, `clear_context`) or a `navigate_tree`.
+
+A pass blocks no command. A turn-starting command (`prompt`, `steer`, `follow_up`,
+`abort_and_prompt`, `abort_and_deliver_queue`, `resume`) ends a running pass when
+the server reads it. A session change and `navigate_tree` end one when the server
+starts to handle them, before their own work (a dictation flush). Every turn start,
+`abort`, `compact`, an extension's session change, a shutdown request and the
+client closing stdin end one too, also a pass that still reads the history it would
+summarize. An ended pass writes nothing (no summary, no record of the summary
+request's spend, no recovery file) and calls no further extension hook, and its
+`auto_compaction_end` has `aborted: true`. The command then runs as on an idle
+session: `resume` replays the interrupted request, and `branch`, `fork` and
+`navigate_tree` go through. A command that ended a pass and starts no turn (an
+empty prompt, a command an extension handles) leaves the compaction owed: once the
+command is handled, the next pass is due after the usual delay. A command that
+waits behind earlier frames or in an extension's `input` hook does not hold idle
+compaction back: a pass can start while it waits and can write its summary before
+the command reaches the session; a pass still running then is ended. RPC mode runs
+no idle recap.
 
 ### Cache warming events
 

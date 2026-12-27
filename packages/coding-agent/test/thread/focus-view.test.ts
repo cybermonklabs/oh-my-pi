@@ -189,6 +189,7 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 		locallySubmittedUserSignatures: new Set<string>(),
 		showError,
 		updatePendingMessagesDisplay() {},
+		syncIdleMaintenanceView() {},
 		withLocalSubmission: async <T>(_text: string, fn: () => Promise<T>) => fn(),
 	} as unknown as InteractiveModeContext;
 	const controller = new InputController(ctx);

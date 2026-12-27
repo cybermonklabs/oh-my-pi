@@ -33,6 +33,11 @@ export interface IdleMaintenanceOptions {
 	scheduledTurn?: () => boolean;
 	/** Receives each nonblank recap reply, after it has been journaled to the history database. */
 	onRecap?: (recap: string) => void;
+	/**
+	 * False: idle compaction only, and no recap turn runs whatever `recap.enabled` says. For an owner with nowhere to
+	 * show a recap (RPC mode). Default true.
+	 */
+	recap?: boolean;
 }
 
 /** The session surface idle maintenance reads and drives. */
@@ -113,6 +118,17 @@ export class IdleMaintenance {
 	}
 
 	/**
+	 * Input ended this stretch's idle compaction pass and has been handled, perhaps without starting a turn: the
+	 * stretch owes compaction again. A stretch that a later turn's end opened already owes its own work; a turn
+	 * still running supersedes this check when it starts or ends, as for any stretch.
+	 */
+	reopen(): void {
+		if (this.#disposed || this.#pending) return;
+		this.#pending = { recap: false, compaction: true };
+		this.#schedule();
+	}
+
+	/**
 	 * Supersede the current stretch: nothing captured before this call may arm, record or announce
 	 * afterwards. Called on new activity, maintenance, at the start of every session transition and on disposal.
 	 */
@@ -134,13 +150,18 @@ export class IdleMaintenance {
 		switch (event.type) {
 			case "agent_start":
 			case "auto_compaction_start":
-			case "auto_compaction_end":
+				// Not on the matching end: the start already superseded the stretch, and an end that arrives after a
+				// later turn ended (a pass that published, then awaited its hooks) would drop that turn's stretch.
 				this.invalidate();
 				break;
 			case "agent_end":
 				this.invalidate();
-				// Nothing was generated to recap: the stretch owes no recap, however its blockers change later.
-				this.#pending = { recap: priorMessageWasGenerated(event.messages), compaction: true };
+				// Nothing was generated to recap, or the owner takes no recaps: the stretch owes no recap, however its
+				// blockers change later.
+				this.#pending = {
+					recap: this.#options.recap !== false && priorMessageWasGenerated(event.messages),
+					compaction: true,
+				};
 				this.#schedule();
 				break;
 		}

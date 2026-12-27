@@ -575,7 +575,13 @@ describe("composer address", () => {
 			const sendToAgent = vi.fn(async () => {});
 			const ctx = {
 				composer: new Composer(),
-				session: { isStreaming: false, isCompacting: false, prompt, extensionRunner: undefined },
+				session: {
+					isStreaming: false,
+					isCompacting: false,
+					prompt,
+					extensionRunner: undefined,
+					revokeIdleCompaction: () => false,
+				},
 				viewSession: { isStreaming: false, prompt },
 				approvalOwnsComposer: false,
 				isAddressable: (id: string) => id === "UxDialogs",
@@ -583,6 +589,7 @@ describe("composer address", () => {
 				showError: vi.fn(),
 				sessionManager: { putBlob: vi.fn(), getSessionId: () => "s" },
 				locallySubmittedUserSignatures: new Set<string>(),
+				syncIdleMaintenanceView: vi.fn(),
 			} as unknown as InteractiveModeContext;
 			const controller = new InputController(ctx);
 			controller.setupEditorSubmitHandler();

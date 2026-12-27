@@ -740,6 +740,8 @@ interface IdleMaintenanceActivity {
 	/** A submitted plan awaits the user's answer: idle work must not summarize its exploration away. */
 	isReviewingPlan: boolean;
 	scheduledTurn: ((target: AgentViewSession) => boolean) | undefined;
+	/** A submission is between Enter and the session: its input hooks run after Enter cleared the editor. */
+	isSubmitting: (() => boolean) | undefined;
 	presentRecap: ((recap: string) => void) | undefined;
 }
 const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
@@ -748,6 +750,7 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	isComposing: false,
 	isReviewingPlan: false,
 	scheduledTurn: undefined,
+	isSubmitting: undefined,
 	presentRecap: undefined,
 };
 type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
@@ -1477,8 +1480,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		activity.isComposing = untrack(this.composer.text).trim() !== "";
 		activity.isReviewingPlan = this.#planReviewPick !== undefined;
 		target.enableIdleMaintenance({
+			// A submission's dispatch re-syncs this view in its `finally` (InputController).
 			isBlocked: () =>
-				!activity.ready || activity.target !== target || activity.isComposing || activity.isReviewingPlan,
+				!activity.ready ||
+				activity.target !== target ||
+				activity.isComposing ||
+				activity.isReviewingPlan ||
+				activity.isSubmitting?.() === true,
 			scheduledTurn: () => activity.scheduledTurn?.(target) === true,
 			// Delivered only while unblocked, so `target` is the session on screen.
 			onRecap: recap => activity.presentRecap?.(recap),
@@ -2318,6 +2326,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#pendingGoalContinuationTurns > 0 ||
 				this.#loopAutoSubmitTimer !== undefined ||
 				this.#pendingLoopIterations > 0);
+		this.#idleMaintenanceActivity.isSubmitting = () => this.#inputController.hasSubmissionDispatch;
 		this.#idleMaintenanceActivity.presentRecap = recap => this.#eventController.presentIdleRecap(recap);
 		this.syncIdleMaintenanceView();
 

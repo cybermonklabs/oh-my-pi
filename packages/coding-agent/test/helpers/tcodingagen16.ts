@@ -91,6 +91,7 @@ function stubSession() {
 		isStreaming: false,
 		isCompacting: false,
 		isBackgroundCompacting: false,
+		isIdleCompacting: false,
 		isGeneratingHandoff: false,
 		isBashRunning: false,
 		isEvalRunning: false,
@@ -114,6 +115,8 @@ function stubSession() {
 		abortBash: vi.fn(),
 		abortEval: vi.fn(),
 		abortCompaction: vi.fn(),
+		revokeIdleCompaction: vi.fn(() => false),
+		reopenIdleMaintenance: vi.fn(),
 		abortRetry: vi.fn(),
 		clearQueue: vi.fn((_options?: unknown) => ({
 			steering: [] as { text: string }[],

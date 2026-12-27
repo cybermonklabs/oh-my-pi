@@ -1128,7 +1128,7 @@ export class InputController {
 		if (!this.ctx.focusedAgentId) {
 			const viewSession = this.ctx.viewSession;
 			let aborted = false;
-			if (viewSession.isCompacting || this.ctx.session.isBackgroundCompacting) {
+			if (viewSession.isCompacting || this.ctx.session.isBackgroundCompacting || this.ctx.session.isIdleCompacting) {
 				safeAbort("compaction", () => viewSession.abortCompaction());
 				aborted = true;
 			}
@@ -2650,8 +2650,14 @@ export class InputController {
 		// locally, the session cannot see it; a queued `/compact` waits for it (`waitForSubmissionDispatches`).
 		const dispatch = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(dispatch.promise);
+		const revokedIdle = this.#revokeIdleCompactionFor(text, richText);
 		const admitted = () => {
-			if (this.#submissionDispatches.delete(dispatch.promise)) dispatch.resolve();
+			if (!this.#submissionDispatches.delete(dispatch.promise)) return;
+			dispatch.resolve();
+			// It may have started no turn: the stretch whose idle pass it ended owes that pass again.
+			if (revokedIdle) this.ctx.session.reopenIdleMaintenance();
+			// The submission no longer holds idle maintenance off (`hasSubmissionDispatch`).
+			this.ctx.syncIdleMaintenanceView();
 		};
 		try {
 			// Input hooks pass in submission order (shared with Enter, see `#submissionHookOrder`), so a
@@ -2875,6 +2881,22 @@ export class InputController {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);
 	}
 
+	/** A submission is between Enter (or the follow-up key) and the session: idle maintenance waits for it. */
+	get hasSubmissionDispatch(): boolean {
+		return this.#submissionDispatches.size > 0;
+	}
+
+	/**
+	 * Input for the main session ends its running idle compaction pass when it is taken, before the input hooks and
+	 * other awaits it still passes. Nothing is held: a pass that starts later is ended when the input reaches the
+	 * session, or may commit first. Returns whether it ended a pass, which the submission reopens once handled.
+	 */
+	#revokeIdleCompactionFor(text: string, richText: readonly RichTextPart[] | undefined): boolean {
+		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) return false;
+		if (text.trim() === "" && !richText?.length) return false;
+		return this.ctx.session.revokeIdleCompaction() === true;
+	}
+
 	/** Track an Enter submission from the moment it is taken until its dispatch ends. */
 	async #trackSubmission(
 		text: string,
@@ -2883,6 +2905,7 @@ export class InputController {
 	): Promise<void> {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
+		const revokedIdle = this.#revokeIdleCompactionFor(text, richText);
 		try {
 			await dispatch(text, richText);
 		} catch (error) {
@@ -2893,6 +2916,10 @@ export class InputController {
 		} finally {
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();
+			// It may have started no turn: the stretch whose idle pass it ended owes that pass again.
+			if (revokedIdle) this.ctx.session.reopenIdleMaintenance();
+			// The submission no longer holds idle maintenance off (`hasSubmissionDispatch`).
+			this.ctx.syncIdleMaintenanceView();
 		}
 	}
 

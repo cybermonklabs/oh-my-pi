@@ -25,7 +25,6 @@ import {
 	cfgCompactionThresholdTokens,
 	cfgContextPromotionEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import {
@@ -39,6 +38,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -159,12 +159,12 @@ interface HeldCompaction {
 	compactedAtRequest: boolean[];
 	/** Per model request: the last user message's text and image count. */
 	requests: { text: string; images: number }[];
+	/** `aborted` of each `auto_compaction_end`, in order. */
+	ends: boolean[];
 	/** Let the hook return without waiting for the pass to end. */
 	release(): void;
 	/** Let the hook return and wait for the compaction pass to end. */
 	finish(): Promise<void>;
-	/** Yield one event-loop turn, assert nothing has started, then finish. */
-	finishAfterYield(): Promise<void>;
 }
 
 /**
@@ -220,6 +220,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 				});
 				pi.on("auto_compaction_end", event => {
 					hooks.signals.push(`compaction:end:${event.aborted ? "aborted" : "ok"}`);
+				});
+				// Returns nothing, so the summary request is the same as with no handler.
+				pi.on("session.compacting", () => {
+					hooks.signals.push("session.compacting");
+					return undefined;
 				});
 				pi.on("todo_reminder", event => {
 					hooks.signals.push(`todo:${event.attempt}/${event.maxAttempts}`);
@@ -567,12 +572,19 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(turnKinds(prompted)).toEqual(["extension-directive"]);
 	});
 
-	/** Parks an idle compaction inside its hook over a two-turn branch, recording every model request. */
-	async function holdIdleCompaction(): Promise<HeldCompaction> {
+	/**
+	 * Parks an idle compaction inside its hook over a two-turn branch, recording every model request. With
+	 * `interruptedTail`, the branch ends in an aborted reply that a manual retry can replay.
+	 */
+	async function holdIdleCompaction(interruptedTail = false): Promise<HeldCompaction> {
 		vi.useRealTimers();
 		// The idle flush's 1 ms delay resolves at once, so a wrongly admitted turn starts within one event-loop yield.
 		mockSchedulerWaitWithClock();
 		seedCompactableBranch();
+		if (interruptedTail) {
+			sessionManager.appendMessage(assistant(text("Interrupted reply"), "aborted", { input: 1000, output: 50 }));
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		}
 		const mock = createMockModel({ handler: { content: ["next answer"] } });
 		const compactedAtRequest: boolean[] = [];
 		const requests: { text: string; images: number }[] = [];
@@ -595,9 +607,13 @@ describe("AgentSession auto-compaction queue resume", () => {
 		hooks.compactGate = gate.promise;
 		const entered = Promise.withResolvers<void>();
 		const order: string[] = [];
+		const ends: boolean[] = [];
 		session.subscribe(event => {
 			if (event.type === "auto_compaction_start") entered.resolve();
-			if (event.type === "auto_compaction_end") order.push("compaction ended");
+			if (event.type === "auto_compaction_end") {
+				order.push("compaction ended");
+				ends.push(event.aborted);
+			}
 			if (event.type === "agent_start") order.push("agent_start");
 		});
 		const compacted = session.runIdleCompaction();
@@ -606,22 +622,12 @@ describe("AgentSession auto-compaction queue resume", () => {
 			gate.resolve();
 			await compacted;
 		};
-		return {
-			order,
-			compactedAtRequest,
-			requests,
-			release: () => gate.resolve(),
-			finish,
-			async finishAfterYield() {
-				try {
-					await scheduler.yield();
-					expect(order).toEqual([]);
-				} finally {
-					await finish();
-				}
-			},
-		};
+		return { order, compactedAtRequest, requests, ends, release: () => gate.resolve(), finish };
 	}
+
+	/** Compaction entries on the branch: a pass that foreground work ended writes none. */
+	const compactions = (): number =>
+		session.sessionManager.getBranch().filter(entry => entry.type === "compaction").length;
 
 	/** Runs `action` and waits for it to settle while idle compaction holds, then lets the pass end. */
 	async function settleWhileHeld(held: HeldCompaction, action: () => Promise<unknown>): Promise<void> {
@@ -637,40 +643,35 @@ describe("AgentSession auto-compaction queue resume", () => {
 		}
 	}
 
-	const customCount = (customType: string): number =>
-		session.agent.state.messages.filter(message => message.role === "custom" && message.customType === customType)
-			.length;
-
-	it("holds text and image input until idle compaction finishes", async () => {
-		// Normalize immediately so native image I/O cannot delay a wrongly admitted prompt.
+	// An idle pass holds back no foreground work: each of these ends it at once (it writes nothing, and its end is
+	// announced as aborted), and the turn runs on the context the pass would have summarized.
+	it("ends idle compaction when text and image input arrives, and runs that input at once", async () => {
+		// Normalize immediately so native image I/O cannot delay the prompt.
 		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => images);
 		const held = await holdIdleCompaction();
-		// Observe entry into admission, then yield an event-loop turn without guessing a wall-clock duration.
-		const admissionEntered = Promise.withResolvers<void>();
-		const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
-		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(function (
-			this: SessionMaintenance,
-		) {
-			admissionEntered.resolve();
-			return waitForCleanup.call(this);
-		});
-		const prompted = session.prompt("after idle compaction", {
-			onPromptAdmitted: () => held.order.push("prompt admitted"),
-			images: [
-				{
-					type: "image",
-					mimeType: "image/png",
-					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
-				},
-			],
-		});
-		await admissionEntered.promise;
-		await held.finishAfterYield();
-		await prompted;
-		await session.waitForIdle();
-		expect(held.requests).toEqual([{ text: "after idle compaction", images: 1 }]);
-		expect(held.compactedAtRequest).toEqual([true]);
+		try {
+			const prompted = session.prompt("during idle compaction", {
+				onPromptAdmitted: () => held.order.push("prompt admitted"),
+				images: [
+					{
+						type: "image",
+						mimeType: "image/png",
+						data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+					},
+				],
+			});
+			// The pass stays parked in its hook: the prompt must not wait for it.
+			await until(() => held.order.includes("agent_start"), "the prompt to start its turn while the pass is parked");
+			await prompted;
+			await settleTurn();
+		} finally {
+			await held.finish();
+		}
+		expect(held.requests).toEqual([{ text: "during idle compaction", images: 1 }]);
+		expect(held.compactedAtRequest).toEqual([false]);
 		expect(held.order).toEqual(["compaction ended", "prompt admitted", "agent_start"]);
+		expect(held.ends).toEqual([true]);
+		expect(compactions()).toBe(0);
 	});
 
 	// Paths that start a turn from idle without passing prompt()'s admission barrier.
@@ -689,166 +690,38 @@ describe("AgentSession auto-compaction queue resume", () => {
 	];
 
 	for (const [name, start] of idleTurnStarters) {
-		it(`holds ${name} until idle compaction finishes, then runs one turn on the compacted context`, async () => {
+		it(`ends idle compaction when ${name} arrives, and runs one turn at once`, async () => {
 			const held = await holdIdleCompaction();
-			const started = start(session);
-			await held.finishAfterYield();
-			await started;
-			await until(() => held.order.includes("agent_start"), `${name} to start its turn`);
-			await session.waitForIdle();
-			await flushEventLoop();
-			expect(held.order).toEqual(["compaction ended", "agent_start"]);
-			expect(held.compactedAtRequest).toEqual([true]);
-		});
-	}
-
-	// `keptNudge`: how many copies of a held nudge survive in transcript and context. An abort only kills the turn;
-	// /new must not surface the message in the transcript that replaced the one it was sent to.
-	const supersessions: Array<
-		[name: string, supersede: (session: AgentSession) => Promise<unknown>, keptNudge?: number]
-	> = [
-		["a new session", session => session.newSession(), 0],
-		["an abort", session => session.abort(), 1],
-		["disposal", session => session.dispose()],
-	];
-	for (const [starter, start] of idleTurnStarters) {
-		for (const [supersession, supersede, keptNudge] of supersessions) {
-			// abort() re-requests the yield queue's idle flush, so a launch completion still lands and a held IRC wake
-			// still wakes; see the abort table below.
-			if (supersession === "an abort" && (start === queueLaunchCompletion || start === deliverPing)) continue;
-			it(`starts no turn for ${starter} held by idle compaction once ${supersession} superseded it`, async () => {
-				const held = await holdIdleCompaction();
-				const started = start(session).catch(() => undefined);
-				await scheduler.yield();
-				await settleWhileHeld(held, () => supersede(session));
+			try {
+				const started = start(session);
+				await until(() => held.order.includes("agent_start"), `${name} to start its turn while the pass is parked`);
+				await started;
 				await settleTurn();
-				// A disposed session no longer publishes events, so the model is the witness that no turn ran.
-				expect(held.order).not.toContain("agent_start");
-				expect(held.compactedAtRequest).toEqual([]);
-				if (start !== sendNudge || keptNudge === undefined) return;
-				expect(await started).toBe(false);
-				const transcript = session.sessionManager
-					.getBranch()
-					.filter(entry => entry.type === "custom_message" && entry.customType === "extension-nudge");
-				expect([transcript.length, customCount("extension-nudge")]).toEqual([keptNudge, keptNudge]);
-			});
-		}
+			} finally {
+				await held.finish();
+			}
+			expect(held.order).toEqual(["compaction ended", "agent_start"]);
+			expect(held.compactedAtRequest).toEqual([false]);
+			expect(held.ends).toEqual([true]);
+			expect(compactions()).toBe(0);
+		});
 	}
 
-	it("drops a turn-triggering custom message whose idle compaction ends while a new session is still aborting the old one", async () => {
+	it("starts custom messages and a prompt sent during idle compaction in the order they arrived", async () => {
 		const held = await holdIdleCompaction();
-		const persisted = vi.spyOn(sessionManager, "appendCustomMessageEntry");
-		const sent = sendNudge(session);
-		await scheduler.yield();
-		// The pass ends inside /new's abort: the prompt generation has moved on, the transcript is not replaced yet.
-		const abortCompaction = SessionMaintenance.prototype.abortCompaction;
-		vi.spyOn(SessionMaintenance.prototype, "abortCompaction").mockImplementation(function (
-			this: SessionMaintenance,
-			reason?: unknown,
-		) {
-			held.release();
-			return abortCompaction.call(this, reason);
-		});
-		await session.newSession();
-		await held.finish();
-		expect(await sent).toBe(false);
-		await session.waitForIdle();
-		await flushEventLoop();
-		expect(held.order).not.toContain("agent_start");
-		expect(persisted.mock.calls.filter(([customType]) => customType === "extension-nudge")).toEqual([]);
-		expect(customCount("extension-nudge")).toBe(0);
-	});
-
-	it.each([
-		["a turn-triggering custom message", "extension-nudge", sendNudge],
-		["an IRC wake", "irc:incoming", deliverPing],
-	])("keeps %s held by idle compaction out of the context /clear started afresh", async (_name, customType, start) => {
-		const held = await holdIdleCompaction();
-		void start(session).catch(() => {});
-		await scheduler.yield();
-		expect(await session.resetSessionContext()).toBeDefined();
-		await held.finish();
-		await settleTurn();
-		expect(await session.prompt("after clear")).toBe(true);
-		await session.waitForIdle();
-		expect(customCount(customType)).toBe(0);
-	});
-
-	it.each([
-		["a launch completion", queueLaunchCompletion],
-		["an IRC wake", deliverPing],
-	])("lets an abort settle while %s waits out idle compaction, and delivers it afterwards", async (_name, start) => {
-		const held = await holdIdleCompaction();
-		const started = start(session);
-		// The idle flush reaches the barrier first; abort() must not wait for the compaction behind it.
-		await scheduler.yield();
-		await settleWhileHeld(held, async () => {
-			await session.abort();
-			expect(held.order).toEqual([]);
-		});
-		await started;
-		await until(() => held.order.includes("agent_start"), "the held work to start its turn");
-		await settleTurn();
-		// The abort cancelled the pass itself too; what matters is that the held work ran once it had ended.
-		expect(held.order).toEqual(["compaction ended", "agent_start"]);
-		expect(held.compactedAtRequest).toHaveLength(1);
-		expect(session.ircWakesPending).toBe(false);
-	});
-
-	it("counts a held IRC wake as pending and lets input typed meanwhile start its turn, carrying the IRC message", async () => {
-		const held = await holdIdleCompaction();
-		await deliverPing(session);
-		expect(session.ircWakesPending).toBe(true);
-		// No streaming behavior: an RPC/SDK prompt that must not find the session busy with a wake that has not started.
-		const prompted = session.prompt("typed meanwhile");
-		await held.finishAfterYield();
-		expect(await prompted).toBe(true);
-		await settleTurn();
-		expect(held.order).toEqual(["compaction ended", "agent_start"]);
-		expect(held.compactedAtRequest).toEqual([true]);
-		expect(session.ircWakesPending).toBe(false);
-		const delivered = session.agent.state.messages.flatMap(message =>
-			message.role === "custom" && message.customType === "irc:incoming"
-				? ["irc"]
-				: message.role === "user" && textOf(message) === "typed meanwhile"
-					? ["prompt"]
-					: [],
-		);
-		expect(delivered).toEqual(["irc", "prompt"]);
-	});
-
-	it("lets input typed meanwhile start its turn, carrying a background delivery held by idle compaction", async () => {
-		const held = await holdIdleCompaction();
-		const delivered = queueLaunchCompletion(session);
-		// No streaming behavior: the delivery's turn must not claim the session ahead of the admitted prompt.
-		const prompted = session.prompt("typed meanwhile");
-		await held.finishAfterYield();
-		expect(await prompted).toBe(true);
-		await delivered;
-		await settleTurn();
-		expect(held.order).toEqual(["compaction ended", "agent_start"]);
-		const sent = session.agent.state.messages.flatMap(message =>
-			message.role === "custom" && message.customType === LAUNCH_COMPLETION_MESSAGE_TYPE
-				? ["completion"]
-				: message.role === "user" && textOf(message) === "typed meanwhile"
-					? ["prompt"]
-					: [],
-		);
-		expect(sent).toEqual(["completion", "prompt"]);
-	});
-
-	it("starts held custom messages and a prompt in the order they arrived", async () => {
-		const held = await holdIdleCompaction();
-		const sends = ["first", "second"].map(name =>
-			session.sendCustomMessage(
-				{ customType: `nudge-${name}`, content: `nudge ${name}`, display: false },
-				{ triggerTurn: true },
-			),
-		);
-		const prompted = session.prompt("typed third", { streamingBehavior: "followUp" });
-		await held.finishAfterYield();
-		await Promise.all([...sends, prompted]);
-		await session.waitForIdle();
+		try {
+			const sends = ["first", "second"].map(name =>
+				session.sendCustomMessage(
+					{ customType: `nudge-${name}`, content: `nudge ${name}`, display: false },
+					{ triggerTurn: true },
+				),
+			);
+			const prompted = session.prompt("typed third", { streamingBehavior: "followUp" });
+			await Promise.all([...sends, prompted]);
+			await settleTurn();
+		} finally {
+			await held.finish();
+		}
 		const arrived = session.agent.state.messages.flatMap(message =>
 			message.role === "custom" && message.customType.startsWith("nudge-")
 				? [message.customType]
@@ -857,7 +730,287 @@ describe("AgentSession auto-compaction queue resume", () => {
 					: [],
 		);
 		expect(arrived).toEqual(["nudge-first", "nudge-second", "prompt"]);
+		expect(held.ends).toEqual([true]);
+		expect(compactions()).toBe(0);
 	});
+
+	const customCount = (customType: string): number =>
+		session.agent.state.messages.filter(message => message.role === "custom" && message.customType === customType)
+			.length;
+
+	// Each delivery with the custom type its message carries into the context.
+	const deliveries: Array<[name: string, customType: string, start: (session: AgentSession) => Promise<unknown>]> = [
+		["a turn-triggering custom message", "extension-nudge", sendNudge],
+		[
+			"an idle aside",
+			"extension-aside",
+			session =>
+				session.sendCustomMessage(
+					{ customType: "extension-aside", content: "note this", display: false },
+					{ deliverAs: "aside" },
+				),
+		],
+		["an IRC wake", "irc:incoming", deliverPing],
+		["a launch completion", LAUNCH_COMPLETION_MESSAGE_TYPE, queueLaunchCompletion],
+	];
+	// `kept`: copies of the delivery's message left in the context afterwards; disposal leaves no context to read.
+	const followers: Array<[name: string, follow: (session: AgentSession) => Promise<unknown>, kept?: number]> = [
+		["a new session", session => session.newSession(), 0],
+		["an abort", session => session.abort(), 1],
+		["/clear", session => session.resetSessionContext(), 0],
+		["disposal", session => session.dispose()],
+	];
+	// A delivery that ended the pass has run its turn: a session change, an abort, /clear or disposal after it must
+	// neither run it again nor carry it into the context that replaced its own.
+	for (const [name, customType, start] of deliveries) {
+		for (const [follower, follow, kept] of followers) {
+			it(`runs ${name} that ended idle compaction once, and ${follower} after it neither repeats nor carries it`, async () => {
+				const held = await holdIdleCompaction();
+				try {
+					const started = start(session).catch(() => undefined);
+					await until(() => held.requests.length > 0, `${name} to reach the model while the pass is parked`);
+					await follow(session);
+					await started;
+					await settleTurn();
+				} finally {
+					await held.finish();
+				}
+				await settleTurn();
+				expect(held.requests).toHaveLength(1);
+				expect(held.ends).toEqual([true]);
+				expect(compactions()).toBe(0);
+				if (kept !== undefined) expect(customCount(customType)).toBe(kept);
+			});
+		}
+	}
+
+	// A message that ended the pass can still be loading its images when a session change, /clear or an abort comes.
+	// The change drops it with the context it was sent to, and the abort keeps it without a turn, as when it waited.
+	it.each([
+		["a new session", (session: AgentSession) => session.newSession(), 0],
+		["/clear", (session: AgentSession) => session.resetSessionContext(), 0],
+		["an abort", (session: AgentSession) => session.abort(), 1],
+	] as const)(
+		"starts no turn for a custom message whose images were still loading when %s came",
+		async (_name, follow, kept) => {
+			const loading = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+				entered.resolve();
+				await loading.promise;
+				return images;
+			});
+			const held = await holdIdleCompaction();
+			try {
+				const sent = session.sendCustomMessage(
+					{
+						customType: "extension-image",
+						content: [
+							{ type: "text", text: "see this" },
+							{
+								type: "image",
+								mimeType: "image/png",
+								data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+							},
+						],
+						display: false,
+					},
+					{ triggerTurn: true },
+				);
+				await entered.promise;
+				await follow(session);
+				loading.resolve();
+				expect(await sent).toBe(false);
+				await settleTurn();
+			} finally {
+				loading.resolve();
+				await held.finish();
+			}
+			expect(held.requests).toEqual([]);
+			expect(held.ends).toEqual([true]);
+			expect(customCount("extension-image")).toBe(kept);
+		},
+	);
+
+	it("ends idle compaction when a manual retry rewrites the interrupted turn, before its continuation runs", async () => {
+		const held = await holdIdleCompaction(true);
+		await waitForSignal("before_compact:enter");
+		// Hold the retry's continuation (its 1 ms scheduled wait): the retry has rewritten the turn, nothing has started.
+		const continuation = Promise.withResolvers<void>();
+		vi.spyOn(scheduler, "wait").mockImplementation(async ms => {
+			if (ms === 1) await continuation.promise;
+		});
+		try {
+			expect(await session.retry()).toBe(true);
+			expect(held.requests).toEqual([]);
+			await held.finish();
+			expect(held.ends).toEqual([true]);
+			expect(compactions()).toBe(0);
+		} finally {
+			continuation.resolve();
+			await held.finish();
+			await settleTurn();
+		}
+	});
+
+	/** The spend entries compaction requests journaled. */
+	const compactionSpend = (): number =>
+		sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "model_usage" && entry.purpose.startsWith("compaction:")).length;
+
+	// An idle pass that announced its end writes nothing after it: not the summary, and not the spend of a reply that
+	// lands later. Without the abort, the same pass journals the spend and commits.
+	it.each([
+		["an abort", true],
+		["no abort", false],
+	] as const)("journals an idle summary's spend only while the pass holds its lease (%s)", async (_name, abort) => {
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		useSummaryMethod = true;
+		const requested = Promise.withResolvers<void>();
+		const reply = Promise.withResolvers<void>();
+		vi.spyOn(compactionModule, "compact").mockImplementation(
+			async (preparation, _model, _keys, _custom, _signal, options) => {
+				requested.resolve();
+				await reply.promise;
+				// The provider's reply, as the request reports it: its spend goes to the journal.
+				options?.onRemoteUsage?.(assistant(text("Saved history summary"), "stop", { input: 1000, output: 10 }));
+				return {
+					summary: "Saved history summary",
+					shortSummary: undefined,
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			},
+		);
+		const held = await holdIdleCompaction();
+		try {
+			held.release();
+			await requested.promise;
+			if (abort) {
+				await session.abort();
+				await until(() => held.ends.length > 0, "the aborted end before the reply lands");
+			}
+			reply.resolve();
+			await held.finish();
+		} finally {
+			reply.resolve();
+			await held.finish();
+		}
+		expect(held.ends).toEqual([abort]);
+		expect(compactionSpend()).toBe(abort ? 0 : 1);
+		expect(compactions()).toBe(abort ? 0 : 1);
+	});
+
+	// A shake cancelled after it wrote its recovery artifact publishes no patch, so it keeps no artifact either.
+	it.each([
+		["an abort", true],
+		["no abort", false],
+	] as const)(
+		"keeps an idle shake's recovery artifact only with the patch that cites it (%s)",
+		async (_name, abort) => {
+			vi.useRealTimers();
+			cfgCompactionMethodOrder.override(session.settings, ["shake"]);
+			const fenced = ["```", "old history detail ".repeat(8000), "```"].join("\n");
+			sessionManager.appendMessage(assistant(text(fenced), "stop", { input: 1000, output: 4000 }));
+			sessionManager.appendMessage({
+				role: "user",
+				content: "recent history detail ".repeat(10000),
+				timestamp: Date.now(),
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			const writing = Promise.withResolvers<string>();
+			const written = Promise.withResolvers<void>();
+			const writeArtifact = artifacts.writeArtifact;
+			vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+				const bytes = await writeArtifact(file, content);
+				writing.resolve(file);
+				await written.promise;
+				return bytes;
+			});
+			const patch = vi.spyOn(sessionManager, "patchEntries");
+			const ends: boolean[] = [];
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_end") ends.push(event.aborted);
+			});
+			const pass = session.runIdleCompaction();
+			let file: string;
+			try {
+				file = await withTimeout(writing.promise, 6000, "the shake never wrote its artifact");
+				if (abort) {
+					session.abortCompaction();
+					await until(() => ends.length > 0, "the aborted end before the write returns");
+				}
+			} finally {
+				written.resolve();
+				await pass;
+			}
+			expect(ends).toEqual([abort]);
+			expect(patch).toHaveBeenCalledTimes(abort ? 0 : 1);
+			expect(await Bun.file(file).exists()).toBe(!abort);
+		},
+	);
+
+	// After an idle pass announced its end, no extension hook sees it: a `session_before_compact` handler that returns
+	// late leads to no `session.compacting` call. Without the abort, the same pass calls it once.
+	it.each([
+		["an abort", true],
+		["no abort", false],
+	] as const)("calls session.compacting for an idle pass only while it holds its lease (%s)", async (_name, abort) => {
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		useSummaryMethod = true;
+		const summarize = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "Saved history summary",
+			shortSummary: undefined,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		const held = await holdIdleCompaction();
+		try {
+			await waitForSignal("before_compact:enter");
+			if (abort) {
+				session.abortCompaction();
+				await until(() => held.ends.length > 0, "the aborted end before the hook returns");
+			}
+		} finally {
+			await held.finish();
+		}
+		expect(held.ends).toEqual([abort]);
+		expect(hooks.signals.filter(signal => signal === "session.compacting")).toHaveLength(abort ? 0 : 1);
+		expect(summarize).toHaveBeenCalledTimes(abort ? 0 : 1);
+		expect(compactions()).toBe(abort ? 0 : 1);
+	});
+
+	it.each([
+		["an IRC wake", "irc:incoming", deliverPing],
+		["a launch completion", LAUNCH_COMPLETION_MESSAGE_TYPE, queueLaunchCompletion],
+	] as const)(
+		"delivers %s and input typed during idle compaction once each, in the order they arrived",
+		async (_name, customType, start) => {
+			const held = await holdIdleCompaction();
+			try {
+				const started = start(session);
+				const prompted = session.prompt("typed meanwhile", { streamingBehavior: "followUp" });
+				await Promise.all([started, prompted]);
+				await settleTurn();
+			} finally {
+				await held.finish();
+			}
+			const delivered = session.agent.state.messages.flatMap(message =>
+				message.role === "custom" && message.customType === customType
+					? ["delivery"]
+					: message.role === "user" && textOf(message) === "typed meanwhile"
+						? ["prompt"]
+						: [],
+			);
+			expect(delivered).toEqual(["delivery", "prompt"]);
+			expect(session.ircWakesPending).toBe(false);
+			expect(held.ends).toEqual([true]);
+			expect(compactions()).toBe(0);
+		},
+	);
 
 	it("appends a custom message that starts no turn without waiting for idle compaction", async () => {
 		const held = await holdIdleCompaction();

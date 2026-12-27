@@ -1971,8 +1971,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
-	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
-	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
+	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement, and
+	// re-arm the idle maintenance the pending continuation held back.
+	const goalController = new RpcGoalController(session, () => {
+		void settleWatcher.check();
+		session.refreshIdleMaintenance();
+	});
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
 	// and any report of "not settled" for that reason is later closed by `session_settled`.
 	const goalTurnScheduled = watchedScheduledTurnProbe(
@@ -2033,8 +2037,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	let sessionChangesInProgress = 0;
+	// Tree navigations under way: like session changes, they keep a new idle compaction pass from starting.
+	let navigationsInProgress = 0;
 	const withSessionChange = async <T>(change: () => Promise<T>): Promise<T> => {
 		sessionChangesInProgress++;
+		// A running pass ends now, not when the session transition starts after the change's own awaits (a dictation
+		// flush): its summary would be written as the session changes.
+		const revokedIdle = session.revokeIdleCompaction();
 		// The whole change is one unit of settlement: every prompt_result it causes comes before session_settled.
 		const releaseSettle = settleWatcher.hold();
 		try {
@@ -2042,6 +2051,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		} finally {
 			sessionChangesInProgress--;
 			releaseSettle();
+			// A change that ended before its session transition began leaves the idle stretch to arm again, and the
+			// stretch whose pass it ended owes that pass again.
+			if (revokedIdle) session.reopenIdleMaintenance();
+			session.refreshIdleMaintenance();
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
@@ -2795,6 +2808,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				// Held from the first await to the response, as a session change holds it.
 				const releaseSettle = settleWatcher.hold();
+				navigationsInProgress++;
+				// As for a session change: a running pass ends before the navigation's first await.
+				const revokedIdle = session.revokeIdleCompaction();
 				try {
 					await btw.close();
 					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
@@ -2834,7 +2850,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						editorText: result.editorText,
 					});
 				} finally {
+					navigationsInProgress--;
 					releaseSettle();
+					if (revokedIdle) session.reopenIdleMaintenance();
+					session.refreshIdleMaintenance();
 				}
 			}
 
@@ -3592,30 +3611,47 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
-		if (waitsForStartup(command)) {
-			await startupSettled.promise;
-			// The set is the test, not the promise: `startupSettled` stays resolved for the life of the
-			// process, so reading it here would withdraw every later `new_session`, `switch_session`,
-			// `fork` and `navigate_tree` too. The set holds exactly the frames read while startup ran,
-			// including one that reached this point only afterwards because another held serial frame
-			// was ahead of it. `inputGate.accept` numbered this frame when it was read, so an `abort`
-			// read while it waited is numbered after it and `isCurrent` is false here: the host
-			// withdrew the frame before it ran. Read only for those frames, never generally: a general
-			// read would also withdraw frames that arrived before a session change that succeeded
-			// outside startup, which is a protocol change this does not make.
-			if (
-				framesReadDuringStartup.has(command) &&
-				ABORT_WITHDRAWN_HELD_TYPES.has(command.type) &&
-				!inputGate.isCurrent(command)
-			) {
-				return success(command.id, command.type, { cancelled: true });
+		try {
+			if (waitsForStartup(command)) {
+				await startupSettled.promise;
+				// The set is the test, not the promise: `startupSettled` stays resolved for the life of the
+				// process, so reading it here would withdraw every later `new_session`, `switch_session`,
+				// `fork` and `navigate_tree` too. The set holds exactly the frames read while startup ran,
+				// including one that reached this point only afterwards because another held serial frame
+				// was ahead of it. `inputGate.accept` numbered this frame when it was read, so an `abort`
+				// read while it waited is numbered after it and `isCurrent` is false here: the host
+				// withdrew the frame before it ran. Read only for those frames, never generally: a general
+				// read would also withdraw frames that arrived before a session change that succeeded
+				// outside startup, which is a protocol change this does not make.
+				if (
+					framesReadDuringStartup.has(command) &&
+					ABORT_WITHDRAWN_HELD_TYPES.has(command.type) &&
+					!inputGate.isCurrent(command)
+				) {
+					return success(command.id, command.type, { cancelled: true });
+				}
 			}
+			return await runCommand(command);
+		} finally {
+			// Input that ended an idle pass may have started no turn (an empty prompt, a local command).
+			if (idleRevokingInputs.has(command)) session.reopenIdleMaintenance();
 		}
-		return runCommand(command);
 	};
 
 	// Declared before the shutdown coordinator, whose request check reads it.
 	let startupComplete = false;
+	// Idle compaction, as interactive mode runs it, under the `compaction.idle*` settings. No idle recap: RPC has no
+	// frame to show one in. Enabled before extensions start, so a turn a startup handler runs still counts; held
+	// until startup ends, and again once the client is gone or a shutdown is asked for. A pass blocks no command:
+	// each prompt, resume, abort and session change revokes it (`AgentSession`), so these probes only spare a summary
+	// nobody would keep. Each probe that a command raises is lowered in that command's `finally`.
+	let idleMaintenanceOpen = false;
+	session.enableIdleMaintenance({
+		recap: false,
+		isBlocked: () =>
+			!idleMaintenanceOpen || shutdownState.requested || sessionChangesInProgress > 0 || navigationsInProgress > 0,
+		scheduledTurn: () => goalController.continuationPending,
+	});
 
 	// Deferred shutdown (pi.shutdown() from an extension) must not kill the
 	// process while a background-dispatched bash still owes the client its
@@ -3655,6 +3691,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// The frames read while startup ran, which is exactly what `handleCommand`'s abort withdrawal
 	// covers. Weak: a frame is a one-shot object and nothing here may keep it alive.
 	const framesReadDuringStartup = new WeakSet<object>();
+	// The input frames whose reading ended an idle compaction pass: once handled, they reopen the idle stretch.
+	const idleRevokingInputs = new WeakSet<object>();
 
 	// Side-channel frames dispatch immediately, ordinary commands serialize through inputDispatcher, and bash
 	// remains background-dispatched so abort_bash can overtake it.
@@ -3663,6 +3701,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
 		acceptInput: command => {
 			inputGate.accept(command);
+			// Input that starts a turn (`USER_INPUT_TYPES`) ends a running idle compaction pass as it is read, before it
+			// waits behind earlier frames or in an extension's `input` hook. This holds nothing back: a pass that starts
+			// while the input still waits is ended when the input reaches the session, or may commit first.
+			if (isRecord(command) && Object.hasOwn(USER_INPUT_TYPES, command.type) && session.revokeIdleCompaction()) {
+				idleRevokingInputs.add(command);
+			}
 			// `isRecord` because a frame is untrusted input: a primitive one cannot key a weak
 			// collection, and `handleCommandImpl` answers it as an unknown command anyway.
 			if (startupComplete || !isRecord(command)) return;
@@ -3732,7 +3776,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		onShutdown: () => {
 			shutdownState.requested = true;
+			// Before the drain: a pass must not commit in the gap before disposal, nor hold it on a dialog.
+			session.revokeIdleCompaction();
 			dictationBridge.dispose();
+			// A request made while no command runs (an event handler, a timer) must not wait for the client's next
+			// frame. During startup the check after startup covers it.
+			if (startupComplete) void inputDispatcher.drain().then(() => shutdownCoordinator.checkShutdownRequested());
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
@@ -3757,11 +3806,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// rejecting the dialogs startup was awaiting. Frames `handleCommand` held on startup run from here.
 	startupComplete = true;
 	startupSettled.resolve();
+	idleMaintenanceOpen = true;
+	session.refreshIdleMaintenance();
 	// Wait for the serial queue before checking a startup shutdown: the coordinator only drains
 	// background tasks, so checking immediately could discard a held serial command's response.
 	void inputDispatcher.drain().then(() => shutdownCoordinator.checkShutdownRequested());
 
 	await inputRead;
+	// No idle compaction starts while the work the client left drains, and a running pass writes nothing after the
+	// client left.
+	idleMaintenanceOpen = false;
+	session.revokeIdleCompaction();
+	session.refreshIdleMaintenance();
 
 	// Cancel current native requests without invalidating accepted-input reports.
 	// Final session disposal below still owns permanent report invalidation.
