@@ -475,7 +475,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		});
 	}
 
-
 	/**
 	 * Next-turn `contents` are queued while the client prompt is in setup, before it takes them; the prompt then parks
 	 * in the busy-retry loop behind a scheduled continue, as {@link promptParkedBehindContinue} does without a plan.
@@ -588,7 +587,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		} as CustomTool;
 	}
 
-
 	async function rosterNoticeSession(setupHold: Hold, continueStreaming: PromiseWithResolvers<void>) {
 		const hooks = setupHooks(setupHold, 2);
 		const created = await createSession({
@@ -630,7 +628,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		await created.session.prompt("first task");
 		return { ...created, noticeType: MOUNT_NOTICE_TYPE };
 	}
-
 
 	it("refuses a prompt that enters while /clear waits before its reset", async () => {
 		const hooks = setupHooks();
@@ -706,7 +703,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		await client;
 		expect(await planInjectedByNextPrompt(session, mock)).toBe(0);
 	});
-
 
 	it("refuses a prompt that enters while /clear waits after its reset, before its boundary", async () => {
 		const { session, mock, dropped } = await createSession();
@@ -1050,7 +1046,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(occurrences(JSON.stringify(session.agent.state.messages), "run the skill")).toBe(1);
 	});
 
-
 	it("hands a hidden next-turn drain refused at its entry during /clear's memory reset to the next prompt", async () => {
 		const { session, mock } = await createSession();
 		const { clearing, held } = clearHeldAfterReset(session);
@@ -1093,7 +1088,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(occurrences(sent, "PING_BEFORE_RESET")).toBe(0);
 	});
 
-
 	it("gives back the tool-command mount notice a refused prompt took, when /new then fails before its reset", async () => {
 		const setupHold = hold();
 		const continueStreaming = Promise.withResolvers<void>();
@@ -1105,7 +1099,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		const sent = await nextPromptRequest(session, mock);
 		expect(noticeCopies(session, sent, MOUNT_NOTICE_TYPE)).toBe(1);
 	});
-
 
 	it("gives back the next-turn messages of two refused prompts in the order they were queued", async () => {
 		const { session, mock, client, parked } = await promptParkedWithNextTurnMessages(["NEXT_TURN_A"]);
@@ -1127,7 +1120,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		const positions = markers.map(marker => sent.indexOf(marker));
 		expect(positions).toEqual(positions.toSorted((a, b) => a - b));
 	});
-
 
 	it("keeps a refused prompt's mount notice given back when a later refused setup took none", async () => {
 		const setupHold = hold();
@@ -1161,7 +1153,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect([occurrences(sent, "mcp__nucleus_fetch"), occurrences(sent, "mcp__nucleus_search")]).toEqual([1, 1]);
 	});
 
-
 	it("does not approve a plan the new session drafts when /new fails after the session manager's switch", async () => {
 		const failures = [
 			{
@@ -1189,7 +1180,6 @@ describe("AgentSession run starts inside a session reset", () => {
 			expect(await planInjectedByNextPrompt(session, mock)).toBe(0);
 		}
 	});
-
 
 	it("keeps a session-stop continuation a refused hidden drain took when /new fails before its reset", async () => {
 		const drainHold = hold();
@@ -1243,7 +1233,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		const sent = await nextPromptRequest(session, mock);
 		expect([occurrences(sent, "mcp__nucleus_fetch"), occurrences(sent, "mcp__nucleus_search")]).toEqual([1, 1]);
 	});
-
 
 	it("keeps a refused hidden drain's batch ahead of the message its setup took when /new fails before its reset", async () => {
 		const continueStreaming = Promise.withResolvers<void>();
@@ -1319,7 +1308,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		}
 	});
 
-
 	it("delivers an IRC message /new's window refused before its reset once, when /new fails before its reset", async () => {
 		const { session, mock } = await createSession();
 		const { starting, held } = newSessionHeldBeforeReset(session, true);
@@ -1392,7 +1380,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect([messagesWith(messages, "PING_A"), messagesWith(messages, "PING_B")]).toEqual([1, 1]);
 		expect(transcript.indexOf("PING_A")).toBeLessThan(transcript.indexOf("PING_B"));
 	});
-
 
 	/**
 	 * An IRC message arrives while `/new` is held before its reset; its wake is refused at the entry check. `/new`'s
@@ -1723,7 +1710,6 @@ describe("AgentSession run starts inside a session reset", () => {
 			1,
 		);
 	});
-
 
 	it("persists and paints two display messages held by /clear's window in the order they were sent", async () => {
 		const { session, sessionManager } = await createSession({ persisted: true });

@@ -10283,7 +10283,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#holdResetIrc(records: readonly AgentMessage[]): boolean {
 		if (this.#resetWindowDepth === 0) return false;
-		if (records.length > 0) this.#resetIrcRecords.push({ generation: this.#sessionGeneration, records: [...records] });
+		if (records.length > 0)
+			this.#resetIrcRecords.push({ generation: this.#sessionGeneration, records: [...records] });
 		return true;
 	}
 
@@ -10331,7 +10332,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const take of this.#nextTurnTakes) {
 			if (!take.resetHeld) continue;
 			take.resetHeld = false;
-			if (take.hiddenDrain && take.clear === this.#nextTurnQueueClear && take.messages.length > 0) hiddenDrain = true;
+			if (take.hiddenDrain && take.clear === this.#nextTurnQueueClear && take.messages.length > 0)
+				hiddenDrain = true;
 			this.#endNextTurnTake(take);
 		}
 		const records: AgentMessage[] = [];
@@ -17400,7 +17402,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			if (this.#resetWindowDepth > 0) {
 				const turnRequested = options.triggerTurn === true && userInterruptCount === this.#userInterruptCount;
-				const requestsTurn = turnRequested || (!this.#planModeState?.enabled && !this.#advisors.autoResumeSuppressed);
+				const requestsTurn =
+					turnRequested || (!this.#planModeState?.enabled && !this.#advisors.autoResumeSuppressed);
 				if (requestsTurn && this.#refuseInResetWindow(normalizedAppMessage, outcome)) {
 					admission?.settle();
 					return false;
@@ -21042,7 +21045,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get hasPendingPythonMessages(): boolean {
 		return this.#eval.hasPendingMessages;
 	}
-
 
 	// =========================================================================
 	// IRC Delivery

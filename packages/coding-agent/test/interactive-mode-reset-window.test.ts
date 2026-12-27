@@ -189,7 +189,6 @@ describe("reset display replacement", () => {
 		}
 	}
 
-
 	for (const route of ["new", "extension"] as const) {
 		it(`replays session_switch hook records after ${route} replacement`, async () => {
 			const { mode, session, runner } = await createMode(false, pi => {
@@ -306,7 +305,6 @@ describe("reset display replacement", () => {
 			});
 		}
 	}
-
 
 	for (const kind of ["bash", "python"] as const) {
 		it(`refuses a second ${kind} submission and Esc cancels the waiting first command`, async () => {
