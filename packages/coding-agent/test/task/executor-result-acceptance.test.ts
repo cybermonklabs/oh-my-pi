@@ -16,7 +16,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { type AgentRef, AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -767,7 +767,13 @@ describe("runSubprocess result acceptance", () => {
 						customType: "irc:incoming",
 						content: "report your findings",
 						display: false,
-						details: { id: "msg-report", from: "Parent", message: "report your findings" },
+						// The conversation that asked, as a delivered IRC record names it.
+						details: {
+							id: "msg-report",
+							from: "Parent",
+							message: "report your findings",
+							fromInstance: refInstanceId(registry.get("Parent")),
+						},
 						attribution: "agent",
 						timestamp: Date.now(),
 					} as unknown as AgentMessage,

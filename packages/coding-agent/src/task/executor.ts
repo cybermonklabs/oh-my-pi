@@ -3642,8 +3642,11 @@ async function relayWakeTurnOutput(args: {
 	id: string;
 	records: AgentMessage[];
 	turnStartTime: number;
-	/** Whether a run of this turn sent `peer` a message (to its session instance `toInstance`, when given). */
-	sentTo: (peer: string, toInstance?: string) => boolean;
+	/**
+	 * What this turn's own runs sent `peer`, and queued for it still in delivery, to its session instance
+	 * `toInstance` when given, read in one step ({@link IrcBusApi.repliesSince}).
+	 */
+	repliesTo: (peer: string, toInstance?: string) => TurnReplies;
 	yielded: boolean;
 	result: SingleResult | undefined;
 	turnText: string;
@@ -3659,11 +3662,6 @@ async function relayWakeTurnOutput(args: {
 	jobOwnerId: string | undefined;
 	/** Session-instance id of the woken session, read when its turn started: the relay's sender. */
 	fromInstance: string | undefined;
-	/**
-	 * Whether a run of this turn queued `peer` a reply still being delivered, to its session instance `toInstance`
-	 * when given (`IrcBusApi.pendingReplyRunsSince`).
-	 */
-	queuedTo: (peer: string, toInstance?: string) => boolean;
 	deferReply: (reply: Promise<void>) => void;
 }): Promise<void> {
 	const bus = IrcBus.global();
@@ -3682,18 +3680,16 @@ async function relayWakeTurnOutput(args: {
 			continue;
 		}
 		// Only a message of this turn's runs to the waker's own instance answered it: one to a later holder of its
-		// name did not.
-		const alreadyMessaged = args.sentTo(source.from, source.fromInstance);
-		if (alreadyMessaged && !failed) continue;
+		// name did not. Sent and queued are read together, so a reply delivered between them is not lost from both.
+		const replies = args.repliesTo(source.from, source.fromInstance);
+		if (replies.sent && !failed) continue;
 		// Every reply this agent queued for the waker goes out before the relay, whatever run queued it: one sender's
-		// messages to one recipient keep their order. Whether a queued reply is this turn's answer is asked of the
-		// turn's own runs only (`queuedTo`): a reply another drive queued is that drive's.
+		// messages to one recipient keep their order. Whether a queued reply is this turn's answer is the snapshot's
+		// `queued`: a reply another drive queued is that drive's, and `undefined` means it could not be checked.
 		const pending = bus.pendingReplyDeliveries(args.id, source.from, args.turnStartTime);
-		const body = buildWakeRelayBody({
-			...args,
-			alreadyMessaged,
-			messagePending: failed && args.queuedTo(source.from, source.fromInstance),
-		});
+		// Only a failed relay says a message is still queued, as before; that it could not be checked is said either way.
+		const messagePending = replies.queued === "unchecked" ? "unchecked" : failed && replies.queued;
+		const body = buildWakeRelayBody({ ...args, alreadyMessaged: replies.sent, messagePending });
 		if (!body) continue;
 		const send = async (sequence?: number): Promise<void> => {
 			const receipt = await bus.send({
@@ -3716,7 +3712,7 @@ async function relayWakeTurnOutput(args: {
 		}
 		const fallback = Promise.all(pending)
 			.then(async () => {
-				if (!args.sentTo(source.from, source.fromInstance)) await send(sequence);
+				if (!args.repliesTo(source.from, source.fromInstance).sent) await send(sequence);
 			})
 			.catch(error => {
 				logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
@@ -3725,6 +3721,16 @@ async function relayWakeTurnOutput(args: {
 		const sequence = bus.trackQueuedSend(args.id, [source.from], fallback, { wakeRelay: true });
 		args.deferReply(fallback);
 	}
+}
+
+/**
+ * What a wake turn's own runs sent a peer, and queued for it still in delivery ({@link IrcBusApi.repliesSince}).
+ * `"unchecked"`: the queue could not be read (a main thread older than this worker); a queued reply then counts as
+ * no answer, and what the waker is told says it could not be checked.
+ */
+interface TurnReplies {
+	sent: boolean;
+	queued: boolean | "unchecked";
 }
 
 /** Whether a wake turn died on an error, a cancellation, or a finalization throw instead of completing. */
@@ -3764,7 +3770,8 @@ export function buildWakeRelayBody(args: {
 	abortReason: string | undefined;
 	finalizeError: unknown;
 	alreadyMessaged: boolean;
-	messagePending?: boolean;
+	/** Whether a message from this turn is still queued; `"unchecked"`: that could not be checked. */
+	messagePending?: boolean | "unchecked";
 }): string {
 	const transcript = `See history://${args.id} for details.`;
 	// Computed once, above the completed/failed split: a turn that yielded an
@@ -3783,11 +3790,15 @@ export function buildWakeRelayBody(args: {
 		if (summary) {
 			return `${headline} A result was recorded before the turn ended:\n\n${summary}\n\n${transcript}`;
 		}
-		const context = args.messagePending
-			? "A message from this turn is still queued."
-			: args.alreadyMessaged
-				? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
-				: "No answer was produced.";
+		const unchecked = args.messagePending === "unchecked";
+		const context =
+			args.messagePending === true
+				? "A message from this turn is still queued."
+				: `${
+						args.alreadyMessaged
+							? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
+							: "No answer was produced."
+					}${unchecked ? " Whether a message from this turn is still queued could not be checked." : ""}`;
 		return `${headline} ${context} ${transcript}`;
 	}
 
@@ -3799,11 +3810,14 @@ export function buildWakeRelayBody(args: {
 		const message = args.finalizeError instanceof Error ? args.finalizeError.message : String(args.finalizeError);
 		return `Wake turn failed to finalize: ${message}. No answer was produced. ${transcript}`;
 	}
-	if (args.messagePending) {
+	if (args.messagePending === true) {
 		return `Wake turn completed; ${args.id} queued a message during this turn. ${transcript}`;
 	}
 	if (args.alreadyMessaged) {
 		return `Wake turn completed; ${args.id} sent a message during this turn. ${transcript}`;
+	}
+	if (args.messagePending === "unchecked") {
+		return `Wake turn produced no output, and whether ${args.id} queued a message during this turn could not be checked. ${transcript}`;
 	}
 	return `Wake turn produced no output. ${transcript}`;
 }
@@ -3887,8 +3901,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		let wakeJob:
 			| { ownerId: string; ownerInstanceId: string | undefined; outcome: PromiseWithResolvers<AsyncJobRunResult> }
 			| undefined;
-		// The owner conversation a parent steer consumed mid-turn came from (captured at its send): set before the
-		// steer registers the job.
+		// A parent steer consumed mid-turn joined this turn (`ownerSteered`), and the owner conversation it came
+		// from, captured at its send (`steerInstance`): both set before the steer registers the job.
+		let ownerSteered = false;
 		let steerInstance: string | undefined;
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
@@ -3898,10 +3913,17 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// woke the turn or whose steer joined it, or the owner as the job registers (an accepted yield nobody
 			// asked for). When the owner's name no longer holds the one that asked, no job is registered and the
 			// answer goes by IRC to the instance that asked, which refuses it.
+			const askedByOwner = ownerWoken || ownerSteered;
 			const asked = ownerSource?.fromInstance ?? steerInstance;
 			const current = refInstanceId(AgentRegistry.global().get(ownerId));
 			if (asked !== undefined && asked !== current) return;
-			const ownerInstanceId = asked ?? current;
+			// An owner message that named no conversation leaves the asker unknown, and the conversation the owner's
+			// name holds now is not known to be it: after the owner's `/new` it is a conversation that asked
+			// nothing. No job is registered (an unbound one would reach every conversation of the owner); the wake
+			// reports by IRC. An owner that holds no conversation at all gets an unbound job, which no message
+			// answers (see the settlement below).
+			if (askedByOwner && asked === undefined && current !== undefined) return;
+			const ownerInstanceId = askedByOwner ? asked : current;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
 			try {
 				manager.register(
@@ -3989,6 +4011,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// parent the owner of that drive's answer, never of this turn's reply.
 			if (!isOwnRunEvent(eventOrderOf(event), turn?.ownsRun)) return;
 			ownerPrompted = true;
+			ownerSteered = true;
 			steerInstance = session.parentIrcSteerInstance(event.message);
 			registerWakeJob();
 		});
@@ -4004,27 +4027,29 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// when it is parked.
 		const bus = IrcBus.global();
 		const releaseSentMarks = bus.holdSentMarks(id);
-		// A send of one of this turn's runs, and, with `toInstance`, to that session instance of `peer` only.
-		const sentTo = (peer: string, toInstance?: string): boolean =>
-			bus
-				.sentRunsSince(id, peer, turnStartTime, session.instanceKey, toInstance)
-				.some(run => isOwnRunEvent({ run }, turn?.ownsRun));
-		// A reply one of this turn's runs queued for `peer` that the bus has not delivered yet: the turn's answer, as
-		// a sent one is, and what the relay body calls still queued. Run and recipient instance are asked exactly as
-		// `sentTo` asks them, of the conversation the reply was queued for.
-		const queuedTo = (peer: string, toInstance?: string): boolean => {
+		// What this turn's own runs sent `peer`, and queued for it still in delivery, with `toInstance` to that
+		// session instance of `peer` only: one read of the bus (`repliesSince`), so a reply delivered while the
+		// turn's end is processed counts once, as sent or as queued, and never falls between two reads. `queued`
+		// is "unchecked" when the queue could not be read: a main thread older than this worker serves no such
+		// read, and then only the sent half is asked, as that main can answer it; a queued reply counts as no answer.
+		const repliesTo = (peer: string, toInstance?: string): TurnReplies => {
+			const own = (run: number): boolean => isOwnRunEvent({ run }, turn?.ownsRun);
 			try {
-				return bus
-					.pendingReplyRunsSince(id, peer, turnStartTime, session.instanceKey, toInstance)
-					.some(run => isOwnRunEvent({ run }, turn?.ownsRun));
+				const runs = bus.repliesSince(id, peer, turnStartTime, session.instanceKey, toInstance);
+				return { sent: runs.sent.some(own), queued: runs.queued.some(own) };
 			} catch (error) {
-				// A main thread older than this worker serves no run-scoped queue query. Its unscoped answer is the
-				// one it can give; throwing here would leave the wake's job running with its relay unresolved.
-				logger.warn("IRC run-scoped queued-reply query unavailable; asking the unscoped one", {
+				logger.warn("IRC reply query unavailable; queued replies of the wake turn cannot be checked", {
 					id,
 					error: error instanceof Error ? error.message : String(error),
 				});
-				return bus.pendingReplyDeliveries(id, peer, turnStartTime).length > 0;
+				try {
+					return {
+						sent: bus.sentRunsSince(id, peer, turnStartTime, session.instanceKey, toInstance).some(own),
+						queued: "unchecked",
+					};
+				} catch {
+					return { sent: false, queued: "unchecked" };
+				}
 			}
 		};
 		return async (turnError, end) => {
@@ -4206,14 +4231,16 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					const outcome = { error: errorForPeer, aborted, finalizeError };
 					// A send of a run this turn owns, to the owner conversation the job is bound to: a reply another
 					// drive sent the parent, or one sent to a later holder of its name, is not this turn's answer. A job
-					// bound to no conversation (the owner had none when it registered) is answered by no message: an
-					// unknown instance would otherwise match every conversation of the owner's name.
-					const bound = wakeJob.ownerInstanceId !== undefined;
-					const alreadyMessaged = bound && sentTo(wakeJob.ownerId, wakeJob.ownerInstanceId);
-					// A reply this turn queued but has not delivered yet is an answer too, so it is not
-					// "no report" either; the relay body says it is still queued.
-					const messagePending = bound && queuedTo(wakeJob.ownerId, wakeJob.ownerInstanceId);
-					if (!wakeTurnFailed(outcome) && !turnText.trim() && !alreadyMessaged && !messagePending) {
+					// bound to no conversation (the owner held none when it registered) is answered by no message: an
+					// unknown instance would otherwise match every conversation of the owner's name. A reply this turn
+					// queued and the bus has not delivered yet is an answer too; one that could not be checked is not.
+					const replies: TurnReplies =
+						wakeJob.ownerInstanceId !== undefined
+							? repliesTo(wakeJob.ownerId, wakeJob.ownerInstanceId)
+							: { sent: false, queued: false };
+					const alreadyMessaged = replies.sent;
+					const messagePending = replies.queued;
+					if (!wakeTurnFailed(outcome) && !turnText.trim() && !alreadyMessaged && messagePending !== true) {
 						outcome.error = joinReasons(["The subagent returned no report", ...refusals]);
 					}
 					const text = buildWakeRelayBody({
@@ -4239,8 +4266,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						id,
 						records,
 						turnStartTime,
-						sentTo,
-						queuedTo,
+						repliesTo,
 						yielded,
 						result,
 						turnText,

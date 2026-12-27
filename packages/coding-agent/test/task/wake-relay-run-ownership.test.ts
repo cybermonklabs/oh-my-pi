@@ -17,7 +17,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -627,6 +627,61 @@ it("keeps the wake turn's own later continuation when a prompt is refused before
 		settle.release();
 		expect((await child.peerInbox)?.body).toBe(ASYNC_REPLY);
 	} finally {
+		settle.release();
+		child.close();
+	}
+}, 30_000);
+
+it("tells a waker its failed wake's queued state could not be checked when the reply read is unavailable", async () => {
+	const settle = holdSettleOpenDuringWake(2);
+	const child = await startRun({
+		beforeResponse: settle.beforeResponse,
+		respond: (request, context) => {
+			if (request === 2) return { content: [], stopReason: "error", errorMessage: "503 upstream unavailable" };
+			if (request === 3) return writeToPeer("QUEUED_MESSAGE");
+			if (request === 4) return { content: ["PARENT_ANSWER"] };
+			return answer(context);
+		},
+	});
+	const queued = holdQueuedMessage();
+	try {
+		expect((await child.run).output).toBe(REPORT);
+		const bus = IrcBus.global();
+		const fromInstance = refInstanceId(AgentRegistry.global().get(PEER_ID));
+		expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY, fromInstance })).outcome).toBe("woken");
+		await settle.turnEnded;
+		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		const answered = settle.replied("PARENT_ANSWER");
+		const followUp = runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: { ...AGENT, tools: [...AGENT.tools] },
+			message: PARENT_BODY,
+			structured: false,
+			artifactsDir: child.artifactsDir,
+			storeMaskCwd: child.cwd,
+		});
+		await answered;
+		// Another drive's message to the peer is still in the queue when the failed wake's relay is written.
+		expect(bus.pendingReplyDeliveries(AGENT_ID, PEER_ID, 0)).toHaveLength(1);
+		// A main thread older than the worker serves no one-step reply read.
+		const unavailable = vi.spyOn(bus, "repliesSince").mockImplementation(() => {
+			throw new Error("Remote object 1 has no method repliesSince");
+		});
+		settle.release();
+		// The relay still goes out, and it neither claims the queued message nor denies one: it says it could
+		// not check.
+		const relay = await child.peerInbox;
+		expect(unavailable).toHaveBeenCalled();
+		expect(relay?.wakeRelay).toBe(true);
+		expect(relay?.body).toContain("503 upstream unavailable");
+		expect(relay?.body).not.toContain("A message from this turn is still queued.");
+		expect(relay?.body).toContain("Whether a message from this turn is still queued could not be checked.");
+		unavailable.mockRestore();
+		queued.release();
+		await session.waitForIrcReplies();
+		await followUp;
+	} finally {
+		queued.release();
 		settle.release();
 		child.close();
 	}

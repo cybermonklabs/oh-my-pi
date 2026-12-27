@@ -1,15 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { MessageChannel } from "node:worker_threads";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { enqueueSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { type RpcFrame, RpcLink } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import type { IrcBusProtocol } from "@oh-my-pi/pi-coding-agent/thread/services/agents-protocol";
+import { RemoteIrcBus } from "@oh-my-pi/pi-coding-agent/thread/services/agents-remote";
 import { logger, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	CONTEXT_OVERFLOW,
@@ -21,6 +26,7 @@ import {
 	seedTurns,
 	useRouteRows,
 } from "../helpers/model-route-rows";
+import type { ReplyBusApi } from "../fixtures/wake3-reply-bus";
 
 const rows = useRouteRows({ name: "executor-irc-wake-recovery" });
 const parent = "WakeParent";
@@ -75,15 +81,19 @@ function monitorWake(live: AgentSession, maxRuntimeMs?: number): void {
 		maxRuntimeMs,
 	});
 	live.yieldQueue.register<string>("parent-wake", {
-		build: ([message]) => ({
-			role: "custom",
-			customType: "irc:incoming",
-			content: message!,
-			display: false,
-			details: { id: "request-report", from: parent, message },
-			attribution: "agent",
-			timestamp: Date.now(),
-		}),
+		build: ([message]) => {
+			// The conversation that asked, as a delivered IRC record names it.
+			const fromInstance = refInstanceId(AgentRegistry.global().get(parent));
+			return {
+				role: "custom",
+				customType: "irc:incoming",
+				content: message!,
+				display: false,
+				details: { id: "request-report", from: parent, message, ...(fromInstance ? { fromInstance } : {}) },
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+		},
 	});
 }
 
@@ -92,10 +102,6 @@ function monitorWake(live: AgentSession, maxRuntimeMs?: number): void {
  * child answers; an idle delivery can return before asynchronous maintenance schedules the next run.
  */
 async function wake(live: AgentSession, path: WakePath, body = "Report your findings."): Promise<void> {
-	if (path === "idle") {
-		await withTimeout(live.yieldQueue.enqueueWithReceipt("parent-wake", body), 5_000, "The wake was not delivered");
-		return;
-	}
 	if (!AgentRegistry.global().get(parent)) {
 		const owner = rows.session({ model: rows.sol, answer: () => ({ content: ["Unused parent"] }) }).live;
 		AgentRegistry.global().register({
@@ -106,7 +112,13 @@ async function wake(live: AgentSession, path: WakePath, body = "Report your find
 			status: "idle",
 		});
 	}
-	const sent = await IrcBus.global().send({ from: parent, to: child, body });
+	if (path === "idle") {
+		await withTimeout(live.yieldQueue.enqueueWithReceipt("parent-wake", body), 5_000, "The wake was not delivered");
+		return;
+	}
+	// The send names the conversation it came from, as a real send does.
+	const fromInstance = refInstanceId(AgentRegistry.global().get(parent));
+	const sent = await IrcBus.global().send({ from: parent, to: child, body, fromInstance });
 	expect(sent.outcome).toBe("woken");
 }
 
@@ -692,11 +704,12 @@ describe("parent-owned wake recovery", () => {
 				answer: () => ({ content: [], stopReason: "stop" }),
 			});
 			const bus = IrcBus.global();
-			// A send counts for the turn only from a run it owns (`sentRunsSince` with `isOwnRunEvent`): run 1 is the
-			// wake's own run.
-			const sentRunsSince = vi.spyOn(bus, "sentRunsSince").mockReturnValue(answer === "sent" ? [1] : []);
-			// The bus reports this turn's reply still in delivery by the run that queued it: run 1 is the wake's own.
-			const pending = vi.spyOn(bus, "pendingReplyRunsSince").mockReturnValue(answer === "queued" ? [1] : []);
+			// What the wake's runs sent and queued, read in one step (`repliesSince`), counts for the turn only from a
+			// run it owns (`isOwnRunEvent`): run 1 is the wake's own run.
+			const replies = vi.spyOn(bus, "repliesSince").mockReturnValue({
+				sent: answer === "sent" ? [1] : [],
+				queued: answer === "queued" ? [1] : [],
+			});
 			// The parent conversation the job is bound to: on the "idle" path nothing else registers one.
 			const owner = rows.session({ model: rows.sol, answer: () => ({ content: ["Unused parent"] }) }).live;
 			AgentRegistry.global().register({
@@ -713,8 +726,7 @@ describe("parent-owned wake recovery", () => {
 
 				// An empty reply is sent again, so the turn's request count is its own business.
 				expect(requests.length).toBeGreaterThan(0);
-				expect(sentRunsSince).toHaveBeenCalled();
-				expect(pending).toHaveBeenCalled();
+				expect(replies).toHaveBeenCalled();
 				expect(settlements).toHaveBeenCalledTimes(1);
 				const job = manager.getJob(child);
 				expect(job?.status).toBe(status);
@@ -1069,13 +1081,15 @@ describe("parent-owned wake recovery", () => {
 		try {
 			await wake(live, "idle");
 			await withTimeout(scheduled.promise, 5_000, "The resend was never scheduled");
-			// The resend waits out its delay with no run in flight: the idle child takes a message as a wake.
+			// The resend waits out its delay with no run in flight: the idle child takes a message as a wake. It names
+			// the conversation it came from, as a delivered send does, so the second wake has a job of its own.
 			const delivered = await live.deliverIrcMessage({
 				id: "second-wake",
 				from: parent,
 				to: child,
 				body: "A second question.",
 				ts: Date.now(),
+				fromInstance: refInstanceId(AgentRegistry.global().get(parent)),
 			});
 			expect(delivered).toBe("woken");
 			await settleWake(live, manager);
@@ -1471,39 +1485,140 @@ describe("parent-owned wake recovery", () => {
 		}
 	});
 
-	// A main thread older than the worker serves no run-scoped queue query: the wake still settles its job and its
-	// relay, on the unscoped answer, instead of leaving both waiting.
-	it("settles the wake job and its relay when the run-scoped queue query is unavailable", async () => {
-		const { manager } = watchWakeJob();
-		registerOwner();
-		const { live } = rows.session({
-			model: rows.sol,
-			extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
-			answer: () => ({ content: [], stopReason: "stop" }),
-		});
-		vi.spyOn(IrcBus.global(), "pendingReplyRunsSince").mockImplementation(() => {
-			throw new Error("Remote object 1 has no method pendingReplyRunsSince");
-		});
-		monitorWake(live);
-		try {
-			await wake(live, "woken");
-			await live.waitForIdle();
-			await withTimeout(live.waitForIrcReplies(), 5_000, "The wake's relay was left unresolved");
-			const job = manager.getJob(child)!;
-			await withTimeout(
-				job.promise.catch(() => undefined),
-				5_000,
-				"The wake job was left running",
-			);
-			expect(job.status).toBe("failed");
-			expect(job.errorText).toContain("The subagent returned no report");
-		} finally {
-			await manager.dispose({ timeoutMs: 1_000 });
-		}
-	});
+	// A main thread older than the worker serves no one-step reply read. The wake still settles its job and its relay,
+	// and a reply in the queue then counts as no answer, the wake's own included: the parent is told that could not
+	// be checked, never that a message was queued. "none" and "foreign" would complete on the unscoped answer.
+	it.each(["none", "own", "foreign"] as const)(
+		"settles a report-less wake without counting queued replies when the reply read is unavailable: %s",
+		async sender => {
+			const { manager, deliveries } = watchWakeJob();
+			const held = holdQueuedMessages(manager);
+			const settling = Promise.withResolvers<void>();
+			const settleRelease = Promise.withResolvers<void>();
+			registerOwner();
+			let foreign = false;
+			let queued = false;
+			const send: AgentTool = {
+				name: "send_held",
+				label: "Send",
+				description: "Queue a reply to the parent",
+				parameters: type({}),
+				execute: async () => {
+					const result = enqueueSend(
+						manager,
+						{ registry: AgentRegistry.global(), senderId: child },
+						{ to: parent, message: "A held reply" },
+					);
+					queued = true;
+					return result;
+				},
+			};
+			const { live } = rows.session({
+				model: rows.sol,
+				tools: [send],
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () =>
+					!queued && sender === (foreign ? "foreign" : "own")
+						? { content: [{ type: "toolCall", name: send.name, arguments: {} }] }
+						: { content: foreign ? ["Foreign report"] : [], stopReason: "stop" },
+			});
+			vi.spyOn(live, "settleAsyncWork").mockImplementation(async () => {
+				settling.resolve();
+				await settleRelease.promise;
+			});
+			monitorWake(live);
+			try {
+				await wake(live, "woken");
+				await withTimeout(settling.promise, 5_000, "The wake did not start settling");
+				foreign = true;
+				await live.prompt("Separate executor drive", { attribution: "agent", throwOnDrop: true });
+				expect(IrcBus.global().pendingReplyDeliveries(child, parent, 0)).toHaveLength(sender === "none" ? 0 : 1);
+				const unavailable = vi.spyOn(IrcBus.global(), "repliesSince").mockImplementation(() => {
+					throw new Error("Remote object 1 has no method repliesSince");
+				});
+				settleRelease.resolve();
+				await withTimeout(live.waitForIrcReplies(), 5_000, "The wake's relay was left unresolved");
+				const job = manager.getJob(child)!;
+				await withTimeout(
+					job.promise.catch(() => undefined),
+					5_000,
+					"The wake job was left running",
+				);
+				await manager.drainDeliveries({ filter: { ownerId: parent } });
+				expect(unavailable).toHaveBeenCalled();
+				expect(job.status).toBe("failed");
+				expect(job.errorText).toContain("The subagent returned no report");
+				expect(job.errorText).toContain("could not be checked");
+				expect(deliveries.join("\n")).not.toContain("queued a message during this turn");
+			} finally {
+				settleRelease.resolve();
+				held.release();
+				await live.waitForIdle();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		},
+	);
 
-	// A job bound to no parent conversation (no parent was registered when it was) is answered by no message: an
-	// unknown instance does not match every conversation of the parent's name.
+	// A wake job goes to the conversation that asked. A parent message that named no conversation leaves the
+	// asker unknown while the owner's name holds a conversation: no job is registered, so the owner's new
+	// conversation (after `/new`) gets nothing. "named" is the control: the asker is the conversation that holds
+	// the name.
+	it.each(["named", "unnamed"] as const)(
+		"gives the wake job only to the conversation that asked, after the owner opened a new one: %s",
+		async asker => {
+			const manager = new AsyncJobManager({});
+			const before = registerOwner();
+			const { live } = rows.session({
+				model: rows.sol,
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () => ({ content: ["The answer to the earlier question"] }),
+			});
+			monitorWake(live);
+			live.yieldQueue.register<string>("parent-wake-unnamed", {
+				build: ([message]) => ({
+					role: "custom",
+					customType: "irc:incoming",
+					content: message!,
+					display: false,
+					details: { id: "unnamed-request", from: parent, message },
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			// The owner opens a new conversation before the wake runs.
+			const after = registerOwner();
+			expect(after.instanceId).not.toBe(before.instanceId);
+			const delivered: string[] = [];
+			manager.registerDeliverySink(
+				parent,
+				(_jobId, text) => {
+					delivered.push(text);
+				},
+				{ instanceId: () => after.instanceId },
+			);
+			try {
+				await withTimeout(
+					live.yieldQueue.enqueueWithReceipt(asker === "named" ? "parent-wake" : "parent-wake-unnamed", "Report."),
+					5_000,
+					"The wake was not delivered",
+				);
+				await settleWake(live, manager);
+				const job = manager.getJob(child);
+				if (asker === "named") {
+					expect(job?.ownerInstanceId).toBe(after.instanceId);
+					expect(delivered).toHaveLength(1);
+				} else {
+					expect(job).toBeUndefined();
+					expect(delivered).toEqual([]);
+				}
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		},
+	);
+
+	// An owner that holds no conversation at all (no instance) gets a job bound to none, and no message answers
+	// it: an unknown instance does not match every conversation of the parent's name.
 	it("does not let a message answer a wake job bound to no parent conversation", async () => {
 		const { manager } = watchWakeJob();
 		const { live } = rows.session({
@@ -1513,12 +1628,26 @@ describe("parent-owned wake recovery", () => {
 		});
 		const bus = IrcBus.global();
 		// Whatever the bus holds for the parent's name, sent or queued, by the wake's own run 1.
-		vi.spyOn(bus, "sentRunsSince").mockReturnValue([1]);
-		vi.spyOn(bus, "pendingReplyRunsSince").mockReturnValue([1]);
+		vi.spyOn(bus, "repliesSince").mockReturnValue({ sent: [1], queued: [1] });
 		monitorWake(live);
+		live.yieldQueue.register<string>("parent-wake-unnamed", {
+			build: ([message]) => ({
+				role: "custom",
+				customType: "irc:incoming",
+				content: message!,
+				display: false,
+				details: { id: "unnamed-request", from: parent, message },
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
 		try {
 			expect(AgentRegistry.global().get(parent)).toBeUndefined();
-			await wake(live, "idle");
+			await withTimeout(
+				live.yieldQueue.enqueueWithReceipt("parent-wake-unnamed", "Report."),
+				5_000,
+				"The wake was not delivered",
+			);
 			await settleWake(live, manager);
 			const job = manager.getJob(child)!;
 			expect(job.ownerInstanceId).toBeUndefined();
@@ -1528,4 +1657,206 @@ describe("parent-owned wake recovery", () => {
 			await manager.dispose({ timeoutMs: 1_000 });
 		}
 	});
+
+	// The conversation a reply answers is the one its sender addressed, captured where the `agent://` write
+	// resolved the name. The name changing hands between that resolution and the queue entry decides nothing, and
+	// a write no record held answers nobody. "X-Y": X held the name at the write's lookup, Y after it, where A is
+	// the woken conversation and B another; "A-A" is the control.
+	it.each(["A-A", "A-B", "B-A", "no-holder"] as const)(
+		"settles a report-less wake by the conversation its queued reply was addressed to: %s",
+		async pair => {
+			const { manager } = watchWakeJob();
+			const held = holdQueuedMessages(manager);
+			const registry = AgentRegistry.global();
+			const bus = IrcBus.global();
+			const woke = registerOwner();
+			const other = rows.session({ model: rows.sol, answer: () => ({ content: ["Unused successor"] }) }).live;
+			const bind = (session: AgentSession): void => {
+				registry.register({ id: parent, displayName: parent, kind: "main", session, status: "idle" });
+			};
+			const missing = pair === "no-holder";
+			const addressed = pair.startsWith("A") ? woke : other;
+			const afterwards = pair.endsWith("A") ? woke : other;
+			let messageJob: string | undefined;
+			let sent = false;
+			const send: AgentTool = {
+				name: "send_held",
+				label: "Send",
+				description: "Write a reply through agent://",
+				parameters: type({}),
+				execute: async () => {
+					// The write resolves the name here; the holder changes while its own lookup is in flight.
+					if (missing) registry.unregister(parent);
+					else bind(addressed);
+					const session = {
+						taskDepth: 1,
+						agentRegistry: registry,
+						getAgentId: () => child,
+						getAgentSession: () => {
+							if (!missing) bind(afterwards);
+							return live;
+						},
+						getSessionFile: () => null,
+						settings: live.settings,
+						asyncJobManager: manager,
+					};
+					const written = await new AgentProtocolHandler().write(
+						new URL(`agent://${parent}`) as never,
+						"Only for the conversation this write resolved",
+						{ session } as never,
+					);
+					sent = true;
+					messageJob = written.details?.message?.jobId;
+					return { content: written.content };
+				},
+			};
+			const { live } = rows.session({
+				model: rows.sol,
+				tools: [send],
+				extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+				answer: () =>
+					!sent
+						? { content: [{ type: "toolCall", name: send.name, arguments: {} }] }
+						: { content: [], stopReason: "stop" },
+			});
+			const releaseMarks = bus.holdSentMarks(child);
+			monitorWake(live);
+			try {
+				await wake(live, "woken");
+				await live.waitForIdle();
+				await withTimeout(live.waitForIrcReplies(), 5_000, "The wake's relay was left unresolved");
+				const job = manager.getJob(child)!;
+				await withTimeout(
+					job.promise.catch(() => undefined),
+					5_000,
+					"The wake job was left running",
+				);
+				expect(job.ownerInstanceId).toBe(woke.instanceId);
+				expect(messageJob).toBeTruthy();
+				// The queued reply decided the job; the delivery that follows only confirms where it went.
+				const message = manager.getJob(messageJob!)!;
+				if (!missing) bind(addressed);
+				held.release();
+				await message.promise.catch(() => undefined);
+				// The reply answers the woken conversation exactly when the write addressed that conversation.
+				const answered = !missing && addressed === woke;
+				expect({
+					status: job.status,
+					message: message.status,
+					sent: bus.sentRunsSince(child, parent, 0, live.instanceKey, woke.instanceId),
+				}).toEqual(
+					answered
+						? { status: "completed", message: "completed", sent: [1] }
+						: { status: "failed", message: missing ? "failed" : "completed", sent: [] },
+				);
+				if (!answered) expect(job.errorText).toContain("The subagent returned no report");
+			} finally {
+				held.release();
+				releaseMarks();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		},
+	);
+
+	// Both halves of the wake's answer, sent and queued, come from one read of the bus. The bus runs in another
+	// thread (`test/fixtures/wake3-reply-bus.ts`), as main's bus does for a subagent worker. In "after-first-read"
+	// the wake's own reply is delivered right after this thread's first read returns, and this thread blocks until
+	// it has landed: one snapshot counts it as queued, while a sent read followed by a queued read sees it in
+	// neither. "before" is the control: delivered before any read.
+	it.each(["before", "after-first-read"] as const)(
+		"counts an own reply delivered %s of the wake's answer read",
+		async phase => {
+			const { manager, deliveries } = watchWakeJob();
+			const woke = registerOwner();
+			const worker = new Worker(new URL("../fixtures/wake3-reply-bus.ts", import.meta.url).href, { type: "module" });
+			const channel = new MessageChannel();
+			const counter = new SharedArrayBuffer(4);
+			const flag = new SharedArrayBuffer(4);
+			const delivered = new Int32Array(flag);
+			const ready = Promise.withResolvers<void>();
+			const onReady = (event: MessageEvent): void => {
+				if (event.data?.ready) {
+					worker.removeEventListener("message", onReady);
+					ready.resolve();
+				}
+			};
+			worker.addEventListener("message", onReady);
+			worker.postMessage({ channel: channel.port2, counter, delivered: flag }, [channel.port2]);
+			const bus = IrcBus.global();
+			try {
+				await withTimeout(ready.promise, 6_000, "The bus worker did not start");
+				const link = new RpcLink<Record<string, never>, ReplyBusApi>(
+					{
+						send: frame => worker.postMessage(frame),
+						listen: handler => {
+							const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
+							worker.addEventListener("message", listener);
+							return () => worker.removeEventListener("message", listener);
+						},
+					},
+					{ name: "wake3-reply-reader", sync: { port: channel.port1, counter: new Int32Array(counter) } },
+				);
+				link.importClass<RemoteIrcBus, IrcBusProtocol>("bus", remote => new RemoteIrcBus(remote));
+				const remote = await withTimeout(link.call("bus"), 3_000, "The bus worker did not answer");
+				// Deliver the reserved reply now, and block this thread until it has landed in the other one.
+				const deliverAndWait = (): void => {
+					link.callSync("deliver");
+					Atomics.wait(delivered, 0, 0, 3_000);
+				};
+				let reads = 0;
+				const afterRead = (): void => {
+					if (phase === "after-first-read" && reads++ === 0) deliverAndWait();
+				};
+				vi.spyOn(bus, "repliesSince").mockImplementation((...args) => {
+					const value = remote.repliesSince(...args);
+					afterRead();
+					return value;
+				});
+				vi.spyOn(bus, "sentRunsSince").mockImplementation((...args) => {
+					const value = remote.sentRunsSince(...args);
+					afterRead();
+					return value;
+				});
+				let reserved = false;
+				const send: AgentTool = {
+					name: "send_reserved",
+					label: "Send",
+					description: "Reserve a reply to the parent on the other thread's bus",
+					parameters: type({}),
+					execute: async () => {
+						const run = Agent.executingRunOrdinal(live.agent);
+						if (run === undefined) throw new Error("The reply was not sent from a run");
+						link.callSync("reserve", child, parent, woke.instanceId, { sessionKey: live.instanceKey, run });
+						reserved = true;
+						if (phase === "before") deliverAndWait();
+						return { content: [{ type: "text", text: "Queued." }] };
+					},
+				};
+				const { live } = rows.session({
+					model: rows.sol,
+					tools: [send],
+					extra: { agentId: child, agentKind: "sub", ownedAsyncJobManager: manager },
+					answer: () =>
+						!reserved
+							? { content: [{ type: "toolCall", name: send.name, arguments: {} }] }
+							: { content: [], stopReason: "stop" },
+				});
+				monitorWake(live);
+				await wake(live, "woken");
+				await withTimeout(settleWake(live, manager), 5_000, "The wake did not settle");
+				const job = manager.getJob(child)!;
+				expect(job.ownerInstanceId).toBe(woke.instanceId);
+				expect(Atomics.load(delivered, 0)).toBe(1);
+				expect(link.callSync("receipt")).not.toBe("failed");
+				expect(job.status).toBe("completed");
+				expect(deliveries.join("\n")).toContain("a message during this turn");
+				expect(deliveries.join("\n")).not.toContain("no report");
+			} finally {
+				channel.port1.close();
+				worker.terminate();
+				await manager.dispose({ timeoutMs: 1_000 });
+			}
+		},
+		16_000,
+	);
 });

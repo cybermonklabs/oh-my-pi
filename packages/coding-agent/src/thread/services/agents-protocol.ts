@@ -3,7 +3,7 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
+import type { IrcSend, IrcWaitFilter, QueuedSendOptions, ReplyRuns, UnansweredSend } from "../../irc/bus";
 import type {
 	AdoptOptions,
 	AgentLifecycleDisposeOptions,
@@ -126,9 +126,9 @@ export type IrcBusProtocol = {
 		number
 	>;
 	pendingReplyDeliveries: RpcMethod<[from: string, to: string, sinceTs: number], Promise<void>[]>;
-	pendingReplyRunsSince: RpcMethod<
+	repliesSince: RpcMethod<
 		[from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string],
-		number[]
+		ReplyRuns
 	>;
 	onQueuedSendSettled: RpcMethod<[to: string, listener: () => void], () => void>;
 	wait: RpcMethod<
