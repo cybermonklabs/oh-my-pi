@@ -264,6 +264,7 @@ ROWS = (
     ("TypeScript suites", "ts-small"),
     ("TypeScript native and integration suites (upstream test_ts_native), and upstream's TypeScript lists", "ts-native"),
     ("coding-agent --isolate", "ts-ca"),
+    ("coding-agent --isolate, files that need a MySQL-family server (ts.sh sql), on a MariaDB service", "ts-sql"),
     ("check:ts", "checkts"),
     ("macOS: omp-shell, platform checks", "macos"),
     ("Windows: omp-shell, platform checks", "windows"),
@@ -325,8 +326,8 @@ SEED_CONTROL_EVERY = 5
 # The rows whose results hold their passing tests' output (libtest logs, JUnit reports), which the
 # skip prints row's run-time unit reads (sc.py skip-lines, passing_outputs). The gVisor set shards
 # also hold the gVisor lib and map-limit rows' logs.
-TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "gv-set-uid1000",
-                    "gv-set-root", "gv-builtins-uid1000", "gv-builtins-root")
+TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "ts-sql",
+                    "gv-set-uid1000", "gv-set-root", "gv-builtins-uid1000", "gv-builtins-root")
 
 
 def set_matrix():
@@ -358,7 +359,7 @@ def all_job_names():
     names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()]
     # macos-bash is no job: it skips the macOS legs' Homebrew bash install (the platform checks'
     # skip_bash_install), whose check must then stop the legs, so the macOS row reads UNKNOWN.
-    names += ["ts-small", "ts-native", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
+    names += ["ts-small", "ts-native", "ts-sql", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
     names += [m["name"] for m in gvisor_matrix()]
     names += ["docs", "changelog", "rustfmt", "membench", "bazel-lock", "subagent-memory"]
     return names
@@ -388,6 +389,7 @@ def row_work():
         "ts-small": one("ts-small"),
         "ts-native": one("ts-native"),
         "ts-ca": entries("ts-ca", ts_matrix()),
+        "ts-sql": one("ts-sql"),
         "checkts": one("checkts"),
         "clippy": one("clippy"),
         "docs": one("docs"),
@@ -1171,7 +1173,8 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
     """One `bun test` run's result: its JUnit report (parse_junit), checked against bun's summary line and counts in its
     log. Each skip line of its log's console output (bun_log_marks) is in `log_marks`: a test skipped itself there, and
     no reader can say which, so a unit that read PASS reads UNKNOWN (skip_only), and the summary reads no known failure
-    as covering it."""
+    as covering it. In a row of NO_SKIP_ROWS a case bun skipped leaves the run not whole (`incomplete`): PASS reads
+    UNKNOWN, with the count, and so does a unit whose failures are all known (cmd_summary)."""
     try:
         text = open(log, encoding="utf-8", errors="replace").read()
     except OSError:
@@ -1193,6 +1196,10 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
         res["status"] = "UNKNOWN"
         res["note"] = "; ".join(n for n in (res["note"], f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the "
                                             f"JUnit report {res['passed'] + len(res['self_skipped'])} and {res['failed']}") if n)
+    if row in NO_SKIP_ROWS and res["ignored"]:
+        why = f"{res['ignored']} case(s) skipped, and each case of this row must run"
+        res["incomplete"] = res["incomplete"] or why
+        res.update(status="UNKNOWN" if res["status"] == "PASS" else res["status"], note="; ".join(n for n in (res["note"], why) if n))
     if marks is None and res["status"] != "UNKNOWN":
         res.update(status="UNKNOWN", note=f"bun's log is not read for skip lines: it or its report cannot be read: {log}")
     elif marks and res["status"] == "PASS":
@@ -1299,9 +1306,13 @@ def parse_plain(exit_code, secs, row, unit, log):
                   failures=[] if ok else [f"{unit}: exit {exit_code}: " + " / ".join(l.strip() for l in tail if l.strip())[-600:]])
 
 
-# The rows whose JUnit reports bun writes (ts.sh), each unit's log beside its report: `<row>-<unit>.log` and `.junit.xml`, a
-# retry's `.retryN.log` and `.retryN.xml`.
-BUN_ROWS = ("ts-small", "ts-ca")
+# The rows whose units ts.sh's `one` runs, so whose JUnit reports bun writes, each unit's log beside its report:
+# `<row>-<unit>.log` and `.junit.xml`, a retry's `.retryN.log` and `.retryN.xml`. skip-lines finds a bun log by them
+# (bun_log_report), and a retry is read as bun's by them (retry_reading): `one` writes the first attempt and each retry.
+BUN_ROWS = ("ts-small", "ts-native", "ts-ca", "ts-sql")
+# The bun rows whose every case must run: ts-sql's job gives its files the server they skip without, so a case that
+# skipped there found none (its URL's variable renamed in the tests, say).
+NO_SKIP_ROWS = ("ts-sql",)
 # bun's own line for each case it ran, its case's name after the result word: `(pass) <describe> > <name> [1.00ms]` (no time
 # where it rounds to none), `(pass) <name> (attempt 2) [1.00ms]` for a case that passed on a retry of its own (`{ retry:
 # N }`; a failed attempt writes no result line of its own, only its error), `(fail) <name> [1.00ms]`, and `(skip) <name>`
@@ -2282,6 +2293,7 @@ def expected_units(build_dir):
     exp.append(("ts-native", TS_DRIFT_UNIT, "runner"))
     for s in range(1, CODING_AGENT_SHARDS + 1):
         exp.append(("ts-ca", f"shard {s}/{CODING_AGENT_SHARDS}", "runner"))
+    exp.append(("ts-sql", "mysql", "runner"))
     exp.append(("checkts", "check:ts", "runner"))
     for p in PLATFORMS:
         exp.append((p, PLATFORM_CRATES, "runner"))
@@ -2787,7 +2799,7 @@ def retry_reading(r, test, report, exit_code, absent_dir=None):
             incomplete = f"its report's cases could not all be decoded, past {len(cases)}: {type(e).__name__}: {str(e)[:200]}"
         def unit_reader():
             nonlocal incomplete
-            if r["row"] in ("ts-small", "ts-ca"):
+            if r["row"] in BUN_ROWS:
                 m = re.fullmatch(r"(.*\.retry[0-9]+)\.xml", report)
                 log = m.group(1) + ".log" if m else None
                 if log is None or not os.path.isfile(log) or os.path.getsize(log) == 0:
@@ -3828,9 +3840,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             # Known failures make a unit KNOWN only when nothing else is open: a test that skipped
             # itself here, passed as no other user and is not a known skip makes it UNKNOWN, and so
             # does a JUnit report read with bytes that are not UTF-8 (parse_junit's damaged): a case
-            # its damage hid may have failed; and so does a platform test that passed with no output
-            # kept, or that printed a skip line in a form the summary does not read, where a skip could
-            # not be seen.
+            # its damage hid may have failed; and so does a case bun skipped in a row whose every case must
+            # run (NO_SKIP_ROWS); and so does a platform test that passed with no output kept, or that
+            # printed a skip line in a form the summary does not read, where a skip could not be seen.
             if r["status"] == "FAIL" and r["failures"] and all(failure_reason(r, key, f)[0] for f in r["failures"]):
                 if unlisted:
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(unlisted)} test(s) skipped themselves here"
@@ -3841,6 +3853,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                 elif r.get("damaged"):
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {r['note']}; a case its damage hid "
                                                        "may have failed")
+                elif key in NO_SKIP_ROWS and r["ignored"]:
+                    r = dict(r, status="UNKNOWN", note=f"every failure is known, but {r['note']}")
                 elif any(t.get("unread") or t.get("not_whole") for ts in r.get("retries", {}).values() for t in ts):
                     # A retry that left nothing to read, or did not read whole, hides what it ran (as its first attempt
                     # would read UNKNOWN), so no later retry makes the unit KNOWN.
@@ -8700,6 +8714,87 @@ def selftest_in(d):
               (outcome, True, True))
     open(paths[ts_key], "w").write(ts_kept)
     open(known_file, "w").write(kept_known)
+    # Each row whose units ts.sh's `one` runs is a bun row. A row BUN_ROWS leaves out has its logs' console lines unread by
+    # skip-lines, and its retries read by nextest's exits and without their logs: one in which another test failed (exit 1)
+    # is then no whole reading, so the pass of the flaky test is lost, and so is a skip line of its log.
+    with open(os.path.join(here_, "ts.sh"), encoding="utf-8") as f:
+        ts_sh = f.read()
+    one_rows = sorted(set(re.findall(r"^[ \t]+one (\S+) ", ts_sh, re.M)))
+    check("BUN_ROWS: the rows whose units ts.sh's `one` runs", sorted(BUN_ROWS), one_rows)
+    first_ts = os.path.join(d, "retry-ts.json")
+    retry_ts = write("ts.retry1.xml", '<testsuites name="bun test"><testsuite name="t.test.ts" file="t.test.ts"><testsuite name="d" '
+                     'file="t.test.ts"><testcase name="a" classname="d" time="0.1" file="t.test.ts" line="1"/><testcase name="b" '
+                     'classname="d" time="0.1" file="t.test.ts" line="2"><failure/></testcase></testsuite></testsuite></testsuites>')
+    write("ts.retry1.log", "bun test v1.4.5 (a7733435c)\n\nt.test.ts:\nskipped: no tty\n(pass) d > a [0.10ms]\n(fail) d > b [0.10ms]\n\n"
+          " 1 pass\n 1 fail\nRan 2 tests across 1 file. [0.10s]\n")
+    for row in one_rows:
+        check(f"bun: the reports of a {row} unit's log and of its retry's log",
+              [bun_log_report(f"{row}-u{x}.log") for x in ("", ".retry1")], [f"{row}-u.junit.xml", f"{row}-u.retry1.xml"])
+        json.dump(result(row, "u", "runner", "FAIL", 1, 1, passed=1, failed=1, failures=["d::a"], tests=[("d::a", 0.1), ("d::b", 0.1)])
+                  | {"ids": {"d::a": ["t.test.ts:1"]}}, open(first_ts, "w"))
+        got_ = retried(first_ts, "d::a", retry_ts, 1)
+        last = last_retry(first_ts, "d::a")
+        check(f"bun: a {row} unit's retry is read by bun's exits and with its log",
+              (got_, last.get("failed"), last.get("log_marks"), last.get("not_whole")),
+              ("pass", ["d::b"], ["ts.retry1.log: 'skipped: no tty'"], None))
+    # A case bun skipped in a ts-sql unit (its file found no URL) is no pass: the row reads UNKNOWN with the count, beside a
+    # known failure too. The controls: every case ran, and the same skip in a ts-ca unit.
+    sql_key = ("ts-sql", "mysql", "runner")
+    sql_row = f"| {dict((k, t) for t, k in ROWS)['ts-sql']} |"
+    sql_kept = open(paths[sql_key]).read()
+    word = {"ok": "pass", "skipped": "skip", "failed": "fail"}
+    for label, kinds, known, want, other in (
+            ("every case ran (the control)", ("ok", "ok"), "", "**PASS**", "PASS"),
+            ("a case skipped", ("ok", "skipped"), "", "**UNKNOWN**", "PASS"),
+            ("every case skipped", ("skipped", "skipped"), "", "**UNKNOWN**", "PASS"),
+            ("a known failure and a skipped case", ("failed", "skipped"), "ts-sql\trunner\tmysql\td::a\tthe host\n", "**UNKNOWN**", "FAIL")):
+        write("sql.junit.xml", '<testsuites name="bun test"><testsuite name="t.test.ts" file="t.test.ts"><testsuite name="d" file="t.test.ts">'
+              + "".join(f'<testcase name="{n}" classname="d" time="0.1">' + {"skipped": "<skipped/>", "failed": "<failure/>"}.get(k, "")
+                        + "</testcase>" for n, k in zip("ab", kinds)) + "</testsuite></testsuite></testsuites>")
+        write("sql.log", "bun test v1.4.5 (a7733435c)\n\nt.test.ts:\n" + "".join(f"({word[k]}) d > {n}\n" for n, k in zip("ab", kinds))
+              + f"\n {kinds.count('ok')} pass\n {kinds.count('skipped')} skip\n {kinds.count('failed')} fail\nRan 2 tests across 1 file. [0.10s]\n")
+        sql_files_ = os.path.join(d, "sql.junit.xml"), os.path.join(d, "sql.log"), "1" if "failed" in kinds else "0", 1
+        json.dump(parse_bun(*sql_files_, *sql_key[:2]), open(paths[sql_key], "w"))
+        open(known_file, "w").write(known or "# none\n")
+        rc, out = summary()
+        skipped_ = kinds.count("skipped")
+        check(f"ts-sql: {label}", (f"{sql_row} {want}" in out, not skipped_ or f"{skipped_} case(s) skipped, and each case of this row" in out,
+                                   parse_bun(*sql_files_, "ts-ca", "shard 1/10")["status"]), (True, True, other))
+    open(paths[sql_key], "w").write(sql_kept)
+    open(known_file, "w").write(kept_known)
+    # ts.sh sql runs only where each case can: with no URL every case skips, and bun, given a file that is gone and one
+    # that is there, runs the second and can end 0. It stops, naming what is missing, and writes no result. A stand-in
+    # bun records the files it is given and writes a passing report.
+    sql_ws = os.path.join(d, "ts-sql-ws")
+    sql_bun, sql_ran = os.path.join(sql_ws, "bin", "bun"), os.path.join(sql_ws, "ran")
+    os.makedirs(os.path.join(sql_ws, "tool", ".github"))
+    os.makedirs(os.path.dirname(sql_bun))
+    os.symlink(here_, os.path.join(sql_ws, "tool", ".github", "sami-checks"))
+    with open(sql_bun, "w") as f:
+        f.write("#!/usr/bin/env bash\nfor a in \"$@\"; do case $a in --reporter-outfile=*) out=${a#*=} ;; ./*) echo \"${a#./}\" >> "
+                f"{sql_ran} ;; esac; done\nprintf '%s' '<testsuites><testsuite name=\"t\"><testcase name=\"a\" classname=\"\" time=\"0.1\"/>"
+                "</testsuite></testsuites>' > \"$out\"\nprintf '(pass) a\\n\\n 1 pass\\n 0 fail\\nRan 1 test across 1 file. [0.10s]\\n'\n")
+    os.chmod(sql_bun, 0o755)
+    sql_list = re.search(r"^sql_files=\((.+)\)$", ts_sh, re.M).group(1).split()
+    for label, url, gone, said in [("both files and a URL (the control)", "mysql://u@h/d", None, "BUN ts-sql mysql exit=0"),
+                                   ("no URL", None, None, "::error::OMP_TEST_SQL_MYSQL_URL is not set")] + [
+                                      (f"{os.path.basename(p)} is gone", "mysql://u@h/d", p, f"::error::packages/coding-agent/{p}, which")
+                                      for p in sql_list]:
+        for p in (os.path.join(sql_ws, "tree"), os.path.join(sql_ws, "sc")):
+            shutil.rmtree(p, ignore_errors=True)
+        write("ts-sql-ws/ran", "")
+        for p in sql_list:
+            p_ = os.path.join(sql_ws, "tree", "packages", "coding-agent", p)
+            os.makedirs(os.path.dirname(p_), exist_ok=True)
+            if p != gone:
+                open(p_, "w").close()
+        env_ = dict(os.environ, PATH=f"{os.path.dirname(sql_bun)}:{os.path.dirname(sys.executable)}:/usr/bin:/bin", GITHUB_WORKSPACE=sql_ws,
+                    SC=os.path.join(sql_ws, "sc"), SC_TREE=os.path.join(sql_ws, "tree"), OMP_TEST_SQL_MYSQL_URL=url or "")
+        p = subprocess.run(["bash", os.path.join(here_, "ts.sh"), "sql"], capture_output=True, text=True, timeout=300, env=env_)
+        stops = url is None or gone is not None
+        check(f"ts.sh sql: {label}", (p.returncode, said in p.stdout, open(sql_ran).read().split(),
+                                      os.path.exists(os.path.join(sql_ws, "sc", "res", "ts-sql-mysql.json"))),
+              (int(stops), True, [] if stops else sql_list, not stops))
     # nextest's own retries, in its JUnit report as nexte.st documents it (docs/machine-readable/junit,
     # the fixture-project example): a test that failed and then passed has <flakyFailure> children
     # and reads FLAKY, a failure with its retries for the `flaky: ` rule; a test that failed every
@@ -10102,6 +10197,7 @@ def selftest_in(d):
             ("docs,changelog", "docs,changelog", ["docs", "changelog"]),
             ("ts-ca", "ts-ca", ["natives", "ts-ca"]),
             ("ts-native", "ts-native", ["natives", "ts-native"]),
+            ("ts-sql", "ts-sql", ["natives", "ts-sql"]),
             ("set-root", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("lib4", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("rust_test", "rust_test", ["build", "natives", "seed-linux", "rust-test", "rust-test-drift",
@@ -10109,9 +10205,10 @@ def selftest_in(d):
             ("rust_test_macos", "rust_test_macos", ["build", "seed-macos", "rust-test-macos"]),
             ("gv-orphan-root", "gv-set-uid1000,gv-set-root,gv-lib4-uid1000,gv-lib4-root,gv-orphan-uid1000,gv-orphan-root",
              ["tools", "build", "gvisor"]),
-            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-native,ts-ca,skipforms," + ",".join(
+            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-native,ts-ca,ts-sql,skipforms," + ",".join(
                 k for k in ROW_KEYS if k.startswith("gv-")),
-             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "gvisor", "skip-forms"]),
+             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "ts-sql", "gvisor",
+              "skip-forms"]),
             ("windows", "windows", ["platforms"]),
             ("rustfmt", "rustfmt", ["rustfmt"]),
             ("membench", "membench", ["membench"]),
@@ -10141,8 +10238,9 @@ def selftest_in(d):
         check(f"plan: rows={rows} with silent={silent!r} plant={plant!r}",
               (r.get("silent"), r.get("plant")) if isinstance(r, dict) else "does not run" in r and repr(silent or plant) in r,
               (silent, plant) if ok else True)
-    check("docs, changelog, rustfmt, membench, bazel-lock, subagent-memory, ts-small and ts-native are job names silent takes",
-          {"docs", "changelog", "rustfmt", "membench", "bazel-lock", "subagent-memory", "ts-small", "ts-native"} <= set(all_job_names()),
+    check("docs, changelog, rustfmt, membench, bazel-lock, subagent-memory, ts-small, ts-native and ts-sql are job names silent takes",
+          {"docs", "changelog", "rustfmt", "membench", "bazel-lock", "subagent-memory", "ts-small", "ts-native", "ts-sql"}
+          <= set(all_job_names()),
           True)
     # Each plant lands where the job's tool reads it.
     ptree = os.path.join(d, "ptree")
@@ -13119,7 +13217,7 @@ TS_RUNNER_LABELS = (
 # 85c1c4ce, beside --cwd, which moves a suite. Any other flag reads UNKNOWN.
 BUN_TEST_FLAGS = {"--only-failures": "switch", "--isolate": "optional", "--parallel": "optional", "--timeout": "value",
                   "--cwd": "value"}
-# ts.sh ca's own selection: each *.test.ts and *.test.tsx file under this directory (find -name).
+# The files ts.sh ca and ts.sh sql select between them: each *.test.ts and *.test.tsx file under this directory.
 TS_CA_TESTS = "packages/coding-agent/test"
 # A word whose value the shell gives only when it runs (a variable, a command, a glob, a home directory).
 SHELL_EXPANDS = re.compile(r"[$`*?\[~]")
@@ -13317,8 +13415,8 @@ def ts_unit_selectors(units):
 
 
 def ts_row_runs_file(path, selectors):
-    """Whether a row runs the test file PATH (relative to the tree): ts.sh ca's find (TS_CA_TESTS), a
-    path a unit names, or a file a unit's discovery finds in its directory."""
+    """Whether a row runs the test file PATH (relative to the tree): a file ts.sh ca or ts.sh sql selects
+    (TS_CA_TESTS), a path a unit names, or a file a unit's discovery finds in its directory."""
     if path.startswith(TS_CA_TESTS + "/") and path.endswith((".test.ts", ".test.tsx")):
         return True
     for _, (cwd, paths, filters) in selectors:

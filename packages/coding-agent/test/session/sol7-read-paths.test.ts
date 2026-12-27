@@ -55,7 +55,7 @@ const configs = [
 	["redis", process.env.OMP_TEST_REDIS_URL],
 ] as const;
 async function open(scope: AsyncDisposableStack, kind: string, url: string) {
-	const tmp = scope.adopt(TempDir.createSync("sol7-paths-"), t => t.remove());
+	const tmp = scope.adopt(TempDir.createSync("@sol7-paths-"), t => t.remove());
 	useAgentDir(scope, tmp.join("agent"));
 	const dir = tmp.join("sessions");
 	fs.mkdirSync(dir, { recursive: true });
