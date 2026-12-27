@@ -1070,12 +1070,15 @@ describe("subagent runtime fallback on a real provider error", () => {
 			}),
 			{ modelOverride: [NAMED, LISTED] },
 		);
-		expect(named.calls.length).toBeGreaterThan(0);
-		expect(listed.calls.length).toBeGreaterThan(0);
+		// One request on the named model, then the walk's single switch to the listed one and one retry there.
+		// The model outside the list is never asked.
+		expect(named.calls).toHaveLength(1);
+		expect(listed.calls).toHaveLength(2);
 		expect(other.calls).toHaveLength(0);
 		expect(result.exitCode).not.toBe(0);
-		// With no route left but the list's last entry, the policy spends its remaining attempts there,
-		// and the turn ends on that route's own budget (`retry.maxRetries`) with the provider's text.
+		// With no route left but the list's last entry, the policy spends the turn's remaining attempts there, and
+		// the turn ends on its own attempt budget (`retry.maxRetries`: the two requests after the first one), with
+		// the provider's text.
 		expect(result.error).toContain(`[${LISTED}]`);
 		expect(result.error).toContain("Retry budget exhausted after 2 retries");
 		expect(result.error).toContain(OVERLOADED);
