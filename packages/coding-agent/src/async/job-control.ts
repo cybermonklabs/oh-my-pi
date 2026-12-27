@@ -155,6 +155,8 @@ interface TrackedJobLike {
 	id: string;
 	type: AsyncJobType;
 	status: string;
+	/** See {@link AsyncJob.cancelledByRun}. */
+	cancelledByRun?: boolean;
 	label: string;
 	/** See {@link AsyncJob.intent}. */
 	intent?: string;
@@ -225,6 +227,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 			id: latest.id,
 			type: latest.type,
 			status: latest.status as JobSnapshot["status"],
+			...(latest.cancelledByRun ? { cancelledByRun: true } : {}),
 			label: latest.label,
 			...(latest.intent ? { intent: latest.intent } : {}),
 			durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
@@ -431,7 +434,9 @@ export function buildJobResult(
 						: `Agent: history://${j.agentUrlId}`,
 				);
 			}
-			if (j.status !== "cancelled") {
+			// A cancellation the job's own run reported is delivered, as a failure is, so it has a delivery line;
+			// a cancel the owner asked for delivers nothing.
+			if (j.status !== "cancelled" || j.cancelledByRun) {
 				lines.push(
 					describeDelivery(
 						j,

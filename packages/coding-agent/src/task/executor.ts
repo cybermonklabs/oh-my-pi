@@ -8,13 +8,7 @@
 
 import * as fs from "node:fs/promises";
 import path from "node:path";
-import type {
-	AgentEvent,
-	AgentEventOrder,
-	AgentIdentity,
-	AgentMessage,
-	AgentTelemetryConfig,
-} from "@oh-my-pi/pi-agent-core";
+import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, eventOrderOf, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model, ServiceTierByFamily, Usage } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
@@ -32,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
+	AsyncJobCancelledError,
 	AsyncJobError,
 	type AsyncJobManagerApi,
 	type AsyncJobRunResult,
@@ -108,6 +103,7 @@ import { type SessionStoreMask, settingsStoreMask, storeMaskingOf } from "../sec
 import {
 	type AgentSession,
 	type AgentSessionEvent,
+	isOwnRunEvent,
 	type Prewalk,
 	PromptDroppedError,
 	type PromptOptions,
@@ -1409,11 +1405,12 @@ interface RunMonitorArgs {
 	/** Fires each time a terminal `yield` is recorded for this run. */
 	onYieldAccepted?: () => void;
 	/**
-	 * Whether an event's run ({@link AgentEventOrder.run}) is one this monitor serves. A monitor is
-	 * subscribed to a session, not to a run, and a wake turn's monitor stays subscribed through the
-	 * post-turn settle: a drive that takes the session during it reaches this monitor too, and its
-	 * replies are that drive's, not this turn's. Left out, every run the monitor is subscribed for
-	 * is its own, which is what a monitor that owns the session for its whole drive wants.
+	 * Whether an event's run (its `AgentEventOrder.run`, read by {@link isOwnRunEvent}) is one this
+	 * monitor serves. A monitor is subscribed to a session, not to a run, and a wake turn's monitor
+	 * stays subscribed through the post-turn settle: a drive that takes the session during it
+	 * reaches this monitor too, and its replies are that drive's, not this turn's. Left out, every
+	 * run the monitor is subscribed for is its own, which is what a monitor that owns the session for
+	 * its whole drive wants.
 	 */
 	ownsRun?: (run: number) => boolean;
 }
@@ -1506,6 +1503,15 @@ interface SubagentRunMonitor {
 	 * delivers ({@link lastReportTurnText}). Later work that clears the report text does not take one back.
 	 */
 	answersGiven(): number;
+	/**
+	 * As {@link lastReportTurnText}, of the last request that was not cut off by an error, an abort or the output
+	 * bound: a retry or a resend goes on from an error or an abort, so its partial text is not the answer and neither
+	 * is a local call the run never made, and the report a finished request already gave still stands. A cut-off
+	 * request that carries work the provider already ran clears it: that work happened, so the prose before it is
+	 * stale. The output bound does not always end in a successor, so a truncated reply's text stands as the answer
+	 * when no finished request gave one.
+	 */
+	lastValidReportTurnText(): string | undefined;
 	/** Whether any assistant message ended while this monitor was attached. */
 	sawAssistantMessage(): boolean;
 	/**
@@ -1529,18 +1535,6 @@ interface SubagentRunMonitor {
  */
 function isAsyncResultInjection(message: AgentMessage | undefined): boolean {
 	return message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE;
-}
-
-/**
- * A synthetic event without an order retains its session-local behavior.
- * A stamped event or send belongs to the reader only within its run boundary.
- */
-function isOwnRunEvent(
-	order: Pick<AgentEventOrder, "run" | "external"> | undefined,
-	ownsRun?: (run: number) => boolean,
-): boolean {
-	if (order === undefined) return true;
-	return order.external !== true && (ownsRun === undefined || ownsRun(order.run));
 }
 
 function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
@@ -1642,6 +1636,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let answersGiven = 0;
 	// Yields recorded as the result, ever. Only grows.
 	let yieldsRecorded = 0;
+	// The same, of the last request that ended without an error or an abort (see `lastValidReportTurnText`).
+	let lastValidReportTurnText: string | undefined;
 	let sawAssistantMessage = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 	/**
@@ -2384,11 +2380,29 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						// text after the last one is a report; without such text, prior
 						// prose predates that work and is invalidated.
 						const text = turnText.join("\n");
-						if (startedMoreWork || (!text.trim() && completedServerWork)) {
-							lastReportTurnText = undefined;
-						} else if (text.trim()) {
-							lastReportTurnText = text;
-							if (isRecord(event.message) && event.message.stopReason === "stop") answersGiven++;
+						const decided = startedMoreWork || completedServerWork || text.trim().length > 0;
+						if (decided) {
+							lastReportTurnText = !startedMoreWork && text.trim().length > 0 ? text : undefined;
+							const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
+							if (lastReportTurnText !== undefined && stopReason === "stop") answersGiven++;
+							// A retry or a resend goes on from a request an error or an abort cut off, so that
+							// request's partial text never replaces the report a finished request already gave,
+							// and neither does a local call the run never made. Work the provider already ran
+							// did happen, cut-off stream or not, so the prose before it is stale.
+							const cutOff = stopReason === "error" || stopReason === "aborted" || stopReason === "length";
+							if (!cutOff) {
+								lastValidReportTurnText = lastReportTurnText;
+							} else if (completedServerWork) {
+								lastValidReportTurnText = undefined;
+							} else if (stopReason === "length" && lastValidReportTurnText === undefined) {
+								// The output bound does not always end in a successor: where the window is still
+								// open and the truncated text is a real deliverable, the session keeps the turn
+								// and schedules nothing (session/session-maintenance.ts, "keeping truncated
+								// turn"), since neither more room nor a retry would change the answer. That text
+								// is then the only answer there is, so it stands; a finished request's report
+								// still wins over it, and a call the run never made is still no answer.
+								lastValidReportTurnText = lastReportTurnText;
+							}
 						}
 					}
 					// A yield awaiting validation suppresses the budget check for
@@ -2701,6 +2715,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: () => lastReportTurnText,
 		answersGiven: () => answersGiven,
+		lastValidReportTurnText: () => lastValidReportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
@@ -3644,6 +3659,8 @@ async function relayWakeTurnOutput(args: {
 	jobOwnerId: string | undefined;
 	/** Session-instance id of the woken session, read when its turn started: the relay's sender. */
 	fromInstance: string | undefined;
+	/** Whether a run of this turn queued `peer` a reply still being delivered (`IrcBusApi.pendingReplyRunsSince`). */
+	queuedTo: (peer: string) => boolean;
 	deferReply: (reply: Promise<void>) => void;
 }): Promise<void> {
 	const bus = IrcBus.global();
@@ -3665,8 +3682,15 @@ async function relayWakeTurnOutput(args: {
 		// name did not.
 		const alreadyMessaged = args.sentTo(source.from, source.fromInstance);
 		if (alreadyMessaged && !failed) continue;
+		// Every reply this agent queued for the waker goes out before the relay, whatever run queued it: one sender's
+		// messages to one recipient keep their order. Whether a queued reply is this turn's answer is asked of the
+		// turn's own runs only (`queuedTo`): a reply another drive queued is that drive's.
 		const pending = bus.pendingReplyDeliveries(args.id, source.from, args.turnStartTime);
-		const body = buildWakeRelayBody({ ...args, alreadyMessaged, messagePending: failed && pending.length > 0 });
+		const body = buildWakeRelayBody({
+			...args,
+			alreadyMessaged,
+			messagePending: failed && args.queuedTo(source.from),
+		});
 		if (!body) continue;
 		const send = async (sequence?: number): Promise<void> => {
 			const receipt = await bus.send({
@@ -3703,6 +3727,13 @@ async function relayWakeTurnOutput(args: {
 /** Whether a wake turn died on an error, a cancellation, or a finalization throw instead of completing. */
 function wakeTurnFailed(outcome: { error: string | undefined; aborted: boolean; finalizeError: unknown }): boolean {
 	return outcome.error !== undefined || outcome.aborted || outcome.finalizeError !== undefined;
+}
+
+/** The distinct, non-empty reasons, one per line. */
+function joinReasons(reasons: ReadonlyArray<string | undefined>): string {
+	return [
+		...new Set(reasons.filter((reason): reason is string => reason !== undefined && reason.trim().length > 0)),
+	].join("\n");
 }
 
 /**
@@ -3850,7 +3881,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
 		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
-		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
+		let wakeJob:
+			| { ownerId: string; ownerInstanceId: string | undefined; outcome: PromiseWithResolvers<AsyncJobRunResult> }
+			| undefined;
 		// The owner conversation a parent steer consumed mid-turn came from (captured at its send): set before the
 		// steer registers the job.
 		let steerInstance: string | undefined;
@@ -3892,7 +3925,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						}),
 					},
 				);
-				wakeJob = { ownerId, outcome };
+				wakeJob = { ownerId, ownerInstanceId, outcome };
 			} catch (error) {
 				logger.warn("IRC wake-turn job registration failed", {
 					id,
@@ -3973,7 +4006,14 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			bus
 				.sentRunsSince(id, peer, turnStartTime, session.instanceKey, toInstance)
 				.some(run => isOwnRunEvent({ run }, turn?.ownsRun));
-		return async turnError => {
+		// A reply one of this turn's runs queued for `peer` that the bus has not delivered yet: the turn's answer, as
+		// a sent one is, and what the relay body calls still queued. The run is asked as `sentTo` asks it; the
+		// recipient is matched as the bus matches a queued leg.
+		const queuedTo = (peer: string): boolean =>
+			bus
+				.pendingReplyRunsSince(id, peer, turnStartTime, session.instanceKey)
+				.some(run => isOwnRunEvent({ run }, turn?.ownsRun));
+		return async (turnError, end) => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
 			// The wake turn is this run, and its drive has ended, whatever the
@@ -3983,13 +4023,21 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
 			// The wake turn's own reply, from the monitor attached to it: a reply an earlier drive or
-			// an earlier wake left in the transcript is not this turn's answer and not its failure.
+			// an earlier wake left in the transcript is not this turn's answer and not its failure. The
+			// monitor reads every run of the turn's own recovery, so a retry that never reached a
+			// provider leaves the failed reply before it standing, alongside the route stop.
 			const lastAssistant = turnMonitor.lastOwnReply();
 			const yielded = turnMonitor.yieldCalled();
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = turnMonitor.abortKind() === "budget";
-			const aborted =
-				runtimeLimitExceeded || budgetExceeded || (lastAssistant?.stopReason === "aborted" && !yielded);
+			// A stop, not a limit: the agent's user, an abort or the parent stopped the turn,
+			// or its recovery before the next request.
+			const cancelled =
+				!yielded &&
+				!runtimeLimitExceeded &&
+				!budgetExceeded &&
+				(end?.cancelled !== undefined || lastAssistant?.stopReason === "aborted");
+			const aborted = runtimeLimitExceeded || budgetExceeded || cancelled;
 			// Two error lanes. `error` carries full diagnostics (a thrown turn
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected
@@ -4005,22 +4053,29 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					? wakeFailure.reason
 					: undefined;
 			const attributedWake =
-				lastAssistant?.stopReason === "error"
+				!cancelled && lastAssistant?.stopReason === "error"
 					? attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant)
 					: undefined;
-			const providerError =
-				attributedWake === undefined ? undefined : wakeReason ? `${attributedWake}\n${wakeReason}` : attributedWake;
-			const thrown = providerError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
+			// A route stop fails the turn on its own. The other refusals say why the
+			// turn's recovery went no further, so they only add to a failure. Each reason is
+			// one line, given once: the session's retry reason can repeat the route stop or a refusal.
+			const routeStop = !aborted && !yielded ? end?.routeStop : undefined;
+			const refusals = !aborted && !yielded ? (end?.refusals ?? []) : [];
+			const providerReasons = attributedWake === undefined ? [] : [attributedWake, wakeReason];
+			const failure =
+				providerReasons.length > 0 || routeStop
+					? joinReasons([...providerReasons, routeStop, ...refusals])
+					: undefined;
+			const thrown = !aborted && failure === undefined && !yielded ? turnError : undefined;
 			const error =
-				providerError ??
+				failure ??
 				(thrown instanceof Error
 					? thrown.stack || thrown.message
 					: thrown === undefined
 						? undefined
 						: String(thrown));
 			const errorForPeer =
-				providerError ??
-				(thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
+				failure ?? (thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
 			turnMonitor.finish();
 			if (yielded) {
 				// Acceptance boundary for an autonomous wake turn (#11079): the
@@ -4028,20 +4083,23 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// even when the run-state mirror never delivers `idle`.
 				AgentRegistry.global().markResultAccepted(id, session, turnMonitor.yieldAcceptedAt());
 			}
-			// Read the final report turn before finalization. Like a first run's
-			// message result, the answer is the final report turn; the session's
-			// last assistant text stands in only when the monitor saw no assistant
-			// message, never for narration it set aside. Peers get it verbatim; a
-			// parent-owned structured wake finalizes it, so its protocol warning
-			// reaches the parent's task job without changing peer conversation.
+			// The monitor's report of the last request that finished: not narration it discarded
+			// before a tool call, and not what a request an error or an abort cut off left behind,
+			// whether that was partial text or a tool call the run never made. An earlier report
+			// stands when a later run of the turn writes nothing.
+			const report = turnMonitor.lastValidReportTurnText();
 			const turnText =
-				turnMonitor.lastReportTurnText() ??
-				(turnMonitor.sawAssistantMessage() ? undefined : turnMonitor.lastAssistantSalvageText()) ??
-				"";
+				report ?? (turnMonitor.sawAssistantMessage() ? undefined : turnMonitor.lastAssistantSalvageText()) ?? "";
 			// The parent owns this turn when its message woke the agent or its
 			// queued steer entered the turn a peer started.
 			const parentStructuredWake = (ownerWoken || ownerPrompted) && options.structured !== false;
-			const abortReason = aborted ? turnMonitor.resolveAbortReasonText() : undefined;
+			const abortReason = aborted
+				? ((turnMonitor.hasExplicitAbortReason()
+						? undefined
+						: (end?.cancelled ??
+							(lastAssistant?.stopReason === "aborted" ? errorDisplayText(lastAssistant) : undefined))) ??
+					turnMonitor.resolveAbortReasonText())
+				: undefined;
 			let result: SingleResult | undefined;
 			let finalizeError: unknown;
 			try {
@@ -4065,7 +4123,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					outputSchemaMode: options.outputSchemaMode,
 					outputSchemaSource: options.outputSchemaSource,
 					missingYield: parentStructuredWake ? "wake" : undefined,
-					rawOutput: options.structured !== false ? turnText : undefined,
+					rawOutput: turnText,
 					artifactsDir: options.artifactsDir,
 					eventBus: options.eventBus,
 					subagentEventBus: options.subagentEventBus,
@@ -4111,11 +4169,15 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// yielded nor produced a message result leaves the previous turn's
 				// output there, which `agent://<id>` must not be offered for.
 				const outputPublished = result?.outputPath !== undefined;
+				// A cancellation the parent did not make still reaches it: the job settles as
+				// cancelled and delivers why. A job the parent cancelled is already settled.
 				if (wakeJob && result && (yielded || messageResult || parentStructuredWake)) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					const structured = result.structuredOutput;
 					if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
-						wakeJob.outcome.reject(new AsyncJobError(text, structured));
+						wakeJob.outcome.reject(
+							cancelled ? new AsyncJobCancelledError(text, structured) : new AsyncJobError(text, structured),
+						);
 					} else {
 						wakeJob.outcome.resolve({
 							text,
@@ -4128,6 +4190,15 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					wakeJob.outcome.reject(new Error(`Wake turn of ${id} failed to finalize: ${message}`));
 				} else if (wakeJob) {
 					const outcome = { error: errorForPeer, aborted, finalizeError };
+					// A send of a run this turn owns, to the owner conversation the job is bound to: a reply another
+					// drive sent the parent, or one sent to a later holder of its name, is not this turn's answer.
+					const alreadyMessaged = sentTo(wakeJob.ownerId, wakeJob.ownerInstanceId);
+					// A reply this turn queued but has not delivered yet is an answer too, so it is not
+					// "no report" either; the relay body says it is still queued.
+					const messagePending = queuedTo(wakeJob.ownerId);
+					if (!wakeTurnFailed(outcome) && !turnText.trim() && !alreadyMessaged && !messagePending) {
+						outcome.error = joinReasons(["The subagent returned no report", ...refusals]);
+					}
 					const text = buildWakeRelayBody({
 						...outcome,
 						id,
@@ -4135,10 +4206,11 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						result,
 						turnText,
 						abortReason,
-						alreadyMessaged: sentTo(wakeJob.ownerId),
-						messagePending: IrcBus.global().pendingReplyDeliveries(id, wakeJob.ownerId, turnStartTime).length > 0,
+						alreadyMessaged,
+						messagePending,
 					});
-					if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
+					if (cancelled) wakeJob.outcome.reject(new AsyncJobCancelledError(text));
+					else if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
 					else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
 				}
 				const deferredReplies: Promise<void>[] = [];
@@ -4151,6 +4223,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						records,
 						turnStartTime,
 						sentTo,
+						queuedTo,
 						yielded,
 						result,
 						turnText,

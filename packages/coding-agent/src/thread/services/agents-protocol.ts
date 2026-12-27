@@ -126,6 +126,7 @@ export type IrcBusProtocol = {
 		number
 	>;
 	pendingReplyDeliveries: RpcMethod<[from: string, to: string, sinceTs: number], Promise<void>[]>;
+	pendingReplyRunsSince: RpcMethod<[from: string, to: string, sinceTs: number, sessionKey: string], number[]>;
 	onQueuedSendSettled: RpcMethod<[to: string, listener: () => void], () => void>;
 	wait: RpcMethod<
 		[
