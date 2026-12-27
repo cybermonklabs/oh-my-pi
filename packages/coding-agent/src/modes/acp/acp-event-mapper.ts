@@ -1288,7 +1288,7 @@ function cutContent(update: Record<string, unknown>, parts: WireCut[], tooLong: 
 }
 
 /** The first `length` UTF-16 units of `text`, one fewer where that would split a character in two. */
-function headOf(text: string, length: number): string {
+export function headOf(text: string, length: number): string {
 	const splits = text.length > length && (text.charCodeAt(length - 1) & 0xfc00) === 0xd800;
 	return text.slice(0, splits ? length - 1 : length);
 }

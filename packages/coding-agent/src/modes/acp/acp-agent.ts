@@ -108,6 +108,7 @@ import type { AcpSessionRequest } from "./acp-mode";
 import {
 	boundSessionUpdate,
 	extractAssistantMessageText,
+	headOf,
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
@@ -248,11 +249,26 @@ async function reopenRefusal(sessionId: string, file: string, error: unknown): P
 		: RequestError.internalError({ uri: sessionId }, `session ${sessionId} did not open: ${message}`);
 }
 
+/** The most characters of an error text in a turn report: a provider can answer with megabytes. */
+const TURN_ERROR_MESSAGE_LIMIT = 8 * 1024;
+
+function turnErrorMessage(text: string): string {
+	return text.length > TURN_ERROR_MESSAGE_LIMIT ? `${headOf(text, TURN_ERROR_MESSAGE_LIMIT)}…` : text;
+}
+
+/** The refusal of a new session under an ID that a session of this machine already has. */
+function sessionExists(sessionId: string): RequestError {
+	return RequestError.invalidParams(
+		{ uri: sessionId, reason: "session_exists" },
+		`session ${sessionId} exists; open it with session/resume or session/load`,
+	);
+}
+
 /** `_meta.omp.sessionId` of `session/new`: the ID the client chose for the session. */
 function requestedSessionId(meta: NewSessionRequest["_meta"]): string | undefined {
 	const omp = meta?.omp;
 	const sessionId = typeof omp === "object" && omp !== null && "sessionId" in omp ? omp.sessionId : undefined;
-	if (sessionId === undefined || sessionId === null) return undefined;
+	if (sessionId === undefined) return undefined;
 	if (typeof sessionId !== "string" || !CANONICAL_SESSION_ID_RE.test(sessionId)) {
 		throw RequestError.invalidParams(
 			{ param: "_meta.omp.sessionId" },
@@ -324,6 +340,8 @@ type TurnReport = {
 	startSent: boolean;
 	/** The latest `agent_start` has no `agent_end` yet. */
 	running: boolean;
+	/** The promise of the agent turn's run, which tells it from a later one. */
+	run: Promise<void> | undefined;
 	/** The latest run's end; a prompt can span several runs. */
 	lastEnd: AgentEndEvent | undefined;
 	/** Calls per model over the whole turn, keyed `provider/id`. */
@@ -341,6 +359,7 @@ function createTurnReport(origin: TurnReport["origin"]): TurnReport {
 		startedAt: Date.now(),
 		startSent: false,
 		running: false,
+		run: undefined,
 		lastEnd: undefined,
 		models: new Map(),
 		answeredBy: undefined,
@@ -1231,6 +1250,8 @@ export class AcpAgent implements Agent {
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
 	#ompCapabilities: OmpCapabilities = { turnReports: false, agentTurns: false };
+	/** IDs that a `session/new` in progress is opening: they are not stored yet. */
+	readonly #sessionIdsBeingOpened = new Set<string>();
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 
@@ -1596,6 +1617,7 @@ export class AcpAgent implements Agent {
 			record.agentTurn = createTurnReport("agent");
 		}
 		const turn = record.agentTurn;
+		if (turn && event.type === "agent_start") turn.run = record.session.agent.waitForIdle();
 		if (!turn) {
 			if (record.promptTurn) this.#inTurnOrder(record, () => this.#trackPromptEvent(record, event));
 			return;
@@ -1745,10 +1767,16 @@ export class AcpAgent implements Agent {
 	 * End the open agent turn whose run is over but publishes no `agent_end`: a session change or a manual
 	 * compaction detached it, or a client prompt took the session first and its own end replaces the
 	 * unpublished one. A run that still streams publishes its own end, so its turn stays open.
+	 *
+	 * An extension can start another run while the session changes, when no event is published. That run gets
+	 * its start here.
 	 */
 	#abandonAgentTurn(record: ManagedSessionRecord, reply?: AssistantMessage): void {
 		const turn = record.agentTurn;
-		if (!turn || record.session.agent.state.isStreaming) return;
+		if (!turn) return;
+		const { agent } = record.session;
+		const streams = agent.state.isStreaming;
+		if (streams && agent.waitForIdle() === turn.run) return;
 		record.agentTurn = undefined;
 		const stopReason = reply ? this.#resolveStopReason(reply, false) : "cancelled";
 		const error = this.#turnError(stopReason, reply);
@@ -1761,6 +1789,7 @@ export class AcpAgent implements Agent {
 				this.#sendTurnEnd(record, turn, { stopReason, error, endedAt }),
 			);
 		});
+		if (streams) this.#routeTurnEvent(record, { type: "agent_start" });
 	}
 
 	/** Prompt options that end the agent turn a client prompt found unpublished when it took the session. */
@@ -2197,7 +2226,7 @@ export class AcpAgent implements Agent {
 	async #handOffSession(request: {
 		record: ManagedSessionRecord;
 		instructions: string | undefined;
-	}): Promise<{ document: string; savedPath?: string }> {
+	}): Promise<{ document: string }> {
 		const { record, instructions } = request;
 		const blocker = this.#shortenBlocker(record);
 		if (blocker) throw RequestError.sessionBusy(blocker, { reason: "session_busy" });
@@ -2205,7 +2234,7 @@ export class AcpAgent implements Agent {
 		try {
 			const result = await record.session.handoff(instructions);
 			if (!result) throw new Error("Handoff generation produced no content");
-			return { ...result };
+			return { document: result.document };
 		} catch (error) {
 			const { message } = toError(error);
 			// A stopped hand-off is told apart only by its message: the reason of the abort, or this default.
@@ -2324,12 +2353,30 @@ export class AcpAgent implements Agent {
 		sessionDir: string | undefined,
 		sessionId: string,
 	): Promise<SessionManager> {
+		// A session stored there is found by no ACP request, so the ID could be neither checked nor resumed.
+		if (sessionDir !== undefined) {
+			throw RequestError.invalidParams(
+				{ param: "_meta.omp.sessionId" },
+				"_meta.omp.sessionId cannot be used while --session-dir or PI_CODING_AGENT_SESSION_DIR is set",
+			);
+		}
+		// The ownership lease keeps other processes out, not a second request to this one.
+		if (this.#sessionIdsBeingOpened.has(sessionId)) throw sessionExists(sessionId);
+		this.#sessionIdsBeingOpened.add(sessionId);
+		try {
+			return await this.#createSessionManagerWithFreeId(cwd, sessionId);
+		} finally {
+			this.#sessionIdsBeingOpened.delete(sessionId);
+		}
+	}
+
+	async #createSessionManagerWithFreeId(cwd: string, sessionId: string): Promise<SessionManager> {
 		// The listing skips a damaged file, so its ID would look free here and never be found again.
 		const damage = await storedSessionDamage(sessionId);
 		if (damage) throw sessionUnreadable(sessionId, damage);
 		const creation = await SessionManager.createWithSessionId(
 			cwd,
-			sessionDir,
+			undefined,
 			sessionId,
 			async () => (await this.#findStoredSession(sessionId, cwd)) !== undefined,
 		);
@@ -2337,10 +2384,7 @@ export class AcpAgent implements Agent {
 			case "created":
 				return creation.manager;
 			case "held":
-				throw RequestError.invalidParams(
-					{ uri: sessionId, reason: "session_exists" },
-					`session ${sessionId} exists; open it with session/resume or session/load`,
-				);
+				throw sessionExists(sessionId);
 			case "owned-elsewhere":
 				throw RequestError.internalError(
 					{ uri: sessionId, reason: "session_open_elsewhere" },
@@ -2928,11 +2972,15 @@ export class AcpAgent implements Agent {
 		const error: TurnError | undefined =
 			failure === undefined
 				? this.#turnError(stopReason, lastAssistantMessage(report?.lastEnd))
-				: { kind: "internal", message: failure instanceof Error ? failure.message : String(failure) };
+				: {
+						kind: "internal",
+						message: turnErrorMessage(failure instanceof Error ? failure.message : String(failure)),
+					};
 		if (!report) return error;
 		if (report.running && !promptTurn.cancelRequested && record.session.isStreaming) {
 			// A command can answer before the run it started ends. That turn goes on without the prompt.
 			record.agentTurn = report;
+			report.run = record.session.agent.waitForIdle();
 			return error;
 		}
 		this.#trackLifetimeDelivery(
@@ -2948,17 +2996,22 @@ export class AcpAgent implements Agent {
 		if (stopReason === "cancelled") {
 			const message =
 				reply?.stopReason === "aborted" && !isSilentAbort(reply) ? reply.errorMessage : USER_INTERRUPT_LABEL;
-			return { kind: "aborted", message: message ?? USER_INTERRUPT_LABEL };
+			return { kind: "aborted", message: turnErrorMessage(message ?? USER_INTERRUPT_LABEL) };
 		}
 		if (stopReason === "max_tokens") {
-			return { kind: "length", message: reply?.errorMessage ?? "The reply reached its output token limit" };
+			return {
+				kind: "length",
+				message: turnErrorMessage(reply?.errorMessage ?? "The reply reached its output token limit"),
+			};
 		}
 		if (reply?.stopReason !== "error") return undefined;
 		// Classified on a copy: the classifier writes its result back.
 		const errorId = AIError.classifyMessage({ ...reply });
 		return {
 			kind: stopReason === "refusal" ? "refusal" : "provider",
-			message: reply.errorMessage ? stripRawHttpRequestDiagnostics(reply.errorMessage) : "Provider request failed",
+			message: turnErrorMessage(
+				reply.errorMessage ? stripRawHttpRequestDiagnostics(reply.errorMessage) : "Provider request failed",
+			),
 			status: reply.errorStatus,
 			provider: reply.provider,
 			model: reply.model,

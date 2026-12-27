@@ -239,7 +239,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
-		return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
+		const execute = () => this.#execute(toolCallId, params, signal, onUpdate, context);
+		return withToolApprovalScope(() => this.runner.runToolCall?.(execute) ?? execute());
 	}
 
 	async #execute(

@@ -35,7 +35,7 @@ import type {
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const TURNS = { agentTurns: true, turnReports: true };
-const OWNER = "Lead";
+const OWNER = "owner";
 
 /** One notification the client received, in wire order: a session update, or an extension's params. */
 interface Sent {
@@ -861,6 +861,20 @@ describe("ACP typed model errors", () => {
 		const response = await harness.prompt("go");
 		expect(response.stopReason).toBe("end_turn");
 		expect(response._meta).toBeUndefined();
+	});
+
+	it("cuts a provider's endless error text in the end and in the answer", async () => {
+		// A proxy can answer with a whole page: a client that bounds the line it reads would lose the agent to it.
+		const harness = await openSession({
+			omp: TURNS,
+			streamFn: () => providerFailure(`upstream said ${"x".repeat(200_000)}`, { errorStatus: 400 }),
+		});
+		const answer = await harness.prompt("go");
+		for (const carrier of [harness.reports().at(-1)?.params, answer._meta]) {
+			const line = JSON.stringify(carrier);
+			expect(line).toContain("upstream said xxx");
+			expect(line.length).toBeLessThan(20_000);
+		}
 	});
 
 	it("counts no model call for a turn whose only reply failed", async () => {

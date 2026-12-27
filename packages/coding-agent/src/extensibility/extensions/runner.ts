@@ -579,6 +579,8 @@ export class ExtensionRunner {
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
+	/** The tool call that the current code runs in. Work that the call leaves behind keeps it after `running` ends. */
+	#toolCall = new AsyncLocalStorage<{ running: boolean }>();
 	#getAsyncJobSnapshotFn: () => AsyncJobSnapshot | null = () => null;
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
@@ -1729,6 +1731,16 @@ export class ExtensionRunner {
 		return withActiveSettings(this.settings, fn);
 	}
 
+	/** Runs a tool call with its event handlers, so that `ctx.abort()` can tell that the turn waits for its caller. */
+	async runToolCall<T>(execute: () => Promise<T>): Promise<T> {
+		const call = { running: true };
+		try {
+			return await this.#toolCall.run(call, execute);
+		} finally {
+			call.running = false;
+		}
+	}
+
 	/**
 	 * Creates an extension context, optionally scoped to a provider request model.
 	 *
@@ -1778,9 +1790,12 @@ export class ExtensionRunner {
 			},
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
 			isIdle: () => this.#isIdleFn(),
-			// A tool runs inside the turn that the abort ends: it gets no promise, since awaiting that turn there
-			// would wait for the tool itself.
-			abort: delegation === undefined ? () => this.#abortFn() : () => void this.#abortFn(),
+			abort: () => {
+				const unwound = this.#abortFn();
+				// A running tool and its `tool_result` handlers get no promise, from whichever context: the turn
+				// waits for them, so one that waited for the turn would never return.
+				return this.#toolCall.getStore()?.running ? undefined : unwound;
+			},
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
 			shutdown: () => this.#shutdownHandler(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),

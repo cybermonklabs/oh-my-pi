@@ -809,8 +809,8 @@ export interface ExtensionContext {
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
 	/**
-	 * Abort the current agent operation. A returned promise resolves once the turn has unwound. A tool's own
-	 * context returns none, because the turn waits for the tool; do not await another context's abort there.
+	 * Abort the current agent operation. A returned promise resolves once the turn has unwound. A tool and a
+	 * `tool_result` handler get none while they run, because the turn waits for them.
 	 */
 	abort(): void | Promise<void>;
 	/** Whether there are queued messages waiting */

@@ -32,7 +32,7 @@ A session has one open turn at a time. `_omp/turn/start` goes out before the mes
 - A prompt can take several model runs. It is still one turn.
 - A prompt that runs no model, such as most slash commands, has no turn report.
 - A slash command can be answered while a run that it started goes on. That turn ends later, and keeps `origin: "client"`.
-- While a turn with `origin: "agent"` runs, `session/prompt` is refused as `session_busy`. `session/cancel` stops such a turn.
+- While a turn with `origin: "agent"` runs, a `session/prompt` for the model is refused as `session_busy`, and nothing of it is kept. A slash command that runs no model is still answered. `session/cancel` stops such a turn.
 
 ### `_omp/turn/start`
 
@@ -75,7 +75,7 @@ The end is a summary and never holds the conversation.
 | Field               | Value                                                                        |
 | ------------------- | ---------------------------------------------------------------------------- |
 | `kind`              | Why the turn did not end cleanly, see below.                                 |
-| `message`           | A text for a person.                                                         |
+| `message`           | A text for a person, cut after 8,192 characters.                             |
 | `status`            | The HTTP status that the provider answered with. Absent when there was none. |
 | `provider`, `model` | The provider and the model whose request failed.                             |
 | `retryable`         | `true` when the same request may succeed later.                              |
@@ -94,7 +94,7 @@ A failed model request ends as `"end_turn"`. Read `error`, not `stopReason`, to 
 
 ## Opening a session
 
-`session/new` takes `_meta.omp.sessionId`, a lowercase UUID, and opens the session under that ID, so that a client can record the ID before the agent starts. Any other value is refused with `-32602`, and an ID that is taken with one of the [reasons below](#errors).
+`session/new` takes `_meta.omp.sessionId`, a lowercase UUID, and opens the session under that ID, so that a client can record the ID before the agent starts. Any other value is refused with `-32602`, and an ID that is taken with one of the [reasons below](#errors). It is also refused with `-32602` while `--session-dir` or `PI_CODING_AGENT_SESSION_DIR` is set, because no ACP request finds a session that is stored there.
 
 `session/load` and `session/resume` open a stored session in the `cwd` that the request names, also when the session was stored for another directory. They take `_meta.omp.model`, a `provider/id`:
 
@@ -138,7 +138,7 @@ The session file stays with the directory it was stored for. So `session/list` w
 | `unknown_session`        | `-32002` | `session/prompt`, `session/set_mode`, `session/set_config_option`, `_omp/session/compact`, `_omp/session/handoff` | The session is not open in this agent.                                                       | Open it with `session/resume` or `session/load`.                                                     |
 | `session_unreadable`     | `-32603` | `session/load`, `session/resume`, `session/new` with an ID, `session/fork` of an emptied file                     | The session is stored, but its file is damaged. The file is left as it is.                   | Show the message, which names the file. Do not try again. A new session needs another ID.            |
 | `model_unavailable`      | `-32603` | `session/load`, `session/resume`                                                                                  | The session is whole, but omp cannot use its saved model, `data.model`.                      | Ask again with another model in `_meta.omp.model`.                                                   |
-| `session_exists`         | `-32602` | `session/new` with an ID                                                                                          | A stored session has the ID.                                                                 | Open that session with `session/resume` or `session/load`, or choose another ID.                     |
+| `session_exists`         | `-32602` | `session/new` with an ID                                                                                          | A stored session has the ID, or another request is opening one under it.                     | Open that session with `session/resume` or `session/load`, or choose another ID.                     |
 | `session_open_elsewhere` | `-32603` | `session/new` with an ID                                                                                          | Another running omp process has a session open under the ID.                                 | Ask again after that process has exited, or choose another ID.                                       |
 | `session_busy`           | `-32003` | `session/prompt`, `_omp/session/handoff`                                                                          | Work that this request cannot join is in progress. It goes on.                               | Wait for its end, for example for `_omp/turn/end`, or stop it with `session/cancel`. Then ask again. |
 | `cancelled`              | `-32800` | `_omp/session/handoff`                                                                                            | `session/cancel` stopped the hand-off.                                                       | Ask again if you still want it.                                                                      |
