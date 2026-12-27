@@ -1325,9 +1325,9 @@ export function spendSidecarBytes(journal: string): number {
  * sidecar copied with it names `from`'s file and is removed). Only for `.jsonl` paths; best effort.
  *
  * `written` is the `stat` of the bytes this caller itself created at `to`, read before it published them (an
- * archive restore's staged copy): with one, the caller can tell its own file at that name from a replacement, and
- * the summary goes through {@link publishCarriedSidecar}, which neither replaces nor removes another writer's. A
- * caller that owns `to` outright — a move under the gc lock, a copy into a destination it just created — passes
+ * archive restore's staged copy): with one, the caller is a restore, which may write no name it did not create,
+ * so the summary goes through {@link publishCarriedSidecar} and an occupied sidecar name is left alone. A caller
+ * that owns `to` outright — a move or a fork under the gc lock, whose destination no other writer has — passes
  * none, and the summary is written as the path's.
  */
 export function carrySpendSidecar(
@@ -1341,7 +1341,7 @@ export function carrySpendSidecar(
 		const copied = fs.statSync(to, { bigint: true });
 		if (written && (!sameJournalLength(copied, written) || copied.mtimeNs !== written.mtimeNs)) return;
 		const text = held === undefined ? undefined : carriedSidecar(from, to, held, copied);
-		if (written) publishCarriedSidecar(to, written, text);
+		if (written) publishCarriedSidecar(to, text);
 		else if (text === undefined) removeSpendSidecar(to);
 		else writeSpendSidecar(spendSidecarPath(to), text);
 	} catch (err) {
@@ -1350,50 +1350,34 @@ export function carrySpendSidecar(
 }
 
 /**
- * Publish `text` as the summary of the journal the caller created at `to`, whose state is `written` — or, for no
- * text, drop a summary that the copy carried in and that names another file.
+ * Publish `text` as the summary of the journal the caller created at `to`: created exclusively at the sidecar
+ * name, and nowhere else.
  *
- * Neither may touch another writer's summary, and a reading of `to` followed by a plain write is no protection:
- * a writer that replaces `to` between the two leaves its valid summary at the path, and the write lands on top of
- * it, so a journal whose bytes are there reads as unknown spend. So the text is published by a hard link onto the
- * sidecar name, which refuses an occupied name, exactly as a journal is published onto its own.
+ * A name already taken is left exactly as it is, and the journal's spend reads as unknown. Every other way of
+ * getting a summary onto an occupied name is worse than unknown. A positioned write or an unlink is a
+ * check-then-act: a writer that publishes between the reading and the write has its valid summary replaced by
+ * one naming a file that is gone, which reads as unknown anyway — and the name may not even be a sidecar. A
+ * `.spend` name hard-linked to a live transcript takes those 118 bytes into the transcript's own first line.
+ * Nothing a restore knows can tell those apart from a dead sidecar, so it writes into none of them.
  *
- * A name already occupied is then the caller's to replace only while the journal at `to` is still the file it
- * wrote and the sidecar there names no state of it: a writer publishes its summary after the journal it names, so
- * a journal still holding the caller's own bytes has had no summary published for it since. That is the one case
- * left, and it is the copy's own stale sidecar (an archive's, copied with the tree) naming a file somewhere else.
+ * There is no `text === undefined` case here either: a caller that has no summary to publish has nothing to
+ * say about a name it did not create, and removing what is there would be the same unlink.
  */
-function publishCarriedSidecar(to: string, written: SpendFileIdentity, text: string | undefined): void {
+function publishCarriedSidecar(to: string, text: string | undefined): void {
+	if (text === undefined) return;
 	const sidecar = spendSidecarPath(to);
-	if (text !== undefined && linkSpendSidecar(sidecar, text)) return;
-	const now = fs.statSync(to, { bigint: true, throwIfNoEntry: false });
-	if (!now || !sameJournalLength(now, written) || now.mtimeNs !== written.mtimeNs) return;
-	if (sidecarSpend(to, now) !== undefined) return;
-	if (text === undefined) removeSpendSidecar(to);
-	else writeSpendSidecar(sidecar, text);
-}
-
-/**
- * Publish the whole sidecar `text` at `sidecar` without replacing what may be there: written to a staging name of
- * its own ({@link sessionStagingPath}, so `omp gc` reclaims one a kill leaves behind), then hard-linked onto the
- * sidecar name. False where that name is taken, with nothing written there. The staging name is created
- * exclusively: one already taken is another writer's, which may be a link to a live file, and is left alone.
- */
-function linkSpendSidecar(sidecar: string, text: string): boolean {
-	const staging = sessionStagingPath(sidecar);
+	let fd: number;
 	try {
-		fs.writeFileSync(staging, Buffer.from(text, "latin1"), { flag: "wx" });
-	} catch {
-		return false;
+		fd = fs.openSync(sidecar, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL);
+	} catch (err) {
+		logger.debug("Session spend summary not published: the name is taken", { sidecar, error: toError(err).message });
+		return;
 	}
 	try {
-		fs.linkSync(staging, sidecar);
-		return true;
-	} catch (err) {
-		if (!isEexist(err)) throw err;
-		return false;
+		const bytes = Buffer.from(text, "latin1");
+		if (fs.writeSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) throw new Error(`Short write of ${sidecar}`);
 	} finally {
-		fs.unlinkSync(staging);
+		fs.closeSync(fd);
 	}
 }
 

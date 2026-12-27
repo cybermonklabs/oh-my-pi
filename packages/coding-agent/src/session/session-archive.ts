@@ -25,7 +25,7 @@ import { getAgentDir, getSessionsDir, isEexist, isEnoent } from "@oh-my-pi/pi-ut
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { withGcLock } from "./gc-lock";
 import type { SpendFileIdentity } from "./session-spend";
-import { carrySpendSidecar, heldJournalSpend, sessionStagingPath } from "./session-storage";
+import { carrySpendSidecar, heldJournalSpend, isSpendSidecarName, sessionStagingPath } from "./session-storage";
 
 /** Suffix `gc --archive` gives a transcript it has compressed. */
 export const ARCHIVED_SESSION_SUFFIX = ".jsonl.gz";
@@ -278,6 +278,10 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 		return;
 	}
 	if (!stat.isFile()) return;
+	// A journal's spend summary names the file it was published for ({@link carrySpendSidecar}), so a copy
+	// of it at another inode is never valid and is nothing to carry: the cost is republished for the bytes
+	// that land here, and a name this copy leaves free is one no publish has to replace.
+	if (isSpendSidecarName(destination)) return;
 	if (existing?.isDirectory()) {
 		throw new Error(`${destination} is a directory, so the archived file ${source} cannot be restored over it`);
 	}
@@ -299,16 +303,28 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 			await fs.link(tempPath, destination);
 		} catch (error) {
 			if (!isEexist(error)) throw error;
-			// A directory took the name while this entry was being copied: the same thing the reading
-			// above reports, and it is reported the same way rather than as a bare errno.
-			const now = await fs.lstat(destination).catch(() => undefined);
-			if (now?.isDirectory()) {
+			// Somebody else holds the name, and what they hold decides. A reading that fails, or finds
+			// nothing there, decides nothing: an absence this copy could not read is unknown, and an
+			// unknown is reported rather than returned as a finished entry. Only a reading that found
+			// something is the live side, which a restore leaves alone.
+			const taken = await fs.lstat(destination).then(
+				state => ({ state }),
+				(reason: unknown) => ({ reason }),
+			);
+			if ("state" in taken) {
+				if (!taken.state.isDirectory()) return;
 				throw new Error(`${destination} is a directory, so the archived file ${source} cannot be restored over it`);
 			}
-			return;
+			throw new Error(
+				`${destination} was taken by another writer and could not be read, so ${source} stays in the archive: ${
+					taken.reason instanceof Error ? taken.reason.message : String(taken.reason)
+				}`,
+			);
 		}
-		// The link refused an occupied name; this proves the name still holds what it linked, so the
-		// archive's copy of it is only dropped while the live tree really holds these bytes.
+		// The link refused an occupied name, and this says the name still holds what was linked there.
+		// It is a guard on what follows — the artifact tree attaches to this file — and no proof of
+		// content: an inode can be truncated and rewritten, and a number can be reused. Nothing is
+		// deleted on the strength of it.
 		const published = await fs.stat(destination, { bigint: true }).catch(() => undefined);
 		if (!published || !sameFile(published, staged)) throw destinationReplaced(destination);
 	} finally {
@@ -317,11 +333,13 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 	carrySpendSidecar(source, destination, held, written);
 }
 
-/** Bring an archived artifact tree home, then drop the archive's copy. */
+/**
+ * Bring an archived artifact tree home. The archive's copy stays: see
+ * {@link restoreArchivedSessionLocked} for who removes it and when.
+ */
 async function copyTreeDereferenced(source: string, destination: string): Promise<void> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	await copyEntryDereferenced(source, destination);
-	await fs.rm(source, { recursive: true, force: true });
 }
 
 /**
@@ -371,9 +389,39 @@ async function liveStateHoldingArchive(
 	}
 }
 
+/** Whether the live transcript at `sessionPath` holds everything `archiveFile` holds. */
+export async function liveHoldsArchive(archiveFile: string, sessionPath: string): Promise<boolean> {
+	return (await liveStateHoldingArchive(archiveFile, sessionPath)) !== undefined;
+}
+
 /**
- * Put an archived transcript back where it belongs, with its artifact tree,
- * and drop the archive copy so the session exists in exactly one place.
+ * Drop an archived transcript and its tree, for a caller that holds the session's ownership lease and
+ * has proved with {@link liveHoldsArchive} that the live transcript holds the archived bytes.
+ *
+ * A restore may not do this itself, which is why it is here rather than at the end of one. The gc lock
+ * a restore holds keeps maintenance out and says nothing about session writers, and no reading of the
+ * live transcript can be made to hold across the removal: `FileSessionStorage.openWriter(file, { flags:
+ * "w" })` opens the live path with `O_TRUNC` and an append writes through a descriptor it already has,
+ * and neither takes the publish lock, so a writer may replace or empty the live transcript between any
+ * check and the `rm`. The archive is then the only copy of those bytes, and deleting it loses the
+ * session. A holder of the ownership lease has no such window: no omp writer owns the session while it
+ * holds the lease.
+ */
+export async function dropArchivedSession(archiveFile: string): Promise<void> {
+	await fs.rm(archiveFile.slice(0, -ARCHIVED_SESSION_SUFFIX.length), { recursive: true, force: true });
+	await fs.rm(archiveFile, { force: true });
+}
+
+/**
+ * Put an archived transcript back where it belongs, with its artifact tree.
+ *
+ * The archive copy stays. A restore cannot prove, at the moment it would
+ * delete, that the live transcript still holds the archived bytes: it holds
+ * no name a session writer respects, so a writer may truncate or replace the
+ * live file between any reading and the `rm`, and the archive is the only
+ * other copy. {@link dropArchivedSession} is where the archive goes, for a
+ * caller holding the session's ownership lease — `omp gc`, which takes that
+ * lease for the restore it was asked for and for every session it archives.
  *
  * The caller must hold the gc lock: between the transcript landing and the
  * artifact tree following it, the session exists in both trees, and an
@@ -390,8 +438,7 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 	const archiveArtifacts = archiveFile.slice(0, -ARCHIVED_SESSION_SUFFIX.length);
 	const liveArtifacts = sessionPath.slice(0, -SESSION_SUFFIX.length);
 	let bytes: number | undefined;
-	// The live transcript this restore published, or found and read as this session carried on: the archive
-	// goes only while that very file is still there.
+	// The live transcript this restore published, or found and read as this session carried on.
 	let published: SpendFileIdentity | undefined;
 	if (!(await pathExists(sessionPath))) {
 		try {
@@ -405,8 +452,7 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 		// A live transcript can include later entries, but its archived prefix
 		// must match before this restore can attach the archived artifact tree.
 		// The state of the file that matched comes from the comparison itself:
-		// a reading of the path taken after it can name a replacement, and the
-		// archive is deleted against this state.
+		// a reading of the path taken after it can name a replacement.
 		if (await pathExists(archiveFile)) {
 			published = await liveStateHoldingArchive(archiveFile, sessionPath);
 			if (!published) throw new Error(`Refusing to restore over a different session file: ${sessionPath}`);
@@ -431,20 +477,7 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 			);
 		}
 	}
-	// Keep the archive when its artifacts did not come with it, so the next
-	// attempt still has both halves to work from — and keep it when the live
-	// transcript is no longer the file this restore published or read: the
-	// archive is the only copy of this session, and a name somebody else
-	// replaced holds somebody else's.
-	if (artifactsRestored || !hasArtifacts) {
-		const live = await fs.stat(sessionPath, { bigint: true }).catch(() => undefined);
-		if (live && published && sameFile(live, published)) await fs.rm(archiveFile, { force: true });
-		else {
-			notRestored.push(
-				`the archive copy at ${archiveFile}: ${sessionPath} no longer holds the transcript this restore published, so the archive is kept`,
-			);
-		}
-	}
+	// Nothing here deletes the archive: see the note above the function.
 	return { sessionPath, archivePath: archiveFile, bytes, artifactsRestored, notRestored };
 }
 

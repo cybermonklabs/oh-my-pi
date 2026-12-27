@@ -103,8 +103,9 @@ test("a session archived by gc resumes by id and comes back byte for byte", asyn
 	try {
 		expect(manager.getSessionFile()).toBe(sessionFile);
 		expect(await fs.readFile(sessionFile)).toEqual(original);
-		// One copy only: a session left in both places is archived again next run.
-		expect(await Bun.file(archiveFile).exists()).toBe(false);
+		// The archive stays until a holder of the session's ownership lease drops it: a restore cannot
+		// prove across its own `rm` that the live transcript still holds the archived bytes.
+		expect(await Bun.file(archiveFile).exists()).toBe(true);
 		const texts = manager
 			.getEntries()
 			.filter(entry => entry.type === "message")
@@ -366,7 +367,7 @@ test("a restore whose artifact tree did not come back can be finished by a retry
 
 	expect(second.artifactsRestored).toBe(true);
 	expect(await Bun.file(path.join(artifacts, "sub.jsonl")).text()).toContain("sub-1");
-	expect(await Bun.file(archiveFile).exists()).toBe(false);
+	expect(await Bun.file(archiveFile).exists()).toBe(true);
 });
 
 test("a restore refuses an archive that is not the session already at that path", async () => {
@@ -393,7 +394,7 @@ test("a half-restored session that has since been resumed still gets its artifac
 
 	expect(restored.artifactsRestored).toBe(true);
 	expect(await Bun.file(path.join(artifacts, "sub.jsonl")).text()).toContain("sub-1");
-	expect(await Bun.file(archiveFile).exists()).toBe(false);
+	expect(await Bun.file(archiveFile).exists()).toBe(true);
 	// The turn taken after the restore is still there.
 	expect(await Bun.file(sessionFile).text()).toContain("later");
 });
@@ -591,29 +592,29 @@ test("keeps the archive when the live root is replaced while the artifact tree c
 
 	expect(replaced).toBe(true);
 	expect(await Bun.file(live).text()).toBe(raceJournal("root-zzz"));
-	// Deleting the only copy of an archived session rests on the live file still being the one this
-	// restore published or read, which a reading taken before the delete is what proves.
+	// Any reading of the live root is out of date the moment it returns, so the archive is what survives
+	// a writer that replaces the file while the restore runs.
 	expect(await Bun.file(archive).exists()).toBe(true);
-	expect(restored.notRestored.join("\n")).toContain(archive);
+	expect(restored.artifactsRestored).toBe(true);
 });
 
-test("does not delete the archive on an identity read taken after the content check", async () => {
-	using dir = TempDir.createSync("@archive-race-identity-");
-	const { storage, archive, live } = await seedArchivedSession(dir.path());
-	// The live root holds what the archive holds, so the restore reads it as this session carried on.
-	storage.writeTextSync(live, raceJournal("root-aaa"), { spendCost: 1 });
-	const realStat = fs.stat;
-	let reads = 0;
-	let replaced = false;
-	// The second reading of the live root is the one a restore takes for its identity: whatever the path
-	// names by then may already be somebody else's file.
-	const observer = spyOn(fs, "stat").mockImplementation((async (name, options) => {
-		if (String(name) === live && ++reads === 2 && !replaced) {
-			storage.writeTextSync(live, raceJournal("root-zzz"), { spendCost: 3 });
-			replaced = true;
+test("reports an artifact whose name was taken and could not be read, and keeps the archive", async () => {
+	using dir = TempDir.createSync("@archive-unknown-child-");
+	const { storage, archive, source, target } = await seedArchivedSession(dir.path());
+	const realLink = fs.link;
+	let taken = false;
+	const observer = spyOn(fs, "link").mockImplementation(async (from, to) => {
+		if (to !== target) return realLink(from, to);
+		storage.writeTextSync(target, raceJournal("child-zz"), { spendCost: 3 });
+		try {
+			await realLink(from, to);
+		} catch (error) {
+			taken = true;
+			// The writer that took the name drops its journal before the restore can look at it.
+			await fs.rm(target, { force: true });
+			throw error;
 		}
-		return realStat(name, options);
-	}) as typeof realStat);
+	});
 	let restored: RestoredSession;
 	try {
 		restored = await restoreArchivedSession(archive, dir.path());
@@ -621,10 +622,75 @@ test("does not delete the archive on an identity read taken after the content ch
 		observer.mockRestore();
 	}
 
-	expect(replaced).toBe(true);
-	expect(await Bun.file(live).text()).toBe(raceJournal("root-zzz"));
+	expect(taken).toBe(true);
+	// An absence a restore could not read is unknown, and an unknown is reported, never returned as done.
+	expect(restored.artifactsRestored).toBe(false);
+	expect(restored.notRestored.join("\n")).toContain("could not be read");
+	expect({ archive: await Bun.file(archive).exists(), archivedChild: await Bun.file(source).exists() }).toEqual({
+		archive: true,
+		archivedChild: true,
+	});
+});
+
+test("leaves the archive for a holder of the session lease, which gc is", async () => {
+	using dir = TempDir.createSync("@archive-owner-drop-");
+	const { archive, live, source, target } = await seedArchivedSession(dir.path());
+
+	const restored = await restoreArchivedSession(archive, dir.path());
+
+	expect(restored).toMatchObject({ artifactsRestored: true, notRestored: [] });
+	// No reading a restore can take holds across its own `rm`: a writer may truncate or replace the live
+	// transcript in that gap, and the archive is the only other copy. So the restore leaves it.
+	expect({ archive: await Bun.file(archive).exists(), archivedChild: await Bun.file(source).exists() }).toEqual({
+		archive: true,
+		archivedChild: true,
+	});
+	expect(await Bun.file(live).text()).toBe(raceJournal("root-aaa"));
+	expect(await Bun.file(target).text()).toBe(raceJournal("child-aa"));
+
+	// `omp gc --restore` takes the session's ownership lease, so no omp writer owns the session while it
+	// proves the live transcript holds the archived bytes and drops the archive.
+	const result = await runGcCommand({ flags: { agentDir: dir.path(), restore: "root", apply: true, json: true } });
+
+	expect(result.restore?.errors).toEqual([]);
+	expect(await Bun.file(archive).exists()).toBe(false);
+	expect(await Bun.file(source).exists()).toBe(false);
+	expect(await Bun.file(live).text()).toBe(raceJournal("root-aaa"));
+});
+
+test("leaves a summary name that is a hard link to a live transcript alone", async () => {
+	using dir = TempDir.createSync("@archive-sidecar-name-");
+	const { storage, archive, live, target } = await seedArchivedSession(dir.path());
+	storage.writeTextSync(live, raceJournal("root-aaa"), { spendCost: 1 });
+	await fs.mkdir(path.dirname(target), { recursive: true });
+	// The child's summary name is a second link to the live root transcript. No concurrent writer is
+	// needed: a summary written into that name is written into the transcript's own first line.
+	await fs.link(live, `${target}.spend`);
+
+	const restored = await restoreArchivedSession(archive, dir.path());
+
+	expect(restored.artifactsRestored).toBe(true);
+	expect(await Bun.file(`${target}.spend`).text()).toBe(raceJournal("root-aaa"));
+	expect(await Bun.file(live).text()).toBe(raceJournal("root-aaa"));
 	expect(await Bun.file(archive).exists()).toBe(true);
-	expect(restored.notRestored.join("\n")).toContain(archive);
+});
+
+test("carries the archived cost to the live child, and copies no summary of the archive's own", async () => {
+	using dir = TempDir.createSync("@archive-sidecar-carry-");
+	const { storage, archive, source, target } = await seedArchivedSession(dir.path());
+	// A summary in the archive whose journal is not there at all: nothing republishes it, and a copy of it
+	// into the live tree would be 118 bytes naming a file that exists nowhere.
+	const ghost = path.join(path.dirname(source), "Ghost.jsonl.spend");
+	await fs.copyFile(`${source}.spend`, ghost);
+
+	const restored = await restoreArchivedSession(archive, dir.path());
+
+	expect(restored.artifactsRestored).toBe(true);
+	expect((await storage.readSpend([target])).get(target)).toBe(2);
+	expect(await Bun.file(path.join(path.dirname(target), "Ghost.jsonl.spend")).exists()).toBe(false);
+	// The archive keeps its own summaries, which name the archived files and are valid for nothing else.
+	expect(await Bun.file(`${source}.spend`).exists()).toBe(true);
+	expect(await Bun.file(ghost).exists()).toBe(true);
 });
 
 test.each([false, true])(
@@ -663,7 +729,7 @@ test.each([false, true])(
 		// A staging name is a hard link like any other: a restore that writes through one it did not create
 		// destroys the live bytes before its no-replace publish is ever reached.
 		expect(await Bun.file(live).text()).toBe(collision ? winner : original);
-		expect(await Bun.file(archive).exists()).toBe(collision);
+		expect(await Bun.file(archive).exists()).toBe(true);
 	},
 );
 

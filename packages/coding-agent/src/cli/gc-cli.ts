@@ -30,12 +30,14 @@ import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath, type SessionBlobSweep }
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import {
+	dropArchivedSession,
 	findArchivedSessionFiles,
 	getArchivedSessionsDir,
 	inflateArchivedBytes,
 	inflateArchivedTranscript,
 	isArchivedSessionPath,
 	listArchivedSessionFiles,
+	liveHoldsArchive,
 	liveSessionPathForArchive,
 	restoreArchivedSessionLocked,
 } from "../session/session-archive";
@@ -1608,7 +1610,12 @@ async function moveSessionWithArtifacts(
 	if (await pathExists(legacyDestSession)) throw new Error(`archive destination exists: ${legacyDestSession}`);
 	const alreadyArchived = (await pathExists(destSession)) && (await archiveAlreadyHolds(sourceSession, destSession));
 	if ((await pathExists(destSession)) && !alreadyArchived) {
-		throw new Error(`archive destination holds a different session: ${destSession}`);
+		// A restore leaves the archive behind, because only a holder of the session's ownership lease may
+		// delete it (`dropArchivedSession`). This phase holds that lease for every file of this session,
+		// so a live transcript that holds the archived bytes — the restored session, carried on since —
+		// proves the archive is a finished restore's leftover, and it goes before the fresh one is written.
+		if (await liveHoldsArchive(destSession, sourceSession)) await dropArchivedSession(destSession);
+		else throw new Error(`archive destination holds a different session: ${destSession}`);
 	}
 
 	const moved: Array<{ source: string; destination: string; compressed?: boolean }> = [];
@@ -2306,9 +2313,11 @@ async function runRestoreGc(options: ResolvedGcOptions, query: string): Promise<
 		result.sessionPath = sessionPath;
 		return result;
 	}
+	let restoredPath: string;
 	try {
 		// This command already holds the gc lock for the whole run.
 		const restored = await restoreArchivedSessionLocked(archiveFile, options.agentDir);
+		restoredPath = restored.sessionPath;
 		result.sessionPath = restored.sessionPath;
 		result.bytes = restored.bytes;
 		result.artifactsRestored = restored.artifactsRestored;
@@ -2317,6 +2326,27 @@ async function runRestoreGc(options: ResolvedGcOptions, query: string): Promise<
 	} catch (error) {
 		result.errors.push(errorMessage(error));
 		return result;
+	}
+	// The restore leaves the archive, which no caller without the session's ownership lease may delete
+	// (`dropArchivedSession`). This command can take that lease: no omp writer owns the session while it
+	// is held, so the live transcript holding the archived bytes stays true across the removal. A session
+	// a running process owns keeps its archive, and the next `gc --archive` of it drops the archive then.
+	const lease = await tryAcquireSessionFileLease(restoredPath);
+	if (lease === null) {
+		result.notRestored.push(
+			`the archive copy at ${archiveFile}: a running process owns this session, so the archive stays until omp gc archives it again`,
+		);
+	} else {
+		try {
+			if (await liveHoldsArchive(archiveFile, restoredPath)) await dropArchivedSession(archiveFile);
+			else {
+				result.notRestored.push(
+					`the archive copy at ${archiveFile}: ${restoredPath} no longer holds the archived transcript, so the archive stays`,
+				);
+			}
+		} finally {
+			lease?.release();
+		}
 	}
 	// Facts about what a transcript can and cannot carry. This build deletes
 	// no rows when it archives; an older one did, and only the stats rows of

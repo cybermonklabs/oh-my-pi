@@ -1345,7 +1345,8 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			expect(published).toBe(true);
 			expect(await storage.readText(target)).toBe(winner);
 			expect(await spendOf(storage, target)).toBe(3);
-			expect(await Bun.file(archive).exists()).toBe(false);
+			// A restore deletes no archive: only a holder of the session's ownership lease may.
+			expect(await Bun.file(archive).exists()).toBe(true);
 		},
 		TIMEOUT,
 	);
@@ -1385,7 +1386,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			expect(await storage.readText(live)).toBe(winner);
 			expect(await spendOf(storage, live)).toBe(3.5);
 			expect(bytes).toBe(Buffer.byteLength(winner));
-			expect(await Bun.file(archive).exists()).toBe(false);
+			expect(await Bun.file(archive).exists()).toBe(true);
 		},
 		TIMEOUT,
 	);
