@@ -544,7 +544,9 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 		if (!Array.isArray(a) || !Array.isArray(b)) throw new Error("allocate returned no ids");
 		const all = new Set<unknown>([...a, ...b]);
 		expect(all.size).toBe(80);
-		expect((await artifacts.allocatePath()).id).toBe("80");
+		// One id source on main: its next id follows every id the workers got.
+		const next = (await artifacts.allocatePath()).id;
+		expect(Number(next)).toBeGreaterThan(Math.max(...[...all].map(Number)));
 
 		const saved = await first("save", artifacts, "worker content");
 		expect(saved).toMatchObject({ dir: artifacts.dir, sessionDir });

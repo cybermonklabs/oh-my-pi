@@ -597,6 +597,88 @@ describe("spotlight shaping", () => {
 		expect(store.saved.size).toBe(0);
 	});
 
+	it("caps a shaping the URL the sink gave leaves no better than the plain output", async () => {
+		const page = [
+			"URL: https://example.com/changelog",
+			"",
+			...Array.from({ length: 150 }, (_, i) => `- Fixed release ${i}: session restore dropped the token ${i * 7}`),
+		].join("\n");
+		const read = (): ShapeInput => ({
+			tool: "read",
+			path: "https://example.com/changelog",
+			text: page,
+			cwd: "/nonexistent",
+		});
+		// A URL dearer than the one the gate counts, standing in for a spill id whose characters cost more.
+		const dear = (): ShapeSink & { saved: Map<string, string> } => {
+			const saved = new Map<string, string>();
+			return {
+				saved,
+				async save(text: string) {
+					const url = `local://${"d".repeat(200)}.log`;
+					saved.set(url, text);
+					return url;
+				},
+			};
+		};
+		const measured = await shape(read(), { rank: 0.3, store: dear() });
+		expect(measured.steps).toContain("window");
+		// A plain output two tokens short of the minimum against the text the agent would get: the cut does not pay.
+		const plain = { text: page, tokens: measured.outTokens + MIN_SAVED_TOKENS - 2 };
+		const out = await shapeResult(
+			read(),
+			context(),
+			scorer(() => 0.3),
+			newShapeState(),
+			dear(),
+			undefined,
+			false,
+			plain,
+		);
+		expect(out.capped).toBe(true);
+		expect(out.steps).toContain("plain-cap");
+	});
+
+	it("drops a shaping whose saving the URL the sink gave does not carry, and keeps the copy", async () => {
+		const page = [
+			"URL: https://example.com/changelog",
+			"",
+			...Array.from({ length: 150 }, (_, i) => `- Fixed release ${i}: session restore dropped the token ${i * 7}`),
+		].join("\n");
+		const read = (): ShapeInput => ({
+			tool: "read",
+			path: "https://example.com/changelog",
+			text: page,
+			cwd: "/nonexistent",
+		});
+		// The gate counts a copy's URL as a sample spill URL costs. A URL dearer than the text it names stands in here
+		// for one a spill id's own characters make dearer than that.
+		const dear = (): ShapeSink & { saved: Map<string, string> } => {
+			const saved = new Map<string, string>();
+			return {
+				saved,
+				async save(text: string) {
+					const url = `local://${"d".repeat(page.length * 2)}.log`;
+					saved.set(url, text);
+					return url;
+				},
+			};
+		};
+		const cheap = sink();
+		const kept = await shape(read(), { rank: 0.3, store: cheap });
+		expect(kept.steps).toContain("window");
+		expect(kept.inTokens - kept.outTokens).toBeGreaterThanOrEqual(MIN_SAVED_TOKENS);
+
+		const store = dear();
+		const out = await shape(read(), { rank: 0.3, store });
+		expect(out.text).toBe(page);
+		expect(out.steps).toEqual(["none"]);
+		expect(out.stats.reverted).toBe(1);
+		expect(out.outTokens).toBe(out.inTokens);
+		// The copy was written before the count; a read of it still works.
+		expect([...store.saved.values()]).toContain(page);
+	});
+
 	it("shapes a read with no file window (a fetched page) as text, but leaves page-backs and skills whole", async () => {
 		const page = [
 			"URL: https://example.com/changelog",

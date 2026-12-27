@@ -296,8 +296,13 @@ function cutTarget(run: Run, view: View): { url: string; spans: Span[] | null } 
 
 /** Stands in the shaped text for the saved copy's URL until the copy is written; no tool output holds it. */
 const PENDING_COPY = "\u0000spotlight-copy\u0000";
-/** What the savings gate counts {@link PENDING_COPY} as: a session spill's URL, the size it ships with. */
-const COUNTED_COPY = spillUrl(100);
+/**
+ * What the savings gate counts {@link PENDING_COPY} as before the copy is written: the URL of the largest spill id
+ * (16 digits, 9 O200k tokens; a spill id is the clock in microseconds, 16 digits until about the year 2255, where a
+ * count from 0 cost 4). The gate counts the URL the sink gave before it keeps the text, so this decides only which
+ * shapings are tried, never one the agent gets.
+ */
+const COUNTED_COPY = spillUrl(Number.MAX_SAFE_INTEGER);
 
 /**
  * Lines of no file (notes of earlier shaping) can't be named by file lines, so a file-addressed cut keeps them, as
@@ -872,13 +877,34 @@ export async function shapeBlock(
 		steps = [];
 		outTokens = inTokens;
 	}
-	// A kept text names its saved copy: written now, so a reverted or capped result leaves no artifact behind.
+	// A kept text names its saved copy: written now, so a result reverted or capped above leaves no artifact behind.
+	// One the saved copy's own URL reverts or caps below keeps its copy: the save came first.
 	let textUrl = input.artifact;
 	if (run.copy !== undefined && text !== input.text && !capped) {
 		const url = await sink.save(run.copy, input.tool);
-		text = text.replaceAll(PENDING_COPY, url);
-		outTokens = countTokens(text);
-		if (run.copy === input.text) textUrl ??= url;
+		const named = text.replaceAll(PENDING_COPY, url);
+		const namedTokens = countTokens(named);
+		if (inTokens - namedTokens < MIN_SAVED_TOKENS) {
+			// The gate passed on the sample URL, and this one costs more than the saving can carry. The agent gets the
+			// result whole; the copy stays saved, so a read of it still works.
+			bump(run, "reverted");
+			text = input.text;
+			steps = [];
+			outTokens = inTokens;
+		} else {
+			text = named;
+			outTokens = namedTokens;
+			// The plain comparison above was made on the sample URL too: a cut that no longer beats the plain output by
+			// the minimum is capped here, as it would have been before the save.
+			capped =
+				plain !== undefined &&
+				plain.tokens - outTokens < MIN_SAVED_TOKENS &&
+				!(plain.widthCut && text.length <= VALVE_OVER);
+			if (capped) {
+				bump(run, "plainCapped");
+				steps.push("plain-cap");
+			} else if (run.copy === input.text) textUrl ??= url;
+		}
 	}
 	const applied = text !== input.text && !holdout && !capped;
 	stats.charsOut = text.length;

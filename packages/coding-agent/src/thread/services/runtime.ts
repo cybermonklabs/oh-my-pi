@@ -17,7 +17,7 @@
  *   in the worker (see `RemoteEventBus`).
  * - `"artifact-manager"` — spill ids and their files are claimed on main
  *   (`allocatePath`), so ids stay unique across the tree; workers write the
- *   content to the same paths. `dir`, `sessionDir` and the id scan stay main's.
+ *   content to the same paths. `dir`, `sessionDir` and the id source stay main's.
  * - `"agent-storage"` — main's open agent.db. Worker settings mirrors return it
  *   from `getStorage()` (seeded by `./settings`), so model usage, MCP tool
  *   cache, fetch credentials, startup verdicts and perf samples read and write

@@ -4478,9 +4478,18 @@ export class SessionManager {
 		this.#parentLeaseRefusedFile = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
+		// A spill the old manager is still saving lands in the old root: copy that root once those saves settle, so the
+		// link a save returns after the move opens in the sibling too. Readers of the sibling wait for the whole of it.
+		const overtaken = this.#artifactManager;
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
-		this.#pendingArtifactCopy = { sessionFile: to, done: copySessionArtifacts(from, to, this.#storage) };
+		const copied = overtaken
+			? trackArtifactCopy(
+					to,
+					overtaken.settled().then(() => copySessionArtifacts(from, to, this.#storage)),
+				)
+			: copySessionArtifacts(from, to, this.#storage);
+		this.#pendingArtifactCopy = { sessionFile: to, done: copied };
 		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
 		this.#movedOffFrom.add(path.resolve(from));
 		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
