@@ -4,11 +4,15 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
+import { syncDirectory } from "../utils/atomic-file";
 
 export const BLOB_PREFIX = "blob:sha256:";
 
 /** Canonical blob hash shape: exactly 64 lowercase hex chars (a SHA-256 digest). */
 export const BLOB_HASH_RE = /^[a-f0-9]{64}$/;
+
+/** Every blob reference in a stored line. */
+const BLOB_REF_RE = /blob:sha256:([a-f0-9]{64})/g;
 
 /**
  * A reused blob older than this gets its mtime refreshed (metadata only, never
@@ -378,6 +382,33 @@ export class BlobStore {
 		} catch {
 			return false;
 		}
+	}
+
+	/**
+	 * Sync each local blob `line` names, so a stored row still resolves its images after a power loss. A name no blob
+	 * has is passed over: a row's own text can spell one. With a tier it does nothing, since the tier holds a row's
+	 * blobs before the row is written.
+	 */
+	async syncReferenced(line: string): Promise<void> {
+		if (this.tier) return;
+		const hashes = new Set(Array.from(line.matchAll(BLOB_REF_RE), match => match[1]!));
+		let synced = false;
+		for (const hash of hashes) {
+			let blob: fsp.FileHandle;
+			try {
+				blob = await fsp.open(path.join(this.dir, hash), "r+");
+			} catch (err) {
+				if (isEnoent(err)) continue;
+				throw err;
+			}
+			try {
+				await blob.sync();
+			} finally {
+				await blob.close();
+			}
+			synced = true;
+		}
+		if (synced) await syncDirectory(this.dir);
 	}
 }
 

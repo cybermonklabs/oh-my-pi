@@ -984,6 +984,8 @@ export class ExtensionRunner {
 		this.runtime.sendUserMessage = actions.sendUserMessage;
 		this.runtime.sendUserInput = actions.sendUserInput ?? answerSendUserInputUnavailable;
 		this.runtime.appendEntry = actions.appendEntry;
+		this.runtime.sendMessageConfirmed = actions.sendMessageConfirmed;
+		this.runtime.appendEntryConfirmed = actions.appendEntryConfirmed;
 		this.runtime.agentsList = actions.agentsList ?? throwUnsupportedAgentsAction;
 		this.runtime.agentsGet = actions.agentsGet ?? throwUnsupportedAgentsAction;
 		this.runtime.agentsEnsureLive = actions.agentsEnsureLive ?? throwUnsupportedAgentsAction;

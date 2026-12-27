@@ -14,7 +14,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
-import type { ReadonlySessionManager, SessionEntry } from "./entries";
+import { isWithheldEntry, type ReadonlySessionManager, type SessionEntry } from "./entries";
 import {
 	type ConvertToLlm,
 	createBranchSummaryMessage,
@@ -169,6 +169,7 @@ export function collectEntriesForBranchSummary(
  * Similar to getMessageFromEntry in compaction.ts but also handles compaction entries.
  */
 function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
+	if (isWithheldEntry(entry)) return undefined;
 	switch (entry.type) {
 		case "message":
 			// Useless non-error tool results are dropped by serializeConversation()

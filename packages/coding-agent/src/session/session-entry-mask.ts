@@ -236,6 +236,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 		strings: [
 			"type",
 			"id",
+			"journalId",
 			"timestamp",
 			"titleSource",
 			"cwd",

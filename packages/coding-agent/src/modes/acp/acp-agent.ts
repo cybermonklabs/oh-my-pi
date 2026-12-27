@@ -3413,6 +3413,23 @@ export class AcpAgent implements Agent {
 				appendEntry: (customType, data) => {
 					record.session.sessionManager.appendCustomEntry(customType, data);
 				},
+				appendEntryConfirmed: record.session.sessionManager.confirmsRows
+					? (binding, customType, data) =>
+							record.session.sessionManager.appendEntryConfirmed(binding, customType, data)
+					: undefined,
+				sendMessageConfirmed: record.session.sessionManager.confirmsRows
+					? (message, options) => {
+							const report = (error: unknown): void =>
+								logger.warn("ACP extension sendMessageConfirmed failed", { error });
+							const receipt = record.session.sendCustomMessageConfirmed(message, options, send => {
+								const task = extensionRunner.sends.dispatch(send);
+								task.catch(report);
+								return task;
+							});
+							receipt.durable.catch(report);
+							return receipt;
+						}
+					: undefined,
 				...createExtensionAgentActions({
 					scopeAgentId,
 					getScopeSessionFile: () => record.session.sessionManager?.getSessionFile?.() ?? null,

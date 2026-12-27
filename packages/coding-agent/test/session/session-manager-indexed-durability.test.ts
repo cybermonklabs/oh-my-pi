@@ -10,18 +10,33 @@
  * path; it is not a general-purpose mock.
  */
 
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SESSION_TAIL_APPEND_CHUNK_BYTES, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { elapse, flush } from "../helpers/fake-clock";
 
 class FakeBackend implements SessionStorageBackend {
 	readonly files = new Map<string, string>();
@@ -197,6 +212,342 @@ function orphanedRecords(content: string): string[] {
 }
 
 describe("SessionManager + indexed backend durability", () => {
+	it("waits for the addressed append before provider and extension receipt", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const dir = cleanup.adopt(TempDir.createSync("@omp-confirmed-input-"), temp => temp.removeSync());
+		const auth = cleanup.adopt(createInMemoryAuthStorage(), storage => storage.close());
+		auth.keys.setRuntime("anthropic", "test-key");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic model");
+		const backend = new FakeBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"), storage);
+		const registry = new ModelRegistry(auth, dir.join("models.yml"));
+		const runtime = new ExtensionRuntime();
+		let api: ExtensionAPI | undefined;
+		const extension = await loadExtensionFromFactory(
+			loaded => {
+				api = loaded;
+			},
+			dir.path(),
+			new EventBus(),
+			runtime,
+			"confirmed-input-probe",
+		);
+		const providerReached = Promise.withResolvers<void>();
+		const finishResponse = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				providerReached.resolve();
+				await finishResponse.promise;
+				return { content: ["done"] };
+			},
+		});
+		const session = cleanup.adopt(
+			new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					convertToLlm,
+					initialState: { model, systemPrompt: ["Test"], tools: [] },
+					streamFn: async (requestModel, context, options) => {
+						await options?.beforeDispatch?.();
+						return mock.stream(requestModel, context, options);
+					},
+				}),
+				sessionManager: manager,
+				settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+				modelRegistry: registry,
+				extensionRunner: new ExtensionRunner([extension], runtime, dir.path(), manager, registry),
+			}),
+			started => started.dispose(),
+		);
+		const releaseAppend = Promise.withResolvers<void>();
+		cleanup.defer(() => {
+			releaseAppend.resolve();
+			finishResponse.resolve();
+		});
+		const errors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: (_source, error) => errors.push(error),
+			reportRuntimeError: error => errors.push(error),
+		});
+		const binding = manager.getJournalBinding();
+		await manager.ensureOnDisk();
+		await manager.flush();
+		if (!api?.sendMessageConfirmed) throw new Error("Expected confirmed extension API");
+		const sessionId = manager.getSessionId();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a session file");
+		const appendHeld = Promise.withResolvers<string>();
+		const append = backend.append.bind(backend);
+		const heldAppend = spyOn(backend, "append").mockImplementationOnce(async (file, line) => {
+			appendHeld.resolve(file);
+			await releaseAppend.promise;
+			await append(file, line);
+		});
+		cleanup.defer(() => heldAppend.mockRestore());
+		let received = false;
+		const receipt = api.sendMessageConfirmed(
+			{
+				customType: "durability-probe",
+				content: "Newly delivered input",
+				display: true,
+				details: { eventId: "held-input" },
+			},
+			{ binding, triggerTurn: true },
+		);
+		const confirmed = receipt.durable.then(() => {
+			received = true;
+		});
+		confirmed.catch(() => {});
+		await receipt.admitted;
+		expect(await appendHeld.promise).toBe(sessionFile);
+		const entry = manager
+			.getEntries()
+			.find(record => record.type === "custom_message" && record.customType === "durability-probe");
+		if (!entry) throw new Error("Expected the addressed custom-message entry");
+		vi.useFakeTimers();
+		cleanup.defer(() => {
+			vi.useRealTimers();
+		});
+		await flush();
+		await elapse(1);
+		vi.useRealTimers();
+		expect({
+			received,
+			providerInputs: mock.calls.map(call => call.context.messages),
+			stored: parseSessionContent(backend.files.get(sessionFile) ?? "").entries.filter(
+				record => record.id === entry.id,
+			),
+		}).toEqual({ received: false, providerInputs: [], stored: [] });
+		expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain("Newly delivered input");
+
+		releaseAppend.resolve();
+		await confirmed;
+		await providerReached.promise;
+		expect(manager.getSessionId()).toBe(sessionId);
+		expect(manager.getSessionFile()).toBe(sessionFile);
+		expect(
+			parseSessionContent(backend.files.get(sessionFile) ?? "").entries.filter(record => record.id === entry.id),
+		).toMatchObject([
+			{
+				id: entry.id,
+				type: "custom_message",
+				customType: "durability-probe",
+				content: "Newly delivered input",
+				details: { eventId: "held-input" },
+			},
+		]);
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("Newly delivered input");
+		finishResponse.resolve();
+		await session.waitForIdle();
+		expect(errors).toEqual([]);
+	});
+
+	it("sends a person's prompt while the store is held and no confirmed message is pending", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const dir = cleanup.adopt(TempDir.createSync("@omp-held-store-"), temp => temp.removeSync());
+		const auth = cleanup.adopt(createInMemoryAuthStorage(), storage => storage.close());
+		auth.keys.setRuntime("anthropic", "test-key");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic model");
+		const backend = new FakeBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"), storage);
+		const finishResponse = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				await finishResponse.promise;
+				return { content: ["done"] };
+			},
+		});
+		const session = cleanup.adopt(
+			new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					convertToLlm,
+					initialState: { model, systemPrompt: ["Test"], tools: [] },
+					streamFn: async (requestModel, context, options) => {
+						await options?.beforeDispatch?.();
+						return mock.stream(requestModel, context, options);
+					},
+				}),
+				sessionManager: manager,
+				settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+				modelRegistry: new ModelRegistry(auth, dir.join("models.yml")),
+			}),
+			started => started.dispose(),
+		);
+		const releaseAppend = Promise.withResolvers<void>();
+		cleanup.defer(() => {
+			releaseAppend.resolve();
+			finishResponse.resolve();
+		});
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a session file");
+		const appendHeld = Promise.withResolvers<void>();
+		const append = backend.append.bind(backend);
+		const heldAppend = spyOn(backend, "append").mockImplementationOnce(async (file, line) => {
+			appendHeld.resolve();
+			await releaseAppend.promise;
+			await append(file, line);
+		});
+		cleanup.defer(() => heldAppend.mockRestore());
+		let sent = false;
+		const send = session
+			.sendCustomMessage({ customType: "ordinary-probe", content: "Ordinary input", display: true })
+			.then(() => {
+				sent = true;
+			});
+		send.catch(() => {});
+		await appendHeld.promise;
+		vi.useFakeTimers();
+		cleanup.defer(() => {
+			vi.useRealTimers();
+		});
+		const prompt = session.prompt("A person's question");
+		prompt.catch(() => {});
+		cleanup.defer(async () => {
+			await prompt.catch(() => {});
+		});
+		await flush();
+		await elapse(1);
+		vi.useRealTimers();
+		expect({
+			sent,
+			requests: mock.calls.length,
+			stored: parseSessionContent(backend.files.get(sessionFile) ?? "").entries.some(
+				record => record.type === "custom_message",
+			),
+		}).toEqual({ sent: true, requests: 1, stored: false });
+		const request = JSON.stringify(mock.calls[0]!.context.messages);
+		expect(request).toContain("Ordinary input");
+		expect(request).toContain("A person's question");
+
+		releaseAppend.resolve();
+		finishResponse.resolve();
+		await send;
+		await prompt;
+		await session.waitForIdle();
+	});
+
+	it("materializes and confirms a lazy first custom entry in its original journal", async () => {
+		const backend = new FakeBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		const binding = manager.getJournalBinding();
+		const file = manager.getSessionFile()!;
+		expect(backend.files.has(file)).toBe(false);
+		const receipt = await manager.appendEntryConfirmed(binding, "reservation", { state: "started" });
+		expect(receipt.binding).toEqual(binding);
+		expect(parseSessionContent(backend.files.get(file)!).entries).toMatchObject([
+			{ id: binding.sessionId, journalId: binding.journalId },
+			{ id: receipt.entryId, customType: "reservation", data: { state: "started" } },
+		]);
+		const writes = backend.fullWriteCalls;
+		await manager.appendEntryConfirmed(binding, "answer", { state: "finished" });
+		expect(backend.fullWriteCalls).toBe(writes);
+		await manager.close();
+	});
+
+	it("confirms a recovered entry without appending another row", async () => {
+		const { backend, manager } = await makeManager();
+		const binding = manager.getJournalBinding();
+		const receipt = await manager.appendEntryConfirmed(binding, "effect", { id: "original" });
+		const file = manager.getSessionFile()!;
+		await manager.close();
+		const reopenedStorage = new IndexedSessionStorage(backend);
+		await reopenedStorage.initialize();
+		const reopened = await SessionManager.open(file, undefined, reopenedStorage);
+		const before = backend.appendCalls;
+		const reference = reopened.getEntryReference(reopened.getJournalBinding(), receipt.entryId);
+		expect((await reopened.confirmEntry(reference)).entryId).toBe(receipt.entryId);
+		expect(backend.appendCalls).toBe(before);
+		const stored = parseSessionContent(backend.files.get(file)!).entries;
+		expect(stored.filter(entry => entry.id === receipt.entryId)).toHaveLength(1);
+		await reopened.close();
+	});
+
+	it("refuses a reference whose entry revision changed during a rewrite", async () => {
+		const { manager } = await makeManager();
+		const binding = manager.getJournalBinding();
+		const receipt = await manager.appendEntryConfirmed(binding, "state", { value: "before" });
+		const reference = manager.getEntryReference(binding, receipt.entryId);
+		manager.updateEntryBody(receipt.entryId, entry => {
+			if (entry.type === "custom") entry.data = { value: "after" };
+		});
+		await manager.rewriteEntries();
+		await expect(manager.confirmEntry(reference)).rejects.toThrow("changed after it was referenced");
+		const revised = manager.getEntryReference(binding, receipt.entryId);
+		expect((await manager.confirmEntry(revised)).entryId).toBe(receipt.entryId);
+		await manager.close();
+	});
+
+	it("does not confirm an addressed append after an unrelated journal flush", async () => {
+		const { backend, storage, manager } = await makeManager();
+		const binding = manager.getJournalBinding();
+		await manager.appendEntryConfirmed(binding, "seed");
+		const hold = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const append = backend.append.bind(backend);
+		const spy = spyOn(backend, "append").mockImplementationOnce(async (file, line) => {
+			entered.resolve();
+			await hold.promise;
+			await append(file, line);
+		});
+		let confirmed = false;
+		const pending = manager.appendEntryConfirmed(binding, "held").then(value => {
+			confirmed = true;
+			return value;
+		});
+		try {
+			await entered.promise;
+			const other = SessionManager.create("/other", "/sessions/other", storage);
+			await other.ensureOnDisk();
+			const otherFile = other.getSessionFile()!;
+			expect(backend.files.has(otherFile)).toBe(true);
+			// A flush waits for every write queued on the store, the held one too: that one is released after the check.
+			const flushed = other.flush();
+			await storage.confirmWrites(otherFile);
+			expect(confirmed).toBe(false);
+			hold.resolve();
+			await flushed;
+			await other.close();
+		} finally {
+			hold.resolve();
+			await pending;
+			spy.mockRestore();
+			await manager.close();
+		}
+	});
+
+	it("rejects original entry confirmation after a fork changes its journal", async () => {
+		const { manager } = await makeManager();
+		const binding = manager.getJournalBinding();
+		const receipt = await manager.appendEntryConfirmed(binding, "effect");
+		const reference = manager.getEntryReference(binding, receipt.entryId);
+		await manager.fork();
+		expect(manager.getJournalBinding().journalId).not.toBe(binding.journalId);
+		await expect(manager.confirmEntry(reference)).rejects.toThrow("no longer written here");
+		await expect(manager.appendEntryConfirmed(binding, "wrong-journal")).rejects.toThrow("no longer written here");
+		expect(manager.getEntries().filter(entry => entry.type === "custom")).toMatchObject([{ customType: "effect" }]);
+		await manager.close();
+	});
+
+	it("does not mint a durable receipt for an explicit in-memory session", async () => {
+		const manager = SessionManager.inMemory();
+		expect(manager.confirmsRows).toBe(false);
+		const binding = manager.getJournalBinding();
+		await expect(manager.appendEntryConfirmed(binding, "memory")).rejects.toThrow();
+		await manager.close();
+	});
+
 	it("does not advance the durable size before the backend confirms the append", async () => {
 		const { backend, storage, manager } = await makeManager();
 		const sessionFile = manager.getSessionFile();

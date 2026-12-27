@@ -371,6 +371,7 @@ import type {
 	AsyncJobSnapshot,
 	AsyncJobTree,
 	CommandMetadataChangedListener,
+	ConfirmedMessageOptions,
 	ContextUsageBreakdown,
 	DroppedPrompt,
 	EphemeralTurnOptions,
@@ -379,6 +380,7 @@ import type {
 	FreshSessionResult,
 	HandoffResult,
 	InputOrigin,
+	MessageReceipt,
 	ModelCycleResult,
 	OwnedJobsEnd,
 	Prewalk,
@@ -627,7 +629,9 @@ import { classifyTitleDrift } from "./title-drift-classifier";
 import {
 	cleanupEmptyMoveSession,
 	copySessionArtifacts,
+	type DurableEntry,
 	extractSessionInit,
+	type JournalBinding,
 	newestCopiedEntryId,
 	type PersistedSessionInit,
 	type SessionContextBuildOptions,
@@ -789,6 +793,12 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
 /** Why a background delivery's receipt is discarded when its session is disposed before the record is written. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
+
+/** A message a confirmed send stored, on its way to the session that stored it. */
+interface StoredMessage {
+	readonly binding: JournalBinding;
+	readonly message: CustomMessage;
+}
 
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
@@ -1942,6 +1952,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	/** Messages a confirmed send stored before their delivery, with the journal and the entry id of their rows. */
+	readonly #storedMessages = new Map<AgentMessage, { readonly binding: JournalBinding; readonly entryId: string }>();
+	#watchesStoredMessages = false;
 	#persistedMessageKeys: PersistedMessageKeys | undefined;
 	#settlingJournalCapture?: AssistantMessage;
 	#interruptedCaptureResults?: {
@@ -6549,6 +6562,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	};
 
+	/** Append the transcript row of `message`, or let the model read the row a confirmed send stored before. */
+	#recordCustomMessage(message: CustomMessage | HookMessage, startedTurn?: boolean): void {
+		const stored = this.#storedMessages.get(message);
+		if (stored) {
+			this.#storedMessages.delete(message);
+			if (this.sessionManager.releaseWithheldRow(stored.entryId)) return;
+		}
+		this.sessionManager.appendCustomMessageEntry(
+			message.customType,
+			message.content,
+			message.display,
+			message.details,
+			message.attribution ?? "agent",
+			// Preserve the initiating message's own timestamp: the entry
+			// otherwise records emission time, which on rebuild excludes
+			// provider preparation / hook time from the prompt→yield anchor.
+			message.timestamp,
+			message.role === "custom" ? message.tag : undefined,
+			startedTurn,
+		);
+	}
+
 	/**
 	 * Stores a message that was appended to the agent's context without a `message_end` event, as the event would:
 	 * in emission order, through the one point that marks the messages a run takes as its input.
@@ -6948,19 +6983,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.role === "custom"
 						? message.startedTurn || (!isExcludedFromContext(message) && !this.#withoutTurnRecords.has(message))
 						: undefined;
-				this.sessionManager.appendCustomMessageEntry(
-					message.customType,
-					message.content,
-					message.display,
-					message.details,
-					message.attribution ?? "agent",
-					// Preserve the initiating message's own timestamp: the entry
-					// otherwise records emission time, which on rebuild excludes
-					// provider preparation / hook time from the prompt→yield anchor.
-					message.timestamp,
-					message.role === "custom" ? message.tag : undefined,
-					startedTurn || undefined,
-				);
+				this.#recordCustomMessage(message, startedTurn || undefined);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
@@ -16010,7 +16033,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {ModelCooldownError} when the turn this call started could go to no route (its `stop`: the code,
 	 * and for a cooldown the route and its deadline). The message is in the session, for the next turn.
 	 */
-	async sendCustomMessage<T = unknown>(
+	sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
 		options?: {
 			triggerTurn?: boolean;
@@ -16020,6 +16043,90 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Where this message came from; see {@link InputOrigin}. Default: inside. */
 			origin?: InputOrigin;
 		},
+	): Promise<boolean> {
+		return this.#submitCustomMessage(message, options);
+	}
+
+	/**
+	 * Store a custom message in the journal `options.binding` names, then send it as {@link sendCustomMessage} does. Its
+	 * row is durable before a queue, the context or a model request holds the message; whatever the session does
+	 * meanwhile goes on without it. A store that fails keeps the message out: the first later
+	 * {@link SessionManager.confirmEntry} of that row sends it, once, while the session still writes that journal.
+	 *
+	 * `dispatch` runs the send: a host tracks it there, or holds it for its startup.
+	 */
+	sendCustomMessageConfirmed<T = unknown>(
+		message: CustomMessagePayload<T>,
+		options: ConfirmedMessageOptions,
+		dispatch: (send: () => Promise<boolean>) => Promise<boolean> = send => send(),
+	): MessageReceipt {
+		const admitted = Promise.withResolvers<void>();
+		const durable = Promise.withResolvers<DurableEntry>();
+		this.#storeThenSend(message, options, dispatch, admitted.resolve).then(durable.resolve, error => {
+			// Changes nothing for a message the session had taken.
+			admitted.reject(error);
+			durable.reject(error);
+		});
+		for (const promise of [admitted.promise, durable.promise]) promise.catch(() => {});
+		return { admitted: admitted.promise, durable: durable.promise };
+	}
+
+	async #storeThenSend<T>(
+		message: CustomMessagePayload<T>,
+		options: ConfirmedMessageOptions,
+		dispatch: (send: () => Promise<boolean>) => Promise<boolean>,
+		admitted: () => void,
+	): Promise<DurableEntry> {
+		if (this.#isDisposed) throw new Error("The session was disposed before it stored the message");
+		const { binding } = options;
+		this.sessionManager.assertConfirms(binding);
+		// A row appended under a compaction or handoff would move the leaf it summarizes from, and cancel it.
+		await this.#maintenance.waitForContextReplacement();
+		const stored: StoredMessage = {
+			binding,
+			message: await this.#normalizeAgentMessageImages<CustomMessage>({
+				role: "custom",
+				...normalizeCustomMessagePayload(message),
+				timestamp: Date.now(),
+			}),
+		};
+		if (this.#isDisposed) throw new Error("The session was disposed before it stored the message");
+		const reference = this.sessionManager.appendWithheldMessage(
+			binding,
+			stored.message,
+			this.isStreaming || options.triggerTurn === true || options.deliverAs === "aside",
+			() => {
+				dispatch(() => this.#submitCustomMessage(message, options, stored)).catch(error => {
+					logger.warn("Sending a stored message failed", { entryId: reference.entryId, error: String(error) });
+				});
+			},
+		);
+		this.#storedMessages.set(stored.message, { binding, entryId: reference.entryId });
+		if (!this.#watchesStoredMessages) {
+			this.#watchesStoredMessages = true;
+			this.addDisposer(this.sessionManager.onSessionFileChanged(() => this.#withdrawLeftMessages()));
+		}
+		admitted();
+		return this.sessionManager.confirmEntry(reference);
+	}
+
+	/** Take out of every queue the stored messages of a journal this session has left: they stay in that journal. */
+	#withdrawLeftMessages(): void {
+		const left = new Set<AgentMessage>();
+		for (const [message, { binding }] of this.#storedMessages) {
+			if (!this.sessionManager.holdsJournal(binding)) left.add(message);
+		}
+		if (left.size === 0) return;
+		this.agent.removePendingQueuedMessages(left);
+		this.#filterPendingNextTurnMessages(message => !left.has(message));
+		// An aside sent with `triggerTurn` can hold the end of an earlier run open for the turn it no longer gets.
+		if (this.#irc.withdrawAsides(record => left.has(record)).length > 0) this.#settleCancelledContinuation();
+	}
+
+	async #submitCustomMessage<T>(
+		message: CustomMessagePayload<T>,
+		options: Parameters<AgentSession["sendCustomMessage"]>[1],
+		stored?: StoredMessage,
 	): Promise<boolean> {
 		// Disposal rejects new work at once ({@link beginDispose}). A send that could start a turn is new work: refuse
 		// it here, before any admission. A send admitted before disposal that asked for a turn still gets it, except one
@@ -16034,7 +16141,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			const started = await this.#admitSubmission(() =>
-				this.#sendCustomMessage(message, outcome, options, admission),
+				this.#sendCustomMessage(message, outcome, options, admission, stored),
 			);
 			// The stop of the turn this send started: another run's stop during this send's awaits is not its result.
 			if (outcome.routeStop) throw new ModelCooldownError(outcome.routeStop);
@@ -16063,6 +16170,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			  }
 			| undefined,
 		admission: TurnRequestingAsideAdmission | undefined,
+		stored: StoredMessage | undefined,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
@@ -16071,9 +16179,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// back while this turn is still in setup. Only a definitive dispatch, or a
 		// live agent turn this message was queued into, counts as a claim.
 		const release = this.#maintenance.claimPendingResume();
-		if (!release) return this.#dispatchCustomMessage(message, options, outcome, admission);
+		if (!release) return this.#dispatchCustomMessage(message, options, outcome, admission, stored);
 		try {
-			return await this.#dispatchCustomMessage(message, options, outcome, admission);
+			return await this.#dispatchCustomMessage(message, options, outcome, admission, stored);
 		} finally {
 			release(outcome.sessionClaimed);
 		}
@@ -16091,6 +16199,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| undefined,
 		outcome: PromptDispatchOutcome,
 		admission: TurnRequestingAsideAdmission | undefined,
+		stored: StoredMessage | undefined,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
@@ -16147,7 +16256,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: normalizedPayload.attribution,
 			timestamp: Date.now(),
 		};
-		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		const normalizedAppMessage = stored?.message ?? (await this.#normalizeAgentMessageImages(appMessage));
+		if (stored && !this.sessionManager.holdsJournal(stored.binding)) return false;
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
@@ -16208,7 +16318,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return outcome.sessionClaimed;
 			}
 			this.agent.appendMessage(normalizedAppMessage);
-			this.sessionManager.appendCustomMessage(normalizedAppMessage);
+			this.#recordCustomMessage(normalizedAppMessage);
 			return false;
 		}
 
@@ -16322,16 +16432,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		this.agent.appendMessage(normalizedAppMessage);
-		this.sessionManager.appendCustomMessageEntry(
-			normalizedAppMessage.customType,
-			normalizedAppMessage.content,
-			normalizedAppMessage.display,
-			normalizedAppMessage.details,
-			normalizedAppMessage.attribution,
-			// Its own timestamp, as `#persistMessageEnd` keeps one: a view rebuilt while its events are
-			// queued matches the entry to them by it.
-			normalizedAppMessage.timestamp,
-		);
+		// With its own timestamp, as `#persistMessageEnd` keeps one: a view rebuilt while its events are queued matches
+		// the entry to them by it.
+		this.#recordCustomMessage(normalizedAppMessage);
 		if (normalizedAppMessage.display === true) {
 			// Idle display append with no turn: notify session listeners so the interactive
 			// transcript paints it now instead of on the next rebuild. The entry is persisted

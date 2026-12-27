@@ -23,6 +23,7 @@ import type {
 	ExtensionUiComponent,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
+	SendMessageConfirmedHandler,
 	SendMessageHandler,
 	SendUserInputHandler,
 	SendUserMessageHandler,
@@ -284,6 +285,7 @@ export class ExtensionUiController {
 			appendEntry: (customType, data) => {
 				this.ctx.sessionManager.appendCustomEntry(customType, data);
 			},
+			...this.#confirmedActions(),
 			...createExtensionAgentActions({
 				scopeAgentId: this.ctx.session.getAgentId() ?? MAIN_AGENT_ID,
 				getScopeSessionFile: () => this.ctx.sessionManager?.getSessionFile?.() ?? null,
@@ -535,6 +537,7 @@ export class ExtensionUiController {
 			appendEntry: (customType, data) => {
 				this.ctx.sessionManager.appendCustomEntry(customType, data);
 			},
+			...this.#confirmedActions(),
 			...createExtensionAgentActions({
 				scopeAgentId: this.ctx.session.getAgentId() ?? MAIN_AGENT_ID,
 				getScopeSessionFile: () => this.ctx.sessionManager?.getSessionFile?.() ?? null,
@@ -1747,6 +1750,16 @@ export class ExtensionUiController {
 		return true;
 	}
 
+	/** Neither action on a session that cannot confirm a row: an extension reads that as a host without them. */
+	#confirmedActions(): Pick<ExtensionActions, "appendEntryConfirmed" | "sendMessageConfirmed"> {
+		if (!this.ctx.sessionManager.confirmsRows) return {};
+		return {
+			appendEntryConfirmed: (binding, customType, data) =>
+				this.ctx.sessionManager.appendEntryConfirmed(binding, customType, data),
+			sendMessageConfirmed: this.#sendExtensionMessageConfirmed,
+		};
+	}
+
 	#extensionMessageStartsTurn(options: Parameters<SendMessageHandler>[1]): boolean {
 		return (
 			options?.triggerTurn === true ||
@@ -1787,6 +1800,33 @@ export class ExtensionUiController {
 		// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send held
 		// until the startup or reload handlers return resolves once accepted (`ExtensionSendQueue.holding`).
 		return held ? Promise.resolve() : task.then(() => {});
+	};
+
+	#sendExtensionMessageConfirmed: SendMessageConfirmedHandler = (message, options) => {
+		if (this.#extensionMessageStartsTurn(options) && this.#rejectGuestExtensionTurn()) {
+			const denied = Promise.reject(new Error("Extension-initiated turns are host-only during a collab session"));
+			denied.catch(() => {});
+			return { admitted: denied, durable: denied };
+		}
+		const normalized = normalizeCustomMessagePayload(message);
+		const report = (err: unknown): void =>
+			this.ctx.showError(
+				`Extension sendMessageConfirmed failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		const receipt = this.ctx.session.sendCustomMessageConfirmed(normalized, options, send => {
+			const wasStreaming = this.ctx.session.isStreaming;
+			const messageCountBefore = this.ctx.session.messages.length;
+			const task = this.#dispatchExtensionSend(send);
+			task
+				.then(() => {
+					const silentAppend = options.deliverAs === "nextTurn" && options.triggerTurn !== true;
+					this.#applyCustomMessageDisplay(wasStreaming, normalized, messageCountBefore, silentAppend);
+				})
+				.catch(report);
+			return task;
+		});
+		receipt.durable.catch(report);
+		return receipt;
 	};
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */

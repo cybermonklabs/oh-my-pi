@@ -5,6 +5,7 @@ import {
 	compactionKeptStart,
 	getAnthropicCompactionPayload,
 	isTurnStartEntry,
+	isWithheldEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	coerceServiceTierByFamily,
@@ -743,6 +744,7 @@ export function buildSessionContext(
 			}
 			pushMessage(message, entry.id);
 		} else if (entry.type === "custom_message") {
+			if (isWithheldEntry(entry)) return;
 			keepLeftOutTurns();
 			if (
 				!options?.transcript &&

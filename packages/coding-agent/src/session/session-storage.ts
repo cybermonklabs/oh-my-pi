@@ -18,6 +18,7 @@ import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
+import { syncDirectory } from "../utils/atomic-file";
 import type { SessionBlobTier } from "./blob-store";
 import type {
 	SessionStorageChunk,
@@ -574,6 +575,15 @@ export interface TranscriptDirectorySnapshot {
 }
 
 export interface SessionStorage {
+	/** `true` when the store lives in this process's memory only: its sessions run, and no row of them is ever durable. */
+	readonly volatile?: boolean;
+	/**
+	 * Resolve once what `path` holds survives a power loss: file storage syncs the file and the directory that
+	 * publishes it. A {@link defersSyncPublish} backend omits it, since {@link confirmWrites} already waits for the
+	 * store's commit. Sessions on a persistent store with neither run as usual, and `SessionManager` refuses to confirm
+	 * a row of theirs.
+	 */
+	syncDurable?(path: string): Promise<void>;
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
 	/**
@@ -1977,6 +1987,18 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
+
+	async syncDurable(fpath: string): Promise<void> {
+		const target = await fsp.realpath(fpath);
+		// Windows syncs only through a writable handle.
+		const file = await fsp.open(target, "r+");
+		try {
+			await file.sync();
+		} finally {
+			await file.close();
+		}
+		await syncDirectory(path.dirname(target));
+	}
 
 	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
@@ -3391,6 +3413,9 @@ function memoryFileNotFound(path: string): FsError {
 }
 
 export class MemorySessionStorage implements SessionStorage {
+	/** Nothing here outlives the process. */
+	readonly volatile = true;
+
 	// Each path keeps appended string chunks plus cumulative UTF-8 byte offsets.
 	// Full reads materialize the chunks into one string chunk, so repeated reads
 	// do not re-join stale history. Later appends still stay O(1) by pushing

@@ -3175,21 +3175,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// prompt is built from, and therefore advertises, the live set.
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
 
-		// Wire process-wide internal URL singletons owned by their real classes.
-		// Top-level sessions install the active snapshots; subagents inherit them.
 		// Artifact and agent-output URLs resolve via `AgentRegistry.global()` —
 		// the protocol handlers walk each ref's `sessionManager.getArtifactsDir()`,
 		// which collapses to the parent's dir for subagents (they adopt the
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
-		if (!options.parentTaskPrefix) {
-			setActiveSkills(skills);
-			// Include TTSR rules so `rule://<name>` can resolve them too. They are
-			// registered with the manager and bucketed out before rulebook/always,
-			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
-			// addressable and `rule://` reports "Available: none".
-			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
-			if (asyncJobManager && !AsyncJobManager.instance()) AsyncJobManager.setInstance(asyncJobManager);
+		if (!options.parentTaskPrefix && asyncJobManager && !AsyncJobManager.instance()) {
+			AsyncJobManager.setInstance(asyncJobManager);
 		}
 		const localProtocolOptions = options.localProtocolOptions ?? {
 			getArtifactsDir,
@@ -4702,7 +4694,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// the read tool rejects and hand children the stale set.
 				toolSession.rules = ruleItems;
 				toolSession.activeRules = nextActiveRules;
-				if (!options.parentTaskPrefix) {
+				// A rebuild can end before this session holds its agent id, or after it gave the id up: the published
+				// rules can then be another session's.
+				if (!options.parentTaskPrefix && agentRegistry.get(resolvedAgentId)?.session === session) {
 					setActiveRules(nextActiveRules);
 				}
 			}
@@ -6235,6 +6229,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
 		}
 		hasRegistered = true;
+		if (!options.parentTaskPrefix) {
+			// `skill://` and `rule://` read these process-wide lists, and nothing restores the ones they replace: a
+			// startup refused above because another session holds its agent id must leave that session's in place.
+			setActiveSkills(session.skills);
+			// Include TTSR rules so `rule://<name>` can resolve them too. They are
+			// registered with the manager and bucketed out before rulebook/always,
+			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
+			// addressable and `rule://` reports "Available: none".
+			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+		}
 		// A live agent does not stay on the journal it was built on: `switchSession`
 		// (the resume picker, the extension API, RPC `switch_session`, an ACP load)
 		// hands it another transcript, `newSession` and `/fork` start one, `/move`

@@ -54,9 +54,33 @@ import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { LivePromptBuild } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { CostGateApi } from "./cost-gate";
-import type { SessionManager } from "./session-manager";
+import type { DurableEntry, JournalBinding, SessionManager } from "./session-manager";
 import type { CustomMessage } from "./messages";
 import type { ModelCandidates } from "./retry-fallback-chains";
+
+export interface ConfirmedMessageOptions {
+	/** The journal the message belongs in, taken when the sender decided to send it. */
+	readonly binding: JournalBinding;
+	readonly triggerTurn?: boolean;
+	readonly deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+	readonly origin?: InputOrigin;
+}
+
+/** What became of a confirmed message. A promise left unobserved raises no unhandled rejection. */
+export interface MessageReceipt {
+	/**
+	 * Resolves once the session has accepted the message and appended its withheld row. Rejects, with `durable`, when
+	 * the session cannot take it: disposed, unable to confirm rows, or already on another journal.
+	 */
+	readonly admitted: Promise<void>;
+	/**
+	 * Resolves once the journal durably holds the message's row, before any model request can read its words and
+	 * without waiting for any turn. Rejects when the store fails or the session leaves the journal first. After a store
+	 * failure, confirming that original row with `confirmEntry` while this session still owns `binding` releases its
+	 * single context insertion with no duplicate send.
+	 */
+	readonly durable: Promise<DurableEntry>;
+}
 
 /** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;

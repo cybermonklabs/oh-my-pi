@@ -120,7 +120,7 @@ Core methods:
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
-- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `registerCarryRule`, `registerSessionReducer`, `exec`
+- `sendMessage`, `sendMessageConfirmed`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `appendEntryConfirmed`, `registerCarryRule`, `registerSessionReducer`, `exec`
 - `getActiveTools`, `getAllTools`, `setActiveTools`
 - `getCommands`
 - `getSessionName`, `setSessionName`
@@ -358,6 +358,30 @@ rejection. A send made while startup or `/reload-plugins` discovery runs (from
 a `session_start` or `resources_discover` handler) is held until those handlers
 return, so a handler can await it: it resolves once accepted, and only the host
 reports how it ends.
+
+### Confirmed delivery
+
+An extension that acknowledges a message to its source, or acts once on an entry it wrote, needs to know that the entry is stored. `pi.sendMessageConfirmed` and `pi.appendEntryConfirmed` say so:
+
+```ts
+pi.on("session_start", async (_event, ctx) => {
+	if (!pi.sendMessageConfirmed || !pi.appendEntryConfirmed) return; // this host confirms nothing
+	const binding = ctx.sessionManager.getJournalBinding();
+	await pi.appendEntryConfirmed(binding, "com.example.bridge.seen", { id: "42" });
+	const { admitted, durable } = pi.sendMessageConfirmed(
+		{ customType: "com.example.bridge", content: "Hello", display: true, details: { id: "42" } },
+		{ binding, deliverAs: "steer", triggerTurn: true },
+	);
+	await admitted; // the session has the message
+	await durable; // the journal holds its row, however long its turn runs
+});
+```
+
+- Both are `undefined` on a host whose session cannot confirm rows (an in-memory session, a `volatile` store, or a custom storage module without `syncDurable` or `confirmWrites`), and on every host until its session starts, so test for them in `session_start` or later, not while the extension loads. Once present, a rejection is a failure of the session or its store, not a missing feature.
+- `binding` names one journal. Take it when you decide to write. After `/new`, a switch, a fork, a branch or a conflict recovery the session writes another journal: calls with the old binding reject and store nothing, a receipt still pending rejects, and a message the model has not been given yet stays behind, also one whose row was already durable and that was only queued. Its row stays in the journal it was written to, not in the new one.
+- `admitted` resolves once the session has taken the message and appended its row, withheld from model context. `durable` waits for that row to be durable (file and directory `fsync` on file storage, committed write on SQL/indexed storage), independent of any running turn or the turn it starts, and only once it is durable does the message enter the queue or context.
+- If `durable` rejects because the store failed while this session still owns `binding`, the message stays out of model context and its withheld row stays in the journal. Once the store recovers, find that row with `ctx.sessionManager.getEntries()` (after `loadHistory()`) and call `confirmEntry(getEntryReference(binding, entry.id))`: confirming that original reference releases the single context insertion with no duplicate send, and never inserts if the session has left `binding`. Confirming a row an earlier process wrote also appends nothing.
+- Ordinary `sendMessage`, prompts, and sessions with no pending confirmed message do not wait for `fsync` or confirmation.
 
 `pi.sendUserMessage(content, { deliverAs })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;
@@ -1286,7 +1310,7 @@ autocomplete stacking) is inert; `notify` logs a debug notification.
 
 For durable extension state:
 
-1. Persist with `pi.appendEntry("com.example.my-extension.state", data)`. The `customType` namespace is global: use a package- or reverse-domain-qualified value and avoid the core-reserved values in the [`custom` session-entry reference](./session.md#custom).
+1. Persist with `pi.appendEntry("com.example.my-extension.state", data)`, or with `pi.appendEntryConfirmed` when what you do next must not happen unless the entry survives ([Confirmed delivery](#confirmed-delivery)). The `customType` namespace is global: use a package- or reverse-domain-qualified value and avoid the core-reserved values in the [`custom` session-entry reference](./session.md#custom).
 2. Rebuild state from `ctx.sessionManager.getBranch()` on `session_start`, `session_branch`, `session_tree`.
 3. Keep tool result `details` structured when state should be visible/reconstructible from tool result history.
 
