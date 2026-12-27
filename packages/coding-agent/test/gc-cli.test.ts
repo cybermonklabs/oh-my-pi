@@ -1942,6 +1942,14 @@ describe("runGcCommand cold-session archive", () => {
 		const artifacts = session.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "0.bash.log"), "retained artifact");
 		const archive = path.join(root, "archive", "sessions", "project", "rollback-write.jsonl.gz");
+		// The rollback publishes the inflated transcript by a hard link onto the live name, so that is where
+		// a failing publication is injected: a spy on `rename` alone never fires, and the row passes by
+		// testing nothing. Both arms stay, so the row still injects whichever primitive publishes.
+		const link = fs.link.bind(fs);
+		const linkSpy = spyOn(fs, "link").mockImplementation(async (source, destination) => {
+			if (String(destination) === session) throw new Error("rollback publish failed");
+			await link(source, destination);
+		});
 		const rename = fs.rename.bind(fs);
 		const renameSpy = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
 			if (String(destination) === session) throw new Error("rollback publish failed");
@@ -1964,6 +1972,7 @@ describe("runGcCommand cold-session archive", () => {
 			});
 		} finally {
 			cpSpy.mockRestore();
+			linkSpy.mockRestore();
 			renameSpy.mockRestore();
 		}
 

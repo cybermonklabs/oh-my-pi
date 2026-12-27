@@ -22,6 +22,7 @@ import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { getAgentDir, getSessionsDir, isEexist, isEnoent } from "@oh-my-pi/pi-utils";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { withGcLock } from "./gc-lock";
 import type { SpendFileIdentity } from "./session-spend";
 import { carrySpendSidecar, heldJournalSpend, sessionStagingPath } from "./session-storage";
@@ -168,23 +169,77 @@ export async function inflateArchivedBytes(file: string): Promise<Uint8Array> {
 }
 
 /**
- * Stage the inflated transcript beside `destination` and then publish it
- * without replacing a live file. Staging in the live tree allows a hard link
- * even when the archive lives on a separate filesystem.
+ * Whether two readings name one file: one inode of one device. The size is
+ * deliberately not part of it — a session carried on since it was published
+ * is still the file this restore published.
  */
-export async function inflateArchivedTranscript(source: string, destination: string): Promise<number> {
+function sameFile(a: SpendFileIdentity, b: SpendFileIdentity): boolean {
+	return a.dev === b.dev && a.ino === b.ino;
+}
+
+/**
+ * A name this restore published no longer holds the file it put there: a
+ * writer replaced it, and owns it now. It carries `EEXIST` because that is
+ * the one thing a caller does with a destination somebody else holds —
+ * leave it alone, and look at what it holds before going on.
+ */
+function destinationReplaced(destination: string): NodeJS.ErrnoException {
+	const error: NodeJS.ErrnoException = new Error(`${destination} was replaced while it was restored`);
+	error.code = "EEXIST";
+	return error;
+}
+
+/**
+ * Stage the inflated transcript beside `destination` and then publish it
+ * without replacing a live file, returning the state of the published file.
+ * Staging in the live tree allows a hard link even when the archive lives on
+ * a separate filesystem.
+ *
+ * Both ends of that are exclusive, and either alone is no protection. The
+ * stage is created with `O_EXCL`: a staging name another publisher already
+ * holds may be a hard link to a live transcript, and a truncating open would
+ * write these archived bytes straight into it — the live bytes gone before
+ * the no-replace publish is even reached. A name this restore did not create
+ * is left exactly as it was found, the staging sweep's to reclaim.
+ *
+ * The publish is a hard link, which refuses an occupied name, and the
+ * reading after it proves the name still holds this restore's own file: a
+ * writer that replaced it owns it now, and this restore may neither count
+ * its bytes nor delete the archive on the strength of a link that no longer
+ * names what it linked.
+ */
+export async function inflateArchivedTranscript(source: string, destination: string): Promise<SpendFileIdentity> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	const tempPath = sessionStagingPath(destination);
+	let handle: fs.FileHandle;
 	try {
-		const handle = await fs.open(tempPath, "w");
+		handle = await fs.open(tempPath, "wx");
+	} catch (error) {
+		throw archiveReadError(source, error);
+	}
+	try {
 		await pipeline(Bun.file(source).stream(), createGunzip(), handle.createWriteStream());
-		const { size } = await fs.stat(tempPath);
+		const staged = await fs.stat(tempPath, { bigint: true });
 		await fs.link(tempPath, destination);
-		return size;
+		const published = await fs.stat(destination, { bigint: true }).catch(() => undefined);
+		if (!published || !sameFile(published, staged)) throw destinationReplaced(destination);
+		return staged;
 	} catch (error) {
 		throw archiveReadError(source, error);
 	} finally {
+		await removeStaging(tempPath);
+	}
+}
+
+/**
+ * Drop a staging name this restore created. A failure to remove it belongs to the staging sweep, which
+ * reclaims an aged one: it may not replace what the caller is returning, nor stop what the caller does next.
+ */
+async function removeStaging(tempPath: string): Promise<void> {
+	try {
 		await fs.rm(tempPath, { force: true });
+	} catch (error) {
+		logger.debug("Restore staging file not removed", { tempPath, error: String(error) });
 	}
 }
 
@@ -211,10 +266,12 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 		if (existing && !existing.isDirectory()) {
 			throw new Error(`${destination} is not a directory, so ${source} cannot be restored into it`);
 		}
-		await fs.mkdir(destination, { recursive: true });
-		// `mkdir` applies the umask, so a tree deliberately tightened below it
-		// would otherwise come back readable to more than it was.
-		await fs.chmod(destination, stat.mode & 0o7777);
+		// `mkdir` reports the first directory it made, and the mode is applied to a directory this copy
+		// created: `mkdir` applies the umask, so a tree deliberately tightened below it would otherwise
+		// come back readable to more than it was, while a directory the live tree already holds keeps the
+		// mode its owner gave it.
+		const made = await fs.mkdir(destination, { recursive: true });
+		if (made !== undefined) await fs.chmod(destination, stat.mode & 0o7777);
 		for (const entry of await fs.readdir(source)) {
 			await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry));
 		}
@@ -231,17 +288,31 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 	// Read the archived journal's summary before its bytes are copied: it may only be carried to those bytes.
 	const held = heldJournalSpend(source);
 	let written: SpendFileIdentity | undefined;
+	// Exclusive, for the reason the transcript's stage is: a staging name another publisher holds may be a
+	// hard link to a live file, and a plain copy writes these archived bytes through it. A name this copy
+	// did not create is also not its to remove, so the cleanup below covers only the one it made.
+	await fs.copyFile(source, tempPath, fs.constants.COPYFILE_EXCL);
 	try {
-		await fs.copyFile(source, tempPath);
-		if (destination.endsWith(SESSION_SUFFIX)) written = await fs.stat(tempPath, { bigint: true });
+		const staged = await fs.stat(tempPath, { bigint: true });
+		if (destination.endsWith(SESSION_SUFFIX)) written = staged;
 		try {
 			await fs.link(tempPath, destination);
 		} catch (error) {
-			if (!isEexist(error) || (await fs.lstat(destination)).isDirectory()) throw error;
+			if (!isEexist(error)) throw error;
+			// A directory took the name while this entry was being copied: the same thing the reading
+			// above reports, and it is reported the same way rather than as a bare errno.
+			const now = await fs.lstat(destination).catch(() => undefined);
+			if (now?.isDirectory()) {
+				throw new Error(`${destination} is a directory, so the archived file ${source} cannot be restored over it`);
+			}
 			return;
 		}
+		// The link refused an occupied name; this proves the name still holds what it linked, so the
+		// archive's copy of it is only dropped while the live tree really holds these bytes.
+		const published = await fs.stat(destination, { bigint: true }).catch(() => undefined);
+		if (!published || !sameFile(published, staged)) throw destinationReplaced(destination);
 	} finally {
-		await fs.rm(tempPath, { force: true });
+		await removeStaging(tempPath);
 	}
 	carrySpendSidecar(source, destination, held, written);
 }
@@ -254,16 +325,25 @@ async function copyTreeDereferenced(source: string, destination: string): Promis
 }
 
 /**
- * Whether the live transcript starts with everything the archive holds — the
- * same session, possibly carried on since it was restored. A transcript only
- * ever grows at its end, so a prefix match is identity; it is what lets a
- * restore that was interrupted before its artifact tree arrived be finished
- * after the session has been resumed.
+ * The state of the live transcript when it starts with everything the
+ * archive holds — the same session, possibly carried on since it was
+ * restored — and nothing when it does not. A transcript only ever grows at
+ * its end, so a prefix match is identity; it is what lets a restore that was
+ * interrupted before its artifact tree arrived be finished after the session
+ * has been resumed.
+ *
+ * The state is the open file's own, read from the descriptor that just
+ * compared it: a reading of the path taken after the comparison can already
+ * name a file somebody else put there, and the archive is deleted on the
+ * strength of this one.
  *
  * Streamed on both sides: a transcript can be tens of megabytes, and this
  * runs with the gc lock held.
  */
-async function archiveIsPrefixOfLive(archiveFile: string, sessionPath: string): Promise<boolean> {
+async function liveStateHoldingArchive(
+	archiveFile: string,
+	sessionPath: string,
+): Promise<SpendFileIdentity | undefined> {
 	const live = await fs.open(sessionPath, "r");
 	try {
 		let offset = 0;
@@ -283,9 +363,9 @@ async function archiveIsPrefixOfLive(archiveFile: string, sessionPath: string): 
 				}
 			}
 		});
-		return !mismatch;
+		return mismatch ? undefined : await live.stat({ bigint: true });
 	} catch {
-		return false;
+		return undefined;
 	} finally {
 		await live.close();
 	}
@@ -310,9 +390,13 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 	const archiveArtifacts = archiveFile.slice(0, -ARCHIVED_SESSION_SUFFIX.length);
 	const liveArtifacts = sessionPath.slice(0, -SESSION_SUFFIX.length);
 	let bytes: number | undefined;
+	// The live transcript this restore published, or found and read as this session carried on: the archive
+	// goes only while that very file is still there.
+	let published: SpendFileIdentity | undefined;
 	if (!(await pathExists(sessionPath))) {
 		try {
-			bytes = await inflateArchivedTranscript(archiveFile, sessionPath);
+			published = await inflateArchivedTranscript(archiveFile, sessionPath);
+			bytes = Number(published.size);
 		} catch (error) {
 			if (!isEexist(error)) throw error;
 		}
@@ -320,10 +404,16 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 	if (bytes === undefined) {
 		// A live transcript can include later entries, but its archived prefix
 		// must match before this restore can attach the archived artifact tree.
-		if ((await pathExists(archiveFile)) && !(await archiveIsPrefixOfLive(archiveFile, sessionPath))) {
-			throw new Error(`Refusing to restore over a different session file: ${sessionPath}`);
+		// The state of the file that matched comes from the comparison itself:
+		// a reading of the path taken after it can name a replacement, and the
+		// archive is deleted against this state.
+		if (await pathExists(archiveFile)) {
+			published = await liveStateHoldingArchive(archiveFile, sessionPath);
+			if (!published) throw new Error(`Refusing to restore over a different session file: ${sessionPath}`);
+		} else {
+			published = await fs.stat(sessionPath, { bigint: true });
 		}
-		bytes = (await fs.stat(sessionPath)).size;
+		bytes = Number(published.size);
 	}
 
 	const notRestored: string[] = [];
@@ -342,8 +432,19 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 		}
 	}
 	// Keep the archive when its artifacts did not come with it, so the next
-	// attempt still has both halves to work from.
-	if (artifactsRestored || !hasArtifacts) await fs.rm(archiveFile, { force: true });
+	// attempt still has both halves to work from — and keep it when the live
+	// transcript is no longer the file this restore published or read: the
+	// archive is the only copy of this session, and a name somebody else
+	// replaced holds somebody else's.
+	if (artifactsRestored || !hasArtifacts) {
+		const live = await fs.stat(sessionPath, { bigint: true }).catch(() => undefined);
+		if (live && published && sameFile(live, published)) await fs.rm(archiveFile, { force: true });
+		else {
+			notRestored.push(
+				`the archive copy at ${archiveFile}: ${sessionPath} no longer holds the transcript this restore published, so the archive is kept`,
+			);
+		}
+	}
 	return { sessionPath, archivePath: archiveFile, bytes, artifactsRestored, notRestored };
 }
 

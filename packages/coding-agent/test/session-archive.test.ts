@@ -1,15 +1,28 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
 import { type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { exportFromFile } from "@oh-my-pi/pi-coding-agent/export/html";
-import { restoreArchivedSession } from "@oh-my-pi/pi-coding-agent/session/session-archive";
+import {
+	ARCHIVED_SESSION_SUFFIX,
+	getArchivedSessionsDir,
+	liveSessionPathForArchive,
+	type RestoredSession,
+	restoreArchivedSession,
+} from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import {
+	FileSessionStorage,
+	heldJournalSpend,
+	SESSION_STAGING_RE,
+	sessionStagingPath,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4b";
 const PROMPT = "reply with exactly BRIDGE-PROOF-ONE";
@@ -453,4 +466,255 @@ test("gc reclaims the temps a killed restore leaves behind, transcript or not", 
 
 	expect(result.archive?.deletedTemps).toBe(2);
 	for (const leftover of leftovers) expect(await Bun.file(leftover).exists()).toBe(false);
+});
+
+/** A journal of `id`, long enough that writing a summary beside it would show as corruption of the bytes. */
+function raceJournal(id: string): string {
+	return `${[
+		JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-01-01T00:00:00Z", cwd: "/" }),
+		JSON.stringify({
+			type: "message",
+			id: "m1",
+			message: {
+				role: "user",
+				content: "A body long enough to show whether writing a spend sidecar corrupts the journal.",
+			},
+		}),
+	].join("\n")}\n`;
+}
+
+/** An archived root with one archived child journal, and the live paths each belongs at. */
+async function seedArchivedSession(dir: string) {
+	const storage = new FileSessionStorage();
+	const archive = path.join(getArchivedSessionsDir(dir), "project", `root${ARCHIVED_SESSION_SUFFIX}`);
+	const live = liveSessionPathForArchive(archive, dir);
+	if (!live) throw new Error(`no live path for ${archive}`);
+	const source = path.join(archive.slice(0, -ARCHIVED_SESSION_SUFFIX.length), "Worker.jsonl");
+	const target = path.join(live.slice(0, -".jsonl".length), "Worker.jsonl");
+	await Bun.write(archive, gzipSync(raceJournal("root-aaa")), { createPath: true });
+	storage.writeTextSync(source, raceJournal("child-aa"), { spendCost: 2 });
+	return { storage, archive, live, source, target };
+}
+
+test.each([false, true])(
+	"keeps the current child journal and its spend after bind (replacement after stat: %s)",
+	async replace => {
+		using dir = TempDir.createSync("@archive-race-bind-");
+		const { storage, archive, source, target } = await seedArchivedSession(dir.path());
+		const realStat = fsSync.statSync;
+		let winnerWasValid = false;
+		// This seam only controls scheduling. The replacement and both sidecar writes are real.
+		const observer = spyOn(fsSync, "statSync").mockImplementation(((name, opts) => {
+			const stat = realStat(name, opts);
+			if (replace && name === source && fsSync.existsSync(target) && !winnerWasValid) {
+				storage.writeTextSync(target, raceJournal("child-zz"), { spendCost: 3 });
+				winnerWasValid = heldJournalSpend(target)?.cost === 3;
+			}
+			return stat;
+		}) as typeof realStat);
+		try {
+			expect(await restoreArchivedSession(archive, dir.path())).toMatchObject({
+				artifactsRestored: true,
+				notRestored: [],
+			});
+		} finally {
+			observer.mockRestore();
+		}
+
+		expect(winnerWasValid).toBe(replace);
+		// The winner's bytes stay, and so does the summary it published for them.
+		expect(await Bun.file(target).text()).toBe(raceJournal(replace ? "child-zz" : "child-aa"));
+		expect((await storage.readSpend([target])).get(target)).toBe(replace ? 3 : 2);
+	},
+);
+
+test.each(["before", "after"] as const)(
+	"preserves the archive when an unrelated live root is published %s the temporary hard link",
+	async when => {
+		using dir = TempDir.createSync("@archive-race-root-");
+		const { storage, archive, live, source, target } = await seedArchivedSession(dir.path());
+		const realLink = fs.link;
+		let winnerPublished = false;
+		const observer = spyOn(fs, "link").mockImplementation(async (from, to) => {
+			if (to === live && when === "before") {
+				storage.writeTextSync(live, raceJournal("root-zzz"), { spendCost: 3 });
+				winnerPublished = true;
+			}
+			await realLink(from, to);
+			if (to === live && when === "after") {
+				storage.writeTextSync(live, raceJournal("root-zzz"), { spendCost: 3 });
+				winnerPublished = true;
+			}
+		});
+		let error: unknown;
+		try {
+			await restoreArchivedSession(archive, dir.path());
+		} catch (caught) {
+			error = caught;
+		} finally {
+			observer.mockRestore();
+		}
+
+		expect(winnerPublished).toBe(true);
+		expect(await Bun.file(live).text()).toBe(raceJournal("root-zzz"));
+		// The archive is the only copy of the archived session: a link that no longer names what it linked
+		// is no reason to drop it, and no reason to hang its children under somebody else's root.
+		expect({
+			archive: await Bun.file(archive).exists(),
+			archivedChild: await Bun.file(source).exists(),
+			liveChild: await Bun.file(target).exists(),
+		}).toEqual({ archive: true, archivedChild: true, liveChild: false });
+		expect(String(error)).toContain("different session file");
+	},
+);
+
+test("keeps the archive when the live root is replaced while the artifact tree comes home", async () => {
+	using dir = TempDir.createSync("@archive-race-late-");
+	const { storage, archive, live, target } = await seedArchivedSession(dir.path());
+	// The live root already holds what the archive holds, so the restore attaches the tree to the live file.
+	storage.writeTextSync(live, raceJournal("root-aaa"), { spendCost: 1 });
+	const realLink = fs.link;
+	let replaced = false;
+	const observer = spyOn(fs, "link").mockImplementation(async (from, to) => {
+		await realLink(from, to);
+		if (to === target && !replaced) {
+			storage.writeTextSync(live, raceJournal("root-zzz"), { spendCost: 3 });
+			replaced = true;
+		}
+	});
+	let restored: RestoredSession;
+	try {
+		restored = await restoreArchivedSession(archive, dir.path());
+	} finally {
+		observer.mockRestore();
+	}
+
+	expect(replaced).toBe(true);
+	expect(await Bun.file(live).text()).toBe(raceJournal("root-zzz"));
+	// Deleting the only copy of an archived session rests on the live file still being the one this
+	// restore published or read, which a reading taken before the delete is what proves.
+	expect(await Bun.file(archive).exists()).toBe(true);
+	expect(restored.notRestored.join("\n")).toContain(archive);
+});
+
+test("does not delete the archive on an identity read taken after the content check", async () => {
+	using dir = TempDir.createSync("@archive-race-identity-");
+	const { storage, archive, live } = await seedArchivedSession(dir.path());
+	// The live root holds what the archive holds, so the restore reads it as this session carried on.
+	storage.writeTextSync(live, raceJournal("root-aaa"), { spendCost: 1 });
+	const realStat = fs.stat;
+	let reads = 0;
+	let replaced = false;
+	// The second reading of the live root is the one a restore takes for its identity: whatever the path
+	// names by then may already be somebody else's file.
+	const observer = spyOn(fs, "stat").mockImplementation((async (name, options) => {
+		if (String(name) === live && ++reads === 2 && !replaced) {
+			storage.writeTextSync(live, raceJournal("root-zzz"), { spendCost: 3 });
+			replaced = true;
+		}
+		return realStat(name, options);
+	}) as typeof realStat);
+	let restored: RestoredSession;
+	try {
+		restored = await restoreArchivedSession(archive, dir.path());
+	} finally {
+		observer.mockRestore();
+	}
+
+	expect(replaced).toBe(true);
+	expect(await Bun.file(live).text()).toBe(raceJournal("root-zzz"));
+	expect(await Bun.file(archive).exists()).toBe(true);
+	expect(restored.notRestored.join("\n")).toContain(archive);
+});
+
+test.each([false, true])(
+	"does not truncate a published root through an occupied stage name (collision: %s)",
+	async collision => {
+		using dir = TempDir.createSync("@archive-race-stage-");
+		const archive = path.join(getArchivedSessionsDir(dir.path()), "project", `root${ARCHIVED_SESSION_SUFFIX}`);
+		const live = liveSessionPathForArchive(archive, dir.path());
+		if (!live) throw new Error(`no live path for ${archive}`);
+		const original = "archived journal\n";
+		const winner = "foreign journal already published\n";
+		await Bun.write(archive, gzipSync(original), { createPath: true });
+		const realOpen = fs.open;
+		let claimed = false;
+		let published = false;
+		const observer = spyOn(fs, "open").mockImplementation(async (name, flags, mode) => {
+			// A different no-replace publisher got this exact staging name first, and linked it to the root.
+			const staging = SESSION_STAGING_RE.exec(path.basename(String(name)))?.[1] === path.basename(live);
+			if (collision && staging && !claimed) {
+				claimed = true;
+				await fs.writeFile(name, winner, { flag: "wx" });
+				await fs.link(name, live);
+				published = true;
+			}
+			return realOpen(name, flags, mode);
+		});
+		try {
+			await restoreArchivedSession(archive, dir.path()).catch(error => {
+				if (!collision) throw error;
+			});
+		} finally {
+			observer.mockRestore();
+		}
+
+		expect(published).toBe(collision);
+		// A staging name is a hard link like any other: a restore that writes through one it did not create
+		// destroys the live bytes before its no-replace publish is ever reached.
+		expect(await Bun.file(live).text()).toBe(collision ? winner : original);
+		expect(await Bun.file(archive).exists()).toBe(collision);
+	},
+);
+
+test("gc unlinks an aged staged hard link but leaves the canonical artifact", async () => {
+	using dir = TempDir.createSync("@archive-race-sweep-");
+	const archive = path.join(getArchivedSessionsDir(dir.path()), "project", `root${ARCHIVED_SESSION_SUFFIX}`);
+	const live = liveSessionPathForArchive(archive, dir.path());
+	if (!live) throw new Error(`no live path for ${archive}`);
+	const canonical = path.join(live.slice(0, -".jsonl".length), "artifact.log");
+	const staged = sessionStagingPath(canonical);
+	const unrelated = path.join(path.dirname(canonical), ".other-file.tmp");
+	const age = new Date(Date.now() - 86_400_000);
+	await Bun.write(staged, "artifact\n", { createPath: true });
+	await Bun.write(unrelated, "not a staging name\n");
+	await fs.utimes(staged, age, age);
+	await fs.utimes(unrelated, age, age);
+	await fs.link(staged, canonical);
+	const before = await fs.stat(canonical, { bigint: true });
+	expect(before.nlink).toBe(2n);
+
+	const result = await runGcCommand({ flags: { agentDir: dir.path(), archive: true, apply: true, json: true } });
+
+	// What an exclusive stage left behind by a kill costs: the name, and nothing of the file it published.
+	expect(result.archive?.deletedTemps).toBe(1);
+	expect(await Bun.file(staged).exists()).toBe(false);
+	expect(await Bun.file(unrelated).text()).toBe("not a staging name\n");
+	expect(await Bun.file(canonical).text()).toBe("artifact\n");
+	const after = await fs.stat(canonical, { bigint: true });
+	expect(after.ino).toBe(before.ino);
+	expect(after.nlink).toBe(1n);
+});
+
+test("a restore sets the mode of the directories it creates and leaves a live one's alone", async () => {
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	const inner = path.join(artifacts, "deep");
+	await fs.mkdir(inner, { recursive: true });
+	await Bun.write(path.join(inner, "sub.jsonl"), "ARCHIVED\n");
+	await fs.chmod(inner, 0o700);
+	await fs.chmod(artifacts, 0o755);
+	await archiveEverything();
+	await Bun.write(sessionFile, Bun.gunzipSync(await fs.readFile(archiveFile)));
+	// The live tree holds the artifact root again, with the mode its owner gave it.
+	await fs.mkdir(artifacts, { recursive: true });
+	await fs.chmod(artifacts, 0o700);
+
+	const restored = await restoreArchivedSession(archiveFile, root);
+
+	expect(restored).toMatchObject({ artifactsRestored: true, notRestored: [] });
+	// A directory the restore did not create is not its to change; one it created gets the archived mode,
+	// which the umask would otherwise widen.
+	expect((await fs.stat(artifacts)).mode & 0o777).toBe(0o700);
+	expect((await fs.stat(inner)).mode & 0o777).toBe(0o700);
+	expect(await Bun.file(path.join(inner, "sub.jsonl")).text()).toBe("ARCHIVED\n");
 });
