@@ -39,6 +39,7 @@ import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import { type ActorWorkReading, type ActorWorkSource, joinActorWork } from "../session/actor-work";
 import { cfgTaskWorkerThreads } from "../task/settings";
 import { isMainThread, type ThreadId } from "./identity";
 import type { MainThreadLink, SubagentWorkerInit } from "./protocol";
@@ -133,8 +134,11 @@ function once(release: () => void): () => void {
 	};
 }
 
+/** What a live worker thread adds to its actor's work. */
+const LIVE_THREAD_WORK: ActorWorkReading = Object.freeze({ busy: false, backgroundJobs: 1, wakeAt: undefined });
+
 /** One subagent host worker thread and its RPC link. */
-export class SubagentWorker implements WorkerPeer {
+export class SubagentWorker implements WorkerPeer, ActorWorkSource {
 	/** Pool-unique id, never reused within the process. */
 	readonly threadId: ThreadId;
 	/** Link to the worker; closed when the worker dies. */
@@ -159,6 +163,8 @@ export class SubagentWorker implements WorkerPeer {
 		this.#services = options.services ?? defaultWorkerServices();
 		const worker = spawnBunWorker(options.entry);
 		this.#worker = worker;
+		// What the thread's sessions do cannot be read from here: until the thread stops it counts as background work.
+		const leaveActor = joinActorWork(this);
 		// Unref'd until someone holds it: a booting spare never keeps the process alive.
 		worker.unref();
 		const { MessageChannel } = workerThreads();
@@ -194,12 +200,18 @@ export class SubagentWorker implements WorkerPeer {
 		worker.addEventListener("messageerror", () => this.#die("worker sent an undeliverable message"));
 		worker.addEventListener("close", event => {
 			this.#die(`worker exited with code ${event.code}`);
+			leaveActor();
 			this.#ended.resolve();
 		});
 		this.#handshake.promise.catch(() => {});
 		this.ready = this.#start(channel.port2, counter);
 		// Callers that never await `ready` must not turn a failed start into an unhandled rejection.
 		this.ready.catch(() => {});
+	}
+
+	/** One background job of its actor from the spawn until the thread stopped ({@link ended}). */
+	actorWork(): ActorWorkReading {
+		return LIVE_THREAD_WORK;
 	}
 
 	/** Runs in flight here ({@link beginRun}); what pool placement balances. */
