@@ -4798,6 +4798,123 @@ mod testing {
 		unsafe { command.pre_exec(hook) };
 	}
 
+	/// Makes the kernel refuse the child of `command` its own
+	/// `/proc/self/oom_score_adj` for writing, until the child execs: a process
+	/// that is not dumpable owns none of its `/proc` files, they are root's,
+	/// mode 0644. So the child first gives up root where it has it. A step
+	/// that is refused writes its name to `said` and fails the spawn: root in
+	/// a user namespace that maps no other id cannot be given up. The calls are
+	/// raw, as glibc's take a lock that another thread may hold at the fork.
+	#[cfg(target_os = "linux")]
+	fn give_up_the_score(command: &mut std::process::Command, said: io::PipeWriter) {
+		use std::os::unix::process::CommandExt as _;
+
+		/// `nobody`'s, which owns nothing the child needs.
+		const ID: libc::c_long = 65_534;
+		let hook = move || {
+			let step = |name: &str, answer: libc::c_long| {
+				if answer == 0 {
+					return Ok(());
+				}
+				let error = io::Error::last_os_error();
+				say(&said, name);
+				Err(error)
+			};
+			let none: libc::c_ulong = 0;
+			// SAFETY: system calls with scalar arguments; `setgroups` reads no
+			// list where its length is 0.
+			unsafe {
+				if libc::geteuid() == 0 {
+					let no_groups = std::ptr::null::<libc::gid_t>();
+					step("setgroups", libc::syscall(libc::SYS_setgroups, none, no_groups))?;
+					step("setresgid", libc::syscall(libc::SYS_setresgid, ID, ID, ID))?;
+					step("setresuid", libc::syscall(libc::SYS_setresuid, ID, ID, ID))?;
+				}
+				step("PR_SET_DUMPABLE", libc::prctl(libc::PR_SET_DUMPABLE, none, none, none, none).into())
+			}
+		};
+		// SAFETY: the hook makes only system calls, which the forked child of
+		// a multithreaded process may make.
+		unsafe { command.pre_exec(hook) };
+	}
+
+	/// What [`say_score_answer`] writes where the write is refused.
+	#[cfg(target_os = "linux")]
+	const REFUSED: &str = "refused";
+
+	/// Adds a hook that asks what the product's own asks right after it, to
+	/// open the child's OOM adjustment for writing, and writes the answer to
+	/// `said`: [`REFUSED`] for `EACCES`.
+	#[cfg(target_os = "linux")]
+	fn say_score_answer(command: &mut std::process::Command, said: io::PipeWriter) {
+		use std::os::unix::process::CommandExt as _;
+
+		let hook = move || {
+			// SAFETY: a static C path; the descriptor is checked and closed.
+			let score = unsafe {
+				libc::syscall(
+					libc::SYS_openat,
+					libc::AT_FDCWD,
+					c"/proc/self/oom_score_adj".as_ptr(),
+					libc::O_WRONLY | libc::O_CLOEXEC,
+				)
+			};
+			if score >= 0 {
+				// SAFETY: as above.
+				unsafe { libc::syscall(libc::SYS_close, score) };
+				say(&said, "opened for writing");
+				return Ok(());
+			}
+			let error = io::Error::last_os_error();
+			if error.raw_os_error() == Some(libc::EACCES) {
+				say(&said, REFUSED);
+				return Ok(());
+			}
+			say(&said, "another error");
+			Err(error)
+		};
+		// SAFETY: the hook makes only system calls on data prepared before the
+		// fork.
+		unsafe { command.pre_exec(hook) };
+	}
+
+	/// Writes `what` to `said` with one system call, as a forked child may.
+	#[cfg(target_os = "linux")]
+	fn say(said: &io::PipeWriter, what: &str) {
+		// SAFETY: the descriptor is open and the buffer lives past the call.
+		unsafe { libc::syscall(libc::SYS_write, std::os::fd::AsRawFd::as_raw_fd(said), what.as_ptr(), what.len()) };
+	}
+
+	/// For test `name`: a tool program starts, with the OOM adjustment the test
+	/// has, where a hook that `refuse` adds gets its child's write refused. The
+	/// child shows that refusal before the program is judged, so a write that
+	/// went through, or a step of `refuse` that failed, is named as that.
+	#[cfg(target_os = "linux")]
+	fn starts_without_its_score_write(
+		name: &str,
+		refuse: impl FnOnce(&mut std::process::Command, io::PipeWriter),
+	) {
+		let Some(before) = super::below_tool_score(module_path!(), name) else {
+			return;
+		};
+		let (mut answers, said) = io::pipe().unwrap();
+		let mut command = std::process::Command::new("/bin/cat");
+		// Every user may enter `/`; the way to this process's directory may be
+		// closed to the user the child becomes.
+		command.arg("/proc/self/oom_score_adj").current_dir("/");
+		refuse(&mut command, said.try_clone().unwrap());
+		say_score_answer(&mut command, said);
+		let output = super::tool_process(&mut command, None, super::ToolEnv::Inherited).output();
+		// Its hooks hold the writing end, without whose close the read waits.
+		drop(command);
+		let mut answer = String::new();
+		answers.read_to_string(&mut answer).unwrap();
+		assert_eq!(answer, REFUSED, "the child's write of its OOM adjustment was not refused: {output:?}");
+		let output = output.unwrap_or_else(|e| panic!("the program did not start: {e}"));
+		assert!(output.status.success(), "{output:?}");
+		assert_eq!(String::from_utf8_lossy(&output.stdout), before);
+	}
+
 	/// Failure mode: a tool program whose OOM adjustment the kernel refuses
 	/// to raise does not start. A process that is not dumpable owns none of
 	/// its `/proc` files, so as any user but root its forked child cannot
@@ -4806,19 +4923,24 @@ mod testing {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_tool_program_whose_score_write_is_refused_still_starts() {
-		let Some(before) =
-			super::below_tool_score(module_path!(), "a_tool_program_whose_score_write_is_refused_still_starts")
-		else {
-			return;
-		};
-		let mut command = std::process::Command::new("/bin/cat");
-		command.arg("/proc/self/oom_score_adj");
-		refuse_opens_for_writing(&mut command);
-		let output = super::tool_process(&mut command, None, super::ToolEnv::Inherited)
-			.output()
-			.unwrap();
-		assert!(output.status.success(), "{output:?}");
-		assert_eq!(String::from_utf8_lossy(&output.stdout), before);
+		starts_without_its_score_write(
+			"a_tool_program_whose_score_write_is_refused_still_starts",
+			|command, _| refuse_opens_for_writing(command),
+		);
+	}
+
+	/// Failure mode: the child gets past the kernel's own refusal, by making
+	/// itself dumpable again, and the program starts with an OOM adjustment
+	/// this process was denied; the filter of
+	/// [`a_tool_program_whose_score_write_is_refused_still_starts`] refuses
+	/// that write whatever the child does before it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_program_whose_score_write_the_kernel_refuses_still_starts() {
+		starts_without_its_score_write(
+			"a_tool_program_whose_score_write_the_kernel_refuses_still_starts",
+			give_up_the_score,
+		);
 	}
 
 	/// Failure mode: a missing or non-executable tool program spawns and
