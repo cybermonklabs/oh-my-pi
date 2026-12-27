@@ -247,6 +247,8 @@ function idleSubagent(
 	const session = {
 		...createSessionDefaults(),
 		instanceId: opts.instanceId ?? `idle-${id}`,
+		// The session-object key a send of its runs carries (`IrcSend.run.sessionKey`), which the relay reads by.
+		instanceKey: `key-${id}`,
 		subscribe: () => () => {},
 		setIrcWakeTurnObserver: (next: IrcWakeObserver | undefined) => {
 			observer = next;
@@ -266,6 +268,7 @@ function idleSubagent(
 	registry.register({ id, displayName: "task", kind: "sub", status: "idle", session, parentId: opts.parentId });
 	attachIrcWakeTurnMonitor(session, { id, agent: wakeAgent, storeMaskCwd: "/tmp" });
 	return {
+		instanceKey: `key-${id}`,
 		wake,
 		wakeDeferred: () => {
 			for (const records of deferred.splice(0)) wake(records);
@@ -741,6 +744,46 @@ describe("a wake-turn relay answers only the session instance whose message woke
 		);
 	});
 
+	const turnSends: Array<[string, Array<"asking" | "renewed">]> = [
+		["the asking conversation", ["asking"]],
+		["only the conversation the waker started by /new", ["renewed"]],
+		["the asking conversation, then the one the waker started by /new", ["asking", "renewed"]],
+	];
+	it.each(turnSends)("is owed unless the turn messaged the asker (it messaged %s)", async (_label, sends) => {
+		// If this regresses, the relay counts a message the turn sent to the waker's NAME as the answer: a message
+		// to the conversation the waker started by /new hides that the asking one was never answered (the
+		// instance term of `sentRunsSince`, or the relay passing no instance). Or the run's marks share one key per
+		// name, so its later message to the new conversation overwrites the one that did answer the asking
+		// conversation, and that one is answered twice. The turn messages the waker by name, as a write does: the
+		// bus addresses each message to the conversation the name holds then.
+		const hold = Promise.withResolvers<void>();
+		const planner = realSession("Planner");
+		const toPlanner = admitted(planner);
+		register("Planner", planner);
+		const asking = planner.instanceId;
+		const peer = idleSubagent("Peer", { hold: hold.promise });
+		const relays = relayReceipts();
+		const bus = IrcBus.global();
+		expect((await bus.send({ from: "Planner", to: "Peer", body: "status?" })).outcome).toBe("woken");
+		const run = { sessionKey: peer.instanceKey, run: 1 };
+		for (const send of sends) {
+			if (send === "renewed") await planner.newSession();
+			const receipt = await bus.send({ from: "Peer", to: "Planner", body: `to ${send}`, run });
+			expect(receipt.outcome).not.toBe("failed");
+		}
+		hold.resolve();
+		await peer.settled();
+		const owed = !sends.includes("asking");
+		expect({
+			toPlanner,
+			relays: relays.map(({ message, receipt }) => [message.toInstance, receipt.outcome]),
+		}).toEqual({
+			toPlanner: sends.map(send => `to ${send}`),
+			// Owed to the asking conversation, which the waker has left: it refuses the relay.
+			relays: owed ? [[asking, "failed"]] : [],
+		});
+	});
+
 	it("sends no answer for a waking record that names no sender instance, and answers one that does", async () => {
 		// If this regresses, a record without the sender's instance is answered by name, which can reach any later
 		// holder of that name.
@@ -944,6 +987,32 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 			expect(bus.unansweredSends("Planner", 0).map(row => row.to)).toEqual(same ? [] : ["Scout"]);
 		},
 	);
+
+	it("keeps a run's send to each recipient instance, so a later one does not hide the earlier", async () => {
+		// If this regresses, the retained marks of a sending run are keyed by the recipient's NAME, so one run's
+		// send to a replacement overwrites its send to the instance before it: the wake relay then reads "nothing
+		// was sent" for the conversation it did answer, and answers it twice.
+		const bus = IrcBus.global();
+		const run = { sessionKey: "peer-session", run: 1 };
+		register("Peer", realSession("Peer"));
+		cleanups.push(bus.holdSentMarks("Peer"));
+		const send = (body: string, toInstance: string) =>
+			bus.send({ from: "Peer", to: "Worker", body, run, toInstance });
+		const first = realSession("Worker");
+		register("Worker", first);
+		const toFirst = await send("for the first", first.instanceId);
+		// The name moves to another conversation, and the same run sends again.
+		const second = realSession("Worker");
+		register("Worker", second);
+		const toSecond = await send("for the second", second.instanceId);
+		expect([toFirst.outcome, toSecond.outcome].filter(outcome => outcome === "failed")).toEqual([]);
+		expect({
+			first: bus.sentRunsSince("Peer", "Worker", 0, run.sessionKey, first.instanceId),
+			second: bus.sentRunsSince("Peer", "Worker", 0, run.sessionKey, second.instanceId),
+			// By name the run counts once.
+			byName: bus.sentRunsSince("Peer", "Worker", 0, run.sessionKey),
+		}).toEqual({ first: [run.run], second: [run.run], byName: [run.run] });
+	});
 });
 
 describe("a binding of the name to a running journal, made while the write waited for discovery", () => {

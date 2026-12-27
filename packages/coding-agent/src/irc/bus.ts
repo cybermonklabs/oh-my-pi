@@ -431,7 +431,9 @@ export class IrcBus implements IrcBusApi {
 			marks = new Map();
 			hold.marks.set(to, marks);
 		}
-		const key = `${mark.run.sessionKey}:${mark.run.run}`;
+		// One mark per recipient instance within a sending run: a later send of the run to another conversation of
+		// `to` must not hide its send to this one, which `sentRunsSince` asks about by instance.
+		const key = `${mark.run.sessionKey}:${mark.run.run}:${mark.toInstance ?? ""}`;
 		if ((marks.get(key)?.seq ?? 0) < mark.seq) marks.set(key, mark);
 	}
 
@@ -545,14 +547,15 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[] {
-		const runs: number[] = [];
+		// A run that sent several instances of `to` counts once.
+		const runs = new Set<number>();
 		for (const mark of this.#sentMarkHolds.get(from)?.marks.get(to)?.values() ?? []) {
 			// A send to another session instance of `to` did not answer this one (`markTo`).
 			if (mark.ts >= sinceTs && mark.run?.sessionKey === sessionKey && markTo(mark, toInstance)) {
-				runs.push(mark.run.run);
+				runs.add(mark.run.run);
 			}
 		}
-		return runs;
+		return [...runs];
 	}
 
 	trackQueuedSend(
