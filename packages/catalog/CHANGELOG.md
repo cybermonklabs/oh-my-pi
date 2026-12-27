@@ -20,6 +20,7 @@
 - At a redirected endpoint the xai-oauth manager adds no curated model the endpoint did not list, and a listed row that states it reasons keeps reasoning over the curated flag
 - At a redirected endpoint, a listed id whose own catalog row is a task (OpenAI's decisions judge, also listed as `openai/gpt-6-luna-decisions`) keeps that row's kind and runner though its list row names no output; its kind is read by the id without the provider's own prefix ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 - A gateway's Gemini list read only in part (a page without a model list, a repeated page token, or the page cap while a next page is named) is no list; Google's own list keeps the pages read, as before ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
+- Model cache commits no longer wait for a per-commit fsync on the main thread; WAL checkpoints sync the regenerable cache, and a power loss can discard the latest refresh
 
 ### Fixed
 

@@ -422,6 +422,12 @@ export interface ModelCacheRowTurn extends Disposable {
 
 const lastTurnByRow = new Map<string, Promise<void>>();
 
+/**
+ * Taking a turn when fetches finish preserves their completion order across
+ * sliced reads and merges, not only the final write. Await ready before reading
+ * the predecessor's row; dispose after writing or on error so successors cannot
+ * remain blocked. An early disposal stays chained behind earlier turns.
+ */
 export function takeModelCacheRowTurn(providerId: string, dbPath?: string): ModelCacheRowTurn {
 	const key = readCacheKey(path.resolve(resolveCacheDb(dbPath).resolvedPath), providerId);
 	const earlier = lastTurnByRow.get(key) ?? Promise.resolve();

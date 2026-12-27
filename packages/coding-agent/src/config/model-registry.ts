@@ -725,6 +725,10 @@ function cachePayloadKey(namespace: string, payload: ModelCachePayload): string 
 	return JSON.stringify([namespace, payload.identity, payload.authoritative, payload.updatedAt]);
 }
 
+/**
+ * Three interrupted sliced rebuilds indicate continuing configuration churn;
+ * a final synchronous attempt guarantees completion without waiting for quiet.
+ */
 const MAX_SLICED_DISCOVERY_MERGES = 3;
 
 /** Age past which a cached provider slice reads as stale. */
@@ -964,7 +968,9 @@ export class ModelRegistry {
 	 */
 	#baseModels: Model<Api>[] = [];
 	#hasFullSnapshot = false;
+	// A fresh full composition already includes a landing; replaying it could resurrect removed rows.
 	#snapshotCompositions = 0;
+	// Sliced work must restart when a reload, registration or landing changes the inputs it read.
 	#compositionEpoch = 0;
 	#startupCatalog?: StartupCatalog;
 	#cachedStandardModelsByProvider: Map<string, Model<Api>[]> = new Map();
@@ -4555,7 +4561,11 @@ export class ModelRegistry {
 		return index === rows.length;
 	}
 
-	/** Rebuild against current inputs; bounded retries retain progress under continuous registrations. */
+	/**
+	 * Input changes during a slice require a retry, but a fresh full composition
+	 * already includes this landing and must not have its removals overwritten.
+	 * After three interrupted attempts a synchronous rebuild guarantees progress.
+	 */
 	async #rebuildCommittedSnapshot(change: CommittedSnapshotChange): Promise<void> {
 		const compositions = this.#snapshotCompositions;
 		for (let attempt = 1; ; attempt++) {
