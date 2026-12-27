@@ -4,13 +4,14 @@
  * session's lookup of a stored prompt (`session-tools.ts`) and for the mark a
  * record keeps as it goes cold (`convertToColdEntry` in `cold-entries.ts`),
  * which loads no code of the session's tools; the models the session
- * stores them for ({@link isPromptRestoringModel}); and the digests whose
- * blocks the journal holds for its readers ({@link journaledPromptsReducer}).
+ * stores them for ({@link isPromptRestoringModel}); the digests whose
+ * blocks the journal holds for its readers ({@link journaledPromptsReducer});
+ * and the blocks a copy of one branch takes along ({@link journalOnlyCopiesForPath}).
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isRecord, isStringList } from "@oh-my-pi/pi-utils";
-import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
+import { SYSTEM_PROMPT_CUSTOM_TYPE, SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE } from "./append-only-system-prompt";
 import { coldJournaledPrompt, coldStoredPromptSummaryMark, type JournaledPromptMark } from "./cold-message";
 import type { SessionEntry } from "./session-entries";
 import type { SessionReducer } from "./session-reducers";
@@ -235,3 +236,49 @@ export const journaledPromptsReducer: SessionReducer<JournaledPromptsState, bool
 	validate: (state): state is JournaledPromptsState =>
 		isRecord(state) && Array.isArray(state.digests) && state.digests.every(digest => typeof digest === "string"),
 };
+
+/** The `data` of a journal-only {@link SYSTEM_PROMPT_CUSTOM_TYPE} record, which no replay reads. */
+export interface JournalOnlyPrompt {
+	digest: string;
+	blocks: string[];
+	journalOnly: true;
+}
+
+/**
+ * The journal-only records a copy of `path` alone into another session file needs, so that each reply it holds keeps
+ * the prompt its newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record names: one for each digest a record of `path`
+ * names whose blocks no record of `path` stores, holding the blocks of the first record of `entries` that stores them.
+ * The journal writes a prompt's blocks once per file, so they can lie on a branch the copy leaves. The copy is
+ * journal-only whatever record it comes from: a replay record would have the copy replay a prompt its branch never
+ * stored. Only the bodies of the records copied from are read, a cold one's from the store.
+ */
+export function journalOnlyCopiesForPath(
+	path: readonly SessionEntry[],
+	entries: readonly SessionEntry[],
+): JournalOnlyPrompt[] {
+	const missing = new Set<string>();
+	const held = new Set<string>();
+	for (const entry of path) {
+		const digest = journaledPromptDigestOf(entry);
+		if (digest !== undefined) held.add(digest);
+		else if (
+			entry.type === "custom" &&
+			entry.customType === SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE &&
+			typeof entry.data === "string"
+		) {
+			missing.add(entry.data);
+		}
+	}
+	for (const digest of held) missing.delete(digest);
+	const copies: JournalOnlyPrompt[] = [];
+	for (const entry of entries) {
+		if (missing.size === 0) break;
+		const digest = journaledPromptDigestOf(entry);
+		if (digest === undefined || !missing.has(digest) || entry.type !== "custom" || !hasPromptBlocks(entry.data)) {
+			continue;
+		}
+		missing.delete(digest);
+		copies.push({ digest, blocks: [...entry.data.blocks], journalOnly: true });
+	}
+	return copies;
+}

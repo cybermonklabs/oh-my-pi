@@ -81,6 +81,7 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { buildResumeRecordCandidate, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { customMessageLiveVoiceScope, isRolloverRequestEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
@@ -161,6 +162,15 @@ const MARK_READERS: Readonly<Record<string, readonly MarkReader[]>> = {
 				entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE
 					? (coldJournaledPrompt(entry)?.journalOnly ?? (isRecord(entry.data) && entry.data.journalOnly === true))
 					: undefined,
+		},
+		{
+			// The system-prompt case of branchFactsReducer's step in open-facts.ts.
+			name: "the reasoning boundary the branch facts take from a system-prompt record",
+			read: entry => {
+				const state = branchFactsReducer.init();
+				branchFactsReducer.step(state, entry, { onPath: true });
+				return state.responsesReasoningBoundaries;
+			},
 		},
 	],
 	"omp.coldOpensUserTurn": [{ name: "customMessageOpensUserTurn", read: customMessageOpensUserTurn }],
@@ -622,7 +632,12 @@ function appendSystemPrompt(run: Run, manager: SessionManager): string {
 	const n = run.next();
 	const blocks = [rng.chance(0.5) ? `block ${n}` : `block ${n} ${BODY}`];
 	const data = rng.chance(0.2)
-		? { modelKey: "append-only", digest: `prompt-${n}`, blocks }
+		? {
+				modelKey: "append-only",
+				digest: `prompt-${n}`,
+				blocks,
+				reasoningBoundary: { through: n, epoch: `epoch-${n}` },
+			}
 		: {
 				digest: `prompt-${n}`,
 				blocks,

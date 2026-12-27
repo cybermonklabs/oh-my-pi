@@ -48,6 +48,8 @@ import {
 	sealMemoryTranscriptRanges,
 } from "../hindsight/memory-transcript";
 import { hasStoredPromptRanges, sealStoredPromptRanges } from "./session-tools";
+import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
+import { journalOnlyCopiesForPath } from "./stored-system-prompt";
 import {
 	coalesceStoredSessionLines,
 	storedSessionLine,
@@ -13528,6 +13530,8 @@ export class SessionManager {
 	 * The retain position of each Hindsight scope is carried after the path, as the labels are,
 	 * and so is a window the bank refused that the path holds part of.
 	 * Pending Hindsight records stay with the parent, left out like labels, and their positions are carried.
+	 * The blocks of each prompt a kept `system-prompt-digest` record names that only a record off the path stores
+	 * follow as a journal-only `system-prompt` record off the copied branch ({@link journalOnlyCopiesForPath}).
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
 	 * the new spill manager waits for it before allocating ids or resolving
 	 * spills, so kept references stay valid and new ids cannot collide.
@@ -13659,9 +13663,28 @@ export class SessionManager {
 			labels.push(labelEntry);
 			parentId = labelEntry.id;
 		}
+		// The journal holds each prompt's blocks once per file, so the blocks a kept reply's digest names can lie on a
+		// branch the copy leaves. They follow as journal-only records off the copied branch, which no replay reads.
+		const takenIds = new Set([...keptIds, ...labels.map(entry => entry.id)]);
+		if (samplingChange) takenIds.add(samplingChange.id);
+		const promptCopies: CustomEntry[] = [];
+		for (const data of journalOnlyCopiesForPath(entriesToKeep, sourceEntries)) {
+			const id = generateId(takenIds);
+			takenIds.add(id);
+			promptCopies.push({
+				type: "custom",
+				customType: SYSTEM_PROMPT_CUSTOM_TYPE,
+				data,
+				id,
+				parentId,
+				timestamp: nowIso(),
+				runtime: currentRuntimeIdentity(),
+				activeLeafId: parentId,
+			});
+		}
 
 		this.#header = header;
-		this.#entries = [...entriesToKeep, ...labels];
+		this.#entries = [...entriesToKeep, ...labels, ...promptCopies];
 		options?.onTranscriptReplaced?.();
 		this.#reducerReads = openReducerReads();
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
