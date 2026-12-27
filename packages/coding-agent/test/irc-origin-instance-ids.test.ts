@@ -1040,6 +1040,83 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 			byName: bus.sentSince("Scout", "Planner", 0),
 		}).toEqual({ unanswered: [], toAsking: true, toNext: true, byName: true });
 	});
+
+	it("reads no send as no send at every cutoff, also for an instance that was sent nothing", async () => {
+		// If this regresses, `sentSince` compares a missing mark as timestamp -1, so a cutoff at or below -1 reads a
+		// send that never happened: with nothing sent at all, or for an instance when only another one was sent to.
+		const bus = IrcBus.global();
+		const cutoffs = [0, -1, Number.NEGATIVE_INFINITY];
+		const nothingSent = cutoffs.map(ts => bus.sentSince("Scout", "Planner", ts));
+		register("Scout", realSession("Scout"));
+		const other = realSession("Planner");
+		register("Planner", other);
+		expect((await bus.send({ from: "Scout", to: "Planner", body: "for the other" })).outcome).not.toBe("failed");
+		expect({
+			nothingSent,
+			notSentTo: cutoffs.map(ts => bus.sentSince("Scout", "Planner", ts, "planner-A")),
+			sentTo: cutoffs.map(ts => bus.sentSince("Scout", "Planner", ts, other.instanceId)),
+		}).toEqual({ nothingSent: [false, false, false], notSentTo: [false, false, false], sentTo: [true, true, true] });
+	});
+
+	it("owes the conversation that took the asker's name none of the replies promised to the one before", async () => {
+		// If this regresses, a reply wait picks questions by the caller's name and its run's start only, so a
+		// conversation that took the name, its run starting in the millisecond of the question the one before it
+		// asked, waits for the reply Scout promised that one.
+		const bus = IrcBus.global();
+		register("Scout", realSession("Scout"));
+		const asking = realSession("Planner");
+		register("Planner", asking);
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const sent = [
+			await bus.send({ from: "Planner", to: "Scout", body: "which file?" }),
+			await bus.send({ from: "Scout", to: "Planner", body: "on it", progress: true }),
+		];
+		manager.publishCompleted(
+			"task",
+			"Scout",
+			{ text: "src/a.ts" },
+			{ agentId: "Scout", ownerId: "Planner", ownerInstanceId: asking.instanceId },
+		);
+		const owedToAsking = bus.unansweredSends("Planner", 0, asking.instanceId);
+		// Another conversation takes the name; its run starts when the question was sent, and Scout sends it progress.
+		const next = {
+			...createSessionDefaults(),
+			instanceId: "planner-next",
+			runStartedAt: owedToAsking[0]?.sentAt,
+			isStreaming: false,
+			hasQueuedIrcFrom: () => false,
+			deliverIrcMessage: async () => "injected",
+		} as unknown as AgentSession;
+		register("Planner", next);
+		sent.push(await bus.send({ from: "Scout", to: "Planner", body: "still on it", progress: true }));
+		expect(sent.map(receipt => receipt.outcome).filter(outcome => outcome === "failed")).toEqual([]);
+		const wait = new WaitTool({
+			cwd: process.cwd(),
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: registry,
+			asyncJobManager: manager,
+			getAgentId: () => "Planner",
+			getAgentSession: () => next,
+		} as unknown as ToolSession);
+		const abort = new AbortController();
+		cleanups.push(() => abort.abort());
+		const waiting = wait.execute("wait", {}, abort.signal);
+		// Owed nothing, the wait answers at once; a wait for another conversation's reply blocks.
+		const blocked = await stillPending(waiting);
+		const text = blocked ? "" : (await waiting).content.map(part => (part.type === "text" ? part.text : "")).join("");
+		expect({
+			owedToAsking: owedToAsking.map(({ to, promised }) => ({ to, promised })),
+			owedToNext: bus.unansweredSends("Planner", 0, next.instanceId),
+			blocked,
+			text,
+		}).toEqual({
+			owedToAsking: [{ to: "Scout", promised: true }],
+			owedToNext: [],
+			blocked: false,
+			text: expect.stringContaining("no agent you messaged this run owes a reply"),
+		});
+	});
 });
 
 describe("a binding of the name to a running journal, made while the write waited for discovery", () => {

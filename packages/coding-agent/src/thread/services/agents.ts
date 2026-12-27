@@ -466,7 +466,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		sentSince: (bus, from, to, sinceTs, toInstance) => bus.sentSince(from, to, sinceTs, toInstance),
 		sentRunsSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
 			bus.sentRunsSince(from, to, sinceTs, sessionKey, toInstance),
-		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
+		unansweredSends: (bus, from, sinceTs, fromInstance) => bus.unansweredSends(from, sinceTs, fromInstance),
 		trackQueuedSend: (bus, from, targets, settled, options) => bus.trackQueuedSend(from, targets, settled, options),
 		pendingReplyDeliveries: (bus, from, to, sinceTs) => bus.pendingReplyDeliveries(from, to, sinceTs),
 		onQueuedSendSettled: (bus, to, listener) =>

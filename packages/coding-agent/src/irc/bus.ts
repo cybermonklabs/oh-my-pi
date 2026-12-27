@@ -229,8 +229,11 @@ export interface IrcBusApi {
 	 * a run whose send went to that session instance of `to` (or was addressed by name) counts.
 	 */
 	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[];
-	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
+	/**
+	 * Agents `from` messaged directly at or after `sinceTs` that have not answered since; with `fromInstance`, only
+	 * questions that session instance of `from` asked (or that recorded none).
+	 */
+	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[];
 	/** Reserve one sequence for all legs before discovery or revival. */
 	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number;
 	/** Pending explicit replies to this recipient from the turn starting at `sinceTs`. */
@@ -577,9 +580,11 @@ export class IrcBus implements IrcBusApi {
 	 * `isOwnRunEvent` to check whether a send belongs to the wake turn.
 	 */
 	sentSince(from: string, to: string, sinceTs: number, toInstance?: string): boolean {
-		return [this.#lastSent, this.#lastProgress].some(
-			table => (latestMarkTo(table, from, to, toInstance)?.ts ?? -1) >= sinceTs,
-		);
+		// No mark is no send, at every cutoff: a negative one must not read an absent mark as a timestamp.
+		return [this.#lastSent, this.#lastProgress].some(table => {
+			const mark = latestMarkTo(table, from, to, toInstance);
+			return mark !== undefined && mark.ts >= sinceTs;
+		});
 	}
 
 	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[] {
@@ -727,17 +732,28 @@ export class IrcBus implements IrcBusApi {
 	 * progress must not). "Since" is by send order, not timestamp, so an answer
 	 * to an earlier question never settles a later one sent within the same
 	 * millisecond.
+	 *
+	 * With `fromInstance`, the asking session instance: a question another
+	 * conversation of `from`'s name asked is left out, since its answer goes to
+	 * that conversation. A replacement's run can start in the same millisecond
+	 * as its predecessor's question, so `sinceTs` cannot tell the two apart. A
+	 * question that recorded no instance counts for every caller, as before.
 	 */
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
+	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[] {
 		const sends = this.#lastDirect.get(from);
 		if (!sends) return [];
 		const unanswered: UnansweredSend[] = [];
 		for (const [to, sent] of sends) {
 			if (sent.ts < sinceTs) continue;
+			if (fromInstance !== undefined && sent.fromInstance !== undefined && sent.fromInstance !== fromInstance) {
+				continue;
+			}
 			// An answer counts only toward the session instance that asked: the latest answer to that instance, also
 			// when the answerer has since messaged another conversation of the asker's name (`latestMarkTo`).
-			const after = (table: InstanceMarkTable) =>
-				(latestMarkTo(table, to, from, sent.fromInstance)?.seq ?? 0) > sent.seq;
+			const after = (table: InstanceMarkTable) => {
+				const reply = latestMarkTo(table, to, from, sent.fromInstance);
+				return reply !== undefined && reply.seq > sent.seq;
+			};
 			const promised = after(this.#lastProgress);
 			if (after(this.#lastSent) || (!promised && after(this.#lastJobReply))) continue;
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised };

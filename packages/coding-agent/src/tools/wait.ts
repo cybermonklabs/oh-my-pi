@@ -115,7 +115,10 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const { registry, senderId } = messaging;
 	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stopped: [] };
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
-	for (const { to, sentAt, promised, pendingReply } of IrcBus.global().unansweredSends(senderId, since)) {
+	// Only the questions this conversation asked (or that recorded no asking instance): one another conversation
+	// of the caller's name asked is owed to that conversation (`IrcBusApi.unansweredSends`).
+	const asking = messaging.self?.instanceId;
+	for (const { to, sentAt, promised, pendingReply } of IrcBus.global().unansweredSends(senderId, since, asking)) {
 		const session = registry.get(to)?.session;
 		if (pendingReply) replies.from.push(to);
 		else if (session && registry.awaits.blocksOn(to, senderId, sentAt)) replies.blocked.push(to);
