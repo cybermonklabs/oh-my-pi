@@ -411,30 +411,210 @@ function normalizeBody(body: WireRequest, { dir, session }: SessionFixture): str
 	});
 }
 
+/** A field's path in a request, one segment per key or index, so a key holding a `.` names no other field. */
+type ProsePosition = readonly (string | number)[];
+
+/**
+ * Masks the words of authored prose but keeps whether they change: each position (such as `system[0]` or one tool's
+ * schema description) numbers the distinct texts a case sends there, in the order it sends them. A wording change
+ * compares equal, while a text that changes between two requests of one case, such as a system prompt rebuilt
+ * mid-session, shows as a new number at that position only. An empty string stays empty.
+ */
+class AuthoredProse {
+	#positions = new Map<string, Map<string, number>>();
+
+	mask(position: ProsePosition, value: unknown): unknown {
+		if (typeof value !== "string" || value.length === 0) return value;
+		const key = JSON.stringify(position);
+		let texts = this.#positions.get(key);
+		if (texts === undefined) {
+			texts = new Map();
+			this.#positions.set(key, texts);
+		}
+		let number = texts.get(value);
+		if (number === undefined) {
+			number = texts.size + 1;
+			texts.set(value, number);
+		}
+		return `<authored prose ${number}>`;
+	}
+}
+
+/** A longer string is projected as its digest and length, which still names the field that changed. */
+const PROJECTED_STRING_CHARS = 48;
+
+function projectedDigest(text: string): string {
+	return `sha256:${new Bun.CryptoHasher("sha256").update(text).digest("hex").slice(0, 16)} (${text.length} chars)`;
+}
+
+/** Both wire shapes carry an instruction as one string or as content parts, each part's words in its `text`. */
+function maskedInstruction(content: unknown, prose: AuthoredProse, position: ProsePosition): unknown {
+	if (!Array.isArray(content)) return prose.mask(position, content);
+	return content.map((part, index) =>
+		isRecord(part) && "text" in part ? { ...part, text: prose.mask([...position, index], part.text) } : part,
+	);
+}
+
+// JSON Schema keywords whose values are subschemas. A `description` anywhere else is data, not prose: a parameter
+// named `description`, or a literal under `const`, `enum`, `default` or `examples`.
+const SUBSCHEMA_MAPS = new Set([
+	"properties",
+	"patternProperties",
+	"$defs",
+	"definitions",
+	"dependentSchemas",
+	"dependencies",
+]);
+const SUBSCHEMA_LISTS = new Set(["anyOf", "oneOf", "allOf", "prefixItems"]);
+const SUBSCHEMAS = new Set([
+	"items",
+	"additionalProperties",
+	"additionalItems",
+	"contains",
+	"not",
+	"if",
+	"then",
+	"else",
+	"propertyNames",
+	"unevaluatedItems",
+	"unevaluatedProperties",
+	"contentSchema",
+]);
+
+function maskedSchema(schema: unknown, prose: AuthoredProse, position: ProsePosition): unknown {
+	if (!isRecord(schema)) return schema;
+	return Object.fromEntries(
+		Object.entries(schema).map(([key, field]) => {
+			const at = [...position, key];
+			if (key === "description") return [key, prose.mask(at, field)];
+			if (SUBSCHEMA_MAPS.has(key) && isRecord(field)) {
+				return [
+					key,
+					Object.fromEntries(
+						Object.entries(field).map(([name, value]) => [name, maskedSchema(value, prose, [...at, name])]),
+					),
+				];
+			}
+			if (SUBSCHEMA_LISTS.has(key) && Array.isArray(field)) {
+				return [key, field.map((value, index) => maskedSchema(value, prose, [...at, index]))];
+			}
+			if (SUBSCHEMAS.has(key)) {
+				return [
+					key,
+					Array.isArray(field)
+						? field.map((value, index) => maskedSchema(value, prose, [...at, index]))
+						: maskedSchema(field, prose, at),
+				];
+			}
+			return [key, field];
+		}),
+	);
+}
+
+/** Fields a request sets on a tool beside its definition: they stay on the request's own entry. */
+const TOOL_PLACEMENT = new Set(["name", "type", "cache_control", "defer_loading"]);
+
+function maskedToolDefinition(
+	tool: Record<string, unknown>,
+	name: string,
+	prose: AuthoredProse,
+): Record<string, unknown> {
+	return Object.fromEntries(
+		Object.entries(tool)
+			.filter(([key]) => !TOOL_PLACEMENT.has(key))
+			.map(([key, field]) => {
+				const at = ["tools", name, key];
+				if (key === "description") return [key, prose.mask(at, field)];
+				return [key, key === "input_schema" || key === "parameters" ? maskedSchema(field, prose, at) : field];
+			}),
+	);
+}
+
+function projectedStrings(value: unknown): unknown {
+	if (typeof value === "string") return value.length > PROJECTED_STRING_CHARS ? projectedDigest(value) : value;
+	if (Array.isArray(value)) return value.map(projectedStrings);
+	if (!isRecord(value)) return value;
+	return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, projectedStrings(field)]));
+}
+
+/**
+ * Each request repeats the same tools, so a snapshot keeps each distinct definition once, readable, under its tool's
+ * name (a second definition under one name gets a numbered key) and a request names that key.
+ */
+function toolDefinitionKey(definitions: Record<string, unknown>, name: string, definition: unknown): string {
+	const json = JSON.stringify(definition);
+	for (let n = 1; ; n++) {
+		const key = n === 1 ? name : `${name} (${n})`;
+		if (!Object.hasOwn(definitions, key)) {
+			definitions[key] = definition;
+			return key;
+		}
+		if (JSON.stringify(definitions[key]) === json) return key;
+	}
+}
+
+/**
+ * A control request with the prose the source writes into it masked (system and developer instruction text, tool
+ * and schema descriptions) and every other field kept, so a wording change compares equal while a moved cache
+ * breakpoint or a changed parameter schema does not, and the snapshot diff shows the field that moved.
+ */
+function controlProjection(json: string, definitions: Record<string, unknown>, prose: AuthoredProse): unknown {
+	const { tools, ...body } = JSON.parse(json) as Record<string, unknown>;
+	const instruction = (field: string) => (item: unknown, index: number) =>
+		isRecord(item) && (item.role === "system" || item.role === "developer") && "content" in item
+			? { ...item, content: maskedInstruction(item.content, prose, [field, index]) }
+			: item;
+	const masked: Record<string, unknown> = { ...body };
+	if ("system" in body) masked.system = maskedInstruction(body.system, prose, ["system"]);
+	if ("instructions" in body) masked.instructions = prose.mask(["instructions"], body.instructions);
+	if (Array.isArray(body.messages)) masked.messages = body.messages.map(instruction("messages"));
+	if (Array.isArray(body.input)) masked.input = body.input.map(instruction("input"));
+	const projected = projectedStrings(masked) as Record<string, unknown>;
+	if (tools === undefined) return projected;
+	projected.tools = !Array.isArray(tools)
+		? projectedStrings(tools)
+		: tools.map(tool => {
+				if (!isRecord(tool) || typeof tool.name !== "string") return projectedStrings(tool);
+				const definition = projectedStrings(maskedToolDefinition(tool, tool.name, prose));
+				return {
+					...Object.fromEntries(Object.entries(tool).filter(([key]) => TOOL_PLACEMENT.has(key))),
+					definition: toolDefinitionKey(definitions, tool.name, definition),
+				};
+			});
+	return projected;
+}
+
 async function expectControlSnapshot(controls: RecordedRequest[], fixture: SessionFixture): Promise<void> {
 	const bodies = controls.map(request => normalizeBody(request.body, fixture));
-	const digests = controls.map(({ body }, index) => {
-		const json = bodies[index]!;
-		return {
-			sha256: new Bun.CryptoHasher("sha256").update(json).digest("hex"),
-			bytes: Buffer.byteLength(json),
-			tools: body.tools?.flatMap(tool => (isRecord(tool) && typeof tool.name === "string" ? [tool.name] : [])) ?? [],
-			...(body.messages
-				? {
-						systemBlocks: Array.isArray(body.system) ? body.system.length : Number(body.system !== undefined),
-						messages: body.messages.map(message => message.role),
-					}
-				: { input: body.input?.map(item => [item.type, item.role].filter(Boolean).join("/")) ?? [] }),
-		};
-	});
+	const toolDefinitions: Record<string, unknown> = {};
+	const prose = new AuthoredProse();
+	const requests = controls.map(({ body }, index) => ({
+		tools: body.tools?.flatMap(tool => (isRecord(tool) && typeof tool.name === "string" ? [tool.name] : [])) ?? [],
+		...(body.messages
+			? {
+					systemBlocks: Array.isArray(body.system) ? body.system.length : Number(body.system !== undefined),
+					messages: body.messages.map(message => message.role),
+				}
+			: { input: body.input?.map(item => [item.type, item.role].filter(Boolean).join("/")) ?? [] }),
+		request: controlProjection(bodies[index]!, toolDefinitions, prose),
+	}));
 	try {
-		expect(digests).toMatchSnapshot();
+		expect({ toolDefinitions, requests }).toMatchSnapshot();
 	} catch (cause) {
-		// Keep the normalized JSON that produced the actual digest after fixture cleanup.
+		// Keep the normalized JSON and its projection after fixture cleanup, to diff the field the snapshot names.
 		const diagnosticDir = await TempDir.create("@pi-append-only-snapshot-");
-		await Promise.all(bodies.map((body, index) => Bun.write(diagnosticDir.join(`request-${index + 1}.json`), body)));
+		await Promise.all([
+			Bun.write(diagnosticDir.join("tool-definitions.json"), JSON.stringify(toolDefinitions, null, 2)),
+			...bodies.flatMap((body, index) => [
+				Bun.write(diagnosticDir.join(`request-${index + 1}.json`), body),
+				Bun.write(
+					diagnosticDir.join(`projection-${index + 1}.json`),
+					JSON.stringify(requests[index]!.request, null, 2),
+				),
+			]),
+		]);
 		throw new Error(
-			`Request snapshot differs. Normalized bodies in request order: ${diagnosticDir.path()}\n${cause}`,
+			`Request snapshot differs. Normalized bodies and projections in request order: ${diagnosticDir.path()}\n${cause}`,
 			{
 				cause,
 			},
