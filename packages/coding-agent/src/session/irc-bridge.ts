@@ -116,7 +116,10 @@ export class IrcBridge {
 		return this.hasWakeable() || this.#deferredWakes.length > 0;
 	}
 
-	/** Whether a record eligible to wake the current run satisfies `predicate`; parked wakes belong to a later run. */
+	/**
+	 * Parked deferred wakes need the driver or pool to release them into a later run;
+	 * counting them here would keep the current run open for work it cannot resume.
+	 */
 	someWakeable(predicate: (record: AgentMessage) => boolean): boolean {
 		return this.#interrupts.some(predicate) || this.#asides.some(predicate) || this.#idleWakes.some(predicate);
 	}
