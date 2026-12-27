@@ -5618,9 +5618,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const jobs = new Set<string>();
 		const manager = this.#asyncJobManager;
-		if (manager) {
-			// Without an agent id this session has no delivery sink of its own: its manager's unowned jobs
-			// (`ownerId: undefined` matches only those) can wake it, another owner's jobs cannot.
+		// Without an agent id this session has no delivery sink: unowned jobs go to the manager's caller
+		// callback, and another owner's jobs go to that owner, so no job can wake this run.
+		if (manager && this.#agentId) {
 			const ownerFilter = { ownerId: this.#agentId };
 			for (const job of manager.getRunningJobs(ownerFilter)) {
 				if (!manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
