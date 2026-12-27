@@ -369,6 +369,52 @@ for (const { name, own, progress, reply } of [
 	);
 }
 
+it("does not tell a waker its failed wake left a message queued when another drive queued it", async () => {
+	const settle = holdSettleOpenDuringWake(2);
+	const child = await startRun({
+		beforeResponse: settle.beforeResponse,
+		respond: (request, context) => {
+			if (request === 2) return { content: [], stopReason: "error", errorMessage: "503 upstream unavailable" };
+			if (request === 3) return writeToPeer("QUEUED_MESSAGE");
+			if (request === 4) return { content: ["PARENT_ANSWER"] };
+			return answer(context);
+		},
+	});
+	const queued = holdQueuedMessage();
+	try {
+		expect((await child.run).output).toBe(REPORT);
+		const bus = IrcBus.global();
+		expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		await settle.turnEnded;
+		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		const answered = settle.replied("PARENT_ANSWER");
+		const followUp = runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: { ...AGENT, tools: [...AGENT.tools] },
+			message: PARENT_BODY,
+			structured: false,
+			artifactsDir: child.artifactsDir,
+			storeMaskCwd: child.cwd,
+		});
+		await answered;
+		// The follow-up's message to the peer is still in the queue when the failed wake's relay is written.
+		expect(bus.pendingReplyDeliveries(AGENT_ID, PEER_ID, 0)).toHaveLength(1);
+		settle.release();
+		// A failed wake's relay goes out at once, ahead of the held message, and the queued message is not its own.
+		const relay = await child.peerInbox;
+		expect(relay?.wakeRelay).toBe(true);
+		expect(relay?.body).toContain("503 upstream unavailable");
+		expect(relay?.body).not.toContain("still queued");
+		queued.release();
+		await session.waitForIrcReplies();
+		await followUp;
+	} finally {
+		queued.release();
+		settle.release();
+		child.close();
+	}
+}, 30_000);
+
 it("delivers PEER_REPLY after another drive sends progress to the same peer", async () => {
 	const settle = holdSettleOpenDuringWake(2);
 	const child = await startRun({

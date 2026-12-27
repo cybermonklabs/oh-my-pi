@@ -227,10 +227,13 @@ export function enqueueSend(
 			!broadcast && sessionFileHint && storage && !(storage instanceof FileSessionStorage) && !registry.get(to)
 				? () => resolveRosterRoot(registry, sessionFileHint, storage)
 				: undefined;
+		// The queue entry carries the run its delivered message will: a wake turn counts a reply still queued as its
+		// answer only when one of its own runs queued it.
 		const sequence = IrcBus.global().trackQueuedSend(from, targets, settled.promise, {
 			broadcast,
 			sessionFileHint: broadcast ? undefined : sessionFileHint,
 			lookupRoot,
+			run: sendingRun,
 		});
 		jobId = manager.register(
 			"message",

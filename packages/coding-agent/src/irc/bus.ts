@@ -127,7 +127,7 @@ interface SentMarkHold {
  * answer only toward the session instance it went to, so a reply to one conversation of a name never counts as
  * the answer owed to another. Either side without an instance matches (a send addressed by name).
  */
-function markTo(mark: SendMark | undefined, instance: string | undefined): boolean {
+function markTo(mark: Pick<SendMark, "toInstance"> | undefined, instance: string | undefined): boolean {
 	return (
 		mark !== undefined && (instance === undefined || mark.toInstance === undefined || mark.toInstance === instance)
 	);
@@ -158,17 +158,34 @@ export interface QueuedSendOptions {
 	sessionFileHint?: string | null;
 	lookupRoot?: () => Promise<string | undefined>;
 	wakeRelay?: boolean;
+	/** The run that queued the send, as its delivered message carries it ({@link IrcSend.run}). */
+	run?: IrcSendRun;
 }
 
 interface AliasProbe {
 	journal: string;
 	wait: Promise<void>;
 	missed: boolean;
+	/**
+	 * The probe resolved the leg to the recipient it was asked about, and the session instance that recipient held
+	 * then. Until it resolves (`missed` or `matched`), the leg's recipient is unknown.
+	 */
+	matched?: Pick<SendMark, "toInstance">;
 }
 
 interface QueuedRecipient {
 	id: string;
 	journal: string | null;
+	/**
+	 * The session instance the recipient's name held when the send was queued (`refInstanceId`): the conversation
+	 * the queued reply is addressed to, as a sent mark's `toInstance` is. Undefined: addressed by name.
+	 */
+	toInstance: string | undefined;
+	/**
+	 * The leg's delivery ended: received (its sent mark is recorded in the same step), failed, or its reservation
+	 * closed. An ended leg is no longer pending, so a reply is counted pending or sent, never both.
+	 */
+	ended: boolean;
 	done: PromiseWithResolvers<void>;
 	matchAlias?: PersistedJournalAliasMatch;
 	probes?: Map<string, AliasProbe>;
@@ -180,6 +197,7 @@ interface QueuedSend {
 	broadcast: boolean;
 	targets: Map<string, QueuedRecipient>;
 	wakeRelay: boolean;
+	run?: IrcSendRun;
 }
 
 function inOrder<T>(tails: Map<string, Promise<void>>, key: string, run: () => Promise<T>): Promise<T> {
@@ -213,8 +231,19 @@ export interface IrcBusApi {
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
 	/** Reserve one sequence for all legs before discovery or revival. */
 	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number;
-	/** Pending explicit replies to this recipient from the turn starting at `sinceTs`. */
+	/**
+	 * Every explicit reply `from` queued for `to` at or after `sinceTs` that is still being delivered, whatever run
+	 * queued it: what a later message to `to` waits behind, so one sender's messages to one recipient keep their
+	 * order. It does not say whether a reply is the wake turn's: use `pendingReplyRunsSince` with `isOwnRunEvent`.
+	 */
 	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[];
+	/**
+	 * Runs in this session whose explicit replies to `to`, queued at or after `sinceTs`, are still being delivered:
+	 * {@link sentRunsSince} for a reply not sent yet, with the same `toInstance` rule. A leg leaves this answer in the
+	 * step its sent mark is recorded, so one reply is pending or sent, never both. Check each run with
+	 * `isOwnRunEvent`; a send queued with no run counts for none.
+	 */
+	pendingReplyRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[];
 	onQueuedSendSettled(to: string, listener: () => void): () => void;
 	/** Block until a message for `agentId` that `filter` accepts arrives; null on timeout. */
 	wait(
@@ -412,7 +441,10 @@ export class IrcBus implements IrcBusApi {
 			}
 			return receipt;
 		} finally {
-			leg?.done.resolve();
+			if (leg) {
+				leg.ended = true;
+				leg.done.resolve();
+			}
 		}
 	}
 
@@ -562,7 +594,7 @@ export class IrcBus implements IrcBusApi {
 		from: string,
 		targets: string[],
 		settled: Promise<void>,
-		{ broadcast = false, sessionFileHint, lookupRoot, wakeRelay = false }: QueuedSendOptions = {},
+		{ broadcast = false, sessionFileHint, lookupRoot, wakeRelay = false, run }: QueuedSendOptions = {},
 	): number {
 		const legs = new Map<string, QueuedRecipient>();
 		for (const target of targets) {
@@ -570,16 +602,19 @@ export class IrcBus implements IrcBusApi {
 			legs.set(target, {
 				id: ref?.id ?? target,
 				journal: ref?.sessionFile ?? null,
+				toInstance: refInstanceId(ref),
+				ended: false,
 				done: Promise.withResolvers<void>(),
 				matchAlias:
 					!ref && sessionFileHint ? persistedJournalAliasMatcher(sessionFileHint, target, lookupRoot) : undefined,
 			});
 		}
 		const seq = ++this.#sendSeq;
-		this.#queuedSends.set(seq, { from, at: Date.now(), broadcast, wakeRelay, targets: legs });
+		this.#queuedSends.set(seq, { from, at: Date.now(), broadcast, wakeRelay, targets: legs, run });
 		const finish = () => {
 			this.#queuedSends.delete(seq);
 			for (const [target, leg] of legs) {
+				leg.ended = true;
 				leg.done.resolve();
 				if (broadcast) continue;
 				const recipients = new Set(leg.probes?.keys());
@@ -602,6 +637,11 @@ export class IrcBus implements IrcBusApi {
 		}
 	}
 
+	/**
+	 * Whether leg `target` of a queued send goes to `to`. `wait` is set while it may (ordering waits on it), and
+	 * `resolved` once it is known to, with the session instance it goes to: at once for a leg addressed to `to`, and
+	 * for a leg that may be an alias of `to` only after its probe matched. Undefined: it does not go to `to`.
+	 */
 	#deliveryTo(
 		from: string,
 		target: string,
@@ -609,14 +649,17 @@ export class IrcBus implements IrcBusApi {
 		to: string,
 		journal: string | null,
 		mayBeAlias: boolean,
-	): Promise<void> | undefined {
+	): { wait: Promise<void>; resolved: Pick<SendMark, "toInstance"> | undefined } | undefined {
 		const ref = this.#registry.get(target);
-		if (samePersistedPeer(ref?.id ?? leg.id, to, ref?.sessionFile ?? leg.journal, journal)) return leg.done.promise;
+		if (samePersistedPeer(ref?.id ?? leg.id, to, ref?.sessionFile ?? leg.journal, journal)) {
+			return { wait: leg.done.promise, resolved: { toInstance: leg.toInstance } };
+		}
 		const matchAlias = leg.matchAlias;
 		if (ref || !mayBeAlias || !journal || !matchAlias) return undefined;
 		const probes = (leg.probes ??= new Map());
 		const cached = probes.get(to);
-		if (cached?.journal === journal) return cached.missed ? undefined : cached.wait;
+		if (cached?.journal === journal)
+			return cached.missed ? undefined : { wait: cached.wait, resolved: cached.matched };
 		const probe: AliasProbe = {
 			journal,
 			missed: false,
@@ -625,6 +668,7 @@ export class IrcBus implements IrcBusApi {
 				.then(matches => {
 					const bound = this.#registry.get(target);
 					if (bound ? samePersistedPeer(bound.id, to, bound.sessionFile, journal) : matches) {
+						probe.matched = { toInstance: refInstanceId(this.#registry.get(to)) };
 						return leg.done.promise;
 					}
 					probe.missed = true;
@@ -632,25 +676,53 @@ export class IrcBus implements IrcBusApi {
 				}),
 		};
 		probes.set(to, probe);
-		return probe.wait;
+		return { wait: probe.wait, resolved: undefined };
 	}
 
 	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[] {
-		return this.#replyDeliveries(from, to, sinceTs);
+		return this.#pendingReplies(from, to, sinceTs).map(reply => reply.wait);
 	}
 
-	#replyDeliveries(from: string, to: string, sinceTs: number, afterSequence?: number): Promise<void>[] {
-		const deliveries: Promise<void>[] = [];
+	pendingReplyRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[] {
+		// A run that queued several instances of `to` counts once.
+		const runs = new Set<number>();
+		for (const { queued, resolved } of this.#pendingReplies(from, to, sinceTs)) {
+			// A leg not yet resolved to `to` (a speculative alias wait) answers no one, and a reply queued for another
+			// session instance of `to` does not answer this one (`markTo`).
+			if (queued.run?.sessionKey === sessionKey && resolved && markTo(resolved, toInstance)) {
+				runs.add(queued.run.run);
+			}
+		}
+		return [...runs];
+	}
+
+	/**
+	 * Each leg of a queued explicit reply from `from` to `to` whose delivery has not ended ({@link #deliveryTo}). A
+	 * leg that was received is in the sent tables instead ({@link QueuedRecipient.ended}). Ordering waits on every
+	 * such leg; ownership asks only the resolved ones.
+	 */
+	#pendingReplies(
+		from: string,
+		to: string,
+		sinceTs: number,
+		afterSequence?: number,
+	): Array<{ queued: QueuedSend; wait: Promise<void>; resolved: Pick<SendMark, "toInstance"> | undefined }> {
+		const replies: Array<{
+			queued: QueuedSend;
+			wait: Promise<void>;
+			resolved: Pick<SendMark, "toInstance"> | undefined;
+		}> = [];
 		const ref = this.#registry.get(to);
 		for (const [seq, queued] of this.#queuedSends) {
 			if (queued.from !== from || queued.broadcast || queued.at < sinceTs) continue;
 			if (afterSequence === undefined ? queued.wakeRelay : seq <= afterSequence) continue;
 			for (const [target, leg] of queued.targets) {
-				const wait = this.#deliveryTo(from, target, leg, to, ref?.sessionFile ?? null, Boolean(ref?.session));
-				if (wait) deliveries.push(wait);
+				if (leg.ended) continue;
+				const delivery = this.#deliveryTo(from, target, leg, to, ref?.sessionFile ?? null, Boolean(ref?.session));
+				if (delivery) replies.push({ queued, ...delivery });
 			}
 		}
-		return deliveries;
+		return replies;
 	}
 
 	async #waitForEarlierSends(message: IrcMessage, sequence: number, recipient: QueuedRecipient): Promise<void> {
@@ -664,7 +736,7 @@ export class IrcBus implements IrcBusApi {
 				const wait =
 					leg.id === recipient.id
 						? leg.done.promise
-						: this.#deliveryTo(earlier.from, target, leg, message.to, journal, Boolean(ref?.session));
+						: this.#deliveryTo(earlier.from, target, leg, message.to, journal, Boolean(ref?.session))?.wait;
 				if (wait) deliveries.push(wait);
 			}
 		}
@@ -706,7 +778,7 @@ export class IrcBus implements IrcBusApi {
 			const promised = after(this.#lastProgress);
 			if (after(this.#lastSent) || (!promised && after(this.#lastJobReply))) continue;
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised };
-			if (this.#replyDeliveries(to, from, Number.NEGATIVE_INFINITY, sent.seq).length > 0) {
+			if (this.#pendingReplies(to, from, Number.NEGATIVE_INFINITY, sent.seq).length > 0) {
 				row.pendingReply = true;
 			}
 			unanswered.push(row);

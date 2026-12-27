@@ -469,6 +469,8 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
 		trackQueuedSend: (bus, from, targets, settled, options) => bus.trackQueuedSend(from, targets, settled, options),
 		pendingReplyDeliveries: (bus, from, to, sinceTs) => bus.pendingReplyDeliveries(from, to, sinceTs),
+		pendingReplyRunsSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
+			bus.pendingReplyRunsSince(from, to, sinceTs, sessionKey, toInstance),
 		onQueuedSendSettled: (bus, to, listener) =>
 			bridge.forward(listener, forward => bus.onQueuedSendSettled(to, forward)),
 		// A wait parked by a dead worker must not swallow the next message for its agent.
