@@ -1791,8 +1791,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  {@link #takePromptNextTurnMessages} - which leaves parked records alone, and cannot also be
 	 *  the reader that knows every way a card arrives - would hand the card to a prompt as that
 	 *  prompt's input, to be persisted with `startedTurn: true` against a turn it was no part of.
-	 *  With no stop unwinding, a card queued hidden is ordinary next-prompt context: it rides the
-	 *  next prompt, and an abort takes back what that prompt did not send ({@link #endNextTurnTake}). */
+	 *  A card queued BEFORE a stop begins is owed the same record from the moment that stop begins,
+	 *  which is where `abort` marks what this queue already holds; here is only the other half, for
+	 *  what arrives after. With no stop unwinding at all, a card queued hidden is ordinary
+	 *  next-prompt context: it rides the next prompt, and an abort takes back what that prompt did
+	 *  not send ({@link #endNextTurnTake}). */
 	#pushPendingNextTurnMessage(message: CustomMessage): void {
 		if (this.#stopUnwinds.size > 0 && isAdvisorCard(message)) this.#parkedWithoutTurnRecords.add(message);
 		this.#nextTurnMessageOrder.set(message, this.#nextTurnMessageSequence++);
@@ -19015,6 +19018,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			stranded: strandedMessages.length,
 		};
 		this.#stopUnwinds.add(stop);
+		// From here this stop owns the advisor cards the hidden queue already holds: its replay below
+		// claims exactly that set (`#pendingNextTurnMessages.filter(isAdvisorCard)`) and preserves each
+		// as a record of its own. Mark them now, so a prompt admitted during the unwind leaves them
+		// where they are: its take runs before the replay, and what the take removes the replay never
+		// sees, so the card would ride that prompt as its input and be persisted with
+		// `startedTurn: true` against a turn it was no part of. A card an open take already holds is
+		// NOT marked: it belongs to that take, which hands it back on this abort through
+		// `preserveAdvisors` ({@link #endNextTurnTake}), and two owners for one card is a double
+		// hand-back. {@link #pushPendingNextTurnMessage} marks what is queued after this point.
+		for (const message of this.#pendingNextTurnMessages) {
+			if (isAdvisorCard(message)) this.#parkedWithoutTurnRecords.add(message);
+		}
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
 		const unwind = Promise.withResolvers<void>();

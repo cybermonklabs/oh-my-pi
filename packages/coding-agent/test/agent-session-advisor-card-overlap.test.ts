@@ -535,9 +535,11 @@ it("records a triggered message whose preparation was rejected, after the run th
  * The scene the rows below share: a stopped run, two stops each held after its own agent-end
  * cleanup and released separately, an unrelated newer run streaming a partial reply, and an advisor
  * card queued hidden behind that reply. Each row takes it from there, with the card in the hidden
- * next-turn queue and neither stop having replayed it yet.
+ * next-turn queue and neither stop having replayed it yet. With `queueBeforeStop` the card is
+ * queued before the first stop exists and no unrelated run is started: the card reaches the same
+ * window from before any stop, where nothing about the send can know a stop will claim it.
  */
-async function twoStopScene() {
+async function twoStopScene(queueBeforeStop = false) {
 	const temp = TempDir.createSync("@pi-advisor-card-two-stops-");
 	const auth = await AuthStorage.create(":memory:");
 	auth.keys.setRuntime("anthropic", "test-key");
@@ -552,6 +554,8 @@ async function twoStopScene() {
 	const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 	let stops = 0;
 	const callLog: string[] = [];
+	// Whether the next prompt's own request carried the card, read from that request's context.
+	let nextSawCard = false;
 
 	const onTaskAborted = GoalRuntime.prototype.onTaskAborted;
 	const spy = spyOn(GoalRuntime.prototype, "onTaskAborted");
@@ -581,6 +585,7 @@ async function twoStopScene() {
 					: seen.includes(STOPPED_PROMPT)
 						? "stopped"
 						: "side";
+			if (which === "next") nextSawCard = seen.includes(CARD);
 			callLog.push(which);
 			const signal = options?.signal;
 			queueMicrotask(() => {
@@ -645,6 +650,10 @@ async function twoStopScene() {
 	const stopped = session.prompt(STOPPED_PROMPT);
 	void stopped.catch(noop);
 	await withTimeout(stoppedStreaming.promise, BOUND_MS, "The stopped run never reached the provider");
+	if (queueBeforeStop) {
+		await session.sendCustomMessage(advisorCard(CARD), { deliverAs: "nextTurn", triggerTurn: false });
+		expect(session.queuedMessageCount).toBe(1);
+	}
 
 	const first = session.abort({ reason: USER_INTERRUPT_LABEL });
 	void first.catch(noop);
@@ -653,12 +662,26 @@ async function twoStopScene() {
 	void second.catch(noop);
 	await withTimeout(settling[1]!.promise, BOUND_MS, "The second stop never reached its settle step");
 
-	const unrelated = session.prompt(UNRELATED_PROMPT);
+	// Stands in for the unrelated run this variant does not start, with that prompt's own result type.
+	const unrelated = queueBeforeStop ? Promise.resolve(false) : session.prompt(UNRELATED_PROMPT);
 	void unrelated.catch(noop);
-	await withTimeout(partialLive.promise, BOUND_MS, "The unrelated run never streamed its partial");
-	await session.sendCustomMessage(advisorCard(CARD), { deliverAs: "nextTurn", triggerTurn: false });
+	if (!queueBeforeStop) {
+		await withTimeout(partialLive.promise, BOUND_MS, "The unrelated run never streamed its partial");
+		await session.sendCustomMessage(advisorCard(CARD), { deliverAs: "nextTurn", triggerTurn: false });
+	}
 
-	return { append, callLog, first, release, releaseUnrelated, second, session, sessionManager, unrelated };
+	return {
+		append,
+		callLog,
+		first,
+		nextSawCard: () => nextSawCard,
+		release,
+		releaseUnrelated,
+		second,
+		session,
+		sessionManager,
+		unrelated,
+	};
 }
 
 /**
@@ -777,4 +800,40 @@ it("persists a parked card when the session closes before the last stop returns"
 		recorded: 1,
 		calls: "stopped,unrelated",
 	});
+}, 30_000);
+
+/**
+ * The window a stop owns can open AFTER the card is queued. Here the card is queued before the
+ * first stop exists, so nothing at the send can know a stop will claim it, and the next prompt
+ * arrives once both stops have begun and before either replays. A stop's replay claims every card
+ * the hidden queue holds, so the card is that stop's from the moment the stop begins, not from the
+ * moment it was queued: a prompt whose take runs in between must leave it where it is.
+ */
+it("a stop that begins after queueing keeps the card out of a later prompt before replay", async () => {
+	const { append, callLog, first, nextSawCard, release, second, session } = await twoStopScene(true);
+	expect({
+		queued: session.queuedMessageCount,
+		cards: session.agent.state.messages.filter(isAdvisorCard).length,
+	}).toEqual({ queued: 1, cards: 0 });
+
+	try {
+		await withTimeout(session.prompt(NEXT_PROMPT), BOUND_MS, "The next prompt never finished");
+	} finally {
+		release[0]!.resolve();
+		await withTimeout(first, BOUND_MS, "The first stop never finished");
+		release[1]!.resolve();
+		await withTimeout(second, BOUND_MS, "The second stop never finished");
+	}
+	await withTimeout(session.waitForIdle(), BOUND_MS, "The session never went idle");
+
+	const cards = session.agent.state.messages.filter(isAdvisorCard);
+	const startedTurn = cards[0] && "startedTurn" in cards[0] ? cards[0].startedTurn : undefined;
+	expect({
+		nextSawCard: nextSawCard(),
+		startedTurn,
+		queued: session.queuedMessageCount,
+		cards: cards.length,
+		appends: append.mock.calls.filter(([customType]) => customType === ADVISOR_TYPE).length,
+		calls: callLog.join(","),
+	}).toEqual({ nextSawCard: false, startedTurn: undefined, queued: 0, cards: 1, appends: 1, calls: "stopped,next" });
 }, 30_000);
