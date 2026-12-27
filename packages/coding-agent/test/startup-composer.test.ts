@@ -23,8 +23,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { commandUsage, hintUsage } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
 import { MemoryStdin, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { batch, EXIT_FLUSH_MAX_ROWS, jsx } from "@oh-my-pi/pi-tui";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
@@ -33,6 +35,7 @@ import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir, Te
 import { SQL } from "bun";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
+import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
@@ -58,12 +61,23 @@ import {
 let savedInteractiveHost: boolean;
 beforeEach(() => {
 	savedInteractiveHost = isInteractiveHost();
+	// InteractiveMode opens the process-wide history store, whose first open fixes its file for the process, and
+	// the usage counters open agent.db on their first load; the test thread waits on each sync of a file store.
+	// The mention warm-up runs 150 ms after startup, so only a case that lasts that long meets it: its sources
+	// open history.db for past sessions and agent.db for saved secrets.
+	HistoryStorage.close();
+	HistoryStorage.open(":memory:");
+	vi.spyOn(hintUsage, "load").mockResolvedValue();
+	vi.spyOn(commandUsage, "load").mockResolvedValue();
+	vi.spyOn(Composer.prototype, "warmAutocomplete").mockImplementation(() => {});
 });
 
 // `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
 afterEach(() => {
 	clearOmpExtensionCliRoots();
 	setInteractiveHost(savedInteractiveHost);
+	HistoryStorage.close();
+	vi.restoreAllMocks();
 });
 
 describe("guarded prepaint shutdown", () => {
@@ -169,7 +183,7 @@ describe("outer startup collaboration gate", () => {
 			return testSession.session;
 		});
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-		const authStorage = await AuthStorage.create(path.join(testSession.tempDir, "startup-auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		beginStartupComposer({
 			driver: memoryTerminal({ columns: 80, rows: 24 }).options,
 			version: "test",
@@ -179,6 +193,7 @@ describe("outer startup collaboration gate", () => {
 		const running = runRootCommand(parseArgs(rawArgs), rawArgs, {
 			settings: activeSettings,
 			discoverAuthStorage: async () => authStorage,
+			modelCacheDbPath: ":memory:",
 			createAgentSession: async options => {
 				if (!options?.preloadedExtensions || !options.eventBus) throw new Error("Missing startup context");
 				await options.sessionManager?.close();
@@ -304,8 +319,15 @@ describe("startup prepaint frame", () => {
 	let exit: Mock<(code: number) => void>;
 	let cleanup: (() => Promise<void>) | undefined;
 	let mode: InteractiveMode | undefined;
+	let originalProject: string;
+	let project: TempDir;
 
 	beforeEach(async () => {
+		// Adopted sessions take the project dir as their cwd, and the status line and settings discovery read that
+		// tree: a temp dir keeps them off the checkout running the tests.
+		originalProject = getProjectDir();
+		project = TempDir.createSync("@omp-startup-prepaint-");
+		setProjectDir(project.path());
 		resetSettingsForTest();
 		initTheme();
 		settings = await Settings.init({ inMemory: true });
@@ -321,15 +343,22 @@ describe("startup prepaint frame", () => {
 	});
 
 	afterEach(async () => {
-		stopPendingStartupComposer();
-		mode?.stop();
-		await mode?.shell.stop();
-		mode = undefined;
-		await cleanup?.();
-		cleanup = undefined;
-		vi.restoreAllMocks();
-		term?.dispose();
-		resetSettingsForTest();
+		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
+		try {
+			stopPendingStartupComposer();
+			mode?.stop();
+			await mode?.shell.stop();
+			mode = undefined;
+			await cleanup?.();
+			cleanup = undefined;
+			vi.restoreAllMocks();
+			term?.dispose();
+			resetSettingsForTest();
+		} finally {
+			// setProjectDir chdir'd into the project dir; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			project.removeSync();
+		}
 	});
 
 	/** Start the prepaint frame on an in-memory terminal (`columns`×`rows`) and take its lease. */
@@ -819,6 +848,8 @@ describe("startup prepaint frame", () => {
 		const lease = await prepaint({ rows: 30, version: "18.0.4" });
 		const { mode, sessionManager } = await adopt(lease, {}, "18.0.4");
 		if (resuming) {
+			// The replay asks for the last recap through the session index, which opens this path on its own.
+			sessionManager.setRecapJournalPath(":memory:");
 			sessionManager.appendMessage(userMsg("resume marker question"));
 			sessionManager.appendMessage(assistantMsg("resume marker answer"));
 		}
