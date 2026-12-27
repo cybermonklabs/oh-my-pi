@@ -23,6 +23,7 @@ import type {
 	ClientBridgePermissionToolCall,
 	ClientBridgeTerminalHandle,
 } from "../../session/client-bridge";
+import { boundPermissionRequest } from "./acp-event-mapper";
 
 export function createAcpClientBridge(
 	connection: AgentSideConnection,
@@ -148,7 +149,7 @@ async function requestPermission(
 	// A steer queued while the dialog is open supersedes it: cancel the pending
 	// wire request (`$/cancel_request`) so the client is not left with a live
 	// dialog for a tool call the loop has already reported as cancelled.
-	const { promise, cancel } = connection.requestPermissionWithCancel(request);
+	const { promise, cancel } = connection.requestPermissionWithCancel(boundPermissionRequest(request));
 	if (!steeringSignal) {
 		const response = await promise;
 		return permissionOutcomeFromResponse(response, options);

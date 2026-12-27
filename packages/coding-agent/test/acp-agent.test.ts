@@ -21,6 +21,7 @@ import {
 	AcpAgent,
 	createAcpExtensionUiContext,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { ACP_LINE_BYTE_LIMIT, WIRE_TRUNCATED_META_KEY } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type {
 	AgentSession,
@@ -2149,6 +2150,64 @@ describe("ACP agent", () => {
 				content: expect.arrayContaining([{ type: "content", content: { type: "text", text: "tests passed" } }]),
 			}),
 		);
+
+		harness.abortController.abort();
+		await Bun.sleep(0);
+	});
+
+	it("replays a stored history within the line a client can read", async () => {
+		const harness = await createHarness();
+		const stored = new FakeAgentSession(harness.cwdA);
+		harness.sessions.push(stored);
+		// A stored string is at most 500,000 characters, so a replayed update gets long from many of them
+		// or from a picture, which is stored whole.
+		const edits = Array.from({ length: 10 }, () => "w".repeat(490_000));
+		stored.sessionManager.appendMessage({
+			role: "assistant",
+			content: [{ type: "toolCall", id: "toolu_long_replay", name: "edit", arguments: { path: "a.txt", edits } }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: TEST_MODELS[0].id,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+		});
+		stored.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "toolu_long_replay",
+			toolName: "edit",
+			content: [
+				{ type: "text", text: "edited" },
+				{ type: "image", data: "A".repeat(6 * 1024 * 1024), mimeType: "image/png" },
+			],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		await stored.sessionManager.ensureOnDisk();
+		await stored.sessionManager.flush();
+
+		await harness.agent.loadSession({ sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] });
+
+		const replayed = harness.updates.filter(update => update.sessionId === stored.sessionId);
+		for (const params of replayed) {
+			const line = JSON.stringify({ jsonrpc: "2.0", method: "session/update", params });
+			expect(Buffer.byteLength(line)).toBeLessThan(ACP_LINE_BYTE_LIMIT);
+		}
+		const cuts = replayed.flatMap(({ update }) => {
+			const mark = update._meta?.[WIRE_TRUNCATED_META_KEY] as { parts: Array<{ path: string }> } | undefined;
+			return mark ? [{ kind: update.sessionUpdate, cut: mark.parts.map(part => part.path) }] : [];
+		});
+		expect(cuts).toEqual([
+			{ kind: "tool_call", cut: edits.map((_, index) => `rawInput.edits[${index}]`) },
+			{ kind: "tool_call_update", cut: ["rawOutput.content[1].data", "content[1]"] },
+		]);
 
 		harness.abortController.abort();
 		await Bun.sleep(0);

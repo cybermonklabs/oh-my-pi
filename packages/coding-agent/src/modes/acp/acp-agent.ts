@@ -106,6 +106,7 @@ import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import type { AcpSessionRequest } from "./acp-mode";
 import {
+	boundSessionUpdate,
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
@@ -1364,7 +1365,7 @@ export class AcpAgent implements Agent {
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
 		this.#applyModeChange(record, params.modeId);
-		await this.#connection.sessionUpdate({
+		await this.#sendUpdate({
 			sessionId: record.protocolSessionId,
 			update: this.#buildCurrentModeUpdate(record.session),
 		});
@@ -1396,7 +1397,7 @@ export class AcpAgent implements Agent {
 		// `current_mode_update` notification that `setSessionMode` emits so
 		// ACP clients tracking session-mode state see a consistent transition.
 		if (params.configId === MODE_CONFIG_ID) {
-			await this.#connection.sessionUpdate({
+			await this.#sendUpdate({
 				sessionId: record.protocolSessionId,
 				update: this.#buildCurrentModeUpdate(record.session),
 			});
@@ -1822,7 +1823,7 @@ export class AcpAgent implements Agent {
 				await this.#waitForPromptEventHandlers(record);
 			},
 			notifyTitleChanged: async () => {
-				await this.#connection.sessionUpdate({
+				await this.#sendUpdate({
 					sessionId: record.protocolSessionId,
 					update: {
 						sessionUpdate: "session_info_update",
@@ -2672,6 +2673,16 @@ export class AcpAgent implements Agent {
 		});
 	}
 
+	/** Send one session update to the client, within the line length a client can read. */
+	#sendUpdate(notification: SessionNotification): Promise<void> {
+		const pieces = boundSessionUpdate(notification);
+		// The usual single update adds no step of its own: the order of a turn's end depends on when it is sent.
+		if (pieces.length === 1) return this.#connection.sessionUpdate(pieces[0]);
+		// Every piece is queued before the first await, so no other update lands between them.
+		return Promise.all(pieces.map(piece => this.#connection.sessionUpdate(piece))).then(() => undefined);
+	}
+
+
 	/** Send the session updates an event maps to, for a client prompt's turn and an agent turn alike. */
 	async #deliverTurnEvent(
 		record: ManagedSessionRecord,
@@ -2703,7 +2714,7 @@ export class AcpAgent implements Agent {
 			cwd: record.session.sessionManager.getCwd(),
 			resolveImageData: resolveImageDataForAcp,
 		})) {
-			const delivery = this.#connection.sessionUpdate(notification);
+			const delivery = this.#sendUpdate(notification);
 			if (streamedAssistantError) {
 				// Resolves true only once the error chunk actually reached the
 				// client — a failed delivery keeps the agent_end fallback armed.
@@ -2757,7 +2768,7 @@ export class AcpAgent implements Agent {
 			return;
 		}
 		progress.textEmitted = true;
-		await this.#connection.sessionUpdate({
+		await this.#sendUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "agent_message_chunk",
@@ -2796,7 +2807,7 @@ export class AcpAgent implements Agent {
 		if (!errorMessage || isSilentAbort(lastAssistant)) {
 			return;
 		}
-		await this.#connection.sessionUpdate({
+		await this.#sendUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "agent_message_chunk",
@@ -2970,7 +2981,7 @@ export class AcpAgent implements Agent {
 		if (!text) {
 			return;
 		}
-		await this.#connection.sessionUpdate({
+		await this.#sendUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "agent_message_chunk",
@@ -3037,7 +3048,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #pushConfigOptionUpdate(record: ManagedSessionRecord): Promise<void> {
-		await this.#connection.sessionUpdate({
+		await this.#sendUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "config_option_update",
@@ -3253,7 +3264,7 @@ export class AcpAgent implements Agent {
 			autosaveFailed = true;
 		}
 		try {
-			await this.#connection.sessionUpdate({
+			await this.#sendUpdate({
 				sessionId: record.protocolSessionId,
 				update: this.#buildCurrentModeUpdate(session),
 			});
@@ -3430,7 +3441,7 @@ export class AcpAgent implements Agent {
 			const recovery = oauthCapable
 				? `until it is reauthorized (/mcp reauth ${name}) or the client restarts the session`
 				: "until the client restarts the session";
-			await this.#connection.sessionUpdate({
+			await this.#sendUpdate({
 				sessionId,
 				update: {
 					sessionUpdate: "agent_message_chunk",
@@ -3441,14 +3452,14 @@ export class AcpAgent implements Agent {
 				},
 			});
 		}
-		await this.#connection.sessionUpdate({
+		await this.#sendUpdate({
 			sessionId,
 			update: {
 				sessionUpdate: "available_commands_update",
 				availableCommands: await this.#buildAvailableCommands(record.session),
 			},
 		});
-		await this.#connection.sessionUpdate({
+		await this.#sendUpdate({
 			sessionId,
 			update: {
 				sessionUpdate: "session_info_update",
@@ -3459,7 +3470,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #emitAvailableCommandsUpdate(record: ManagedSessionRecord): Promise<void> {
-		await this.#connection.sessionUpdate({
+		await this.#sendUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "available_commands_update",
@@ -3490,7 +3501,7 @@ export class AcpAgent implements Agent {
 		const contextUsage = record.session.getContextUsage();
 		if (contextUsage) {
 			const usageStats = record.session.sessionManager.getUsageStatistics();
-			await this.#connection.sessionUpdate({
+			await this.#sendUpdate({
 				sessionId,
 				update: {
 					sessionUpdate: "usage_update",
@@ -3501,7 +3512,7 @@ export class AcpAgent implements Agent {
 			});
 		}
 
-		await this.#connection.sessionUpdate({
+		await this.#sendUpdate({
 			sessionId,
 			update: {
 				sessionUpdate: "session_info_update",
@@ -3599,7 +3610,7 @@ export class AcpAgent implements Agent {
 				replayedToolCallIds,
 				replayedToolCallArgs,
 			)) {
-				await this.#connection.sessionUpdate(notification);
+				await this.#sendUpdate(notification);
 			}
 		}
 	}

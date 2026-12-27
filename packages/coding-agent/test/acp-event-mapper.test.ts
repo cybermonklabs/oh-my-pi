@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentSideConnection, SessionNotification } from "@oh-my-pi/pi-utils/acp";
+import { type AgentSideConnection, type SessionNotification, zSessionNotification } from "@oh-my-pi/pi-utils/acp";
 
 const arkSessionNotification = type({
 	sessionId: "string",
@@ -18,10 +18,13 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import {
+	ACP_LINE_BYTE_LIMIT,
+	boundSessionUpdate,
 	buildToolCallStartUpdate,
 	mapAgentSessionEventToAcpSessionUpdates,
 	mapToolKind,
 	normalizeReplayToolArguments,
+	WIRE_TRUNCATED_META_KEY,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1288,5 +1291,180 @@ describe("ACP event mapper", () => {
 			kind: "edit",
 			locations: [{ path: path.resolve("/repo", "src/foo.ts") }],
 		});
+	});
+});
+
+describe("the line length an ACP client can read", () => {
+	const MIB = 1024 * 1024;
+	/** Base64 length of one image at the default resize budget of 500 KiB. */
+	const DEFAULT_IMAGE = 682_668;
+	const picture = (length: number) => ({ type: "image", data: "A".repeat(length), mimeType: "image/png" });
+	const chunkKinds = ["agent_message_chunk", "agent_thought_chunk", "user_message_chunk"] as const;
+
+	/** Bounds an update as the agent does before it sends one, and checks each line that leaves. */
+	function send(update: SessionNotification["update"]): Array<Record<string, unknown>> {
+		return boundSessionUpdate({ sessionId: "session-1", update }).map(params => {
+			const line = `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params })}\n`;
+			expect(Buffer.byteLength(line)).toBeLessThanOrEqual(ACP_LINE_BYTE_LIMIT);
+			expect(zSessionNotification.safeParse(params).success).toBe(true);
+			return params.update as unknown as Record<string, unknown>;
+		});
+	}
+
+	function sendToolResult(result: unknown): Record<string, unknown> {
+		const [notification] = mapAgentSessionEventToAcpSessionUpdates(
+			{
+				type: "tool_execution_end",
+				toolCallId: "tc-1",
+				toolName: "probe",
+				result,
+				isError: false,
+			} as AgentSessionEvent,
+			"session-1",
+		);
+		return send(notification!.update)[0]!;
+	}
+
+	function truncationOf(update: Record<string, unknown>) {
+		const meta = update._meta as Record<string, unknown> | undefined;
+		return meta?.[WIRE_TRUNCATED_META_KEY] as
+			| { limit: number; originalBytes: number; parts: Array<{ path: string; bytes: number }> }
+			| undefined;
+	}
+	const cutPaths = (update: Record<string, unknown>) => truncationOf(update)?.parts.map(part => part.path);
+
+	it("sends an update under the limit as it is", () => {
+		const notification: SessionNotification = {
+			sessionId: "session-1",
+			update: {
+				sessionUpdate: "tool_call_update",
+				toolCallId: "tc-1",
+				rawOutput: { content: [picture(DEFAULT_IMAGE), picture(DEFAULT_IMAGE)] },
+				content: [picture(DEFAULT_IMAGE), picture(DEFAULT_IMAGE)].map(image => ({
+					type: "content" as const,
+					content: image as { type: "image"; data: string; mimeType: string },
+				})),
+			},
+		};
+		const sent = boundSessionUpdate(notification);
+		expect(sent).toHaveLength(1);
+		expect(sent[0]).toBe(notification);
+	});
+
+	it("keeps the pictures an editor shows and cuts their second copy", () => {
+		const pictures = Array.from({ length: 5 }, () => picture(DEFAULT_IMAGE));
+		const update = sendToolResult({ content: pictures, details: { page: 3 } });
+		expect(update.content).toEqual(pictures.map(content => ({ type: "content", content })));
+		expect(update.rawOutput).toEqual({
+			content: pictures.map(image => ({ ...image, data: "" })),
+			details: { page: 3 },
+		});
+		expect(cutPaths(update)).toEqual([0, 1, 2, 3, 4].map(index => `rawOutput.content[${index}].data`));
+	});
+
+	it("drops a picture no line can hold and says which one", () => {
+		const huge = picture(12 * MIB);
+		const result = {
+			content: [{ type: "text", text: "saved" }, huge, picture(100)],
+			details: { serverName: "shots", rawContent: [huge] },
+		};
+		const update = sendToolResult(result);
+		expect(update.content).toEqual([
+			{ type: "content", content: { type: "text", text: "saved" } },
+			{ type: "content", content: picture(100) },
+		]);
+		expect(update).toMatchObject({
+			toolCallId: "tc-1",
+			status: "completed",
+			rawOutput: { details: { serverName: "shots" } },
+		});
+		expect(truncationOf(update)).toEqual({
+			limit: ACP_LINE_BYTE_LIMIT,
+			originalBytes: expect.any(Number),
+			parts: [
+				{ path: "rawOutput.content[1].data", bytes: 12 * MIB },
+				{ path: "rawOutput.details.rawContent[0].data", bytes: 12 * MIB },
+				{ path: "content[1]", bytes: expect.any(Number) },
+			],
+		});
+		expect(truncationOf(update)!.originalBytes).toBeGreaterThan(36 * MIB);
+		// The conversation holds these same objects.
+		expect(result.content[1]).toBe(huge);
+		expect(huge.data).toHaveLength(12 * MIB);
+		expect(result.details.rawContent[0]).toBe(huge);
+	});
+
+	it("cuts the text of a written file and the diff of an edit, and keeps how each begins", () => {
+		const args = { path: "src/big.txt", content: `first line\n${"x".repeat(12 * MIB)}` };
+		const [call] = send(buildToolCallStartUpdate({ toolCallId: "tc-1", toolName: "write", args, cwd: "/repo" }));
+		expect(cutPaths(call!)).toEqual(["rawInput.content"]);
+		expect(call).toMatchObject({ title: "write: src/big.txt", rawInput: { path: "src/big.txt" } });
+		expect((call!.rawInput as typeof args).content).toStartWith("first line\nxxx");
+		expect(args.content).toHaveLength(12 * MIB + 11);
+
+		const result = {
+			content: [{ type: "text", text: "[big.txt#A1B2]" }],
+			details: { path: "src/big.txt", diff: `+first\n${"+y\n".repeat(4 * MIB)}` },
+		};
+		const update = sendToolResult(result);
+		expect(cutPaths(update)).toEqual(["rawOutput.details.diff"]);
+		expect((update.rawOutput as typeof result).details.diff).toStartWith("+first\n+y\n");
+		expect(result.details.diff).toHaveLength(12 * MIB + 7);
+	});
+
+	it("drops raw output made of too many small parts to shorten", () => {
+		const rows = Array.from({ length: 400_000 }, (_, index) => ({ id: index, name: `row ${index}` }));
+		const update = sendToolResult({ content: [{ type: "text", text: "rows" }], details: { rows } });
+		expect(update).not.toHaveProperty("rawOutput");
+		expect(update.content).toEqual([{ type: "content", content: { type: "text", text: "rows" } }]);
+		expect(cutPaths(update)).toEqual(["rawOutput"]);
+
+		// Short enough once shortened, but too many cuts to name.
+		const long = Array.from({ length: 40 }, () => "z".repeat(200_000));
+		const many = sendToolResult({ content: [{ type: "text", text: "long" }], details: { long } });
+		expect(many).not.toHaveProperty("rawOutput");
+		expect(cutPaths(many)).toEqual(["rawOutput"]);
+	});
+
+	it("sends long text whole, as several chunks of one message", () => {
+		// The odd first character puts a surrogate pair across every even offset, and a control character
+		// takes six bytes in JSON.
+		const text = `a${"😀\u0001é\n".repeat(600_000)}`;
+		for (const sessionUpdate of chunkKinds) {
+			const chunks = send({ sessionUpdate, content: { type: "text", text }, messageId: "message-1" });
+			expect(chunks.length).toBeGreaterThan(1);
+			const pieces = chunks.map(chunk => (chunk.content as { text: string }).text);
+			expect(pieces.join("") === text).toBe(true);
+			expect(pieces.every(piece => piece.isWellFormed())).toBe(true);
+			for (const chunk of chunks) {
+				expect(chunk).toMatchObject({ sessionUpdate, messageId: "message-1" });
+				expect(chunk).not.toHaveProperty("_meta");
+			}
+		}
+	});
+
+	it("marks the message chunk whose picture no line can hold", () => {
+		const [chunk] = send({
+			sessionUpdate: "agent_message_chunk",
+			content: { type: "image", data: "A".repeat(6 * MIB), mimeType: "image/png" },
+			messageId: "message-1",
+		});
+		expect(chunk).toMatchObject({ messageId: "message-1", content: { type: "text", text: "" } });
+		expect(cutPaths(chunk!)).toEqual(["content"]);
+	});
+
+	it("bounds an update with no tool call and no message in it", () => {
+		const entries = Array.from({ length: 200_000 }, (_, index) => ({
+			content: `step ${index}`,
+			priority: "medium" as const,
+			status: "pending" as const,
+		}));
+		const [plan] = send({ sessionUpdate: "plan", entries });
+		expect(plan).toMatchObject({ sessionUpdate: "plan", entries: [] });
+		expect(cutPaths(plan!)).toEqual(["entries"]);
+
+		const [info] = send({ sessionUpdate: "session_info_update", title: "t".repeat(6 * MIB) });
+		expect(info!.title).toBe("t".repeat(4_000));
+		expect(cutPaths(info!)).toEqual(["title"]);
 	});
 });

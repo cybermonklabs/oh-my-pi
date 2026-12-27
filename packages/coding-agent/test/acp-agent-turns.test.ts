@@ -5,7 +5,8 @@
  * job becomes is decided there.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import { Agent, type AgentOptions } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -17,6 +18,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { ACP_LINE_BYTE_LIMIT, WIRE_TRUNCATED_META_KEY } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -80,6 +82,8 @@ async function openSession(options: {
 	responses?: MockHandler[];
 	streamFn?: AgentOptions["streamFn"];
 	extension?: (pi: ExtensionAPI) => void;
+	/** Tools the model can call. */
+	tools?: AgentTool[];
 	/** Holds back each notification until it resolves. */
 	gate?: (sent: Sent) => Promise<void> | void;
 	/** Sees each session event before the ACP agent does. */
@@ -112,11 +116,12 @@ async function openSession(options: {
 			initialState: {
 				model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
 				systemPrompt: ["Test"],
-				tools: [],
+				tools: options.tools ?? [],
 			},
 			convertToLlm,
 			streamFn: options.streamFn ?? mock.stream,
 		}),
+		toolRegistry: new Map(options.tools?.map(tool => [tool.name, tool])),
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
 		modelRegistry,
@@ -717,6 +722,53 @@ describe("ACP steering into an agent turn", () => {
 		await harness.prompt("CHANGE COURSE");
 		expect(harness.mock.calls).toHaveLength(2);
 		expect(JSON.stringify(harness.mock.calls[1].context.messages).split("CHANGE COURSE")).toHaveLength(2);
+	});
+});
+
+describe("a tool call too long for one line to the client", () => {
+	it("is cut for the client and whole in the model's next request", async () => {
+		const asked = `ask ${"i".repeat(5 * 1024 * 1024)}`;
+		const found = `found ${"o".repeat(5 * 1024 * 1024)}`;
+		const harness = await openSession({
+			tools: [
+				{
+					name: "lookup",
+					label: "Lookup",
+					description: "Looks a text up",
+					parameters: type({ query: "string" }),
+					execute: async () => ({ content: [{ type: "text", text: found }], details: { found } }),
+				},
+			],
+			responses: [
+				{ content: [{ type: "toolCall", id: "call-1", name: "lookup", arguments: { query: asked } }] },
+				{ content: ["done"] },
+			],
+		});
+		await harness.prompt("go");
+
+		const updates = harness.sent.flatMap(({ update }) => (update ? [update] : []));
+		for (const update of updates) {
+			const params = { sessionId: harness.sessionId, update };
+			const line = JSON.stringify({ jsonrpc: "2.0", method: "session/update", params });
+			expect(Buffer.byteLength(line)).toBeLessThan(ACP_LINE_BYTE_LIMIT);
+		}
+		const cuts = updates.flatMap(({ _meta }) => {
+			const mark = _meta?.[WIRE_TRUNCATED_META_KEY] as { parts: Array<{ path: string }> } | undefined;
+			return mark ? [mark.parts.map(part => part.path)] : [];
+		});
+		expect(cuts).toEqual([
+			["rawInput.query", "title"],
+			["rawOutput.content[0].text", "rawOutput.details.found"],
+		]);
+
+		expect(harness.mock.calls).toHaveLength(2);
+		const messages = harness.mock.calls[1].context.messages;
+		const call = messages
+			.flatMap(message => (message.role === "assistant" ? message.content : []))
+			.find(block => block.type === "toolCall");
+		const result = messages.find(message => message.role === "toolResult");
+		expect(call?.arguments.query === asked).toBe(true);
+		expect(result?.content.some(block => block.type === "text" && block.text === found)).toBe(true);
 	});
 });
 

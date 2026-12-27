@@ -14,10 +14,11 @@
 
 - ACP: a provider error whose text happens to contain "refused", such as "connection refused", is no longer reported as the model refusing to answer
 - ACP: `session/load` and `session/resume` open a session that was stored in another directory in the directory the client names, instead of failing as cancelled
-- ACP: `session/load` and `session/resume` answer `-32002` with `data.reason` `unknown_session` for a session omp does not have, and `-32603` with `session_unreadable` for a stored one whose file is damaged
+- ACP: `session/load` and `session/resume` answer `-32002` with `data.reason` `unknown_session` for a session omp does not have, `-32603` with `session_unreadable` for a stored one whose file is damaged, and `-32603` with `model_unavailable` for one whose saved model is gone, which opens when the client names another model in `_meta.omp.model`
 - ACP: extensions get one `session_start` when a stored session is reopened, for that session, and can write to it there; before, `session_switch` reached them first in a runtime that was not ready, where `appendEntry` threw
 - ACP: an extension handler that throws, and an extension that fails to load, are now reported on stderr
 - ACP: `ctx.abort()` returns a promise that resolves once the turn has unwound, as in the other modes
+- ACP: no `session/update` or `session/request_permission` is longer than 4 MiB on the wire, also when `session/load` replays a session, so a client that bounds the line it reads no longer loses the agent to a picture from an MCP server, a large `write`, the diff of an edit (one that inserted 12 MiB sent a line of 14,360,999 bytes) or a long bash command. Longer message text goes out whole in several chunks of the same message. Anything else is cut, `rawOutput` and `rawInput` before the `content` an editor shows, and `_meta["omp/wireTruncated"]` says `limit`, `originalBytes` and the `path` and `bytes` of each cut. The model still gets all of it
 - `--resume <id>` now opens the session whose id is exactly `<id>` before one whose id or file name only starts with it, even when the listing puts that one first
 
 ## [18.18.6] - 2026-11-09

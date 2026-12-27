@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
+import { ACP_LINE_BYTE_LIMIT, WIRE_TRUNCATED_META_KEY } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import {
 	RequestError,
 	type AgentSideConnection,
@@ -87,5 +88,43 @@ describe("ACP client bridge permission requests", () => {
 		answer.promise = Promise.resolve(ALLOW_SELECTED);
 		const plain = bridge.requestPermission!({ ...TOOL_CALL }, OPTIONS);
 		await expect(plain).resolves.toEqual({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
+	});
+
+	it("keeps the request for a very long command within the line a client can read, and marks it", async () => {
+		let request: RequestPermissionRequest | undefined;
+		const connection = {
+			requestPermissionWithCancel(params: RequestPermissionRequest) {
+				request = params;
+				return { promise: Promise.resolve(ALLOW_SELECTED), cancel: () => {} };
+			},
+		} as unknown as AgentSideConnection;
+		const command = `echo hi # ${"z".repeat(6 * 1024 * 1024)}`;
+		const toolCall = {
+			...TOOL_CALL,
+			title: command,
+			rawInput: { command },
+			content: [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }],
+		};
+
+		await createAcpClientBridge(connection, "session-1", {}).requestPermission!(toolCall, OPTIONS);
+
+		const line = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/request_permission", params: request });
+		expect(Buffer.byteLength(line)).toBeLessThan(ACP_LINE_BYTE_LIMIT);
+		expect(request?.options).toEqual(OPTIONS);
+		// The user is asked to approve this text, so it must show that it goes on.
+		expect(request?.toolCall.content).toEqual([
+			{ type: "content", content: { type: "text", text: expect.stringMatching(/^\$ echo hi # z+…$/) } },
+		]);
+		expect(request?.toolCall._meta).toEqual({
+			[WIRE_TRUNCATED_META_KEY]: {
+				limit: ACP_LINE_BYTE_LIMIT,
+				originalBytes: expect.any(Number),
+				parts: ["rawInput.command", "title", "content[0].content.text"].map(path => ({
+					path,
+					bytes: expect.any(Number),
+				})),
+			},
+		});
+		expect(toolCall.rawInput.command).toBe(command);
 	});
 });

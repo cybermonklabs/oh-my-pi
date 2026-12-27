@@ -1,10 +1,12 @@
 import * as fs from "node:fs";
 import type {
+	RequestPermissionRequest,
 	SessionNotification,
 	SessionUpdate,
 	ToolCall,
 	ToolCallContent,
 	ToolCallLocation,
+	ToolCallUpdate,
 	ToolKind,
 } from "@oh-my-pi/pi-utils/acp";
 import { InternalUrlRouter } from "../../internal-urls/router";
@@ -1126,4 +1128,171 @@ function safeJsonStringify(value: unknown): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * Most bytes one line to the client may take. ACP cannot split a message over lines, and a client that
+ * bounds the line it reads closes the connection at a longer one. This holds several pictures at the
+ * default resize budget (500 KiB, 682,668 bytes of base64, each).
+ */
+export const ACP_LINE_BYTE_LIMIT = 4 * 1024 * 1024;
+
+/** The `_meta` key that names what was cut from an update, or from the tool call of a permission request. */
+export const WIRE_TRUNCATED_META_KEY = "omp/wireTruncated";
+
+/** Room for what the connection puts around the params: JSON-RPC version, method, request ID and newline. */
+const ACP_ENVELOPE_BYTES = 128;
+/** Most bytes a field may still take once its long strings are shortened, and most strings shortened in it. */
+const ACP_CUT_FIELD_BYTES = 1024 * 1024;
+const ACP_CUT_PARTS = 32;
+
+/** One cut: where it was, and the size of what stood there (a string's UTF-8 bytes, else its JSON's). */
+interface WireCut {
+	path: string;
+	bytes: number;
+}
+
+/**
+ * The notifications that carry one session update within {@link ACP_LINE_BYTE_LIMIT}. An update that
+ * fits is returned as it is. Longer message text goes out whole, as several chunks of the same message.
+ * Anything else is cut on a copy, because the update shares its objects with the conversation.
+ */
+export function boundSessionUpdate(notification: SessionNotification): SessionNotification[] {
+	const bytes = jsonByteLength(notification) + ACP_ENVELOPE_BYTES;
+	if (bytes <= ACP_LINE_BYTE_LIMIT) return [notification];
+	const { update } = notification;
+	if (
+		(update.sessionUpdate === "agent_message_chunk" ||
+			update.sessionUpdate === "agent_thought_chunk" ||
+			update.sessionUpdate === "user_message_chunk") &&
+		update.content.type === "text"
+	) {
+		const { content } = update;
+		// JSON writes one UTF-16 unit in at most six bytes.
+		const step = Math.floor((ACP_LINE_BYTE_LIMIT - (bytes - jsonByteLength(content.text)) - 2) / 6);
+		const pieces: SessionNotification[] = [];
+		for (let rest = content.text; rest.length > 0;) {
+			const text = headOf(rest, step);
+			pieces.push({ ...notification, update: { ...update, content: { ...content, text } } });
+			rest = rest.slice(text.length);
+		}
+		return pieces;
+	}
+	return [{ ...notification, update: cutToFit(update, notification) }];
+}
+
+/** A permission request within {@link ACP_LINE_BYTE_LIMIT}; its tool call is cut on a copy when it is longer. */
+export function boundPermissionRequest(request: RequestPermissionRequest): RequestPermissionRequest {
+	if (jsonByteLength(request) + ACP_ENVELOPE_BYTES <= ACP_LINE_BYTE_LIMIT) return request;
+	return { ...request, toolCall: cutToFit(request.toolCall, request) };
+}
+
+/**
+ * A copy of `original`, a part of `params`, cut until the line fits, with the cuts named in its `_meta`.
+ * `content` goes last: it is what an editor shows, and what a user reads before approving a call.
+ */
+function cutToFit<T extends SessionUpdate | ToolCallUpdate>(original: T, params: object): T {
+	const originalBytes = jsonByteLength(original);
+	const room = ACP_LINE_BYTE_LIMIT - ACP_ENVELOPE_BYTES - (jsonByteLength(params) - originalBytes);
+	const cut: Record<string, unknown> = JSON.parse(JSON.stringify(original));
+	const parts: WireCut[] = [];
+	cut._meta = {
+		...original._meta,
+		[WIRE_TRUNCATED_META_KEY]: { limit: ACP_LINE_BYTE_LIMIT, originalBytes, parts },
+	};
+	const tooLong = () => jsonByteLength(cut) > room;
+
+	for (const field of [
+		"rawOutput",
+		"rawInput",
+		"title",
+		"locations",
+		"entries",
+		"availableCommands",
+		"configOptions",
+	]) {
+		if (tooLong()) cutField(cut, field, parts);
+	}
+	if (tooLong()) cutContent(cut, parts, tooLong);
+	return cut as T;
+}
+
+/** Shortens the long strings of `update[field]`, or drops the field when that leaves too much of it. */
+function cutField(update: Record<string, unknown>, field: string, parts: WireCut[]): void {
+	const value = update[field];
+	if (value === undefined) return;
+	const cuts: WireCut[] = [];
+	const shortened = shortenStrings(value, field, cuts);
+	if (cuts.length <= ACP_CUT_PARTS && jsonByteLength(shortened) <= ACP_CUT_FIELD_BYTES) {
+		update[field] = shortened;
+		parts.push(...cuts);
+		return;
+	}
+	parts.push({ path: field, bytes: jsonByteLength(value) });
+	// ACP requires the lists of the updates that carry one; the raw values are optional.
+	if (Array.isArray(value)) update[field] = [];
+	else delete update[field];
+}
+
+function shortenStrings(value: unknown, path: string, cuts: WireCut[]): unknown {
+	if (typeof value === "string") {
+		if (value.length <= ACP_TEXT_LIMIT) return value;
+		cuts.push({ path, bytes: Buffer.byteLength(value) });
+		return headOf(value, ACP_TEXT_LIMIT);
+	}
+	if (Array.isArray(value)) return value.map((item, index) => shortenStrings(item, `${path}[${index}]`, cuts));
+	if (typeof value !== "object" || value === null) return value;
+	return Object.fromEntries(
+		Object.entries(value).map(([key, item]) => {
+			const short = shortenStrings(item, `${path}.${key}`, cuts);
+			// The first part of a picture or of a file is not one.
+			const binary = key === "blob" || (key === "data" && "mimeType" in value);
+			return [key, binary && short !== item ? "" : short];
+		}),
+	);
+}
+
+/** Shortens the texts of a tool call's content, then drops its largest blocks until the line fits. */
+function cutContent(update: Record<string, unknown>, parts: WireCut[], tooLong: () => boolean): void {
+	const { content } = update;
+	if (!Array.isArray(content)) {
+		if (content === undefined) return;
+		// A message chunk must have content, and part of a picture is not one.
+		parts.push({ path: "content", bytes: jsonByteLength(content) });
+		update.content = { type: "text", text: "" };
+		return;
+	}
+	const blocks = content.map((block: ToolCallContent, index) => {
+		if (block.type !== "content" || block.content.type !== "text") return block;
+		const { text } = block.content;
+		if (text.length <= ACP_TEXT_LIMIT) return block;
+		parts.push({ path: `content[${index}].content.text`, bytes: Buffer.byteLength(text) });
+		return textToolCallContent(limitText(text));
+	});
+	update.content = blocks;
+	const largestFirst = blocks
+		.map((block, index) => ({ index, bytes: jsonByteLength(block) }))
+		.sort((a, b) => b.bytes - a.bytes);
+	const dropped = new Set<number>();
+	for (const { index, bytes } of largestFirst) {
+		if (!tooLong()) return;
+		if (dropped.size === ACP_CUT_PARTS) {
+			parts.push({ path: "content", bytes: jsonByteLength(content) });
+			update.content = [];
+			return;
+		}
+		dropped.add(index);
+		parts.push({ path: `content[${index}]`, bytes });
+		update.content = blocks.filter((_, position) => !dropped.has(position));
+	}
+}
+
+/** The first `length` UTF-16 units of `text`, one fewer where that would split a character in two. */
+function headOf(text: string, length: number): string {
+	const splits = text.length > length && (text.charCodeAt(length - 1) & 0xfc00) === 0xd800;
+	return text.slice(0, splits ? length - 1 : length);
+}
+
+function jsonByteLength(value: unknown): number {
+	return Buffer.byteLength(JSON.stringify(value));
 }
