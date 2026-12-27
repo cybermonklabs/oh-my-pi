@@ -1982,10 +1982,9 @@ export class SelectorController {
 										? await storage.acquireSessionClaim(session.id, session.path)
 										: storage.claimSession
 											? storage.claimSession(session.id, session.path)
-											: // A store that takes no ownership lease answers no claim: rename only a
-												// journal a live agent loop of this process holds, since another omp
-												// process may be writing any other.
-												SessionManager.holdsJournalForWriting(session.path, storage)
+											: // A store that answers no claim leaves the rename to judge the journal
+												// itself ({@link SessionManager.mayWriteUnclaimedJournal}).
+												SessionManager.mayWriteUnclaimedJournal(session.path, storage)
 												? () => {}
 												: null;
 									if (!claim) {

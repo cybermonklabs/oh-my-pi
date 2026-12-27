@@ -8612,10 +8612,21 @@ export class InteractiveMode implements InteractiveModeContext {
 			...resolveCliEntryCmd(),
 			...restartArgv(
 				process.argv.slice(2),
-				sessionFile ? path.resolve(sessionFile) : undefined,
+				// The key as the store keeps it, not a resolved path: on a store that keeps keys as given,
+				// resolving one names a different session.
+				sessionFile ? this.sessionManager.relaunchSessionSource() : undefined,
 				activeProfile ? { "--profile": true } : undefined,
 			),
 		];
+		// The launch's `--allow-unleased-resume` is dropped with the other one-shot selectors, since the restart
+		// reopens whichever session this process holds now, not the one the launch named. It comes back only for
+		// the session the consent was actually given for, and carrying that session's id with it: the relaunch
+		// names the session by key, and a store that keeps keys as given can hold another session at that key by
+		// the time the new process opens it, so the new process checks the id before it honours the opt-in. A
+		// `/new` since the launch starts the next process with no opt-in at all.
+		if (sessionFile && this.sessionManager.resumedWithUnleasedConsent()) {
+			cmd.push(`--allow-unleased-resume=${this.sessionManager.getSessionId()}`);
+		}
 		if (activeProfile) cmd.push("--profile", activeProfile);
 		await postmortem.cleanup();
 		await postmortem.drainStdout();

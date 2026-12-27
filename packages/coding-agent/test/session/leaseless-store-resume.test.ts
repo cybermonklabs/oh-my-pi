@@ -622,3 +622,63 @@ describe.skipIf(!REDIS_URL)("a subagent transcript on a store that takes no owne
 		expect(() => revived.claimForWriting({ entryPoint: true })).toThrow(refusal(sub.id));
 	});
 });
+
+describe.skipIf(!REDIS_URL)("a write aimed at a path on a store that takes no ownership lease", () => {
+	it("vouches for the key its writer holds, not for another key of the store that resolves alike", async () => {
+		const dir = scratch();
+		const storage = await sharedStore();
+		const storageBefore = defaultSessionStorage();
+		cleanups.push(() => setDefaultSessionStorage(storageBefore));
+		setDefaultSessionStorage(storage);
+		const own = await stored(storage, dir.path());
+		// A second key of the store whose path resolves to the first one's. Redis keeps keys as given, so these
+		// are two sessions, and this one is another process's: its header names an id of its own.
+		const twin = `${path.dirname(own.file)}/./${path.basename(own.file)}`;
+		expect(path.resolve(twin)).toBe(path.resolve(own.file));
+		const foreign = Bun.randomUUIDv7();
+		await storage.writeText(twin, transcript(foreign, "stored", dir.path()));
+		await storage.drain();
+
+		const manager = await SessionManager.open(own.file, path.dirname(own.file), storage, {
+			suppressBreadcrumb: true,
+		});
+		cleanups.push(() => manager.close());
+		manager.claimForWriting({ allowUnleasedResume: true, entryPoint: true });
+
+		// The control: this writer does vouch for the key it holds, so a refusal below is about the key and not
+		// about the gate being shut for everything.
+		expect(SessionManager.holdsJournalForWriting(own.file, storage)).toBe(true);
+		expect(SessionManager.holdsJournalForWriting(twin, storage)).toBe(false);
+		expect(
+			await SessionManager.appendCustomEntriesToFile(foreign, twin, [{ customType: "probe", data: {} }], storage),
+		).toBe("refused");
+		expect(await SessionManager.renameSessionTitle(twin, "a foreign title")).toBeNull();
+		expect(await storage.readText(twin)).toBe(transcript(foreign, "stored", dir.path()));
+	});
+});
+
+describe.skipIf(!REDIS_URL)("a fork of a session resumed with the opt-in", () => {
+	it("keeps no consent for the session it forked off, so a switch back to it is refused", async () => {
+		const dir = scratch();
+		const storage = await sharedStore();
+		const { id, file } = await stored(storage, dir.path());
+		const manager = await SessionManager.open(file, path.dirname(file), storage, {
+			suppressBreadcrumb: true,
+			allowUnleasedResume: true,
+		});
+		cleanups.push(() => manager.close());
+		await appendTurn(manager);
+		// The control: while this manager holds the session its opt-in was for, reopening that session is allowed,
+		// so the refusal below is the fork's doing and not a switch this manager could never make.
+		await manager.setSessionFile(file, { entryPoint: true });
+		expect(manager.getSessionId()).toBe(id);
+
+		// A fork mints a new session; the opt-in that opened its source was for the source alone. This manager
+		// took no writer claim, which is the path whose only leaseless check is the stored consent.
+		const forked = await manager.fork();
+		expect(forked).toBeDefined();
+		expect(manager.getSessionId()).not.toBe(id);
+
+		await expect(manager.setSessionFile(file, { entryPoint: true })).rejects.toThrow(refusal(id));
+	});
+});

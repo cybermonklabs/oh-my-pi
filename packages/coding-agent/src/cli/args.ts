@@ -6,6 +6,7 @@ import { $env, APP_NAME } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { MotionMode } from "../config/motion-presets";
 import type { ServiceTierOpenAISettingValue } from "../config/service-tier";
+import type { UnleasedResumeConsent } from "../session/session-storage";
 import type { ApprovalMode } from "../tools/approval";
 import { CLI_THINKING_LEVELS, type ConfiguredThinkingLevel, parseCliThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
@@ -62,10 +63,13 @@ export interface Args {
 	resume?: string | true;
 	resumeInCwd?: boolean;
 	/**
-	 * `--allow-unleased-resume`: this command's explicit opt-in to resume a session on a store that takes no ownership
-	 * lease (Redis, a module's store), where another omp process could write the same session.
+	 * `--allow-unleased-resume[=<session id>]`: this command's explicit opt-in to resume a session on a store that
+	 * takes no ownership lease (Redis, a module's store), where another omp process could write the same session.
+	 * Bare, it covers whatever session the command opens. With a session id it covers that session alone, which
+	 * is how a relaunch of a session carries its consent: the relaunch names the session by path, and the path
+	 * can name another session by the time the new process opens it.
 	 */
-	allowUnleasedResume?: boolean;
+	allowUnleasedResume?: UnleasedResumeConsent;
 	/**
 	 * `--restore`: resume the session {@link resume} names, then go on with what its last
 	 * process left unfinished (the turn it was in, the subagents it was running).
@@ -403,6 +407,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			result.resumeInCwd = true;
 		} else if (arg === "--allow-unleased-resume") {
 			result.allowUnleasedResume = true;
+		} else if (arg.startsWith("--allow-unleased-resume=")) {
+			result.allowUnleasedResume = arg.slice("--allow-unleased-resume=".length);
 		} else if (arg === "--from-claude") {
 			result.fromClaude = true;
 		} else if (arg === "--from-codex") {
