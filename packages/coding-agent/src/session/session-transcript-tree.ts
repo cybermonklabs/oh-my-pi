@@ -21,6 +21,7 @@ import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { isEnoent, logger, TempDir, toError } from "@oh-my-pi/pi-utils";
 import type { SessionStorageFullRead } from "./indexed-session-storage";
+import { ARCHIVED_SESSION_SUFFIX } from "./session-archive";
 import { SESSION_TITLE_SLOT_BYTES, type SessionHeader } from "./session-entries";
 import { adoptedSessionHeader, transcriptByteChunks } from "./session-loader";
 import {
@@ -349,22 +350,40 @@ export class CarriedDestination {
 	}
 
 	/**
-	 * The collector follows directories, so a header naming the root cannot authorize a grandchild at a deeper
-	 * path. The store checks each ancestor and the target in the same operation that installs the new bytes.
-	 * The title travels in those bytes, also supplying the separately indexed title on keyed stores.
+	 * {@link tryPublishChild}, answering only with the destination it placed, or `undefined` when it placed nothing.
 	 */
 	async publishChild(
 		to: string,
 		body: CarriedBody,
 		previous: CarriedVersion | null,
 	): Promise<CarriedDestination | undefined> {
-		if (previous && previous.journal !== body.journal) return undefined;
+		const outcome = await this.tryPublishChild(to, body, previous);
+		return "placed" in outcome ? outcome.placed : undefined;
+	}
+
+	/**
+	 * Publish `body` at `to`, a direct child of this destination, and say why when nothing was placed.
+	 *
+	 * The collector follows directories, so a header naming the root cannot authorize a grandchild at a deeper
+	 * path. The store checks each ancestor and the target in the same operation that installs the new bytes.
+	 * The title travels in those bytes, also supplying the separately indexed title on keyed stores. An archive of
+	 * the same name (`<name>.jsonl.gz`) shares the child's directory and its logical name, and the collector prefers
+	 * a live journal to it: an archive there of another journal refuses the publish as an occupied `to` does. That
+	 * check runs before the fenced write, as the move's own archive check does.
+	 */
+	async tryPublishChild(to: string, body: CarriedBody, previous: CarriedVersion | null): Promise<CarryOutcome> {
+		if (previous && previous.journal !== body.journal) return { refused: "journal" };
 		const stem = artifactsDirectoryFor(this.parent.path);
-		if (stem === null) return undefined;
+		if (stem === null) return { refused: "place" };
 		const prefix = artifactsKeyPrefix(stem);
-		if (!to.startsWith(prefix) || path.basename(to) !== to.slice(prefix.length)) return undefined;
+		if (!to.startsWith(prefix) || path.basename(to) !== to.slice(prefix.length)) return { refused: "place" };
 		const ancestors = [...this.ancestors, this.parent];
-		await this.storage.load?.({ paths: [to] });
+		const archive = to.endsWith(".jsonl") ? `${to.slice(0, -".jsonl".length)}${ARCHIVED_SESSION_SUFFIX}` : undefined;
+		await this.storage.load?.({ paths: archive === undefined ? [to] : [to, archive] });
+		if (archive !== undefined && (await this.storage.exists(archive))) {
+			const archived = await readCarriedBody(this.storage, archive).catch(() => undefined);
+			if (archived?.journal !== body.journal) return { refused: "destination" };
+		}
 		try {
 			await this.storage.writeTextAtomic(to, body.body, {
 				expectedSize: previous?.size ?? null,
@@ -372,16 +391,34 @@ export class CarriedDestination {
 				expectedAncestors: ancestors,
 			});
 		} catch (error) {
-			if (error instanceof SessionWriteConflictError) return undefined;
-			throw error;
+			if (!(error instanceof SessionWriteConflictError)) throw error;
+			if (ancestors.some(ancestor => ancestor.path === error.path)) return { refused: "ancestor" };
+			// The same journal at `to`, written by another writer of it (the child itself, once it followed its parent
+			// there): the destination holds this transcript, and nothing of it is lost.
+			const held = await readCarriedBody(this.storage, to).catch(() => undefined);
+			return { refused: held?.journal === body.journal ? "own" : "destination" };
 		}
-		return new CarriedDestination(
-			this.storage,
-			{ path: to, size: body.size, fingerprint: body.fingerprint },
-			ancestors,
-		);
+		return {
+			placed: new CarriedDestination(
+				this.storage,
+				{ path: to, size: body.size, fingerprint: body.fingerprint },
+				ancestors,
+			),
+		};
 	}
 }
+
+/**
+ * What {@link CarriedDestination.tryPublishChild} did: the destination it placed, or why it placed nothing. `journal`:
+ * the source is now another journal than the one this carry placed there before, so not this carry's to place.
+ * `place`: `to` is no direct child of the destination's own key. `own`: `to` holds this same journal already, from
+ * another writer of it. `destination`: `to`, or its archive, holds another journal or another body than the
+ * condition named. `ancestor`: an ancestor no longer holds the body the carry read or published, so its chain must be
+ * read again.
+ */
+export type CarryOutcome =
+	| { placed: CarriedDestination }
+	| { refused: "journal" | "place" | "own" | "destination" | "ancestor" };
 
 /**
  * Copy one pass and return the transcript's head, or `undefined` after a missing source is cleaned up. Publish

@@ -1796,9 +1796,11 @@ async function markUnreadDirectory(
 		source: directory,
 	};
 	const content = `${JSON.stringify(mark)}\n`;
-	let last = path.join(to, `${stem}.jsonl`);
+	// The key the store keeps beside `to` as `to` spells it (artifactKey): `path.join` would re-spell a keyed store's
+	// directory and put the mark in another key's tree.
+	let last = artifactKey(storage, to, `${stem}.jsonl`);
 	for (let n = 0; n < UNREAD_MARK_TRIES; n++) {
-		const target = path.join(to, `${n === 0 ? stem : `${stem}-${n}`}.jsonl`);
+		const target = artifactKey(storage, to, `${n === 0 ? stem : `${stem}-${n}`}.jsonl`);
 		last = target;
 		const made = await createUncopiedMark(storage, target, content);
 		if (made === "made") return undefined;

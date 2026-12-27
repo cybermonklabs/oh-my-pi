@@ -350,6 +350,11 @@ export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
 /**
+ * How many times one carry pass reads its destination again and retries when an ancestor changed under a publish
+ * (a title write on the root, say) before it marks what it still could not place.
+ */
+const CARRY_ANCESTOR_RETRIES = 2;
+/**
  * How an `entry_patch` record's line writes its data: a bigint as its decimal
  * string, and a value nested past `JSON.stringify`'s reach (an elided turn's
  * tool call) by the deep writer.
@@ -606,11 +611,18 @@ async function copySessionArtifactsNow(
 				recursive: true,
 				force: false,
 				errorOnExist: false,
-				// A collision continuation's transcripts go by its fenced carry, never by this copy.
+				// A collision continuation's transcripts go by its fenced carry, never by this copy. A JSONL file in a
+				// reserved folder (`local://` notes) is no transcript, and nothing else would copy it in that mode.
 				filter:
 					transcripts === "include"
 						? notJournalOrSidecar
-						: source => notJournalOrSidecar(source) && !TRANSCRIPT_ARTIFACT.test(source),
+						: source =>
+								path
+									.relative(sourceArtifactsDir, source)
+									.split(path.sep)
+									.some(name => RESERVED_AGENT_IDS.includes(name.toLowerCase()))
+									? notJournalOrSidecar(source) || TRANSCRIPT_ARTIFACT.test(source)
+									: notJournalOrSidecar(source) && !TRANSCRIPT_ARTIFACT.test(source),
 			});
 			// A fork keeps its source, so a journal it could not copy costs that journal rather than the copy. It
 			// is not nothing, though: the tree then holds less than the fork asked for, and a listing of it would
@@ -709,6 +721,14 @@ async function copySessionArtifactsNow(
  * A transcript another session wrote as a child of that same path cannot be told from this session's by anything
  * stored, so it is carried too; the copy replaces nothing and leaves the original, so the other session keeps its
  * own bytes either way. Failures are logged, never thrown.
+ *
+ * Every way a pass ends without placing one of this session's own journals marks it ({@link markUncarried}): a
+ * read or publish that throws, a pass that cannot list the tree, a publish an occupied destination or a place no
+ * key of the destination reaches refuses. An ancestor that changed under a publish (a title write on the root, say)
+ * is only marked when `markAncestorRefusals` is set: the caller reads the chain again and retries first, and says so
+ * on its last try. Not marked: a transcript whose header cannot be read (whose it is is unknown, and the next pass
+ * reads it again), one this carry placed already, and a destination that holds this same journal from another
+ * writer of it.
  */
 async function copyOwnChildTranscripts(
 	sourceSessionFile: string,
@@ -716,24 +736,16 @@ async function copyOwnChildTranscripts(
 	root: CarriedDestination,
 	storage: SessionStorage,
 	carried: Map<string, CarriedVersion>,
-): Promise<"carried" | "gone"> {
+	markAncestorRefusals: boolean,
+): Promise<{ status: "carried" | "gone"; ancestorRefused: boolean }> {
 	const sourceDir = artifactsDirectoryFor(sourceSessionFile);
 	const destinationDir = artifactsDirectoryFor(destinationSessionFile);
-	if (!sourceDir || !destinationDir) return "gone";
-	if (sameSessionKey(storage, sourceDir, destinationDir)) return "carried";
+	if (!sourceDir || !destinationDir) return { status: "gone", ancestorRefused: false };
+	if (sameSessionKey(storage, sourceDir, destinationDir)) return { status: "carried", ancestorRefused: false };
+	let ancestorRefused = false;
 	try {
 		await storage.refresh?.({ dirs: [sourceDir] });
-		const destinationPrefix = artifactsKeyPrefix(destinationDir);
-		// Where each key goes: the tree's own mapping, which knows the several spellings one directory has, rather
-		// than a prefix this function cuts off itself (see artifactsTreeKeys).
-		const places = new Map(
-			artifactsTreeKeys(storage, sourceDir, prefix => listTranscriptTree(storage, prefix))
-				// `rest` is a key's tail under the stem's prefix, which only holds for a key the prefix starts; a
-				// lister that resolves a key to another spelling gives one it does not, and no place under the
-				// destination can be made from that (see artifactsTreeKeys, session-storage.ts).
-				.filter(({ key, rest }) => rest !== "" && key.endsWith(rest))
-				.map(({ key, rest }) => [key, rest]),
-		);
+		const places = carriedJournalPlaces(storage, sourceDir, destinationDir);
 		// Every transcript stored under the path, with the session its header names as its parent.
 		const parents = new Map<string, string | undefined>();
 		for (const key of places.keys()) {
@@ -753,6 +765,9 @@ async function copyOwnChildTranscripts(
 				});
 			}
 		}
+		// A journal's place in the chain is its live name: an archive's children name the live journal their parent
+		// was, not the archive it became.
+		const liveName = (key: string) => (isArchivedSessionPath(key) ? key.slice(0, -".gz".length) : key);
 		// This session's own subtree, breadth first: the children of the path, then the children of each of those.
 		const own = new Set<string>();
 		for (let frontier = [sourceSessionFile]; frontier.length > 0;) {
@@ -761,7 +776,7 @@ async function copyOwnChildTranscripts(
 				if (own.has(key) || !parent) continue;
 				if (!frontier.some(file => sameSessionKey(storage, parent, file))) continue;
 				own.add(key);
-				next.push(key);
+				next.push(liveName(key));
 			}
 			frontier = next;
 		}
@@ -769,17 +784,17 @@ async function copyOwnChildTranscripts(
 		const keyOf = (key: string) => (storage instanceof FileSessionStorage ? path.resolve(key) : key);
 		const branches = new Map([[keyOf(sourceSessionFile), root]]);
 		for (const key of own) {
-			const rest = places.get(key);
+			const to = places.get(key);
 			const parent = parents.get(key);
-			if (rest === undefined || parent === undefined) continue;
+			if (to === undefined || parent === undefined) continue;
+			// A parent this pass could not place has marked itself, and its subtree with it.
 			const destinationParent = branches.get(keyOf(parent));
 			if (!destinationParent) continue;
 			const hasChildren = [...parents.values()].some(
-				other => other !== undefined && sameSessionKey(storage, other, key),
+				other => other !== undefined && sameSessionKey(storage, other, liveName(key)),
 			);
-			const to = `${destinationPrefix}${rest}`;
 			try {
-				const placed = await placeCarriedTranscript(
+				const outcome = await placeCarriedTranscript(
 					storage,
 					key,
 					to,
@@ -788,7 +803,21 @@ async function copyOwnChildTranscripts(
 					parent,
 					destinationParent,
 				);
-				if (placed && hasChildren) branches.set(keyOf(key), placed);
+				if ("placed" in outcome) {
+					if (hasChildren) branches.set(keyOf(liveName(key)), outcome.placed);
+					continue;
+				}
+				if (outcome.lost === undefined) continue;
+				if (outcome.lost === "ancestor") {
+					ancestorRefused = true;
+					if (!markAncestorRefusals) continue;
+				}
+				logger.warn("A carry could not place one of a session's own nested transcripts", {
+					key,
+					to,
+					refused: outcome.lost,
+				});
+				await markUncarried(storage, destinationSessionFile, path.dirname(to), key);
 			} catch (error) {
 				// One unreadable transcript is one branch, not the pass: the rest of the subtree is still carried,
 				// and this key is retried by the pass after this one. Until then the tree is short of it and of
@@ -804,7 +833,8 @@ async function copyOwnChildTranscripts(
 		// owner removed the tree, so there is nothing to look at here, now or ever, and this pair retires (see
 		// #carryChildrenOfUnpublishedMoves). A tree that is merely empty keeps the pair: a child of it may still
 		// publish, which is why the carry runs again at all.
-		return places.size === 0 && !storage.existsSync(sourceSessionFile) ? "gone" : "carried";
+		const gone = places.size === 0 && !storage.existsSync(sourceSessionFile);
+		return { status: gone ? "gone" : "carried", ancestorRefused };
 	} catch (error) {
 		logger.warn("Failed to copy a session's own nested transcripts", {
 			sourceSessionFile,
@@ -813,8 +843,41 @@ async function copyOwnChildTranscripts(
 		});
 		// The pass lost what it could not list or read, which nothing names: the tree says it is short.
 		await markUncarried(storage, destinationSessionFile, destinationDir, sourceDir);
-		return "carried";
+		return { status: "carried", ancestorRefused };
 	}
+}
+
+/**
+ * Where a carry from `sourceDir` to `destinationDir` puts each journal stored under the source, live (`*.jsonl`)
+ * or archived (`*.jsonl.gz`), by one spelling of the mapping: each range {@link artifactsTreeKeys} reads is listed
+ * and cut at the same prefix, so a key another spelling of the directory names is never cut at this one. On file
+ * storage, where every spelling names one file, each journal is taken once; on a store that keeps keys as given, two
+ * keys are two journals, and two of them with one destination both go to it (the second is refused and marked, or
+ * is the same journal). An archive goes to its live name: the carry publishes what it reads of it as a live journal,
+ * under the same fence. Where the live journal is beside it, the live one is the session's (the collector prefers
+ * it) and the archive stays.
+ */
+function carriedJournalPlaces(storage: SessionStorage, sourceDir: string, destinationDir: string): Map<string, string> {
+	const destinationPrefix = artifactsKeyPrefix(destinationDir);
+	const fileStorage = storage instanceof FileSessionStorage;
+	const places = new Map<string, string>();
+	const seen = new Set<string>();
+	for (const pattern of ["*.jsonl", `*${ARCHIVED_SESSION_SUFFIX}`]) {
+		const keys = artifactsTreeKeys(storage, sourceDir, prefix =>
+			listTranscriptTree(storage, prefix, pattern).filter(key => key.startsWith(prefix)),
+		);
+		for (const { key, rest } of keys) {
+			if (rest === "") continue;
+			const identity = fileStorage ? path.resolve(key) : key;
+			if (seen.has(identity)) continue;
+			seen.add(identity);
+			const archived = isArchivedSessionPath(rest);
+			// Live journals are listed first, so the live journal beside an archive is already seen.
+			if (archived && seen.has(identity.slice(0, -".gz".length))) continue;
+			places.set(key, `${destinationPrefix}${archived ? rest.slice(0, -".gz".length) : rest}`);
+		}
+	}
+	return places;
 }
 
 /**
@@ -841,14 +904,16 @@ async function markUncarried(
 }
 
 /**
- * Put the transcript at `from` at `to` for {@link copyOwnChildTranscripts}, and say whether `to` holds this
- * session's copy of it afterwards.
+ * Put the transcript at `from` at `to` for {@link copyOwnChildTranscripts}, and say what came of it: the destination
+ * it placed (from which the caller descends into its children), what it lost (`lost`: `ancestor`, an ancestor
+ * changed under the publish; `refused`, the destination is occupied by another journal or is no place a key of the
+ * destination reaches), or nothing (nothing to place, or nothing of this session's to place).
  *
- * {@link CarriedDestination.publishChild} requires a missing target or the last body this carry installed there,
+ * {@link CarriedDestination.tryPublishChild} requires a missing target or the last body this carry installed there,
  * and verifies the ancestor chain inside the same publish. When any of those conditions fails, the branch's
  * descendants stay where they are.
  *
- * No hint stands between a key something hangs from and its publish. The return value is not only "was there
+ * No hint stands between a key something hangs from and its publish. The placed destination is not only "was there
  * something to write": it is what lets the caller descend into this key's children, so it has to come from the
  * publish that proves whose the destination is, which is why a pass over an unchanged source still republishes the
  * same bytes under the same condition. The one exception decides nothing a store would: a key with nothing under
@@ -859,7 +924,8 @@ async function markUncarried(
  * What the carry promises about the body it publishes: every published body is a whole-record prefix of the source
  * as the pass read it, and a source that changes after that read is caught by a later pass — the carry converges
  * through repeated passes (every flush and the close) rather than taking one consistent snapshot. Against a
- * destination another writer owns it promises nothing, by design: that transcript is not this session's to write.
+ * destination another writer owns it writes nothing, by design: that transcript is not this session's to write, and
+ * the tree says it is short of this session's own.
  */
 async function placeCarriedTranscript(
 	storage: SessionStorage,
@@ -869,7 +935,7 @@ async function placeCarriedTranscript(
 	hasChildren: boolean,
 	expectedParent: string,
 	destinationParent: CarriedDestination,
-): Promise<CarriedDestination | undefined> {
+): Promise<{ placed: CarriedDestination } | { lost?: "ancestor" | "refused" }> {
 	const owned = carried.get(to);
 	let stat: { size: number; mtimeMs: number } | undefined;
 	try {
@@ -888,23 +954,34 @@ async function placeCarriedTranscript(
 		owned.source.size === stat.size &&
 		owned.source.mtimeMs === stat.mtimeMs
 	) {
-		return undefined;
+		return {};
 	}
 	const source = await readCarriedBody(storage, from);
 	// The header discovered in the scan can be stale. Validate the bytes that will actually be published.
-	if (!source) return undefined;
+	if (!source) return {};
 	const priorCopy = carried.get(from);
 	if (priorCopy) {
 		// A later carry can use the physical parent only while this is the exact copy we installed there.
-		if (source.size !== priorCopy.size || source.fingerprint.digest !== priorCopy.fingerprint.digest)
-			return undefined;
+		if (source.size !== priorCopy.size || source.fingerprint.digest !== priorCopy.fingerprint.digest) return {};
 	} else if (!source.parentSession || !sameSessionKey(storage, source.parentSession, expectedParent)) {
-		return undefined;
+		return {};
 	}
-	const placed = await destinationParent.publishChild(to, source, owned ?? null);
-	if (placed)
+	const outcome = await destinationParent.tryPublishChild(to, source, owned ?? null);
+	if ("placed" in outcome) {
 		carried.set(to, { size: source.size, fingerprint: source.fingerprint, journal: source.journal, source: stat });
-	return placed;
+		return outcome;
+	}
+	switch (outcome.refused) {
+		case "ancestor":
+			return { lost: "ancestor" };
+		case "destination":
+		case "place":
+			return { lost: "refused" };
+		default:
+			// `journal`: the source is now another journal than the one this carry placed; `own`: the destination
+			// holds this same journal from another writer of it. Neither is this session's loss.
+			return {};
+	}
 }
 
 /** Identity of each journal placed individually by the filesystem merge. */
@@ -1128,24 +1205,62 @@ async function destinationOccupancy(
 }
 
 /**
+ * A child session's journal as a store that keeps journals as keys holds it (SQL, Redis, memory), for the merge of
+ * the tool directory beside it: those journals are no files on disk, and the merge moves none of them.
+ */
+interface StoredJournals {
+	/** The key of the first journal of `names` the store holds in the directory `dir`, whatever its spelling. */
+	find(dir: string, names: readonly string[]): Promise<string | undefined>;
+	/** The session id the header at `key` names, if any. */
+	id(key: string): Promise<string | undefined>;
+}
+
+/** {@link StoredJournals} of `storage`, for a merge whose session's journals are keys of it. */
+function storedJournalsOf(storage: SessionStorage): StoredJournals {
+	return {
+		async find(dir, names) {
+			await storage.refresh?.({ dirs: [dir] });
+			for (const name of names) {
+				const [key] = storage.listFilesSync(dir, name);
+				if (key !== undefined) return key;
+			}
+			return undefined;
+		},
+		id: key => readSessionHeaderId(key, storage),
+	};
+}
+
+/**
+ * How {@link mergeDirectoryInto} treats journals: `includeTranscripts` false for a collision continuation, whose
+ * fenced carry places every transcript itself; `storedJournals` set when the session's journals are keys of a store
+ * rather than files, so a child's journal is looked up there.
+ */
+interface MergeScope {
+	includeTranscripts: boolean;
+	storedJournals: StoredJournals | undefined;
+}
+
+/**
  * Move `source`'s entries into `destination`, recursing into directories that
  * exist on both sides, then remove `source` once it is empty. Nothing at the
  * destination is ever replaced: an entry whose name — or, for `<id>.<tool>.log`
  * artifact files, whose id — is already taken stays at the source, as does one
  * whose move fails. A child session's directory also stays at the source if
- * this merge did not place its journal at the destination. Once moving has
- * begun this never throws, so the caller is never left with a session file
- * rolled back away from artifacts that already moved. Returns the entries
- * left at the source, each with its reason.
+ * this merge did not place its journal at the destination, or the destination
+ * holds another session's journal of that name, on disk or as a key of the
+ * store. Once moving has begun this never throws, so the caller is never left
+ * with a session file rolled back away from artifacts that already moved.
+ * Returns the entries left at the source, each with its reason.
  */
 async function mergeDirectoryInto(
 	source: string,
 	destination: string,
 	relocation: ArtifactRelocation,
-	includeTranscripts: boolean,
+	scope: MergeScope,
 	stranded: string[] = [],
 	prefix = "",
 ): Promise<string[]> {
+	const { includeTranscripts, storedJournals } = scope;
 	let { occupants, takenIds } = await destinationOccupancy(destination);
 	const strandedBefore = stranded.length;
 	const entries = await fs.promises.readdir(source, { withFileTypes: true });
@@ -1154,8 +1269,11 @@ async function mergeDirectoryInto(
 	// Place each journal before deciding whether its directory can follow it.
 	entries.sort((a, b) => Number(a.isDirectory()) - Number(b.isDirectory()));
 	for (const entry of entries) {
-		// A collision continuation's transcripts stay for its fenced carry, which places them itself.
-		if (!includeTranscripts && !entry.isDirectory() && TRANSCRIPT_ARTIFACT.test(entry.name)) continue;
+		// A collision continuation's transcripts stay for its fenced carry, which places them itself. A JSONL file
+		// in a reserved folder (`local://` notes) is no transcript: it moves as any artifact does.
+		if (!includeTranscripts && journalScope && !entry.isDirectory() && TRANSCRIPT_ARTIFACT.test(entry.name)) {
+			continue;
+		}
 		const from = path.join(source, entry.name);
 		const to = path.join(destination, entry.name);
 		const label = prefix + entry.name;
@@ -1179,21 +1297,38 @@ async function mergeDirectoryInto(
 				// The export collector associates a directory with its sibling journal,
 				// preferring a live file over its archive.
 				const journals = [`${entry.name}.jsonl`, `${entry.name}${ARCHIVED_SESSION_SUFFIX}`];
-				const sourceJournal = journals.find(name => sourceFiles.has(name));
-				const destinationJournal = await findExistingJournal(destination, journals);
-				// A collision continuation moves no journal here: its fenced carry places each one after the move, so
-				// a source journal with nothing at its destination name still lets its directory follow. A journal
-				// already at that name must be this source's own in both modes.
-				let owned = (sourceJournal === undefined || !includeTranscripts) && destinationJournal === undefined;
-				if (destinationJournal) {
-					const journalFile = path.join(destination, destinationJournal.name);
-					const sourceFile = sourceJournal ? path.join(source, sourceJournal) : undefined;
-					owned = await ownsMoveJournal(
-						sourceFile,
-						journalFile,
-						destinationJournal.stat,
-						relocation.get(journalFile),
-					);
+				let owned: boolean;
+				if (storedJournals) {
+					// A keyed store's journals are keys, and this merge places none of them: the store moves them
+					// after it, refusing a taken key, or a collision continuation's carry places them. So only a journal
+					// already at the destination decides, and it must name the source journal's session.
+					const destinationKey = await storedJournals.find(destination, journals);
+					if (destinationKey === undefined) owned = true;
+					else {
+						const sourceKey = await storedJournals.find(source, journals);
+						const [sourceId, destinationId] = await Promise.all([
+							sourceKey === undefined ? undefined : storedJournals.id(sourceKey),
+							storedJournals.id(destinationKey),
+						]);
+						owned = sourceId !== undefined && sourceId === destinationId;
+					}
+				} else {
+					const sourceJournal = journals.find(name => sourceFiles.has(name));
+					const destinationJournal = await findExistingJournal(destination, journals);
+					// A collision continuation moves no journal here: its fenced carry places each one after the move,
+					// so a source journal with nothing at its destination name still lets its directory follow. A
+					// journal already at that name must be this source's own in both modes.
+					owned = (sourceJournal === undefined || !includeTranscripts) && destinationJournal === undefined;
+					if (destinationJournal) {
+						const journalFile = path.join(destination, destinationJournal.name);
+						const sourceFile = sourceJournal ? path.join(source, sourceJournal) : undefined;
+						owned = await ownsMoveJournal(
+							sourceFile,
+							journalFile,
+							destinationJournal.stat,
+							relocation.get(journalFile),
+						);
+					}
 				}
 				if (!owned) {
 					stranded.push(`${label} (journal did not move)`);
@@ -1214,14 +1349,14 @@ async function mergeDirectoryInto(
 				if (isDirectory && !includeTranscripts) {
 					// A collision continuation never moves a directory whole: transcripts inside it stay for the carry.
 					await fs.promises.mkdir(to);
-					await mergeDirectoryInto(from, to, relocation, includeTranscripts, stranded, `${label}/`);
+					await mergeDirectoryInto(from, to, relocation, scope, stranded, `${label}/`);
 				} else if (isDirectory) {
 					try {
 						await moveEntryWithoutReplacing(from, to, true);
 					} catch (err) {
 						if (!isFsError(err) || err.code !== "EXDEV") throw err;
 						await fs.promises.mkdir(to);
-						await mergeDirectoryInto(from, to, relocation, includeTranscripts, stranded, `${label}/`);
+						await mergeDirectoryInto(from, to, relocation, scope, stranded, `${label}/`);
 					}
 				} else {
 					const journal = entry.isFile() && otherJournal !== undefined;
@@ -1230,7 +1365,7 @@ async function mergeDirectoryInto(
 					else if (journal) stranded.push(`${label} (journal changed during move)`);
 				}
 			} else if (occupant?.isDirectory() && isDirectory) {
-				await mergeDirectoryInto(from, to, relocation, includeTranscripts, stranded, `${label}/`);
+				await mergeDirectoryInto(from, to, relocation, scope, stranded, `${label}/`);
 			} else {
 				stranded.push(`${label} (${occupant === undefined ? "id" : "name"} taken)`);
 			}
@@ -1275,13 +1410,13 @@ async function relocateArtifactsDirectory(
 	source: string,
 	destination: string,
 	relocation: ArtifactRelocation,
-	includeTranscripts = true,
+	scope: MergeScope,
 ): Promise<"renamed" | "merged"> {
-	if (!includeTranscripts) {
+	if (!scope.includeTranscripts) {
 		await fs.promises.mkdir(destination, { recursive: true });
 		const [origin, occupant] = await Promise.all([fs.promises.lstat(source), fs.promises.lstat(destination)]);
 		if (!origin.isDirectory() || !occupant.isDirectory()) throw new Error("Cannot merge symlinked session artifacts");
-		const stranded = await mergeDirectoryInto(source, destination, relocation, false);
+		const stranded = await mergeDirectoryInto(source, destination, relocation, scope);
 		if (stranded.length) logger.warn("Session artifacts stayed at the source", { source, destination, stranded });
 		return "merged";
 	}
@@ -1306,7 +1441,7 @@ async function relocateArtifactsDirectory(
 			throw err;
 		}
 	}
-	const stranded = await mergeDirectoryInto(source, destination, relocation, true);
+	const stranded = await mergeDirectoryInto(source, destination, relocation, scope);
 	if (stranded.length > 0) {
 		logger.warn("Merged session artifacts into an existing directory; some entries left at source", {
 			source,
@@ -10334,7 +10469,11 @@ export class SessionManager {
 								oldArtifactsDir,
 								newArtifactsDir,
 								artifactRelocation,
-								!movedCarryJournal,
+								{
+									includeTranscripts: !movedCarryJournal,
+									storedJournals:
+										this.#storage instanceof FileSessionStorage ? undefined : storedJournalsOf(this.#storage),
+								},
 							);
 							artifactsRenamed = disposition === "renamed";
 						}
@@ -11908,35 +12047,75 @@ export class SessionManager {
 		try {
 			// Replay former destinations before their originals so a newer source body wins over an older copy.
 			const moves = this.#unpublishedMoves.toReversed();
-			let root: CarriedDestination | undefined;
-			try {
-				root = await CarriedDestination.readRoot(this.#storage, current, journal);
-			} catch (error) {
-				logger.warn("Failed to verify the destination of a transcript carry", {
-					current,
-					error: toError(error).message,
-				});
-				return;
-			}
-			if (!root) return;
-			// Each carry goes straight to the file this session holds now, never to a sibling it left in between: a
-			// path left after a second conflict is another session's too, and nothing of this session belongs there.
-			// The relative place of a child under a stem is its id, which a move does not change, so one hop is enough.
-			for (const move of moves) {
-				// A move or switch during a read can give the manager a different carry.
-				if (this.#carryJournal !== journal || this.#sessionFile !== current) return;
-				if (sameSessionKey(this.#storage, move.from, current)) continue;
-				if (
-					(await copyOwnChildTranscripts(move.from, current, root, this.#storage, this.#carriedVersions)) ===
-					"gone"
-				) {
-					const index = this.#unpublishedMoves.indexOf(move);
-					if (index !== -1) this.#unpublishedMoves.splice(index, 1);
+			// An ancestor that changed under a publish (a title write on the root) is read again and the pass retried;
+			// only the last try marks what it still could not place.
+			for (let attempt = 0; attempt <= CARRY_ANCESTOR_RETRIES; attempt++) {
+				const lastTry = attempt === CARRY_ANCESTOR_RETRIES;
+				let root: CarriedDestination | undefined;
+				try {
+					// A store that cannot compare bodies cannot fence a carry: nothing will ever be placed.
+					if (!this.#storage.comparesSessionBody) throw new Error("The session store cannot compare bodies");
+					root = await CarriedDestination.readRoot(this.#storage, current, journal);
+				} catch (error) {
+					logger.warn("Failed to verify the destination of a transcript carry", {
+						current,
+						error: toError(error).message,
+					});
+					await this.#markUncarriedMoves(moves, current);
+					return;
 				}
+				// No root, or another journal at the file: the tree is not this journal's to fill.
+				if (!root) return;
+				// Each carry goes straight to the file this session holds now, never to a sibling it left in between:
+				// a path left after a second conflict is another session's too, and nothing of this session belongs
+				// there. The relative place of a child under a stem is its id, which a move does not change, so one hop
+				// is enough.
+				let ancestorRefused = false;
+				for (const move of moves) {
+					// A move or switch during a read can give the manager a different carry.
+					if (this.#carryJournal !== journal || this.#sessionFile !== current) return;
+					if (sameSessionKey(this.#storage, move.from, current)) continue;
+					const pass = await copyOwnChildTranscripts(
+						move.from,
+						current,
+						root,
+						this.#storage,
+						this.#carriedVersions,
+						lastTry,
+					);
+					ancestorRefused ||= pass.ancestorRefused;
+					if (pass.status === "gone") {
+						const index = this.#unpublishedMoves.indexOf(move);
+						if (index !== -1) this.#unpublishedMoves.splice(index, 1);
+					}
+				}
+				if (!ancestorRefused) break;
 			}
 			// Gone pairs have been removed. A merely empty tree remains eligible for a late child.
 		} finally {
 			filled();
+		}
+	}
+
+	/**
+	 * Mark, in `current`'s tree, each path this journal left whose tree holds journals, when a pass could not verify
+	 * the destination it would carry them to: none of them is placed, and which are this session's is unknown until a
+	 * pass reads their headers, so the tree says it is short of each source as a whole ({@link markUncarried}).
+	 */
+	async #markUncarriedMoves(moves: ReadonlyArray<{ from: string }>, current: string): Promise<void> {
+		const destinationDir = artifactsDirectoryFor(current);
+		if (!destinationDir) return;
+		for (const move of moves) {
+			const sourceDir = artifactsDirectoryFor(move.from);
+			if (!sourceDir || sameSessionKey(this.#storage, sourceDir, destinationDir)) continue;
+			let holdsJournals = true;
+			try {
+				await this.#storage.refresh?.({ dirs: [sourceDir] });
+				holdsJournals = carriedJournalPlaces(this.#storage, sourceDir, destinationDir).size > 0;
+			} catch {
+				// A tree that cannot be listed may hold any journal: it is marked.
+			}
+			if (holdsJournals) await markUncarried(this.#storage, current, destinationDir, sourceDir);
 		}
 	}
 
