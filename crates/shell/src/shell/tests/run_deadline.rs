@@ -3,13 +3,15 @@
 //! status however slowly its output is taken; past the deadline, a consumer
 //! that takes nothing for `DRAIN_STALL` ends the drain, and the run says the
 //! output was dropped (`output_dropped`); a command still running at the
-//! deadline, or not yet started, times out.
+//! deadline, or not yet started, times out. A run with no deadline drains at
+//! its consumer's pace until it is aborted.
 //!
 //! The clock is paused, so every time below is the runtime's, not the
 //! machine's, and each line of output is read as a chunk of its own
 //! (`READ_LEN`), so the drain's length does not depend on how the pipe's
-//! bytes happen to be read. The drain-stall test and the close tests at the
-//! end are the exceptions (see there).
+//! bytes happen to be read. The slow-consumer and no-deadline tests off
+//! Linux, the drain-stall test and the close tests at the end are the
+//! exceptions (see there).
 
 use super::*;
 
@@ -40,16 +42,24 @@ impl Drop for OneReadPerLine {
 	}
 }
 
-/// A consumer that takes a chunk, then works on it for a second.
-fn slow_consumer<T: Send + 'static>(rx: flume::Receiver<T>) -> tokio::task::JoinHandle<Vec<T>> {
+/// A consumer that takes a chunk, then works on it for `pause`.
+fn pausing_consumer<T: Send + 'static>(
+	rx: flume::Receiver<T>,
+	pause: Duration,
+) -> tokio::task::JoinHandle<Vec<T>> {
 	tokio::spawn(async move {
 		let mut taken = Vec::new();
 		while let Ok(chunk) = rx.recv_async().await {
 			taken.push(chunk);
-			time::sleep(Duration::from_secs(1)).await;
+			time::sleep(pause).await;
 		}
 		taken
 	})
+}
+
+/// A consumer that takes a chunk, then works on it for a second.
+fn slow_consumer<T: Send + 'static>(rx: flume::Receiver<T>) -> tokio::task::JoinHandle<Vec<T>> {
+	pausing_consumer(rx, Duration::from_secs(1))
 }
 
 fn ten_chunks() -> Vec<String> {
@@ -60,14 +70,15 @@ fn ten_chunks() -> Vec<String> {
 /// consumer that takes its ten chunks a second apart. The drain outlasts the
 /// deadline; the run reports the command's status and every chunk.
 ///
-/// Linux only: on macOS and Windows each write to the run's output pipe goes
-/// to the descriptor's writer thread (`sys::fs::BlockingWriter`), a thread
-/// the paused clock does not wait for. While the shell waits for it to write
-/// a line, every task may be waiting, and the runtime then moves its clock
-/// on to the next timer: the deadline comes before the command has ended,
-/// and the run reads as timed out.
-#[cfg(target_os = "linux")]
-#[tokio::test(start_paused = true)]
+/// The clock is paused on Linux only. On macOS and Windows each write to the
+/// run's output pipe goes to the descriptor's writer thread
+/// (`sys::fs::BlockingWriter`), a thread the paused clock does not wait
+/// for: while the shell waits for it to write a line, every task may be
+/// waiting, and the runtime would move its clock on to the deadline before
+/// the command has ended. There the clock runs: the command has `DEADLINE`
+/// to run, and the consumer's second between chunks is within `DRAIN_STALL`.
+#[cfg_attr(target_os = "linux", tokio::test(start_paused = true))]
+#[cfg_attr(not(target_os = "linux"), tokio::test)]
 async fn a_slow_consumer_past_the_deadline_keeps_the_status_and_every_chunk() {
 	let _lines = OneReadPerLine::new();
 	let (tx, rx) = flume::bounded::<String>(0);
@@ -91,11 +102,12 @@ async fn a_slow_consumer_past_the_deadline_keeps_the_status_and_every_chunk() {
 	assert!(ran >= Duration::from_secs(9), "the run ended after {ran:?}");
 }
 
-/// The same through `execute_shell_streams`' byte readers. Linux only, as
-/// above; on Windows, too, the stderr reader's blocking read of its empty
-/// pipe stays in flight, and the paused clock does not move while it does.
-#[cfg(target_os = "linux")]
-#[tokio::test(start_paused = true)]
+/// The same through `execute_shell_streams`' byte readers, on Unix and on
+/// the same clocks. The Windows byte reader's drain of what its pipe holds
+/// is `output_drain`'s.
+#[cfg(unix)]
+#[cfg_attr(target_os = "linux", tokio::test(start_paused = true))]
+#[cfg_attr(not(target_os = "linux"), tokio::test)]
 async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_every_chunk() {
 	let _lines = OneReadPerLine::new();
 	let (tx, rx) = flume::bounded::<Bytes>(0);
@@ -124,20 +136,17 @@ async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_ever
 /// `DRAIN_STALL`: the run reports the command's status and that the output
 /// it did not take was dropped.
 ///
-/// The clock runs here, where the tests above pause it: the command's
-/// output goes through the descriptor's writer thread on macOS (and on
-/// Linux for a pipe whose private description cannot be opened), a thread
-/// the paused clock does not wait for, so the runtime moved its clock to
-/// the deadline while the line was still on its way and the run read as
-/// timed out instead (macOS, platform checks of run 49786447340: `(None,
-/// true, false, false)`; the same failure in 10 of 10 runs on Linux with
-/// that route forced). Its times are therefore the machine's: the command
-/// has `DEADLINE` to run, and the run ends once the drain has stalled,
-/// which a loaded machine reaches late but never early. It must end within
-/// the release base's bound, 250 ms after the stall (Unix 3.75 s, Windows
-/// 6.75 s); a drain that never ends fails once a second `DRAIN_STALL` has
-/// passed instead of hanging. The next test holds the same bound on the
-/// paused clock, for `drain_readers` alone.
+/// The clock runs here: the command's output goes through the descriptor's
+/// writer thread on macOS (and on Linux for a pipe whose private
+/// description cannot be opened), a thread the paused clock does not wait
+/// for, so a paused runtime can move its clock to the deadline while the
+/// line is still on its way, and the run then reads as timed out. Its times
+/// are therefore the machine's: the command has `DEADLINE` to run, and the
+/// run ends once the drain has stalled, which a loaded machine reaches late
+/// but never early. It must end within the release base's bound, 250 ms
+/// after the stall (Unix 3.75 s, Windows 6.75 s); a drain that never ends
+/// fails once a second `DRAIN_STALL` has passed instead of hanging. The next
+/// test holds the same bound on the paused clock, for `drain_readers` alone.
 #[tokio::test]
 async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_drain_stall() {
 	let (tx, rx) = flume::bounded::<String>(0);
@@ -178,9 +187,7 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 #[tokio::test(start_paused = true)]
 async fn a_stalled_drain_ends_drain_stall_after_the_deadline_or_its_last_chunk() {
 	for taken in [None, Some(DEADLINE + Duration::from_secs(1))] {
-		// A run with a deadline: a drain without one has the reader-shutdown
-		// bound instead.
-		let deadline = Arc::new(RunDeadline { has_deadline: true, ..RunDeadline::default() });
+		let deadline = Arc::new(RunDeadline::default());
 		let (activity, heard) = flume::unbounded::<()>();
 		let started = time::Instant::now();
 		let passes = Arc::clone(&deadline);
@@ -222,47 +229,48 @@ async fn a_stalled_drain_ends_drain_stall_after_the_deadline_or_its_last_chunk()
 	}
 }
 
-/// Without a deadline, taking another chunk must not restart reader shutdown.
-/// The consumer keeps progressing, but the run still returns within the
-/// post-exit wait (at most 2 s) plus the fixed reader grace.
-#[tokio::test(start_paused = true)]
-async fn a_progressing_no_deadline_drain_has_a_finite_total_shutdown() {
+/// Without a deadline the drain waits at its consumer's pace: a consumer
+/// that works on each chunk for `2 * DRAIN_STALL`, longer than any stall or
+/// shutdown bound a drain has, still gets every chunk, and the run reports
+/// the command's status with nothing lost. The clock is paused on Linux
+/// only, as in the slow-consumer tests above: elsewhere a paused runtime
+/// could move its clock to the watchdog while the writer thread writes.
+#[cfg_attr(target_os = "linux", tokio::test(start_paused = true))]
+#[cfg_attr(not(target_os = "linux"), tokio::test)]
+async fn a_no_deadline_drain_waits_at_its_consumers_pace_without_a_stall_bound() {
 	let _lines = OneReadPerLine::new();
 	let (tx, rx) = flume::bounded::<String>(0);
-	let consumer = slow_consumer(rx);
+	let pause = 2 * DRAIN_STALL;
+	let consumer = pausing_consumer(rx, pause);
 	let started = time::Instant::now();
 	let shell = Shell::new(None);
 	let run = shell.run(
-		ShellRunOptions { command: TEN_LINES.into(), ..Default::default() },
+		ShellRunOptions { command: "echo chunk0; echo chunk1".into(), ..Default::default() },
 		Some(tx),
 		CancelToken::default(),
 	);
-	let result = time::timeout(Duration::from_secs(60), run)
+	let watchdog = 6 * pause;
+	let result = time::timeout(watchdog, run)
 		.await
-		.expect("reader shutdown must not wait for every chunk")
+		.unwrap_or_else(|_| panic!("the drain did not end within {watchdog:?}"))
 		.expect("run");
 	let ran = started.elapsed();
 	assert_eq!((result.exit_code, result.cancelled, result.timed_out), (Some(0), false, false));
-	assert!(result.output_incomplete);
+	assert!(!result.output_incomplete, "a slow consumer must not lose the tail");
 	assert!(!result.output_dropped, "no deadline passed");
-	assert!(
-		ran <= Duration::from_secs(2) + CANCEL_READER_GRACE + Duration::from_millis(250),
-		"progress extended reader shutdown to {ran:?}"
-	);
-	let taken = consumer.await.expect("consumer");
-	assert!(taken.len() >= 2 && taken.len() < 10, "expected progress followed by a cut");
-	assert_eq!(taken, ten_chunks()[..taken.len()]);
+	assert_eq!(consumer.await.expect("consumer"), ["chunk0\n", "chunk1\n"]);
+	assert!(ran >= pause, "the run ended before the second chunk was taken: {ran:?}");
 }
 
 /// An abort's reader grace is a total bound, not an inactivity timeout,
-/// whether or not the configured command deadline has already passed.
+/// with no configured deadline or before or after one has passed.
 #[tokio::test(start_paused = true)]
 async fn an_explicit_abort_bounds_a_progressing_drain() {
-	for timeout in [Duration::from_secs(60), DEADLINE] {
+	for timeout in [None, Some(Duration::from_secs(60)), Some(DEADLINE)] {
 		let _lines = OneReadPerLine::new();
 		let (tx, rx) = flume::bounded::<String>(0);
 		let consumer = slow_consumer(rx);
-		let mut cancel = CancelToken::with_timeout(Some(timeout));
+		let mut cancel = CancelToken::with_timeout(timeout);
 		let abort = cancel.emplace_abort_token();
 		let shell = Shell::new(None);
 		let started = time::Instant::now();
@@ -293,14 +301,14 @@ async fn an_explicit_abort_bounds_a_progressing_drain() {
 	}
 }
 
-/// An explicit abort bounds a stalled drain both before and after the run's
-/// deadline. Its lost output is incomplete, not a past-deadline stall drop,
-/// and clean cancellation leaves the persistent session usable.
+/// An explicit abort bounds a stalled drain with no deadline and before or
+/// after a configured deadline. Its lost output is incomplete, not a
+/// past-deadline stall drop, and clean cancellation keeps the session usable.
 #[tokio::test(start_paused = true)]
 async fn an_explicit_abort_bounds_the_drain_and_keeps_its_session() {
-	for timeout in [Duration::from_secs(60), DEADLINE] {
+	for timeout in [None, Some(Duration::from_secs(60)), Some(DEADLINE)] {
 		let shell = Shell::new(None);
-		let mut cancel = CancelToken::with_timeout(Some(timeout));
+		let mut cancel = CancelToken::with_timeout(timeout);
 		let abort = cancel.emplace_abort_token();
 		let (tx, _unread) = flume::bounded::<String>(0);
 		let run = shell.run(
