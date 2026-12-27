@@ -19038,8 +19038,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// claims exactly that set (`#pendingNextTurnMessages.filter(isAdvisorCard)`) and preserves each
 		// as a record of its own. Mark them now, so a prompt admitted during the unwind leaves them
 		// where they are: its take runs before the replay, and what the take removes the replay never
-		// sees, so the card would ride that prompt as its input and be persisted with
-		// `startedTurn: true` against a turn it was no part of. A card an open take already holds is
+		// sees, so that prompt consumes the card and records it as its own turn's input - persisted
+		// with `startedTurn: true` against a turn it was no part of, and never delivered to the model
+		// in that turn, so no request of that turn shows it. A card an open take already holds is
 		// NOT marked: it belongs to that take, which hands it back on this abort through
 		// `preserveAdvisors` ({@link #endNextTurnTake}), and two owners for one card is a double
 		// hand-back. {@link #pushPendingNextTurnMessage} marks what is queued after this point.

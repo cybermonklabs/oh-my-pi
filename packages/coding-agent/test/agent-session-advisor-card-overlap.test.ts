@@ -558,8 +558,17 @@ async function twoStopScene(queueBeforeStop = false) {
 	const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 	let stops = 0;
 	const callLog: string[] = [];
-	// Whether the next prompt's own request carried the card, read from that request's context.
-	let nextSawCard = false;
+	// What a prompt's own input carried, counted off the messages its pre-prompt maintenance is
+	// handed - which is the take the prompt consumed. The provider request cannot answer this: a
+	// card a prompt consumes as its input reaches no part of that request, so a request serialized
+	// in the defective build holds no card either.
+	let cardsInPromptInput = 0;
+	const compaction = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+	const compactionSpy = spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded");
+	compactionSpy.mockImplementation(async function (this: SessionMaintenance, messages: AgentMessage[]) {
+		cardsInPromptInput += messages.filter(isAdvisorCard).length;
+		return compaction.call(this, messages);
+	});
 
 	const onTaskAborted = GoalRuntime.prototype.onTaskAborted;
 	const spy = spyOn(GoalRuntime.prototype, "onTaskAborted");
@@ -589,7 +598,6 @@ async function twoStopScene(queueBeforeStop = false) {
 					: seen.includes(STOPPED_PROMPT)
 						? "stopped"
 						: "side";
-			if (which === "next") nextSawCard = seen.includes(CARD);
 			callLog.push(which);
 			const signal = options?.signal;
 			queueMicrotask(() => {
@@ -647,6 +655,7 @@ async function twoStopScene(queueBeforeStop = false) {
 		temp,
 		restore: () => {
 			append.mockRestore();
+			compactionSpy.mockRestore();
 			spy.mockRestore();
 		},
 	};
@@ -677,8 +686,8 @@ async function twoStopScene(queueBeforeStop = false) {
 	return {
 		append,
 		callLog,
+		cardsInPromptInput: () => cardsInPromptInput,
 		first,
-		nextSawCard: () => nextSawCard,
 		release,
 		releaseUnrelated,
 		second,
@@ -817,7 +826,7 @@ it("persists a parked card when the session closes before the last stop returns"
  * moment it was queued: a prompt whose take runs in between must leave it where it is.
  */
 it("a stop that begins after queueing keeps the card out of a later prompt before replay", async () => {
-	const { append, callLog, first, nextSawCard, release, second, session } = await twoStopScene(true);
+	const { append, callLog, cardsInPromptInput, first, release, second, session } = await twoStopScene(true);
 	expect({
 		queued: session.queuedMessageCount,
 		cards: session.agent.state.messages.filter(isAdvisorCard).length,
@@ -836,13 +845,23 @@ it("a stop that begins after queueing keeps the card out of a later prompt befor
 	const cards = session.agent.state.messages.filter(isAdvisorCard);
 	const startedTurn = cards[0] && "startedTurn" in cards[0] ? cards[0].startedTurn : undefined;
 	expect({
-		nextSawCard: nextSawCard(),
+		// What the prompts consumed, not what their requests carried: a prompt that takes the card
+		// records it as its own turn's input and never sends it to the model in that turn, so the
+		// request is empty of it either way.
+		consumedByPrompts: cardsInPromptInput(),
 		startedTurn,
 		queued: session.queuedMessageCount,
 		cards: cards.length,
 		appends: append.mock.calls.filter(([customType]) => customType === ADVISOR_TYPE).length,
 		calls: callLog.join(","),
-	}).toEqual({ nextSawCard: false, startedTurn: undefined, queued: 0, cards: 1, appends: 1, calls: "stopped,next" });
+	}).toEqual({
+		consumedByPrompts: 0,
+		startedTurn: undefined,
+		queued: 0,
+		cards: 1,
+		appends: 1,
+		calls: "stopped,next",
+	});
 }, 30_000);
 
 /**
