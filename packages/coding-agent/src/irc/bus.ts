@@ -179,7 +179,17 @@ interface InFlightSend {
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
 const MAILBOX_CAP = 100;
 
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { sequence?: number; run?: IrcSendRun };
+export type IrcSend = Omit<IrcMessage, "id" | "ts" | "fromInstance"> & {
+	sequence?: number;
+	run?: IrcSendRun;
+	/**
+	 * The session instance of the sender's conversation ({@link IrcMessage.fromInstance}). Omitted, the bus fills
+	 * it from evidence that predates the send (see {@link IrcBus.send}). `null`: the sender is no conversation (a
+	 * runtime that sends under an agent's name without being one of its conversations): no asker is recorded or
+	 * filled, and the send asks nothing a conversation of that name would be owed an answer to.
+	 */
+	fromInstance?: string | null;
+};
 
 export interface UnansweredSend {
 	to: string;
@@ -403,7 +413,10 @@ export class IrcBus implements IrcBusApi {
 	 * sent to that agent, so delivery, the receipt and the reply bookkeeping
 	 * all name the agent that received it.
 	 */
-	async send({ sequence, run, ...msg }: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+	async send(
+		{ sequence, run, fromInstance: sentFrom, ...msg }: IrcSend,
+		orderedSignal?: AbortSignal,
+	): Promise<IrcDeliveryReceipt> {
 		const queued = sequence === undefined ? undefined : this.#queuedSends.get(sequence);
 		const leg = queued?.from === msg.from ? queued.targets.get(msg.to) : undefined;
 		if (sequence !== undefined && !leg) {
@@ -421,7 +434,9 @@ export class IrcBus implements IrcBusApi {
 			// the holder now. Never the holder at a later bus entry, which a conversation that took the name meanwhile
 			// would be: the reservation's unknown asker stays unknown, and counts for every caller by name.
 			const fromInstance =
-				msg.fromInstance ?? (queued ? queued.fromInstance : refInstanceId(this.#registry.get(msg.from)));
+				sentFrom === null
+					? undefined
+					: (sentFrom ?? (queued ? queued.fromInstance : refInstanceId(this.#registry.get(msg.from))));
 			const message: IrcMessage = {
 				...msg,
 				to: resolved,
@@ -457,7 +472,8 @@ export class IrcBus implements IrcBusApi {
 				this.#recordSent(this.#lastProgress, message.from, receipt.to, { ...mark, run }, hold);
 			} else {
 				this.#recordSent(this.#lastSent, message.from, receipt.to, { ...mark, run }, hold);
-				if (!recipientForgotten && !message.broadcast && !message.wakeRelay) {
+				// A sender that is no conversation (`fromInstance: null`) asks no conversation's question.
+				if (!recipientForgotten && !message.broadcast && !message.wakeRelay && sentFrom !== null) {
 					this.#recordByInstance(this.#lastDirect, message.from, receipt.to, mark.fromInstance, mark);
 				}
 			}

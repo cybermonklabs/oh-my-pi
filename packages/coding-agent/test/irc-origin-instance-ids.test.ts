@@ -12,9 +12,10 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { sendCleanseFollowUp } from "@oh-my-pi/pi-coding-agent/cleanse/agent";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { enqueueSend, resolvedRecipient } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import {
@@ -22,6 +23,7 @@ import {
 	AgentRegistry,
 	type AgentRegistryApi,
 	kCapturedInstance,
+	MAIN_AGENT_ID,
 	refInstanceId,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
@@ -199,14 +201,14 @@ async function stillPending(promise: Promise<unknown>): Promise<boolean> {
 	return !settled;
 }
 
-/** Receipts of the wake-turn relays the bus answers from now on. */
-function relayReceipts(): Array<{ message: IrcMessage; receipt: IrcDeliveryReceipt }> {
+/** The wake-turn relays sent through the bus from now on, with their receipts. */
+function relayReceipts(): Array<{ message: IrcSend; receipt: IrcDeliveryReceipt }> {
 	const bus = IrcBus.global();
 	const send = bus.send.bind(bus);
-	const relays: Array<{ message: IrcMessage; receipt: IrcDeliveryReceipt }> = [];
+	const relays: Array<{ message: IrcSend; receipt: IrcDeliveryReceipt }> = [];
 	vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
 		const receipt = await send(message, signal);
-		if (message.wakeRelay) relays.push({ message: { ...message, id: "", ts: 0 }, receipt });
+		if (message.wakeRelay) relays.push({ message, receipt });
 		return receipt;
 	});
 	return relays;
@@ -1169,6 +1171,26 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 			a: owedRows(a.instanceId),
 			b: owedRows(b.instanceId),
 		}).toEqual({ outcome: "injected", asker: [a.instanceId], a: [["Scout", false]], b: [] });
+	});
+
+	it("makes the conversation holding Main owe nothing for cleanse's follow-up, which is no conversation", async () => {
+		// If this regresses, the cleanse runtime's follow-up to its worker reaches the bus as `Main` naming no asker,
+		// and the bus fills the asker with the conversation that holds `Main`: that conversation is then owed the
+		// worker's reply, and its `wait` waits for the answer to a question it never asked.
+		const bus = IrcBus.global();
+		const toWorker: IrcMessage[] = [];
+		register("CleanseA1", deliverySession("cleanse-worker", toWorker), { status: "running" });
+		const main = plannerSession("main-conversation");
+		register(MAIN_AGENT_ID, main, { kind: "main", status: "running" });
+		const receipt = await sendCleanseFollowUp("CleanseA1", [
+			{ checker: "tsc", file: "src/a.ts", line: 3, severity: "error", message: "late diagnostic" },
+		]);
+		expect({
+			outcome: receipt.outcome,
+			asker: toWorker.map(msg => msg.fromInstance),
+			owedToMain: bus.unansweredSends(MAIN_AGENT_ID, 0, main.instanceId),
+			owedByName: bus.unansweredSends(MAIN_AGENT_ID, 0),
+		}).toEqual({ outcome: "injected", asker: [undefined], owedToMain: [], owedByName: [] });
 	});
 });
 
