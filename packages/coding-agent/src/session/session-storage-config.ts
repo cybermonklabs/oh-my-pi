@@ -29,7 +29,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
-import { IndexedSessionStorage, withOwnRefusalWords } from "./indexed-session-storage";
+import { IndexedSessionStorage, type SessionOpenRefusal } from "./indexed-session-storage";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
@@ -349,7 +349,7 @@ export async function resolveSessionStorage({
 		return await SqlSessionStorage.create(options);
 	} catch (err) {
 		void client.end().catch(() => undefined);
-		throw openFailure(source, dsnFile, err);
+		throw openFailure(source, dsnFile, err).error;
 	}
 }
 
@@ -359,15 +359,15 @@ export async function resolveSessionStorage({
  * answered, its SQLSTATE; never the connection string.
  *
  * It also writes the shorter description a store may repeat in a message of
- * its own ({@link withOwnRefusalWords}): the same opening, with the code and
- * the SQLSTATE as the identifiers they are, and WITHOUT the driver's own
- * sentence. That sentence is here for whoever reads this refusal — it is
- * often the only account of why a server said no — but it is the driver's,
- * the pooler's or a wrapped client's words, and such a text can quote the
- * connection string it tried. The description is built from what this module
- * knows, never by cutting that sentence down.
+ * its own, and RETURNS it beside the refusal ({@link SessionOpenRefusal}):
+ * the same opening, with the code and the SQLSTATE as the identifiers they
+ * are, and WITHOUT the driver's own sentence. That sentence is in the refusal
+ * for whoever reads it — it is often the only account of why a server said no
+ * — but it is the driver's, the pooler's or a wrapped client's words, and
+ * such a text can quote the connection string it tried. The description is
+ * built from what this module knows, never by cutting that sentence down.
  */
-function openFailure(source: string, dsnFile: string, err: unknown): SessionStorageConfigError {
+function openFailure(source: string, dsnFile: string, err: unknown): SessionOpenRefusal {
 	const error = toError(err);
 	const code = "code" in error ? error.code : undefined;
 	const labels = [code, serverSqlState(error)].filter(
@@ -380,10 +380,10 @@ function openFailure(source: string, dsnFile: string, err: unknown): SessionStor
 	const named = [typeof code === "string" && DRIVER_CODE.test(code) ? code : undefined, serverSqlState(error)]
 		.filter((label): label is string => label !== undefined)
 		.join(" ");
-	return withOwnRefusalWords(
-		new SessionStorageConfigError(`${opening}: ${detail}`, { cause: error }),
-		named.length > 0 ? `${opening} (${named})` : opening,
-	);
+	return {
+		error: new SessionStorageConfigError(`${opening}: ${detail}`, { cause: error }),
+		words: named.length > 0 ? `${opening} (${named})` : opening,
+	};
 }
 
 /** Five digits or upper-case letters: the SQL standard's SQLSTATE, which PostgreSQL and MySQL both send. */

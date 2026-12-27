@@ -17,6 +17,8 @@ import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob
 import {
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
+	type SessionOpenAttempt,
+	type SessionOpenRefusal,
 	type SessionStorageBackend,
 	type SessionStorageBackendScope,
 	type SessionStorageChunk,
@@ -4083,11 +4085,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		super(backend);
 		this.#backend = backend;
 		// Claims and blob statements run outside the indexed queue, so they wait for a deferred open there,
-		// and a blob's failure says why THIS store's pending open refused (see IndexedSessionStorage).
-		backend.awaitOpen(
-			() => this.pendingOpen(),
-			err => this.openRefusalWords(err),
-		);
+		// and a blob's failure says why the opening it waited on refused (see IndexedSessionStorage).
+		backend.awaitOpen(() => this.pendingOpenAttempt());
 		if (!backend.claims) return;
 		backend.onPathUnclaimed(file => this._evictReleasedPath(file));
 		// The last release of a claim waits for this store's queued writes under it.
@@ -4166,11 +4165,13 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * DDL and migration run when something first reads, writes, refreshes,
 	 * claims or stores a blob (see {@link IndexedSessionStorage.openOnFirstUse}).
 	 * For a process that may never use the store (`omp --no-session`); a failed
-	 * open is that use's error, as `describeFailure` words it.
+	 * open is that use's error, as `describeFailure` words it, and a describer
+	 * that returns a {@link SessionOpenRefusal} also says what a blob's failure
+	 * may repeat of it.
 	 */
 	static createOnFirstUse(
 		options: SqlSessionStorageOptions,
-		describeFailure: (err: unknown) => Error,
+		describeFailure: (err: unknown) => Error | SessionOpenRefusal,
 	): SqlSessionStorage {
 		const storage = new SqlSessionStorage(new SqlSessionStorageBackend(options));
 		storage.openOnFirstUse(describeFailure);
@@ -4334,43 +4335,49 @@ class SqlBlobTier implements SessionBlobTier {
 	async #landQueued(): Promise<void> {
 		// A driver's, a pooler's or a wrapped client's words go in the cause, never in this message: a
 		// consumer that prints only the message then holds nothing any of them wrote, and such a text can
-		// quote the connection string it tried. What this message does carry is the description THIS store's
-		// own pending open was refused with, which its describer wrote for a message (see
-		// {@link SqlSessionStorageBackend.openRefusalWords}) — never a rejection's own message, whatever its
-		// type, whichever step rejected with it, and whichever opening it once belonged to. Without it a
-		// blob that was the first use of a store that could not open named no reason at all, while the same
-		// store's first write said which file named the database and why it refused.
-		const failure = (hash: string, cause: Error, why = "") => {
-			const refusal = this.#backend.openRefusalWords(cause);
-			return new StoreError(
+		// quote the connection string it tried. What this message does carry is the description the
+		// describer RETURNED for the opening this landing itself waited on, which `held` keeps (see
+		// {@link SqlSessionStorageBackend.awaitOpening}) — never a rejection's own message, whatever its
+		// type; and never another opening's words, since a later run of the open is another object. Without
+		// it a blob that was the first use of a store that could not open named no reason at all, while the
+		// same store's first write said which file named the database and why it refused.
+		const failure = (hash: string, cause: Error, words?: string, why = "") =>
+			new StoreError(
 				`SqlSessionStorage: session image ${hash} did not reach ${this.#backend.table}_blobs, ` +
-					`so no transcript naming it is written yet${why}${refusal ? `: ${refusal}` : ""}`,
+					`so no transcript naming it is written yet${why}${words ? `: ${words}` : ""}`,
 				undefined,
 				{ cause },
 			);
-		};
 		const queued = [...this.#queued];
 		// The blob whose write's repairs are spent, with that write's error: the pass tries no blob after it.
 		let spent: { hash: string; error: Error } | undefined;
 		for (const [hash, blob] of queued) {
 			if (this.#queued.get(hash) !== blob) continue;
 			if (spent !== undefined) {
+				// Never tried, so it waited on no opening of its own and quotes none.
 				this.#failed.set(
 					hash,
 					failure(
 						hash,
 						spent.error,
+						undefined,
 						`: it was not tried after session image ${spent.hash} met only PostgreSQL connections no transaction can repair`,
 					),
 				);
 				continue;
 			}
+			// The opening this blob's last try waited on, if it waited on one at all.
+			const held: { attempt?: SessionOpenAttempt } = {};
 			try {
-				await this.#landOne(hash, blob.data, blob.mimeType);
+				await this.#landOne(hash, blob.data, blob.mimeType, held);
 				this.#failed.delete(hash);
 			} catch (err) {
 				const error = toError(err);
-				this.#failed.set(hash, failure(hash, error));
+				// Its words, and only if this is the refusal they were returned for: the try may have got
+				// past the open and failed at the insert, and that failure is not what they describe.
+				const refusal = held.attempt?.refusal;
+				const words = refusal !== undefined && refusal.error === error ? refusal.words : undefined;
+				this.#failed.set(hash, failure(hash, error, words));
 				if (this.#backend.repairsSpent(err)) spent = { hash, error };
 			}
 		}
@@ -4379,9 +4386,16 @@ class SqlBlobTier implements SessionBlobTier {
 	/**
 	 * Write one blob, in at most {@link BLOB_WRITE_ATTEMPTS} tries. Throws the
 	 * last try's error as the runner threw it, so {@link #landQueued} can ask
-	 * {@link SqlSessionStorageBackend.repairsSpent} about it.
+	 * {@link SqlSessionStorageBackend.repairsSpent} about it. `held` is left
+	 * holding the opening the LAST try waited on, which is the try whose error
+	 * this throws (see {@link SqlSessionStorageBackend.awaitOpening}).
 	 */
-	async #landOne(hash: string, data: Buffer, mimeType: string | undefined): Promise<void> {
+	async #landOne(
+		hash: string,
+		data: Buffer,
+		mimeType: string | undefined,
+		held: { attempt?: SessionOpenAttempt },
+	): Promise<void> {
 		// A row is never replaced by a later write, so bytes that do not hash to their key are kept out.
 		if (blobSha256(data) !== hash) {
 			this.#queued.delete(hash);
@@ -4396,8 +4410,8 @@ class SqlBlobTier implements SessionBlobTier {
 		}
 		for (let attempt = 1; ; attempt++) {
 			try {
-				const limit = await this.#backend.maxBlobBytes();
-				const added = await this.#backend.insertBlob(hash, data, mimeType, limit);
+				const limit = await this.#backend.maxBlobBytes(held);
+				const added = await this.#backend.insertBlob(hash, data, mimeType, limit, held);
 				this.#queued.delete(hash);
 				this.#landed.set(hash, mimeType);
 				if (added) {
@@ -4692,10 +4706,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * unset when it claims nothing.
 	 */
 	readonly #gate: "row" | "lock" | undefined;
-	/** The store's pending open, `undefined` once it is open; see {@link awaitOpen}. */
-	#pendingOpen: () => Promise<void> | undefined = () => undefined;
-	/** The description of that open's refusal, by the error it rejected with; see {@link openRefusalWords}. */
-	#openRefusalWords: (err: unknown) => string | undefined = () => undefined;
+	/** The run of the store's open in flight, `undefined` once it is open; see {@link awaitOpen}. */
+	#openAttempt: () => SessionOpenAttempt | undefined = () => undefined;
 	/** The SQLite database file a `lock` claim is keyed by. */
 	readonly #sqliteFile: string | undefined;
 	readonly #expiryMs: number;
@@ -5273,24 +5285,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the open `pendingOpen` answers while one is pending: the store's open,
 	 * which runs on the first use when the store opens on first use (see
 	 * SqlSessionStorage.createOnFirstUse). A lease release needs no wait: it
-	 * deletes a lease only a claim statement took. `refusalWords` answers for
-	 * that open's own refusal; see {@link openRefusalWords}.
+	 * deletes a lease only a claim statement took. `openAttempt` answers with
+	 * the run in flight, which a blob's failure holds to say why its own
+	 * opening refused (see {@link SessionOpenAttempt}).
 	 */
-	awaitOpen(
-		pendingOpen: () => Promise<void> | undefined,
-		refusalWords: (err: unknown) => string | undefined = () => undefined,
-	): void {
-		this.#pendingOpen = pendingOpen;
-		this.#openRefusalWords = refusalWords;
+	awaitOpen(openAttempt: () => SessionOpenAttempt | undefined): void {
+		this.#openAttempt = openAttempt;
 	}
 
 	/**
-	 * The description of this store's own pending open, if `error` is what that open refused with and its
-	 * describer wrote one (see {@link IndexedSessionStorage.openRefusalWords}); `undefined` for every other
-	 * error, and for every error once the store is open.
+	 * Wait for the store's open while one is pending. `held`, where a caller passes one, is left holding the
+	 * run this call waited on — the only place its description may be read from, since a later run is
+	 * another object with words of its own (see {@link SqlBlobTier}).
 	 */
-	openRefusalWords(error: unknown): string | undefined {
-		return this.#openRefusalWords(error);
+	async awaitOpening(held?: { attempt?: SessionOpenAttempt }): Promise<void> {
+		const attempt = this.#openAttempt();
+		if (held) held.attempt = attempt;
+		if (attempt) await attempt.done;
 	}
 
 	/**
@@ -5408,8 +5419,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** The process that holds `sessionId`'s lease now, as its row names it. */
 	async claimHolder(sessionId: string): Promise<SessionClaimHolder | undefined> {
 		try {
-			const opening = this.#pendingOpen();
-			if (opening) await opening;
+			await this.awaitOpening();
 			const [row] = await this.#probeLease(sessionId);
 			return row ? { host: row.host, pid: rowNumber(row.pid) } : undefined;
 		} catch (err) {
@@ -5486,8 +5496,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async #runClaim(claim: LeaseClaim): Promise<boolean> {
 		const deadline = performance.now() + claim.lockBoundMs;
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		await claim.after;
 		for (const file of claim.paths.keys()) {
 			const [head] = await this.readSlices(file, SESSION_HEADER_PREFIX_BYTES, 0, false, "claim").catch(
@@ -5892,8 +5901,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async sweepExpiredLeases(): Promise<string[] | undefined> {
 		const lease = this.#q.lease;
 		if (!lease || this.#gate !== "row") return undefined;
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const values = {
 			sid: LEASE_SWEEP_MARKER,
 			marker: LEASE_SWEEP_MARKER,
@@ -7666,8 +7674,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * them.
 	 */
 	async readSpend(paths: readonly string[]): Promise<Map<string, number | undefined>> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const spends = new Map<string, number | undefined>();
 		for (const batch of batches([...new Set(paths)], SPEND_READ_BATCH)) {
 			const values = listValues("p", batch);
@@ -8956,8 +8963,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * back, so a delete of another session keeps them.
 	 */
 	async addReferences(path: string, hashes: readonly string[]): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const named = new Set(hashes);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -8976,8 +8982,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * dangling sweep drops.
 	 */
 	async backfillReferences(path: string, hashes: readonly string[]): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const named = new Set(hashes);
 		await this.#withBlobRefs(named, allowGone =>
 			this.#transaction("blob.reference", transaction => this.#addRefs(transaction, path, named, allowGone)),
@@ -9059,9 +9064,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * holds it (a part can be another blob's too), else inserted. Then the
 	 * parts' references. Answers whether this call added the row of `hash`.
 	 */
-	async insertBlob(hash: string, data: Uint8Array, mimeType: string | undefined, limit: number): Promise<boolean> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+	async insertBlob(
+		hash: string,
+		data: Uint8Array,
+		mimeType: string | undefined,
+		limit: number,
+		held?: { attempt?: SessionOpenAttempt },
+	): Promise<boolean> {
+		await this.awaitOpening(held);
 		const created = Date.now();
 		let added = false;
 		await this.#fencedTransaction("blob.insert", [], async transaction => {
@@ -9116,15 +9126,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * MySQL 8). Read once; a failed read is tried again by the next call. On
 	 * a store whose open is pending (see {@link awaitOpen}), the read waits for
 	 * it, so a server that refuses the connection fails the open, and the
-	 * blob's failure says so in the describer's own words, before this sends
-	 * anything (see {@link SqlBlobTier} and {@link openRefusalWords}).
+	 * blob's failure says so in the words its describer returned for THAT
+	 * opening, before this sends anything (see {@link SqlBlobTier} and
+	 * {@link awaitOpening}).
 	 */
-	maxBlobBytes(): Promise<number> {
+	async maxBlobBytes(held?: { attempt?: SessionOpenAttempt }): Promise<number> {
 		const bound = Math.min(this.#maxRowBlobBytes, MAX_BLOB_BYTES);
 		const query = this.#q.maxPacket;
-		if (!query) return Promise.resolve(bound);
-		const opening = this.#pendingOpen();
-		if (opening) return opening.then(() => this.maxBlobBytes());
+		if (!query) return bound;
+		await this.awaitOpening(held);
 		this.#maxBlobBytes ??= this.#exclusive(() => this.#readOne("blob.insert", query, {})).then(
 			rows => {
 				const packet = Number((rows as Array<{ max_packet?: unknown }>)[0]?.max_packet);
@@ -9143,8 +9153,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Of `hashes`, the ones the table holds, each with its size; reads no blob's bytes. */
 	async blobSizes(hashes: readonly string[]): Promise<Map<string, number>> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const sizes = new Map<string, number>();
 		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
 			const query = this.#q.selectBlobSizes(batch.length);
@@ -9163,8 +9172,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * parted blob is read from its parts and handed on whole.
 	 */
 	async readBlobs(hashes: readonly string[], visit: (hash: string, data: Buffer) => Promise<void>): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		let batch: string[] = [];
 		let bytes = 0;
 		const readBatch = async (): Promise<void> => {
@@ -9203,8 +9211,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Of `hashes`, the rows whose bytes do not hash to their key (a parted blob's row is not checked). */
 	async wrongBlobs(hashes: readonly string[]): Promise<string[]> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const wrong: string[] = [];
 		const digests = this.#q.blobDigests;
 		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
@@ -9231,8 +9238,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Rewrite the row of `hash` with `data`, bytes that hash to it; answers false for one over `limit`, left as it is. */
 	async repairBlob(hash: string, data: Uint8Array, limit: number): Promise<boolean> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		if (data.byteLength > limit) return false;
 		await this.#fencedTransaction("blob.repair", [], transaction =>
 			run(transaction, this.#q.repairBlob, { sha256: hash, content: data, len: data.byteLength }).then(
@@ -9244,8 +9250,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Whether the references table holds the mark {@link REFS_COMPLETE_PATH}: one read by its key. */
 	async referencesComplete(): Promise<boolean> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("blob.mark", this.#q.refsOf(1), listValues("p", [REFS_COMPLETE_PATH])),
 		)) as RefRow[];
@@ -9254,8 +9259,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Write the mark {@link REFS_COMPLETE_PATH}, in a transaction of its own (a reference row, the last of the lock order). */
 	async markReferencesComplete(): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		await this.#fencedTransaction("blob.mark", [], async transaction => {
 			await run(transaction, this.#q.insertRef, { path: REFS_COMPLETE_PATH, sha256: REFS_COMPLETE_HASH });
 		});
@@ -9263,8 +9267,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Of `hashes`, the ones a reference names, read by the references' `sha256` index, 100 hashes a read. */
 	async referencedBlobs(hashes: readonly string[]): Promise<Set<string>> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		const named = new Set<string>();
 		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
 			const query = this.#q.referenced(batch.length);
@@ -9284,8 +9287,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link #deleteOrphans}). Without `apply`, only counts.
 	 */
 	async sweepBlobs(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
+		await this.awaitOpening();
 		if (apply) {
 			// The references of paths that have no session row, each dropped with its blob's row locked exclusive.
 			const dangling = (await this.#exclusive(() =>

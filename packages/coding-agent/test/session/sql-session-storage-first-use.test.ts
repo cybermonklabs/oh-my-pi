@@ -14,7 +14,7 @@
 import { SQL } from "bun";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { withOwnRefusalWords } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import type { SessionOpenAttempt, SessionOpenRefusal } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import {
 	SqlSessionStorage,
@@ -311,44 +311,80 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 });
 
 /**
- * Whose description, and of WHICH open. A description belongs to the opening it was written for: the attempt
- * of one store that failed, and only while that store is still not open. An error object outlives its
- * opening — a client may hand the same one back for a later failure, and a refusal of one store's
- * configuration may be thrown by another store entirely — so a description that follows the OBJECT ends up
- * on a failure it does not describe. Each row first makes a failure that DOES carry the description, so the
- * row can tell "the words stopped following the object" from "nothing was written, and nothing is carried".
+ * Whose description, and of WHICH opening. A description belongs to the run of the open its describer
+ * returned it for, and to that run's waiters. An error object outlives a run: a retry may answer with the
+ * same one, a client may hand it back for a later failure, and one configuration's refusal may be thrown by
+ * a store that configuration never opened. A later run may also start while an earlier run's waiters are
+ * still reading their failure. So each row makes a failure that DOES carry a description, and then asks
+ * whether a failure of another run carries it too.
  */
-describe("a store repeats the description of its own pending open, and of no other", () => {
+describe("a blob repeats the description of the opening it waited on, and of no other", () => {
 	const SENTINEL = "POOLER_ECHO_48AD";
 	const PLANTED = `pooler could not connect to postgres://app:${SENTINEL}@127.0.0.1/db`;
 
-	it("repeats nothing of a failed open once an open has succeeded, however the client rejects after it", async () => {
+	/** A store on a client that refuses every statement with `refusal`, each opening described by `describe`. */
+	function alwaysRefusing(refusal: Error, describe: (err: unknown) => Error | SessionOpenRefusal): SqlSessionStorage {
+		const refuse = () => Promise.reject(refusal);
+		return SqlSessionStorage.createOnFirstUse(
+			{ client: { options: { adapter: "mysql" }, unsafe: refuse, transaction: refuse }, claims: true },
+			describe,
+		);
+	}
+
+	for (const how of ["answers with the first refusal again", "throws it", "describes it again"] as const) {
+		it(`a later opening that ${how} leaves an earlier opening's words out of the message`, async () => {
+			const shared = new Error(PLANTED);
+			let openings = 0;
+			const storage = alwaysRefusing(shared, err => {
+				if (++openings === 1) return { error: toError(err), words: "THE FIRST OPENING" };
+				if (how === "throws it") throw err;
+				if (how === "describes it again") return { error: toError(err), words: "THE LATEST OPENING" };
+				return toError(err);
+			});
+			const { error, hash } = await failedBlob(storage);
+			expect(error.cause).toBe(shared);
+			// A control: a later opening really did run, so the first opening's words had something to
+			// follow the error onto; and where that opening describes itself, the message says so, which is
+			// the same machinery the exclusions below rest on.
+			expect(openings).toBeGreaterThan(1);
+			expect(error.message).toBe(
+				how === "describes it again"
+					? `${blobFailure(storage, hash)}: THE LATEST OPENING`
+					: blobFailure(storage, hash),
+			);
+			expect(error.message).not.toContain("THE FIRST OPENING");
+			expect(error.message).not.toContain(SENTINEL);
+		}, 30_000);
+	}
+
+	it("repeats nothing of a failed opening once an open has succeeded, however the client rejects after it", async () => {
 		const client = new SQL("sqlite://:memory:");
 		const first = new Error(PLANTED);
-		const second = new Error("the second attempt");
+		const second = new Error("the second opening");
 		let answer: Error | undefined = first;
 		try {
-			const storage = SqlSessionStorage.createOnFirstUse({ client: failingClient(client, () => answer) }, err =>
-				withOwnRefusalWords(toError(err), err === first ? "FIRST OPEN FAILED" : "SECOND OPEN FAILED"),
-			);
+			const storage = SqlSessionStorage.createOnFirstUse({ client: failingClient(client, () => answer) }, err => ({
+				error: toError(err),
+				words: err === first ? "THE FIRST OPENING" : "THE SECOND OPENING",
+			}));
 			// A control: while the store is not open, a blob's failure does carry the description of the
-			// attempt that just failed, so the exclusions below can fail.
+			// opening it waited on, so the exclusions below can fail.
 			const pending = await failedBlob(storage);
-			expect(pending.error.message).toBe(`${blobFailure(storage, pending.hash)}: FIRST OPEN FAILED`);
+			expect(pending.error.message).toBe(`${blobFailure(storage, pending.hash)}: THE FIRST OPENING`);
 
 			answer = second;
-			expect((await rejection(storage.pendingOpen() ?? Promise.resolve())).message).toBe("the second attempt");
-			// This attempt runs the store's DDL: the store is open and has no pending open left.
+			expect((await rejection(storage.pendingOpen() ?? Promise.resolve())).message).toBe("the second opening");
+			// This opening runs the store's DDL: the store is open and has no pending open left.
 			answer = undefined;
 			await storage.pendingOpen();
 			expect(storage.pendingOpen()).toBeUndefined();
 
-			// The client hands the first attempt's error back for a failure of its own, long afterwards.
+			// The client hands the first opening's error back for a failure of its own, long afterwards.
 			answer = first;
 			const { error, hash } = await failedBlob(storage);
 			expect(error.cause).toBe(first);
 			expect(error.message).toBe(blobFailure(storage, hash));
-			expect(error.message).not.toContain("OPEN FAILED");
+			expect(error.message).not.toContain("OPENING");
 			expect(error.message).not.toContain(SENTINEL);
 		} finally {
 			answer = undefined;
@@ -356,36 +392,126 @@ describe("a store repeats the description of its own pending open, and of no oth
 		}
 	}, 30_000);
 
-	it("repeats nothing of another store's refusal, whichever configuration wrote it", async () => {
-		using dir = TempDir.createSync("@omp-first-use-other-store-");
-		const dsnFile = dir.join("dsn");
-		await Bun.write(dsnFile, refusingPostgres("28P01", PLANTED));
-		const refused = await resolveSessionStorage({
-			settings: Settings.isolated(),
-			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
-			openOnFirstUse: true,
-		});
-		if (!(refused instanceof SqlSessionStorage)) throw new Error("a sql store resolved to another kind");
-		// A control: this refusal has a description, and the store it belongs to does repeat it.
-		const own = await failedBlob(refused);
-		expect(own.error.message).toContain(`: OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, `);
-		const refusal = toError(own.error.cause);
+	for (const state of ["opened", "opening of its own fails with it"] as const) {
+		it(`repeats nothing of another store's refusal when its ${state}`, async () => {
+			using dir = TempDir.createSync("@omp-first-use-other-store-");
+			const dsnFile = dir.join("dsn");
+			await Bun.write(dsnFile, refusingPostgres("28P01", PLANTED));
+			const refused = await resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+				openOnFirstUse: true,
+			});
+			if (!(refused instanceof SqlSessionStorage)) throw new Error("a sql store resolved to another kind");
+			// A control: this refusal has a description, and the store whose opening it refused repeats it.
+			const own = await failedBlob(refused);
+			expect(own.error.message).toContain(`: OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, `);
+			const refusal = toError(own.error.cause);
 
-		const client = new SQL("sqlite://:memory:");
-		let answer: Error | undefined;
-		try {
-			// A store of its own, opened: nothing of this one's open is pending, and nothing of it failed.
-			const storage = await SqlSessionStorage.create({ client: failingClient(client, () => answer) });
-			expect(storage.pendingOpen()).toBeUndefined();
-			answer = refusal;
-			const { error, hash } = await failedBlob(storage);
-			expect(error.cause).toBe(refusal);
-			expect(error.message).toBe(blobFailure(storage, hash));
-			expect(error.message).not.toContain(dsnFile);
-			expect(error.message).not.toContain(SENTINEL);
-		} finally {
-			answer = undefined;
-			await client.end();
-		}
-	}, 30_000);
+			if (state === "opening of its own fails with it") {
+				// A second store, never configured from that file, whose own deferred open refuses with that
+				// error: its describer returns it unchanged, so it describes nothing.
+				const storage = alwaysRefusing(refusal, toError);
+				const { error, hash } = await failedBlob(storage);
+				expect(error.cause).toBe(refusal);
+				expect(error.message).toBe(blobFailure(storage, hash));
+				expect(error.message).not.toContain(dsnFile);
+				expect(error.message).not.toContain(SENTINEL);
+				return;
+			}
+			const client = new SQL("sqlite://:memory:");
+			let answer: Error | undefined;
+			try {
+				// A store of its own, opened: nothing of this one's open is pending, and nothing of it failed.
+				const storage = await SqlSessionStorage.create({ client: failingClient(client, () => answer) });
+				expect(storage.pendingOpen()).toBeUndefined();
+				answer = refusal;
+				const { error, hash } = await failedBlob(storage);
+				expect(error.cause).toBe(refusal);
+				expect(error.message).toBe(blobFailure(storage, hash));
+				expect(error.message).not.toContain(dsnFile);
+				expect(error.message).not.toContain(SENTINEL);
+			} finally {
+				answer = undefined;
+				await client.end();
+			}
+		}, 30_000);
+	}
+
+	for (const mode of [
+		"an immediate rejection",
+		"a synchronous throw",
+		"a synchronous throw of the same error",
+	] as const) {
+		it(`gives a blob the words of the opening it waited on while another waiter retries with ${mode}`, async () => {
+			const reached = Promise.withResolvers<void>();
+			const fifth = Promise.withResolvers<never>();
+			const sixth = Promise.withResolvers<never>();
+			const joined = Promise.withResolvers<void>();
+			const sixthRefusal = new Error(`the sixth opening: ${PLANTED}`);
+			const seventhRefusal =
+				mode === "a synchronous throw of the same error" ? sixthRefusal : new Error("the seventh opening");
+			let calls = 0;
+			let openings = 0;
+			const client: SqlSessionStorageClient = {
+				options: { adapter: "mysql" },
+				unsafe(query) {
+					// Every opening starts with the server's version, which is where these refuse.
+					if (!query.includes("VERSION()")) return Promise.reject(new Error("an unexpected statement"));
+					const call = ++calls;
+					if (call === 5) {
+						reached.resolve();
+						return fifth.promise;
+					}
+					if (call === 6) return sixth.promise;
+					if (call === 7) {
+						if (mode === "an immediate rejection") return Promise.reject(seventhRefusal);
+						throw seventhRefusal;
+					}
+					return Promise.reject(new Error(`opening ${call}`));
+				},
+				transaction: () => Promise.reject(new Error("an unexpected transaction")),
+			};
+			const storage = SqlSessionStorage.createOnFirstUse({ client, claims: true }, err => ({
+				error: toError(err),
+				words: `OPENING ${++openings}`,
+			}));
+			// Watch for the blob joining one run of the open, without changing it or scheduling work in it.
+			const attempts = storage.pendingOpenAttempt.bind(storage);
+			const watch: { run?: SessionOpenAttempt } = {};
+			storage.pendingOpenAttempt = () => {
+				const run = attempts();
+				if (watch.run !== undefined && run === watch.run) joined.resolve();
+				return run;
+			};
+
+			const data = Buffer.from("a session image whose opening another waiter retries");
+			const hash = new Bun.SHA256().update(data).digest("hex");
+			storage.blobTier.store(hash, data, "image/png");
+			const landing = rejection(blobLanding(storage.blobTier).land([hash]));
+			await reached.promise;
+			const held = attempts();
+			fifth.reject(new Error("the fifth opening"));
+			await rejection(held?.done ?? Promise.resolve());
+			watch.run = attempts();
+			expect(calls).toBe(6);
+			// The other waiter starts the next run as soon as this one refuses, before the blob has read it.
+			const other = watch.run?.done.then(
+				() => {
+					throw new Error("the sixth opening did not refuse");
+				},
+				async err => {
+					expect(err).toBe(sixthRefusal);
+					return rejection(attempts()?.done ?? Promise.resolve());
+				},
+			);
+			await joined.promise;
+			sixth.reject(sixthRefusal);
+			const error = await landing;
+			expect(await other).toBe(seventhRefusal);
+			expect(calls).toBe(7);
+			expect(error.cause).toBe(sixthRefusal);
+			expect(error.message).toBe(`${blobFailure(storage, hash)}: OPENING 6`);
+		}, 30_000);
+	}
 });
