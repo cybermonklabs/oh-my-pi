@@ -491,9 +491,9 @@ describe("compact() Anthropic native lane", () => {
 		expect(calls[0]?.ctx.messages.map(message => message.content)).toEqual(["long history", "no safe boundary"]);
 	});
 
-	test("never advances the cut past an entry the host withholds", async () => {
+	test("uses native compaction past a withheld entry without sending its words", async () => {
 		const model = makeAnthropicModel();
-		const { completeImpl } = recordingCompleteImpl(() =>
+		const { calls, completeImpl } = recordingCompleteImpl(() =>
 			assistantMessage(model, {
 				providerPayload: {
 					type: "anthropicCompaction",
@@ -536,7 +536,11 @@ describe("compact() Anthropic native lane", () => {
 		);
 		if (!preparation) throw new Error("Expected a compaction preparation");
 		const result = await compact(preparation, model, "sk-ant-test", undefined, undefined, { completeImpl });
-		expect(result.firstKeptEntryId).toBe("u2");
+		expect(result.firstKeptEntryId).toBe("a2");
+		expect(result.preserveData?.anthropicCompaction).toMatchObject({ signature: "sig" });
+		const summarized = calls.map(call => JSON.stringify(call.ctx.messages)).join("\n");
+		expect(summarized).toContain("an addition to it");
+		expect(summarized).not.toContain("undelivered words");
 	});
 
 	test("leads a follow-up compaction with a legacy replay block and replaces it with a signature", async () => {

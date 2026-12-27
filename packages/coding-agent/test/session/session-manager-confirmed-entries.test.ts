@@ -5,13 +5,16 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
+import { buildSessionContext, modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionDurabilityUnsupportedError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { readStoredSession } from "../helpers/sql-session-storage";
 
 /** File storage whose sync waits for `gate`, then fails while `failure` is set. */
@@ -265,5 +268,102 @@ describe("confirmed entries", () => {
 		const binding = manager.getJournalBinding();
 		await manager.appendEntryConfirmed(binding, "effect");
 		expect(storedRecords(file)[0]).toMatchObject({ type: "session", journalId: binding.journalId });
+	});
+
+	it("keeps a withheld parent assignment out of rollover state and releases one copy across restart", async () => {
+		const manager = create(new FileSessionStorage());
+		manager.appendMessage({ role: "user", content: "the current assignment", timestamp: Date.now() });
+		manager.appendMessage(createAssistantMessage("work in progress"));
+		const binding = manager.getJournalBinding();
+		const reference = manager.appendWithheldMessage(
+			binding,
+			{
+				role: "custom",
+				customType: "irc:incoming",
+				content: "the assignment still awaiting confirmation",
+				display: true,
+				details: { from: "Parent", fromParent: true },
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+			true,
+			() => {},
+		);
+		const firstKept = manager.appendMessage(createAssistantMessage("finishing the current assignment"));
+		const compactionId = manager.appendCompaction("rollover notes", undefined, firstKept, 100, {
+			details: { kind: "experimental-context-rollover", version: 1 },
+		});
+
+		const live = JSON.stringify(manager.buildSessionContext().messages);
+		expect(live).toContain("the current assignment");
+		expect(live).not.toContain("the assignment still awaiting confirmation");
+		const compaction = manager.getEntry(compactionId);
+		if (compaction?.type !== "compaction" || !compaction.resume) throw new Error("Expected a stored resume record");
+		const state = decodeReducerState(compaction.resume.reducers, modelContextReducer.id);
+		if (!modelContextReducer.validate(state)) throw new Error("Expected valid model-context state");
+		for (const entry of manager.getBranch().filter(entry => entry.id === firstKept || entry.id === compactionId)) {
+			modelContextReducer.step(state, entry, { onPath: true });
+		}
+		const stored = JSON.stringify(modelContextReducer.read(state, Date.now(), undefined).messages);
+		expect(stored).toContain("the current assignment");
+		expect(stored).not.toContain("the assignment still awaiting confirmation");
+		await manager.confirmEntry(reference);
+		expect(manager.releaseWithheldRow(reference.entryId)).toBe(true);
+		const released = JSON.stringify(buildSessionContext(manager.getEntries()).messages);
+		expect(released.split("the assignment still awaiting confirmation")).toHaveLength(2);
+		await manager.flush();
+		const resumed = await open(manager.getSessionFile()!);
+		const replay = JSON.stringify(resumed.buildSessionContext().messages);
+		expect(replay.split("the assignment still awaiting confirmation")).toHaveLength(2);
+		const complete = JSON.stringify(buildSessionContext(resumed.getEntries()).messages);
+		expect(complete.split("the assignment still awaiting confirmation")).toHaveLength(2);
+	});
+
+	it("copies a withheld row only when the new compaction context omits it and deduplicates transcript replay after restart", async () => {
+		const manager = create(new FileSessionStorage());
+		const firstUser = manager.appendMessage({ role: "user", content: "first question", timestamp: Date.now() });
+		manager.appendMessage(createAssistantMessage("first answer"));
+		const binding = manager.getJournalBinding();
+		const reference = manager.appendWithheldMessage(
+			binding,
+			{
+				role: "custom",
+				customType: "confirmed-probe",
+				content: "single withheld card",
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+			false,
+			() => {},
+		);
+		manager.appendMessage({ role: "user", content: "second question", timestamp: Date.now() });
+		manager.appendMessage(createAssistantMessage("second answer"));
+
+		manager.appendCompaction("early summary", undefined, firstUser, 50);
+		expect(manager.getEntries().filter(entry => entry.copyOf === reference.entryId)).toHaveLength(0);
+
+		manager.appendCompaction("native summary", undefined, firstUser, 100, {
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: "openai",
+					model: "gpt-5",
+					replacementHistory: [{ type: "compaction", encrypted_content: "opaque" }],
+				},
+			},
+		});
+		const copies = manager.getEntries().filter(entry => entry.copyOf === reference.entryId);
+		expect(copies).toHaveLength(1);
+		expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain("single withheld card");
+
+		await manager.confirmEntry(reference);
+		expect(manager.releaseWithheldRow(reference.entryId)).toBe(true);
+		await manager.flush();
+
+		const resumed = await open(manager.getSessionFile()!);
+		const modelContext = JSON.stringify(resumed.buildSessionContext().messages);
+		const fullTranscript = JSON.stringify(resumed.buildSessionContext({ transcript: true }).messages);
+		expect(modelContext.split("single withheld card")).toHaveLength(2);
+		expect(fullTranscript.split("single withheld card")).toHaveLength(2);
 	});
 });

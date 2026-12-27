@@ -3,7 +3,7 @@
  * Only the store's sync and read-back and the model's replies are scripted, so a case can inspect the session while a
  * row is not durable yet, fails, or recovers.
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -22,7 +22,7 @@ import {
 	type MessageReceipt,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
@@ -32,8 +32,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { elapse, flush, until, wait } from "../helpers/fake-clock";
 
 const CUSTOM_TYPE = "confirmed-probe";
 const CARD = { customType: CUSTOM_TYPE, content: "delivered input", display: true, details: { id: "42" } };
@@ -618,6 +620,92 @@ describe("AgentSession confirmed messages", () => {
 		expect(storedProbes(manager)).toEqual([]);
 	});
 
+	for (const deliverAs of ["steer", "followUp"] as const) {
+		it(`withdraws a confirmed ${deliverAs} after dequeue when recovery changes the journal`, async () => {
+			const { session, manager, model, send } = await start();
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const removeHook = session.agent.addBeforeModelCallHook(async (_signal, context) => {
+				if (!JSON.stringify(context.messages).includes(CARD.content)) return;
+				reached.resolve();
+				await release.promise;
+			});
+			cleanup.defer(() => {
+				release.resolve();
+				removeHook();
+			});
+			const prompt = session.prompt("first question");
+			await model.arrived(0);
+			await send(CARD, { binding: manager.getJournalBinding(), deliverAs, triggerTurn: true }).durable;
+			await until(
+				() =>
+					[...session.agent.peekSteeringQueue(), ...session.agent.peekFollowUpQueue()].some(
+						message => message.role === "custom" && message.customType === CUSTOM_TYPE,
+					),
+				"the confirmed message to enter its queue",
+			);
+			model.reply(0);
+			await reached.promise;
+			expect(session.agent.peekUndeliveredQueuedMessages()).toContainEqual(
+				expect.objectContaining({ customType: CUSTOM_TYPE }),
+			);
+
+			await moveToSibling(manager);
+			expect(session.agent.peekUndeliveredQueuedMessages()).not.toContainEqual(
+				expect.objectContaining({ customType: CUSTOM_TYPE }),
+			);
+			release.resolve();
+			model.releaseAll();
+			await prompt;
+			await session.waitForIdle();
+			await session.prompt("question in the sibling");
+			expect(JSON.stringify(model.mock.calls.slice(1).map(call => call.context.messages))).not.toContain(
+				CARD.content,
+			);
+			expect(deliveredProbes(session)).toEqual([]);
+			expect(storedProbes(manager)).toEqual([]);
+		});
+	}
+
+	it("does not restore a confirmed follow-up parked by a wake after recovery changes the journal", async () => {
+		const { session, manager, model, send } = await start();
+		const prompt = session.prompt("first question");
+		await model.arrived(0);
+		await send(CARD, { binding: manager.getJournalBinding(), deliverAs: "followUp" }).durable;
+		await until(
+			() =>
+				session.agent
+					.peekFollowUpQueue()
+					.some(message => message.role === "custom" && message.customType === CUSTOM_TYPE),
+			"the confirmed follow-up to enter its queue",
+		);
+		expect(session.agent.peekFollowUpQueue()).toContainEqual(expect.objectContaining({ customType: CUSTOM_TYPE }));
+		model.reply(0);
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await prompt;
+		await session.waitForIdle();
+		expect(session.agent.peekFollowUpQueue()).toContainEqual(expect.objectContaining({ customType: CUSTOM_TYPE }));
+
+		const waking = session.deliverIrcMessage({
+			id: "wake-with-parked-follow-up",
+			from: "peer",
+			to: "me",
+			body: "status question",
+			ts: Date.now(),
+		} as IrcMessage);
+		await model.arrived(1);
+		expect(session.agent.peekFollowUpQueue()).toEqual([]);
+		await moveToSibling(manager);
+		model.releaseAll();
+		await waking;
+		await session.waitForIdle();
+		expect(session.agent.peekFollowUpQueue()).toEqual([]);
+		await session.prompt("question in the sibling");
+		expect(JSON.stringify(model.mock.calls.slice(1).map(call => call.context.messages))).not.toContain(CARD.content);
+		expect(deliveredProbes(session)).toEqual([]);
+		expect(storedProbes(manager)).toEqual([]);
+	});
+
 	const prepared: { name: string; delivery: Delivery }[] = [
 		{ name: "a triggering message", delivery: { triggerTurn: true } },
 		{ name: "an idle aside", delivery: { deliverAs: "aside" } },
@@ -774,6 +862,169 @@ describe("AgentSession confirmed messages", () => {
 		model.reply(1);
 		await session.waitForIdle();
 		expect(storedProbes(manager)).toMatchObject([{ id: entry.entryId }]);
+	});
+
+	it("lets a later confirmed row pass a hung read-back and recovers the oldest row only on retry", async () => {
+		const { session, manager, storage, send } = await start();
+		vi.useFakeTimers();
+		try {
+			const binding = manager.getJournalBinding();
+			const readBack = storage.holdReadBack("hung first card");
+			const first = send({ ...CARD, content: "hung first card" }, { binding });
+			await wait(readBack.entered);
+			const second = send({ ...CARD, content: "later card" }, { binding });
+			await wait(second.durable);
+			await wait(session.waitForAdmittedSubmissions());
+			expect(deliveredProbes(session)).toEqual([]);
+
+			await elapse(60_000);
+			expect(Bun.peek.status(first.durable)).toBe("rejected");
+			await expect(first.durable).rejects.toThrow();
+			await wait(session.waitForAdmittedSubmissions());
+			expect(deliveredProbes(session)).toEqual(["later card"]);
+
+			readBack.release.resolve();
+			await flush();
+			await wait(session.waitForAdmittedSubmissions());
+			expect(deliveredProbes(session)).toEqual(["later card"]);
+
+			const firstRow = manager
+				.getEntries()
+				.find(
+					entry =>
+						entry.type === "custom_message" &&
+						entry.customType === CUSTOM_TYPE &&
+						entry.content === "hung first card",
+				);
+			if (!firstRow) throw new Error("Expected the oldest stored row");
+			const reference = manager.getEntryReference(binding, firstRow.id);
+			await wait(manager.confirmEntry(reference));
+			await wait(session.waitForAdmittedSubmissions());
+			await wait(manager.confirmEntry(reference));
+			await wait(session.waitForAdmittedSubmissions());
+			expect(deliveredProbes(session)).toEqual(["later card", "hung first card"]);
+			expect(storedProbes(manager)).toHaveLength(2);
+		} finally {
+			storage.resume();
+			vi.useRealTimers();
+		}
+	});
+
+	it("copies a withheld follow-up beyond a running turn's compaction cut and replays it once after restart", async () => {
+		const { session, manager, model, send } = await start();
+		const prompt = session.prompt("first question");
+		await model.arrived(0);
+		const durable = await send(CARD, {
+			binding: manager.getJournalBinding(),
+			deliverAs: "followUp",
+			triggerTurn: true,
+		}).durable;
+		await until(
+			() =>
+				session.agent
+					.peekFollowUpQueue()
+					.some(message => message.role === "custom" && message.customType === CUSTOM_TYPE),
+			"the confirmed follow-up to enter its queue",
+		);
+		const retainedRow = Promise.withResolvers<string>();
+		const onEntryAppended = manager.onEntryAppended;
+		manager.onEntryAppended = entry => {
+			onEntryAppended?.(entry);
+			if (entry.type === "custom_message" && entry.customType === "ongoing-work") retainedRow.resolve(entry.id);
+		};
+		cleanup.defer(() => {
+			manager.onEntryAppended = onEntryAppended;
+		});
+		await session.sendCustomMessage(
+			{ customType: "ongoing-work", content: "more work in the current turn", display: false },
+			{ deliverAs: "steer" },
+		);
+		model.reply(0);
+		await model.arrived(1);
+		expect(JSON.stringify(model.mock.calls[1]!.context.messages)).not.toContain(CARD.content);
+		const retainedId = await retainedRow.promise;
+
+		const compactionId = manager.appendCompaction("earlier work", undefined, retainedId, 100);
+		const rows = manager.getEntries();
+		const copies = rows.filter(entry => isProbe(entry) && entry.copyOf === durable.entryId);
+		expect(copies).toHaveLength(1);
+		expect(rows.indexOf(copies[0]!)).toBeGreaterThan(rows.findIndex(entry => entry.id === compactionId));
+		expect(getMessageFromEntry(copies[0]!)).toBeUndefined();
+		const rebuilt = manager.buildSessionContext().messages;
+		expect(JSON.stringify(rebuilt)).not.toContain(CARD.content);
+		session.agent.replaceMessages(rebuilt);
+
+		model.reply(1);
+		await model.arrived(2);
+		expect(JSON.stringify(model.mock.calls[2]!.context.messages).split(CARD.content)).toHaveLength(2);
+		model.reply(2);
+		await prompt;
+		await session.waitForIdle();
+		expect(JSON.stringify(manager.buildSessionContext().messages).split(CARD.content)).toHaveLength(2);
+		await manager.flush();
+
+		const resumed = await SessionManager.open(manager.getSessionFile()!, undefined, new FileSessionStorage());
+		try {
+			const replay = JSON.stringify(resumed.buildSessionContext().messages);
+			expect(replay).toContain("earlier work");
+			expect(replay.split(CARD.content)).toHaveLength(2);
+		} finally {
+			await resumed.close();
+		}
+	});
+
+	it("keeps cutting past a failed confirmed row and recovers its newest copy once", async () => {
+		let requestedCut: string | undefined;
+		const { session, manager, storage, model, send } = await start({
+			keepRecentTokens: 1,
+			extension: pi => {
+				pi.on("session_before_compact", ({ preparation }) => {
+					requestedCut = preparation.recentEntryIds?.at(-1);
+					if (!requestedCut) throw new Error("Expected the newest retained row");
+					return {
+						compaction: {
+							summary: "earlier work",
+							firstKeptEntryId: requestedCut,
+							tokensBefore: preparation.tokensBefore,
+						},
+					};
+				});
+			},
+		});
+		model.releaseAll();
+		await session.prompt("first question");
+		const binding = manager.getJournalBinding();
+		storage.failure = Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+		const receipt = send(CARD, { binding });
+		await receipt.admitted;
+		await expect(receipt.durable).rejects.toThrow("EIO");
+		const original = manager.getEntries().find(isProbe);
+		if (!original) throw new Error("Expected the failed row");
+		const reference = manager.getEntryReference(binding, original.id);
+		storage.failure = undefined;
+
+		for (const question of ["second question", "third question"]) {
+			await session.prompt(question);
+			await session.compact();
+			const entries = manager.getEntries();
+			const compaction = entries.findLast(entry => entry.type === "compaction");
+			if (compaction?.type !== "compaction") throw new Error("Expected a recorded compaction");
+			if (!requestedCut) throw new Error("Expected the extension's requested cut");
+			expect(compaction.firstKeptEntryId).toBe(requestedCut);
+			const newest = entries.findLast(isProbe);
+			expect(newest).toMatchObject({ copyOf: original.id });
+			expect(entries.indexOf(newest!)).toBeGreaterThan(entries.indexOf(compaction));
+			expect(getMessageFromEntry(newest!)).toBeUndefined();
+			expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain(CARD.content);
+		}
+
+		await manager.confirmEntry(reference);
+		await session.waitForAdmittedSubmissions();
+		expect(deliveredProbes(session)).toEqual([CARD.content]);
+		expect(JSON.stringify(manager.buildSessionContext().messages).split(CARD.content)).toHaveLength(2);
+		await manager.confirmEntry(reference);
+		await session.waitForAdmittedSubmissions();
+		expect(deliveredProbes(session)).toEqual([CARD.content]);
 	});
 
 	const cuts: { name: string; firstKept: (preparation: CompactionPreparation) => string }[] = [

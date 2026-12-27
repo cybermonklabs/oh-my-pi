@@ -1804,7 +1804,6 @@ export class SessionMaintenance {
 				await this.#host.sessionManager.loadHistory();
 			}
 			const pathEntries = this.#host.sessionManager.getBranch();
-			const snapshotLeafId = pathEntries.at(-1)?.id;
 			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
 			if (!preparation) {
 				// Check why we can't compact
@@ -2015,7 +2014,7 @@ export class SessionMaintenance {
 					tokensBefore = result.tokensBefore;
 					details = result.details;
 					preserveData = mergeLlmCompactionPreserveData(compactionPrep.preserveData, result.preserveData);
-					providerReplayThroughEntryId = this.#replayThrough(result, snapshotLeafId);
+					providerReplayThroughEntryId = result.providerReplayThroughEntryId;
 				} catch (err) {
 					if (err instanceof CompactionCancelledError) {
 						if (!compactionAbortController.signal.aborted || err.cause !== undefined) throw err;
@@ -4326,17 +4325,6 @@ export class SessionMaintenance {
 		throw this.#buildCompactionAuthError();
 	}
 
-	/**
-	 * The `providerReplayThroughEntryId` to commit `result` with, made from the branch up to `snapshotLeafId`. Native
-	 * history stands for every entry before its record, so one appended since then replays only from here.
-	 */
-	#replayThrough(result: CompactionResult, snapshotLeafId: string | undefined): string | undefined {
-		if (result.providerReplayThroughEntryId) return result.providerReplayThroughEntryId;
-		const native =
-			isRecord(result.preserveData?.openaiRemoteCompaction) || isRecord(result.preserveData?.anthropicCompaction);
-		return native && this.#host.sessionManager.getLeafId() !== snapshotLeafId ? snapshotLeafId : undefined;
-	}
-
 	async #prepareCompactionFromHooks(
 		preparation: CompactionPreparation,
 		hookCompaction: CompactionResult | undefined,
@@ -4380,16 +4368,11 @@ export class SessionMaintenance {
 
 		if (hookCompaction) {
 			preserveData ??= hookCompaction.preserveData;
-			// No summary holds a withheld entry, so a hook's cut past one gives way to the prepared cut.
-			const { recentBeforeWithheld, recentEntryIds } = preparation;
-			const cutsPastWithheld =
-				recentBeforeWithheld !== undefined &&
-				(recentEntryIds?.indexOf(hookCompaction.firstKeptEntryId) ?? -1) >= recentBeforeWithheld;
 			return {
 				kind: "fromHook",
 				summary: hookCompaction.summary,
 				shortSummary: hookCompaction.shortSummary,
-				firstKeptEntryId: cutsPastWithheld ? preparation.firstKeptEntryId : hookCompaction.firstKeptEntryId,
+				firstKeptEntryId: hookCompaction.firstKeptEntryId,
 				tokensBefore: hookCompaction.tokensBefore,
 				details: hookCompaction.details,
 				preserveData,
@@ -6298,7 +6281,6 @@ export class SessionMaintenance {
 				}
 			}
 
-			const snapshotLeafId = pathEntriesForCompaction.at(-1)?.id;
 			let hookCompaction: CompactionResult | undefined;
 			let fromExtension = false;
 			let preserveData: Record<string, unknown> | undefined;
@@ -6898,7 +6880,7 @@ export class SessionMaintenance {
 				tokensBefore = compactResult.tokensBefore;
 				details = compactResult.details;
 				preserveData = mergeLlmCompactionPreserveData(compactionPrep.preserveData, compactResult.preserveData);
-				providerReplayThroughEntryId = this.#replayThrough(compactResult, snapshotLeafId);
+				providerReplayThroughEntryId = compactResult.providerReplayThroughEntryId;
 			}
 
 			const liveTriggerTokensBefore =

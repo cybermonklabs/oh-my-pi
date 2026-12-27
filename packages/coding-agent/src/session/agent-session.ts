@@ -3077,12 +3077,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (parkedFollowUps.length > 0) {
 				const generationChanged = await this.#sessionGenerationChanged(sessionGeneration);
 				const restored = this.#releaseHeldQueuedMessages(parkedFollowUps);
-				if (generationChanged) {
-					this.#discardInputReservations(restored);
-				} else if (restored.length > 0) {
+				const kept: AgentMessage[] = [];
+				const dropped: AgentMessage[] = [];
+				for (const message of restored) {
+					(generationChanged || this.#leftWithJournal(message) ? dropped : kept).push(message);
+				}
+				if (dropped.length > 0) this.#discardInputReservations(dropped);
+				if (kept.length > 0) {
 					this.agent.replaceQueues(
 						[...this.agent.peekSteeringQueue()],
-						[...restored, ...this.agent.peekFollowUpQueue()],
+						[...kept, ...this.agent.peekFollowUpQueue()],
 					);
 					this.#queuedMessageDrainBlocked ||= parkedQueueDrainBlocked;
 				}
@@ -16151,12 +16155,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Take out of every queue the stored messages of a journal this session has left: they stay in that journal. */
 	#withdrawLeftMessages(): void {
 		const isLeft = (message: AgentMessage): boolean => this.#leftWithJournal(message);
-		const queued = [
-			...this.agent.peekSteeringQueue(),
-			...this.agent.peekFollowUpQueue(),
-			...this.agent.peekUndeliveredQueuedMessages(),
-		];
-		this.agent.removePendingQueuedMessages(new Set(queued.filter(isLeft)));
+		const undelivered = this.agent.withdrawUndeliveredQueuedMessages(isLeft);
+		const queued = [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(isLeft);
+		if (queued.length > 0) this.agent.removePendingQueuedMessages(new Set(queued));
+		const removed = [...undelivered.steering, ...undelivered.followUp, ...queued];
+		if (removed.length > 0) {
+			this.#discardInputReservations(removed);
+			this.#reconcileQueuedMessageDrain();
+		}
 		this.#filterPendingNextTurnMessages(message => !isLeft(message));
 		for (const records of this.#parkedIrcWakes) takeQueuedGroups(records, isLeft);
 		// An aside sent with `triggerTurn` can hold the end of an earlier run open for the turn it no longer gets.

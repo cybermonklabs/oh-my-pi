@@ -317,42 +317,6 @@ describe("async speculative compaction", () => {
 		});
 	});
 
-	it.each(["automatic", "manual"])("replays a row appended during an %s native compaction", async trigger => {
-		const bundled = getBundledModel("openai-codex", "gpt-5.6-sol");
-		if (!bundled) throw new Error("Expected built-in Codex model");
-		model = { ...bundled, contextWindow: CONTEXT_WINDOW };
-		authStorage.keys.setRuntime("openai-codex", "test-key");
-		maintenance = createMaintenance({ asyncEnabled: false, methodOrder: ["remote"] });
-		const nativeItem = { type: "compaction", encrypted_content: "opaque-state" };
-		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
-			sessionManager.appendCustomMessageEntry("card", "words stored meanwhile", true);
-			return {
-				summary: "native summary",
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: preparation.tokensBefore,
-				details: {},
-				preserveData: {
-					openaiRemoteCompaction: {
-						provider: model.provider,
-						replacementHistory: [nativeItem],
-						compactionItem: nativeItem,
-					},
-				},
-			};
-		});
-
-		if (trigger === "manual") await maintenance.compact();
-		else await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
-
-		expect(sessionManager.getEntries().findLast(entry => entry.type === "compaction")).toMatchObject({
-			method: "remote",
-			summary: "native summary",
-		});
-		expect(JSON.stringify(sessionManager.buildSessionContext({ model }).messages)).toContain(
-			"words stored meanwhile",
-		);
-	});
-
 	it("keeps legacy speculation when experimental recovery tools are unavailable", async () => {
 		maintenance = createMaintenance({ experimental: true, recoveryTools: false });
 		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({

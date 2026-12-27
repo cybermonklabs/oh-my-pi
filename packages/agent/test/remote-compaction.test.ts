@@ -3315,7 +3315,7 @@ describe("compact() remote compaction failure handling", () => {
 		expect(result.preserveData?.openaiRemoteCompaction).toBeDefined();
 	});
 
-	test("ends the native history before an entry the host withholds, so it replays once released", async () => {
+	test("compacts the full native history without sending a withheld entry's words", async () => {
 		const timestamp = new Date(0).toISOString();
 		const user = (id: string, content: string): SessionEntry => ({
 			type: "message",
@@ -3389,13 +3389,14 @@ describe("compact() remote compaction failure handling", () => {
 
 		const result = await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock });
 
-		// The answer before the card is the first kept entry, so it replays from the branch and is not in the request.
-		expect(preparation.firstKeptEntryId).toBe("a1");
-		expect(result.providerReplayThroughEntryId).toBe("u1");
+		expect(preparation.firstKeptEntryId).toBe("a2");
+		expect(result.providerReplayThroughEntryId).toBeUndefined();
 		expect(requestInputs).toHaveLength(1);
 		expect(requestInputs[0]).toContain("first question");
-		expect(requestInputs[0]).not.toContain("first answer");
-		expect(requestInputs[0]).not.toContain("second question");
+		expect(requestInputs[0]).toContain("first answer");
+		expect(requestInputs[0]).toContain("second question");
+		expect(requestInputs[0]).toContain("second answer");
+		expect(requestInputs[0]).not.toContain("undelivered words");
 	});
 
 	test("replays an oversized kept tool result instead of rewriting it when the prefix fits", async () => {

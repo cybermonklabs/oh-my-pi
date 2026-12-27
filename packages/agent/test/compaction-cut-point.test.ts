@@ -162,7 +162,7 @@ describe("prepareCompaction with a withheld entry on the branch", () => {
 		return card;
 	};
 
-	test("keeps the tool call and the result a withheld entry was stored between", () => {
+	test("cuts beyond a withheld entry without retaining the preceding tool batch", () => {
 		const question = message(createUserMessage("first question"));
 		const answer = assistantEntry("first answer");
 		const request = message(createUserMessage("read the file"));
@@ -180,18 +180,20 @@ describe("prepareCompaction with a withheld entry on the branch", () => {
 			isError: false,
 			timestamp: Date.now(),
 		});
+		const done = assistantEntry("done");
 
-		const preparation = prepareCompaction(
-			[question, answer, request, call, withheldCard(), result, assistantEntry("done")],
-			settings,
-		);
-		expect(preparation?.firstKeptEntryId).toBe(call.id);
+		const preparation = prepareCompaction([question, answer, request, call, withheldCard(), result, done], settings);
+		expect(preparation?.firstKeptEntryId).toBe(done.id);
 		expect(preparation?.messagesToSummarize).toEqual([question.message, answer.message]);
-		expect(preparation?.turnPrefixMessages).toEqual([request.message]);
+		expect(preparation?.turnPrefixMessages).toEqual([request.message, call.message, result.message]);
 	});
 
-	test("finds nothing to summarize when every message comes after the withheld entry", () => {
-		const entries = [withheldCard(), message(createUserMessage("question")), assistantEntry("answer")];
-		expect(prepareCompaction(entries, settings)).toBeUndefined();
+	test("compacts messages after a withheld row that has never been confirmed", () => {
+		const question = message(createUserMessage("question"));
+		const answer = assistantEntry("answer");
+		const preparation = prepareCompaction([withheldCard(), question, answer], settings);
+		expect(preparation?.firstKeptEntryId).toBe(answer.id);
+		expect(preparation?.turnPrefixMessages).toEqual([question.message]);
+		expect(preparation?.recentMessages).toEqual([answer.message]);
 	});
 });
