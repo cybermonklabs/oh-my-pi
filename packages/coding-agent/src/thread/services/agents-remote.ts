@@ -426,6 +426,10 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.callSync("pendingReplyDeliveries", from, to, sinceTs);
 	}
 
+	pendingReplyRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[] {
+		return this.#remote.callSync("pendingReplyRunsSince", from, to, sinceTs, sessionKey, toInstance);
+	}
+
 	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number {
 		return this.#remote.callSync("trackQueuedSend", from, targets, settled, options);
 	}
