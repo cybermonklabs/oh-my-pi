@@ -338,8 +338,9 @@ export default function (pi: ExtensionAPI) {
 When idle without `triggerTurn`, ordinary `sendMessage` delivery appends the
 message without starting a turn. A `display: true` message is rendered
 immediately; `"nextTurn"` delivery does not emit that immediate display event.
-ACP clients can defer agent-initiated turns, in which case requests that would
-start one are retained as hidden next-turn messages.
+Under ACP, requests that would start an agent-initiated turn are retained as
+hidden next-turn messages, unless the client asked for such turns with
+[`agentTurns`](./acp-extensions.md#capability).
 
 `pi.sendUserMessage(content, { deliverAs })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;

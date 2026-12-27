@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, StopDetails } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -230,8 +230,11 @@ async function openSession(options: {
 	};
 }
 
-/** A model call that fails the way a provider's catch block reports it: text plus HTTP status. */
-function providerFailure(errorMessage: string, errorStatus?: number): AssistantMessageEventStream {
+/** A model call that fails the way a provider's catch block reports it: text plus HTTP status or stop details. */
+function providerFailure(
+	errorMessage: string,
+	details: { errorStatus?: number; stopDetails?: StopDetails } = {},
+): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	const error: AssistantMessage = {
 		...createAssistantMessage(""),
@@ -239,7 +242,7 @@ function providerFailure(errorMessage: string, errorStatus?: number): AssistantM
 		content: [],
 		stopReason: "error",
 		errorMessage,
-		errorStatus,
+		...details,
 	};
 	queueMicrotask(() => stream.push({ type: "error", reason: "error", error }));
 	return stream;
@@ -310,8 +313,8 @@ describe("ACP turn reports", () => {
 			origin: "client",
 			stopReason: "end_turn",
 			// The model that answered is the reply's own, not the session's configured one, which the
-			// start reports: a fallback or a routed provider answers under another name, and the daemon
-			// keys its record of who answered on this.
+			// start reports: a fallback or a routed provider answers under another name, and a client
+			// that shows or records who answered would name the wrong model.
 			answeredBy: { provider: "mock", id: "mock-model" },
 			models: [{ provider: "mock", id: "mock-model", calls: 1 }],
 		});
@@ -325,7 +328,7 @@ describe("ACP turn reports", () => {
 	});
 
 	it("says more work is owed when a client's turn ends with its background job still running", async () => {
-		// Without the pause fields the daemon reads a plain end_turn as "this agent is done".
+		// Without the pause fields a client reads a plain end_turn as "the work is done".
 		const jobGate = Promise.withResolvers<string>();
 		const harness = await openSession({ omp: TURNS, responses: [{ content: ["started it"] }, { content: ["ok"] }] });
 		harness.jobs.register("bash", "long job", () => jobGate.promise, { ownerId: OWNER });
@@ -461,7 +464,7 @@ describe("ACP turns the agent starts", () => {
 	});
 
 	it("gives one turn when a message lands on an idle session while a finished job is being delivered", async () => {
-		// Two turns for one message would run the model twice and make the daemon count two wakes.
+		// Two turns for one message would run the model twice and show the client two answers to it.
 		const harness = await openSession({
 			omp: TURNS,
 			responses: [{ content: ["first"] }, { content: ["second"] }, { content: ["third"] }],
@@ -623,6 +626,25 @@ describe("ACP turns the agent starts", () => {
 		expect(harness.reports()[1].params).toMatchObject({ origin: "agent", stopReason: "cancelled" });
 	});
 
+	it.each([
+		["session/close", ({ agent, sessionId }: Harness): Promise<unknown> => agent.closeSession({ sessionId })],
+		["the agent's shutdown", ({ agent }: Harness): Promise<unknown> => agent.dispose()],
+	])("ends an agent turn that %s cut off", async (_what, stop) => {
+		// The session stops publishing before its run is aborted: without an end the client counts the
+		// agent busy for good.
+		const held = heldResponse("never sent");
+		const harness = await openSession({ omp: TURNS, responses: [held.handler] });
+		harness.card("CARD");
+		await held.started;
+		const stopped = stop(harness);
+		held.release();
+		await stopped;
+		await harness.turnEnds(1);
+		expect(harness.reportKinds()).toEqual(["start", "end"]);
+		const [start, end] = harness.reports();
+		expect(end.params).toMatchObject({ turnId: start.params.turnId, origin: "agent", stopReason: "cancelled" });
+	});
+
 	it.each(["me too", "/skill:probe me too"])(
 		"refuses the client prompt %j as busy during an agent turn, and keeps that turn whole",
 		async text => {
@@ -774,10 +796,10 @@ describe("a tool call too long for one line to the client", () => {
 
 describe("ACP typed model errors", () => {
 	it("reports a refused connection as a provider error with its status, never a refusal", async () => {
-		// A daemon that reads "refusal" gives up on the work instead of retrying it.
+		// A client that reads "refusal" drops the prompt instead of trying it again.
 		const harness = await openSession({
 			omp: TURNS,
-			streamFn: () => providerFailure("upstream connection refused", 400),
+			streamFn: () => providerFailure("upstream connection refused", { errorStatus: 400 }),
 		});
 		const response = await harness.prompt("go");
 		const error = {
@@ -793,7 +815,10 @@ describe("ACP typed model errors", () => {
 	});
 
 	it("marks an overloaded provider retryable and keeps a content filter a refusal", async () => {
-		const overloaded = await openSession({ omp: TURNS, streamFn: () => providerFailure("Overloaded", 529) });
+		const overloaded = await openSession({
+			omp: TURNS,
+			streamFn: () => providerFailure("Overloaded", { errorStatus: 529 }),
+		});
 		overloaded.card("CARD");
 		await overloaded.turnEnds(1);
 		expect(overloaded.reports()[1].params).toMatchObject({
@@ -811,20 +836,39 @@ describe("ACP typed model errors", () => {
 		});
 	});
 
+	it.each([
+		["refusal", "The provider declined to answer"],
+		["sensitive", "Content flagged by safety filters"],
+	])(
+		"reads a reply the provider marked %j as a refusal, though its error text does not say so",
+		async (type, text) => {
+			// Answered as a clean end, the declined prompt looks answered and stays in the conversation.
+			const harness = await openSession({
+				omp: TURNS,
+				streamFn: () => providerFailure(text, { stopDetails: { type } }),
+			});
+			expect(await harness.prompt("go")).toMatchObject({
+				stopReason: "refusal",
+				_meta: { omp: { error: { kind: "refusal", message: text } } },
+			});
+		},
+	);
+
 	it("answers a client that did not ask with end_turn and no typed error", async () => {
-		const harness = await openSession({ streamFn: () => providerFailure("upstream connection refused", 400) });
+		const harness = await openSession({
+			streamFn: () => providerFailure("upstream connection refused", { errorStatus: 400 }),
+		});
 		const response = await harness.prompt("go");
 		expect(response.stopReason).toBe("end_turn");
 		expect(response._meta).toBeUndefined();
 	});
 
 	it("counts no model call for a turn whose only reply failed", async () => {
-		// The daemon charges a model for the calls the turn reports. A failed request is not one: the
-		// provider answered nothing, and counting it would bill a model that never replied and would
-		// name it as the one that answered.
+		// The provider answered nothing: counted, the failed request would be billed to a model that
+		// never replied, and that model named as the one that answered.
 		const harness = await openSession({
 			omp: TURNS,
-			streamFn: () => providerFailure("upstream connection refused", 400),
+			streamFn: () => providerFailure("upstream connection refused", { errorStatus: 400 }),
 		});
 		await harness.prompt("go");
 		const end = harness.reports().at(-1);

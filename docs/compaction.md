@@ -87,7 +87,7 @@ ACP sessions forward automatic maintenance as JSON-RPC extension notifications:
 | `_omp/compaction/start` | `sessionId`, `reason`, `action` |
 | `_omp/compaction/end` | `sessionId`, `action`, `aborted`, `willRetry`, optional `skipped`, `errorMessage`, `tokensBefore` |
 
-Clients that do not implement them can ignore them.
+Clients that do not implement them can ignore them. [ACP extensions](./acp-extensions.md) describes the rest of what omp adds to ACP, including `_omp/session/compact`, which a client calls to compact a session itself.
 
 ### Compaction shape (visual)
 

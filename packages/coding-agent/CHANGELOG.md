@@ -4,7 +4,7 @@
 
 ### Added
 
-- ACP: a client that declares `_meta.omp.turnReports` in `initialize` is told the start and end of every turn with `_omp/turn/start` and `_omp/turn/end`, including whether more work is owed and a typed reason when the turn failed; declaring `_meta.omp.agentTurns` as well lets the turns the agent starts by itself — a plugin's message, a finished background job, an IRC wake — run and stream to the client, where before they were held back because ACP has no update that says a turn began without a prompt. A client that declares neither sees no change.
+- ACP: a client that declares `_meta.omp.turnReports` in `initialize` is told the start and end of every turn with `_omp/turn/start` and `_omp/turn/end`, including which models answered, whether more work is owed and a typed reason when the turn failed. One that declares `_meta.omp.agentTurns` as well gets the turns the agent starts by itself, such as for a plugin's message or a finished background job, which otherwise wait for its next prompt. This feature changes nothing for a client that declares neither. `docs/acp-extensions.md` describes it, with the other ACP additions below
 - ACP: `session/load` and `session/resume` take `_meta.omp.model` (`provider/id`) and reopen the session under that model instead of its saved one
 - Added `--session-id <uuid>` to resume the session with that id or start a new one under it, so a launcher can record the id before the first launch and run the same command every time; it is refused before any model call while another running omp has that session open, and beside `--resume`, `--restore`, `--continue`, `--fork`, `--no-session`, `--from-claude`, `--from-codex` or `--mode acp`
 - ACP: `session/new` takes `_meta.omp.sessionId`, a lowercase UUID, and opens the session under that ID, so a client can record the ID before the agent starts; an ID that a stored session has is refused with `data.reason` `session_exists`
@@ -13,8 +13,9 @@
 ### Fixed
 
 - ACP: a provider error whose text happens to contain "refused", such as "connection refused", is no longer reported as the model refusing to answer
+- ACP: a reply that the provider marks as refused, or as flagged by its safety filters, ends the turn as `refusal` also when its error text does not say so
 - ACP: `session/load` and `session/resume` open a session that was stored in another directory in the directory the client names, instead of failing as cancelled
-- ACP: `session/load` and `session/resume` answer `-32002` with `data.reason` `unknown_session` for a session omp does not have, `-32603` with `session_unreadable` for a stored one whose file is damaged, and `-32603` with `model_unavailable` for one whose saved model is gone, which opens when the client names another model in `_meta.omp.model`
+- ACP: a request that names a session omp does not have answers `-32002` with `data.reason` `unknown_session`, also `session/fork`, which failed as an internal error. `session/load` and `session/resume` answer `-32603` with `session_unreadable` for a stored one whose file is damaged, and `-32603` with `model_unavailable` for one whose saved model is gone, which opens when the client names another model in `_meta.omp.model`
 - ACP: extensions get one `session_start` when a stored session is reopened, for that session, and can write to it there; before, `session_switch` reached them first in a runtime that was not ready, where `appendEntry` threw
 - ACP: an extension handler that throws, and an extension that fails to load, are now reported on stderr
 - ACP: `ctx.abort()` returns a promise that resolves once the turn has unwound, as in the other modes

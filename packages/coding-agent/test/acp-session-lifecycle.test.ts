@@ -339,18 +339,32 @@ describe("reopening a stored session", () => {
 		expect(world.requests.at(-1)).toMatchObject({ model: "model-b", text: expect.stringContaining("first life") });
 	});
 
-	it("says a session it does not hold is unknown, and opens none in its place", async () => {
-		// A launcher resumes by a recorded ID and must tell "gone" from any other failure.
+	it("says a session it does not hold is unknown, whichever request names it, and opens none in its place", async () => {
+		// A client that works from a recorded ID must tell "gone" from any other failure.
 		const world = await createWorld();
-		const host = world.start();
-		const params = { sessionId: Bun.randomUUIDv7(), cwd: world.dirA, mcpServers: [] };
-		for (const reopen of ["loadSession", "resumeSession"] as const) {
-			expect(await refusal(host.agent[reopen](params))).toMatchObject({
-				code: -32002,
-				data: { reason: "unknown_session" },
-			});
-		}
-		expect(host.created()).toBe(0);
+		const { agent, created } = world.start();
+		const sessionId = Bun.randomUUIDv7();
+		const reopen = { sessionId, cwd: world.dirA, mcpServers: [] };
+		const requests: Array<[method: string, answer: Promise<unknown>]> = [
+			["session/load", agent.loadSession(reopen)],
+			["session/resume", agent.resumeSession(reopen)],
+			["session/fork", agent.unstable_forkSession(reopen)],
+			["session/prompt", agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] })],
+			["session/set_mode", agent.setSessionMode({ sessionId, modeId: "default" })],
+			["session/set_config_option", agent.setSessionConfigOption({ sessionId, configId: "mode", value: "default" })],
+			["_omp/session/compact", agent.extMethod("_omp/session/compact", { sessionId })],
+			["_omp/session/handoff", agent.extMethod("_omp/session/handoff", { sessionId })],
+		];
+		const answers = await Promise.all(
+			requests.map(async ([method, answer]) => {
+				const error = await refusal(answer);
+				return { method, code: error?.code, data: error?.data };
+			}),
+		);
+		expect(answers).toEqual(
+			requests.map(([method]) => ({ method, code: -32002, data: { uri: sessionId, reason: "unknown_session" } })),
+		);
+		expect(created()).toBe(0);
 	});
 
 	it("still opens a transcript whose last record was cut off", async () => {
@@ -366,7 +380,7 @@ describe("reopening a stored session", () => {
 		expect(world.requests.find(({ text }) => text.includes("second life"))?.text).toContain("first life");
 	});
 
-	// Read as "unknown", either file sends the launcher to start a new session under an ID that is
+	// Read as "unknown", either file sends the client to start a new session under an ID that is
 	// taken; opened as an empty session, the second one loses its ID as well.
 	it.each([
 		["inside its header", (content: string) => content.slice(0, content.indexOf('"cwd"') + 8)],
@@ -383,6 +397,16 @@ describe("reopening a stored session", () => {
 		expect(refused).toMatchObject({ code: -32603, data: { reason: "session_unreadable" } });
 		expect(refused?.message).toContain("header is missing or malformed");
 		expect(await Bun.file(file).text()).toBe(damaged);
+	});
+
+	it("does not call a session unknown when a fork finds its file emptied", async () => {
+		// A client that reads "unknown" gives the conversation up, while its file and its ID are still there.
+		const world = await createWorld();
+		const sessionId = await storeSession(world);
+		await Bun.write(await world.fileOf(sessionId), "");
+		const { agent } = world.start();
+		const refused = await refusal(agent.unstable_forkSession({ sessionId, cwd: world.dirA, mcpServers: [] }));
+		expect(refused).toMatchObject({ code: -32603, data: { reason: "session_unreadable" } });
 	});
 });
 

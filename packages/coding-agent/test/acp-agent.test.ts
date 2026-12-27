@@ -2741,7 +2741,7 @@ describe("ACP agent", () => {
 		expect(firstResponse.stopReason).toBe("cancelled");
 
 		const queuedError = await secondPrompt;
-		expect(queuedError).toMatchObject({ code: -32002 });
+		expect(queuedError).toMatchObject({ code: -32002, data: { reason: "unknown_session" } });
 
 		// The fire-and-forget close runs off the same cleanup rejection; give it a
 		// few ticks to settle before asserting.
@@ -3431,7 +3431,7 @@ describe("ACP agent", () => {
 
 		await cancelPrompt;
 		const queuedError = await queuedPrompt;
-		expect(queuedError).toMatchObject({ code: -32002 });
+		expect(queuedError).toMatchObject({ code: -32002, data: { reason: "unknown_session" } });
 		expect(session.promptCalls).toEqual(["stuck cancel before queued"]);
 
 		finishPrompt();

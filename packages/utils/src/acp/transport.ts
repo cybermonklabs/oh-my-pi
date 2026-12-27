@@ -69,12 +69,12 @@ export class RequestError extends Error {
 	static authRequired(data?: unknown, additionalMessage?: string): RequestError {
 		return createStandardError(-32000, "Authentication required", data, additionalMessage);
 	}
-	/** Creates a resource-not-found error. */
-	static resourceNotFound(uri?: string): RequestError {
+	/** Creates a resource-not-found error; `details` joins the `uri` in its data. */
+	static resourceNotFound(uri?: string, details?: Record<string, unknown>): RequestError {
 		return new RequestError(
 			-32002,
 			uri === undefined ? "Resource not found" : `Resource not found: ${uri}`,
-			uri === undefined ? undefined : { uri },
+			uri === undefined ? details : { uri, ...details },
 		);
 	}
 	/**

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `RequestError.resourceNotFound(uri, details)` adds `details` to the `data` of the error, beside the `uri`
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

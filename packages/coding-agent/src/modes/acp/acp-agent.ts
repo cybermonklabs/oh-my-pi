@@ -262,6 +262,11 @@ function requestedSessionId(meta: NewSessionRequest["_meta"]): string | undefine
 	return sessionId;
 }
 
+/** The answer for a session the agent does not hold: not open, or, to a request that opens a stored one, not stored. */
+function unknownSession(sessionId: string): RequestError {
+	return RequestError.resourceNotFound(sessionId, { reason: "unknown_session" });
+}
+
 /**
  * The answer for a session that is stored but does not open. Its ID is taken, so it must not read as a
  * session the agent does not hold (`unknown_session`), which a client may answer with a new one.
@@ -311,9 +316,6 @@ type TurnCause = "prompt" | "message" | "asyncJob" | "sessionStop" | "wake";
 /** A model that answered in a turn, and how many of the turn's replies it gave. */
 type TurnModelCalls = { provider: string; id: string; calls: number };
 
-/** A reply the agent made for itself, not a model's answer, so no call of a model. */
-const SYNTHETIC_MODEL = "<synthetic>";
-
 /** A turn as the client is told of it, from its `_omp/turn/start` to its `_omp/turn/end`. */
 type TurnReport = {
 	readonly id: string;
@@ -347,12 +349,12 @@ function createTurnReport(origin: TurnReport["origin"]): TurnReport {
 }
 
 /**
- * Count one reply towards its turn, by the rule the daemon counts calls by today: a reply with no
- * model, with the synthetic model, or that ended in an error is no call of a model.
+ * Count one reply towards its turn. A reply that names no model, or that ended in an error, is no call
+ * of a model: none answered.
  */
 function countTurnReply(turn: TurnReport, message: AssistantMessage): void {
 	const { provider, model } = message;
-	if (!provider || !model || model === SYNTHETIC_MODEL || message.stopReason === "error") return;
+	if (!provider || !model || message.stopReason === "error") return;
 	const seen = turn.models.get(`${provider}/${model}`);
 	if (seen) seen.calls += 1;
 	else turn.models.set(`${provider}/${model}`, { provider, id: model, calls: 1 });
@@ -1657,8 +1659,7 @@ export class AcpAgent implements Agent {
 				this.#sendTurnStart(record, turn, agentTurnCause(event));
 				break;
 			case "message_end":
-				// Counted here, from the same event and by the same rule the daemon's own counter uses,
-				// so a turn's `models` and `answeredBy` equal what the RPC path derives for that turn.
+				// Counted as each reply ends: a turn can span several runs, and an `agent_end` holds only its own.
 				if (event.message.role === "assistant") countTurnReply(turn, event.message);
 				break;
 			case "agent_end":
@@ -2017,10 +2018,7 @@ export class AcpAgent implements Agent {
 	async #runCancelCleanup(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
 		let timer: NodeJS.Timeout | undefined;
 		const timeout = new Promise<never>((_, reject) => {
-			timer = setTimeout(
-				() => reject(RequestError.resourceNotFound(record.protocolSessionId)),
-				this.#cancelCleanupTimeoutMs,
-			);
+			timer = setTimeout(() => reject(unknownSession(record.protocolSessionId)), this.#cancelCleanupTimeoutMs);
 		});
 		try {
 			await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeout]);
@@ -2409,7 +2407,7 @@ export class AcpAgent implements Agent {
 			const damage = await storedSessionDamage(id);
 			if (damage) throw sessionUnreadable(handle, damage);
 		}
-		throw new RequestError(-32002, `Resource not found: ${handle}`, { uri: handle, reason: "unknown_session" });
+		throw unknownSession(handle);
 	}
 
 	/** Persist which durable session `record`'s handle now stands for. */
@@ -2633,7 +2631,7 @@ export class AcpAgent implements Agent {
 	#getSessionRecord(sessionId: string): ManagedSessionRecord {
 		const record = this.#sessions.get(sessionId);
 		if (!record) {
-			throw RequestError.resourceNotFound(sessionId);
+			throw unknownSession(sessionId);
 		}
 		return record;
 	}
@@ -2661,10 +2659,9 @@ export class AcpAgent implements Agent {
 		}
 
 		const storedSession = await this.#findStoredSessionById(sessionId);
-		if (!storedSession) {
-			throw new Error(`ACP session not found: ${sessionId}`);
-		}
-		return storedSession.path;
+		if (storedSession) return storedSession.path;
+		const damage = await storedSessionDamage(sessionId);
+		throw damage ? sessionUnreadable(sessionId, damage) : unknownSession(sessionId);
 	}
 
 	async #handlePromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): Promise<void> {
@@ -2982,10 +2979,10 @@ export class AcpAgent implements Agent {
 			case "length":
 				return "max_tokens";
 			case "error": {
-				// Backport of upstream b6c5b030b179 (`#resolvePromptOutcome`); drop it when the base has that
-				// commit. A refused connection is a transport failure, not a model refusal. Upstream also
-				// reads a bare "refused" as a refusal unless the error is transient, but an error that
-				// carries a client-error status never is: a 400 "connection refused" would be a refusal.
+				// A client may drop the prompt on a refusal, so only the provider's own marker, or a text that
+				// can mean nothing else, makes one. A bare "refused" does not: a refused connection reads the
+				// same. Upstream's `#resolvePromptOutcome` differs in that point: it takes a bare "refused" for
+				// a refusal unless the error is transient, which a 400 "connection refused" is not.
 				const { errorMessage = "", stopDetails } = lastAssistant;
 				return stopDetails?.type === "refusal" ||
 					stopDetails?.type === "sensitive" ||
@@ -4127,7 +4124,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
-		record.closedError ??= RequestError.resourceNotFound(sessionId);
+		record.closedError ??= unknownSession(sessionId);
 		this.#sessions.delete(sessionId);
 		await this.#cancelPromptForClose(record);
 		await this.#disposeSessionRecord(record);
@@ -4188,7 +4185,7 @@ export class AcpAgent implements Agent {
 			await Promise.all(
 				records.map(async ([sessionId, record]) => {
 					try {
-						record.closedError ??= RequestError.resourceNotFound(sessionId);
+						record.closedError ??= unknownSession(sessionId);
 						await this.#cancelPromptForClose(record);
 						await this.#disposeSessionRecord(record, reason);
 					} catch (error) {
