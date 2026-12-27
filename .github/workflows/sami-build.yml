@@ -380,20 +380,6 @@ jobs:
             # loads where /proc/cpuinfo lists avx2. The binary embeds both, a
             # step below starts each one, and attest attests both files.
             native_targets: linux-x64 linux-x64-modern
-          # GitHub retired the macOS 14 image on 2026-11-02, and refuses
-          # macos-14 since. macos-15 is the host upstream's CI builds
-          # darwin-arm64 on; a newer host can raise the binary's minimum macOS.
-          - runner: macos-15
-            target: darwin-arm64
-            native_targets: darwin-arm64
-          # linux-arm64 builds on GitHub's arm64 runner, so the smoke test
-          # below runs the binary on the architecture it ships for. Its addon
-          # is //:natives-linux-arm64, the one upstream's omp-linux-arm64
-          # carries (upstream cross-builds it on x64, then smoke-tests the
-          # binary on ubuntu-24.04-arm).
-          - runner: ubuntu-24.04-arm
-            target: linux-arm64
-            native_targets: linux-arm64
     runs-on: ${{ matrix.runner }}
     steps:
       # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
