@@ -1,11 +1,7 @@
 /**
- * A model chosen while a run streams serves from the next run: the run in flight keeps its route to its end, and the
- * next prompt serves the chosen model, with the history that model reads, before its run starts. A fallback run hands
- * the task back to the requested model at a turn boundary: the run ends there, and the new run's route hook installs
- * the requested model with the history it reads, after that run's agent_start. When the two models read the session
- * from different compaction boundaries, the new route's first request must send each message of that history once, the
- * earlier reply and tool result included, and the input staged for it once. A refit of the running model (newer
- * metadata of the same route) goes on within the run, and its next request must send the run's reply once too.
+ * A requested model can read a different compaction boundary from the serving model. The handoff therefore needs a
+ * new core run to install that reader's history, without changing the request already streaming. A refit of the same
+ * route keeps the running history instead.
  */
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -47,7 +43,6 @@ const FACT = "COMPACTED-FACT: the build target is arm64.";
 const FACT_REPLY = "Noted arm64.";
 const PROMPT = "Read sample.txt.";
 const STEER = "Steer that chooses gpt-5.4 while the run streams.";
-/** The prompt of the run after the one the model was chosen in. */
 const NEXT = "Go on.";
 
 type Route = "claude" | "gpt";
@@ -141,12 +136,6 @@ describe("the request after a model switch across a compaction boundary", () => 
 		for (const cleanup of cleanups.splice(0)) cleanup();
 	});
 
-	/**
-	 * Prompts a session on `start` whose first reply calls `read` and is held open until `whileStreaming` returns; every
-	 * later request gets a text reply. With `nextPrompt`, prompts once more after that run; `settings` add to the
-	 * session's settings, and `beforePrompt` runs on the registry before the first prompt. Returns every request the
-	 * gateway received, in order.
-	 */
 	async function runWithSwitch(
 		start: Route,
 		whileStreaming: (session: AgentSession) => Promise<void>,
@@ -165,10 +154,16 @@ describe("the request after a model switch across a compaction boundary", () => 
 		const requests: SentRequest[] = [];
 		const firstArrived = Promise.withResolvers<void>();
 		const firstReleased = Promise.withResolvers<void>();
+		const dispatches: { agentEnds: number; released: boolean; nextSent: boolean }[] = [];
+		const coreEvents: string[] = [];
+		let agentEnds = 0;
+		let released = false;
+		let nextSent = false;
 		const spy = vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch(async (input, init) => {
 				const url = String(input);
 				requests.push({ url, body: JSON.parse(requestBodyText(init) ?? "{}") });
+				dispatches.push({ agentEnds, released, nextSent });
 				const turn = requests.length;
 				if (turn === 1) firstArrived.resolve();
 				if (url === `${GATEWAY}/v1/messages`) {
@@ -211,24 +206,72 @@ describe("the request after a model switch across a compaction boundary", () => 
 			skills: [],
 			extensions,
 		});
+		const unsubscribe = session.agent.subscribe(event => {
+			if (event.type === "agent_start" || event.type === "agent_end") {
+				coreEvents.push(event.type);
+				if (event.type === "agent_end") agentEnds++;
+			}
+			if (event.type === "tool_execution_start" && event.toolName === "read") coreEvents.push("read_start");
+			if (event.type === "tool_execution_end" && event.toolName === "read") coreEvents.push("read_end");
+			if (event.type === "message_end") {
+				if (event.message.role === "assistant") {
+					coreEvents.push("assistant_end");
+					if (event.message.content.some(block => block.type === "toolCall" && block.name === "read")) {
+						coreEvents.push("original_reply_end");
+					}
+				}
+				if (event.message.role === "toolResult" && event.message.toolName === "read")
+					coreEvents.push("read_result");
+			}
+		});
 		try {
 			await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
 			options.beforePrompt?.(modelRegistry);
 			const run = session.prompt(PROMPT);
 			await firstArrived.promise;
 			await whileStreaming(session);
+			if (nextPrompt !== undefined) {
+				expect(requests).toHaveLength(1);
+				expect(coreEvents.filter(event => event === "assistant_end")).toHaveLength(0);
+				expect(coreEvents.filter(event => event === "read_start")).toHaveLength(0);
+				expect(coreEvents.filter(event => event === "read_end")).toHaveLength(0);
+				expect(coreEvents.filter(event => event === "read_result")).toHaveLength(0);
+			}
+			released = true;
 			firstReleased.resolve();
 			await run;
 			await session.waitForIdle();
 			if (nextPrompt !== undefined) {
+				expect(requests).toHaveLength(2);
+				nextSent = true;
 				await session.prompt(nextPrompt);
 				await session.waitForIdle();
 			}
+			if (nextPrompt !== undefined) {
+				expect(dispatches).toEqual([
+					{ agentEnds: 0, released: false, nextSent: false },
+					{ agentEnds: 1, released: true, nextSent: false },
+					{ agentEnds: 2, released: true, nextSent: true },
+				]);
+				const firstEnd = coreEvents.indexOf("agent_end");
+				const handoffStart = coreEvents.indexOf("agent_start", coreEvents.indexOf("agent_start") + 1);
+				expect(firstEnd).toBeGreaterThan(-1);
+				expect(handoffStart).toBeGreaterThan(firstEnd);
+				for (const event of ["original_reply_end", "read_start", "read_end", "read_result"]) {
+					expect(coreEvents.filter(seen => seen === event)).toHaveLength(1);
+				}
+				expect(coreEvents.indexOf("original_reply_end")).toBeLessThan(firstEnd);
+				expect(coreEvents.indexOf("read_start")).toBeLessThan(coreEvents.indexOf("read_end"));
+				expect(coreEvents.indexOf("read_end")).toBeLessThan(coreEvents.indexOf("read_result"));
+				expect(coreEvents.indexOf("read_result")).toBeLessThan(coreEvents.indexOf("agent_end"));
+			}
 			return requests;
 		} finally {
+			released = true;
 			firstReleased.resolve();
 			await session.dispose();
 			authStorage.close();
+			unsubscribe();
 		}
 	}
 
@@ -238,22 +281,33 @@ describe("the request after a model switch across a compaction boundary", () => 
 				? session.modelRegistry.find("openai", "gpt-5.4")
 				: session.modelRegistry.find("anthropic", "claude-opus-5-5");
 		if (!model) throw new Error(`Expected the gateway's ${route} model`);
+		const serving = session.model;
+		if (!serving) throw new Error("Expected the original serving model");
+		expect(serving.id).toBe(route === "gpt" ? "claude-opus-5-5" : "gpt-5.4");
 		await session.setModel(model);
+		expect(session.model?.provider).toBe(serving.provider);
+		expect(session.model?.id).toBe(serving.id);
+		expect(session.requestedModel?.provider).toBe(model.provider);
+		expect(session.requestedModel?.id).toBe(model.id);
 	}
 
-	/**
-	 * The requests of a Claude run whose model was chosen while it streamed, then of the next run: the run kept Claude to
-	 * its end, and the next run's first request, on gpt-5.4, sends the compaction gpt-5.4 reads, once and first, and each
-	 * turn after it once, the next prompt last.
-	 */
 	function expectGptReadsTheCompactionOnce(requests: SentRequest[]): SentRequest {
 		expect(requests).toHaveLength(3);
 		const [first, second, next] = requests as [SentRequest, SentRequest, SentRequest];
-		// Preconditions: the run started on Claude, which reads the turn behind the compaction, and kept Claude for the
-		// request after the tool result; the next run's first request went to gpt-5.4.
 		expect(first.body.model).toBe("claude-opus-5-5");
+		expect(first.url).toBe(`${GATEWAY}/v1/messages`);
 		expect(copiesOf(first, FACT)).toBe(1);
-		expect(second.body.model).toBe("claude-opus-5-5");
+		expect(second.body.model).toBe("gpt-5.4");
+		expect(turnsOf(second).filter(item => item.type === "compaction")).toHaveLength(1);
+		expect(turnsOf(second)[0]?.type).toBe("compaction");
+		expect(copiesOf(second, FACT)).toBe(0);
+		expect(copiesOf(second, "Post-compaction reply.")).toBe(1);
+		expect(copiesOf(second, PROMPT)).toBe(1);
+		expect(blocksOfType(turnsOf(second), "function_call")).toHaveLength(1);
+		expect(blocksOfType(turnsOf(second), "function_call_output")).toHaveLength(1);
+		expect(turnWith(second, "function_call")).toBeLessThan(turnWith(second, "function_call_output"));
+		expect(copiesOf(second, "seen 2")).toBe(0);
+		expect(copiesOf(second, NEXT)).toBe(0);
 		expect(next.body.model).toBe("gpt-5.4");
 		expect(turnsOf(next).filter(item => item.type === "compaction")).toHaveLength(1);
 		expect(turnsOf(next)[0]?.type).toBe("compaction");
@@ -273,18 +327,30 @@ describe("the request after a model switch across a compaction boundary", () => 
 	it("a Claude run's /model gpt-5.4 choice: the next run's first request sends gpt-5.4's compaction and each turn once", async () => {
 		const requests = await runWithSwitch("claude", session => chooseModel(session, "gpt"), { nextPrompt: NEXT });
 		expectGptReadsTheCompactionOnce(requests);
+		const handoff = requests[1] as SentRequest;
+		expect(turnWith(handoff, "function_call_output")).toBe(turnsOf(handoff).length - 1);
 	}, 60_000);
 
 	it("a gpt-5.4 run's /model Claude choice: the next run's first request sends the turn behind the compaction once", async () => {
 		const requests = await runWithSwitch("gpt", session => chooseModel(session, "claude"), { nextPrompt: NEXT });
 		expect(requests).toHaveLength(3);
 		const [first, second, next] = requests as [SentRequest, SentRequest, SentRequest];
-		// Preconditions: the run started on gpt-5.4, which reads the compaction, and kept gpt-5.4 for the request after
-		// the tool result; the next run's first request went to Claude.
 		expect(first.body.model).toBe("gpt-5.4");
+		expect(first.url).toBe(`${GATEWAY}/responses`);
 		expect(copiesOf(first, FACT)).toBe(0);
 		expect(turnsOf(first).filter(item => item.type === "compaction")).toHaveLength(1);
-		expect(second.body.model).toBe("gpt-5.4");
+		expect(second.body.model).toBe("claude-opus-5-5");
+		expect(copiesOf(second, FACT)).toBe(1);
+		const handoffReplies = turnsOf(second).filter(turn => turn.role === "assistant");
+		expect(handoffReplies.filter(reply => JSON.stringify(reply).includes(FACT_REPLY))).toHaveLength(1);
+		expect(copiesOf(second, "Post-compaction reply.")).toBe(1);
+		expect(copiesOf(second, PROMPT)).toBe(1);
+		expect(blocksOfType(turnsOf(second), "tool_use")).toHaveLength(1);
+		expect(blocksOfType(turnsOf(second), "tool_result")).toHaveLength(1);
+		expect(turnWith(second, "tool_use")).toBeLessThan(turnWith(second, "tool_result"));
+		expect(turnWith(second, "tool_result")).toBe(turnsOf(second).length - 1);
+		expect(copiesOf(second, "seen 2")).toBe(0);
+		expect(copiesOf(second, NEXT)).toBe(0);
 		expect(next.body.model).toBe("claude-opus-5-5");
 		expect(copiesOf(next, FACT)).toBe(1);
 		const replies = turnsOf(next).filter(turn => turn.role === "assistant");
@@ -315,11 +381,13 @@ describe("the request after a model switch across a compaction boundary", () => 
 			nextPrompt: NEXT,
 		});
 		const next = expectGptReadsTheCompactionOnce(requests);
-		// Precondition: the Claude run sent the steer once, after the tool result.
-		const sent = JSON.stringify(turnsOf(requests[1] as SentRequest));
-		expect(copiesOf(requests[1] as SentRequest, STEER)).toBe(1);
-		expect(blocksOfType(turnsOf(requests[1] as SentRequest), "tool_result")).toHaveLength(1);
-		expect(sent.indexOf(STEER)).toBeGreaterThan(sent.lastIndexOf('"type":"tool_result"'));
+		const handoff = requests[1] as SentRequest;
+		expect(copiesOf(requests[0] as SentRequest, STEER)).toBe(0);
+		expect(copiesOf(handoff, STEER)).toBe(1);
+		expect(blocksOfType(turnsOf(handoff), "function_call_output")).toHaveLength(1);
+		const handoffSteerAt = turnsOf(handoff).findIndex(turn => JSON.stringify(turn).includes(STEER));
+		expect(handoffSteerAt).toBeGreaterThan(turnWith(handoff, "function_call_output"));
+		expect(handoffSteerAt).toBe(turnsOf(handoff).length - 1);
 		expect(copiesOf(next, STEER)).toBe(1);
 		const steerAt = turnsOf(next).findIndex(turn => JSON.stringify(turn).includes(STEER));
 		expect(steerAt).toBeGreaterThan(turnWith(next, "function_call_output"));
