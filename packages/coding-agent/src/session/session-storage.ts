@@ -3560,6 +3560,26 @@ export class FileSessionStorage implements SessionStorage {
 		});
 	}
 
+	/**
+	 * Move a journal whose destination the caller has claimed, awaiting the rename instead of running it under the
+	 * publish lock ({@link rename}). Two things need the await. A destination on another device must raise `EXDEV`
+	 * out of this call, so the caller publishes the copy by hard link, which refuses an occupied name as the lock
+	 * never could. And a `flushSync` or an append that lands while the move runs publishes at one of the two paths
+	 * itself: a lock held across the move would make that write wait, synchronously, for a move only the event loop
+	 * can finish. The destination is no name another writer may take meanwhile — the caller holds the lease of the
+	 * session there ({@link SessionStorage.claimSession}) and routes its own writes through its relocation fence
+	 * until the move settles.
+	 */
+	async moveClaimedJournal(from: string, to: string): Promise<void> {
+		const held = heldJournalSpend(from);
+		try {
+			await fs.promises.rename(from, to);
+		} catch (err) {
+			throw toError(err);
+		}
+		moveSpendSidecar(from, to, held);
+	}
+
 	/** Remove `path`; a journal's spend sidecar goes with it. */
 	async unlink(path: string): Promise<void> {
 		if (!path.endsWith(".jsonl")) return fs.promises.unlink(path);

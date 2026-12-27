@@ -9642,12 +9642,17 @@ export class SessionManager {
 	 * Move a session transcript through the storage that holds it. A file
 	 * backend cannot rename across devices, so it falls back to a copy; a
 	 * `"move"` records that in the relocation, so appends that land while the
-	 * copy runs reach the destination too. On a storage with a refusing rename
-	 * neither a `"move"` nor a `"rollback"` replaces: a destination (or, for a
-	 * rollback, an old path) another client wrote since fails with `EEXIST`
-	 * and changes neither path. The relocation's phase is `"renaming"` while
-	 * the rename runs, then where it left the journal: the destination of a
-	 * `"move"` that landed or a `"rollback"` that failed, else the source.
+	 * copy runs reach the destination too. Its rename is the one a writer may
+	 * meet mid-flight ({@link FileSessionStorage.moveClaimedJournal}), so it is
+	 * awaited rather than published under the file lock: `EXDEV` reaches the
+	 * copy below, and a write held by the fence does not wait on a lock this
+	 * call cannot release until the event loop runs it. On a storage with a
+	 * refusing rename neither a `"move"` nor a `"rollback"` replaces: a
+	 * destination (or, for a rollback, an old path) another client wrote since
+	 * fails with `EEXIST` and changes neither path. The relocation's phase is
+	 * `"renaming"` while the rename runs, then where it left the journal: the
+	 * destination of a `"move"` that landed or a `"rollback"` that failed, else
+	 * the source.
 	 */
 	async #moveSessionFile(from: string, to: string, mode: "move" | "rollback"): Promise<void> {
 		const relocating = this.#sessionFileRelocating;
@@ -9656,6 +9661,7 @@ export class SessionManager {
 		try {
 			try {
 				if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to);
+				else if (this.#storage instanceof FileSessionStorage) await this.#storage.moveClaimedJournal(from, to);
 				else await this.#storage.rename(from, to);
 			} catch (error) {
 				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
