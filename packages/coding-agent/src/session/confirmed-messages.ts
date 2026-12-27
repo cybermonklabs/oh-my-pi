@@ -32,12 +32,14 @@ export interface ConfirmedMessagesHost {
 	warn(message: string): void;
 	/** Take those of `messages` that wait in a queue out of it, and answer which those were. */
 	unqueue(messages: ReadonlySet<AgentMessage>): ReadonlySet<AgentMessage>;
-	/** Whether no turn, preparation or transition runs that could still record a message it took. */
+	/** Whether a transition runs, which can still leave the journal or come back to it. */
+	transitioning(): boolean;
+	/** Whether no turn, preparation or abort runs that could still record a message it took. */
 	atRest(): boolean;
-	/** Whether a queue, a take, a held set or a parked wake can still deliver `message`. */
+	/** Whether a queue, a take, a held set or a wake can still deliver `message`. */
 	delivers(message: AgentMessage): boolean;
-	/** Whether the live context carries `message`. */
-	carries(message: AgentMessage): boolean;
+	/** The live context. */
+	context(): readonly AgentMessage[];
 }
 
 interface Card {
@@ -60,16 +62,20 @@ interface Card {
 	reason?: Error;
 }
 
-/** Shut from the first words without a durable row to the last. Rejects for the requests that must not go out at all. */
+/** Shut from the first words without a durable row to the last. */
 interface Gate extends PromiseWithResolvers<void> {
 	readonly shutAt: number;
 	noticed: boolean;
 }
 
-function shutGate(shutAt: number, noticed: boolean): Gate {
-	const gate = { ...Promise.withResolvers<void>(), shutAt, noticed };
-	gate.promise.catch(() => {});
-	return gate;
+/**
+ * Whether `message` is the card's message `sent`, or was read back from its row. A compaction reads it so, and can mask
+ * a secret in it: its content does not tell.
+ */
+function isSameMessage(message: AgentMessage, sent: AgentMessage): boolean {
+	if (message === sent) return true;
+	if (message.role !== "custom" || sent.role !== "custom") return false;
+	return message.timestamp === sent.timestamp && message.customType === sent.customType;
 }
 
 export class ConfirmedMessages {
@@ -78,6 +84,8 @@ export class ConfirmedMessages {
 	readonly #cards = new WeakMap<object, Card>();
 	/** The cards whose end is not known yet. */
 	readonly #open = new Set<Card>();
+	/** The cards whose words the session left before their row was durable. */
+	readonly #lost: Card[] = [];
 	#gate: Gate | undefined;
 	#watching = false;
 	#ended = false;
@@ -190,7 +198,30 @@ export class ConfirmedMessages {
 		if (!card) return;
 		card.entryId = entryId;
 		this.#shut(card, "recorded");
-		void this.#confirm(card, entryId);
+		void this.#confirm(card);
+	}
+
+	/**
+	 * The session goes on with its live context in a journal that lacks rows of it: write those of confirmed messages
+	 * once more, or each request that carries their words waits for ever.
+	 */
+	writeAgain(): void {
+		for (const card of this.#open) {
+			const { message, entryId } = card;
+			if (message?.role !== "custom" || !entryId || this.#holdsRow(entryId)) continue;
+			if (!this.#host.context().includes(message)) continue;
+			card.entryId = this.#host.sessionManager.appendCustomMessageEntry(
+				message.customType,
+				message.content,
+				message.display,
+				message.details,
+				message.attribution,
+				message.timestamp,
+				message.tag,
+				message.startedTurn,
+			);
+			this.#rejectLeft(card);
+		}
 	}
 
 	#accepted(): Card[] {
@@ -231,7 +262,10 @@ export class ConfirmedMessages {
 	 * transition has ended, so a path that drops a message needs no call of its own.
 	 */
 	sweep(): void {
-		if (this.#open.size === 0 || !this.#host.atRest()) return;
+		if (this.#open.size === 0 || this.#host.transitioning()) return;
+		// A turn that started before the transition ended can wait for a row that the transition left behind.
+		this.#dropLost("recorded");
+		if (!this.#host.atRest()) return;
 		const settled = this.#accepted().filter(card => !card.sending);
 		this.#unqueue(settled.filter(card => card.reason instanceof MessageWithdrawnError));
 		for (const card of settled) {
@@ -239,24 +273,27 @@ export class ConfirmedMessages {
 			this.#reject(card, card.reason ?? new Error("The confirmed message was dropped before it was recorded"));
 		}
 		this.#dropLost("emitted");
-		this.#dropLost("recorded");
 	}
 
-	/**
-	 * End each card in `state` that has no row in the journal the session writes now, and no words in the live context.
-	 * It holds no later request. One that waits already was built while the context carried the words, so it ends too.
-	 */
+	/** End each card in `state` that has no row in the journal the session writes now, and no words in the live context. */
 	#dropLost(state: Card["state"]): void {
 		for (const card of this.#open) {
 			const { message, entryId } = card;
 			if (card.state !== state || (entryId && this.#holdsRow(entryId))) continue;
-			if (message && this.#host.carries(message)) continue;
-			const error = new Error("The session left the confirmed message before it became durable");
-			const gate = this.#gate;
-			if (gate) this.#gate = shutGate(gate.shutAt, gate.noticed);
-			gate?.reject(error);
-			this.#reject(card, error);
+			if (message && this.#host.context().includes(message)) continue;
+			card.reason = new Error("The session left the confirmed message before it became durable");
+			this.#lost.push(card);
+			this.#reject(card, card.reason);
 		}
+	}
+
+	/** Why a request of `messages` must not go out: they hold words that the session left with no durable row. */
+	#lostWords(messages: readonly AgentMessage[]): Error | undefined {
+		return this.#lost.find(
+			// A resume of the session that was left holds the row again.
+			({ message, entryId }) =>
+				message && messages.some(other => isSameMessage(other, message)) && !(entryId && this.#holdsRow(entryId)),
+		)?.reason;
 	}
 
 	/** Whether the journal the session writes now holds the row. */
@@ -270,26 +307,19 @@ export class ConfirmedMessages {
 	}
 
 	/** Confirm the card's row where it is now, until it is durable there. */
-	async #confirm(card: Card, entryId: string): Promise<void> {
+	async #confirm(card: Card): Promise<void> {
 		const { sessionManager, disposed } = this.#host;
 		for (let pause = RETRY_MS; this.#open.has(card); pause = Math.min(2 * pause, MAX_RETRY_MS)) {
 			const startedAt = Date.now();
+			const entryId = card.entryId!;
 			let failure = new Error(`The session's journal does not hold the entry ${entryId}`);
 			// A transition can leave the journal of the row and come back to it: its end decides (`sweep`).
 			if (this.#holdsRow(entryId)) {
 				try {
 					await sessionManager.withHistory(() => sessionManager.getEntry(entryId));
-					const { binding } = card;
-					const kept = sessionManager.holdsJournal(binding);
-					// The receipt named the journal the session left. The next request carries the row of the one it writes now.
-					if (!kept) {
-						card.durable.reject(
-							new Error(
-								`Journal ${binding.journalId} of session ${binding.sessionId} is no longer written here`,
-							),
-						);
-					}
-					const current = kept ? binding : sessionManager.getJournalBinding();
+					const kept = sessionManager.holdsJournal(card.binding);
+					if (!kept) this.#rejectLeft(card);
+					const current = kept ? card.binding : sessionManager.getJournalBinding();
 					card.durable.resolve(
 						await sessionManager.confirmEntry(sessionManager.getEntryReference(current, entryId)),
 					);
@@ -309,6 +339,13 @@ export class ConfirmedMessages {
 		}
 	}
 
+	/** The receipt named a journal that the session left. The next request carries the row of the one it writes now. */
+	#rejectLeft({ binding, durable }: Card): void {
+		durable.reject(
+			new Error(`Journal ${binding.journalId} of session ${binding.sessionId} is no longer written here`),
+		);
+	}
+
 	#reject(card: Card, error: Error): void {
 		card.admitted.reject(error);
 		card.durable.reject(error);
@@ -321,7 +358,7 @@ export class ConfirmedMessages {
 	 */
 	#shut(card: Card, state: "emitted" | "recorded"): void {
 		card.state = state;
-		this.#gate ??= shutGate(Date.now(), false);
+		this.#gate ??= { ...Promise.withResolvers<void>(), shutAt: Date.now(), noticed: false };
 	}
 
 	#close(card: Card): void {
@@ -340,15 +377,17 @@ export class ConfirmedMessages {
 	}
 
 	/**
-	 * Wait until the gate is open; `undefined` at once when it is. Rejects when `signal` aborts, as the signal of a run
-	 * does when its session ends.
+	 * Hold a request of `messages` until the gate is open; `undefined` at once when it is. Rejects when `signal` aborts,
+	 * as the signal of a run does when its session ends, and when the messages hold words that were lost meanwhile.
 	 */
-	readonly wait = (signal?: AbortSignal): Promise<void> | undefined => {
+	readonly wait = (signal: AbortSignal | undefined, messages: readonly AgentMessage[]): Promise<void> | undefined => {
 		if (this.#ended && this.#open.size > 0) return Promise.reject(this.#host.disposed.reason);
-		return this.#gate ? this.#waitUntilOpen(signal) : undefined;
+		if (this.#gate) return this.#waitUntilOpen(signal, messages);
+		const lost = this.#lostWords(messages);
+		return lost && Promise.reject(lost);
 	};
 
-	async #waitUntilOpen(signal: AbortSignal | undefined): Promise<void> {
+	async #waitUntilOpen(signal: AbortSignal | undefined, messages: readonly AgentMessage[]): Promise<void> {
 		while (this.#gate) {
 			const gate = this.#gate;
 			const patience = gate.shutAt + OUTAGE_NOTICE_MS - Date.now();
@@ -360,6 +399,8 @@ export class ConfirmedMessages {
 				clearTimeout(outage);
 			}
 		}
+		const lost = this.#lostWords(messages);
+		if (lost) throw lost;
 	}
 
 	#noticeOutage(gate: Gate): void {
@@ -371,18 +412,23 @@ export class ConfirmedMessages {
 		);
 	}
 
-	/** The hold of one request: the process pause, this gate, and the caller's own `inner`. */
-	hold(signal?: AbortSignal, inner?: DispatchHold): DispatchHold {
+	/**
+	 * The hold of one request: the process pause, this gate, and the caller's own `inner`. A caller that copied the
+	 * conversation before it asks for the hold gives the `messages` it copied.
+	 */
+	hold(
+		signal?: AbortSignal,
+		inner?: DispatchHold,
+		messages: readonly AgentMessage[] = this.#open.size > 0 ? this.#host.context().slice() : [],
+	): DispatchHold {
 		const { disposed } = this.#host;
 		const lifetime = signal ? AbortSignal.any([signal, disposed]) : disposed;
 		const barrier: DispatchHold = () => {
-			const wait = this.wait(lifetime);
+			const wait = this.wait(lifetime, messages);
 			return wait ? wait.then(() => inner?.()) : inner?.();
 		};
-		barrier.isClosed = () => this.#gate !== undefined || inner?.isClosed?.() === true;
-		const hold = agentPauseGate.dispatchHold(lifetime, barrier);
-		if (inner?.onDispatch) hold.onDispatch = inner.onDispatch;
-		if (inner?.onWireRequest) hold.onWireRequest = inner.onWireRequest;
-		return hold;
+		barrier.isClosed = () =>
+			this.#gate !== undefined || this.#lostWords(messages) !== undefined || inner?.isClosed?.() === true;
+		return agentPauseGate.dispatchHold(lifetime, barrier);
 	}
 }

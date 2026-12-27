@@ -3,7 +3,7 @@
 import * as path from "node:path";
 import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { generateHandoffFromContext, renderHandoffPrompt } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { DispatchHold, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -55,6 +55,8 @@ export interface SessionHandoffHost {
 	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
 	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
 	missingInstructionSectionNotices(messages: readonly AgentMessage[]): AgentMessage[];
+	/** The hold of a request that sends `messages`, a copy of the conversation. */
+	dispatchHold(signal: AbortSignal, messages: readonly AgentMessage[]): DispatchHold;
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -172,6 +174,7 @@ export class SessionHandoff {
 					reasoning: this.#host.agent.state.thinkingLevel,
 					disableReasoning: this.#host.agent.state.disableReasoning,
 					initiatorOverride: "agent",
+					beforeDispatch: this.#host.dispatchHold(handoffSignal, handoffSnapshot),
 					signal: handoffSignal,
 				},
 				model.provider,

@@ -521,7 +521,7 @@ export interface SessionMaintenanceHost {
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
 	/** Session dispatch hold composing process pause and confirmed-message durability. */
-	dispatchHold?: (signal: AbortSignal, inner?: DispatchHold) => DispatchHold;
+	dispatchHold?: (signal: AbortSignal, inner?: DispatchHold, messages?: readonly AgentMessage[]) => DispatchHold;
 	/**
 	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
 	 * model of `models` and its chain, in order, passing over the routes of `tried` and the routes the summary's own
@@ -858,10 +858,13 @@ export class SessionMaintenance {
 
 	#compactionDispatchHold(
 		signal: AbortSignal,
-		settings: EngineCompactionSettings,
+		{ settings, messagesToSummarize, turnPrefixMessages, recentMessages }: CompactionPreparation,
 	): NonNullable<SummaryOptions["beforeDispatch"]> {
+		const messages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
 		const wrapHold = (inner?: DispatchHold): DispatchHold =>
-			this.#host.dispatchHold ? this.#host.dispatchHold(signal, inner) : agentPauseGate.dispatchHold(signal, inner);
+			this.#host.dispatchHold
+				? this.#host.dispatchHold(signal, inner, messages)
+				: agentPauseGate.dispatchHold(signal, inner);
 		if (settings.remoteEnabled === false) return wrapHold();
 		// A speculative or paused send can outlive the policy it was prepared under.
 		const check = () =>
@@ -4298,7 +4301,7 @@ export class SessionMaintenance {
 						// The remote and provider-native requests fetch on their own
 						// and never reach `completeImpl`, so `/pause` holds every
 						// request this compaction sends here.
-						beforeDispatch: this.#compactionDispatchHold(signal, preparation.settings),
+						beforeDispatch: this.#compactionDispatchHold(signal, preparation),
 						completeImpl: this.#completeOnSideStream,
 					},
 				);
@@ -6710,7 +6713,7 @@ export class SessionMaintenance {
 									codexCompaction,
 									// See the manual callsite: every request this pass sends,
 									// remote and provider-native included, waits out `/pause`.
-									beforeDispatch: this.#compactionDispatchHold(autoCompactionSignal, preparation.settings),
+									beforeDispatch: this.#compactionDispatchHold(autoCompactionSignal, preparation),
 									// This loop already retries the whole compaction attempt on
 									// transient errors, so the summarization oneshots must not
 									// retry too — the budgets would multiply and each outer

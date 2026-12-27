@@ -49,6 +49,7 @@ import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { type DurableEntry, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { SESSION_LEASE_EXPIRY_MS, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
@@ -746,6 +747,17 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 		model.reply(0, `${promptText}-reply`);
 		await turn;
 		await session.waitForIdle();
+	}
+
+	/** The journal of a session in another directory, which a host that has not agreed to enter it rolls back from. */
+	async function journalElsewhere(): Promise<string> {
+		const elsewhere = TempDir.createSync("@omp-confirmed-elsewhere-");
+		cleanup.defer(() => elsewhere.removeSync());
+		const other = SessionManager.create(elsewhere.path(), elsewhere.join("sessions"), new FileSessionStorage());
+		await other.ensureOnDisk();
+		const file = other.getSessionFile()!;
+		await other.close();
+		return file;
 	}
 
 	/** An extension whose handler holds the preparation of the next turn once it is armed. */
@@ -3238,6 +3250,138 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 			});
 		}
 
+		for (const { name, leave } of departures.slice(1)) {
+			it(`${name} leaves an unconfirmed row behind, and a turn that starts before it ends is answered`, async () => {
+				const harness = await startHarness();
+				const { session, recorder, model } = harness;
+				const cardText = "row20-behind-a-new-turn";
+				const receipt = await unconfirmedRow(harness, cardText);
+				let mail: Promise<boolean> | undefined;
+				session.setSessionSwitchReconciler(async () => {
+					mail = session.sendCustomMessage(makeCard("row20-mail"), { triggerTurn: true });
+					mail.catch(() => {});
+					await flush(60);
+				});
+				await leave(harness);
+				expect(mail).toBeDefined();
+				await flush(60);
+				expect(recorder.countSince(2, "main")).toBe(1);
+				model.reply(2, "row20-mail-reply");
+				await mail;
+				await session.waitForIdle();
+				expect(recorder.requests[2]!.serialized).toContain("row20-mail");
+				expect(recorder.requests[2]!.serialized).not.toContain(cardText);
+				if (!PLAIN_CONTROL) await expect(receipt.durable).rejects.toThrow();
+				expect(orderedMarkers(session.messages, ["row20-mail-reply"])).toEqual(["row20-mail-reply"]);
+			});
+		}
+
+		it("a branch that keeps the conversation gives the row it leaves behind to the new journal, once", async () => {
+			const harness = await startHarness({
+				extension: pi => {
+					pi.on("session_before_branch", () => ({ skipConversationRestore: true }));
+				},
+			});
+			const { session, manager, storage, recorder, model } = harness;
+			const cardText = "row20-kept-conversation";
+			const receipt = await unconfirmedRow(harness, cardText);
+			const file = manager.getSessionFile();
+			await departures[2]!.leave(harness);
+			expect(manager.getSessionFile()).not.toBe(file);
+			expect(storedCopies([manager.getSessionFile()], cardText)).toBe(1);
+			if (!PLAIN_CONTROL) await expect(receipt.durable).rejects.toThrow();
+
+			const next = session.prompt("row20-kept-prompt");
+			await expectStillHeld(recorder, 2, "Row 20 kept conversation", "main");
+			storage.resume();
+			await model.arrived(2);
+			model.reply(2, "row20-kept-reply");
+			await next;
+			await session.waitForIdle();
+			assertNoUndurableExposure(recorder, cardText);
+			await assertLiveAndRestartOrder(session, manager, [cardText, "row20-kept-prompt", "row20-kept-reply"]);
+		});
+
+		it("a question that waits while its card's row is written again goes out once that row is durable", async () => {
+			const harness = await startHarness({
+				extension: pi => {
+					pi.on("session_before_branch", () => ({ skipConversationRestore: true }));
+				},
+			});
+			const { session, storage, recorder } = harness;
+			const cardText = "row20-question-across-a-kept-branch";
+			await unconfirmedRow(harness, cardText);
+			const question = session.runEphemeralTurn({ promptText: "row20-waiting-question" });
+			await expectStillHeld(recorder, 2, "Row 20 question across a kept branch", "side");
+			await departures[2]!.leave(harness);
+			await expectStillHeld(recorder, 2, "Row 20 question across a kept branch", "side");
+			storage.resume();
+			await question;
+			expect(recorder.requests.at(-1)!.serialized).toContain(cardText);
+			assertNoUndurableExposure(recorder, cardText);
+		});
+
+		it("a resume of the session that was left goes on with the row that was unconfirmed there", async () => {
+			const harness = await startHarness();
+			const { session, manager, storage, recorder, model } = harness;
+			const cardText = "row20-resumed-later";
+			const receipt = await unconfirmedRow(harness, cardText);
+			const file = manager.getSessionFile()!;
+			await session.newSession();
+			if (!PLAIN_CONTROL) await expect(receipt.durable).rejects.toThrow();
+			storage.resume();
+			expect(await session.switchSession(file, { model: session.model })).toBe(true);
+			model.releaseAll();
+			await session.prompt("row20-resumed-prompt");
+			await session.waitForIdle();
+			expect(recorder.requests.at(-1)!.serialized).toContain("row20-resumed-prompt");
+			await assertLiveAndRestartOrder(session, manager, [cardText, "row20-resumed-prompt"]);
+		});
+
+		const copies: ReadonlyArray<{ name: string; ask: (session: AgentSession) => Promise<unknown> }> = [
+			{ name: "a side question", ask: session => session.runEphemeralTurn({ promptText: "row20-copied-question" }) },
+			{ name: "a handoff", ask: session => session.handoff("carry on") },
+			{ name: "a compaction", ask: session => session.compact() },
+		];
+		for (const { name, ask } of copies) {
+			it(`${name} copied before a branch sends no words of the row that the branch leaves behind`, async () => {
+				const copied = Promise.withResolvers<void>();
+				const proceed = Promise.withResolvers<void>();
+				cleanup.defer(() => proceed.resolve());
+				const holdCopy = async (): Promise<void> => {
+					copied.resolve();
+					await proceed.promise;
+				};
+				const harness = await startHarness({
+					extension: pi => {
+						pi.on("session_before_compact", holdCopy);
+					},
+					settingsOverrides: {
+						"compaction.enabled": true,
+						"compaction.methodOrder": ["soft"],
+						"compaction.keepRecentTokens": 1,
+					},
+				});
+				const { session, recorder } = harness;
+				const cardText = "row20-copied-words";
+				await unconfirmedRow(harness, cardText);
+				// The newest message stays out of a compaction's summary: this one keeps the card in it.
+				await session.sendCustomMessage(makeCard(`row20-kept ${"tail ".repeat(200)}`));
+				const convert = session.convertMessagesToLlm.bind(session);
+				vi.spyOn(session, "convertMessagesToLlm").mockImplementation(async (...args) => {
+					const converted = await convert(...args);
+					await holdCopy();
+					return converted;
+				});
+				const asked = ask(session).catch(() => undefined);
+				await copied.promise;
+				await departures[2]!.leave(harness);
+				proceed.resolve();
+				await asked;
+				assertNoUndurableExposure(recorder, cardText);
+			});
+		}
+
 		it("/new while the loop holds the card", async () => {
 			const { session, manager, recorder, model, send } = await startHarness();
 			const cardText = "row20-new-in-loop";
@@ -3401,14 +3545,7 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 			const { session, manager, model } = harness;
 			const cardText = "row22-rollback-card";
 			const { receipt, running, write } = await emittedAndUnwritten(harness, cardText);
-			// A session of another directory, which this host has not agreed to enter.
-			const elsewhere = TempDir.createSync("@omp-confirmed-elsewhere-");
-			cleanup.defer(() => elsewhere.removeSync());
-			const other = SessionManager.create(elsewhere.path(), elsewhere.join("sessions"), new FileSessionStorage());
-			await other.ensureOnDisk();
-			const otherFile = other.getSessionFile()!;
-			await other.close();
-			const resumed = session.switchSession(otherFile);
+			const resumed = session.switchSession(await journalElsewhere());
 			write();
 			expect(await resumed).toBe(false);
 			await running;
@@ -3452,6 +3589,151 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 			await session.waitForIdle();
 			assertNoUndurableExposure(recorder, cardText);
 			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "recorded");
+		});
+	});
+
+	// =========================================================================
+	// Row 24: An event between the claim of a run and its first request
+	// =========================================================================
+	describe("Row 24: /compact and a rolled-back resume after a run has claimed the card", () => {
+		/** The card's own run, held right before its request until an event aborts it. */
+		async function claimedRun({ session, manager, send }: BarrierHarness, cardText: string): Promise<MessageReceipt> {
+			const claimed = Promise.withResolvers<void>();
+			const unhook = session.agent.addBeforeModelCallHook(async signal => {
+				unhook();
+				const aborted = Promise.withResolvers<void>();
+				signal!.addEventListener("abort", () => aborted.resolve(), { once: true });
+				claimed.resolve();
+				await aborted.promise;
+			});
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+			await claimed.promise;
+			return receipt;
+		}
+
+		const events: ReadonlyArray<{ name: string; happen: (session: AgentSession) => Promise<unknown> }> = [
+			{
+				name: "/compact with nothing to compact",
+				happen: async session => {
+					await expect(session.compact()).rejects.toThrow("Nothing to compact");
+				},
+			},
+			{
+				name: "a resume that is rolled back",
+				happen: async session => expect(await session.switchSession(await journalElsewhere())).toBe(false),
+			},
+		];
+		for (const { name, happen } of events) {
+			it(`${name}: the card is rejected and no later request carries it`, async () => {
+				const harness = await startHarness();
+				const { session, manager, recorder, model } = harness;
+				const cardText = "row24-claimed-card";
+				await seed(harness, "row24-seed");
+				const receipt = await claimedRun(harness, cardText);
+				model.releaseAll();
+				await happen(session);
+				await session.waitForIdle();
+				await session.prompt("row24-next-prompt");
+				await session.waitForIdle();
+				expect(recorder.requests.at(-1)!.serialized).toContain("row24-next-prompt");
+				for (const request of recorder.requests) expect(request.serialized).not.toContain(cardText);
+				await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "rejected");
+				await assertAbsentLiveAndRestart(session, manager, cardText);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 25: An event while a turn stands in the wait
+	// =========================================================================
+	describe("Row 25: /compact, a model switch and a tree move while the card's turn waits for its row", () => {
+		const events: ReadonlyArray<{ name: string; happen: (harness: BarrierHarness) => Promise<unknown> }> = [
+			{ name: "/compact", happen: ({ session }) => session.compact() },
+			{
+				name: "a model switch",
+				happen: ({ session }) => session.setModel(getBundledModel("anthropic", "claude-haiku-4-5")!),
+			},
+			{
+				name: "a tree move",
+				happen: ({ session, manager }) => {
+					const reply = manager
+						.getEntries()
+						.find(entry => entry.type === "message" && entry.message.role === "assistant");
+					return session.navigateTree(reply!.id, { summarize: false });
+				},
+			},
+		];
+		for (const { name, happen } of events) {
+			it(`${name} sends nothing before the row is durable, and the session goes on after it`, async () => {
+				const harness = await startHarness({
+					settingsOverrides: {
+						"compaction.enabled": true,
+						"compaction.methodOrder": ["soft"],
+						"compaction.keepRecentTokens": 1,
+					},
+					sideReplyText: "row25-summary",
+				});
+				const { session, manager, storage, recorder, model, send } = harness;
+				const cardText = "row25-waiting-card";
+				model.releaseAll();
+				await session.prompt("row25-seed-one");
+				await session.prompt("row25-seed-two");
+				const before = recorder.requests.length;
+				const hold = storage.holdAt("sync", cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+				await awaitHoldBeforeRequest(hold, recorder, before, `Row 25 ${name}`);
+				await expectStillHeld(recorder, before, `Row 25 ${name}`);
+				const happened = happen(harness);
+				await expectStillHeld(recorder, before, `Row 25 ${name}`);
+				hold.release();
+				await happened;
+				await session.waitForIdle();
+				await session.prompt("row25-next-prompt");
+				await session.waitForIdle();
+				expect(recorder.requests.at(-1)!.serialized).toContain("row25-next-prompt");
+				assertNoUndurableExposure(recorder, cardText);
+				await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "recorded");
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 26: A wake that is still being prepared
+	// =========================================================================
+	describe("Row 26: Esc while a wake's preparation waits on a memory change", () => {
+		it("gives the card it carries one end", async () => {
+			const { session, manager, model, send } = await startHarness();
+			const cardText = "row26-wake-card";
+			const failing = session.prompt("row26-failing-turn");
+			await model.arrived(0);
+			const receipt = send(makeCard(cardText), {
+				binding: manager.getJournalBinding(),
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			await receipt.admitted;
+			const preparing = Promise.withResolvers<void>();
+			const changed = Promise.withResolvers<void>();
+			cleanup.defer(() => changed.resolve());
+			vi.spyOn(SessionTools.prototype, "refreshBaseSystemPrompt").mockImplementation(() => changed.promise);
+			const change = session.applyMemoryBackend();
+			// The last step of a preparation before it waits for the memory change.
+			vi.spyOn(session, "applyPendingPrompt").mockImplementation(async () => preparing.resolve());
+			model.replyError(0, "400 invalid_request_error");
+			await preparing.promise;
+			await flush();
+			const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+			await flush(60);
+			changed.resolve();
+			await change;
+			await aborted;
+			await failing;
+			model.releaseAll();
+			await session.waitForIdle();
+			// What the wake put back in a queue reaches the transcript with the next prompt.
+			await session.prompt("row26-next-prompt");
+			await session.waitForIdle();
+			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "either");
 		});
 	});
 });

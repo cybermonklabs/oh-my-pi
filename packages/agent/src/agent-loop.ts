@@ -2324,7 +2324,10 @@ async function runLoopBody(
 								rebuiltStaleInputs = undefined;
 								staged?.delivery?.commit();
 							}
-							const durabilityWait = config.waitForDurableInputs?.(providerSignal ?? signal);
+							const durabilityWait = config.waitForDurableInputs?.(
+								providerSignal ?? signal,
+								currentContext.messages,
+							);
 							if (durabilityWait) return durabilityWait;
 							return commitRequestThinking(preparedProviderCall, modelState);
 						},

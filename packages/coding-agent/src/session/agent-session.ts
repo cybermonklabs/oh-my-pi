@@ -1763,6 +1763,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	>();
 	/** Wake records waiting for history replacement, before they own a run. */
 	readonly #parkedIrcWakes = new Set<AgentMessage[]>();
+	/** The records of each wake from its start until its turn has ended or it has given them back. */
+	readonly #runningIrcWakes = new Set<AgentMessage[]>();
 	/** Tagged inputs opening their own runs, until emission starts or the run ends. */
 	readonly #runOpeners = new Set<AgentMessage>();
 	#drainedAsideRun?: DrainedAsideRun;
@@ -2902,6 +2904,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// ends.
 		const setupAbort = new AbortController();
 		this.#turnSetupAbortControllers.add(setupAbort);
+		this.#runningIrcWakes.add(records);
 		let prompted = false;
 		try {
 			// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
@@ -3037,6 +3040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			releaseOpeners?.();
 			this.#turnSetupAbortControllers.delete(setupAbort);
+			this.#runningIrcWakes.delete(records);
 			dispatched();
 			// The agent emits a turn's `agent_end`, which registers its maintenance, before the
 			// prompt settles, so this holds this turn's maintenance and no successor's.
@@ -3570,9 +3574,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			disposed: this.#disposeAbortController.signal,
 			warn: message => this.emitNotice("warning", message, "session-durability"),
 			unqueue: messages => this.#unqueueMessages(messages),
-			atRest: () => !this.isStreaming && !this.isSessionTransitioning && !this.#abortInProgress,
+			transitioning: () => this.isSessionTransitioning,
+			atRest: () => !this.isStreaming && !this.#abortInProgress,
 			delivers: message => this.#canStillDeliver(message),
-			carries: message => this.agent.state.messages.includes(message),
+			context: () => this.agent.state.messages,
 		});
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
 		const evalHost: EvalRunnerHost = {
@@ -4498,7 +4503,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
-			dispatchHold: (signal, inner) => this.confirmedDurabilityHold(signal, inner),
+			dispatchHold: (signal, inner, messages) => this.confirmedDurabilityHold(signal, inner, messages),
 			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
 			sideRouteServes: async (models, signal, tried, walk) =>
 				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
@@ -4779,6 +4784,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prepareSimpleStreamOptions: (options, provider) => this.prepareSimpleStreamOptions(options, provider),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
 			missingInstructionSectionNotices: messages => this.#sideInstructionSectionNotices(messages),
+			dispatchHold: (signal, messages) => this.confirmedDurabilityHold(signal, undefined, messages),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
 
@@ -16101,8 +16107,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** The hold of a request that carries this session's words ({@link ConfirmedMessages.hold}). */
-	confirmedDurabilityHold(signal?: AbortSignal, inner?: DispatchHold): DispatchHold {
-		return this.#confirmed.hold(signal, inner);
+	confirmedDurabilityHold(
+		signal?: AbortSignal,
+		inner?: DispatchHold,
+		messages?: readonly AgentMessage[],
+	): DispatchHold {
+		return this.#confirmed.hold(signal, inner, messages);
 	}
 
 	/** Take those of `messages` that wait in a queue out of it. What a take, a preparation or the loop holds stays there. */
@@ -16133,7 +16143,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#logicalPendingNextTurnMessages().some(pending => pending === message) ||
 			this.#heldQueuedMessages.has(message) ||
 			this.#irc.somePending(record => record === message) ||
-			[...this.#parkedIrcWakes].some(records => records.includes(message))
+			[...this.#parkedIrcWakes, ...this.#runningIrcWakes].some(records => records.includes(message))
 		);
 	}
 
@@ -17330,7 +17340,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Keep them out of memory too, so rollback cannot replay a tagged input or an unowned alias.
 			const staged = matchingQueuedGroups(
 				messages,
-				record => queuedInputTag(record) !== undefined || this.#pendingModelMentions.has(record),
+				record =>
+					queuedInputTag(record) !== undefined ||
+					this.#pendingModelMentions.has(record) ||
+					this.#confirmed.owesRow(record),
 			);
 			for (const { message, companions } of staged) {
 				this.agent.suppressCurrentRunMessages([message, ...companions, ...(replacements?.get(message) ?? [])]);
@@ -20051,7 +20064,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// re-dispatches on its own after a rotation. The side stream
 				// parks each of those dispatches at the gate first, so what
 				// changed under the pause is checked here, after the wait.
-				beforeDispatch: assertChosenTurnReady,
+				beforeDispatch: this.confirmedDurabilityHold(args.signal, assertChosenTurnReady, snapshot.messages),
 				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
 			},
 			model.provider,
@@ -21179,6 +21192,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#tools.followBranchDeclarations();
 				this.#advisors.resetSessionState();
 				this.#closeCodexProviderSessionsForHistoryRewrite();
+			} else {
+				this.#confirmed.writeAgain();
 			}
 
 			this.#advisors.reattachRecorderFeeds();
