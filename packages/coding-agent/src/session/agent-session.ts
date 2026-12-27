@@ -10322,6 +10322,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("Reset window held paint failed", { error: String(error) });
 			}
 		}
+		// A disposed session starts no turn for the records a refused wake held.
+		if (this.#isDisposed) {
+			for (const wake of wakes) this.#discardIrcRecords(wake.records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+			return;
+		}
 		let hiddenDrain = false;
 		for (const take of this.#nextTurnTakes) {
 			if (!take.resetHeld) continue;
@@ -11027,6 +11032,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
 		// After the drain, so a turn the dispose cut off is retained with its last message.
 		await this.#retainHindsightRemainder(hindsightState, options.mnemopiConsolidateTimeoutMs);
+		// A reset held here may resume only after the seal below, which drops its writes. Write the records it accepted
+		// while the agent still persists their events, and hold no later ones for a boundary the sealed transcript will
+		// not get. No await separates this from the seal, so no boundary can land after these records.
+		if (this.#resetWindowDepth > 0) {
+			this.#resetWindowOpenGeneration = this.#sessionGeneration;
+			this.#settleResetWindow();
+		}
 		// Forwarding stays connected through the drain above so a tool that
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.
