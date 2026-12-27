@@ -321,7 +321,6 @@ describe("SessionManager + indexed backend durability", () => {
 				record => record.id === entry.id,
 			),
 		}).toEqual({ received: false, providerInputs: [], stored: [] });
-		expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain("Newly delivered input");
 
 		releaseAppend.resolve();
 		await confirmed;

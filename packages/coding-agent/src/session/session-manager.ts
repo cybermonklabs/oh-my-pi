@@ -9,7 +9,6 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
-import { isWithheldEntry, releaseEntry, withholdEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import {
 	directoryIsEnterable,
 	directoryIsMissing,
@@ -217,7 +216,6 @@ import {
 	changesBeforeCut,
 	decodeReducerState,
 	fullReadSessionReducer,
-	positionOf,
 	type SessionEntryReader,
 	type SessionReducer,
 	type SessionReducerWindowPlan,
@@ -1321,7 +1319,6 @@ interface SessionManagerStateSnapshot {
 	/** See `#editsUnpublished` and `#storedJournalId`. */
 	editsUnpublished: boolean;
 	storedJournalId: string | undefined;
-	withheldRows: ReadonlyMap<string, WithheldRow>;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
 	needsRewrite: boolean;
@@ -1615,43 +1612,6 @@ interface SyncedJournal {
 	readonly bodyRevision: number;
 	readonly wholeRevision: number;
 	readonly count: number;
-}
-
-/** A row whose words no model may read yet, with the copies a dropped turn made of it. */
-interface WithheldRow {
-	readonly binding: JournalBinding;
-	readonly rows: SessionEntry[];
-	/** Confirmations of the row under way. While one is, the rows after it wait for their delivery. */
-	confirming: number;
-	confirmed: boolean;
-	/** Delivers the row; unset once it did. */
-	onConfirmed: (() => void) | undefined;
-}
-
-/** Drop withheld rows from `entries`, reparenting any entry that pointed to one. */
-function withoutWithheldEntries(entries: readonly SessionEntry[]): {
-	entries: SessionEntry[];
-	droppedParents: Map<string, string | null>;
-} {
-	const droppedParents = new Map<string, string | null>();
-	if (!entries.some(isWithheldEntry)) return { entries: [...entries], droppedParents };
-	const kept: SessionEntry[] = [];
-	for (const entry of entries) {
-		const parentId =
-			entry.parentId !== null && droppedParents.has(entry.parentId)
-				? (droppedParents.get(entry.parentId) ?? null)
-				: entry.parentId;
-		if (isWithheldEntry(entry)) {
-			droppedParents.set(entry.id, parentId);
-			continue;
-		}
-		if (parentId === entry.parentId) {
-			kept.push(entry);
-			continue;
-		}
-		kept.push(isColdEntry(entry) ? copyColdEntry(entry, { parentId }) : { ...entry, parentId });
-	}
-	return { entries: kept, droppedParents };
 }
 
 /** Where a resume's suffix window cuts its session ({@link findTailCut}): indexes in the window's records. */
@@ -2216,6 +2176,14 @@ export class SessionDurabilityUnsupportedError extends Error {
 	}
 }
 
+/** The journal changed or dropped the row after its reference was made. A fresh reference names it as it is now. */
+export class EntryChangedError extends Error {
+	constructor(entryId: string) {
+		super(`Entry ${entryId} changed after it was referenced`);
+		this.name = "EntryChangedError";
+	}
+}
+
 /**
  * Thrown by {@link SessionManager.forkFrom} when the fork source is missing.
  * The CLI maps this to a clean session-resolution failure at its own boundary
@@ -2352,8 +2320,6 @@ export class SessionManager {
 	#loadRevision = 0;
 	/** Bumped each time the entries are replaced by entries read in whole ({@link readRevision}). */
 	#readRevision = 0;
-	/** Bumped when a withheld row is released so cached reducer folds observe its words. */
-	#withheldRevision = 0;
 	/** The session reducers' states over this session's entries ({@link readReducer}). */
 	readonly #reducerReads = new SessionReducerReads();
 	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
@@ -2429,8 +2395,6 @@ export class SessionManager {
 	#editsUnpublished = false;
 	/** The `journalId` of the stored header. */
 	#storedJournalId: string | undefined;
-	/** Rows appended with their words withheld ({@link appendWithheldMessage}), by entry id. */
-	readonly #withheldRows = new Map<string, WithheldRow>();
 
 	/**
 	 * The unsaved entries a {@link newSession} refused to abandon, as the
@@ -3443,7 +3407,6 @@ export class SessionManager {
 		this.#journal = { copiedFrom: this.#journal };
 		this.#header = { ...this.#header, journalId: undefined };
 		this.#storedJournalId = undefined;
-		this.#dropWithheldEntries();
 		this.#heldAdoptionFile = undefined;
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: next };
 		// The parent's copy holds this transcript's durable bytes; the publish replaces them.
@@ -4109,7 +4072,6 @@ export class SessionManager {
 			journalId: undefined,
 		};
 		this.#storedJournalId = undefined;
-		this.#dropWithheldEntries();
 		this.#closeWriterEventually();
 		this.#sessionFile = to;
 		this.#moveOffOwed = undefined;
@@ -6120,7 +6082,6 @@ export class SessionManager {
 		this.#rewriteRequired = false;
 		this.#editsUnpublished = false;
 		this.#storedJournalId = undefined;
-		this.#withheldRows.clear();
 		this.#loadedMalformedRecords = 0;
 		this.#forceFileCreation = false;
 		this.#draftOnlySessionCleanupArmed = false;
@@ -6150,7 +6111,6 @@ export class SessionManager {
 
 	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
 		this.#adoptHeader(header);
-		this.#withheldRows.clear();
 		this.#entries = entries;
 		this.#loadRevision++;
 		this.#readRevision++;
@@ -6529,7 +6489,6 @@ export class SessionManager {
 			needsRewrite: this.#rewriteRequired,
 			editsUnpublished: this.#editsUnpublished,
 			storedJournalId: this.#storedJournalId,
-			withheldRows: new Map(this.#withheldRows),
 			durable:
 				this.#durable?.generation === this.#entriesGeneration && this.#durable.issued === this.#durable.confirmed
 					? { count: this.#durable.confirmed, size: this.#durable.confirmedSize }
@@ -6574,7 +6533,6 @@ export class SessionManager {
 		clone.#storeMasking = this.#storeMasking;
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.#captureState());
-		clone.#withheldRows.clear();
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#expectedDiskSize = null;
@@ -6646,8 +6604,6 @@ export class SessionManager {
 		this.#storedLines = new Map(snapshot.storedLines);
 		this.#editsUnpublished = snapshot.editsUnpublished;
 		this.#storedJournalId = snapshot.storedJournalId;
-		this.#withheldRows.clear();
-		for (const [id, withheld] of snapshot.withheldRows) this.#withheldRows.set(id, withheld);
 		// Replace (never merge) provenance cell and per-entry provenance classes from the snapshot.
 		this.#journalProvenance = snapshot.provenance;
 		this.#journal = snapshot.journal;
@@ -7268,22 +7224,6 @@ export class SessionManager {
 		this.#index = loaded.index;
 		// The load built the index unfenced, to place the cold boundary on the entries it read; walks now meet the cut.
 		if (loaded.history) this.#index.setFence(this.#pathFence);
-		// A reload of this journal keeps a row nobody confirmed yet withheld. A confirmed one was on its way in a queue
-		// the reload clears, so the loaded row gives the model its words.
-		for (const [entryId, { binding, rows, onConfirmed }] of this.#withheldRows) {
-			if (!onConfirmed || !this.holdsJournal(binding)) {
-				this.#withheldRows.delete(entryId);
-				continue;
-			}
-			for (let index = 0, count = rows.length; index < count; index++) {
-				const row = rows[index]!;
-				const loadedRow = this.#index.get(row.id);
-				// Withheld already: the row itself, or the copy that another row of the same id found.
-				if (!loadedRow || isWithheldEntry(loadedRow)) continue;
-				withholdEntry(loadedRow);
-				rows.push(loadedRow);
-			}
-		}
 		this.#resetColdCut(loaded.coldStore, false);
 		warnRepairedUsage(loaded.repairedUsage);
 	}
@@ -8332,7 +8272,6 @@ export class SessionManager {
 		this.#artifactManagerSessionFile = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#storedJournalId = undefined;
-		this.#dropWithheldEntries();
 		this.#resetJournalProvenance();
 		// The fork is another journal that holds the same entries under the same ids.
 		this.#journal = { copiedFrom: this.#journal };
@@ -8778,7 +8717,7 @@ export class SessionManager {
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
 		// A whole entry is copied as `structuredClone` copies it (a `Date` or `Map` in a custom entry stays one), as
 		// deep as a transcript line holds; a cold one is copied as a new cold entry over the same record.
-		manager.#entries = withoutWithheldEntries(this.#entries).entries.map(entry =>
+		manager.#entries = this.#entries.map(entry =>
 			isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(entry),
 		);
 		manager.#loadRevision++;
@@ -9067,6 +9006,11 @@ export class SessionManager {
 		);
 	}
 
+	/** Non-secret kind label of the backing session store for user-facing notices. */
+	get storeLabel(): string {
+		return this.#storage.storeLabel ?? "session store";
+	}
+
 	#assertConfirmsRows(): void {
 		if (!this.confirmsRows) throw new SessionDurabilityUnsupportedError();
 	}
@@ -9133,37 +9077,22 @@ export class SessionManager {
 	}
 
 	/**
-	 * Resolve once the journal `reference` names durably holds that row (or its newest active copy after compaction) as
-	 * it was when the reference was made: file storage has synced it, a deferring store has committed it, and a read of
-	 * the stored row gives it back within {@link CONFIRM_ROW_TIMEOUT_MS}. Appends nothing, so it also confirms a row an
-	 * earlier process wrote. Rejects when the store fails or times out, when the row changed since, and when the
-	 * session went on in another journal.
+	 * Resolve once the journal `reference` names durably holds that row as it was when the reference was made: file
+	 * storage has synced it, a deferring store has committed it, and a read of the stored row gives it back within
+	 * {@link CONFIRM_ROW_TIMEOUT_MS}. Appends nothing, so it also confirms a row an earlier process wrote. Rejects when
+	 * the store fails or times out, when the row changed since, and when the session went on in another journal.
 	 */
 	async confirmEntry(reference: EntryReference): Promise<DurableEntry> {
 		const line = referencedLines.get(reference);
 		if (line === undefined) throw new Error("The entry reference was not made by a session manager");
-		const withheld = this.#withheldRows.get(this.#index.get(reference.entryId)?.copyOf ?? reference.entryId);
-		if (withheld) withheld.confirming++;
-		try {
-			await this.#confirmRow(() => {
-				this.#assertHoldsJournal(reference.binding);
-				const entry = this.#index.get(reference.entryId);
-				if (!entry || this.#lineFor(entry) !== line) {
-					throw new Error(`Entry ${reference.entryId} changed after it was referenced`);
-				}
-				const active = withheld ? this.#activeWithheldRow(withheld) : undefined;
-				if (active && active !== entry) {
-					return { entry: active, line: this.#lineFor(active) };
-				}
-				return { entry, line };
-			});
-			if (withheld) withheld.confirmed = true;
-		} finally {
-			if (withheld) {
-				withheld.confirming--;
-				this.#deliverConfirmedRows();
+		await this.#confirmRow(() => {
+			this.#assertHoldsJournal(reference.binding);
+			const entry = this.#index.get(reference.entryId);
+			if (!entry || this.#lineFor(entry) !== line) {
+				throw new EntryChangedError(reference.entryId);
 			}
-		}
+			return { entry, line };
+		});
 		const durable: DurableEntry = Object.freeze({
 			binding: reference.binding,
 			entryId: reference.entryId,
@@ -9172,78 +9101,6 @@ export class SessionManager {
 		});
 		referencedLines.set(durable, line);
 		return durable;
-	}
-
-	/**
-	 * Append `message` to the journal `binding` names, with its words withheld from every context, compaction and
-	 * summary built from the entries until {@link releaseWithheldRow}. `onConfirmed` runs once, after
-	 * {@link confirmEntry} first finds the row durable, whoever asked, and no earlier row is still being confirmed.
-	 */
-	appendWithheldMessage(
-		binding: JournalBinding,
-		message: CustomMessage,
-		startsTurn: boolean,
-		onConfirmed: () => void,
-	): EntryReference {
-		this.assertConfirms(binding);
-		const row = this.#customMessageEntry(message, message.timestamp, message.tag, startsTurn);
-		// Before it is recorded: the append can find a conflict and move this manager to a sibling at once.
-		withholdEntry(row);
-		this.#withheldRows.set(row.id, { binding, rows: [row], confirming: 0, confirmed: false, onConfirmed });
-		this.#recordEntry(row);
-		return this.getEntryReference(binding, row.id);
-	}
-
-	/**
-	 * Let a model read withheld row `entryId` and any copies made of it. False when this journal holds no such row: the
-	 * session has left the one it was withheld in.
-	 */
-	releaseWithheldRow(entryId: string): boolean {
-		const withheld = this.#withheldRows.get(entryId);
-		if (!withheld) return false;
-		for (const row of withheld.rows) releaseEntry(row);
-		this.#withheldRows.delete(entryId);
-		this.#withheldRevision++;
-		return true;
-	}
-
-	#activeWithheldRow(withheld: WithheldRow): SessionEntry | undefined {
-		if (withheld.rows.length <= 1) {
-			const only = withheld.rows[0];
-			return only && this.#index.get(only.id) === only ? only : undefined;
-		}
-		const branchIds = new Set(this.#index.branchView(false).map(entry => entry.id));
-		return (
-			withheld.rows.findLast(row => branchIds.has(row.id) && this.#index.get(row.id) === row) ??
-			withheld.rows.findLast(row => this.#index.get(row.id) === row)
-		);
-	}
-
-	/** Deliver the confirmed rows in stored order. A row whose confirmation failed holds up none after it. */
-	#deliverConfirmedRows(): void {
-		for (const withheld of this.#withheldRows.values()) {
-			if (!withheld.confirmed) {
-				if (withheld.confirming > 0) return;
-				continue;
-			}
-			const { onConfirmed } = withheld;
-			if (!onConfirmed || !this.holdsJournal(withheld.binding)) continue;
-			withheld.onConfirmed = undefined;
-			onConfirmed();
-		}
-	}
-
-	/** Take the rows still withheld out of the entries, for another journal to go on without them. */
-	#dropWithheldEntries(): void {
-		if (this.#withheldRows.size === 0) return;
-		const leafBefore = this.#index.leafId();
-		const { entries, droppedParents } = withoutWithheldEntries(this.#entries);
-		this.#entries = entries;
-		this.#withheldRows.clear();
-		this.#reindexEntries();
-		let leaf = leafBefore;
-		if (leaf !== null && droppedParents.has(leaf)) leaf = droppedParents.get(leaf) ?? null;
-		if (leaf === null || this.#index.has(leaf)) this.#index.setLeaf(leaf);
 	}
 
 	/** Drive the store until it durably holds the row `current` gives, asked again after every wait. */
@@ -10116,7 +9973,7 @@ export class SessionManager {
 	): Answer {
 		if (cache?.fullPrefix && this.#history) cache.prepare(this.#history, this.#bodyRevision, sessionReducersDigest());
 		if (cache?.fullPrefix && this.#history) {
-			const entries = [...cache.fullPrefix, ...this.#cloneEntries(this.#entries)];
+			const entries = [...cache.fullPrefix, ...structuredCloneDeep(this.#entries)];
 			applyToolResultPrunes(entries);
 			applyEntryPatches(entries);
 			const byId = new Map(entries.map(entry => [entry.id, entry]));
@@ -10127,7 +9984,7 @@ export class SessionManager {
 		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
 		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().
 		const records = this.storeMask() === null ? true : (this.#history?.compactionId ?? false);
-		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${this.#withheldRevision}:${sessionReducersDigest()}:${records}`;
+		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${records}`;
 		const branch = this.#index.branchView(false);
 		try {
 			const record = this.#history?.record;
@@ -10150,16 +10007,6 @@ export class SessionManager {
 			if (this.#history && error instanceof SessionHistoryNotLoadedError) this.#fence(error.message, error);
 			throw error;
 		}
-	}
-
-	/** Clone `entries`, preserving the withheld mark on rows still withheld in memory. */
-	#cloneEntries(entries: SessionEntry[]): SessionEntry[] {
-		if (this.#withheldRows.size === 0) return structuredCloneDeep(entries);
-		return entries.map(entry => {
-			const cloned = structuredCloneDeep(entry);
-			if (isWithheldEntry(entry)) withholdEntry(cloned);
-			return cloned;
-		});
 	}
 
 	/**
@@ -10191,7 +10038,7 @@ export class SessionManager {
 				reducer,
 				query,
 				history,
-				this.#cloneEntries(this.#entries),
+				structuredCloneDeep(this.#entries),
 				this.#index.leafId(),
 				now,
 				{ kind: "admission", reason: "record admission changed" },
@@ -10218,7 +10065,7 @@ export class SessionManager {
 				reducer,
 				query,
 				history,
-				this.#cloneEntries(this.#entries),
+				structuredCloneDeep(this.#entries),
 				this.#index.leafId(),
 				now,
 				error,
@@ -10244,7 +10091,7 @@ export class SessionManager {
 					reducer,
 					query,
 					history,
-					this.#cloneEntries(this.#entries),
+					structuredCloneDeep(this.#entries),
 					this.#index.leafId(),
 					now,
 					error,
@@ -10256,7 +10103,7 @@ export class SessionManager {
 
 		const captured = structuredCloneDeep(state);
 		const resident = structuredCloneDeep(bodies);
-		const tailSnapshot = this.#cloneEntries(this.#entries);
+		const tailSnapshot = structuredCloneDeep(this.#entries);
 		const leafId = this.#index.leafId();
 		const operationQuery = structuredCloneDeep(query);
 		const fallback = (cause: MemoryReducerFallbackCause) =>
@@ -10420,11 +10267,9 @@ export class SessionManager {
 			wholeRevision:
 				this.#journalProvenance.activeWholeWrites === 0 ? this.#journalProvenance.wholeRevision : undefined,
 			leafId: this.#index.leafId(),
-			tail: this.#entries.map(entry => {
-				const cloned = isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(project(entry));
-				if (isWithheldEntry(entry)) withholdEntry(cloned);
-				return cloned;
-			}),
+			tail: this.#entries.map(entry =>
+				isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(project(entry)),
+			),
 		};
 	}
 
@@ -11447,27 +11292,7 @@ export class SessionManager {
 		const resume = this.#resumeRecordFor(entry);
 		if (resume) holdResumeRecord(entry, resume);
 		this.#recordEntry(entry);
-		this.#carryWithheldRowsPastCompaction(entry.id);
 		return entry.id;
-	}
-
-	/**
-	 * Append a withheld copy at the leaf for each still-withheld row on the branch that the new compaction's context
-	 * leaves out. The context builder decides retention, so local cuts, rollovers, extension cuts and native lanes all
-	 * follow one rule.
-	 */
-	#carryWithheldRowsPastCompaction(compactionId: string): void {
-		if (this.#withheldRows.size === 0 || this.#released) return;
-		const branch = this.#index.branchView(false);
-		const branchIds = new Set(branch.map(candidate => candidate.id));
-		const retainedWithheldIds = new Set<string>();
-		buildSessionContext(branch, compactionId, undefined, { retainedWithheldIds });
-		const missing: SessionEntry[] = [];
-		for (const withheld of this.#withheldRows.values()) {
-			const row = withheld.rows.findLast(candidate => branchIds.has(candidate.id));
-			if (row && !retainedWithheldIds.has(row.id)) missing.push(row);
-		}
-		if (missing.length > 0) this.appendEntryCopies(missing);
 	}
 
 	/**
@@ -11488,8 +11313,7 @@ export class SessionManager {
 			entries: this.#entries,
 			path: this.#index.branchView(false),
 			compaction,
-			copy: entry =>
-				isWithheldEntry(entry) ? positionOf(entry) : (JSON.parse(this.#lineFor(entry, mask)) as SessionEntry),
+			copy: entry => JSON.parse(this.#lineFor(entry, mask)) as SessionEntry,
 			held: id => this.#index.get(id),
 			line: id => this.#storedLines.get(id),
 			holdsEveryEntry: this.#history === undefined,
@@ -12247,10 +12071,6 @@ export class SessionManager {
 				// kept entry is left off does not hold: the copy goes without it, as a fork's copy does.
 				delete copy.resume;
 			}
-			if (isWithheldEntry(entry)) {
-				withholdEntry(copy);
-				this.#withheldRows.get(copy.copyOf)?.rows.push(copy);
-			}
 			this.#recordEntry(copy);
 		}
 	}
@@ -12327,7 +12147,7 @@ export class SessionManager {
 				entry.parentId !== null && droppedEntryParents.has(entry.parentId)
 					? (droppedEntryParents.get(entry.parentId) ?? null)
 					: entry.parentId;
-			if (isLeftOutOfBranchCopy(entry) || isWithheldEntry(entry)) {
+			if (isLeftOutOfBranchCopy(entry)) {
 				droppedEntryParents.set(entry.id, parentId);
 				continue;
 			}
@@ -12393,7 +12213,6 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
 		this.#storedJournalId = undefined;
-		this.#withheldRows.clear();
 		this.#reindexEntries();
 		this.#resetJournalProvenance();
 		// The branch is another journal that holds entries of this one under the same ids.

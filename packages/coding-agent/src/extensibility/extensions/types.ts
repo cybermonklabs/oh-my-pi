@@ -2310,9 +2310,9 @@ export interface ExtensionAPI {
 
 	/**
 	 * {@link sendMessage} bound to the journal `options.binding` names (`ctx.sessionManager.getJournalBinding()`), with
-	 * separate promises for taking the message and for confirming its row; see {@link MessageReceipt}. No model request
-	 * sees the message before its row is durable, and neither promise waits for any turn. Present under the same
-	 * conditions as {@link appendEntryConfirmed}.
+	 * separate promises for accepting the message and for confirming its recorded row; see {@link MessageReceipt}.
+	 * While any recorded row of a confirmed message is not yet durable, all acting and summarizing model requests of
+	 * this session wait before sending. Present under the same conditions as {@link appendEntryConfirmed}.
 	 */
 	sendMessageConfirmed?<T = unknown>(
 		message: CustomMessagePayload<T>,

@@ -64,6 +64,7 @@ import { PrefixToolCallCache, type ProtectedToolMatcher } from "@oh-my-pi/pi-age
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
+	DispatchHold,
 	Context,
 	Message,
 	Model,
@@ -519,6 +520,8 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	/** Session dispatch hold composing process pause and confirmed-message durability. */
+	dispatchHold?: (signal: AbortSignal, inner?: DispatchHold) => DispatchHold;
 	/**
 	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
 	 * model of `models` and its chain, in order, passing over the routes of `tried` and the routes the summary's own
@@ -857,16 +860,15 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		settings: EngineCompactionSettings,
 	): NonNullable<SummaryOptions["beforeDispatch"]> {
-		if (settings.remoteEnabled === false) return agentPauseGate.dispatchHold(signal);
+		const wrapHold = (inner?: DispatchHold): DispatchHold =>
+			this.#host.dispatchHold ? this.#host.dispatchHold(signal, inner) : agentPauseGate.dispatchHold(signal, inner);
+		if (settings.remoteEnabled === false) return wrapHold();
 		// A speculative or paused send can outlive the policy it was prepared under.
 		const check = () =>
 			this.#requiresVisibleCompaction()
 				? Promise.reject(new Error("Remote compaction cannot replay history across a system prompt replacement."))
 				: undefined;
-		return agentPauseGate.dispatchHold(
-			signal,
-			Object.assign(check, { isClosed: () => this.#requiresVisibleCompaction() }),
-		);
+		return wrapHold(Object.assign(check, { isClosed: () => this.#requiresVisibleCompaction() }));
 	}
 
 	/**

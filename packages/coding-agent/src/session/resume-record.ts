@@ -8,7 +8,7 @@
  * rules keep (`carryOf` in cold-entry-policy.ts): the newest of a kind or of a key, or every one, on the path or on
  * any branch, while in force.
  */
-import { compactionKeptStart, isWithheldEntry } from "@oh-my-pi/pi-agent-core/compaction";
+import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import { logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { toolResultPruneTargets } from "./tool-result-prunes";
@@ -25,7 +25,7 @@ import {
 	type SessionEntry,
 } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import { changesBeforeCut, decodeReducerState, foldSessionReducers, positionOf } from "./session-reducers";
+import { changesBeforeCut, decodeReducerState, foldSessionReducers } from "./session-reducers";
 import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
 
 /** Bytes of JSON text past which a record is left out of its compaction entry: 256 KiB. */
@@ -246,11 +246,6 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		const entry = entries[index]!;
 		if (maskChanged?.(entry, "entry")) return undefined;
 		ids?.add(entry.id);
-		// Serialization strips the in-memory withheld mark; keep only the entry's file-order slot.
-		if (isWithheldEntry(entry)) {
-			folded.push(positionOf(entry));
-			continue;
-		}
 		const copied = copy(withoutRecord(entry));
 		const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
 		if (line) rememberStoredSessionLine(copied, line);

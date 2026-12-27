@@ -8,7 +8,6 @@ import {
 	findCutPoint,
 	prepareCompaction,
 	type SessionMessageEntry,
-	withholdEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import { createAssistantMessage, createUserMessage } from "./helpers";
@@ -146,54 +145,5 @@ describe("findCutPoint backward scan boundaries", () => {
 			const cut = findCutPoint(entries, new Tokenizer(opus), 0, entries.length, 20_000);
 			expect(cut.firstKeptEntryIndex).toBe(4);
 		});
-	});
-});
-
-describe("prepareCompaction with a withheld entry on the branch", () => {
-	const settings = { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 };
-	const message = (content: SessionMessageEntry["message"]): SessionMessageEntry => ({
-		...base("message"),
-		type: "message",
-		message: content,
-	});
-	const withheldCard = (): CustomMessageEntry => {
-		const card = customMessageEntry("undelivered words");
-		withholdEntry(card);
-		return card;
-	};
-
-	test("cuts beyond a withheld entry without retaining the preceding tool batch", () => {
-		const question = message(createUserMessage("first question"));
-		const answer = assistantEntry("first answer");
-		const request = message(createUserMessage("read the file"));
-		const call = message(
-			createAssistantMessage(
-				[{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } }],
-				"toolUse",
-			),
-		);
-		const result = message({
-			role: "toolResult",
-			toolCallId: "call-1",
-			toolName: "read",
-			content: [{ type: "text", text: "bytes" }],
-			isError: false,
-			timestamp: Date.now(),
-		});
-		const done = assistantEntry("done");
-
-		const preparation = prepareCompaction([question, answer, request, call, withheldCard(), result, done], settings);
-		expect(preparation?.firstKeptEntryId).toBe(done.id);
-		expect(preparation?.messagesToSummarize).toEqual([question.message, answer.message]);
-		expect(preparation?.turnPrefixMessages).toEqual([request.message, call.message, result.message]);
-	});
-
-	test("compacts messages after a withheld row that has never been confirmed", () => {
-		const question = message(createUserMessage("question"));
-		const answer = assistantEntry("answer");
-		const preparation = prepareCompaction([withheldCard(), question, answer], settings);
-		expect(preparation?.firstKeptEntryId).toBe(answer.id);
-		expect(preparation?.turnPrefixMessages).toEqual([question.message]);
-		expect(preparation?.recentMessages).toEqual([answer.message]);
 	});
 });

@@ -18,7 +18,6 @@
  * - history://current/full - Full, caller-bound current branch history (experimental)
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isWithheldEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -398,7 +397,6 @@ export function formatCurrentBranchFullHistory(entries: readonly SessionEntry[])
 		"",
 	];
 	for (const entry of entries) {
-		if (isWithheldEntry(entry)) continue;
 		renderRawEntry(lines, entry);
 		lines.push("");
 	}

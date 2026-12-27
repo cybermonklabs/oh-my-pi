@@ -8,7 +8,6 @@ import {
 	NativeCompactionError,
 	prepareCompaction,
 	type SessionEntry,
-	withholdEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
@@ -3313,90 +3312,6 @@ describe("compact() remote compaction failure handling", () => {
 		expect(requestInputs[0]).not.toContain('"recent"');
 		expect(result.providerReplayThroughEntryId).toBe("summarized-last");
 		expect(result.preserveData?.openaiRemoteCompaction).toBeDefined();
-	});
-
-	test("compacts the full native history without sending a withheld entry's words", async () => {
-		const timestamp = new Date(0).toISOString();
-		const user = (id: string, content: string): SessionEntry => ({
-			type: "message",
-			id,
-			parentId: null,
-			timestamp,
-			message: { role: "user", content, timestamp: 1 },
-		});
-		const answer = (id: string, text: string): SessionEntry => ({
-			type: "message",
-			id,
-			parentId: null,
-			timestamp,
-			message: {
-				role: "assistant",
-				content: [{ type: "text", text }],
-				api: "openai-responses",
-				provider: "openai",
-				model: "gpt-5",
-				usage: ZERO_USAGE,
-				stopReason: "stop",
-				timestamp: 2,
-			},
-		});
-		const card: SessionEntry = {
-			type: "custom_message",
-			id: "card",
-			parentId: null,
-			timestamp,
-			customType: "card",
-			content: "undelivered words",
-			display: true,
-		};
-		withholdEntry(card);
-		const model = makeOpenAiModel({
-			remoteCompaction: {
-				enabled: true,
-				v2StreamingEnabled: true,
-				v2Endpoint: "https://compact.example/v1/responses",
-			},
-		});
-		const preparation = prepareCompaction(
-			[
-				user("u1", "first question"),
-				answer("a1", "first answer"),
-				card,
-				user("u2", "second question"),
-				answer("a2", "second answer"),
-			],
-			{ ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1, remoteStreamingV2Enabled: true },
-			model,
-		);
-		if (!preparation) throw new Error("Expected a compaction preparation");
-		const requestInputs: string[] = [];
-		const fetchMock: FetchImpl = async (_input, init) => {
-			const body: unknown = JSON.parse(String(init?.body));
-			if (!isRecord(body) || !Array.isArray(body.input)) throw new Error("expected V2 compaction input");
-			requestInputs.push(JSON.stringify(body.input));
-			return sseResponse([
-				{
-					type: "response.output_item.done",
-					output_index: 0,
-					item: { type: "compaction", encrypted_content: "enc_prefix" },
-				},
-				{
-					type: "response.completed",
-					response: { usage: { input_tokens: 100, output_tokens: 2, total_tokens: 102 } },
-				},
-			]);
-		};
-
-		const result = await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock });
-
-		expect(preparation.firstKeptEntryId).toBe("a2");
-		expect(result.providerReplayThroughEntryId).toBeUndefined();
-		expect(requestInputs).toHaveLength(1);
-		expect(requestInputs[0]).toContain("first question");
-		expect(requestInputs[0]).toContain("first answer");
-		expect(requestInputs[0]).toContain("second question");
-		expect(requestInputs[0]).toContain("second answer");
-		expect(requestInputs[0]).not.toContain("undelivered words");
 	});
 
 	test("replays an oversized kept tool result instead of rewriting it when the prefix fits", async () => {

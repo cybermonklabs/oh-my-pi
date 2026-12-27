@@ -148,21 +148,6 @@ export type SessionEntry =
 	| ResetBoundaryEntry
 	| CustomCompactionSessionEntries[keyof CustomCompactionSessionEntries];
 
-const withheldEntries = new WeakSet<object>();
-
-/** Keep what `entry` says out of everything built from session entries for a model, until {@link releaseEntry}. */
-export function withholdEntry(entry: object): void {
-	withheldEntries.add(entry);
-}
-
-export function releaseEntry(entry: object): void {
-	withheldEntries.delete(entry);
-}
-
-export function isWithheldEntry(entry: object): boolean {
-	return withheldEntries.has(entry);
-}
-
 export interface ReadonlySessionManager {
 	getBranch(leafId?: string | null): SessionEntry[];
 	getEntry(id: string): SessionEntry | undefined;

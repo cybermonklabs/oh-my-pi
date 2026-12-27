@@ -468,7 +468,6 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 						const receipt = session.sendCustomMessageConfirmed(message, sendOptions, send => {
 							const sendTask = runner.sends.dispatch(send);
 							trackCustomSend(sendTask, sendOptions);
-							// Tracked from here on, not from the call: a store that hangs must not hold the startup drain.
 							runner.sends.track(sendTask.catch(report));
 							return sendTask;
 						});

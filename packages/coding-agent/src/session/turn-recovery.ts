@@ -6,7 +6,6 @@ import {
 	isSyntheticToolResultMessage,
 	type ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
-import { isWithheldEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type {
 	AssistantMessage,
 	AssistantRetryRecovery,
@@ -2279,8 +2278,7 @@ export class TurnRecovery {
 		// A branch entry's parent is the entry before it on the branch.
 		const parentEntry =
 			branchEntry?.parentId === null || branchEntry?.parentId === undefined ? undefined : branch[branchIndex - 1];
-		// A withheld row is a confirmed message stored while the run went on, not the prompt the run answered.
-		const prunePrompt = parentEntry?.type === "custom_message" && !isWithheldEntry(parentEntry);
+		const prunePrompt = parentEntry?.type === "custom_message";
 
 		this.removeAssistantMessageFromActiveContext(assistantMessage, "accepted-terminal-empty-stop");
 		if (prunePrompt && this.#host.agent.state.messages.at(-1)?.role === "custom") {

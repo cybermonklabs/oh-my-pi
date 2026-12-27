@@ -13,7 +13,6 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { releaseEntry, withholdEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type InternalResource, InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-tui/prompt/internal-url-autocomplete";
@@ -403,30 +402,6 @@ describe("history:// protocol", () => {
 		expect(resource.content).toContain("Entry window-reset · reset_boundary");
 		expect(resource.content).not.toContain(siblingOnly);
 		expect(resource.sourcePath).toBeUndefined();
-	});
-
-	it("leaves an entry the session withholds from the model out of current/full until it is released", async () => {
-		const card: SessionEntry = {
-			type: "custom_message",
-			id: "withheld-card",
-			parentId: null,
-			timestamp: new Date(0).toISOString(),
-			customType: "card",
-			content: "undelivered words",
-			display: true,
-		};
-		const read = async (): Promise<string> => {
-			const resource = await InternalUrlRouter.instance().resolve("history://current/full", {
-				experimentalContextManagement: true,
-				getSessionBranch: () => [card],
-			});
-			return resource.content;
-		};
-
-		withholdEntry(card);
-		expect(await read()).not.toContain("undelivered words");
-		releaseEntry(card);
-		expect(await read()).toContain("undelivered words");
 	});
 
 	// A branch's entries nest as deep as JSON.parse reads (400,000 levels); JSON.stringify gives out at 40,000.

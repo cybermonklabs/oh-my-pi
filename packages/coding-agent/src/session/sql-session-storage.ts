@@ -3379,6 +3379,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	declare readonly readChunks: NonNullable<IndexedSessionStorage["readChunks"]>;
 	/** `true` on a private SQLite database, which ends with its connection. */
 	readonly volatile: boolean;
+	readonly storeLabel = "SQL session store";
 	readonly #backend: SqlSessionStorageBackend;
 	/**
 	 * Set only when the store claims sessions (`claims` on a database other

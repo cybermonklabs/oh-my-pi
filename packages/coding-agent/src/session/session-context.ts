@@ -5,7 +5,6 @@ import {
 	compactionKeptStart,
 	getAnthropicCompactionPayload,
 	isTurnStartEntry,
-	isWithheldEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	coerceServiceTierByFamily,
@@ -162,38 +161,13 @@ export function isRolloverRequestEntry(entry: SessionEntry): boolean {
 }
 
 /**
- * `custom_message` entries on `path` that a later copy on the same path carries forward (`copyOf` names the origin).
- * Skipping them keeps a row copied past a compaction from appearing twice after restart in full-history transcripts,
- * rollovers, or model-switch fallbacks.
- */
-function supersededCopiedCustomIds(path: readonly SessionEntry[]): Set<string> | undefined {
-	let seenOrigins: Set<string> | undefined;
-	let superseded: Set<string> | undefined;
-	for (let index = path.length - 1; index >= 0; index--) {
-		const entry = path[index]!;
-		if (entry.type !== "custom_message") continue;
-		const origin = entry.copyOf ?? entry.id;
-		if (seenOrigins?.has(origin)) {
-			(superseded ??= new Set()).add(entry.id);
-		} else if (entry.copyOf !== undefined) {
-			(seenOrigins ??= new Set()).add(origin);
-		}
-	}
-	return superseded;
-}
-
-/**
  * Index in `path` of the newest request a rollover compaction can recover
- * ({@link isRolloverRequestEntry}) after `start` and before `end`, or -1. A
- * request still withheld from the model, or carried forward by a later copy on
- * the same path, gives way to the newest it may read.
+ * ({@link isRolloverRequestEntry}) after `start` and before `end`, or -1.
  */
 export function newestRolloverRequest(path: readonly SessionEntry[], start: number, end: number): number {
-	const superseded = supersededCopiedCustomIds(path);
 	for (let index = end - 1; index > start; index--) {
 		const entry = path[index]!;
-		if (!isRolloverRequestEntry(entry) || isWithheldEntry(entry)) continue;
-		if (superseded?.has(entry.id)) continue;
+		if (!isRolloverRequestEntry(entry)) continue;
 		return index;
 	}
 	return -1;
@@ -324,8 +298,6 @@ export interface BuildSessionContextOptions {
 	collapseCompactedHistory?: boolean;
 	/** Include source entry IDs parallel to the transcript messages. */
 	includeTranscriptEntryIds?: boolean;
-	/** Collects ids of still-withheld rows that the rebuilt context's kept or post-compaction regions reach. */
-	retainedWithheldIds?: Set<string>;
 	/**
 	 * In a collapsed transcript, render each older compaction inside the kept
 	 * region as its divider, as the full transcript does at the same point. The
@@ -644,7 +616,6 @@ export function buildSessionContext(
 	// 2. Emit kept messages (from firstKeptEntryId up to compaction)
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
-	const supersededCustomIds = supersededCopiedCustomIds(path);
 	const cacheMissExplainedAt: boolean[] = [];
 	const messageEntryIds: string[] | undefined =
 		options?.transcript && options.includeTranscriptEntryIds ? [] : undefined;
@@ -785,11 +756,6 @@ export function buildSessionContext(
 			}
 			pushMessage(message, entry.id);
 		} else if (entry.type === "custom_message") {
-			if (supersededCustomIds?.has(entry.id)) return;
-			if (isWithheldEntry(entry)) {
-				options?.retainedWithheldIds?.add(entry.id);
-				return;
-			}
 			keepLeftOutTurns();
 			if (
 				!options?.transcript &&
@@ -1408,7 +1374,7 @@ export const modelContextReducer: ModelContextReducer = {
 	// they are, so a cold entry's body is not read back from the store until a build reads it.
 	step(state, entry) {
 		const parentId = state.path.at(-1)?.id ?? null;
-		const folded = isContextEntry(entry) && !isWithheldEntry(entry) ? entry : positionOf(entry);
+		const folded = isContextEntry(entry) ? entry : positionOf(entry);
 		state.path.push(folded.parentId === parentId ? folded : { ...folded, parentId });
 	},
 	bound: boundModelContext,

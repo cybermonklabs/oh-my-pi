@@ -209,8 +209,7 @@ Explicit compaction modes and focused instructions retain their existing behavio
   `history://current/full:1-200` and `history://current/full:raw:1-200`.
   Queries, fragments, trailing slashes, and additional path components are rejected.
 - The full-history route is bound to the calling session's current branch. It
-  never falls back to another registered agent or an on-disk session search. It
-  leaves out a row the session still withholds from the model.
+  never falls back to another registered agent or an on-disk session search.
   Existing `history://<id>` routes retain their concise transcript behavior.
 
 Experimental rollover requires the effective tool set to contain `context_notes`,

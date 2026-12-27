@@ -73,6 +73,7 @@ import type {
 	AssistantMessage,
 	CodexCompactionContext,
 	Context,
+	DispatchHold,
 	ImageContent,
 	Judge,
 	Message,
@@ -630,11 +631,14 @@ import {
 	cleanupEmptyMoveSession,
 	copySessionArtifacts,
 	type DurableEntry,
+	EntryChangedError,
+	type EntryReference,
 	extractSessionInit,
 	type JournalBinding,
 	newestCopiedEntryId,
 	type PersistedSessionInit,
 	type SessionContextBuildOptions,
+	SessionDurabilityUnsupportedError,
 	SessionExclusiveStopError,
 	type SessionManager,
 } from "./session-manager";
@@ -794,10 +798,20 @@ const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replac
 /** Why a background delivery's receipt is discarded when its session is disposed before the record is written. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
 
-/** A message a confirmed send stored, on its way to the session that stored it. */
-interface StoredMessage {
+/** A confirmed message accepted into memory until a turn or idle append records its row. */
+interface QueuedConfirmedMessage {
 	readonly binding: JournalBinding;
-	readonly message: CustomMessage;
+	/** Absent while the send is held or prepared: no queue can hold the message yet. */
+	message?: CustomMessage;
+	readonly durable: PromiseWithResolvers<DurableEntry>;
+}
+
+/** A recorded row of a confirmed message whose durability confirmation is still in flight. */
+interface PendingConfirmedRow {
+	readonly binding: JournalBinding;
+	readonly entryId: string;
+	readonly durable: PromiseWithResolvers<DurableEntry>;
+	stalled: boolean;
 }
 
 /**
@@ -1952,15 +1966,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
-	/**
-	 * Messages a confirmed send stored before their delivery, with the journal and the entry id of their rows. Weak, so a
-	 * message that is withdrawn or dropped leaves with its queue, and one that a rolled-back switch puts back is known.
-	 */
-	readonly #storedMessages = new WeakMap<
-		AgentMessage,
-		{ readonly binding: JournalBinding; readonly entryId: string }
-	>();
-	#watchesStoredMessages = false;
+	/** Confirmed messages still queued in memory (not yet recorded into the journal). */
+	readonly #queuedConfirmedMessages = new WeakMap<AgentMessage, QueuedConfirmedMessage>();
+	/** Live set of queued confirmed messages so journal changes, aborts and disposal can withdraw them. */
+	readonly #activeQueuedConfirmed = new Set<QueuedConfirmedMessage>();
+	/** Confirmed messages emitted by the loop whose async `#persistMessageEnd` has not yet appended the row. */
+	readonly #awaitingConfirmedPersistence = new Map<AgentMessage, QueuedConfirmedMessage>();
+	/** Recorded rows of confirmed messages whose durability confirmation has not settled yet. */
+	readonly #pendingConfirmedRows = new Set<PendingConfirmedRow>();
+	/** Waiters blocked on the session durability barrier. */
+	readonly #confirmedDurabilityWaiters = new Set<() => void>();
+	#confirmedDurabilityWaitingRequests = 0;
+	#confirmedOutageNoticeEmitted = false;
+	#watchesConfirmedJournal = false;
 	#persistedMessageKeys: PersistedMessageKeys | undefined;
 	#settlingJournalCapture?: AssistantMessage;
 	#interruptedCaptureResults?: {
@@ -3924,8 +3942,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					retryAtMs: cooling.untilMs,
 				});
 			}
-			const disposed = this.#disposeAbortController.signal;
-			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed]) : disposed;
 			return sideStreamFn(model, context, {
 				...options,
 				// The main loop's thinking budgets and Kimi Code API format, read per request as the session's primary
@@ -3934,7 +3950,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				thinkingBudgets:
 					options?.thinkingBudgets ?? this.agent.thinkingBudgets ?? cfgThinkingBudgets.get(this.settings),
 				kimiApiFormat: resolveKimiApiFormat(this.settings, options?.kimiApiFormat),
-				beforeDispatch: agentPauseGate.dispatchHold(lifetime, options?.beforeDispatch),
+				beforeDispatch: this.confirmedDurabilityHold(options?.signal, options?.beforeDispatch),
 			});
 		};
 		this.#onPayload = config.onPayload;
@@ -4163,6 +4179,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.hasPendingDrainedAside = this.#hasPendingDrainedAside;
 		this.agent.commitInputThinking = this.#commitInputThinking;
 		this.agent.withInputToolChoice = this.#withTaggedInputToolChoice;
+		this.agent.waitForDurableInputs = this.#waitForConfirmedDurability;
+		this.agent.isLiveSteeringExcluded = this.#isQueuedConfirmedMessage;
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.getXdevToolEntries = config.getXdevToolEntries ?? (() => []);
 		const sessionToolsHost: SessionToolsHost = {
@@ -4457,6 +4475,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			allowAgentInitiatedTurns: () => this.#allowAcpAgentInitiatedTurns,
 			planModeState: () => this.#planModeState,
 			clientBridge: () => this.#clientBridge,
+			dispatchHold: (signal, inner) => this.confirmedDurabilityHold(signal, inner),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
@@ -4512,6 +4531,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			dispatchHold: (signal, inner) => this.confirmedDurabilityHold(signal, inner),
 			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
 			sideRouteServes: async (models, signal, tried, walk) =>
 				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
@@ -6579,14 +6599,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	};
 
-	/** Append the transcript row of `message`, or let the model read the row a confirmed send stored before. */
+	/** Append the transcript row of `message`, starting durability confirmation if it was sent confirmed. */
 	#recordCustomMessage(message: CustomMessage | HookMessage, startedTurn?: boolean): void {
-		const stored = this.#storedMessages.get(message);
-		if (stored) {
-			this.#storedMessages.delete(message);
-			if (this.sessionManager.releaseWithheldRow(stored.entryId)) return;
-		}
-		this.sessionManager.appendCustomMessageEntry(
+		const entryId = this.sessionManager.appendCustomMessageEntry(
 			message.customType,
 			message.content,
 			message.display,
@@ -6599,6 +6614,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message.role === "custom" ? message.tag : undefined,
 			startedTurn,
 		);
+		const confirmed = this.#awaitingConfirmedPersistence.get(message) ?? this.#queuedConfirmedMessages.get(message);
+		if (confirmed) {
+			this.#awaitingConfirmedPersistence.delete(message);
+			this.#queuedConfirmedMessages.delete(message);
+			this.#activeQueuedConfirmed.delete(confirmed);
+			this.#trackConfirmedRow(confirmed, entryId);
+		}
 	}
 
 	/**
@@ -6987,6 +7009,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// delivery, queue cleanup cannot clear its reservation.
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.releaseDeferredReservationFromDetails(message.details);
+			}
+			const pendingConfirmed = this.#awaitingConfirmedPersistence.get(message);
+			if (pendingConfirmed) {
+				this.#awaitingConfirmedPersistence.delete(message);
+				pendingConfirmed.durable.reject(new Error("Turn aborted before confirmed message was recorded"));
+				this.#notifyConfirmedDurabilityWaiters();
 			}
 			return;
 		}
@@ -10020,6 +10048,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		this.#withdrawQueuedConfirmedMessages(
+			() => true,
+			"The session was disposed before the confirmed message was recorded",
+		);
+		this.#rejectPendingConfirmedRows(
+			() => true,
+			"The session was disposed before the confirmed message became durable",
+		);
 		// Disposal is the one cancellation no resume follows: the records below are flushed into
 		// the transcript with no turn, and #resumeStrandedIrcAsides refuses from here on. Decide
 		// the end an earlier run left open for that turn now, while listeners are still attached,
@@ -10364,6 +10400,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (this.agent.withInputToolChoice === this.#withTaggedInputToolChoice) {
 			this.agent.withInputToolChoice = undefined;
+		}
+		if (this.agent.waitForDurableInputs === this.#waitForConfirmedDurability) {
+			this.agent.waitForDurableInputs = undefined;
+		}
+		if (this.agent.isLiveSteeringExcluded === this.#isQueuedConfirmedMessage) {
+			this.agent.isLiveSteeringExcluded = undefined;
 		}
 		// beginDispose() drained the rest; this catches registrations made during teardown.
 		for (const dispose of this.#disposers.splice(0)) dispose();
@@ -16084,12 +16126,186 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Store a custom message in the journal `options.binding` names, then send it as {@link sendCustomMessage} does. Its
-	 * row is durable before a queue, the context or a model request holds the message; whatever the session does
-	 * meanwhile goes on without it. A store that fails keeps the message out: the first later
-	 * {@link SessionManager.confirmEntry} of that row sends it, once, while the session still writes that journal.
+	 * Compose process pause, this session's confirmed-row durability barrier, and an optional caller hold into one
+	 * {@link DispatchHold}. Returns `undefined` synchronously when neither gate is engaged so ordinary requests add no
+	 * microtask.
+	 */
+	confirmedDurabilityHold(signal?: AbortSignal, inner?: DispatchHold): DispatchHold {
+		const disposed = this.#disposeAbortController.signal;
+		const lifetime = signal ? AbortSignal.any([signal, disposed]) : disposed;
+		const durability: DispatchHold = () => {
+			const wait = this.#waitForConfirmedDurability(lifetime);
+			if (wait) return inner ? wait.then(() => inner()) : wait;
+			return inner?.();
+		};
+		durability.isClosed = () => this.#hasPendingConfirmedDurability() || inner?.isClosed?.() === true;
+		const composed = agentPauseGate.dispatchHold(lifetime, durability);
+		if (inner?.onDispatch) composed.onDispatch = inner.onDispatch;
+		if (inner?.onWireRequest) composed.onWireRequest = inner.onWireRequest;
+		return composed;
+	}
+
+	#hasPendingConfirmedDurability(): boolean {
+		return this.#pendingConfirmedRows.size > 0 || this.#awaitingConfirmedPersistence.size > 0;
+	}
+
+	#anyConfirmedRowStalled(): boolean {
+		for (const row of this.#pendingConfirmedRows) {
+			if (row.stalled) return true;
+		}
+		return false;
+	}
+
+	#emitConfirmedStoreWaitingNotice(): void {
+		if (this.#confirmedOutageNoticeEmitted || this.#isDisposed) return;
+		this.#confirmedOutageNoticeEmitted = true;
+		const store = this.sessionManager.storeLabel;
+		this.emitNotice(
+			"warning",
+			`Waiting for the ${store} to confirm a stored message before sending the next request. Your prompt is kept and will go out by itself once the ${store} answers; abort (Esc) ends the turn.`,
+			"session-durability",
+		);
+	}
+
+	#notifyConfirmedDurabilityWaiters(): void {
+		if (this.#hasPendingConfirmedDurability()) return;
+		this.#confirmedOutageNoticeEmitted = false;
+		const waiters = Array.from(this.#confirmedDurabilityWaiters);
+		this.#confirmedDurabilityWaiters.clear();
+		for (const wake of waiters) wake();
+	}
+
+	#waitForConfirmedDurability = (signal?: AbortSignal): Promise<void> | undefined => {
+		if (!this.#hasPendingConfirmedDurability()) return undefined;
+		return this.#awaitConfirmedDurability(signal);
+	};
+
+	async #awaitConfirmedDurability(signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
+		this.#confirmedDurabilityWaitingRequests++;
+		try {
+			while (this.#hasPendingConfirmedDurability()) {
+				signal?.throwIfAborted();
+				if (this.#anyConfirmedRowStalled()) {
+					this.#emitConfirmedStoreWaitingNotice();
+				}
+				const next = Promise.withResolvers<void>();
+				const wake = () => next.resolve();
+				this.#confirmedDurabilityWaiters.add(wake);
+				const onAbort = () => next.resolve();
+				signal?.addEventListener("abort", onAbort, { once: true });
+				try {
+					await next.promise;
+				} finally {
+					this.#confirmedDurabilityWaiters.delete(wake);
+					signal?.removeEventListener("abort", onAbort);
+				}
+			}
+			signal?.throwIfAborted();
+		} finally {
+			this.#confirmedDurabilityWaitingRequests--;
+		}
+	}
+
+	#isQueuedConfirmedMessage = (message: AgentMessage): boolean => this.#queuedConfirmedMessages.has(message);
+
+	#trackConfirmedRow(confirmed: QueuedConfirmedMessage, entryId: string): void {
+		if (this.#isDisposed) {
+			confirmed.durable.reject(new Error("The session was disposed before the confirmed message became durable"));
+			this.#notifyConfirmedDurabilityWaiters();
+			return;
+		}
+		if (!this.sessionManager.holdsJournal(confirmed.binding)) {
+			confirmed.durable.reject(
+				new Error(
+					`Journal ${confirmed.binding.journalId} of session ${confirmed.binding.sessionId} is no longer written here`,
+				),
+			);
+			this.#notifyConfirmedDurabilityWaiters();
+			return;
+		}
+		const pending: PendingConfirmedRow = {
+			binding: confirmed.binding,
+			entryId,
+			durable: confirmed.durable,
+			stalled: false,
+		};
+		this.#pendingConfirmedRows.add(pending);
+		void this.#confirmPendingRowLoop(pending);
+	}
+
+	#settlePendingConfirmedRow(
+		pending: PendingConfirmedRow,
+		value: DurableEntry | undefined,
+		error: Error | undefined,
+	): void {
+		if (!this.#pendingConfirmedRows.delete(pending)) return;
+		if (value !== undefined) pending.durable.resolve(value);
+		else pending.durable.reject(error ?? new Error("Session storage did not confirm the entry"));
+		this.#notifyConfirmedDurabilityWaiters();
+	}
+
+	async #confirmPendingRowLoop(pending: PendingConfirmedRow): Promise<void> {
+		while (this.#pendingConfirmedRows.has(pending)) {
+			if (this.#isDisposed) {
+				this.#settlePendingConfirmedRow(
+					pending,
+					undefined,
+					new Error("The session was disposed before the confirmed message became durable"),
+				);
+				return;
+			}
+			if (!this.sessionManager.holdsJournal(pending.binding)) {
+				this.#settlePendingConfirmedRow(
+					pending,
+					undefined,
+					new Error(
+						`Journal ${pending.binding.journalId} of session ${pending.binding.sessionId} is no longer written here`,
+					),
+				);
+				return;
+			}
+			let reference: EntryReference;
+			try {
+				reference = this.sessionManager.getEntryReference(pending.binding, pending.entryId);
+			} catch (error) {
+				this.#settlePendingConfirmedRow(pending, undefined, toError(error));
+				return;
+			}
+			const attemptStart = Date.now();
+			try {
+				const durable = await this.sessionManager.confirmEntry(reference);
+				this.#settlePendingConfirmedRow(pending, durable, undefined);
+				return;
+			} catch (error) {
+				if (!this.#pendingConfirmedRows.has(pending)) return;
+				if (this.#isDisposed || !this.sessionManager.holdsJournal(pending.binding)) {
+					this.#settlePendingConfirmedRow(pending, undefined, toError(error));
+					return;
+				}
+				if (error instanceof SessionDurabilityUnsupportedError) {
+					this.#settlePendingConfirmedRow(pending, undefined, error);
+					return;
+				}
+				if (error instanceof EntryChangedError) continue;
+				pending.stalled = true;
+				if (this.#confirmedDurabilityWaitingRequests > 0) {
+					this.#emitConfirmedStoreWaitingNotice();
+				}
+				// A per-attempt timeout already waited CONFIRM_ROW_TIMEOUT_MS; back off only on fast transient failures.
+				if (Date.now() - attemptStart < 1_000) {
+					await scheduler.wait(250, { signal: this.#disposeAbortController.signal }).catch(() => {});
+				}
+			}
+		}
+	}
+
+	/**
+	 * Queue `message` for the journal `options.binding` names through the session's ordinary queues and hold every
+	 * acting or summarizing model request of this session once its row is recorded until that row is durable.
 	 *
-	 * `dispatch` runs the send: a host tracks it there, or holds it for its startup.
+	 * `dispatch` runs the send at once, or later when the host holds its sends. A send it holds counts as accepted:
+	 * the host can be waiting for the very handler that awaits `admitted`.
 	 */
 	sendCustomMessageConfirmed<T = unknown>(
 		message: CustomMessagePayload<T>,
@@ -16098,81 +16314,159 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): MessageReceipt {
 		const admitted = Promise.withResolvers<void>();
 		const durable = Promise.withResolvers<DurableEntry>();
-		this.#storeThenSend(message, options, dispatch, admitted.resolve).then(durable.resolve, error => {
-			// Changes nothing for a message the session had taken.
-			admitted.reject(error);
-			durable.reject(error);
-		});
+		// Snapshot caller options synchronously so later mutations do not alter delivery.
+		const snapshot: ConfirmedMessageOptions = { ...options };
+		void this.#admitConfirmedMessage(message, snapshot, dispatch, admitted, durable);
 		for (const promise of [admitted.promise, durable.promise]) promise.catch(() => {});
 		return { admitted: admitted.promise, durable: durable.promise };
 	}
 
-	async #storeThenSend<T>(
+	async #admitConfirmedMessage<T>(
 		message: CustomMessagePayload<T>,
 		options: ConfirmedMessageOptions,
 		dispatch: (send: () => Promise<boolean>) => Promise<boolean>,
-		admitted: () => void,
-	): Promise<DurableEntry> {
-		if (this.#isDisposed) throw new Error("The session was disposed before it stored the message");
-		const { binding } = options;
-		this.sessionManager.assertConfirms(binding);
-		// A row appended under a compaction or handoff would move the leaf it summarizes from, and cancel it.
-		await this.#maintenance.waitForContextReplacement();
-		const stored: StoredMessage = {
-			binding,
-			message: await this.#normalizeAgentMessageImages<CustomMessage>({
-				role: "custom",
-				...normalizeCustomMessagePayload(message),
-				timestamp: Date.now(),
-			}),
-		};
-		if (this.#isDisposed) throw new Error("The session was disposed before it stored the message");
-		const reference = this.sessionManager.appendWithheldMessage(
-			binding,
-			stored.message,
-			this.isStreaming || options.triggerTurn === true || options.deliverAs === "aside",
-			() => {
-				dispatch(() => this.#submitCustomMessage(message, options, stored)).catch(error => {
-					logger.warn("Sending a stored message failed", { entryId: reference.entryId, error: String(error) });
+		admitted: PromiseWithResolvers<void>,
+		durable: PromiseWithResolvers<DurableEntry>,
+	): Promise<void> {
+		const queued: QueuedConfirmedMessage = { binding: options.binding, durable };
+		let taken = false;
+		try {
+			if (this.#isDisposed) throw new Error("The session was disposed before it accepted the message");
+			this.sessionManager.assertConfirms(queued.binding);
+			if (!this.#watchesConfirmedJournal) {
+				this.#watchesConfirmedJournal = true;
+				this.addDisposer(this.sessionManager.onSessionFileChanged(() => this.#onConfirmedJournalChanged()));
+			}
+			// The caller can still change its own object while the send is held.
+			const payload = normalizeCustomMessagePayload<T>(message);
+			this.#activeQueuedConfirmed.add(queued);
+			let started = false;
+			// No await comes before `dispatch`: a held send must keep its place among the caller's other sends.
+			const sent = dispatch(() => {
+				started = true;
+				return this.#submitCustomMessage(payload, options, queued, () => {
+					taken = true;
+					admitted.resolve();
 				});
-			},
-		);
-		this.#storedMessages.set(stored.message, { binding, entryId: reference.entryId });
-		if (!this.#watchesStoredMessages) {
-			this.#watchesStoredMessages = true;
-			this.addDisposer(this.sessionManager.onSessionFileChanged(() => this.#withdrawLeftMessages()));
+			});
+			if (!started) admitted.resolve();
+			await sent;
+			if (!taken) throw new Error("Confirmed message was dropped before the session took it");
+		} catch (error) {
+			const err = toError(error);
+			admitted.reject(err);
+			durable.reject(err);
+			if (!taken) this.#forgetQueuedConfirmed(queued);
 		}
-		admitted();
-		return this.sessionManager.confirmEntry(reference);
 	}
 
-	/** Whether `message` is stored in a journal this session has left: it stays there, neither sent nor recorded here. */
+	/** Whether `message` is a confirmed message bound to a journal this session has left. */
 	#leftWithJournal(message: AgentMessage): boolean {
-		const stored = this.#storedMessages.get(message);
-		return stored !== undefined && !this.sessionManager.holdsJournal(stored.binding);
+		const queued = this.#queuedConfirmedMessages.get(message);
+		return queued !== undefined && !this.sessionManager.holdsJournal(queued.binding);
 	}
 
-	/** Take out of every queue the stored messages of a journal this session has left: they stay in that journal. */
-	#withdrawLeftMessages(): void {
-		const isLeft = (message: AgentMessage): boolean => this.#leftWithJournal(message);
-		const undelivered = this.agent.withdrawUndeliveredQueuedMessages(isLeft);
-		const queued = [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(isLeft);
-		if (queued.length > 0) this.agent.removePendingQueuedMessages(new Set(queued));
-		const removed = [...undelivered.steering, ...undelivered.followUp, ...queued];
-		if (removed.length > 0) {
-			this.#discardInputReservations(removed);
+	#forgetQueuedConfirmed(queued: QueuedConfirmedMessage): void {
+		this.#activeQueuedConfirmed.delete(queued);
+		if (queued.message) this.#queuedConfirmedMessages.delete(queued.message);
+	}
+
+	#dropQueuedConfirmedMessage(message: AgentMessage, reason: string): void {
+		const queued = this.#queuedConfirmedMessages.get(message);
+		if (!queued) return;
+		this.#forgetQueuedConfirmed(queued);
+		queued.durable.reject(new Error(reason));
+	}
+
+	#onConfirmedJournalChanged(): void {
+		this.#withdrawQueuedConfirmedMessages(
+			queued => !this.sessionManager.holdsJournal(queued.binding),
+			"The journal is no longer written by this session",
+		);
+		// Reject any pending row receipts for the old journal. If conflict recovery carried the same recorded entry into
+		// a sibling journal, keep the barrier engaged on the sibling until that sibling copy is durable too.
+		const carriedToSibling: PendingConfirmedRow[] = [];
+		for (const row of Array.from(this.#pendingConfirmedRows)) {
+			if (this.sessionManager.holdsJournal(row.binding)) continue;
+			this.#pendingConfirmedRows.delete(row);
+			row.durable.reject(
+				new Error(`Journal ${row.binding.journalId} of session ${row.binding.sessionId} is no longer written here`),
+			);
+			if (!this.#isDisposed && this.sessionManager.confirmsRows && this.sessionManager.getEntry(row.entryId)) {
+				const siblingDurable = Promise.withResolvers<DurableEntry>();
+				siblingDurable.promise.catch(() => {});
+				carriedToSibling.push({
+					binding: this.sessionManager.getJournalBinding(),
+					entryId: row.entryId,
+					durable: siblingDurable,
+					stalled: false,
+				});
+			}
+		}
+		for (const siblingRow of carriedToSibling) {
+			this.#pendingConfirmedRows.add(siblingRow);
+			void this.#confirmPendingRowLoop(siblingRow);
+		}
+		for (const [message, queued] of Array.from(this.#awaitingConfirmedPersistence)) {
+			if (this.sessionManager.holdsJournal(queued.binding)) continue;
+			this.#awaitingConfirmedPersistence.delete(message);
+			queued.durable.reject(
+				new Error(
+					`Journal ${queued.binding.journalId} of session ${queued.binding.sessionId} is no longer written here`,
+				),
+			);
+		}
+		this.#notifyConfirmedDurabilityWaiters();
+	}
+
+	#withdrawQueuedConfirmedMessages(matches: (queued: QueuedConfirmedMessage) => boolean, reason: string): void {
+		if (this.#activeQueuedConfirmed.size === 0) return;
+		const removed: QueuedConfirmedMessage[] = [];
+		const removedMessages = new Set<AgentMessage>();
+		for (const queued of this.#activeQueuedConfirmed) {
+			if (!matches(queued)) continue;
+			removed.push(queued);
+			if (queued.message) removedMessages.add(queued.message);
+		}
+		if (removed.length === 0) return;
+		const isRemoved = (message: AgentMessage): boolean => removedMessages.has(message);
+		const undelivered = this.agent.withdrawUndeliveredQueuedMessages(isRemoved);
+		const pending = [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(isRemoved);
+		if (pending.length > 0) this.agent.removePendingQueuedMessages(new Set(pending));
+		const droppedFromAgent = [...undelivered.steering, ...undelivered.followUp, ...pending];
+		if (droppedFromAgent.length > 0) {
+			this.#discardInputReservations(droppedFromAgent);
 			this.#reconcileQueuedMessageDrain();
 		}
-		this.#filterPendingNextTurnMessages(message => !isLeft(message));
-		for (const records of this.#parkedIrcWakes) takeQueuedGroups(records, isLeft);
-		// An aside sent with `triggerTurn` can hold the end of an earlier run open for the turn it no longer gets.
-		if (this.#irc.withdrawAsides(isLeft).length > 0) this.#settleCancelledContinuation();
+		this.#filterPendingNextTurnMessages(message => !isRemoved(message));
+		for (const records of this.#parkedIrcWakes) takeQueuedGroups(records, isRemoved);
+		if (this.#irc.withdrawAsides(isRemoved).length > 0) this.#settleCancelledContinuation();
+		const err = new Error(reason);
+		for (const queued of removed) {
+			this.#forgetQueuedConfirmed(queued);
+			queued.durable.reject(err);
+		}
+	}
+
+	#rejectPendingConfirmedRows(matches: (row: PendingConfirmedRow) => boolean, reason: string): void {
+		const err = new Error(reason);
+		for (const [message, queued] of Array.from(this.#awaitingConfirmedPersistence)) {
+			this.#awaitingConfirmedPersistence.delete(message);
+			queued.durable.reject(err);
+		}
+		for (const row of Array.from(this.#pendingConfirmedRows)) {
+			if (!matches(row)) continue;
+			this.#pendingConfirmedRows.delete(row);
+			row.durable.reject(err);
+		}
+		this.#notifyConfirmedDurabilityWaiters();
 	}
 
 	async #submitCustomMessage<T>(
 		message: CustomMessagePayload<T>,
 		options: Parameters<AgentSession["sendCustomMessage"]>[1],
-		stored?: StoredMessage,
+		confirmed?: QueuedConfirmedMessage,
+		onAdmitted?: () => void,
 	): Promise<boolean> {
 		// Disposal rejects new work at once ({@link beginDispose}). A send that could start a turn is new work: refuse
 		// it here, before any admission. A send admitted before disposal that asked for a turn still gets it, except one
@@ -16187,7 +16481,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			const started = await this.#admitSubmission(() =>
-				this.#sendCustomMessage(message, outcome, options, admission, stored),
+				this.#sendCustomMessage(message, outcome, options, admission, confirmed, onAdmitted),
 			);
 			// The stop of the turn this send started: another run's stop during this send's awaits is not its result.
 			if (outcome.routeStop) throw new ModelCooldownError(outcome.routeStop);
@@ -16216,7 +16510,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			  }
 			| undefined,
 		admission: TurnRequestingAsideAdmission | undefined,
-		stored: StoredMessage | undefined,
+		confirmed: QueuedConfirmedMessage | undefined,
+		onAdmitted: (() => void) | undefined,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
@@ -16225,9 +16520,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// back while this turn is still in setup. Only a definitive dispatch, or a
 		// live agent turn this message was queued into, counts as a claim.
 		const release = this.#maintenance.claimPendingResume();
-		if (!release) return this.#dispatchCustomMessage(message, options, outcome, admission, stored);
+		if (!release) return this.#dispatchCustomMessage(message, options, outcome, admission, confirmed, onAdmitted);
 		try {
-			return await this.#dispatchCustomMessage(message, options, outcome, admission, stored);
+			return await this.#dispatchCustomMessage(message, options, outcome, admission, confirmed, onAdmitted);
 		} finally {
 			release(outcome.sessionClaimed);
 		}
@@ -16245,7 +16540,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| undefined,
 		outcome: PromptDispatchOutcome,
 		admission: TurnRequestingAsideAdmission | undefined,
-		stored: StoredMessage | undefined,
+		confirmed: QueuedConfirmedMessage | undefined,
+		onAdmitted: (() => void) | undefined,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
@@ -16279,6 +16575,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration !== promptGeneration &&
 				!(options?.deliverAs === "aside" && options.triggerTurn === true)
 			) {
+				if (confirmed) return false;
 				options = { ...options, triggerTurn: false, deliverAs: undefined };
 			}
 		}
@@ -16302,13 +16599,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: normalizedPayload.attribution,
 			timestamp: Date.now(),
 		};
-		const normalizedAppMessage = stored?.message ?? (await this.#normalizeAgentMessageImages(appMessage));
-		if (stored && !this.sessionManager.holdsJournal(stored.binding)) return false;
+		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		if (confirmed) {
+			// Its receipt has rejected if it was withdrawn, or its journal left, while the send was held or prepared.
+			if (!this.#activeQueuedConfirmed.has(confirmed)) return false;
+			if (!this.sessionManager.holdsJournal(confirmed.binding)) return false;
+			confirmed.message = normalizedAppMessage;
+			this.#queuedConfirmedMessages.set(normalizedAppMessage, confirmed);
+		}
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
 			outcome.sessionClaimed = this.agent.state.isStreaming;
 			if (options?.deliverAs === "nextTurn") {
+				onAdmitted?.();
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, options?.triggerTurn ?? false);
 				return false;
 			}
@@ -16327,6 +16631,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					!this.#allowAcpAgentInitiatedTurns
 				) {
 					outcome.sessionClaimed = false;
+					onAdmitted?.();
 					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 					return false;
 				}
@@ -16334,6 +16639,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// registration in the constructor) picks this up without interrupting the current tool
 				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
 				// scheduling here.
+				onAdmitted?.();
 				if (options.triggerTurn) this.#turnRequestingAsides.add(normalizedAppMessage);
 				this.#irc.queueAside([normalizedAppMessage]);
 				// The generation await above can span the run's settle, leaving no loop to drain the
@@ -16342,7 +16648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			this.#allowQueuedMessageDrainRetry();
-
+			onAdmitted?.();
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(normalizedAppMessage);
 			} else {
@@ -16355,15 +16661,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.deliverAs === "nextTurn") {
 			if (options?.triggerTurn) {
 				if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
+					onAdmitted?.();
 					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 					return false;
 				}
+				onAdmitted?.();
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
 					admittedTurn: true,
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 				});
 				return outcome.sessionClaimed;
 			}
+			onAdmitted?.();
 			this.agent.appendMessage(normalizedAppMessage);
 			this.#recordCustomMessage(normalizedAppMessage);
 			return false;
@@ -16384,6 +16693,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// (#discardOutgoingIrcRecords), a rollback restores it, and the resume below gives a
 			// restored record a turn of its own.
 			if (this.isSessionTransitioning) {
+				onAdmitted?.();
 				this.#parkAsideForSessionTransition(normalizedAppMessage, {
 					triggerTurn: options.triggerTurn === true,
 					sessionGeneration,
@@ -16402,6 +16712,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// IrcBridge.deliver()/#resumeStrandedIrcAsides do in plan mode. Routed through the
 				// event-emitting fold path (not a direct append) so a displayable aside that began
 				// streaming still gets the message_end its sender's rebuild-skip decision expects.
+				onAdmitted?.();
 				this.#recordWithoutTurn([normalizedAppMessage]);
 				return false;
 			}
@@ -16412,10 +16723,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// streaming branch's queueAside. Starting a fresh autonomous turn would undo the
 				// user's deliberate stop. Fold into context (same event-emitting path as the
 				// plan-mode branch above) and stay user-driven, matching #resumeStrandedIrcAsides.
+				onAdmitted?.();
 				this.#recordWithoutTurn([normalizedAppMessage]);
 				return false;
 			}
 			if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
+				onAdmitted?.();
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
@@ -16427,6 +16740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				// Keep the turn request, as the streaming branch does, in case that turn ends
 				// before its aside poll and the settle drain has to decide.
+				onAdmitted?.();
 				if (options.triggerTurn) this.#turnRequestingAsides.add(normalizedAppMessage);
 				this.#irc.queueAside([normalizedAppMessage]);
 				return false;
@@ -16437,6 +16751,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const custody = this.#takeRecordCustody();
 			custody.handOff();
 			try {
+				onAdmitted?.();
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
 					admittedTurn: options.triggerTurn === true,
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
@@ -16474,15 +16789,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (options?.triggerTurn) {
 			if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
+				onAdmitted?.();
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
+			onAdmitted?.();
 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
 				admittedTurn: true,
 			});
 			return outcome.sessionClaimed;
 		}
 
+		onAdmitted?.();
 		this.agent.appendMessage(normalizedAppMessage);
 		// With its own timestamp, as `#persistMessageEnd` keeps one: a view rebuilt while its events are queued matches
 		// the entry to them by it.
@@ -16839,7 +17157,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const steering = steeringAll.filter(isRestorableQueuedMessage).map(toRestoredQueuedMessage);
 		const followUp = followUpAll.filter(isRestorableQueuedMessage).map(toRestoredQueuedMessage);
 		const stays: (m: AgentMessage) => boolean = options?.forInterrupt
-			? m => m.role !== "developer" && isDisplayableQueuedMessage(m) && !isRestorableQueuedMessage(m)
+			? m =>
+					m.role !== "developer" &&
+					!this.#queuedConfirmedMessages.has(m) &&
+					isDisplayableQueuedMessage(m) &&
+					!isRestorableQueuedMessage(m)
 			: m => !isRestorableQueuedMessage(m) && !isHiddenUserCompanion(m);
 		// A message that stays (or, on interrupt, is recorded) keeps the hidden companions queued
 		// directly before it, as a normal delivery would; a restored prompt's companions leave with it.
@@ -16861,6 +17183,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const message of [...steeringAll, ...followUpAll]) {
 			if (!kept.has(message)) {
 				this.#providerBoundary.discardImageDescriptionFiles(message);
+				this.#dropQueuedConfirmedMessage(message, "Aborted before the confirmed message was recorded");
 				this.#dropInputModelMentions(message);
 				if (message.role === "custom" && message.customType === "ttsr-injection") {
 					this.#ttsr.releaseDeferredReservationFromDetails(message.details);
@@ -17391,6 +17714,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#onInputMessagesEmitted = (messages: readonly AgentMessage[], replacements?: InputMessageReplacements): void => {
 		if (!this.#unsubscribeAgent) {
+			for (const message of messages) {
+				this.#dropQueuedConfirmedMessage(
+					message,
+					"The session disconnected before the confirmed message was recorded",
+				);
+			}
 			// These emitted groups have no transcript listener and are no longer queued.
 			// Keep them out of memory too, so rollback cannot replay a tagged input or an unowned alias.
 			const staged = matchingQueuedGroups(
@@ -17409,6 +17738,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The loop commits these inputs before it sends a request. This hook also runs when
 		// a queued input folds into the transcript without a request.
 		for (const message of messages) {
+			const queuedConfirmed = this.#queuedConfirmedMessages.get(message);
+			if (queuedConfirmed) {
+				this.#queuedConfirmedMessages.delete(message);
+				this.#activeQueuedConfirmed.delete(queuedConfirmed);
+				const replaced = replacements?.get(message);
+				if (replaced && replaced.length === 0) {
+					queuedConfirmed.durable.reject(new Error("Confirmed message was suppressed before recording"));
+				} else {
+					const target = replaced && replaced.length > 0 ? replaced[0]! : message;
+					this.#awaitingConfirmedPersistence.set(target, queuedConfirmed);
+				}
+			}
 			this.#runOpeners.delete(message);
 			asides?.delete(message);
 			this.#queuedPrewalkSwitches.delete(message);
@@ -18214,6 +18555,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// true })), and on a user interrupt advisor concerns, out of the steer/follow-up queues
 		// before any await so the post-abort stranded-message drain can't auto-resume the run on
 		// them. They are recorded in the transcript once the agent settles (below).
+		if (options?.preserveCompaction !== true) {
+			this.#withdrawQueuedConfirmedMessages(() => true, "Aborted before the confirmed message was recorded");
+		}
 		const strandedMessages = this.#extractInterruptedQueuedMessages(userInterrupt);
 		// What the preparation of the run this abort ends committed, taken before any await (see below).
 		const abortedRun = this.#preparedRun;
@@ -21619,6 +21963,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
+		this.#withdrawQueuedConfirmedMessages(() => true, "Session tree navigation dropped queued confirmed message");
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;

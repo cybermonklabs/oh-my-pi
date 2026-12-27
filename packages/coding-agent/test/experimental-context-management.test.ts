@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, CompactionCancelledError, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { withholdEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -15,7 +14,6 @@ import {
 	convertToLlm,
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { buildSessionContext, modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -219,38 +217,6 @@ describe("experimental context management", () => {
 		const rebuilt = JSON.stringify(manager.buildSessionContext().messages);
 		expect(rebuilt).toContain(STREAMING_PARENT_ASSIGNMENT);
 		expect(rebuilt).not.toContain(IDLE_IRC_ASSIGNMENT);
-	});
-
-	/** The rollover scenario's entries, with the newer request still withheld from the model. */
-	function rolloverWithWithheldRequest() {
-		const manager = SessionManager.inMemory();
-		appendIdleIrcRolloverScenario(manager, true);
-		const entries = manager.getEntries();
-		const withheld = entries.find(entry => entry.type === "custom_message");
-		if (!withheld) throw new Error("Expected the idle parent assignment");
-		withholdEntry(withheld);
-		return entries;
-	}
-
-	it("retains the newest request the model may read when a newer one is withheld", () => {
-		const rebuilt = JSON.stringify(buildSessionContext(rolloverWithWithheldRequest()).messages);
-		expect(rebuilt).toContain(STREAMING_PARENT_ASSIGNMENT);
-		expect(rebuilt).not.toContain(IDLE_IRC_ASSIGNMENT);
-	});
-
-	it("keeps a withheld request out of a context read from the state a cut stores", () => {
-		const entries = rolloverWithWithheldRequest();
-		const compaction = entries.find(entry => entry.type === "compaction");
-		if (compaction?.type !== "compaction") throw new Error("Expected the rollover");
-		const cut = entries.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-		const whole = modelContextReducer.init();
-		for (const entry of entries.slice(0, cut)) modelContextReducer.step(whole, entry, { onPath: true });
-		const stored = modelContextReducer.bound!(whole, 0);
-		for (const entry of entries.slice(cut)) modelContextReducer.step(stored, entry, { onPath: true });
-
-		const read = JSON.stringify(modelContextReducer.read(stored, 0, undefined).messages);
-		expect(read).toContain(STREAMING_PARENT_ASSIGNMENT);
-		expect(read).not.toContain(IDLE_IRC_ASSIGNMENT);
 	});
 
 	it("retains an idle parent assignment through repeated rollover and resume from the journal", async () => {

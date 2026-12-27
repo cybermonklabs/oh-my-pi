@@ -6528,7 +6528,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
 					getToolContext: toolCall => toolContextStore.getContext(toolCall),
-					streamFn: primaryStreamFn,
+					streamFn: (streamModel, context, streamOptions) =>
+						primaryStreamFn(streamModel, context, {
+							...streamOptions,
+							beforeDispatch: session.confirmedDurabilityHold(
+								streamOptions?.signal,
+								streamOptions?.beforeDispatch,
+							),
+						}),
 					transformToolCallArguments,
 					// No fallback resolver: only `learn`/`manage_skill` execute here (the rest are refused
 					// copies), and the primary's resolver could reach main-session MCP tools.

@@ -33,6 +33,7 @@ import type {
 	AssistantMessage,
 	CodexCompactionContext,
 	Context,
+	DispatchHold,
 	Message,
 	Model,
 	ProviderSessionState,
@@ -532,6 +533,8 @@ export interface SessionAdvisorsHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	yieldQueue: YieldQueue;
+	/** Session dispatch hold composing process pause and confirmed-message durability. */
+	dispatchHold?: (signal?: AbortSignal, inner?: DispatchHold) => DispatchHold;
 	obfuscator(): SecretObfuscator | undefined;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Per-model WebSocket preference from the live transport settings (Codex and standard Responses). */
@@ -1499,9 +1502,13 @@ export class SessionAdvisors {
 					supportsRateLimitRetryControl(requestModel) &&
 					(await this.#advisorHasUsableRouteNow(advisorRef, requestModel, streamOptions?.signal));
 				advisorRef.rateLimitFastFailed = takeRateLimit ? route : undefined;
+				const hold = this.#host.dispatchHold?.(streamOptions?.signal, streamOptions?.beforeDispatch);
+				const holdWait = hold?.();
+				if (holdWait) await holdWait;
 				// Read per request so transport setting changes reach existing advisors.
 				const options = {
 					...streamOptions,
+					...(hold ? { beforeDispatch: hold } : {}),
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 					...(takeRateLimit ? { retryRateLimits: false } : {}),
 				};
@@ -2898,7 +2905,9 @@ export class SessionAdvisors {
 						codexCompaction,
 						// The advisor's loop holds its own turns at `/pause`, but this
 						// one-shot bypasses it: hold every request the pass sends.
-						beforeDispatch: agentPauseGate.dispatchHold(signal),
+						beforeDispatch: this.#host.dispatchHold
+							? this.#host.dispatchHold(signal)
+							: agentPauseGate.dispatchHold(signal),
 					},
 				);
 				break;

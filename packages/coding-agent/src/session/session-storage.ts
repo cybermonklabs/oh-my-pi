@@ -577,6 +577,8 @@ export interface TranscriptDirectorySnapshot {
 export interface SessionStorage {
 	/** `true` when the store lives in this process's memory only: its sessions run, and no row of them is ever durable. */
 	readonly volatile?: boolean;
+	/** Non-secret kind label for user-facing notices (e.g. "session file", "SQL session store"). */
+	readonly storeLabel?: string;
 	/**
 	 * Resolve once what `path` holds survives a power loss: file storage syncs the file and the directory that
 	 * publishes it. A {@link defersSyncPublish} backend omits it, since {@link confirmWrites} already waits for the
@@ -1987,6 +1989,7 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
+	readonly storeLabel = "session file";
 
 	async syncDurable(fpath: string): Promise<void> {
 		const target = await fsp.realpath(fpath);

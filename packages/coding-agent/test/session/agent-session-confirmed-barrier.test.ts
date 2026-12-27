@@ -1,0 +1,2528 @@
+/**
+ * Request-durability-barrier contract for `pi.sendMessageConfirmed` on real storage.
+ *
+ * Covers the 13-row scenario table across both confirmation stop points (`syncDurable` and `readBytesRange` read-back),
+ * asserting live and restarted (`SessionManager.open`) context order and uniqueness, and ensuring no acting or
+ * summarizing provider request carries confirmed words before the row is durable.
+ *
+ * Set `CONFIRMED_BARRIER_CONTROL=plain` to substitute plain `session.sendCustomMessage(...)` and verify that the
+ * durability-barrier rows fail when no durability barrier protects provider dispatch.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentMessage, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockContent, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionAPI, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import {
+	AgentSession,
+	type AgentSessionEvent,
+	type ConfirmedMessageOptions,
+	type MessageReceipt,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { type DurableEntry, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SESSION_LEASE_EXPIRY_MS, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import {
+	answer,
+	GATEWAY,
+	gatewayModelsYml,
+	gatewaySessionOptions,
+	heldOpen,
+	toolCallAnswer,
+} from "../helpers/anthropic-gateway";
+import { drive, elapse, flush, wait } from "../helpers/fake-clock";
+import { asGlobalFetch } from "../helpers/fetch-mock";
+
+const PLAIN_CONTROL = Bun.env.CONFIRMED_BARRIER_CONTROL === "plain";
+const CUSTOM_TYPE = "barrier-probe";
+const STOP_POINTS = ["sync", "read-back"] as const;
+/** Disposing a session drains its post-prompt tasks for up to 5 s and its jobs and tabs for up to 3 s each. */
+const TEARDOWN_TIMEOUT_MS = 30_000;
+const ADVISOR_CONTEXT_WINDOW = 372_000;
+const ADVISOR_CACHE_READ_TOKENS = 371_200;
+
+type StopPoint = (typeof STOP_POINTS)[number];
+type RequestSurface = "main" | "side" | "advisor" | "advisor-compaction" | "autolearn";
+
+interface CardPayload {
+	customType: string;
+	content: string;
+	display: boolean;
+	details?: Record<string, unknown>;
+}
+
+function makeCard(content: string, details: Record<string, unknown> = {}): CardPayload {
+	return { customType: CUSTOM_TYPE, content, display: true, details };
+}
+
+interface StoreHold {
+	readonly entered: Promise<void>;
+	release(): void;
+	fail(error: Error): void;
+}
+
+interface DurabilitySnapshot {
+	readonly syncedByFile: ReadonlyMap<string, string>;
+	readonly readBackByFile: ReadonlyMap<string, readonly string[]>;
+}
+
+function snapshotIsDurable(snapshot: DurabilitySnapshot, words: string): boolean {
+	for (const [fpath, syncedText] of snapshot.syncedByFile) {
+		if (!syncedText.includes(words)) continue;
+		const chunks = snapshot.readBackByFile.get(fpath);
+		if (chunks?.some(chunk => chunk.includes(words))) return true;
+	}
+	return false;
+}
+
+/**
+ * File storage that records every completed sync and read-back and can pause either step on demand.
+ * Used to verify durability before any provider request leaves the session.
+ */
+class ScriptedSyncStorage extends FileSessionStorage {
+	syncCalls = 0;
+	readBackCalls = 0;
+	readonly #syncedByFile = new Map<string, string>();
+	readonly #readBackByFile = new Map<string, string[]>();
+	#syncHold:
+		| {
+				words: string | undefined;
+				entered: PromiseWithResolvers<void>;
+				gate: PromiseWithResolvers<void>;
+				enteredOnce: boolean;
+		  }
+		| undefined;
+	#readHold:
+		| {
+				words: string;
+				entered: PromiseWithResolvers<void>;
+				gate: PromiseWithResolvers<void>;
+				enteredOnce: boolean;
+		  }
+		| undefined;
+	#syncEnterCount = 0;
+	#readEnterCounts = new Map<string, number>();
+	#syncCountWaiters: Array<{ target: number; reached: PromiseWithResolvers<void> }> = [];
+	#readCountWaiters: Array<{ words: string; target: number; reached: PromiseWithResolvers<void> }> = [];
+
+	holdAt(stopPoint: StopPoint, words: string): StoreHold {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		// Prevent unhandled rejections when a held caller times out before teardown releases the gate.
+		gate.promise.catch(() => {});
+		if (stopPoint === "sync") {
+			this.#syncHold = { words, entered, gate, enteredOnce: false };
+			return {
+				entered: entered.promise,
+				release: () => {
+					const active = this.#syncHold;
+					if (active?.gate === gate) this.#syncHold = undefined;
+					gate.resolve();
+				},
+				fail: error => {
+					const active = this.#syncHold;
+					if (active?.gate === gate) this.#syncHold = undefined;
+					gate.reject(error);
+				},
+			};
+		}
+		this.#readHold = { words, entered, gate, enteredOnce: false };
+		return {
+			entered: entered.promise,
+			release: () => {
+				const active = this.#readHold;
+				if (active?.gate === gate) this.#readHold = undefined;
+				gate.resolve();
+			},
+			fail: error => {
+				const active = this.#readHold;
+				if (active?.gate === gate) this.#readHold = undefined;
+				gate.reject(error);
+			},
+		};
+	}
+
+	/** Resolves once at least `count` total syncs have entered since construction. */
+	waitForSyncCalls(count: number): Promise<void> {
+		if (this.#syncEnterCount >= count) return Promise.resolve();
+		const reached = Promise.withResolvers<void>();
+		this.#syncCountWaiters.push({ target: count, reached });
+		return reached.promise;
+	}
+
+	/** Resolves once at least `count` read-backs containing `words` have entered since construction. */
+	waitForReadBackCalls(words: string, count: number): Promise<void> {
+		if ((this.#readEnterCounts.get(words) ?? 0) >= count) return Promise.resolve();
+		const reached = Promise.withResolvers<void>();
+		this.#readCountWaiters.push({ words, target: count, reached });
+		return reached.promise;
+	}
+
+	isDurable(words: string): boolean {
+		return snapshotIsDurable(this.snapshotDurability(), words);
+	}
+
+	snapshotDurability(): DurabilitySnapshot {
+		const syncedByFile = new Map(this.#syncedByFile);
+		const readBackByFile = new Map<string, readonly string[]>();
+		for (const [fpath, chunks] of this.#readBackByFile) {
+			readBackByFile.set(fpath, [...chunks]);
+		}
+		return { syncedByFile, readBackByFile };
+	}
+
+	resume(): void {
+		const syncHold = this.#syncHold;
+		this.#syncHold = undefined;
+		syncHold?.gate.resolve();
+		const readHold = this.#readHold;
+		this.#readHold = undefined;
+		readHold?.gate.resolve();
+	}
+
+	override async syncDurable(fpath: string): Promise<void> {
+		this.syncCalls++;
+		this.#syncEnterCount++;
+		for (let i = this.#syncCountWaiters.length - 1; i >= 0; i--) {
+			const waiter = this.#syncCountWaiters[i]!;
+			if (this.#syncEnterCount >= waiter.target) {
+				this.#syncCountWaiters.splice(i, 1);
+				waiter.reached.resolve();
+			}
+		}
+		const hold = this.#syncHold;
+		if (hold) {
+			const matches =
+				hold.words === undefined || (fs.existsSync(fpath) && fs.readFileSync(fpath, "utf8").includes(hold.words));
+			if (matches) {
+				if (!hold.enteredOnce) {
+					hold.enteredOnce = true;
+					hold.entered.resolve();
+				}
+				await hold.gate.promise;
+			}
+		}
+		// Snapshot the bytes before fsync starts so concurrent appends after fsync begins are not counted as synced.
+		const bytesBeforeSync = fs.existsSync(fpath) ? fs.readFileSync(fpath, "utf8") : "";
+		await super.syncDurable(fpath);
+		this.#syncedByFile.set(fpath, bytesBeforeSync);
+	}
+
+	override async readBytesRange(fpath: string, start: number, bytes: number): Promise<Uint8Array> {
+		const read = await super.readBytesRange(fpath, start, bytes);
+		const decoded = Buffer.from(read).toString("utf8");
+		this.readBackCalls++;
+		const hold = this.#readHold;
+		if (hold && decoded.includes(hold.words)) {
+			const nextCount = (this.#readEnterCounts.get(hold.words) ?? 0) + 1;
+			this.#readEnterCounts.set(hold.words, nextCount);
+			for (let i = this.#readCountWaiters.length - 1; i >= 0; i--) {
+				const waiter = this.#readCountWaiters[i]!;
+				if (waiter.words === hold.words && nextCount >= waiter.target) {
+					this.#readCountWaiters.splice(i, 1);
+					waiter.reached.resolve();
+				}
+			}
+			if (!hold.enteredOnce) {
+				hold.enteredOnce = true;
+				hold.entered.resolve();
+			}
+			await hold.gate.promise;
+		}
+		let chunks = this.#readBackByFile.get(fpath);
+		if (!chunks) {
+			chunks = [];
+			this.#readBackByFile.set(fpath, chunks);
+		}
+		chunks.push(decoded);
+		return read;
+	}
+}
+
+interface RecordedRequest {
+	readonly surface: RequestSurface;
+	readonly serialized: string;
+	readonly transcript: string;
+	readonly durability: DurabilitySnapshot;
+	durableAtArrival(words: string): boolean;
+}
+
+class RequestRecorder {
+	readonly requests: RecordedRequest[] = [];
+	readonly #waiters: Array<{
+		afterIndex: number;
+		surface: RequestSurface | undefined;
+		resolved: PromiseWithResolvers<RecordedRequest>;
+	}> = [];
+
+	record(
+		surface: RequestSurface,
+		payload: unknown,
+		transcript: string,
+		durability: DurabilitySnapshot,
+	): RecordedRequest {
+		const entry: RecordedRequest = {
+			surface,
+			serialized: typeof payload === "string" ? payload : JSON.stringify(payload),
+			transcript,
+			durability,
+			durableAtArrival: words => snapshotIsDurable(durability, words),
+		};
+		this.requests.push(entry);
+		const index = this.requests.length - 1;
+		for (let i = this.#waiters.length - 1; i >= 0; i--) {
+			const waiter = this.#waiters[i]!;
+			if (index >= waiter.afterIndex && (waiter.surface === undefined || waiter.surface === surface)) {
+				this.#waiters.splice(i, 1);
+				waiter.resolved.resolve(entry);
+			}
+		}
+		return entry;
+	}
+
+	nextRequest(afterIndex: number, surface?: RequestSurface): Promise<RecordedRequest> {
+		for (let i = afterIndex; i < this.requests.length; i++) {
+			const existing = this.requests[i]!;
+			if (surface === undefined || existing.surface === surface) return Promise.resolve(existing);
+		}
+		const resolved = Promise.withResolvers<RecordedRequest>();
+		this.#waiters.push({ afterIndex, surface, resolved });
+		return resolved.promise;
+	}
+
+	countSince(startIndex: number, surface?: RequestSurface): number {
+		let count = 0;
+		for (let i = startIndex; i < this.requests.length; i++) {
+			const req = this.requests[i]!;
+			if (surface === undefined || req.surface === surface) count++;
+		}
+		return count;
+	}
+}
+
+interface ScriptedReply {
+	content: MockContent[];
+	stopReason?: AssistantMessage["stopReason"];
+	errorMessage?: string;
+	usage?: Partial<AssistantMessage["usage"]>;
+}
+
+/** A model that records every provider request, honors abort signals, and waits until released per turn. */
+class HeldModel {
+	readonly #turns: Array<{
+		arrived: PromiseWithResolvers<void>;
+		reply: PromiseWithResolvers<ScriptedReply>;
+	}> = [];
+	#started = 0;
+	#released = false;
+	readonly mock: MockModel;
+
+	constructor(
+		readonly readTranscript: () => string,
+		readonly snapshotDurability: () => DurabilitySnapshot,
+		readonly recorder: RequestRecorder,
+		readonly surface: RequestSurface = "main",
+	) {
+		this.mock = createMockModel({
+			handler: async (context, options) => {
+				const turnIndex = this.#started++;
+				const turn = this.#turn(turnIndex);
+				this.recorder.record(this.surface, context.messages, this.readTranscript(), this.snapshotDurability());
+				turn.arrived.resolve();
+				if (this.#released) return { content: [`reply-${turnIndex}`] };
+				const signal = options?.signal;
+				if (signal?.aborted) {
+					return { content: [], stopReason: "aborted", errorMessage: "aborted" };
+				}
+				const aborted = Promise.withResolvers<ScriptedReply>();
+				const onAbort = () => aborted.resolve({ content: [], stopReason: "aborted", errorMessage: "aborted" });
+				signal?.addEventListener("abort", onAbort, { once: true });
+				try {
+					const scripted = await Promise.race([turn.reply.promise, aborted.promise]);
+					return {
+						content: scripted.content,
+						...(scripted.stopReason ? { stopReason: scripted.stopReason } : {}),
+						...(scripted.errorMessage ? { errorMessage: scripted.errorMessage } : {}),
+						...(scripted.usage ? { usage: scripted.usage } : {}),
+					};
+				} finally {
+					signal?.removeEventListener("abort", onAbort);
+				}
+			},
+		});
+	}
+
+	#turn(index: number): {
+		arrived: PromiseWithResolvers<void>;
+		reply: PromiseWithResolvers<ScriptedReply>;
+	} {
+		while (this.#turns.length <= index) {
+			this.#turns.push({
+				arrived: Promise.withResolvers<void>(),
+				reply: Promise.withResolvers<ScriptedReply>(),
+			});
+		}
+		return this.#turns[index]!;
+	}
+
+	arrived(index: number): Promise<void> {
+		return this.#turn(index).arrived.promise;
+	}
+
+	reply(index: number, text = `reply-${index}`, usage?: Partial<AssistantMessage["usage"]>): void {
+		this.#turn(index).reply.resolve({ content: [text], usage });
+	}
+
+	replyError(index: number, errorMessage: string): void {
+		this.#turn(index).reply.resolve({ content: [], stopReason: "error", errorMessage });
+	}
+
+	releaseAll(): void {
+		this.#released = true;
+		for (let i = 0; i < this.#turns.length; i++) {
+			this.#turns[i]!.reply.resolve({ content: [`reply-${i}`] });
+		}
+	}
+}
+
+interface BarrierHarness {
+	session: AgentSession;
+	manager: SessionManager;
+	storage: ScriptedSyncStorage;
+	recorder: RequestRecorder;
+	model: HeldModel;
+	sideModel: MockModel;
+	pi: ExtensionAPI;
+	notices: Array<Extract<AgentSessionEvent, { type: "notice" }>>;
+	errors: unknown[];
+	send: (message: CardPayload, options: ConfirmedMessageOptions) => MessageReceipt;
+}
+
+/**
+ * Race the store entering its scripted hold against a premature provider request.
+ * In `CONFIRMED_BARRIER_CONTROL=plain` (or when a barrier is missing), the request wins and fails fast
+ * instead of hanging on a store hold that is never reached.
+ */
+async function awaitHoldBeforeRequest(
+	hold: StoreHold,
+	recorder: RequestRecorder,
+	requestIndexBefore: number,
+	label: string,
+	surface?: RequestSurface,
+): Promise<void> {
+	const winner = await Promise.race([
+		hold.entered.then(() => ({ kind: "hold" as const })),
+		recorder.nextRequest(requestIndexBefore, surface).then(request => ({ kind: "request" as const, request })),
+	]);
+	if (winner.kind === "request") {
+		throw new Error(
+			`${label}: ${winner.request.surface} provider request dispatched before the store confirmed durability`,
+		);
+	}
+}
+
+/** Confirm no provider request leaks out across event-loop turns while the store hold remains closed. */
+async function expectStillHeld(
+	recorder: RequestRecorder,
+	startIndex: number,
+	label: string,
+	surface?: RequestSurface,
+): Promise<void> {
+	const winner = await Promise.race([
+		flush(30).then(() => ({ kind: "held" as const })),
+		recorder.nextRequest(startIndex, surface).then(request => ({ kind: "request" as const, request })),
+	]);
+	if (winner.kind === "request") {
+		throw new Error(`${label}: ${winner.request.surface} request went out while the store was still held`);
+	}
+}
+
+function assertNoUndurableExposure(recorder: RequestRecorder, words: string, startIndex = 0): void {
+	for (let i = startIndex; i < recorder.requests.length; i++) {
+		const req = recorder.requests[i]!;
+		if (req.serialized.includes(words)) {
+			expect(req.durableAtArrival(words)).toBe(true);
+		}
+	}
+}
+
+/** Extract ordered occurrences of `markers` across `messages`, preserving duplicates to catch double insertion. */
+function orderedMarkers(messages: readonly AgentMessage[], markers: readonly string[]): string[] {
+	const found: string[] = [];
+	for (const message of messages) {
+		// Only the content reaches the model; an IRC message also keeps its body in `details`.
+		const serialized = JSON.stringify("content" in message ? message.content : message);
+		const hits: Array<{ pos: number; marker: string }> = [];
+		for (const marker of markers) {
+			let start = 0;
+			for (;;) {
+				const idx = serialized.indexOf(marker, start);
+				if (idx < 0) break;
+				hits.push({ pos: idx, marker });
+				start = idx + marker.length;
+			}
+		}
+		hits.sort((a, b) => a.pos - b.pos);
+		for (const hit of hits) found.push(hit.marker);
+	}
+	return found;
+}
+
+function isProbe(record: FileEntry): boolean {
+	return record.type === "custom_message" && record.customType === CUSTOM_TYPE;
+}
+
+function storedProbes(manager: SessionManager): FileEntry[] {
+	const file = manager.getSessionFile();
+	if (!file || !fs.existsSync(file)) return [];
+	return parseSessionContent(fs.readFileSync(file, "utf8")).entries.filter(isProbe);
+}
+
+/** Verify live agent context, live session manager context, and fresh `SessionManager.open` replay match `markers`. */
+async function assertLiveAndRestartOrder(
+	session: AgentSession,
+	manager: SessionManager,
+	markers: readonly string[],
+): Promise<void> {
+	expect(orderedMarkers(session.messages, markers)).toEqual([...markers]);
+	expect(orderedMarkers(manager.buildSessionContext().messages, markers)).toEqual([...markers]);
+	await manager.flush();
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("Expected a persisted session file");
+	const resumed = await SessionManager.open(file, undefined, new FileSessionStorage());
+	try {
+		expect(orderedMarkers(resumed.buildSessionContext().messages, markers)).toEqual([...markers]);
+	} finally {
+		await resumed.close();
+	}
+}
+
+/** Verify a dropped or aborted message is absent from live agent context, session manager, and restarted replay. */
+async function assertAbsentLiveAndRestart(
+	session: AgentSession,
+	manager: SessionManager,
+	words: string,
+): Promise<void> {
+	expect(JSON.stringify(session.messages)).not.toContain(words);
+	expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain(words);
+	await manager.flush();
+	const file = manager.getSessionFile();
+	if (!file || !fs.existsSync(file)) return;
+	const resumed = await SessionManager.open(file, undefined, new FileSessionStorage());
+	try {
+		expect(JSON.stringify(resumed.buildSessionContext().messages)).not.toContain(words);
+	} finally {
+		await resumed.close();
+	}
+}
+
+/**
+ * Send from inside an extension handler, through the host's own action: a startup hold defers those sends, and
+ * `session.sendCustomMessage` would go around it.
+ */
+function sendFromHandler(pi: ExtensionAPI, message: CardPayload, options: ConfirmedMessageOptions): MessageReceipt {
+	if (PLAIN_CONTROL) {
+		const admitted = pi.sendMessage(message, { triggerTurn: options.triggerTurn, deliverAs: options.deliverAs });
+		const durable = admitted.then(() => ({ binding: options.binding, entryId: "plain-control" }) as DurableEntry);
+		return { admitted, durable };
+	}
+	if (!pi.sendMessageConfirmed) throw new Error("Expected host to wire sendMessageConfirmed before session_start");
+	return pi.sendMessageConfirmed(message, options);
+}
+
+const advisorProbeTool: AgentTool = {
+	name: "probe_read",
+	label: "Probe Read",
+	description: "Deterministic read tool for advisor review continuation",
+	parameters: type({ path: "string" }),
+	execute: async () => ({ content: [{ type: "text", text: "probe tool output" }] }),
+};
+
+describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "plain control" : "confirmed"})`, () => {
+	let cleanup: AsyncDisposableStack;
+	let dir: TempDir;
+	let auth: AuthStorage;
+
+	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
+		dir = cleanup.adopt(TempDir.createSync("@omp-confirmed-barrier-"), temp => temp.removeSync());
+		auth = cleanup.adopt(createInMemoryAuthStorage(), storage => storage.close());
+		auth.keys.setRuntime("anthropic", "test-key");
+		auth.keys.setRuntime("openai", "test-key");
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await cleanup.disposeAsync();
+	}, TEARDOWN_TIMEOUT_MS);
+
+	async function startHarness(
+		options: {
+			extension?: ExtensionFactory;
+			settingsOverrides?: Parameters<typeof Settings.isolated>[0];
+			advisorStreamFn?: StreamFn;
+			advisorTools?: AgentTool[];
+			advisorConfigs?: Array<{
+				name: string;
+				model?: string;
+				reviewMode?: "turn" | "agent-end";
+				reviewInterval?: number;
+				tools?: string[];
+			}>;
+			sideReplyText?: string;
+			storage?: ScriptedSyncStorage;
+			afterStartupDiscovery?: (session: AgentSession) => void | Promise<void>;
+		} = {},
+	): Promise<BarrierHarness> {
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!bundled) throw new Error("Expected bundled Anthropic model");
+		const storage = options.storage ?? new ScriptedSyncStorage();
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"), storage);
+		const recorder = new RequestRecorder();
+		const readTranscript = () => {
+			const file = manager.getSessionFile();
+			return file && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+		};
+		const model = new HeldModel(readTranscript, () => storage.snapshotDurability(), recorder, "main");
+		const sideModel = createMockModel({
+			handler: async context => {
+				recorder.record("side", context.messages, readTranscript(), storage.snapshotDurability());
+				return { content: [options.sideReplyText ?? "side summary answer"] };
+			},
+		});
+		const registry = new ModelRegistry(auth, dir.join("models.yml"));
+		const runtime = new ExtensionRuntime();
+		let loaded: ExtensionAPI | undefined;
+		const extension = await loadExtensionFromFactory(
+			async pi => {
+				loaded = pi;
+				await options.extension?.(pi);
+			},
+			dir.path(),
+			new EventBus(),
+			runtime,
+			"confirmed-barrier-probe",
+		);
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"todo.enabled": false,
+			...options.settingsOverrides,
+		});
+		const session = cleanup.adopt(
+			new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					convertToLlm,
+					initialState: { model: bundled, systemPrompt: ["Test"], tools: [] },
+					streamFn: model.mock.stream,
+				}),
+				sessionManager: manager,
+				settings,
+				modelRegistry: registry,
+				extensionRunner: new ExtensionRunner([extension], runtime, dir.path(), manager, registry),
+				sideStreamFn: async (requestModel, context, streamOptions) =>
+					dispatchWhenOpen(streamOptions?.beforeDispatch, streamOptions?.signal, () =>
+						sideModel.stream(requestModel, context, streamOptions),
+					),
+				...(options.advisorStreamFn
+					? {
+							advisorTools: options.advisorTools ?? [],
+							advisorStreamFn: options.advisorStreamFn,
+							...(options.advisorConfigs ? { advisorConfigs: options.advisorConfigs } : {}),
+						}
+					: {}),
+			}),
+			started => started.dispose(),
+		);
+		cleanup.defer(() => {
+			model.releaseAll();
+			storage.resume();
+		});
+		const notices: Array<Extract<AgentSessionEvent, { type: "notice" }>> = [];
+		cleanup.defer(
+			session.subscribe(event => {
+				if (event.type === "notice") notices.push(event);
+			}),
+		);
+		const errors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: (_action, error) => errors.push(error),
+			reportRuntimeError: error => errors.push(error),
+			drainSends: false,
+			afterStartupDiscovery: options.afterStartupDiscovery,
+		});
+		const pi = loaded;
+		if (!pi) throw new Error("Expected loaded extension API");
+		const confirmedSend = pi.sendMessageConfirmed;
+		if (!confirmedSend) throw new Error("Expected host to wire sendMessageConfirmed");
+
+		const send = (message: CardPayload, sendOptions: ConfirmedMessageOptions): MessageReceipt => {
+			if (PLAIN_CONTROL) {
+				const task = session.sendCustomMessage(message, {
+					triggerTurn: sendOptions.triggerTurn,
+					deliverAs: sendOptions.deliverAs,
+					origin: sendOptions.origin,
+				});
+				task.catch(error => errors.push(error));
+				const admitted = Promise.race([task.then(() => undefined), setImmediate().then(() => undefined)]);
+				const durable = admitted.then(
+					() => ({ binding: sendOptions.binding, entryId: "plain-control" }) as DurableEntry,
+				);
+				return { admitted, durable };
+			}
+			return confirmedSend(message, sendOptions);
+		};
+
+		return { session, manager, storage, recorder, model, sideModel, pi, notices, errors, send };
+	}
+
+	/** Let another writer replace the transcript header so the manager's next write moves to a sibling. */
+	async function moveToSibling(manager: SessionManager): Promise<string> {
+		const oldFile = manager.getSessionFile()!;
+		await Bun.write(
+			oldFile,
+			`${JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "0197f3a0-0000-7000-8000-00000000000e",
+				timestamp: new Date().toISOString(),
+				cwd: dir.path(),
+			})}\n`,
+		);
+		manager.appendCustomEntry("sibling-trigger");
+		expect(manager.getSessionFile()).not.toBe(oldFile);
+		return oldFile;
+	}
+
+	// =========================================================================
+	// Row 1: Each delivery path (both stop points: sync and read-back)
+	// =========================================================================
+	describe("Row 1: each delivery path holds provider requests until durable", () => {
+		const busyPaths: ReadonlyArray<{
+			name: string;
+			delivery: Omit<ConfirmedMessageOptions, "binding">;
+		}> = [
+			{ name: "steering", delivery: { deliverAs: "steer", triggerTurn: true } },
+			{ name: "follow-up", delivery: { deliverAs: "followUp", triggerTurn: true } },
+			{ name: "nextTurn", delivery: { deliverAs: "nextTurn", triggerTurn: true } },
+			{ name: "aside", delivery: { deliverAs: "aside", triggerTurn: true } },
+		];
+
+		for (const { name, delivery } of busyPaths) {
+			for (const stopPoint of STOP_POINTS) {
+				it(`${name} stops at ${stopPoint}, sends once durable, and preserves order live and on restart`, async () => {
+					const { session, manager, storage, recorder, model, send, errors } = await startHarness();
+					const promptText = `row1-${name}-${stopPoint}-prompt`;
+					const cardText = `row1-${name}-${stopPoint}-card`;
+
+					const prompt = session.prompt(promptText);
+					await model.arrived(0);
+
+					// Queue confirmed message behind the running turn; it waits in memory until the turn takes it.
+					const hold = storage.holdAt(stopPoint, cardText);
+					const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), ...delivery });
+					await receipt.admitted;
+					if (!PLAIN_CONTROL) {
+						expect(Bun.peek.status(receipt.durable)).toBe("pending");
+						expect(storedProbes(manager)).toHaveLength(0);
+					}
+
+					const requestsBeforeTake = recorder.requests.length;
+					model.reply(0, `answer-before-${name}`);
+
+					await awaitHoldBeforeRequest(hold, recorder, requestsBeforeTake, `Row 1 ${name} (${stopPoint})`, "main");
+					await expectStillHeld(recorder, requestsBeforeTake, `Row 1 ${name} (${stopPoint})`, "main");
+					if (!PLAIN_CONTROL) expect(Bun.peek.status(receipt.durable)).toBe("pending");
+
+					hold.release();
+					await model.arrived(1);
+					const entry = await receipt.durable;
+					const secondCall = recorder.requests[1]!;
+					expect(secondCall.serialized).toContain(cardText);
+					expect(secondCall.durableAtArrival(cardText)).toBe(true);
+					if (!PLAIN_CONTROL) expect(secondCall.transcript).toContain(entry.entryId);
+
+					model.reply(1, `answer-after-${name}`);
+					await prompt;
+					await session.waitForIdle();
+
+					assertNoUndurableExposure(recorder, cardText);
+					await assertLiveAndRestartOrder(session, manager, [
+						promptText,
+						`answer-before-${name}`,
+						cardText,
+						`answer-after-${name}`,
+					]);
+					expect(errors).toEqual([]);
+				});
+			}
+		}
+
+		for (const stopPoint of STOP_POINTS) {
+			it(`parked wake follow-up stops at ${stopPoint} when restored and taken`, async () => {
+				const { session, manager, storage, recorder, model, send, errors } = await startHarness();
+				const initialPrompt = `row1-parked-${stopPoint}-initial`;
+				const wakeBody = `row1-parked-${stopPoint}-wake`;
+				const afterPrompt = `row1-parked-${stopPoint}-after`;
+				const cardText = `row1-parked-${stopPoint}-card`;
+
+				// A turn that ends on a provider error leaves queued follow-ups unpolled, and suppressed auto-resume keeps
+				// the confirmed follow-up idle in the queue: the state in which an IRC wake parks it.
+				const initialRun = session.prompt(initialPrompt);
+				await model.arrived(0);
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					deliverAs: "followUp",
+				});
+				await receipt.admitted;
+				session.suppressAutoResumeUntilPrompt();
+				model.replyError(0, "400 invalid_request_error");
+				await initialRun;
+				await session.waitForIdle();
+				expect(recorder.requests).toHaveLength(1);
+				expect(session.agent.peekFollowUpQueue()).toContainEqual(expect.objectContaining({ content: cardText }));
+
+				// Incoming IRC wake must park the queued follow-up across its turn and restore it afterward.
+				const wake = session.deliverIrcMessage({
+					id: `wake-${stopPoint}`,
+					from: "peer",
+					to: "self",
+					body: wakeBody,
+					ts: Date.now(),
+				} as IrcMessage);
+				await model.arrived(1);
+				expect(recorder.requests[1]!.serialized).toContain(wakeBody);
+				expect(recorder.requests[1]!.serialized).not.toContain(cardText);
+				expect(session.agent.peekFollowUpQueue()).toEqual([]);
+				model.reply(1, "wake-reply");
+				await wake;
+				await session.waitForIdle();
+				expect(session.agent.peekFollowUpQueue()).toContainEqual(expect.objectContaining({ content: cardText }));
+
+				// Next user prompt clears the suppression; after turn 2 replies, turn 3 takes the restored follow-up.
+				const afterRun = session.prompt(afterPrompt);
+				await model.arrived(2);
+				const hold = storage.holdAt(stopPoint, cardText);
+				const requestsBeforeFollowUp = recorder.requests.length;
+				model.reply(2, "after-prompt-reply");
+
+				await awaitHoldBeforeRequest(
+					hold,
+					recorder,
+					requestsBeforeFollowUp,
+					`Row 1 parked wake (${stopPoint})`,
+					"main",
+				);
+				await expectStillHeld(recorder, requestsBeforeFollowUp, `Row 1 parked wake (${stopPoint})`, "main");
+
+				hold.release();
+				await model.arrived(3);
+				await receipt.durable;
+				const deliveredCall = recorder.requests[3]!;
+				expect(deliveredCall.serialized).toContain(cardText);
+				expect(deliveredCall.durableAtArrival(cardText)).toBe(true);
+
+				model.reply(3, "restored-followup-reply");
+				await afterRun;
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, cardText);
+				await assertLiveAndRestartOrder(session, manager, [
+					wakeBody,
+					"wake-reply",
+					afterPrompt,
+					"after-prompt-reply",
+					cardText,
+					"restored-followup-reply",
+				]);
+				expect(errors).toEqual([]);
+			});
+
+			it(`idle with triggerTurn: true stops at ${stopPoint} and preserves order live and on restart`, async () => {
+				const { session, manager, storage, recorder, model, send, errors } = await startHarness();
+				const cardText = `row1-idle-turn-${stopPoint}-card`;
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+				await receipt.admitted;
+
+				await awaitHoldBeforeRequest(hold, recorder, 0, `Row 1 idle triggerTurn (${stopPoint})`, "main");
+				await expectStillHeld(recorder, 0, `Row 1 idle triggerTurn (${stopPoint})`, "main");
+				if (!PLAIN_CONTROL) expect(Bun.peek.status(receipt.durable)).toBe("pending");
+
+				hold.release();
+				await model.arrived(0);
+				const entry = await receipt.durable;
+				expect(recorder.requests[0]!.serialized).toContain(cardText);
+				expect(recorder.requests[0]!.durableAtArrival(cardText)).toBe(true);
+				if (!PLAIN_CONTROL) expect(recorder.requests[0]!.transcript).toContain(entry.entryId);
+
+				model.reply(0, "idle-turn-reply");
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, cardText);
+				await assertLiveAndRestartOrder(session, manager, [cardText, "idle-turn-reply"]);
+				expect(errors).toEqual([]);
+			});
+
+			it(`idle without triggerTurn stops at ${stopPoint}, holds a follow-on prompt, and confirms on its own`, async () => {
+				const { session, manager, storage, recorder, model, send, errors } = await startHarness();
+				const standaloneCard = `row1-idle-noturn-standalone-${stopPoint}`;
+				const heldCard = `row1-idle-noturn-held-${stopPoint}`;
+				const promptAfter = `row1-idle-noturn-prompt-${stopPoint}`;
+
+				// First verify an idle no-turn card confirms without asking the model.
+				const standaloneHold = storage.holdAt(stopPoint, standaloneCard);
+				const standaloneReceipt = send(makeCard(standaloneCard), { binding: manager.getJournalBinding() });
+				await standaloneReceipt.admitted;
+				if (!PLAIN_CONTROL) {
+					await standaloneHold.entered;
+					expect(Bun.peek.status(standaloneReceipt.durable)).toBe("pending");
+				}
+				standaloneHold.release();
+				await standaloneReceipt.durable;
+				expect(storage.isDurable(standaloneCard)).toBe(true);
+				expect(recorder.requests).toHaveLength(0);
+
+				// Hold a second idle no-turn card and verify a follow-on prompt waits until it is durable.
+				const hold = storage.holdAt(stopPoint, heldCard);
+				const receipt = send(makeCard(heldCard), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+
+				const prompt = session.prompt(promptAfter);
+				await awaitHoldBeforeRequest(hold, recorder, 0, `Row 1 idle no-turn (${stopPoint})`, "main");
+				await expectStillHeld(recorder, 0, `Row 1 idle no-turn (${stopPoint})`, "main");
+
+				hold.release();
+				await model.arrived(0);
+				await receipt.durable;
+				expect(recorder.requests[0]!.serialized).toContain(heldCard);
+				expect(recorder.requests[0]!.serialized).toContain(promptAfter);
+				expect(recorder.requests[0]!.durableAtArrival(heldCard)).toBe(true);
+
+				model.reply(0, "after-idle-cards");
+				await prompt;
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, heldCard);
+				await assertLiveAndRestartOrder(session, manager, [
+					standaloneCard,
+					heldCard,
+					promptAfter,
+					"after-idle-cards",
+				]);
+				expect(errors).toEqual([]);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 2: Prompt + queued card at start of one run
+	// =========================================================================
+	describe("Row 2: user prompt and queued confirmed card entering the start of one run together", () => {
+		for (const stopPoint of STOP_POINTS) {
+			it(`holds the combined run at ${stopPoint} and records both once in order`, async () => {
+				const { session, manager, storage, recorder, model, send, errors } = await startHarness();
+				const seedPrompt = `row2-seed-${stopPoint}`;
+				const cardText = `row2-queued-card-${stopPoint}`;
+				const combinedPrompt = `row2-user-prompt-${stopPoint}`;
+
+				const seed = session.prompt(seedPrompt);
+				await model.arrived(0);
+				// Silent nextTurn stays queued after turn 0 finishes and rides into the next run with the user's prompt.
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					deliverAs: "nextTurn",
+				});
+				await receipt.admitted;
+				model.reply(0, "seed-reply");
+				await seed;
+				await session.waitForIdle();
+
+				if (!PLAIN_CONTROL) {
+					expect(Bun.peek.status(receipt.durable)).toBe("pending");
+					expect(storedProbes(manager)).toHaveLength(0);
+				}
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const requestsBefore = recorder.requests.length;
+				const run = session.prompt(combinedPrompt);
+
+				await awaitHoldBeforeRequest(hold, recorder, requestsBefore, `Row 2 (${stopPoint})`, "main");
+				await expectStillHeld(recorder, requestsBefore, `Row 2 (${stopPoint})`, "main");
+
+				hold.release();
+				await model.arrived(1);
+				await receipt.durable;
+				const call = recorder.requests[1]!;
+				expect(call.serialized).toContain(cardText);
+				expect(call.serialized).toContain(combinedPrompt);
+				expect(call.durableAtArrival(cardText)).toBe(true);
+
+				model.reply(1, "combined-reply");
+				await run;
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, cardText);
+				const liveOrder = orderedMarkers(session.messages, [
+					seedPrompt,
+					"seed-reply",
+					cardText,
+					combinedPrompt,
+					"combined-reply",
+				]);
+				expect(liveOrder).toHaveLength(5);
+				expect(liveOrder.slice(0, 2)).toEqual([seedPrompt, "seed-reply"]);
+				expect(liveOrder.at(-1)).toBe("combined-reply");
+				await assertLiveAndRestartOrder(session, manager, liveOrder);
+				expect(errors).toEqual([]);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 3: Abort before the row, and abort during the wait
+	// =========================================================================
+	describe("Row 3: abort before the row and abort during the durability wait", () => {
+		it("abort before the queued confirmed message is recorded never shows it and rejects its receipt", async () => {
+			const { session, manager, recorder, model, send } = await startHarness();
+			const cardText = "row3-aborted-before-row";
+
+			const running = session.prompt("row3-initial-turn");
+			await model.arrived(0);
+			const receipt = send(makeCard(cardText), {
+				binding: manager.getJournalBinding(),
+				deliverAs: "steer",
+				triggerTurn: true,
+			});
+			await receipt.admitted;
+
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			// Release model before awaiting idle so an un-withdrawn plain control turn settles fast instead of timing out.
+			model.releaseAll();
+			await running;
+			await session.waitForIdle();
+			if (!PLAIN_CONTROL) {
+				await expect(receipt.durable).rejects.toThrow();
+			}
+			await assertAbsentLiveAndRestart(session, manager, cardText);
+
+			model.releaseAll();
+			await session.prompt("row3-after-early-abort");
+			await session.waitForIdle();
+			for (const req of recorder.requests) {
+				expect(req.serialized).not.toContain(cardText);
+			}
+			await assertAbsentLiveAndRestart(session, manager, cardText);
+		});
+
+		for (const stopPoint of STOP_POINTS) {
+			it(`abort during the ${stopPoint} wait keeps the row and forces the next request to wait for it`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness();
+				const cardText = `row3-aborted-during-${stopPoint}`;
+				const nextPromptText = `row3-next-prompt-${stopPoint}`;
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					triggerTurn: true,
+				});
+				await receipt.admitted;
+
+				await awaitHoldBeforeRequest(hold, recorder, 0, `Row 3 abort during wait (${stopPoint})`, "main");
+				await expectStillHeld(recorder, 0, `Row 3 abort during wait (${stopPoint})`, "main");
+
+				// Abort while the store is still held: the turn must end promptly without sending the request.
+				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await session.waitForIdle();
+				expect(recorder.requests).toHaveLength(0);
+				expect(storedProbes(manager)).toHaveLength(1);
+				expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(cardText);
+
+				// The next request of this session must still wait until the earlier row becomes durable.
+				const nextPrompt = session.prompt(nextPromptText);
+				await expectStillHeld(recorder, 0, `Row 3 next request after abort (${stopPoint})`, "main");
+
+				hold.release();
+				await model.arrived(0);
+				await receipt.durable;
+				expect(recorder.requests[0]!.serialized).toContain(cardText);
+				expect(recorder.requests[0]!.serialized).toContain(nextPromptText);
+				expect(recorder.requests[0]!.durableAtArrival(cardText)).toBe(true);
+
+				model.reply(0, "after-abort-reply");
+				await nextPrompt;
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, cardText);
+				await assertLiveAndRestartOrder(session, manager, [cardText, nextPromptText, "after-abort-reply"]);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 4: Stop by model's return with a card already taken
+	// =========================================================================
+	describe("Row 4: stop by model's return with a confirmed card already taken", () => {
+		for (const stopPoint of STOP_POINTS) {
+			it(`preserves the durability barrier across a model-return stop and continuation at ${stopPoint}`, async () => {
+				const { session, manager, storage, recorder, model, send, errors } = await startHarness();
+				const initialPrompt = `row4-initial-${stopPoint}`;
+				const cardText = `row4-taken-card-${stopPoint}`;
+				let stoppedOnce = false;
+
+				const removeGate = session.agent.addBeforeModelCall(context => {
+					if (stoppedOnce || !JSON.stringify(context.messages).includes(cardText)) return undefined;
+					stoppedOnce = true;
+					return {
+						stop: true,
+						requeueUndelivered: true,
+						reason: "requested model can serve in a new run",
+					};
+				});
+				cleanup.defer(removeGate);
+
+				const firstRun = session.prompt(initialPrompt);
+				await model.arrived(0);
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					deliverAs: "steer",
+					triggerTurn: true,
+				});
+				await receipt.admitted;
+
+				const requestsBeforeReturn = recorder.requests.length;
+				model.reply(0, "turn0-stop-reply");
+				await firstRun;
+
+				expect(stoppedOnce).toBe(true);
+				const continued =
+					!session.isStreaming && session.agent.hasQueuedMessages() ? session.agent.continue() : undefined;
+				await awaitHoldBeforeRequest(
+					hold,
+					recorder,
+					requestsBeforeReturn,
+					`Row 4 model-return continuation (${stopPoint})`,
+					"main",
+				);
+				await expectStillHeld(recorder, requestsBeforeReturn, `Row 4 model-return (${stopPoint})`, "main");
+				hold.release();
+				await model.arrived(1);
+				await receipt.durable;
+				const secondCall = recorder.requests[1]!;
+				expect(secondCall.serialized).toContain(cardText);
+				expect(secondCall.durableAtArrival(cardText)).toBe(true);
+
+				model.reply(1, "turn1-stop-reply");
+				await continued;
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, cardText);
+				await assertLiveAndRestartOrder(session, manager, [
+					initialPrompt,
+					"turn0-stop-reply",
+					cardText,
+					"turn1-stop-reply",
+				]);
+				expect(errors).toEqual([]);
+			});
+
+			it(`preserves an already-taken confirmed card when a non-requeueing stop ends the run at ${stopPoint}`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness();
+				const initialPrompt = `row4-hardstop-initial-${stopPoint}`;
+				const cardText = `row4-hardstop-card-${stopPoint}`;
+				const afterStopPrompt = `row4-hardstop-after-${stopPoint}`;
+				let stoppedOnce = false;
+
+				const removeGate = session.agent.addBeforeModelCall(context => {
+					if (stoppedOnce || !JSON.stringify(context.messages).includes(cardText)) return undefined;
+					stoppedOnce = true;
+					return { stop: true, reason: "turn stopped before provider" };
+				});
+				cleanup.defer(removeGate);
+				const firstRun = session.prompt(initialPrompt);
+				await model.arrived(0);
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					deliverAs: "steer",
+					triggerTurn: true,
+				});
+				await receipt.admitted;
+
+				const requestsBeforeStop = recorder.requests.length;
+				model.reply(0, "turn0-reply");
+				await firstRun;
+				await session.waitForIdle();
+
+				expect(stoppedOnce).toBe(true);
+				expect(recorder.countSince(requestsBeforeStop, "main")).toBe(0);
+
+				const nextRun = session.prompt(afterStopPrompt);
+				await awaitHoldBeforeRequest(hold, recorder, requestsBeforeStop, `Row 4 hard stop (${stopPoint})`, "main");
+				await expectStillHeld(recorder, requestsBeforeStop, `Row 4 hard stop (${stopPoint})`, "main");
+
+				hold.release();
+				await model.arrived(1);
+				await receipt.durable;
+				expect(recorder.requests[1]!.serialized).toContain(cardText);
+				expect(recorder.requests[1]!.durableAtArrival(cardText)).toBe(true);
+
+				model.reply(1, "after-stop-reply");
+				await nextRun;
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, cardText);
+				await assertLiveAndRestartOrder(session, manager, [
+					initialPrompt,
+					"turn0-reply",
+					cardText,
+					afterStopPrompt,
+					"after-stop-reply",
+				]);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 5: Compaction / handoff / switch / tree move during the wait
+	// =========================================================================
+	describe("Row 5: compaction, handoff, model switch, and tree move while store is held", () => {
+		for (const stopPoint of STOP_POINTS) {
+			it(`manual /compact waits until the unconfirmed row is durable at ${stopPoint}`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness({
+					settingsOverrides: {
+						"compaction.enabled": true,
+						"compaction.methodOrder": ["soft"],
+						"compaction.keepRecentTokens": 1,
+					},
+					sideReplyText: "manual compaction summary",
+				});
+				const cardText = `row5-manual-compact-${stopPoint}`;
+
+				model.releaseAll();
+				await session.prompt("row5-seed-question-one");
+				await session.prompt("row5-seed-question-two");
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+
+				const requestsBefore = recorder.requests.length;
+				const compacting = session.compact();
+
+				await awaitHoldBeforeRequest(hold, recorder, requestsBefore, `Row 5 manual compact (${stopPoint})`, "side");
+				await expectStillHeld(recorder, requestsBefore, `Row 5 manual compact (${stopPoint})`, "side");
+
+				hold.release();
+				await receipt.durable;
+				const result = await compacting;
+				expect(result.summary).toContain("manual compaction summary");
+				expect(recorder.countSince(requestsBefore, "side")).toBeGreaterThan(0);
+				assertNoUndurableExposure(recorder, cardText, requestsBefore);
+
+				await manager.flush();
+				const resumed = await SessionManager.open(manager.getSessionFile()!, undefined, new FileSessionStorage());
+				try {
+					expect(JSON.stringify(resumed.buildSessionContext().messages)).toContain("manual compaction summary");
+				} finally {
+					await resumed.close();
+				}
+			});
+
+			it(`automatic compaction waits until the unconfirmed row is durable at ${stopPoint}`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness({
+					settingsOverrides: {
+						"compaction.enabled": true,
+						"compaction.methodOrder": ["soft"],
+						"compaction.keepRecentTokens": 1,
+						"compaction.asyncEnabled": false,
+					},
+					sideReplyText: "auto compaction summary",
+				});
+				const cardText = `row5-auto-compact-${stopPoint}`;
+
+				model.releaseAll();
+				await session.prompt(`row5-auto-seed-one ${"history ".repeat(2_000)}`);
+				await session.prompt(`row5-auto-seed-two ${"history ".repeat(2_000)}`);
+
+				// Lower the threshold below the seeded history (and above the short summary) so pre-prompt auto-compaction runs once.
+				cfgCompactionThresholdTokens.set(session.settings, 2_000);
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+
+				const requestsBefore = recorder.requests.length;
+				const nextPrompt = session.prompt("row5-auto-trigger");
+
+				await awaitHoldBeforeRequest(hold, recorder, requestsBefore, `Row 5 auto compact (${stopPoint})`);
+				await expectStillHeld(recorder, requestsBefore, `Row 5 auto compact (${stopPoint})`);
+
+				hold.release();
+				await receipt.durable;
+				await nextPrompt;
+				await session.waitForIdle();
+
+				const firstRequest = recorder.requests[requestsBefore]!;
+				expect(firstRequest.surface).toBe("side");
+				expect(firstRequest.durableAtArrival(cardText)).toBe(true);
+				assertNoUndurableExposure(recorder, cardText, requestsBefore);
+				await manager.flush();
+				const resumed = await SessionManager.open(manager.getSessionFile()!, undefined, new FileSessionStorage());
+				try {
+					const replayed = JSON.stringify(resumed.buildSessionContext().messages);
+					expect(replayed).toContain("auto compaction summary");
+					expect(replayed).toContain("row5-auto-trigger");
+				} finally {
+					await resumed.close();
+				}
+			});
+
+			it(`handoff waits until the unconfirmed row is durable at ${stopPoint}`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness({
+					settingsOverrides: {
+						"compaction.enabled": true,
+						"compaction.methodOrder": ["soft"],
+						"compaction.keepRecentTokens": 1,
+					},
+					sideReplyText: "handoff summary document",
+				});
+				const cardText = `row5-handoff-${stopPoint}`;
+
+				model.releaseAll();
+				await session.prompt("row5-handoff-seed-one");
+				await session.prompt("row5-handoff-seed-two");
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+
+				const requestsBefore = recorder.requests.length;
+				const handoffTask = session.handoff("carry forward");
+
+				await awaitHoldBeforeRequest(hold, recorder, requestsBefore, `Row 5 handoff (${stopPoint})`, "side");
+				await expectStillHeld(recorder, requestsBefore, `Row 5 handoff (${stopPoint})`, "side");
+
+				hold.release();
+				await receipt.durable;
+				const result = await handoffTask;
+				expect(result?.document).toContain("handoff summary document");
+				expect(recorder.countSince(requestsBefore, "side")).toBeGreaterThan(0);
+				assertNoUndurableExposure(recorder, cardText, requestsBefore);
+
+				await manager.flush();
+				const resumed = await SessionManager.open(manager.getSessionFile()!, undefined, new FileSessionStorage());
+				try {
+					expect(JSON.stringify(resumed.buildSessionContext().messages)).toContain("handoff summary document");
+				} finally {
+					await resumed.close();
+				}
+			});
+
+			it(`model switch during the ${stopPoint} wait still holds the next request until durable`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness();
+				const altModel = getBundledModel("anthropic", "claude-haiku-4-5");
+				if (!altModel) throw new Error("Expected bundled Anthropic Haiku model");
+				const cardText = `row5-model-switch-${stopPoint}`;
+				const promptAfterSwitch = `row5-after-switch-${stopPoint}`;
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+
+				await session.setModel(altModel);
+				const requestsBefore = recorder.requests.length;
+				const run = session.prompt(promptAfterSwitch);
+
+				await awaitHoldBeforeRequest(hold, recorder, requestsBefore, `Row 5 model switch (${stopPoint})`, "main");
+				await expectStillHeld(recorder, requestsBefore, `Row 5 model switch (${stopPoint})`, "main");
+
+				hold.release();
+				await model.arrived(0);
+				await receipt.durable;
+				expect(recorder.requests[0]!.serialized).toContain(cardText);
+				expect(recorder.requests[0]!.serialized).toContain(promptAfterSwitch);
+				expect(recorder.requests[0]!.durableAtArrival(cardText)).toBe(true);
+
+				model.reply(0, "switched-model-reply");
+				await run;
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, cardText);
+				await assertLiveAndRestartOrder(session, manager, [cardText, promptAfterSwitch, "switched-model-reply"]);
+			});
+
+			it(`tree move without summary holds the new branch's request until the earlier confirmed row is durable at ${stopPoint}`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness();
+				const seedPrompt = `row5-tree-seed-${stopPoint}`;
+				const recordedCard = `row5-tree-recorded-${stopPoint}`;
+				const onNewBranch = `row5-new-branch-${stopPoint}`;
+
+				model.releaseAll();
+				await session.prompt(seedPrompt);
+				const targetEntry = manager
+					.getEntries()
+					.find(entry => entry.type === "message" && entry.message.role === "assistant");
+				if (!targetEntry) throw new Error("Expected assistant entry to navigate back to");
+
+				const hold = storage.holdAt(stopPoint, recordedCard);
+				const recordedReceipt = send(makeCard(recordedCard), { binding: manager.getJournalBinding() });
+				await recordedReceipt.admitted;
+				if (!PLAIN_CONTROL) await hold.entered;
+
+				const nav = await session.navigateTree(targetEntry.id, { summarize: false });
+				expect(nav.cancelled).toBe(false);
+
+				const requestsBefore = recorder.requests.length;
+				const branchPrompt = session.prompt(onNewBranch);
+				await awaitHoldBeforeRequest(hold, recorder, requestsBefore, `Row 5 tree move (${stopPoint})`, "main");
+				await expectStillHeld(recorder, requestsBefore, `Row 5 tree move (${stopPoint})`, "main");
+
+				hold.release();
+				await recordedReceipt.durable;
+				await branchPrompt;
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, recordedCard);
+				await assertLiveAndRestartOrder(session, manager, [seedPrompt, onNewBranch]);
+				await assertAbsentLiveAndRestart(session, manager, recordedCard);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 6: Store hangs, a person prompts, store answers (+ abort during wait)
+	// =========================================================================
+	describe("Row 6: store hangs, retries with waiting notice, person prompts or aborts, store answers", () => {
+		function assertWaitingNotice(
+			notices: ReadonlyArray<Extract<AgentSessionEvent, { type: "notice" }>>,
+			expectedStorePattern: RegExp,
+			forbiddenSecrets: readonly string[] = [],
+		): void {
+			const combined = notices.map(notice => notice.message).join("\n");
+			// 1. Names which store does not answer (no credentials/secrets).
+			expect(combined).toMatch(expectedStorePattern);
+			for (const secret of forbiddenSecrets) {
+				expect(combined).not.toContain(secret);
+			}
+			// 2. Conveys that the person's prompt is kept and goes out by itself once the store answers.
+			expect(combined).toMatch(
+				/prompt[\s\S]*(kept|queued|saved|wait|go out|send)|kept[\s\S]*(store|answer|send|go out)/i,
+			);
+			// 3. Conveys that an abort ends the turn.
+			expect(combined).toMatch(/\b(abort|cancel|esc)\b[\s\S]*(end|stop|turn)/i);
+		}
+
+		for (const stopPoint of STOP_POINTS) {
+			it(`retries after timeout on hung ${stopPoint}, emits waiting notice, keeps person's prompt, and sends both once store answers`, async () => {
+				const { session, manager, storage, recorder, model, notices, send, errors } = await startHarness();
+				const cardText = `row6-hung-${stopPoint}-card`;
+				const personPrompt = `row6-hung-${stopPoint}-person-prompt`;
+
+				vi.useFakeTimers();
+				try {
+					const hold = storage.holdAt(stopPoint, cardText);
+					const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+					await wait(receipt.admitted);
+
+					const promptTask = session.prompt(personPrompt);
+					await drive(awaitHoldBeforeRequest(hold, recorder, 0, `Row 6 hung ${stopPoint} with prompt`, "main"));
+					await flush(20);
+					expect(recorder.requests).toHaveLength(0);
+
+					// Advance past one per-attempt timeout so the session times out, retries, and reports waiting status.
+					await elapse(SESSION_LEASE_EXPIRY_MS + 1_000);
+					expect(recorder.requests).toHaveLength(0);
+					if (!PLAIN_CONTROL) {
+						expect(Bun.peek.status(receipt.durable)).toBe("pending");
+						if (stopPoint === "sync") {
+							await wait(storage.waitForSyncCalls(2));
+						} else {
+							await wait(storage.waitForReadBackCalls(cardText, 2));
+						}
+						assertWaitingNotice(notices, /session file|file store|transcript|disk/i);
+					}
+
+					// Store finally answers: the kept prompt goes out by itself once durability is confirmed.
+					hold.release();
+					await drive(model.arrived(0));
+					await wait(receipt.durable);
+					expect(recorder.requests[0]!.serialized).toContain(cardText);
+					expect(recorder.requests[0]!.serialized).toContain(personPrompt);
+					expect(recorder.requests[0]!.durableAtArrival(cardText)).toBe(true);
+
+					model.reply(0, "after-outage-reply");
+					await drive(promptTask);
+					await wait(session.waitForIdle());
+
+					assertNoUndurableExposure(recorder, cardText);
+					await wait(assertLiveAndRestartOrder(session, manager, [cardText, personPrompt, "after-outage-reply"]));
+					expect(errors).toEqual([]);
+				} finally {
+					storage.resume();
+					model.releaseAll();
+					vi.useRealTimers();
+				}
+			});
+
+			it(`ends the turn when aborted during a hung ${stopPoint} wait`, async () => {
+				const { session, manager, storage, recorder, model, notices, send } = await startHarness();
+				const cardText = `row6-abort-hung-${stopPoint}-card`;
+				const personPrompt = `row6-abort-hung-${stopPoint}-prompt`;
+
+				vi.useFakeTimers();
+				try {
+					const hold = storage.holdAt(stopPoint, cardText);
+					const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+					await wait(receipt.admitted);
+
+					const promptTask = session.prompt(personPrompt);
+					await drive(awaitHoldBeforeRequest(hold, recorder, 0, `Row 6 abort during hung ${stopPoint}`, "main"));
+
+					await elapse(SESSION_LEASE_EXPIRY_MS + 1_000);
+					expect(recorder.requests).toHaveLength(0);
+					if (!PLAIN_CONTROL) {
+						assertWaitingNotice(notices, /session file|file store|transcript|disk/i);
+					}
+
+					// Abort ends the turn cleanly while the store is still hung.
+					await drive(session.abort({ reason: USER_INTERRUPT_LABEL }));
+					await drive(promptTask);
+					await wait(session.waitForIdle());
+					expect(recorder.requests).toHaveLength(0);
+
+					// Releasing the store afterwards settles durability without starting a phantom turn.
+					hold.release();
+					await wait(receipt.durable.catch(() => {}));
+					await flush(20);
+					expect(recorder.requests).toHaveLength(0);
+				} finally {
+					storage.resume();
+					model.releaseAll();
+					vi.useRealTimers();
+				}
+			});
+		}
+
+		it("waiting notice names the SQL store without leaking connection details when SQL confirmation hangs", async () => {
+			const dbPath = dir.join("sessions-secret-token-999.db");
+			const client = new SQL(`sqlite:${dbPath}`);
+			cleanup.defer(() => client.end());
+			const sqlStorage = await SqlSessionStorage.create({ client });
+			const manager = SessionManager.create(dir.path(), "/sessions/sql-row6", sqlStorage);
+			cleanup.defer(() => manager.close().catch(() => {}));
+
+			const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!bundled) throw new Error("Expected bundled Anthropic model");
+			const recorder = new RequestRecorder();
+			const emptyDurability = (): DurabilitySnapshot => ({
+				syncedByFile: new Map(),
+				readBackByFile: new Map(),
+			});
+			const model = new HeldModel(() => "", emptyDurability, recorder, "main");
+			const registry = new ModelRegistry(auth, dir.join("models.yml"));
+			const runtime = new ExtensionRuntime();
+			let loaded: ExtensionAPI | undefined;
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					loaded = pi;
+				},
+				dir.path(),
+				new EventBus(),
+				runtime,
+				"confirmed-barrier-sql-probe",
+			);
+			const session = cleanup.adopt(
+				new AgentSession({
+					agent: new Agent({
+						getApiKey: () => "test-key",
+						convertToLlm,
+						initialState: { model: bundled, systemPrompt: ["Test"], tools: [] },
+						streamFn: model.mock.stream,
+					}),
+					sessionManager: manager,
+					settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+					modelRegistry: registry,
+					extensionRunner: new ExtensionRunner([extension], runtime, dir.path(), manager, registry),
+				}),
+				started => started.dispose(),
+			);
+			const notices: Array<Extract<AgentSessionEvent, { type: "notice" }>> = [];
+			cleanup.defer(
+				session.subscribe(event => {
+					if (event.type === "notice") notices.push(event);
+				}),
+			);
+			await initializeExtensions(session, {
+				reportSendError: () => {},
+				reportRuntimeError: () => {},
+				drainSends: false,
+			});
+			const pi = loaded;
+			const confirmedSend = pi?.sendMessageConfirmed;
+			if (!confirmedSend) throw new Error("Expected SQL session to wire sendMessageConfirmed");
+
+			const confirmEntered = Promise.withResolvers<void>();
+			const releaseConfirm = Promise.withResolvers<void>();
+			const originalConfirm = sqlStorage.confirmWrites!.bind(sqlStorage);
+			let holdActive = true;
+			vi.spyOn(sqlStorage, "confirmWrites").mockImplementation(async fpath => {
+				if (holdActive) {
+					confirmEntered.resolve();
+					await releaseConfirm.promise;
+				}
+				return originalConfirm(fpath);
+			});
+
+			vi.useFakeTimers();
+			try {
+				const cardText = "row6-sql-hung-card";
+				const personPrompt = "row6-sql-person-prompt";
+				const receipt = PLAIN_CONTROL
+					? {
+							admitted: session.sendCustomMessage(makeCard(cardText)).then(() => undefined),
+							durable: Promise.resolve({
+								binding: manager.getJournalBinding(),
+								entryId: "plain",
+							} as DurableEntry),
+						}
+					: confirmedSend(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await wait(receipt.admitted);
+
+				const promptTask = session.prompt(personPrompt);
+				const winner = await drive(
+					Promise.race([
+						confirmEntered.promise.then(() => "hold" as const),
+						recorder.nextRequest(0, "main").then(() => "request" as const),
+					]),
+				);
+				if (winner === "request") {
+					throw new Error("Row 6 SQL store: provider request dispatched before SQL confirmWrites completed");
+				}
+
+				await elapse(SESSION_LEASE_EXPIRY_MS + 1_000);
+				expect(recorder.requests).toHaveLength(0);
+				if (!PLAIN_CONTROL) {
+					assertWaitingNotice(notices, /sql|database/i, ["sessions-secret-token-999", "sqlite:"]);
+				}
+
+				holdActive = false;
+				releaseConfirm.resolve();
+				await drive(model.arrived(0));
+				await wait(receipt.durable);
+				model.reply(0, "sql-after-outage");
+				await drive(promptTask);
+				await wait(session.waitForIdle());
+			} finally {
+				holdActive = false;
+				releaseConfirm.resolve();
+				model.releaseAll();
+				vi.useRealTimers();
+			}
+		});
+	});
+
+	// =========================================================================
+	// Row 7: Kill before line is written, and kill before receipt
+	// =========================================================================
+	describe("Row 7: process kill before line hits disk vs after line hits disk and before receipt", () => {
+		it("kill while queued (before line reaches disk) leaves the message absent on restart", async () => {
+			const { session, manager, model, send } = await startHarness();
+			const seedPrompt = "row7-seed-prompt";
+			const promptText = "row7-before-disk-prompt";
+			const cardText = "row7-queued-not-written";
+
+			// Seed one turn so the transcript file exists on disk before the queued turn starts.
+			const seed = session.prompt(seedPrompt);
+			await model.arrived(0);
+			model.reply(0, "seed-reply");
+			await seed;
+
+			const running = session.prompt(promptText);
+			await model.arrived(1);
+			const receipt = send(makeCard(cardText), {
+				binding: manager.getJournalBinding(),
+				deliverAs: "steer",
+				triggerTurn: true,
+			});
+			await receipt.admitted;
+
+			// Snapshot the on-disk journal right now to simulate an abrupt kill before the turn takes the queued card.
+			await manager.flush();
+			const file = manager.getSessionFile()!;
+			const killedCopy = dir.join("killed-before-line.jsonl");
+			await fsp.copyFile(file, killedCopy);
+
+			const reopened = await SessionManager.open(killedCopy, undefined, new FileSessionStorage());
+			try {
+				const replayed = JSON.stringify(reopened.buildSessionContext().messages);
+				expect(replayed).toContain(promptText);
+				expect(replayed).not.toContain(cardText);
+			} finally {
+				await reopened.close();
+			}
+
+			model.releaseAll();
+			await running;
+			await session.waitForIdle();
+		});
+
+		for (const stopPoint of STOP_POINTS) {
+			it(`kill after line reaches disk and before receipt (${stopPoint}) replays once with no duplicate`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness();
+				const cardText = `row7-on-disk-before-receipt-${stopPoint}`;
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					triggerTurn: true,
+				});
+				await receipt.admitted;
+
+				await awaitHoldBeforeRequest(hold, recorder, 0, `Row 7 kill before receipt (${stopPoint})`, "main");
+				if (!PLAIN_CONTROL) expect(Bun.peek.status(receipt.durable)).toBe("pending");
+				expect(recorder.requests).toHaveLength(0);
+
+				const file = manager.getSessionFile()!;
+				const killedCopy = dir.join(`killed-before-receipt-${stopPoint}.jsonl`);
+				await fsp.copyFile(file, killedCopy);
+
+				// End the original session so the simulated killed process drops its OS lease on this session id
+				// before the restarted process opens and confirms the pre-kill journal snapshot.
+				hold.release();
+				model.releaseAll();
+				await session.dispose();
+
+				const reopened = await SessionManager.open(killedCopy, undefined, new FileSessionStorage());
+				try {
+					const replayed = reopened.buildSessionContext().messages;
+					expect(orderedMarkers(replayed, [cardText])).toEqual([cardText]);
+					const recoveredRow = reopened
+						.getEntries()
+						.find(entry => entry.type === "custom_message" && entry.content === cardText);
+					if (!recoveredRow) throw new Error("Expected recovered row in reopened journal");
+					const binding = reopened.getJournalBinding();
+					const confirmed = await reopened.confirmEntry(reopened.getEntryReference(binding, recoveredRow.id));
+					expect(reopened.getSessionFile()).toBe(killedCopy);
+					expect(confirmed.entryId).toBe(recoveredRow.id);
+					expect(
+						parseSessionContent(fs.readFileSync(killedCopy, "utf8")).entries.filter(
+							entry => entry.type === "custom_message" && entry.content === cardText,
+						),
+					).toHaveLength(1);
+				} finally {
+					await reopened.close();
+				}
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 8: Another program appends; sibling journal while queued and while recorded
+	// =========================================================================
+	describe("Row 8: external append and sibling conflict recovery while queued vs while recorded", () => {
+		for (const stopPoint of STOP_POINTS) {
+			it(`external append during ${stopPoint} wait does not leak undurable words or duplicate rows`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness();
+				const cardText = `row8-external-append-${stopPoint}`;
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					triggerTurn: true,
+				});
+				await receipt.admitted;
+
+				await awaitHoldBeforeRequest(hold, recorder, 0, `Row 8 external append (${stopPoint})`, "main");
+				await expectStillHeld(recorder, 0, `Row 8 external append (${stopPoint})`, "main");
+
+				// Another program appends a line to the same transcript file while confirmation is held.
+				const file = manager.getSessionFile()!;
+				const externalLine = `${JSON.stringify({
+					type: "custom",
+					id: "ext00001",
+					parentId: manager.getLeafId(),
+					timestamp: new Date().toISOString(),
+					customType: "external-note",
+					data: { from: "other-program" },
+				})}\n`;
+				fs.appendFileSync(file, externalLine, "utf8");
+
+				hold.release();
+				await model.arrived(0);
+				await receipt.durable;
+				expect(recorder.requests[0]!.serialized).toContain(cardText);
+				expect(recorder.requests[0]!.durableAtArrival(cardText)).toBe(true);
+
+				model.reply(0, "after-external-append");
+				await session.waitForIdle();
+
+				assertNoUndurableExposure(recorder, cardText);
+				await assertLiveAndRestartOrder(session, manager, [cardText, "after-external-append"]);
+			});
+		}
+
+		it("sibling conflict recovery while confirmed message is queued drops it without entering the sibling and rejects its receipt", async () => {
+			const { session, manager, recorder, model, send } = await startHarness();
+			const cardText = "row8-sibling-while-queued";
+
+			// Seed one turn so the transcript file exists on disk before triggering sibling conflict recovery.
+			const seed = session.prompt("row8-seed");
+			await model.arrived(0);
+			model.reply(0, "seed-reply");
+			await seed;
+
+			const running = session.prompt("row8-queued-turn1");
+			await model.arrived(1);
+			const receipt = send(makeCard(cardText), {
+				binding: manager.getJournalBinding(),
+				deliverAs: "steer",
+				triggerTurn: true,
+			});
+			await receipt.admitted;
+
+			await moveToSibling(manager);
+			// Release model so an un-withdrawn plain control steer settles fast instead of timing out before assertion.
+			model.releaseAll();
+			await running;
+			await session.waitForIdle();
+
+			if (!PLAIN_CONTROL) {
+				await expect(receipt.durable).rejects.toThrow();
+			}
+			expect(recorder.requests).toHaveLength(2);
+			await assertAbsentLiveAndRestart(session, manager, cardText);
+
+			// Subsequent prompt on the sibling never sees the dropped card.
+			await session.prompt("row8-sibling-follow-on");
+			await session.waitForIdle();
+			expect(recorder.requests[2]!.serialized).not.toContain(cardText);
+			await assertAbsentLiveAndRestart(session, manager, cardText);
+		});
+
+		for (const stopPoint of STOP_POINTS) {
+			it(`sibling conflict recovery after row was recorded in the old journal (${stopPoint}) rejects the old-journal receipt and sends nothing undurable`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness();
+				const cardText = `row8-sibling-while-recorded-${stopPoint}`;
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					triggerTurn: true,
+				});
+				await receipt.admitted;
+
+				await awaitHoldBeforeRequest(hold, recorder, 0, `Row 8 sibling while recorded (${stopPoint})`, "main");
+				expect(recorder.requests).toHaveLength(0);
+
+				await moveToSibling(manager);
+				hold.release();
+
+				if (!PLAIN_CONTROL) {
+					await expect(receipt.durable).rejects.toThrow(/no longer written here|journal|sibling|aborted/i);
+				}
+
+				model.releaseAll();
+				await session.waitForIdle();
+				assertNoUndurableExposure(recorder, cardText);
+				const siblingPrompt = `row8-sibling-after-${stopPoint}`;
+				await session.prompt(siblingPrompt);
+				await session.waitForIdle();
+				expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(siblingPrompt);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 9: Esc and `/new` while queued
+	// =========================================================================
+	describe("Row 9: Esc and /new while queued never show the confirmed message and reject its receipt", () => {
+		const actions: ReadonlyArray<{
+			name: string;
+			act: (session: AgentSession) => Promise<unknown>;
+		}> = [
+			{ name: "Esc (user interrupt)", act: session => session.abort({ reason: USER_INTERRUPT_LABEL }) },
+			{ name: "/new (newSession)", act: session => session.newSession() },
+		];
+
+		for (const { name, act } of actions) {
+			for (const deliverAs of ["steer", "followUp", "nextTurn", "aside"] as const) {
+				it(`${name} while ${deliverAs} is queued drops it without showing it and rejects receipt`, async () => {
+					const { session, manager, recorder, model, send } = await startHarness();
+					const cardText = `row9-${deliverAs}-${name}`;
+
+					const running = session.prompt("row9-running-turn");
+					await model.arrived(0);
+					const receipt = send(makeCard(cardText), {
+						binding: manager.getJournalBinding(),
+						deliverAs,
+						triggerTurn: true,
+					});
+					await receipt.admitted;
+
+					await act(session);
+					// Release model so any un-withdrawn plain control turn settles fast instead of timing out.
+					model.releaseAll();
+					await running;
+					await session.waitForIdle();
+					if (!PLAIN_CONTROL) {
+						await expect(receipt.durable).rejects.toThrow();
+					}
+					for (const req of recorder.requests) {
+						expect(req.serialized).not.toContain(cardText);
+					}
+					await assertAbsentLiveAndRestart(session, manager, cardText);
+				});
+			}
+		}
+	});
+
+	// =========================================================================
+	// Row 10: Side question and branch summary during the wait
+	// =========================================================================
+	describe("Row 10: side question and branch summary wait until confirmed row is durable", () => {
+		for (const stopPoint of STOP_POINTS) {
+			it(`ephemeral side turn waits at ${stopPoint} before sending to provider`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness({
+					sideReplyText: "ephemeral side answer",
+				});
+				const cardText = `row10-side-turn-${stopPoint}`;
+
+				model.releaseAll();
+				await session.prompt("row10-side-seed");
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+
+				const requestsBefore = recorder.requests.length;
+				const sideTurn = session.runEphemeralTurn({ promptText: "a side question during wait" });
+
+				await awaitHoldBeforeRequest(hold, recorder, requestsBefore, `Row 10 side question (${stopPoint})`, "side");
+				await expectStillHeld(recorder, requestsBefore, `Row 10 side question (${stopPoint})`, "side");
+
+				hold.release();
+				await receipt.durable;
+				const answerResult = await sideTurn;
+				expect(answerResult.replyText).toBe("ephemeral side answer");
+				expect(recorder.countSince(requestsBefore, "side")).toBe(1);
+				assertNoUndurableExposure(recorder, cardText, requestsBefore);
+
+				await assertLiveAndRestartOrder(session, manager, ["row10-side-seed", cardText]);
+			});
+
+			it(`branch summary waits at ${stopPoint} before sending to provider`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness({
+					sideReplyText: "branch summary answer",
+				});
+				const cardText = `row10-branch-summary-${stopPoint}`;
+
+				model.releaseAll();
+				await session.prompt("row10-branch-seed");
+				const targetEntry = manager
+					.getEntries()
+					.find(entry => entry.type === "message" && entry.message.role === "assistant");
+				if (!targetEntry) throw new Error("Expected assistant entry as branch target");
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+
+				const requestsBefore = recorder.requests.length;
+				const navigating = session.navigateTree(targetEntry.id, { summarize: true });
+
+				await awaitHoldBeforeRequest(
+					hold,
+					recorder,
+					requestsBefore,
+					`Row 10 branch summary (${stopPoint})`,
+					"side",
+				);
+				await expectStillHeld(recorder, requestsBefore, `Row 10 branch summary (${stopPoint})`, "side");
+
+				hold.release();
+				await receipt.durable;
+				const result = await navigating;
+				expect(result.cancelled).toBe(false);
+				expect(result.summaryEntry?.summary).toContain("branch summary answer");
+				expect(recorder.countSince(requestsBefore, "side")).toBe(1);
+				assertNoUndurableExposure(recorder, cardText, requestsBefore);
+
+				await manager.flush();
+				const resumed = await SessionManager.open(manager.getSessionFile()!, undefined, new FileSessionStorage());
+				try {
+					expect(JSON.stringify(resumed.buildSessionContext().messages)).toContain("branch summary answer");
+				} finally {
+					await resumed.close();
+				}
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 11: No confirmed message (base parity)
+	// =========================================================================
+	describe("Row 11: ordinary prompts and sendMessage keep base parity with zero syncDurable calls", () => {
+		it("runs user prompts, plain sendMessage (idle and busy steer), and side turns with store sync stalled and zero syncDurable calls", async () => {
+			const { session, manager, storage, recorder, model, pi, errors } = await startHarness({
+				sideReplyText: "base parity side reply",
+			});
+
+			// Hold syncDurable for the entire test: ordinary operations must never wait on or call it.
+			const syncHold = storage.holdAt("sync", "");
+
+			const turn0 = session.prompt("row11-user-prompt-1");
+			await model.arrived(0);
+			pi.sendMessage(makeCard("row11-plain-steer"), { deliverAs: "steer", triggerTurn: true });
+			await setImmediate();
+			model.reply(0, "reply-0");
+			await model.arrived(1);
+			expect(recorder.requests[1]!.serialized).toContain("row11-plain-steer");
+			model.reply(1, "reply-1");
+			await turn0;
+			await session.waitForIdle();
+
+			model.releaseAll();
+			pi.sendMessage(makeCard("row11-plain-custom-idle"));
+			await session.waitForAdmittedSubmissions();
+			await session.prompt("row11-user-prompt-2");
+			const sideResult = await session.runEphemeralTurn({ promptText: "row11-side-question" });
+
+			expect(sideResult.replyText).toBe("base parity side reply");
+			expect(storage.syncCalls).toBe(0);
+			expect(recorder.countSince(0, "main")).toBe(3);
+			expect(recorder.countSince(0, "side")).toBe(1);
+			await assertLiveAndRestartOrder(session, manager, [
+				"row11-user-prompt-1",
+				"reply-0",
+				"row11-plain-steer",
+				"reply-1",
+				"row11-plain-custom-idle",
+				"row11-user-prompt-2",
+			]);
+			expect(errors).toEqual([]);
+			syncHold.release();
+		});
+	});
+
+	// =========================================================================
+	// Row 12: Advisor (including overflow compaction) and auto-learn capture during wait
+	// =========================================================================
+	describe("Row 12: advisor, advisor overflow compaction, and auto-learn capture wait until durable", () => {
+		function advisorUsageAnchor(advisorModel: Model<Api>, timestamp: number): AssistantMessage {
+			return {
+				role: "assistant",
+				content: [{ type: "text", text: "prior advisor review" }],
+				api: advisorModel.api,
+				provider: advisorModel.provider,
+				model: advisorModel.id,
+				usage: {
+					input: 200,
+					output: 150,
+					cacheRead: ADVISOR_CACHE_READ_TOKENS,
+					cacheWrite: 0,
+					totalTokens: ADVISOR_CACHE_READ_TOKENS + 350,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp,
+			};
+		}
+
+		for (const stopPoint of STOP_POINTS) {
+			it(`advisor turn waits at ${stopPoint} until the confirmed row is durable`, async () => {
+				const started: { harness?: BarrierHarness } = {};
+				let advisorCallIndex = 0;
+				const firstAdvisorArrived = Promise.withResolvers<void>();
+				const releaseFirstAdvisor = Promise.withResolvers<void>();
+				cleanup.defer(() => releaseFirstAdvisor.resolve());
+
+				const advisorMock = createMockModel({
+					provider: "anthropic",
+					handler: async context => {
+						const callNum = advisorCallIndex++;
+						const durability = started.harness!.storage.snapshotDurability();
+						started.harness!.recorder.record("advisor", context.messages, "", durability);
+						if (callNum === 0) {
+							firstAdvisorArrived.resolve();
+							await releaseFirstAdvisor.promise;
+							return {
+								content: [
+									{ type: "toolCall", id: "adv-tc-1", name: "probe_read", arguments: { path: "a.ts" } },
+								],
+							};
+						}
+						return { content: ["advisor reviewed after durability"] };
+					},
+				});
+
+				const harness = await startHarness({
+					settingsOverrides: {
+						"advisor.syncBacklog": "off",
+						modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+					},
+					advisorTools: [advisorProbeTool],
+					advisorConfigs: [{ name: "reviewer", tools: ["probe_read"] }],
+					advisorStreamFn: async (requestModel, context, streamOptions) =>
+						dispatchWhenOpen(streamOptions?.beforeDispatch, streamOptions?.signal, () =>
+							advisorMock.stream(requestModel, context, streamOptions),
+						),
+				});
+				started.harness = harness;
+				const { session, manager, storage, recorder, model, send } = harness;
+				expect(session.setAdvisorEnabled(true)).toBe(true);
+				const advisor = session.getAdvisorAgent();
+				if (!advisor) throw new Error("Expected active advisor agent");
+
+				// Finish a primary turn cleanly so the advisor's review call 0 is in flight while the main session is idle.
+				model.releaseAll();
+				await session.prompt("row12-advisor-seed");
+				await firstAdvisorArrived.promise;
+
+				// Record an unconfirmed idle confirmed card while the advisor is about to issue its next request.
+				const cardText = `row12-advisor-turn-${stopPoint}`;
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+
+				const requestsBeforeAdvisorStep = recorder.requests.length;
+				releaseFirstAdvisor.resolve();
+
+				// Advisor executes probe_read and tries to dispatch call 1; it must wait at the durability barrier.
+				await awaitHoldBeforeRequest(
+					hold,
+					recorder,
+					requestsBeforeAdvisorStep,
+					`Row 12 advisor turn (${stopPoint})`,
+					"advisor",
+				);
+				await expectStillHeld(recorder, requestsBeforeAdvisorStep, `Row 12 advisor turn (${stopPoint})`, "advisor");
+
+				hold.release();
+				await receipt.durable;
+				const secondAdvisorCall = await recorder.nextRequest(requestsBeforeAdvisorStep, "advisor");
+				expect(secondAdvisorCall.durableAtArrival(cardText)).toBe(true);
+				expect(await session.waitForAdvisorCatchup(5_000)).toBe(true);
+				assertNoUndurableExposure(recorder, cardText);
+			});
+
+			it(`advisor overflow compaction waits at ${stopPoint} until the confirmed row is durable`, async () => {
+				registerMockApi();
+				const started: { harness?: BarrierHarness } = {};
+				let advisorCallIndex = 0;
+				const firstAdvisorArrived = Promise.withResolvers<void>();
+				const releaseFirstAdvisor = Promise.withResolvers<void>();
+				cleanup.defer(() => releaseFirstAdvisor.resolve());
+
+				const advisorMock = createMockModel({
+					id: "advisor-overflow-mock",
+					provider: "anthropic",
+					contextWindow: ADVISOR_CONTEXT_WINDOW,
+					handler: async context => {
+						const serialized = JSON.stringify(context.messages);
+						const isCompaction = serialized.includes("<conversation>");
+						started.harness!.recorder.record(
+							isCompaction ? "advisor-compaction" : "advisor",
+							context.messages,
+							"",
+							started.harness!.storage.snapshotDurability(),
+						);
+						if (!isCompaction && advisorCallIndex++ === 0) {
+							firstAdvisorArrived.resolve();
+							await releaseFirstAdvisor.promise;
+							return {
+								content: ["first advisor review done"],
+								usage: {
+									input: 200,
+									output: 150,
+									cacheRead: ADVISOR_CACHE_READ_TOKENS,
+									cacheWrite: 0,
+									totalTokens: ADVISOR_CACHE_READ_TOKENS + 350,
+								},
+							};
+						}
+						return {
+							content: [isCompaction ? "bounded advisor summary" : "advisor reviewed after compact"],
+						};
+					},
+				});
+
+				const harness = await startHarness({
+					settingsOverrides: {
+						"advisor.syncBacklog": "off",
+						"compaction.enabled": true,
+						"compaction.methodOrder": ["soft"],
+						"contextPromotion.enabled": false,
+					},
+					advisorStreamFn: async (requestModel, context, streamOptions) =>
+						dispatchWhenOpen(streamOptions?.beforeDispatch, streamOptions?.signal, () =>
+							advisorMock.stream(requestModel, context, streamOptions),
+						),
+				});
+				started.harness = harness;
+				const { session, manager, storage, recorder, model, send } = harness;
+				vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([advisorMock]);
+				vi.spyOn(session.modelRegistry, "getApiKey").mockResolvedValue("test-key");
+				session.settings.setModelRole("advisor", `${advisorMock.provider}/${advisorMock.id}`);
+				expect(session.setAdvisorEnabled(true)).toBe(true);
+				const advisor = session.getAdvisorAgent();
+				if (!advisor) throw new Error("Expected active advisor agent");
+
+				// Seed one earlier low-usage turn so review 0 does not compact, while review 0's high-usage reply causes
+				// review 1 to overflow the advisor window and run overflow compaction.
+				advisor.state.messages.push(
+					{ role: "user", content: "earlier advisor delta", timestamp: Date.now() - 3_000 },
+					{
+						...advisorUsageAnchor(advisorMock, Date.now() - 2_000),
+						usage: {
+							input: 10,
+							output: 10,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 20,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+					},
+				);
+
+				// Turn 0 starts advisor call 0 (held in flight); turn 1 queues review 1 while main returns to idle.
+				model.releaseAll();
+				await session.prompt("row12-overflow-seed-1");
+				await firstAdvisorArrived.promise;
+				await session.prompt("row12-overflow-seed-2");
+
+				const cardText = `row12-advisor-overflow-${stopPoint}`;
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+
+				const requestsBeforeCompaction = recorder.requests.length;
+				releaseFirstAdvisor.resolve();
+				await awaitHoldBeforeRequest(
+					hold,
+					recorder,
+					requestsBeforeCompaction,
+					`Row 12 advisor overflow compaction (${stopPoint})`,
+					"advisor-compaction",
+				);
+				await expectStillHeld(
+					recorder,
+					requestsBeforeCompaction,
+					`Row 12 advisor overflow compaction (${stopPoint})`,
+					"advisor-compaction",
+				);
+
+				hold.release();
+				await receipt.durable;
+				const compactionCall = await recorder.nextRequest(requestsBeforeCompaction, "advisor-compaction");
+				expect(compactionCall.durableAtArrival(cardText)).toBe(true);
+				expect(await session.waitForAdvisorCatchup(5_000)).toBe(true);
+				assertNoUndurableExposure(recorder, cardText);
+			});
+
+			it(`auto-learn capture waits at ${stopPoint} before sending to provider`, async () => {
+				await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+				await Bun.write(dir.join("probe.txt"), "hello from probe\n");
+				const storage = new ScriptedSyncStorage();
+				const manager = SessionManager.create(dir.path(), dir.join("sessions"), storage);
+				const recorder = new RequestRecorder();
+				const modelRegistry = new ModelRegistry(auth, dir.join("models.yml"));
+				const gatewayModel = modelRegistry.find("anthropic", "claude-opus-5-5");
+				if (!gatewayModel) throw new Error("Expected gateway claude-opus-5-5 model");
+
+				let gatewayTurn = 0;
+				const captureCall0Arrived = Promise.withResolvers<void>();
+				const releaseCaptureCall0 = Promise.withResolvers<void>();
+				cleanup.defer(() => releaseCaptureCall0.resolve());
+
+				const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+					asGlobalFetch(async (input, init) => {
+						if (String(input) !== `${GATEWAY}/v1/messages`) {
+							throw new Error(`Unexpected request to ${String(input)}`);
+						}
+						gatewayTurn++;
+						const bodyText = requestBodyText(init) ?? "{}";
+						const surface: RequestSurface = gatewayTurn >= 3 ? "autolearn" : "main";
+						const file = manager.getSessionFile();
+						const transcript = file && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+						recorder.record(surface, bodyText, transcript, storage.snapshotDurability());
+						if (gatewayTurn === 1) {
+							return toolCallAnswer(1, "read", { path: dir.join("probe.txt") }, { cacheWriteTokens: 100 });
+						}
+						if (gatewayTurn === 2) {
+							return answer(2, { cacheWriteTokens: 100 });
+						}
+						if (gatewayTurn === 3) {
+							captureCall0Arrived.resolve();
+							// Hold capture turn 0 open; returning a tool call drives capture turn 1 after our confirmed row is recorded.
+							return heldOpen(
+								toolCallAnswer(3, "read", { path: dir.join("probe.txt") }, { cacheWriteTokens: 100 }),
+								releaseCaptureCall0.promise,
+							);
+						}
+						return answer(gatewayTurn, { cacheWriteTokens: 100 });
+					}),
+				);
+				cleanup.defer(() => fetchSpy.mockRestore());
+
+				const sdkRuntime = new ExtensionRuntime();
+				let loaded: ExtensionAPI | undefined;
+				const sdkExtension = await loadExtensionFromFactory(
+					pi => {
+						loaded = pi;
+					},
+					dir.path(),
+					new EventBus(),
+					sdkRuntime,
+					"confirmed-barrier-sdk-probe",
+				);
+				const { session } = await createAgentSession({
+					...gatewaySessionOptions(dir),
+					sessionManager: manager,
+					authStorage: auth,
+					modelRegistry,
+					settings: Settings.isolated({
+						"compaction.enabled": false,
+						"todo.enabled": false,
+						"autolearn.enabled": true,
+						"autolearn.autoContinue": true,
+						"autolearn.minToolCalls": 1,
+					}),
+					model: gatewayModel,
+					skills: [],
+					preloadedExtensions: {
+						extensions: [sdkExtension],
+						errors: [],
+						runtime: sdkRuntime,
+					},
+				});
+				cleanup.adopt(session, started => started.dispose());
+				cleanup.defer(() => storage.resume());
+
+				await initializeExtensions(session, {
+					reportSendError: () => {},
+					reportRuntimeError: () => {},
+					drainSends: false,
+				});
+				const pi = loaded;
+				const confirmedSend = pi?.sendMessageConfirmed;
+				if (!PLAIN_CONTROL && !confirmedSend) {
+					throw new Error("Expected SDK session to wire sendMessageConfirmed");
+				}
+
+				// Primary turn executes 1 tool call and finishes; AutoLearnController launches capture turn 0 while main is idle.
+				await session.prompt("read probe.txt and finish");
+				await captureCall0Arrived.promise;
+
+				// Record an unconfirmed idle confirmed card while capture turn 0 is held open.
+				const cardText = `row12-autolearn-${stopPoint}`;
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = PLAIN_CONTROL
+					? {
+							admitted: session.sendCustomMessage(makeCard(cardText)).then(() => undefined),
+							durable: Promise.resolve({
+								binding: manager.getJournalBinding(),
+								entryId: "plain",
+							} as DurableEntry),
+						}
+					: confirmedSend!(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+				const requestsBeforeCaptureNext = recorder.requests.length;
+				releaseCaptureCall0.resolve();
+
+				// Capture receives the tool result and tries to dispatch capture call 1; it must wait until durable.
+				await awaitHoldBeforeRequest(
+					hold,
+					recorder,
+					requestsBeforeCaptureNext,
+					`Row 12 auto-learn capture (${stopPoint})`,
+					"autolearn",
+				);
+				await expectStillHeld(
+					recorder,
+					requestsBeforeCaptureNext,
+					`Row 12 auto-learn capture (${stopPoint})`,
+					"autolearn",
+				);
+
+				hold.release();
+				await receipt.durable;
+				const captureNextCall = await recorder.nextRequest(requestsBeforeCaptureNext, "autolearn");
+				expect(captureNextCall.durableAtArrival(cardText)).toBe(true);
+				assertNoUndurableExposure(recorder, cardText);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 13: A send made inside a `session_start` handler
+	// =========================================================================
+	describe("Row 13: a session_start send is admitted at once and taken after startup, in base's order", () => {
+		type Delivery = Omit<ConfirmedMessageOptions, "binding">;
+		const sends: ReadonlyArray<{ name: string; delivery: Delivery }> = [
+			{ name: "with a turn", delivery: { triggerTurn: true } },
+			{ name: "without a turn", delivery: {} },
+		];
+
+		/** An extension whose `session_start` handler sends `cardText`, between any plain sends, and returns on admission. */
+		function startupSender(
+			cardText: string,
+			delivery: Delivery,
+			around: { before?: string; after?: string } = {},
+		): { extension: ExtensionFactory; sent: Promise<{ receipt: MessageReceipt; rowsAtAdmission: number }> } {
+			const sent = Promise.withResolvers<{ receipt: MessageReceipt; rowsAtAdmission: number }>();
+			return {
+				sent: sent.promise,
+				extension: pi => {
+					pi.on("session_start", async (_event, ctx) => {
+						const binding = ctx.sessionManager.getJournalBinding();
+						if (around.before) void pi.sendMessage(makeCard(around.before));
+						const receipt = sendFromHandler(pi, makeCard(cardText), { binding, ...delivery });
+						if (around.after) void pi.sendMessage(makeCard(around.after));
+						await receipt.admitted;
+						sent.resolve({ receipt, rowsAtAdmission: ctx.sessionManager.getEntries().filter(isProbe).length });
+					});
+				},
+			};
+		}
+
+		for (const { name, delivery } of sends) {
+			it(`${name}: the handler returns on admission, and the card keeps its place among the held sends`, async () => {
+				const cardText = "row13-order-card";
+				const before = "row13-order-plain-before";
+				const after = "row13-order-plain-after";
+				const { extension, sent } = startupSender(cardText, delivery, { before, after });
+				const { session, manager, recorder, model, errors } = await startHarness({
+					extension,
+					afterStartupDiscovery: started => {
+						started.sessionManager.appendCustomEntry("startup-discovered");
+					},
+				});
+				const { receipt, rowsAtAdmission } = await sent;
+				expect(rowsAtAdmission).toBe(0);
+
+				model.releaseAll();
+				await session.extensionRunner?.sends.drain();
+				await receipt.durable;
+				await session.waitForIdle();
+				const recorded = manager.getEntries().flatMap(entry => {
+					if (entry.type === "custom_message" && isProbe(entry)) return [entry.content];
+					return entry.type === "custom" && entry.customType === "startup-discovered" ? [entry.customType] : [];
+				});
+				expect(recorded).toEqual(["startup-discovered", before, cardText, after]);
+				// An ordinary card alone writes no session file: the restart check needs the turn's rows.
+				if (!delivery.triggerTurn) await session.prompt("row13-order-prompt");
+				await assertLiveAndRestartOrder(session, manager, [before, cardText, after]);
+				expect(recorder.requests[0]!.serialized.split(cardText)).toHaveLength(2);
+				expect(errors).toEqual([]);
+			});
+
+			for (const stopPoint of STOP_POINTS) {
+				it(`${name}: the first request waits at ${stopPoint} until the card's row is durable`, async () => {
+					const cardText = `row13-barrier-${stopPoint}-card`;
+					const label = `Row 13 ${name} (${stopPoint})`;
+					const storage = new ScriptedSyncStorage();
+					const hold = storage.holdAt(stopPoint, cardText);
+					const { extension, sent } = startupSender(cardText, delivery);
+					const { session, manager, recorder, model, errors } = await startHarness({ extension, storage });
+					const { receipt } = await sent;
+
+					let prompt: Promise<unknown> | undefined;
+					if (!delivery.triggerTurn) {
+						// The send of a card that starts no turn settles once its row is recorded.
+						await session.extensionRunner?.sends.drain();
+						prompt = session.prompt("row13-barrier-prompt");
+					}
+					await awaitHoldBeforeRequest(hold, recorder, 0, label, "main");
+					await expectStillHeld(recorder, 0, label, "main");
+					expect(Bun.peek.status(receipt.durable)).toBe("pending");
+
+					hold.release();
+					await model.arrived(0);
+					const entry = await receipt.durable;
+					expect(recorder.requests[0]!.serialized).toContain(cardText);
+					expect(recorder.requests[0]!.durableAtArrival(cardText)).toBe(true);
+					model.releaseAll();
+					await prompt;
+					await session.waitForIdle();
+					expect(storedProbes(manager)).toMatchObject([{ id: entry.entryId, content: cardText }]);
+					await assertLiveAndRestartOrder(session, manager, [cardText]);
+					expect(errors).toEqual([]);
+				});
+			}
+		}
+
+		const endings: ReadonlyArray<{
+			name: string;
+			end: (session: AgentSession) => unknown;
+			startupError?: string;
+		}> = [
+			{ name: "the session is disposed", end: session => session.dispose() },
+			{ name: "the user interrupts", end: session => session.abort({ reason: USER_INTERRUPT_LABEL }) },
+			{ name: "/new replaces the journal", end: session => session.newSession() },
+			{
+				name: "the startup fails",
+				end: () => {
+					throw new Error("startup discovery failed");
+				},
+				startupError: "startup discovery failed",
+			},
+		];
+		for (const { name: ending, end, startupError } of endings) {
+			for (const { name, delivery } of sends) {
+				it(`${name}: rejects durable and records no row when ${ending} before the hold opens`, async () => {
+					const cardText = "row13-ended-card";
+					const { extension, sent } = startupSender(cardText, delivery);
+					let started: AgentSession | undefined;
+					let firstJournal: string | undefined;
+					const starting = startHarness({
+						extension,
+						afterStartupDiscovery: async session => {
+							started = session;
+							firstJournal = session.sessionManager.getSessionFile();
+							await end(session);
+						},
+					});
+					if (startupError) await expect(starting).rejects.toThrow(startupError);
+					else (await starting).model.releaseAll();
+					if (!started) throw new Error("Expected startup to reach discovery");
+					const { receipt } = await sent;
+					await started.extensionRunner?.sends.drain();
+					await started.waitForIdle();
+
+					if (!PLAIN_CONTROL) await expect(receipt.durable).rejects.toThrow();
+					expect(JSON.stringify(started.messages)).not.toContain(cardText);
+					expect(started.sessionManager.getEntries().filter(isProbe)).toEqual([]);
+					for (const file of [firstJournal, started.sessionManager.getSessionFile()]) {
+						if (file && fs.existsSync(file)) expect(fs.readFileSync(file, "utf8")).not.toContain(cardText);
+					}
+				});
+			}
+		}
+	});
+});

@@ -69,15 +69,18 @@ export interface ConfirmedMessageOptions {
 /** What became of a confirmed message. A promise left unobserved raises no unhandled rejection. */
 export interface MessageReceipt {
 	/**
-	 * Resolves once the session has accepted the message and appended its withheld row. Rejects, with `durable`, when
-	 * the session cannot take it: disposed, unable to confirm rows, or already on another journal.
+	 * Resolves once the session has accepted the message: into its queue or turn, or at once for a send the host holds
+	 * until its `session_start` or `resources_discover` handlers return. It says nothing about a row. Rejects, with
+	 * `durable`, when the session cannot take the message: disposed, unable to confirm rows, or already on another
+	 * journal.
 	 */
 	readonly admitted: Promise<void>;
 	/**
-	 * Resolves once the journal durably holds the message's row, before any model request can read its words and
-	 * without waiting for any turn. Rejects when the store fails or the session leaves the journal first. After a store
-	 * failure, confirming that original row with `confirmEntry` while this session still owns `binding` releases its
-	 * single context insertion with no duplicate send.
+	 * Resolves once the journal durably holds the recorded row (for a busy session, after a turn takes it) and before
+	 * any model request of the session sends it. A held send settles it only after those handlers return, so such a
+	 * handler must not await it. Rejects when the message is withdrawn before recording (Esc/abort, `/new`, switch,
+	 * tree move, sibling recovery), when the startup that holds it fails, or when the session leaves the journal or
+	 * disposes first.
 	 */
 	readonly durable: Promise<DurableEntry>;
 }
