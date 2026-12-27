@@ -406,9 +406,10 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		} else if (arg === "--resume-in-cwd") {
 			result.resumeInCwd = true;
 		} else if (arg === "--allow-unleased-resume") {
-			result.allowUnleasedResume = true;
-		} else if (arg.startsWith("--allow-unleased-resume=")) {
-			result.allowUnleasedResume = arg.slice("--allow-unleased-resume=".length);
+			// `--allow-unleased-resume=<session id>` consents to that session alone; bare, to whatever this command
+			// opens. The id travels inline only — the loop above has already split it off as the next token, so it
+			// is taken here rather than left behind, and a bare flag never swallows the token that follows it.
+			result.allowUnleasedResume = equalsValueIndex === i + 1 ? args[++i] : true;
 		} else if (arg === "--from-claude") {
 			result.fromClaude = true;
 		} else if (arg === "--from-codex") {
