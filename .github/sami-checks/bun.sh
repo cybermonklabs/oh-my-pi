@@ -6,9 +6,10 @@
 #                 gate kit's place_addon checks.
 # bun.sh chrome   the Chrome for Testing build the tree's puppeteer-core pins (chrome.ts), as
 #                 PUPPETEER_EXECUTABLE_PATH for the later steps: the browser tests run against the
-#                 Chrome the tree targets. The runner's own google-chrome launches with the tree's
-#                 --enable-features=WebMCPTesting,DevToolsWebMCPSupport and still gives pages no
-#                 WebMCP (9 browser-webmcp tests failed on it in runs 45231893264 and 45245119907).
+#                 Chrome the tree targets. The runner's own google-chrome gave pages no WebMCP when
+#                 the tree's flags were --enable-features=WebMCPTesting,DevToolsWebMCPSupport (9
+#                 browser-webmcp tests failed on it in runs 45231893264 and 45245119907); launch.ts
+#                 now adds WebMCP, which Chrome 157 no longer implies from WebMCPTesting.
 set -euo pipefail
 case "${1:-install}" in
 install)
