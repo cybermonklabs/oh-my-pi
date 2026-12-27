@@ -102,6 +102,8 @@ describe("ptree signal abort handling", () => {
 	it.each(["kill", "dispose"] as const)(
 		"does not trigger unhandledRejection when %s ends the process before anyone waits",
 		async how => {
+			// The process exits from the kill while nobody waits on it yet: a caller
+			// that waits later, or never, must not get its exit as an unhandled rejection.
 			const child = await expectNoUnhandledRejection(async () => {
 				const child = spawn(IDLE);
 				// The child must be running when the kill lands; a child that never started would pass the
