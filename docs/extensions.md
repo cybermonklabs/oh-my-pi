@@ -455,6 +455,7 @@ pi.on("session_start", async (_event, ctx) => {
 - Ordinary `sendMessage`, prompts, and sessions with no pending confirmed row return from the barrier synchronously with zero `fsync` calls and zero extra microtasks.
 - Known limit: when the session has left a confirmed message before its row was durable, an ordinary message with the same `customType` and the same millisecond timestamp is taken for that one, and each request that carries it ends with an error until the process restarts.
 - Known limit: do not send the types the session keeps for itself (`plan-mode-context`, `vibe-mode-context` and the prewalk nudge) as a confirmed message: the session writes no row of one that a turn takes, so `durable` does not settle and the next request waits until it is aborted.
+- Known limit: A confirmation that has to rewrite the whole file waits in the session's own write queue. The first confirmation of a journal does, since it stores the journal's id, and so does one after an edit in place. An ordinary `flush()` can hold that queue for as long as another session's write on the same store hangs. An extension should confirm an entry of its own before a message depends on it.
 
 `pi.sendUserMessage(content, { deliverAs })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;

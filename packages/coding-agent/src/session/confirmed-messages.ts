@@ -358,7 +358,7 @@ export class ConfirmedMessages {
 			const startedAt = Date.now();
 			const entryId = card.entryId!;
 			let failure = new Error(`The session's journal does not hold the entry ${entryId}`);
-			// A transition can leave the journal of the row and come back to it: its end decides (`sweep`).
+			// A transition can leave the journal of the row and come back to it: its end decides. Outside one, `sweep` does.
 			if (this.#holdsRow(entryId)) {
 				try {
 					const entry = await sessionManager.withHistory(() => sessionManager.getEntry(entryId));
@@ -376,7 +376,7 @@ export class ConfirmedMessages {
 					if (error instanceof EntryChangedError) continue;
 					failure = toError(error);
 				}
-			}
+			} else this.sweep();
 			if (disposed.aborted) {
 				card.durable.reject(failure);
 				return;

@@ -4270,34 +4270,43 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 			return file;
 		}
 
-		it("answers the next prompt, and rejects the receipt", async () => {
-			const harness = await startHarness();
-			const { session, manager, storage, recorder, model, send } = harness;
-			const cardText = "row31-card";
-			await seed(harness, "row31-seed");
-			const source = manager.getSessionFile();
-			storage.holdAt("sync", cardText);
-			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
-			await receipt.admitted;
-			await flush(30);
-			const row = manager.getEntries().find(entry => JSON.stringify(entry).includes(cardText))!;
-			expect(await session.switchSession(await journalOfEveryId())).toBe(true);
-			expect(() => manager.getEntry(row.id)).toThrow(SessionHistoryNotLoadedError);
-			storage.resume();
+		for (const { name, loaded } of [
+			{ name: "answers the next prompt, and rejects the receipt", loaded: false },
+			{ name: "does so when something else loads the whole history before the next try", loaded: true },
+		]) {
+			it(name, async () => {
+				const harness = await startHarness();
+				const { session, manager, storage, recorder, model, send } = harness;
+				const cardText = "row31-card";
+				await seed(harness, "row31-seed");
+				const source = manager.getSessionFile();
+				storage.holdAt("sync", cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+				await flush(30);
+				const row = manager.getEntries().find(entry => JSON.stringify(entry).includes(cardText))!;
+				expect(await session.switchSession(await journalOfEveryId())).toBe(true);
+				expect(() => manager.getEntry(row.id)).toThrow(SessionHistoryNotLoadedError);
+				if (loaded) {
+					await manager.loadHistory();
+					expect(manager.getEntry(row.id)).toBeUndefined();
+				}
+				storage.resume();
 
-			const next = session.prompt("row31-next-prompt");
-			const answered = await Promise.race([
-				model.arrived(1).then(() => "sent"),
-				Bun.sleep(3_000).then(() => "still held"),
-			]);
-			model.releaseAll();
-			if (answered !== "sent") await session.abort({ reason: USER_INTERRUPT_LABEL });
-			await next;
-			expect(answered).toBe("sent");
-			assertNoUndurableExposure(recorder, cardText);
-			if (!PLAIN_CONTROL) await expect(receipt.durable).rejects.toThrow();
-			expect(storedCopies([source], cardText)).toBe(1);
-			expect(storedCopies([manager.getSessionFile()], cardText)).toBe(0);
-		});
+				const next = session.prompt("row31-next-prompt");
+				const answered = await Promise.race([
+					model.arrived(1).then(() => "sent"),
+					Bun.sleep(3_000).then(() => "still held"),
+				]);
+				model.releaseAll();
+				if (answered !== "sent") await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await next;
+				expect(answered).toBe("sent");
+				assertNoUndurableExposure(recorder, cardText);
+				if (!PLAIN_CONTROL) await expect(receipt.durable).rejects.toThrow();
+				expect(storedCopies([source], cardText)).toBe(1);
+				expect(storedCopies([manager.getSessionFile()], cardText)).toBe(0);
+			});
+		}
 	});
 });

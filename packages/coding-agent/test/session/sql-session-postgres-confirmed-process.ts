@@ -1,7 +1,8 @@
 /**
- * A session on PostgreSQL in a process of its own, for `sql-session-postgres-confirmed.test.ts`. argv[2] is a JSON
- * {@link SessionProcessConfig}. The process opens its store as the CLI does (with claims), creates the session or
- * resumes `file`, and writes one JSON line for each thing that happens:
+ * A session on PostgreSQL in a process of its own, for `sql-session-postgres-confirmed.test.ts`.
+ * `CONFIRMED_SESSION_CONFIG` is a JSON {@link SessionProcessConfig}: other processes can read arguments, and it holds a
+ * connection string. The process opens its store as the CLI does (with claims), creates the session or resumes `file`,
+ * and writes one JSON line for each thing that happens:
  *
  * - `ready`: the session's `file` and `sessionId`;
  * - `receipt`: a confirmed row is durable (`entryId`), or `rejected` with `error`;
@@ -62,7 +63,7 @@ export type SessionCommand =
 const PLAIN_CONTROL = process.env.CONFIRMED_BARRIER_CONTROL === "plain";
 
 if (import.meta.main) {
-	const config = JSON.parse(process.argv[2]!) as SessionProcessConfig;
+	const config = JSON.parse(process.env.CONFIRMED_SESSION_CONFIG!) as SessionProcessConfig;
 	const report = (event: SessionEvent): void => {
 		process.stdout.write(`${JSON.stringify(event)}\n`);
 	};

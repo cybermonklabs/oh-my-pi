@@ -46,7 +46,7 @@ class SessionProcess implements AsyncDisposable {
 	#ended = false;
 
 	constructor(config: SessionProcessConfig) {
-		this.#child = Bun.spawn([process.execPath, PROCESS_SCRIPT, JSON.stringify(config)], {
+		this.#child = Bun.spawn([process.execPath, PROCESS_SCRIPT], {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "inherit",
@@ -55,6 +55,7 @@ class SessionProcess implements AsyncDisposable {
 				HOME: config.cwd,
 				PI_CODING_AGENT_DIR: path.join(config.cwd, "agent"),
 				PI_NO_TITLE: "1",
+				CONFIRMED_SESSION_CONFIG: JSON.stringify(config),
 			},
 		});
 		this.#read = this.#readEvents();
