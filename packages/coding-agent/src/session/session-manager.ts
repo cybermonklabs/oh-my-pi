@@ -2169,9 +2169,7 @@ export class SessionExclusiveStopError extends Error {
  */
 export class SessionDurabilityUnsupportedError extends Error {
 	constructor() {
-		super(
-			"The session cannot confirm rows: it is in-memory, or its storage implements neither syncDurable nor confirmWrites",
-		);
+		super("The session cannot confirm rows: it is in memory, or its storage cannot tell what it durably holds");
 		this.name = "SessionDurabilityUnsupportedError";
 	}
 }
@@ -2391,7 +2389,10 @@ export class SessionManager {
 	#synced: SyncedJournal | undefined;
 	/** The {@link #syncJournal} in flight, which later waiters join. */
 	#journalSync: Promise<void> | undefined;
-	/** An entry was edited in place and no full rewrite has carried the edit: the file holds an older revision of it. */
+	/**
+	 * Only a whole rewrite makes the file hold the entries as they are: one was edited in place since the last rewrite,
+	 * or a sync of the file failed.
+	 */
 	#editsUnpublished = false;
 	/** The `journalId` of the stored header. */
 	#storedJournalId: string | undefined;
@@ -9248,8 +9249,17 @@ export class SessionManager {
 
 	async #syncStoredFile(file: string): Promise<void> {
 		const storage = this.#storage;
-		if (storage.syncDurable) await storage.syncDurable(file);
-		else await storage.confirmWrites?.(file);
+		if (!storage.syncDurable) {
+			await storage.confirmWrites?.(file);
+			return;
+		}
+		try {
+			await storage.syncDurable(file);
+		} catch (error) {
+			// The kernel can drop the pages it failed to write and report the next sync of the same file as done.
+			if (this.#sessionFile === file) this.#editsUnpublished = true;
+			throw error;
+		}
 	}
 
 	/**
@@ -11529,25 +11539,9 @@ export class SessionManager {
 		tag?: string,
 		startedTurn?: boolean,
 	): string {
-		const entry = this.#customMessageEntry(
-			{ customType, content, display, details, attribution },
-			timestamp,
-			tag,
-			startedTurn,
-		);
-		this.#recordEntry(entry);
-		return entry.id;
-	}
-
-	#customMessageEntry(
-		payload: unknown,
-		timestamp: number | undefined,
-		tag: string | undefined,
-		startedTurn: boolean | undefined,
-	): CustomMessageEntry {
-		const normalized = normalizeCustomMessagePayload(payload);
+		const normalized = normalizeCustomMessagePayload<T>({ customType, content, display, details, attribution });
 		const fresh = this.#freshEntryFields();
-		return {
+		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
 			customType: normalized.customType,
 			content: normalized.content,
@@ -11563,6 +11557,8 @@ export class SessionManager {
 			// preparation / hook time from the prompt→yield anchor.
 			timestamp: timestamp !== undefined ? new Date(timestamp).toISOString() : fresh.timestamp,
 		};
+		this.#recordEntry(entry);
+		return entry.id;
 	}
 
 	/**

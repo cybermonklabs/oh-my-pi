@@ -160,19 +160,6 @@ export function isRolloverRequestEntry(entry: SessionEntry): boolean {
 	);
 }
 
-/**
- * Index in `path` of the newest request a rollover compaction can recover
- * ({@link isRolloverRequestEntry}) after `start` and before `end`, or -1.
- */
-export function newestRolloverRequest(path: readonly SessionEntry[], start: number, end: number): number {
-	for (let index = end - 1; index > start; index--) {
-		const entry = path[index]!;
-		if (!isRolloverRequestEntry(entry)) continue;
-		return index;
-	}
-	return -1;
-}
-
 function hasLegacySnapcompactFrames(archive: snapcompact.Archive): boolean {
 	return archive.frames.some(frame => frame.font === undefined && frame.variant === undefined);
 }
@@ -923,8 +910,12 @@ export function buildSessionContext(
 			compaction.details.kind === "experimental-context-rollover"
 		) {
 			const firstKeptIdx = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-			const request = newestRolloverRequest(path, resetBoundaryIdx, compactionIdx);
-			if (request !== -1 && request < firstKeptIdx) appendMessage(path[request]!);
+			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
+				const entry = path[i];
+				if (!isRolloverRequestEntry(entry)) continue;
+				if (i < firstKeptIdx) appendMessage(entry);
+				break;
+			}
 		}
 
 		// Native replacement history supplies the model's kept turns; the collapsed display still renders the
@@ -1266,8 +1257,12 @@ function contextValuePicks(path: readonly SessionEntry[]): Set<number> {
 	});
 	for (const index of [thinking, tier, mode, reset, ...models.values()]) if (index !== -1) picks.add(index);
 	if (!explicitDefault && assistant !== -1) picks.add(assistant);
-	const request = newestRolloverRequest(path, reset, path.length);
-	if (request !== -1) picks.add(request);
+	for (let index = path.length - 1; index > reset; index--) {
+		if (isRolloverRequestEntry(path[index]!)) {
+			picks.add(index);
+			break;
+		}
+	}
 	const notes = contextNotesEntriesRead(path.slice(reset + 1)).at(-1);
 	if (notes && getContextNotes([notes])) picks.add(path.indexOf(notes));
 	return picks;

@@ -1502,13 +1502,12 @@ export class SessionAdvisors {
 					supportsRateLimitRetryControl(requestModel) &&
 					(await this.#advisorHasUsableRouteNow(advisorRef, requestModel, streamOptions?.signal));
 				advisorRef.rateLimitFastFailed = takeRateLimit ? route : undefined;
-				const hold = this.#host.dispatchHold?.(streamOptions?.signal, streamOptions?.beforeDispatch);
-				const holdWait = hold?.();
-				if (holdWait) await holdWait;
 				// Read per request so transport setting changes reach existing advisors.
 				const options = {
 					...streamOptions,
-					...(hold ? { beforeDispatch: hold } : {}),
+					beforeDispatch:
+						this.#host.dispatchHold?.(streamOptions?.signal, streamOptions?.beforeDispatch) ??
+						streamOptions?.beforeDispatch,
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 					...(takeRateLimit ? { retryRateLimits: false } : {}),
 				};

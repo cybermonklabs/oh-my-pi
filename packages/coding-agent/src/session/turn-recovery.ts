@@ -1596,16 +1596,13 @@ export class TurnRecovery {
 
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
 	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
-	 *  caller mark the exact moment its own run went live. `mayClaim` is read in the same step as
-	 *  each claim, after any wait behind another run; false ends the prompt unsent.
-	 *  @returns false when `mayClaim` ended the prompt, true once its run ended. */
+	 *  caller mark the exact moment its own run went live. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
-		mayClaim?: () => boolean,
-	): Promise<boolean> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, mayClaim);
+	): Promise<void> {
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed);
 	}
 
 	/**
@@ -4944,11 +4941,9 @@ export class TurnRecovery {
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
-		mayClaim?: () => boolean,
-	): Promise<boolean> {
+	): Promise<void> {
 		const deadline = Date.now() + 30_000;
 		for (;;) {
-			if (mayClaim?.() === false) return false;
 			// A claim whose synchronous prefix throws (busy agent, missing
 			// model) returns an already-rejected promise. Probe for that
 			// before firing `onClaimed`: a busy-retry parked behind an
@@ -4967,7 +4962,7 @@ export class TurnRecovery {
 				await Promise.resolve();
 				if (!claimFailed) onClaimed?.();
 				await claim;
-				return true;
+				return;
 			} catch (err) {
 				if (!(err instanceof AgentBusyError)) {
 					throw err;

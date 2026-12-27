@@ -575,7 +575,10 @@ export interface TranscriptDirectorySnapshot {
 }
 
 export interface SessionStorage {
-	/** `true` when the store lives in this process's memory only: its sessions run, and no row of them is ever durable. */
+	/**
+	 * `true` when a write the store has confirmed can still be lost: it lives in this process's memory only, or its
+	 * server answers before it has persisted the write. Its sessions run, and no row of them is ever durable.
+	 */
 	readonly volatile?: boolean;
 	/** Non-secret kind label for user-facing notices (e.g. "session file", "SQL session store"). */
 	readonly storeLabel?: string;

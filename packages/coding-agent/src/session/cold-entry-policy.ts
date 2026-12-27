@@ -24,7 +24,7 @@ import {
 	MEMORY_RECALL_MESSAGE_TYPE,
 } from "../memory-backend/recall-entry";
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
-import { getReadableCompactionEntry, newestRolloverRequest } from "./session-context";
+import { getReadableCompactionEntry, isRolloverRequestEntry } from "./session-context";
 import {
 	type CompactionEntry,
 	GOAL_COMPLETED_CUSTOM_TYPE,
@@ -558,7 +558,7 @@ export function entriesKeptWholeOnPath(path: readonly SessionEntry[], compaction
  * `compactionIndex` on `path` (`path.length` for one not appended yet), takes
  * from before its kept entries, as `buildSessionContext` recovers it for an
  * `experimental-context-rollover` compaction: the newest request
- * ({@link newestRolloverRequest}) between the newest `/clear` boundary and
+ * ({@link isRolloverRequestEntry}) between the newest `/clear` boundary and
  * the compaction, when it lies before `firstKeptEntryId`. -1 for any other
  * compaction, and when a `/clear` boundary after the compaction starts the
  * context instead.
@@ -572,8 +572,11 @@ export function compactionRolloverRequest(
 	const resetIndex = path.findLastIndex(entry => entry.type === "reset_boundary");
 	if (resetIndex > compactionIndex) return -1;
 	const firstKeptIndex = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-	const request = newestRolloverRequest(path, resetIndex, compactionIndex);
-	return request < firstKeptIndex ? request : -1;
+	for (let index = compactionIndex - 1; index > resetIndex; index--) {
+		if (!isRolloverRequestEntry(path[index]!)) continue;
+		return index < firstKeptIndex ? index : -1;
+	}
+	return -1;
 }
 
 /**

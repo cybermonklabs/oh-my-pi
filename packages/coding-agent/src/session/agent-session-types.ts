@@ -78,9 +78,10 @@ export interface MessageReceipt {
 	/**
 	 * Resolves once the journal durably holds the recorded row (for a busy session, after a turn takes it) and before
 	 * any model request of the session sends it. A held send settles it only after those handlers return, so such a
-	 * handler must not await it. Rejects when the message is withdrawn before recording (Esc/abort, `/new`, switch,
-	 * tree move, sibling recovery), when the startup that holds it fails, or when the session leaves the journal or
-	 * disposes first.
+	 * handler must not await it. Rejects with a `MessageWithdrawnError` when the message is taken back out of its queue
+	 * (Esc/abort, `/new`, switch, tree move, sibling recovery, disposal), and with another error when the startup that
+	 * holds it fails, when the session discards it, or when its row lands in a sibling journal: that row is written by
+	 * then.
 	 */
 	readonly durable: Promise<DurableEntry>;
 }

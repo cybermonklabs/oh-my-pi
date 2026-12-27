@@ -23,11 +23,13 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionDurabilityUnsupportedError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createFakeRedis } from "../helpers/fake-redis";
 
 const CUSTOM_TYPE = "confirmed-probe";
 const CARD = { customType: CUSTOM_TYPE, content: "delivered input", display: true, details: { id: "42" } };
@@ -96,12 +98,15 @@ describe("AgentSession confirmed messages API surface", () => {
 		options: {
 			inMemory?: boolean;
 			unsupportedStorage?: boolean;
+			redis?: boolean;
 			extension?: ExtensionFactory;
 		} = {},
 	): Promise<Omit<Harness, "send"> & { send: Harness["send"] | undefined }> {
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected bundled Anthropic model");
-		const storage = new FileSessionStorage();
+		const storage = options.redis
+			? await RedisSessionStorage.create({ client: createFakeRedis() })
+			: new FileSessionStorage();
 		if (options.unsupportedStorage) Object.assign(storage, { syncDurable: undefined });
 		const manager = options.inMemory
 			? SessionManager.inMemory(dir.path())
@@ -230,6 +235,8 @@ describe("AgentSession confirmed messages API surface", () => {
 	for (const kind of [
 		{ name: "an in-memory session", opts: { inMemory: true } },
 		{ name: "a storage module that cannot confirm", opts: { unsupportedStorage: true } },
+		// Its server answers a write before it has persisted it.
+		{ name: "Redis", opts: { redis: true } },
 	]) {
 		it(`leaves confirmed actions undefined and answers prompts normally on ${kind.name}`, async () => {
 			const { session, manager, model, pi } = await startSession(kind.opts);

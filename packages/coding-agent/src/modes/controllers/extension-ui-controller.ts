@@ -67,6 +67,7 @@ import { HookSelectorComponent, type HookSelectorSlider } from "@oh-my-pi/pi-tui
 import { getAvailableThemesWithPaths, getThemeByName, setTheme, type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+import { MessageWithdrawnError } from "../../session/confirmed-messages";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { tuiSlashCommandHost } from "../../slash-commands/builtin-registry";
 import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "@oh-my-pi/pi-tui/render/render-utils";
@@ -1827,7 +1828,9 @@ export class ExtensionUiController {
 				.catch(report);
 			return task;
 		});
-		receipt.durable.catch(report);
+		receipt.durable.catch(err => {
+			if (!(err instanceof MessageWithdrawnError)) report(err);
+		});
 		return receipt;
 	};
 

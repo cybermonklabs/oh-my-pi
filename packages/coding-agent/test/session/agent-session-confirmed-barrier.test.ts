@@ -22,7 +22,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import {
+	EXTENSION_HANDLER_TIMEOUT_MS,
+	ExtensionRunner,
+	testSetExtensionHandlerTimeoutMs,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionAPI, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -34,9 +38,15 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
+import {
+	convertToLlm,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { type DurableEntry, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SESSION_LEASE_EXPIRY_MS, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -53,7 +63,7 @@ import {
 	heldOpen,
 	toolCallAnswer,
 } from "../helpers/anthropic-gateway";
-import { drive, elapse, flush, wait } from "../helpers/fake-clock";
+import { drive, elapse, flush, until, wait } from "../helpers/fake-clock";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 
 const PLAIN_CONTROL = Bun.env.CONFIRMED_BARRIER_CONTROL === "plain";
@@ -72,6 +82,7 @@ interface CardPayload {
 	content: string;
 	display: boolean;
 	details?: Record<string, unknown>;
+	attribution?: "user" | "agent";
 }
 
 function makeCard(content: string, details: Record<string, unknown> = {}): CardPayload {
@@ -593,6 +604,10 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 				tools?: string[];
 			}>;
 			sideReplyText?: string;
+			/** Stands between the agent and the model, for a case that reads what the agent gives a provider. */
+			wrapStream?: (inner: StreamFn) => StreamFn;
+			/** When the agent's runs end, in epoch milliseconds. */
+			deadline?: number;
 			storage?: ScriptedSyncStorage;
 			afterStartupDiscovery?: (session: AgentSession) => void | Promise<void>;
 		} = {},
@@ -637,7 +652,8 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 					getApiKey: () => "test-key",
 					convertToLlm,
 					initialState: { model: bundled, systemPrompt: ["Test"], tools: [] },
-					streamFn: model.mock.stream,
+					streamFn: options.wrapStream?.(model.mock.stream) ?? model.mock.stream,
+					deadline: options.deadline,
 				}),
 				sessionManager: manager,
 				settings,
@@ -699,8 +715,8 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 		return { session, manager, storage, recorder, model, sideModel, pi, notices, errors, send };
 	}
 
-	/** Let another writer replace the transcript header so the manager's next write moves to a sibling. */
-	async function moveToSibling(manager: SessionManager): Promise<string> {
+	/** Another writer replaces the transcript: the manager's next write finds the conflict. */
+	async function takeOverFile(manager: SessionManager): Promise<string> {
 		const oldFile = manager.getSessionFile()!;
 		await Bun.write(
 			oldFile,
@@ -712,9 +728,82 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 				cwd: dir.path(),
 			})}\n`,
 		);
+		return oldFile;
+	}
+
+	/** Let another writer replace the transcript header so the manager's next write moves to a sibling. */
+	async function moveToSibling(manager: SessionManager): Promise<string> {
+		const oldFile = await takeOverFile(manager);
 		manager.appendCustomEntry("sibling-trigger");
 		expect(manager.getSessionFile()).not.toBe(oldFile);
 		return oldFile;
+	}
+
+	/** Run one turn, so that the session has a journal on disk. */
+	async function seed({ session, model }: BarrierHarness, promptText: string): Promise<void> {
+		const turn = session.prompt(promptText);
+		await model.arrived(0);
+		model.reply(0, `${promptText}-reply`);
+		await turn;
+		await session.waitForIdle();
+	}
+
+	/** An extension whose handler holds the preparation of the next turn once it is armed. */
+	function heldPreparation(): {
+		extension: ExtensionFactory;
+		arm: () => void;
+		entered: Promise<void>;
+		open: () => void;
+	} {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		cleanup.defer(() => gate.resolve());
+		let armed = false;
+		return {
+			extension: pi => {
+				pi.on("before_agent_start", async () => {
+					if (!armed) return;
+					armed = false;
+					entered.resolve();
+					await gate.promise;
+				});
+			},
+			arm: () => {
+				armed = true;
+			},
+			entered: entered.promise,
+			open: () => gate.resolve(),
+		};
+	}
+
+	/** How often the journals at `files` hold a row of `cardText`. */
+	function storedCopies(files: readonly (string | undefined)[], cardText: string): number {
+		let copies = 0;
+		for (const file of new Set(files)) {
+			if (!file || !fs.existsSync(file)) continue;
+			for (const entry of parseSessionContent(fs.readFileSync(file, "utf8")).entries) {
+				if (entry.type === "custom_message" && entry.content === cardText) copies++;
+			}
+		}
+		return copies;
+	}
+
+	/** The receipt and the journals tell one end: a row and a confirmation, or no row and a rejection. */
+	async function expectOneEnd(
+		receipt: MessageReceipt,
+		files: readonly (string | undefined)[],
+		cardText: string,
+		expected: "recorded" | "rejected" | "either",
+	): Promise<void> {
+		await flush(30);
+		const seen: { end: string; copies: number } = {
+			end: Bun.peek.status(receipt.durable),
+			copies: storedCopies(files, cardText),
+		};
+		const recorded = { end: "fulfilled", copies: 1 };
+		const rejected = { end: "rejected", copies: 0 };
+		if (expected === "either") expect([recorded, rejected]).toContainEqual(seen);
+		else expect(seen).toEqual(expected === "recorded" ? recorded : rejected);
 	}
 
 	// =========================================================================
@@ -2524,5 +2613,845 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 				});
 			}
 		}
+	});
+
+	// =========================================================================
+	// Row 14: The session ends during the wait
+	// =========================================================================
+	describe("Row 14: a quit during the wait sends no request", () => {
+		for (const stopPoint of STOP_POINTS) {
+			it(`keeps the request back at ${stopPoint} while the shutdown handlers still run`, async () => {
+				const shutdownEntered = Promise.withResolvers<void>();
+				const finishShutdown = Promise.withResolvers<void>();
+				const { session, manager, storage, recorder, send } = await startHarness({
+					extension: pi => {
+						pi.on("session_shutdown", async () => {
+							shutdownEntered.resolve();
+							await finishShutdown.promise;
+						});
+					},
+				});
+				cleanup.defer(() => finishShutdown.resolve());
+				const cardText = `row14-quit-${stopPoint}`;
+				const label = `Row 14 quit (${stopPoint})`;
+
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+				await receipt.admitted;
+				await awaitHoldBeforeRequest(hold, recorder, 0, label, "main");
+
+				const file = manager.getSessionFile()!;
+				const disposed = session.dispose();
+				await shutdownEntered.promise;
+				await expectStillHeld(recorder, 0, label, "main");
+				await expect(receipt.durable).rejects.toThrow("disposed");
+
+				finishShutdown.resolve();
+				await disposed;
+				expect(recorder.requests).toHaveLength(0);
+				const resumed = await SessionManager.open(file, undefined, new FileSessionStorage());
+				try {
+					expect(orderedMarkers(resumed.buildSessionContext().messages, [cardText])).toEqual([cardText]);
+					// The quit ended the turn as it ends any turn: the wait added no failure of its own.
+					const last = resumed.getEntries().findLast(entry => entry.type === "message");
+					expect(last).toMatchObject({ message: { role: "assistant", stopReason: "aborted" } });
+				} finally {
+					await resumed.close();
+				}
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 15: Requests and frames around a card that is not recorded yet
+	// =========================================================================
+	describe("Row 15: a card its turn has taken and not recorded", () => {
+		it("lets the compaction that its own turn needs go out, and holds that turn's request", async () => {
+			const { session, manager, storage, recorder, model, send } = await startHarness({
+				settingsOverrides: {
+					"compaction.enabled": true,
+					"compaction.methodOrder": ["soft"],
+					"compaction.keepRecentTokens": 1,
+					"compaction.asyncEnabled": false,
+				},
+				sideReplyText: "summary before the card's turn",
+			});
+			const cardText = "row15-taken-during-compaction";
+			const first = session.prompt(`row15-seed-one ${"history ".repeat(2_000)}`);
+			await model.arrived(0);
+			model.reply(0);
+			await first;
+			const second = session.prompt(`row15-seed-two ${"history ".repeat(2_000)}`);
+			await model.arrived(1);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), deliverAs: "nextTurn" });
+			await receipt.admitted;
+			model.reply(1);
+			await second;
+			await session.waitForIdle();
+			cfgCompactionThresholdTokens.set(session.settings, 2_000);
+
+			const hold = storage.holdAt("sync", cardText);
+			const before = recorder.requests.length;
+			const prompt = session.prompt("row15-prompt-that-takes-the-card");
+			const summary = await recorder.nextRequest(before);
+			expect(summary.surface).toBe("side");
+			expect(summary.serialized).not.toContain(cardText);
+
+			await awaitHoldBeforeRequest(hold, recorder, before, "Row 15 taken card", "main");
+			await expectStillHeld(recorder, before, "Row 15 taken card", "main");
+			hold.release();
+			await model.arrived(2);
+			await receipt.durable;
+			assertNoUndurableExposure(recorder, cardText);
+			model.reply(2, "row15-answer");
+			await prompt;
+			await session.waitForIdle();
+			await assertLiveAndRestartOrder(session, manager, [cardText, "row15-answer"]);
+		});
+
+		const personCards: ReadonlyArray<{ name: string; customType: string }> = [
+			{ name: "a type of its own", customType: CUSTOM_TYPE },
+			// This type and attribution convert to the role `user`, the only one a live frame carries.
+			{ name: "the skill-prompt type", customType: SKILL_PROMPT_MESSAGE_TYPE },
+		];
+		for (const { name, customType } of personCards) {
+			it(`waits for the next request with a person's attribution and ${name}, and rides no live frame`, async () => {
+				const claimed = Promise.withResolvers<string>();
+				let calls = 0;
+				const { session, manager, storage, recorder, model, send } = await startHarness({
+					wrapStream: inner => (requestModel, context, streamOptions) => {
+						const { liveSteering, signal } = streamOptions ?? {};
+						if (calls++ === 0 && liveSteering && signal) {
+							void liveSteering
+								.wait(signal)
+								.then(() => liveSteering.claim(signal))
+								.then(claim => {
+									claim?.markSent?.();
+									claim?.accept();
+									claimed.resolve(JSON.stringify(claim?.messages ?? []));
+								})
+								.catch(claimed.reject);
+						}
+						return inner(requestModel, context, streamOptions);
+					},
+				});
+				const cardText = `row15-live-frame-${customType}`;
+				const running = session.prompt("row15-streaming-turn");
+				await model.arrived(0);
+				const hold = storage.holdAt("sync", cardText);
+				const receipt = send(
+					{ ...makeCard(cardText), customType, attribution: "user" },
+					{ binding: manager.getJournalBinding(), deliverAs: "steer", triggerTurn: true },
+				);
+				await receipt.admitted;
+				expect(await claimed.promise).not.toContain(cardText);
+
+				const before = recorder.requests.length;
+				model.reply(0, "row15-first-answer");
+				await awaitHoldBeforeRequest(hold, recorder, before, `Row 15 ${name}`, "main");
+				await expectStillHeld(recorder, before, `Row 15 ${name}`, "main");
+				hold.release();
+				await model.arrived(1);
+				await receipt.durable;
+				assertNoUndurableExposure(recorder, cardText);
+				model.reply(1, "row15-second-answer");
+				await running;
+				await session.waitForIdle();
+				await assertLiveAndRestartOrder(session, manager, ["row15-first-answer", cardText, "row15-second-answer"]);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 16: What the person is told
+	// =========================================================================
+	describe("Row 16: a message taken back is no error to the person", () => {
+		it("reports nothing when Esc takes back queued cards, shown or hidden, and names the withdrawal to the sender", async () => {
+			const { session, manager, model, send, errors } = await startHarness();
+			const running = session.prompt("row16-running-turn");
+			await model.arrived(0);
+			const binding = manager.getJournalBinding();
+			const receipts = [true, false].map(display =>
+				send(
+					{ ...makeCard(`row16-card-${display}`), display },
+					{ binding, deliverAs: "followUp", triggerTurn: true },
+				),
+			);
+			await Promise.all(receipts.map(receipt => receipt.admitted));
+
+			// The interactive Esc: it clears the queue into the editor, then aborts.
+			session.clearQueue({ forInterrupt: true });
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			model.releaseAll();
+			await running;
+			await session.waitForIdle();
+			expect(errors).toEqual([]);
+			if (PLAIN_CONTROL) return;
+			for (const receipt of receipts) {
+				await expect(receipt.durable).rejects.toMatchObject({ name: "MessageWithdrawnError" });
+			}
+		});
+	});
+
+	// =========================================================================
+	// Row 17: Idle asides, and a wake that carries the card
+	// =========================================================================
+	describe("Row 17: an aside that starts a turn of its own", () => {
+		for (const stopPoint of STOP_POINTS) {
+			it(`holds the turn of an idle aside at ${stopPoint}`, async () => {
+				const { session, manager, storage, recorder, model, send, errors } = await startHarness();
+				const cardText = `row17-idle-aside-${stopPoint}`;
+				const label = `Row 17 idle aside (${stopPoint})`;
+				const hold = storage.holdAt(stopPoint, cardText);
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					deliverAs: "aside",
+					triggerTurn: true,
+				});
+				await awaitHoldBeforeRequest(hold, recorder, 0, label, "main");
+				await expectStillHeld(recorder, 0, label, "main");
+				hold.release();
+				await model.arrived(0);
+				await receipt.durable;
+				assertNoUndurableExposure(recorder, cardText);
+				model.reply(0, "row17-aside-reply");
+				await session.waitForIdle();
+				await assertLiveAndRestartOrder(session, manager, [cardText, "row17-aside-reply"]);
+				expect(errors).toEqual([]);
+			});
+
+			it(`holds a wake that carries the card at ${stopPoint}`, async () => {
+				const { session, manager, storage, recorder, model, send, errors } = await startHarness();
+				const cardText = `row17-wake-${stopPoint}`;
+				const label = `Row 17 wake (${stopPoint})`;
+				// A run that ends on a provider error polls no asides, so the card is left for a wake.
+				const failing = session.prompt("row17-failing-turn");
+				await model.arrived(0);
+				const receipt = send(makeCard(cardText), {
+					binding: manager.getJournalBinding(),
+					deliverAs: "aside",
+					triggerTurn: true,
+				});
+				await receipt.admitted;
+				const hold = storage.holdAt(stopPoint, cardText);
+				const before = recorder.requests.length;
+				model.replyError(0, "400 invalid_request_error");
+				await awaitHoldBeforeRequest(hold, recorder, before, label, "main");
+				await expectStillHeld(recorder, before, label, "main");
+				hold.release();
+				await model.arrived(1);
+				await receipt.durable;
+				assertNoUndurableExposure(recorder, cardText);
+				model.reply(1, "row17-wake-reply");
+				await failing;
+				await session.waitForIdle();
+				await assertLiveAndRestartOrder(session, manager, [cardText, "row17-wake-reply"]);
+				expect(errors).toEqual([]);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 18: An event while the card's turn is being prepared
+	// =========================================================================
+	describe("Row 18: Esc, /compact and a quit while the card's turn is being prepared", () => {
+		it("Esc: the card stays without a turn, its row is confirmed, and the next request waits for it", async () => {
+			const preparation = heldPreparation();
+			const harness = await startHarness({ extension: preparation.extension });
+			const { session, manager, storage, recorder, model, send } = harness;
+			const cardText = "row18-esc-card";
+			await seed(harness, "row18-esc-seed");
+			preparation.arm();
+			const hold = storage.holdAt("sync", cardText);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+			await preparation.entered;
+
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await session.waitForIdle();
+			const before = recorder.requests.length;
+			const next = session.prompt("row18-esc-next");
+			await awaitHoldBeforeRequest(hold, recorder, before, "Row 18 Esc", "main");
+			await expectStillHeld(recorder, before, "Row 18 Esc", "main");
+			hold.release();
+			await model.arrived(1);
+			model.reply(1, "row18-esc-answer");
+			await next;
+			await session.waitForIdle();
+			assertNoUndurableExposure(recorder, cardText);
+			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "recorded");
+			await assertLiveAndRestartOrder(session, manager, [cardText, "row18-esc-next", "row18-esc-answer"]);
+		});
+
+		it("/compact: the card that the base discards rejects its receipt", async () => {
+			const preparation = heldPreparation();
+			const { session, manager, recorder, model, send } = await startHarness({
+				extension: preparation.extension,
+				settingsOverrides: {
+					"compaction.enabled": true,
+					"compaction.methodOrder": ["soft"],
+					"compaction.keepRecentTokens": 1,
+				},
+				sideReplyText: "row18-compaction-summary",
+			});
+			const cardText = "row18-compact-card";
+			model.releaseAll();
+			await session.prompt("row18-compact-seed-one");
+			await session.prompt("row18-compact-seed-two");
+			preparation.arm();
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+			await preparation.entered;
+
+			await session.compact();
+			await session.waitForIdle();
+			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "rejected");
+			for (const request of recorder.requests) expect(request.serialized).not.toContain(cardText);
+			await assertAbsentLiveAndRestart(session, manager, cardText);
+		});
+
+		it("a quit: the receipt says what the journal holds, and no request carries an undurable card", async () => {
+			const preparation = heldPreparation();
+			const harness = await startHarness({ extension: preparation.extension });
+			const { session, manager, recorder, send } = harness;
+			const cardText = "row18-quit-card";
+			await seed(harness, "row18-quit-seed");
+			const file = manager.getSessionFile();
+			preparation.arm();
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+			await preparation.entered;
+
+			const disposed = session.dispose();
+			preparation.open();
+			await receipt.durable.catch(() => {});
+			await disposed;
+			await expectOneEnd(receipt, [file], cardText, "either");
+			assertNoUndurableExposure(recorder, cardText);
+		});
+	});
+
+	// =========================================================================
+	// Row 19: A conflict that moves the session while the card is on its way
+	// =========================================================================
+	describe("Row 19: a card that lands in a sibling journal shows once, in order", () => {
+		/** Sends the card again as soon as its receipt rejects, unless its row is there: what a sender with a store does. */
+		async function resendUnlessShown(
+			{ manager, send }: BarrierHarness,
+			receipt: MessageReceipt,
+			cardText: string,
+		): Promise<{ shown: number } | "resolved"> {
+			try {
+				await receipt.durable;
+				return "resolved";
+			} catch {
+				const shown = manager
+					.getEntries()
+					.filter(entry => entry.type === "custom_message" && entry.content === cardText).length;
+				if (shown === 0) send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+				return { shown };
+			}
+		}
+
+		/** From the held sync of the sibling's copy to the end of the turn that carries the card. */
+		async function finishInSibling(
+			harness: BarrierHarness,
+			hold: StoreHold,
+			resent: Promise<{ shown: number } | "resolved">,
+			turn: { index: number; label: string; markers: readonly string[] },
+		): Promise<void> {
+			const { session, manager, recorder, model } = harness;
+			await awaitHoldBeforeRequest(hold, recorder, turn.index, turn.label, "main");
+			await expectStillHeld(recorder, turn.index, turn.label, "main");
+			hold.release();
+			expect(await resent).toEqual({ shown: 1 });
+			await model.arrived(turn.index);
+			model.reply(turn.index, turn.markers.at(-1));
+			await session.waitForIdle();
+			expect(recorder.requests[turn.index]!.serialized).toContain(turn.markers.at(-2)!);
+			await assertLiveAndRestartOrder(session, manager, turn.markers);
+		}
+
+		it("when the card's own append finds the conflict", async () => {
+			const harness = await startHarness();
+			const { manager, storage, recorder, send } = harness;
+			const cardText = "row19-own-append";
+			await seed(harness, "row19-own-seed");
+			const binding = manager.getJournalBinding();
+			const oldFile = await takeOverFile(manager);
+			const hold = storage.holdAt("sync", cardText);
+			const receipt = send(makeCard(cardText), { binding, triggerTurn: true });
+			await finishInSibling(harness, hold, resendUnlessShown(harness, receipt, cardText), {
+				index: 1,
+				label: "Row 19 own append",
+				markers: ["row19-own-seed-reply", cardText, "row19-own-answer"],
+			});
+			assertNoUndurableExposure(recorder, cardText);
+			expect(manager.getSessionFile()).not.toBe(oldFile);
+		});
+
+		it("when the conflict comes while its turn is being prepared", async () => {
+			const preparation = heldPreparation();
+			const harness = await startHarness({ extension: preparation.extension });
+			const { manager, storage, recorder, send } = harness;
+			const cardText = "row19-prepared-card";
+			await seed(harness, "row19-preparation-seed");
+			preparation.arm();
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+			await preparation.entered;
+			const resent = resendUnlessShown(harness, receipt, cardText);
+			await moveToSibling(manager);
+			const hold = storage.holdAt("sync", cardText);
+			preparation.open();
+			await finishInSibling(harness, hold, resent, {
+				index: 1,
+				label: "Row 19 preparation",
+				markers: ["row19-preparation-seed-reply", cardText, "row19-preparation-answer"],
+			});
+			assertNoUndurableExposure(recorder, cardText);
+		});
+
+		it("when the conflict comes between a take and its run", async () => {
+			const harness = await startHarness();
+			const { session, manager, storage, recorder, model, send } = harness;
+			const cardText = "row19-card-of-a-take";
+			const first = session.prompt("row19-taken-first");
+			await model.arrived(0);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), deliverAs: "nextTurn" });
+			await receipt.admitted;
+			model.reply(0, "row19-taken-first-reply");
+			await first;
+			await session.waitForIdle();
+
+			const taken = Promise.withResolvers<void>();
+			const run = Promise.withResolvers<void>();
+			cleanup.defer(() => run.resolve());
+			vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(async () => {
+				taken.resolve();
+				await run.promise;
+			});
+			const prompt = session.prompt("row19-taken-prompt");
+			await taken.promise;
+			const resent = resendUnlessShown(harness, receipt, cardText);
+			await moveToSibling(manager);
+			const hold = storage.holdAt("sync", cardText);
+			run.resolve();
+			await finishInSibling(harness, hold, resent, {
+				index: 1,
+				label: "Row 19 taken",
+				markers: ["row19-taken-first-reply", "row19-taken-prompt", cardText, "row19-taken-answer"],
+			});
+			await prompt;
+			assertNoUndurableExposure(recorder, cardText);
+		});
+
+		it("when the conflict comes while a wake has parked it", async () => {
+			const harness = await startHarness();
+			const { session, manager, storage, recorder, model, send } = harness;
+			const cardText = "row19-card-behind-a-wake";
+			const first = session.prompt("row19-parked-first");
+			await model.arrived(0);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), deliverAs: "followUp" });
+			await receipt.admitted;
+			session.suppressAutoResumeUntilPrompt();
+			model.replyError(0, "400 invalid_request_error");
+			await first;
+			await session.waitForIdle();
+			const wake = session.deliverIrcMessage({
+				id: "row19-wake",
+				from: "peer",
+				to: "self",
+				body: "row19-wake-body",
+				ts: Date.now(),
+			} as IrcMessage);
+			await model.arrived(1);
+			const resent = resendUnlessShown(harness, receipt, cardText);
+			await moveToSibling(manager);
+			model.reply(1, "row19-wake-reply");
+			await wake;
+			await session.waitForIdle();
+
+			const prompt = session.prompt("row19-parked-prompt");
+			await model.arrived(2);
+			const hold = storage.holdAt("sync", cardText);
+			model.reply(2, "row19-parked-reply");
+			await finishInSibling(harness, hold, resent, {
+				index: 3,
+				label: "Row 19 parked",
+				markers: ["row19-wake-reply", "row19-parked-prompt", "row19-parked-reply", cardText, "row19-parked-answer"],
+			});
+			await prompt;
+			assertNoUndurableExposure(recorder, cardText);
+		});
+	});
+
+	// =========================================================================
+	// Row 20: Paths on which the base drops a card without a word
+	// =========================================================================
+	describe("Row 20: each receipt settles, and the card is recorded or rejected", () => {
+		/** A card that waits for the next prompt of an idle session. */
+		async function queuedForNextTurn(
+			{ session, manager, model, send }: BarrierHarness,
+			cardText: string,
+		): Promise<MessageReceipt> {
+			const first = session.prompt("row20-first-prompt");
+			await model.arrived(0);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), deliverAs: "nextTurn" });
+			await receipt.admitted;
+			model.reply(0, "row20-first-reply");
+			await first;
+			await session.waitForIdle();
+			return receipt;
+		}
+
+		it("a context reset that empties the queue", async () => {
+			const harness = await startHarness();
+			const { session, manager } = harness;
+			const receipt = await queuedForNextTurn(harness, "row20-reset");
+			expect(await session.resetSessionContext()).toBeDefined();
+			await expectOneEnd(receipt, [manager.getSessionFile()], "row20-reset", "rejected");
+		});
+
+		it("a branch that empties the queue before the journal changes", async () => {
+			const harness = await startHarness();
+			const { session, manager } = harness;
+			const receipt = await queuedForNextTurn(harness, "row20-branch");
+			const file = manager.getSessionFile();
+			const prompt = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "user");
+			if (!prompt) throw new Error("Expected the first prompt's entry");
+			expect((await session.branch(prompt.id)).cancelled).toBe(false);
+			await expectOneEnd(receipt, [file, manager.getSessionFile()], "row20-branch", "rejected");
+		});
+
+		it("/new while the card's turn is being prepared", async () => {
+			const preparation = heldPreparation();
+			const harness = await startHarness({ extension: preparation.extension });
+			const { session, manager, send } = harness;
+			await seed(harness, "row20-new-seed");
+			const file = manager.getSessionFile();
+			preparation.arm();
+			const receipt = send(makeCard("row20-new"), { binding: manager.getJournalBinding(), triggerTurn: true });
+			await preparation.entered;
+			expect(await session.newSession()).toBe(true);
+			await session.waitForIdle();
+			await expectOneEnd(receipt, [file, manager.getSessionFile()], "row20-new", "rejected");
+		});
+
+		it("/new leaves an unconfirmed row behind, and a hook of the new session can ask the model at once", async () => {
+			let asked: Promise<unknown> | undefined;
+			const harness: BarrierHarness = await startHarness({
+				extension: pi => {
+					pi.on("session_switch", async () => {
+						asked = harness.session.runEphemeralTurn({ promptText: "row20-question-of-the-hook" });
+						await asked;
+					});
+				},
+			});
+			const { session, manager, storage, recorder, send } = harness;
+			const cardText = "row20-left-behind";
+			storage.holdAt("sync", cardText);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+			await receipt.admitted;
+			expect(await session.newSession()).toBe(true);
+			await asked;
+			expect(recorder.countSince(0, "side")).toBe(1);
+			expect(recorder.requests[0]!.serialized).not.toContain(cardText);
+			if (!PLAIN_CONTROL) await expect(receipt.durable).rejects.toThrow();
+		});
+
+		const departures: ReadonlyArray<{ name: string; leave: (harness: BarrierHarness) => Promise<unknown> }> = [
+			{ name: "/new", leave: ({ session }) => session.newSession() },
+			{
+				name: "a resume",
+				leave: async ({ session }) => {
+					const other = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage());
+					await other.ensureOnDisk();
+					const otherFile = other.getSessionFile()!;
+					await other.close();
+					return session.switchSession(otherFile);
+				},
+			},
+			{
+				name: "a branch",
+				leave: ({ session, manager }) =>
+					session.branch(
+						manager.getEntries().findLast(entry => entry.type === "message" && entry.message.role === "user")!.id,
+					),
+			},
+		];
+
+		/** A session of two turns, and a card behind them whose row the store does not confirm. */
+		async function unconfirmedRow(harness: BarrierHarness, cardText: string): Promise<MessageReceipt> {
+			const { session, manager, storage, model, send } = harness;
+			await seed(harness, "row20-left-seed");
+			const second = session.prompt("row20-left-second");
+			await model.arrived(1);
+			model.reply(1, "row20-left-second-reply");
+			await second;
+			await session.waitForIdle();
+			storage.holdAt("sync", cardText);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+			await receipt.admitted;
+			return receipt;
+		}
+
+		for (const { name, leave } of departures) {
+			it(`${name} ends a side question that waits with the words of a row it leaves behind`, async () => {
+				const harness = await startHarness();
+				const { session, recorder } = harness;
+				const cardText = "row20-words-in-a-question";
+				const receipt = await unconfirmedRow(harness, cardText);
+				const question = session.runEphemeralTurn({ promptText: "row20-question" }).then(
+					() => "sent",
+					() => "ended",
+				);
+				await expectStillHeld(recorder, 2, `Row 20 ${name}`, "side");
+				await leave(harness);
+				expect(await question).toBe("ended");
+				assertNoUndurableExposure(recorder, cardText);
+				await expect(receipt.durable).rejects.toThrow();
+			});
+		}
+
+		for (const { name, leave } of departures.slice(1)) {
+			it(`${name} sends no undurable words for a hook that asks before the live context is replaced`, async () => {
+				testSetExtensionHandlerTimeoutMs(200);
+				cleanup.defer(() => testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS));
+				let asked: Promise<unknown> | undefined;
+				const askInHook = async (): Promise<void> => {
+					asked = harness.session
+						.runEphemeralTurn({ promptText: "row20-question-of-the-hook" })
+						.catch(() => undefined);
+					await asked;
+				};
+				const harness: BarrierHarness = await startHarness({
+					extension: pi => {
+						pi.on("session_switch", askInHook);
+						pi.on("session_branch", askInHook);
+					},
+				});
+				const { session, recorder } = harness;
+				const cardText = "row20-words-in-a-hook";
+				await unconfirmedRow(harness, cardText);
+				await leave(harness);
+				expect(asked).toBeDefined();
+				await asked;
+				assertNoUndurableExposure(recorder, cardText);
+				expect(JSON.stringify(session.messages)).not.toContain(cardText);
+			});
+		}
+
+		it("/new while the loop holds the card", async () => {
+			const { session, manager, recorder, model, send } = await startHarness();
+			const cardText = "row20-new-in-loop";
+			const running = session.prompt("row20-loop-prompt");
+			await model.arrived(0);
+			const file = manager.getSessionFile();
+			const receipt = send(makeCard(cardText), {
+				binding: manager.getJournalBinding(),
+				deliverAs: "steer",
+				triggerTurn: true,
+			});
+			await receipt.admitted;
+			const held = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			cleanup.defer(() => proceed.resolve());
+			cleanup.defer(
+				session.agent.addBeforeModelCallHook(async (_signal, context) => {
+					if (!JSON.stringify(context.messages).includes(cardText)) return;
+					held.resolve();
+					await proceed.promise;
+				}),
+			);
+			model.reply(0, "row20-loop-reply");
+			await held.promise;
+			const replaced = session.newSession();
+			proceed.resolve();
+			expect(await replaced).toBe(true);
+			await running;
+			await session.waitForIdle();
+			await expectOneEnd(receipt, [file, manager.getSessionFile()], cardText, "rejected");
+			for (const request of recorder.requests) expect(request.serialized).not.toContain(cardText);
+		});
+
+		it("a deadline that ends the run with the aside it has just drained", async () => {
+			const deadline = Date.now() + 3_600_000;
+			const { session, manager, model, send } = await startHarness({ deadline });
+			const cardText = "row20-deadline";
+			const running = session.prompt("row20-deadline-prompt");
+			await model.arrived(0);
+			const receipt = send(makeCard(cardText), {
+				binding: manager.getJournalBinding(),
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			await receipt.admitted;
+			// The deadline passes between the poll that takes the aside and the turn that would record it.
+			const drainPending = IrcBridge.prototype.drainPending;
+			vi.spyOn(IrcBridge.prototype, "drainPending").mockImplementation(function (this: IrcBridge, options) {
+				const records = drainPending.call(this, options);
+				if (records.length > 0) vi.spyOn(Date, "now").mockReturnValue(deadline + 1);
+				return records;
+			});
+			model.reply(0, "row20-deadline-reply");
+			await running;
+			await session.waitForIdle();
+			vi.restoreAllMocks();
+			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "rejected");
+		});
+	});
+
+	// =========================================================================
+	// Row 21: Summaries that carry the card
+	// =========================================================================
+	describe("Row 21: a compaction and a handoff whose own request carries the card", () => {
+		const summaries: ReadonlyArray<{ name: string; summarize: (session: AgentSession) => Promise<unknown> }> = [
+			{ name: "a compaction", summarize: session => session.compact() },
+			{ name: "a handoff", summarize: session => session.handoff("carry on") },
+		];
+		for (const { name, summarize } of summaries) {
+			it(`${name} sends the card's words only once its row is durable`, async () => {
+				const { session, manager, storage, recorder, model, send } = await startHarness({
+					settingsOverrides: {
+						"compaction.enabled": true,
+						"compaction.methodOrder": ["soft"],
+						"compaction.keepRecentTokens": 1,
+					},
+					sideReplyText: "row21-summary",
+				});
+				const cardText = `row21-${name}`;
+				model.releaseAll();
+				await session.prompt("row21-seed-one");
+				await session.prompt("row21-seed-two");
+				const hold = storage.holdAt("sync", cardText);
+				const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				await receipt.admitted;
+				// The newest message stays out of a compaction's summary: this one keeps the card in it.
+				await session.sendCustomMessage(makeCard(`row21-kept ${"tail ".repeat(200)}`));
+
+				const before = recorder.requests.length;
+				const summarized = summarize(session);
+				await awaitHoldBeforeRequest(hold, recorder, before, `Row 21 ${name}`, "side");
+				await expectStillHeld(recorder, before, `Row 21 ${name}`, "side");
+				hold.release();
+				await receipt.durable;
+				await summarized;
+				const carrying = recorder.requests.slice(before).filter(request => request.serialized.includes(cardText));
+				expect(carrying.length).toBeGreaterThan(0);
+				assertNoUndurableExposure(recorder, cardText);
+			});
+		}
+	});
+
+	// =========================================================================
+	// Row 22: An abort between the live context and the journal
+	// =========================================================================
+	describe("Row 22: words that an interrupted turn leaves in the live context get their row", () => {
+		/** A card whose words the live context carries while the write of the message before it is held. */
+		async function emittedAndUnwritten(
+			{ session, manager, model, send }: BarrierHarness,
+			cardText: string,
+		): Promise<{ receipt: MessageReceipt; running: Promise<unknown>; write: () => void }> {
+			const running = session.prompt("row22-first-prompt");
+			await model.arrived(0);
+			const receipt = send(makeCard(cardText), {
+				binding: manager.getJournalBinding(),
+				deliverAs: "steer",
+				triggerTurn: true,
+			});
+			await receipt.admitted;
+			const history = Promise.withResolvers<void>();
+			cleanup.defer(() => history.resolve());
+			const withHistory = manager.withHistory.bind(manager);
+			vi.spyOn(manager, "withHistory").mockImplementation(async read => {
+				await history.promise;
+				return withHistory(read);
+			});
+			model.reply(0, "row22-first-reply");
+			await until(() => JSON.stringify(session.messages).includes(cardText), "the card in the live context");
+			expect(storedCopies([manager.getSessionFile()], cardText)).toBe(0);
+			return { receipt, running, write: () => history.resolve() };
+		}
+
+		it("Esc between the two", async () => {
+			const harness = await startHarness();
+			const { session, manager, storage, recorder, model } = harness;
+			const cardText = "row22-esc-card";
+			const { receipt, running, write } = await emittedAndUnwritten(harness, cardText);
+			const hold = storage.holdAt("sync", cardText);
+			const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+			write();
+			await aborted;
+			await running;
+			await session.waitForIdle();
+
+			const before = recorder.requests.length;
+			const next = session.prompt("row22-next-prompt");
+			await awaitHoldBeforeRequest(hold, recorder, before, "Row 22 Esc", "main");
+			await expectStillHeld(recorder, before, "Row 22 Esc", "main");
+			hold.release();
+			await model.arrived(1);
+			model.reply(1, "row22-next-reply");
+			await next;
+			await session.waitForIdle();
+			assertNoUndurableExposure(recorder, cardText);
+			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "recorded");
+			await assertLiveAndRestartOrder(session, manager, [cardText, "row22-next-prompt", "row22-next-reply"]);
+		});
+
+		it("a resume that is rolled back", async () => {
+			const harness = await startHarness();
+			const { session, manager, model } = harness;
+			const cardText = "row22-rollback-card";
+			const { receipt, running, write } = await emittedAndUnwritten(harness, cardText);
+			// A session of another directory, which this host has not agreed to enter.
+			const elsewhere = TempDir.createSync("@omp-confirmed-elsewhere-");
+			cleanup.defer(() => elsewhere.removeSync());
+			const other = SessionManager.create(elsewhere.path(), elsewhere.join("sessions"), new FileSessionStorage());
+			await other.ensureOnDisk();
+			const otherFile = other.getSessionFile()!;
+			await other.close();
+			const resumed = session.switchSession(otherFile);
+			write();
+			expect(await resumed).toBe(false);
+			await running;
+			await session.waitForIdle();
+			model.releaseAll();
+			await session.prompt("row22-rollback-prompt");
+			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "recorded");
+			await assertLiveAndRestartOrder(session, manager, [cardText, "row22-rollback-prompt"]);
+		});
+	});
+
+	// =========================================================================
+	// Row 23: A reload that leaves the card's row unread
+	// =========================================================================
+	describe("Row 23: a row before the cut of the newest compaction", () => {
+		it("still holds the next request after a reload that read the journal only from that cut on", async () => {
+			const harness = await startHarness();
+			const { session, manager, storage, recorder, model, send } = harness;
+			const cardText = "row23-card";
+			await seed(harness, "row23-seed");
+			const hold = storage.holdAt("sync", cardText);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+			await receipt.admitted;
+			// The reload reads a journal from its end only when that leaves out at least half of it.
+			for (let i = 0; i < 3; i++) {
+				manager.appendMessage({ role: "user", content: "x".repeat(600 * 1024), timestamp: Date.now() });
+			}
+			const kept = manager.appendMessage({ role: "user", content: "row23-kept", timestamp: Date.now() });
+			manager.appendCompaction(`a summary with the words of ${cardText}`, undefined, kept, 1000);
+			expect(await session.switchSession(manager.getSessionFile()!)).toBe(true);
+			expect(manager.isHistoryLoaded()).toBe(false);
+
+			const before = recorder.requests.length;
+			const next = session.prompt("row23-next-prompt");
+			await awaitHoldBeforeRequest(hold, recorder, before, "Row 23", "main");
+			await expectStillHeld(recorder, before, "Row 23", "main");
+			hold.release();
+			await model.arrived(1);
+			model.reply(1, "row23-next-reply");
+			await next;
+			await session.waitForIdle();
+			assertNoUndurableExposure(recorder, cardText);
+			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "recorded");
+		});
 	});
 });

@@ -69,6 +69,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
+import { MessageWithdrawnError } from "../../session/confirmed-messages";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
 import {
@@ -3426,7 +3427,9 @@ export class AcpAgent implements Agent {
 								task.catch(report);
 								return task;
 							});
-							receipt.durable.catch(report);
+							receipt.durable.catch(error => {
+								if (!(error instanceof MessageWithdrawnError)) report(error);
+							});
 							return receipt;
 						}
 					: undefined,

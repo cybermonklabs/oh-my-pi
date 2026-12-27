@@ -2913,9 +2913,7 @@ function openLiveSteering(
 		},
 		onSent: config.onLiveSteeringSent,
 		toProvider: async (messages, signal) => {
-			if (config.isLiveSteeringExcluded && messages.some(message => config.isLiveSteeringExcluded!(message))) {
-				return undefined;
-			}
+			if (config.isLiveSteeringExcluded && messages.some(config.isLiveSteeringExcluded)) return undefined;
 			// These companions are still provisional. A live frame cannot take
 			// just the originals while their context waits for the next request.
 			const preparations = config.getInputPreparations?.(messages);

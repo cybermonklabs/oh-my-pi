@@ -28,6 +28,7 @@ import {
 } from "../registry/agent-registry";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
+import { MessageWithdrawnError } from "../session/confirmed-messages";
 import { ModelCooldownError } from "../session/model-router";
 import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
@@ -471,7 +472,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 							runner.sends.track(sendTask.catch(report));
 							return sendTask;
 						});
-						receipt.durable.catch(report);
+						receipt.durable.catch(e => {
+							if (!(e instanceof MessageWithdrawnError)) report(e);
+						});
 						return receipt;
 					}
 				: undefined,

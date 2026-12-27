@@ -386,8 +386,7 @@ function renderRawEntry(lines: string[], entry: SessionEntry): void {
  * Render every persisted entry on the caller's live branch without the
  * compaction filters that shape model context. Each block begins with the
  * durable session-entry id, making references unambiguous across compactions
- * and branch rewinds. An entry the session still withholds from the model is
- * left out: the agent reads this view.
+ * and branch rewinds.
  */
 export function formatCurrentBranchFullHistory(entries: readonly SessionEntry[]): string {
 	const lines = [

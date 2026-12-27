@@ -110,6 +110,25 @@ describe("confirmed entries", () => {
 		expect(stored.filter(record => record.type === "custom")).toHaveLength(1);
 	});
 
+	it("confirms a row after a failed sync from a new file, and not from a second sync of the same one", async () => {
+		// The kernel can drop the pages it failed to write and still report the next sync of that file as done.
+		const storage = new ScriptedSyncStorage();
+		storage.failure = Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+		const manager = create(storage);
+		const binding = manager.getJournalBinding();
+		await expect(manager.appendEntryConfirmed(binding, "effect")).rejects.toThrow("EIO");
+		const file = manager.getSessionFile()!;
+		const failedFile = fs.statSync(file).ino;
+
+		storage.failure = undefined;
+		const row = manager.getEntries().find(entry => entry.type === "custom" && entry.customType === "effect");
+		if (!row) throw new Error("Expected the session to keep the row");
+		await manager.confirmEntry(manager.getEntryReference(binding, row.id));
+		expect(storage.synced).toEqual([file]);
+		expect(fs.statSync(file).ino).not.toBe(failedFile);
+		expect(storedRecords(file).filter(record => record.type === "custom")).toMatchObject([{ id: row.id }]);
+	});
+
 	it("keeps the journal's id across a restart and a move, and not across a fork", async () => {
 		const manager = create(new FileSessionStorage());
 		const { journalId } = manager.getJournalBinding();

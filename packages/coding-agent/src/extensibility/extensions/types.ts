@@ -2345,7 +2345,7 @@ export interface ExtensionAPI {
 	 * journal, and rejects when the store fails or a conflict recovery moves the entry to another journal first. The
 	 * entry can then still be stored: look for it with `getEntries()` and ask `confirmEntry()` before appending it again.
 	 *
-	 * `undefined` on a host whose session cannot confirm rows (in-memory, or storage without `syncDurable` or
+	 * `undefined` on a host whose session cannot confirm rows (in-memory, Redis, or storage without `syncDurable` or
 	 * `confirmWrites`), and on every host until its session starts: read it in `session_start` or later.
 	 */
 	appendEntryConfirmed?<T = unknown>(binding: JournalBinding, customType: string, data?: T): Promise<DurableEntry>;
