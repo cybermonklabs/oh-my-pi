@@ -142,7 +142,8 @@ test("gc --restore brings an archived session back and names what it cannot rest
 	expect(result.restore?.bytes).toBeGreaterThan(0);
 	expect(result.restore?.notRestored.join("\n")).toContain("prompt history");
 	expect(await Bun.file(sessionFile).exists()).toBe(true);
-	expect(await Bun.file(archiveFile).exists()).toBe(false);
+	// `gc --restore` deletes no archive either: the lease it could take does not converge on one journal.
+	expect(await Bun.file(archiveFile).exists()).toBe(true);
 	// A restore runs alone, so nothing else in this agent dir was swept.
 	expect(result.archive).toBeUndefined();
 });
@@ -632,13 +633,13 @@ test("reports an artifact whose name was taken and could not be read, and keeps 
 	});
 });
 
-test("leaves the archive for a holder of the session lease, which gc is", async () => {
-	using dir = TempDir.createSync("@archive-owner-drop-");
+test("keeps the archive of a restored session, and gc keeps it too", async () => {
+	using dir = TempDir.createSync("@archive-owner-keep-");
 	const { archive, live, source, target } = await seedArchivedSession(dir.path());
 
 	const restored = await restoreArchivedSession(archive, dir.path());
 
-	expect(restored).toMatchObject({ artifactsRestored: true, notRestored: [] });
+	expect(restored.artifactsRestored).toBe(true);
 	// No reading a restore can take holds across its own `rm`: a writer may truncate or replace the live
 	// transcript in that gap, and the archive is the only other copy. So the restore leaves it.
 	expect({ archive: await Bun.file(archive).exists(), archivedChild: await Bun.file(source).exists() }).toEqual({
@@ -648,13 +649,15 @@ test("leaves the archive for a holder of the session lease, which gc is", async 
 	expect(await Bun.file(live).text()).toBe(raceJournal("root-aaa"));
 	expect(await Bun.file(target).text()).toBe(raceJournal("child-aa"));
 
-	// `omp gc --restore` takes the session's ownership lease, so no omp writer owns the session while it
-	// proves the live transcript holds the archived bytes and drops the archive.
+	// Nor does `omp gc --restore`. The writer's ownership lease is keyed by session id under a
+	// configurable state root, so two processes on one host can each hold "the" lease of one journal: a
+	// delete gated on it has the window the restore no longer has. It says the archive stays.
 	const result = await runGcCommand({ flags: { agentDir: dir.path(), restore: "root", apply: true, json: true } });
 
 	expect(result.restore?.errors).toEqual([]);
-	expect(await Bun.file(archive).exists()).toBe(false);
-	expect(await Bun.file(source).exists()).toBe(false);
+	expect(result.restore?.notRestored.join("\n")).toContain(archive);
+	expect(await Bun.file(archive).exists()).toBe(true);
+	expect(await Bun.file(source).exists()).toBe(true);
 	expect(await Bun.file(live).text()).toBe(raceJournal("root-aaa"));
 });
 

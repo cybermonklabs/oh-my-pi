@@ -395,33 +395,20 @@ export async function liveHoldsArchive(archiveFile: string, sessionPath: string)
 }
 
 /**
- * Drop an archived transcript and its tree, for a caller that holds the session's ownership lease and
- * has proved with {@link liveHoldsArchive} that the live transcript holds the archived bytes.
- *
- * A restore may not do this itself, which is why it is here rather than at the end of one. The gc lock
- * a restore holds keeps maintenance out and says nothing about session writers, and no reading of the
- * live transcript can be made to hold across the removal: `FileSessionStorage.openWriter(file, { flags:
- * "w" })` opens the live path with `O_TRUNC` and an append writes through a descriptor it already has,
- * and neither takes the publish lock, so a writer may replace or empty the live transcript between any
- * check and the `rm`. The archive is then the only copy of those bytes, and deleting it loses the
- * session. A holder of the ownership lease has no such window: no omp writer owns the session while it
- * holds the lease.
- */
-export async function dropArchivedSession(archiveFile: string): Promise<void> {
-	await fs.rm(archiveFile.slice(0, -ARCHIVED_SESSION_SUFFIX.length), { recursive: true, force: true });
-	await fs.rm(archiveFile, { force: true });
-}
-
-/**
  * Put an archived transcript back where it belongs, with its artifact tree.
  *
- * The archive copy stays. A restore cannot prove, at the moment it would
- * delete, that the live transcript still holds the archived bytes: it holds
- * no name a session writer respects, so a writer may truncate or replace the
- * live file between any reading and the `rm`, and the archive is the only
- * other copy. {@link dropArchivedSession} is where the archive goes, for a
- * caller holding the session's ownership lease — `omp gc`, which takes that
- * lease for the restore it was asked for and for every session it archives.
+ * The archive copy stays, and nothing removes it. A restore cannot prove, at
+ * the moment it would delete, that the live transcript still holds the
+ * archived bytes: it holds no name a session writer respects, so a writer may
+ * truncate or replace the live file between any reading and the `rm`
+ * (`FileSessionStorage.openWriter(file, { flags: "w" })` opens the live path
+ * with `O_TRUNC`, and an append writes through a descriptor it already has;
+ * neither takes the publish lock). Nor can a holder of the writer's ownership
+ * lease: that lease is keyed by session id under a configurable state root,
+ * so two processes on one host can each hold "the" lease of one journal, and
+ * a delete gated on it has the same window. The archive is the only other
+ * copy of the session, so the cost of keeping it is disk and the cost of
+ * deleting it is the session.
  *
  * The caller must hold the gc lock: between the transcript landing and the
  * artifact tree following it, the session exists in both trees, and an
