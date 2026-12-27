@@ -4434,8 +4434,9 @@ mod tests {
 		/// one, holds a copy until it ends. The end of file comes with the
 		/// last close, so it is awaited as the event it is, the reader's wake
 		/// through `flag`; `pending` runs at each `Pending`, before the wait.
-		/// The verdict is the event; the 10 s bound only ends a test that
-		/// never sees it.
+		/// The verdict is the event. The 10 s check rejects a read still
+		/// pending after a wake; a wake that never comes reaches the runner's
+		/// bound.
 		fn end_of_file(
 			reader: &mut Box<dyn File>,
 			cx: &mut Context<'_>,
