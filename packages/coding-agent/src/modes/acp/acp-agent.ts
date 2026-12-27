@@ -4,7 +4,7 @@ import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, VERSION } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, toError, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -71,7 +71,8 @@ import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
-import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import { findSessionFiles, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import { readSessionHeaderId } from "../../session/session-loader";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -215,6 +216,43 @@ function negotiateOmpCapabilities(requested: unknown): OmpCapabilities {
 	return { turnReports, agentTurns };
 }
 
+/** `_meta.omp.model` of a load or a resume: the `provider/id` to reopen under, in place of the saved model. */
+function requestedModelId(meta: LoadSessionRequest["_meta"]): string | undefined {
+	const omp = meta?.omp;
+	const model = typeof omp === "object" && omp !== null && "model" in omp ? omp.model : undefined;
+	if (model === undefined || model === null) return undefined;
+	if (typeof model !== "string") {
+		throw RequestError.invalidParams({ param: "_meta.omp.model" }, "_meta.omp.model must be a provider/id string");
+	}
+	return model;
+}
+
+/**
+ * The answer for a session that is stored but does not open. Its ID is taken, so it must not read as a
+ * session the agent does not hold (`unknown_session`), which a client may answer with a new one.
+ */
+function sessionUnreadable(sessionId: string, cause: string): RequestError {
+	return RequestError.internalError(
+		{ uri: sessionId, reason: "session_unreadable" },
+		`session ${sessionId} is stored but cannot be opened: ${cause}`,
+	);
+}
+
+/**
+ * Why the session listing leaves out the file named after `sessionId`: it skips a file whose header it
+ * cannot read. Undefined when there is no such file, or when its header names another session.
+ */
+async function storedSessionDamage(sessionId: string): Promise<string | undefined> {
+	const file = (await findSessionFiles(sessionId)).find(candidate => candidate.endsWith(`_${sessionId}.jsonl`));
+	if (!file) return undefined;
+	try {
+		if ((await readSessionHeaderId(file)) !== undefined) return undefined;
+	} catch (error) {
+		return `${file}: ${toError(error).message}`;
+	}
+	return `${file}: the session header is missing or malformed`;
+}
+
 type AgentEndEvent = Extract<AgentSessionEvent, { type: "agent_end" }>;
 
 /** Why a turn did not end cleanly: `_omp/turn/end.error`, and `_meta.omp.error` of the prompt answer. */
@@ -231,6 +269,12 @@ type TurnError = {
 
 type TurnCause = "prompt" | "message" | "asyncJob" | "sessionStop" | "wake";
 
+/** A model that answered in a turn, and how many of the turn's replies it gave. */
+type TurnModelCalls = { provider: string; id: string; calls: number };
+
+/** A reply the agent made for itself, not a model's answer, so no call of a model. */
+const SYNTHETIC_MODEL = "<synthetic>";
+
 /** A turn as the client is told of it, from its `_omp/turn/start` to its `_omp/turn/end`. */
 type TurnReport = {
 	readonly id: string;
@@ -241,6 +285,10 @@ type TurnReport = {
 	running: boolean;
 	/** The latest run's end; a prompt can span several runs. */
 	lastEnd: AgentEndEvent | undefined;
+	/** Calls per model over the whole turn, keyed `provider/id`. */
+	readonly models: Map<string, TurnModelCalls>;
+	/** The model of the turn's last reply that was not an error: the one that answered. */
+	answeredBy: { provider: string; id: string } | undefined;
 	/** See {@link PromptTurnState.errorTextDelivery}. */
 	errorTextDelivery: Promise<boolean> | undefined;
 };
@@ -253,8 +301,23 @@ function createTurnReport(origin: TurnReport["origin"]): TurnReport {
 		startSent: false,
 		running: false,
 		lastEnd: undefined,
+		models: new Map(),
+		answeredBy: undefined,
 		errorTextDelivery: undefined,
 	};
+}
+
+/**
+ * Count one reply towards its turn, by the rule the daemon counts calls by today: a reply with no
+ * model, with the synthetic model, or that ended in an error is no call of a model.
+ */
+function countTurnReply(turn: TurnReport, message: AssistantMessage): void {
+	const { provider, model } = message;
+	if (!provider || !model || model === SYNTHETIC_MODEL || message.stopReason === "error") return;
+	const seen = turn.models.get(`${provider}/${model}`);
+	if (seen) seen.calls += 1;
+	else turn.models.set(`${provider}/${model}`, { provider, id: model, calls: 1 });
+	turn.answeredBy = { provider, id: model };
 }
 
 /** What started an agent run, read from the message it opens with; undefined when that does not say. */
@@ -458,6 +521,17 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 	return "steering";
 }
 
+/** The answer to `_omp/session/compact`: `ok` only when the conversation was shortened. */
+type CompactAnswer = {
+	ok: boolean;
+	/** Context tokens before and after the request; absent when the session's model has no known window. */
+	tokensBefore?: number;
+	tokensAfter?: number;
+	/** The conversation is too short, or was only just compacted. */
+	skipped?: boolean;
+	error?: { reason: "session_busy" | "cancelled" | "nothing_to_compact" | "failed"; message: string };
+};
+
 type AcpCompactionNotification = {
 	method: "_omp/compaction/start" | "_omp/compaction/end";
 	params: Record<string, unknown>;
@@ -493,6 +567,8 @@ type ManagedSessionRecord = {
 	// inside the dispatch window). Marked by cancel(); consumed at slot
 	// creation so a stop never leaves a prompt streaming behind the client's back.
 	pendingPromptDispatches: Array<PromptDispatchCancellation>;
+	/** The client's compaction or hand-off is running; no turn owns it, so a cancel looks for it here. */
+	shortening: boolean;
 	liveMessageId: string | undefined;
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
@@ -1212,7 +1288,7 @@ export class AcpAgent implements Agent {
 
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers);
+		const record = await this.#reopenSession(params);
 		await this.#replaySessionHistory(record);
 		const response: LoadSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
@@ -1241,7 +1317,7 @@ export class AcpAgent implements Agent {
 
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#resumeManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
+		const record = await this.#reopenSession(params);
 		const response: ResumeSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
@@ -1543,6 +1619,11 @@ export class AcpAgent implements Agent {
 			case "tool_execution_start":
 				this.#sendTurnStart(record, turn, agentTurnCause(event));
 				break;
+			case "message_end":
+				// Counted here, from the same event and by the same rule the daemon's own counter uses,
+				// so a turn's `models` and `answeredBy` equal what the RPC path derives for that turn.
+				if (event.message.role === "assistant") countTurnReply(turn, event.message);
+				break;
 			case "agent_end":
 				turn.running = false;
 				turn.lastEnd = event;
@@ -1569,7 +1650,15 @@ export class AcpAgent implements Agent {
 		);
 	}
 
-	/** `turn.lastEnd` is the record of the end; a run that published none ends without one. */
+	/**
+	 * The end of a turn is a summary, never the run itself. A run's messages have no bound below the
+	 * 64 MiB that `MAX_RPC_REASSEMBLED_BYTES` allows, which RPC reaches by splitting a frame into
+	 * chunks; ACP has no such split, so a client reading one line would have to hold all of it,
+	 * and a client that bounds its reader would lose the agent at the end of its longest turns. What
+	 * a host needs of the run — which model answered, how many calls each model took, how it ended,
+	 * and whether more work is owed — is small and fixed, and the whole conversation stays readable
+	 * in the session file.
+	 */
 	#sendTurnEnd(
 		record: ManagedSessionRecord,
 		turn: TurnReport,
@@ -1587,7 +1676,8 @@ export class AcpAgent implements Agent {
 			willContinue: willContinue || undefined,
 			awaitingAsyncWork: (willContinue && lastEnd.awaitingAsyncWork) || undefined,
 			error: outcome.error,
-			record: lastEnd,
+			answeredBy: turn.answeredBy,
+			models: turn.models.size > 0 ? [...turn.models.values()] : undefined,
 		});
 	}
 
@@ -1838,10 +1928,11 @@ export class AcpAgent implements Agent {
 			}
 			return;
 		}
-		if (!record.session.isStreaming) {
+		if (!record.session.isStreaming && !record.shortening) {
 			return;
 		}
-		// Autonomous run (steer-triggered follow-up, IRC wake, scheduler turn):
+		// Autonomous run (steer-triggered follow-up, IRC wake, scheduler turn), or
+		// a compaction or hand-off the client asked for:
 		// no client promptTurn owns it, so #beginCancelCleanup has nothing to
 		// settle — but the client's stop is still an explicit interrupt. Abort
 		// the run with the same bound as cancel cleanup instead of silently
@@ -1987,10 +2078,108 @@ export class AcpAgent implements Agent {
 				enableProvider(providerId);
 				return { enabled: true };
 			}
+			case "_omp/session/compact":
+				return await this.#compactSession(this.#shortenRequest(method, params));
+			case "_omp/session/handoff":
+				return await this.#handOffSession(this.#shortenRequest(method, params));
 			case SESSION_STEERING_METHOD:
 				return await this.#handleSessionSteering(params);
 			default:
 				throw new Error(`Unknown ACP ext method: ${method}`);
+		}
+	}
+
+	#shortenRequest(
+		method: string,
+		params: { [key: string]: unknown },
+	): { record: ManagedSessionRecord; instructions: string | undefined } {
+		// The transport hands extension params through unvalidated, null included.
+		const { sessionId, instructions } = params ?? {};
+		if (typeof sessionId !== "string" || sessionId.length === 0) {
+			throw RequestError.invalidParams({ method }, "sessionId required");
+		}
+		if (instructions !== undefined && instructions !== null && typeof instructions !== "string") {
+			throw RequestError.invalidParams({ method }, "instructions must be a string");
+		}
+		return { record: this.#getSessionRecord(sessionId), instructions: instructions ?? undefined };
+	}
+
+	/**
+	 * Why the session cannot be shortened now. Compaction aborts the run it finds, and a client prompt
+	 * cut off that way is never answered; a hand-off would work from half a turn.
+	 */
+	#shortenBlocker(record: ManagedSessionRecord): string | undefined {
+		if (record.session.isCompacting) return "A compaction or hand-off is already in progress";
+		return record.session.isStreaming ||
+			record.pendingPromptDispatches.length > 0 ||
+			isPromptTurnInFlight(record.promptTurn)
+			? "A turn is in progress"
+			: undefined;
+	}
+
+	async #compactSession(request: {
+		record: ManagedSessionRecord;
+		instructions: string | undefined;
+	}): Promise<CompactAnswer> {
+		const { record, instructions } = request;
+		const { session } = record;
+		const tokensBefore = session.getContextUsage()?.tokens;
+		const blocker = this.#shortenBlocker(record);
+		if (blocker) {
+			return {
+				ok: false,
+				tokensBefore,
+				tokensAfter: tokensBefore,
+				error: { reason: "session_busy", message: blocker },
+			};
+		}
+		// The error alone does not say whether there was nothing to do or something stopped it.
+		let end: Extract<AgentSessionEvent, { type: "manual_compaction_end" }> | undefined;
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "manual_compaction_end") end = event;
+		});
+		record.shortening = true;
+		try {
+			await session.compact(instructions);
+			return { ok: true, tokensBefore, tokensAfter: session.getContextUsage()?.tokens };
+		} catch (error) {
+			return {
+				ok: false,
+				tokensBefore,
+				tokensAfter: session.getContextUsage()?.tokens,
+				skipped: end?.skipped,
+				error: {
+					reason: end?.skipped ? "nothing_to_compact" : end?.aborted ? "cancelled" : "failed",
+					message: toError(error).message,
+				},
+			};
+		} finally {
+			record.shortening = false;
+			unsubscribe();
+		}
+	}
+
+	async #handOffSession(request: {
+		record: ManagedSessionRecord;
+		instructions: string | undefined;
+	}): Promise<{ document: string; savedPath?: string }> {
+		const { record, instructions } = request;
+		const blocker = this.#shortenBlocker(record);
+		if (blocker) throw RequestError.sessionBusy(blocker, { reason: "session_busy" });
+		record.shortening = true;
+		try {
+			const result = await record.session.handoff(instructions);
+			if (!result) throw new Error("Handoff generation produced no content");
+			return { ...result };
+		} catch (error) {
+			const { message } = toError(error);
+			// A stopped hand-off is told apart only by its message: the reason of the abort, or this default.
+			if (message === USER_INTERRUPT_LABEL || message === "Handoff cancelled") {
+				throw RequestError.requestCancelled({ reason: "cancelled" }, message);
+			}
+			throw RequestError.internalError({ reason: "handoff_failed" }, message);
+		} finally {
+			record.shortening = false;
 		}
 	}
 
@@ -2109,39 +2298,42 @@ export class AcpAgent implements Agent {
 		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
 	}
 
-	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+	/** Open the session a load or a resume names, in the directory and under the model it names. */
+	async #reopenSession(params: LoadSessionRequest | ResumeSessionRequest): Promise<ManagedSessionRecord> {
+		const { sessionId, cwd } = params;
+		const modelId = requestedModelId(params._meta);
 		const existing = this.#sessions.get(sessionId);
-		if (existing) {
-			this.#assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
-			return existing;
+		if (!existing) {
+			const stored = await this.#findHandleSession(sessionId, cwd);
+			return await this.#openStoredSession(stored.path, params, modelId);
 		}
-
-		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
+		this.#assertMatchingCwd(existing.session, cwd);
+		const model = await this.#resolveRequestedModel(existing.session, modelId);
+		await this.#configureMcpServers(existing, params.mcpServers ?? []);
+		if (model) await existing.session.setModel(model);
+		return existing;
 	}
 
-	async #resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const existing = this.#sessions.get(sessionId);
-		if (existing) {
-			this.#assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
-			return existing;
+	async #resolveRequestedModel(session: AgentSession, modelId: string | undefined): Promise<Model | undefined> {
+		if (modelId === undefined) return undefined;
+		const model = await session.resolveSessionModel([modelId]);
+		if (!model || this.#toModelId(model) !== modelId) {
+			throw RequestError.invalidParams({ model: modelId }, `unknown model: ${modelId}`);
 		}
-
-		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
+		return model;
 	}
 
 	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */
 	async #findHandleSession(handle: string, cwd: string): Promise<StoredSessionInfo> {
 		await this.#handleWrites;
 		const moved = (await readAcpSessionHandles())[handle];
-		const stored =
-			(moved ? await this.#findStoredSession(moved, cwd) : undefined) ??
-			(await this.#findStoredSession(handle, cwd));
-		if (!stored) throw new Error(`ACP session not found: ${handle}`);
-		return stored;
+		for (const id of moved ? [moved, handle] : [handle]) {
+			const stored = await this.#findStoredSession(id, cwd);
+			if (stored) return stored;
+			const damage = await storedSessionDamage(id);
+			if (damage) throw sessionUnreadable(handle, damage);
+		}
+		throw new RequestError(-32002, `Resource not found: ${handle}`, { uri: handle, reason: "unknown_session" });
 	}
 
 	/** Persist which durable session `record`'s handle now stands for. */
@@ -2184,25 +2376,28 @@ export class AcpAgent implements Agent {
 
 	async #openStoredSession(
 		sessionPath: string,
-		cwd: string,
-		mcpServers: McpServer[],
-		protocolSessionId: string,
+		params: LoadSessionRequest | ResumeSessionRequest,
+		modelId: string | undefined,
 	): Promise<ManagedSessionRecord> {
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#createSession(path.resolve(cwd), {
+			await this.#createSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
 		try {
-			const success = await session.switchSession(sessionPath);
-			if (!success) {
-				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
-			}
+			const model = await this.#resolveRequestedModel(session, modelId);
+			// The extensions start in `#registerPreparedSession`, in the session opened here. With no
+			// event sent and no directory adopted, nothing can cancel the switch.
+			await session
+				.switchSession(sessionPath, { keepCwd: true, notifyExtensions: false, model })
+				.catch((error: unknown) => {
+					throw sessionUnreadable(params.sessionId, toError(error).message);
+				});
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext, params.sessionId);
 	}
 
 	async #registerPreparedSession(
@@ -2278,6 +2473,7 @@ export class AcpAgent implements Agent {
 			closedError: undefined,
 			promptEventHandlers: new Set(),
 			pendingPromptDispatches: [],
+			shortening: false,
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
 			commandMetadataUnsubscribe: undefined,
@@ -3674,9 +3870,7 @@ export class AcpAgent implements Agent {
 			{
 				getModel: () => record.session.model,
 				isIdle: () => !record.session.isStreaming,
-				abort: () => {
-					void record.session.abort({ reason: USER_INTERRUPT_LABEL });
-				},
+				abort: () => record.session.abort({ reason: USER_INTERRUPT_LABEL }),
 				hasPendingMessages: () => record.session.queuedMessageCount > 0,
 				shutdown: () => {},
 				getContextUsage: () => record.session.getContextUsage(),
@@ -3714,6 +3908,10 @@ export class AcpAgent implements Agent {
 			uiContext,
 			"rpc",
 		);
+		// ACP has no message for a plugin's error, so it goes where the host reads this process's log.
+		extensionRunner.onError(({ extensionPath, event, error }) => {
+			process.stderr.write(`Extension error (${extensionPath}) in ${event}: ${error}\n`);
+		});
 		await extensionRunner.emit({ type: "session_start" });
 		record.extensionsConfigured = true;
 	}

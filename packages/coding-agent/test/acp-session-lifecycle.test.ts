@@ -1,0 +1,512 @@
+/**
+ * What an ACP client gets when it reopens a stored session, asks for a shorter one, or runs a plugin
+ * that fails. Sessions come from the factory `omp acp` uses and are stored on disk, because where a
+ * session reopens, what its plugins hear and what a damaged file answers are all decided there.
+ */
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import type { Api } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { createAcpSessionFactory } from "@oh-my-pi/pi-coding-agent/main";
+import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { getAgentDir, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection, PromptResponse, RequestError, SessionConfigOption } from "@oh-my-pi/pi-utils/acp";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+
+const API: Api = "test-acp-session-lifecycle";
+const PROVIDER = "lifecycle";
+
+/** A request the model got: which model, and the conversation it was sent. */
+interface ModelRequest {
+	model: string;
+	text: string;
+}
+
+/** What a plugin saw in one session event, and whether it could write to the session there. */
+interface Heard {
+	event: string;
+	session: string;
+	cwd: string;
+	wrote: boolean;
+}
+
+interface Host {
+	agent: AcpAgent;
+	/** Sessions the agent asked its factory for. */
+	created(): number;
+	/** Methods of the notifications the client received. */
+	notified: string[];
+	prompt(sessionId: string, text: string): Promise<PromptResponse>;
+}
+
+interface World {
+	dirA: string;
+	dirB: string;
+	requests: ModelRequest[];
+	/** Answers a model request; `answer` by default. */
+	respond: (text: string) => string | Promise<string>;
+	/** Starts an agent over the same stored sessions, as a new `omp acp` process does. */
+	start(options?: { plugin?: (pi: ExtensionAPI) => void; pluginPaths?: string[] }): Host;
+	/** The file that holds the session. */
+	fileOf(sessionId: string): Promise<string>;
+	join(...parts: string[]): string;
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+async function createWorld(config = ""): Promise<World> {
+	const temp = await TempDir.create("@acp-session-lifecycle-");
+	const previousAgentDir = getAgentDir();
+	const agentDir = temp.join("agent");
+	const dirA = temp.join("dir-a");
+	const dirB = temp.join("dir-b");
+	await Promise.all([dirA, dirB].map(dir => fs.mkdir(dir, { recursive: true })));
+	await Bun.write(temp.join("agent", "config.yml"), config);
+	setAgentDir(agentDir);
+
+	const authStorage = createInMemoryAuthStorage();
+	const modelRegistry = new ModelRegistry(authStorage, temp.join("models.yml"));
+	const requests: ModelRequest[] = [];
+	const world: World = {
+		dirA,
+		dirB,
+		requests,
+		respond: () => "answer",
+		start: ({ plugin, pluginPaths } = {}) => {
+			let created = 0;
+			const factory = createAcpSessionFactory({
+				baseOptions: {
+					agentDir,
+					model: modelRegistry.find(PROVIDER, "model-a"),
+					disableExtensionDiscovery: true,
+					extensions: plugin ? [plugin] : [],
+					additionalExtensionPaths: pluginPaths,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					rules: [],
+					enableLsp: false,
+					skipPythonPreflight: true,
+				},
+				settings,
+				authStorage,
+				modelRegistry,
+				parsedArgs: { invalidFlagValues: [] },
+				rawArgs: [],
+				createSession: createAgentSession,
+			});
+			const notified: string[] = [];
+			const connection = {
+				sessionUpdate: async () => void notified.push("session/update"),
+				extNotification: async (method: string) => void notified.push(method),
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const agent = new AcpAgent(connection, async (cwd, options) => {
+				created++;
+				return await factory(cwd, options);
+			});
+			cleanups.push(() => agent.dispose());
+			return {
+				agent,
+				created: () => created,
+				notified,
+				prompt: (sessionId, text) =>
+					withTimeout(
+						agent.prompt({ sessionId, prompt: [{ type: "text", text }] }),
+						10_000,
+						`session/prompt "${text}" was never answered`,
+					),
+			};
+		},
+		fileOf: async sessionId => {
+			const files = await findSessionFiles(sessionId);
+			expect(files).toHaveLength(1);
+			return files[0];
+		},
+		join: (...parts) => temp.join(...parts),
+	};
+	const model = {
+		reasoning: false,
+		input: ["text" as const],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 100_000,
+		maxTokens: 1024,
+	};
+	modelRegistry.registerProvider(PROVIDER, {
+		baseUrl: "http://127.0.0.1:1/v1",
+		apiKey: "test-key",
+		api: API,
+		models: [
+			{ ...model, id: "model-a", name: "Model A" },
+			{ ...model, id: "model-b", name: "Model B" },
+		],
+		streamSimple: (requested, context, options) => {
+			const text = JSON.stringify(context.messages);
+			requests.push({ model: requested.id, text });
+			const stream = new AssistantMessageEventStream();
+			const answer = (reply: string) => ({
+				...createAssistantMessage(reply),
+				api: API,
+				provider: PROVIDER,
+				model: requested.id,
+			});
+			options?.signal?.addEventListener("abort", () => {
+				const error = { ...answer(""), stopReason: "aborted" as const, errorMessage: "Request was aborted" };
+				stream.push({ type: "error", reason: "aborted", error });
+			});
+			void (async () => {
+				const reply = await world.respond(text);
+				const message = answer(reply);
+				stream.push({ type: "text_delta", contentIndex: 0, delta: reply, partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			})();
+			return stream;
+		},
+	});
+	const settings = await Settings.loadIsolated({ cwd: dirA, agentDir });
+	const releaseEffects = bindEffects(settings);
+	cleanups.push(async () => {
+		releaseEffects();
+		settings.cancelPendingSaves();
+		AgentStorage.close();
+		closeSessionIndex();
+		authStorage.close();
+		setAgentDir(previousAgentDir);
+		await temp.remove();
+	});
+	return world;
+}
+
+/** A plugin that notes each session event, and tries to write its claim into the session in each one. */
+function recorder(heard: Heard[]): (pi: ExtensionAPI) => void {
+	return pi => {
+		const note = (event: string, ctx: ExtensionContext): void => {
+			let wrote = true;
+			try {
+				pi.appendEntry("claim", { heard: heard.length });
+			} catch {
+				wrote = false;
+			}
+			heard.push({ event, session: ctx.sessionManager.getSessionId(), cwd: ctx.cwd, wrote });
+		};
+		pi.on("session_before_switch", (event, ctx) => note(event.type, ctx));
+		pi.on("session_switch", (event, ctx) => note(event.type, ctx));
+		pi.on("session_start", (event, ctx) => note(event.type, ctx));
+		pi.on("session_shutdown", (event, ctx) => note(event.type, ctx));
+	};
+}
+
+/** A session stored in `dirA` with one answered prompt, whose agent has exited. */
+async function storeSession(world: World): Promise<string> {
+	const host = world.start();
+	const { sessionId } = await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+	await host.prompt(sessionId, "first life");
+	await host.agent.dispose();
+	return sessionId;
+}
+
+function currentModel(response: { configOptions?: SessionConfigOption[] | null }): unknown {
+	const option = response.configOptions?.find(candidate => candidate.id === "model");
+	return option?.type === "select" ? option.currentValue : undefined;
+}
+
+async function refusal(answer: Promise<unknown>): Promise<RequestError | undefined> {
+	return await answer.then(
+		() => undefined,
+		(error: RequestError) => error,
+	);
+}
+
+describe("reopening a stored session", () => {
+	it("starts a plugin once, in the stored session, where its writes land", async () => {
+		// A plugin keeps its claim on the session as an entry it writes at `session_start`. When the
+		// load reached it as a switch in a runtime that was not ready, the write threw and the claim
+		// did not survive a restart.
+		const world = await createWorld();
+		const sessionId = await storeSession(world);
+
+		const heard: Heard[] = [];
+		const host = world.start({ plugin: recorder(heard) });
+		await host.agent.loadSession({ sessionId, cwd: world.dirA, mcpServers: [] });
+		expect(heard).toEqual([{ event: "session_start", session: sessionId, cwd: world.dirA, wrote: true }]);
+
+		await host.agent.dispose();
+		const stored = Bun.JSONL.parse(await Bun.file(await world.fileOf(sessionId)).text()) as Array<
+			Record<string, unknown>
+		>;
+		expect(stored).toContainEqual(expect.objectContaining({ customType: "claim", data: { heard: 0 } }));
+	});
+
+	it("works in the directory and under the model the request names", async () => {
+		// An agent started again on another machine gets another directory than its session was stored
+		// in. The load failed as "cancelled" there, and the saved model overrode the one its host chose.
+		const world = await createWorld();
+		const sessionId = await storeSession(world);
+		const file = await world.fileOf(sessionId);
+
+		const heard: Heard[] = [];
+		const elsewhere = world.start({ plugin: recorder(heard) });
+		const resumed = await elsewhere.agent.resumeSession({
+			sessionId,
+			cwd: world.dirB,
+			mcpServers: [],
+			_meta: { omp: { model: `${PROVIDER}/model-b` } },
+		});
+		expect(heard).toEqual([{ event: "session_start", session: sessionId, cwd: world.dirB, wrote: true }]);
+		expect(currentModel(resumed)).toBe(`${PROVIDER}/model-b`);
+		await elsewhere.prompt(sessionId, "second life");
+		const request = world.requests.find(({ text }) => text.includes("second life"));
+		expect(request?.model).toBe("model-b");
+		expect(request?.text).toContain("first life");
+		await elsewhere.agent.dispose();
+
+		// The file stays with the directory it was recorded in, so that one can still reopen it; the
+		// model chosen above is now the saved one, and wins over the agent's default.
+		expect(await world.fileOf(sessionId)).toBe(file);
+		const home = world.start({ plugin: recorder(heard) });
+		const reloaded = await home.agent.loadSession({ sessionId, cwd: world.dirA, mcpServers: [] });
+		expect(heard.at(-1)).toMatchObject({ event: "session_start", cwd: world.dirA });
+		expect(currentModel(reloaded)).toBe(`${PROVIDER}/model-b`);
+	});
+
+	it("applies the model a request names to a session that is already open", async () => {
+		const world = await createWorld();
+		const host = world.start();
+		const { sessionId } = await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+		const resumed = await host.agent.resumeSession({
+			sessionId,
+			cwd: world.dirA,
+			mcpServers: [],
+			_meta: { omp: { model: `${PROVIDER}/model-b` } },
+		});
+		expect(currentModel(resumed)).toBe(`${PROVIDER}/model-b`);
+	});
+
+	it("refuses a model it does not have, rather than reopen under another", async () => {
+		const world = await createWorld();
+		const sessionId = await storeSession(world);
+		const host = world.start();
+		const reopen = (model: unknown) =>
+			host.agent.resumeSession({ sessionId, cwd: world.dirA, mcpServers: [], _meta: { omp: { model } } });
+
+		expect((await refusal(reopen(`${PROVIDER}/model-z`)))?.code).toBe(-32602);
+		expect((await refusal(reopen(7)))?.code).toBe(-32602);
+		expect(currentModel(await reopen(`${PROVIDER}/model-a`))).toBe(`${PROVIDER}/model-a`);
+	});
+
+	it("says a session it does not hold is unknown, and opens none in its place", async () => {
+		// A launcher resumes by a recorded ID and must tell "gone" from any other failure.
+		const world = await createWorld();
+		const host = world.start();
+		const params = { sessionId: Bun.randomUUIDv7(), cwd: world.dirA, mcpServers: [] };
+		for (const reopen of ["loadSession", "resumeSession"] as const) {
+			expect(await refusal(host.agent[reopen](params))).toMatchObject({
+				code: -32002,
+				data: { reason: "unknown_session" },
+			});
+		}
+		expect(host.created()).toBe(0);
+	});
+
+	it("still opens a transcript whose last record was cut off", async () => {
+		const world = await createWorld();
+		const sessionId = await storeSession(world);
+		const file = await world.fileOf(sessionId);
+		const content = await Bun.file(file).text();
+		await Bun.write(file, content.slice(0, -20));
+
+		const host = world.start();
+		await host.agent.resumeSession({ sessionId, cwd: world.dirA, mcpServers: [] });
+		await host.prompt(sessionId, "second life");
+		expect(world.requests.find(({ text }) => text.includes("second life"))?.text).toContain("first life");
+	});
+
+	// Read as "unknown", either file sends the launcher to start a new session under an ID that is
+	// taken; opened as an empty session, the second one loses its ID as well.
+	it.each([
+		["inside its header", (content: string) => content.slice(0, content.indexOf('"cwd"') + 8)],
+		["down to nothing", () => ""],
+	])("says a transcript cut %s is unreadable, and leaves it as it is", async (_where, cut) => {
+		const world = await createWorld();
+		const sessionId = await storeSession(world);
+		const file = await world.fileOf(sessionId);
+		const damaged = cut(await Bun.file(file).text());
+		await Bun.write(file, damaged);
+
+		const host = world.start();
+		const refused = await refusal(host.agent.loadSession({ sessionId, cwd: world.dirA, mcpServers: [] }));
+		expect(refused).toMatchObject({ code: -32603, data: { reason: "session_unreadable" } });
+		expect(refused?.message).toContain("header is missing or malformed");
+		expect(await Bun.file(file).text()).toBe(damaged);
+	});
+});
+
+describe("a plugin that fails", () => {
+	/** Collects what the agent writes to stderr, where a host reads what went wrong. */
+	function readStderr(lines: string[]): void {
+		spyOn(process.stderr, "write").mockImplementation(chunk => {
+			lines.push(String(chunk));
+			return true;
+		});
+	}
+
+	it("has its handler's error on stderr, and not on the wire", async () => {
+		// The error reached nobody: a plugin that lost its claim at `session_start` looked healthy.
+		const world = await createWorld();
+		const stderr: string[] = [];
+		readStderr(stderr);
+		const host = world.start({
+			plugin: pi =>
+				pi.on("session_start", () => {
+					throw new Error("claim lost");
+				}),
+		});
+		const { sessionId } = await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+		expect(stderr.filter(line => line.includes("claim lost"))).toEqual([
+			expect.stringMatching(/<inline-0>.*session_start.*claim lost\n$/),
+		]);
+		await host.prompt(sessionId, "still works");
+		expect(host.notified.filter(method => method !== "session/update")).toEqual([]);
+	});
+
+	it("is named on stderr when it does not load, before the others start", async () => {
+		const world = await createWorld();
+		const broken = world.join("broken-plugin.ts");
+		await Bun.write(broken, 'export default () => {\n\tthrow new Error("no such service");\n};\n');
+		const seen: string[] = [];
+		readStderr(seen);
+		const host = world.start({
+			pluginPaths: [broken],
+			plugin: pi => pi.on("session_start", () => void seen.push("session_start")),
+		});
+		await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+		expect(seen).toEqual([expect.stringMatching(/broken-plugin\.ts.*no such service/), "session_start"]);
+	});
+});
+
+describe("a client that asks for a shorter session", () => {
+	const COMPACT = "_omp/session/compact";
+	const HANDOFF = "_omp/session/handoff";
+	/** Keeps only the last message as it is; a compaction or a hand-off replaces the rest. */
+	const SHORT_TAIL = "compaction:\n  keepRecentTokens: 1\n";
+
+	/** An open session with a long conversation; the model answers `reply` to a request that holds `focus`. */
+	async function openLongSession(focus: string, reply: () => string | Promise<string>) {
+		const world = await createWorld(SHORT_TAIL);
+		world.respond = text => (text.includes(focus) ? reply() : "answer");
+		const host = world.start();
+		const { sessionId } = await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+		await host.prompt(sessionId, `old work ${"detail ".repeat(2_000)}`);
+		await host.prompt(sessionId, "more old work");
+		return { world, host, sessionId };
+	}
+
+	it("learns that the compaction worked, and what it saved", async () => {
+		const { host, sessionId } = await openLongSession("FOCUS", () => "short summary");
+		const result = await host.agent.extMethod(COMPACT, { sessionId, instructions: "FOCUS on numbers" });
+		expect(result).toEqual({ ok: true, tokensBefore: expect.any(Number), tokensAfter: expect.any(Number) });
+		// The system prompt and the tools stay; the 2,000 words of old work go.
+		expect(Number(result.tokensBefore) - Number(result.tokensAfter)).toBeGreaterThan(1_500);
+	});
+
+	it("can tell why a compaction did not happen", async () => {
+		// As prompt text each of these came back as an `end_turn` with a sentence in it.
+		const world = await createWorld(SHORT_TAIL);
+		const veto = world.start({ plugin: pi => pi.on("session_before_compact", () => ({ cancel: true })) });
+		const { sessionId } = await veto.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+		expect(await veto.agent.extMethod(COMPACT, { sessionId })).toMatchObject({
+			ok: false,
+			skipped: true,
+			error: { reason: "nothing_to_compact" },
+		});
+
+		await veto.prompt(sessionId, "first");
+		await veto.prompt(sessionId, "second");
+		const vetoed = await veto.agent.extMethod(COMPACT, { sessionId });
+		expect(vetoed).toMatchObject({ ok: false, error: { reason: "cancelled" } });
+		expect(vetoed.skipped).toBeUndefined();
+	});
+
+	it("gets the hand-off document, which then stands in for the conversation", async () => {
+		const { world, host, sessionId } = await openLongSession("FOCUS", () => "THE DOCUMENT");
+		expect(await host.agent.extMethod(HANDOFF, { sessionId, instructions: "FOCUS on numbers" })).toEqual({
+			document: "THE DOCUMENT",
+		});
+		await host.prompt(sessionId, "go on");
+		const next = world.requests.find(({ text }) => text.includes("go on"));
+		expect(next?.text).toContain("THE DOCUMENT");
+		expect(next?.text).not.toContain("old work detail");
+	});
+
+	it("gets an error, not an answer, when there is no hand-off", async () => {
+		const world = await createWorld(SHORT_TAIL);
+		const host = world.start();
+		const { sessionId } = await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+		const refused = await refusal(host.agent.extMethod(HANDOFF, { sessionId }));
+		expect(refused).toMatchObject({ code: -32603, data: { reason: "handoff_failed" } });
+		expect(refused?.message).toContain("Nothing to hand off");
+	});
+
+	it("is refused as busy while a turn runs, which goes on undisturbed", async () => {
+		// A compaction aborts the run it finds, and the client's own prompt would never be answered.
+		const answering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<string>();
+		const { host, sessionId } = await openLongSession("SLOW", () => {
+			answering.resolve();
+			return release.promise;
+		});
+		const prompt = host.prompt(sessionId, "SLOW");
+		await answering.promise;
+		expect(await host.agent.extMethod(COMPACT, { sessionId })).toMatchObject({
+			ok: false,
+			error: { reason: "session_busy" },
+		});
+		expect(await refusal(host.agent.extMethod(HANDOFF, { sessionId }))).toMatchObject({
+			code: -32003,
+			data: { reason: "session_busy" },
+		});
+		release.resolve("done");
+		expect((await prompt).stopReason).toBe("end_turn");
+	});
+
+	it("can stop a hand-off with session/cancel, and is told it was stopped", async () => {
+		// No prompt owns the hand-off, so a cancel that looks only for a turn would let it run on.
+		const generating = Promise.withResolvers<void>();
+		const { host, sessionId } = await openLongSession("FOCUS", () => {
+			generating.resolve();
+			return Promise.withResolvers<string>().promise;
+		});
+		const stopped = refusal(host.agent.extMethod(HANDOFF, { sessionId, instructions: "FOCUS" }));
+		await generating.promise;
+		await host.agent.cancel({ sessionId });
+		expect(await withTimeout(stopped, 5_000, "The hand-off was never answered")).toMatchObject({
+			code: -32800,
+			data: { reason: "cancelled" },
+		});
+	});
+
+	it.each([COMPACT, HANDOFF])("has a malformed %s refused before it touches the session", async method => {
+		const world = await createWorld();
+		const host = world.start();
+		const { sessionId } = await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+		const answer = (params: Record<string, unknown>) => refusal(host.agent.extMethod(method, params));
+		expect((await answer({}))?.code).toBe(-32602);
+		expect((await answer({ sessionId, instructions: 7 }))?.code).toBe(-32602);
+		expect((await answer({ sessionId: Bun.randomUUIDv7() }))?.code).toBe(-32002);
+	});
+});

@@ -5,10 +5,17 @@
 ### Added
 
 - ACP: a client that declares `_meta.omp.turnReports` in `initialize` is told the start and end of every turn with `_omp/turn/start` and `_omp/turn/end`, including whether more work is owed and a typed reason when the turn failed; declaring `_meta.omp.agentTurns` as well lets the turns the agent starts by itself — a plugin's message, a finished background job, an IRC wake — run and stream to the client, where before they were held back because ACP has no update that says a turn began without a prompt. A client that declares neither sees no change.
+- ACP: `session/load` and `session/resume` take `_meta.omp.model` (`provider/id`) and reopen the session under that model instead of its saved one
+- ACP: `_omp/session/compact` and `_omp/session/handoff` shorten a session and answer with a typed result, so a client can tell a refusal from a success without reading the text `/compact` and `/handoff` print
 
 ### Fixed
 
 - ACP: a provider error whose text happens to contain "refused", such as "connection refused", is no longer reported as the model refusing to answer
+- ACP: `session/load` and `session/resume` open a session that was stored in another directory in the directory the client names, instead of failing as cancelled
+- ACP: `session/load` and `session/resume` answer `-32002` with `data.reason` `unknown_session` for a session omp does not have, and `-32603` with `session_unreadable` for a stored one whose file is damaged
+- ACP: extensions get one `session_start` when a stored session is reopened, for that session, and can write to it there; before, `session_switch` reached them first in a runtime that was not ready, where `appendEntry` threw
+- ACP: an extension handler that throws, and an extension that fails to load, are now reported on stderr
+- ACP: `ctx.abort()` returns a promise that resolves once the turn has unwound, as in the other modes
 
 ## [18.18.6] - 2026-11-09
 

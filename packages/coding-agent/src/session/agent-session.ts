@@ -9765,9 +9765,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: this.model ?? undefined,
 			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined),
 			isIdle: () => !this.isStreaming,
-			abort: () => {
-				void this.abort();
-			},
+			// Returns the promise, as the ACP and RPC hosts do: a plugin that awaits it must see the
+			// turn unwound, not the abort begun.
+			abort: () => this.abort(),
 			hasPendingMessages: () => this.queuedMessageCount > 0,
 			shutdown: () => {
 				// Await the idempotent dispose() before exiting so the browser
@@ -13964,6 +13964,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
 			preserveLocalCwd?: boolean;
 			/**
+			 * Stay in the current directory when the session was recorded in another. The file stays
+			 * where it is, so the recorded directory can still reopen it.
+			 */
+			keepCwd?: boolean;
+			/**
+			 * Emit `session_before_switch` and `session_switch` (default true). False for a host that
+			 * opens the session before its extensions start: they hear `session_start` for it instead.
+			 */
+			notifyExtensions?: boolean;
+			/**
 			 * Use this model instead of the target's saved one, like an explicit
 			 * `--model` at startup, and record it in the session when it differs.
 			 */
@@ -13988,8 +13998,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
+		const notifyExtensions = options?.notifyExtensions !== false;
 		// Emit session_before_switch event (can be cancelled)
-		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
+		if (notifyExtensions && this.#extensionRunner?.hasHandlers("session_before_switch")) {
 			const result = (await this.#extensionRunner.emit({
 				type: "session_before_switch",
 				reason: "resume",
@@ -14087,6 +14098,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
 			if (options?.preserveLocalCwd) {
 				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
+			} else if (options?.keepCwd) {
+				// Only for a directory that differs: it also keeps workspace edits out of the file.
+				if (path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
+					this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
+				}
 			} else {
 				if (!options?.onCwdChange && path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
 					throw SESSION_CWD_CHANGE_REJECTED;
@@ -14123,7 +14139,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let targetModel = explicitModel;
 			let modelFallbackWarning: string | undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
-				targetModel = await this.#resolveSessionModel(targetModelStrings);
+				targetModel = await this.resolveSessionModel(targetModelStrings);
 				if (!targetModel && switchingToDifferentSession) {
 					// Like startup resume: never hand the transcript to a model the
 					// session did not choose unless a UI can say so.
@@ -14159,7 +14175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.#reseedCostGate();
 			// Emit session_switch event to hooks
-			if (this.#extensionRunner) {
+			if (notifyExtensions && this.#extensionRunner) {
 				await this.#extensionRunner.emit({
 					type: "session_switch",
 					reason: "resume",
@@ -14390,11 +14406,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * First restorable saved session model, resolved like startup resume: when
-	 * none is in the catalog, refresh the discovery-backed providers among them
+	 * First of the session model selectors (`provider/id`) that this session can use, resolved like
+	 * startup resume: when none is in the catalog, refresh the discovery-backed providers among them
 	 * once and retry.
 	 */
-	async #resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
+	async resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
 		const resolve = (): Model | undefined => {
 			for (const selector of selectors) {
 				const restored = resolveSessionModelSelector(this.#modelRegistry, selector);

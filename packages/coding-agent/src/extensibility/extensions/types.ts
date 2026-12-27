@@ -808,8 +808,8 @@ export interface ExtensionContext {
 	models: ExtensionModelQuery;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
-	/** Abort the current agent operation */
-	abort(): void;
+	/** Abort the current agent operation. A returned promise resolves once the turn has unwound. */
+	abort(): void | Promise<void>;
 	/** Whether there are queued messages waiting */
 	hasPendingMessages(): boolean;
 	/** Gracefully shutdown and exit. */
@@ -2441,7 +2441,7 @@ export interface ExtensionActions {
 export interface ExtensionContextActions {
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
-	abort: () => void;
+	abort: () => void | Promise<void>;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;
 	resolvePlanReview?: (

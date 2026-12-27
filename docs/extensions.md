@@ -371,7 +371,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `getContextUsage()`
 - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, and `suppressContinuation`
-- `isIdle()`, `hasPendingMessages()`, `abort()`
+- `isIdle()`, `hasPendingMessages()`, `abort()` (await it to go on once the turn has unwound)
 - `shutdown()`
 - `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable, `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`)
 - `getPendingPlanReview()`: the open interactive plan review still awaiting an answer, in the `plan_review_requested` shape, or `undefined`; use it to answer a review that opened before the extension loaded or reconnected
@@ -1147,6 +1147,11 @@ ACP installs an elicitation-bridged UI context (`createAcpExtensionUiContext` in
 elicitations; defaults are returned when the client lacks `elicitation.form`, and `input` returns `undefined` without emitting a form elicitation when `dialogOptions.secret` is `true`.
 The non-elicitation surface (widgets, editor control, theming, terminal input,
 autocomplete stacking) is inert; `notify` logs a debug notification.
+
+When a client loads or resumes a stored session, extensions start in it: they get one `session_start`
+for that session, in the directory the client named, and no `session_before_switch` or
+`session_switch`. A handler that throws, and an extension that fails to load, are reported on stderr;
+ACP has no message for either.
 
 ## Session and state patterns
 

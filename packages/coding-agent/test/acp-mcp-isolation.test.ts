@@ -94,7 +94,11 @@ describe("createAcpSessionFactory MCP isolation (issue #1234)", () => {
 				modelRegistry,
 				parsedArgs: { tools: ["read", "missing"], invalidFlagValues: [] },
 				rawArgs: ["--tools", "read,missing"],
-				createSession: async () => ({ session: fakeSession }) as CreateAgentSessionResult,
+				createSession: async () =>
+					({
+						session: fakeSession,
+						extensionsResult: { extensions: [], errors: [] },
+					}) as unknown as CreateAgentSessionResult,
 			});
 
 			await expect(factory(tempDir.path())).rejects.toThrow(/Unknown tool in --tools: missing/);

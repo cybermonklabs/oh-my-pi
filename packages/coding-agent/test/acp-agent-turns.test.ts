@@ -15,7 +15,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -304,8 +304,15 @@ describe("ACP turn reports", () => {
 			turnId: start.params.turnId,
 			origin: "client",
 			stopReason: "end_turn",
-			record: { type: "agent_end" },
+			// The model that answered is the reply's own, not the session's configured one, which the
+			// start reports: a fallback or a routed provider answers under another name, and the daemon
+			// keys its record of who answered on this.
+			answeredBy: { provider: "mock", id: "mock-model" },
+			models: [{ provider: "mock", id: "mock-model", calls: 1 }],
 		});
+		// A whole run's messages have no bound below 64 MiB, and a client that bounds its reader would
+		// lose the agent at the end of its longest turns, so the end carries a summary and no record.
+		expect(end.params).not.toHaveProperty("record");
 		// The end is already on the wire when the prompt is answered, after every update of the turn.
 		const chunk = reporting.sent.findIndex(entry => entry.update?.sessionUpdate === "agent_message_chunk");
 		expect(reporting.sent.indexOf(start)).toBeLessThan(chunk);
@@ -555,6 +562,30 @@ describe("ACP turns the agent starts", () => {
 		expect(harness.reports()[1].params).toMatchObject({ origin: "agent", stopReason: "cancelled" });
 	});
 
+	it("hands a plugin that awaits its abort a session it can restart in", async () => {
+		// A watchdog aborts a stalled turn, then sends the message that restarts the work. Sent while
+		// the abort still unwinds, the message finds a busy session and may get no turn.
+		const held = heldResponse("never sent");
+		const started = Promise.withResolvers<ExtensionContext>();
+		const harness = await openSession({
+			omp: TURNS,
+			responses: [held.handler, { content: ["restarted"] }],
+			extension: pi => pi.on("session_start", (_event, ctx) => started.resolve(ctx)),
+		});
+		const ctx = await started.promise;
+		const stalled = harness.prompt("stall");
+		await held.started;
+
+		await ctx.abort();
+		expect({ idle: ctx.isIdle(), aborting: harness.session.isAborting }).toEqual({ idle: true, aborting: false });
+
+		harness.card("RESTART");
+		expect((await stalled).stopReason).toBe("cancelled");
+		await harness.turnEnds(2);
+		expect(harness.text()).toBe("restarted");
+		expect(harness.reports()[2].params).toMatchObject({ origin: "agent", cause: "message" });
+	});
+
 	it("ends an agent turn whose session a plugin replaced", async () => {
 		// The replaced session's run publishes no end; without one the client counts the agent busy
 		// for good.
@@ -733,5 +764,20 @@ describe("ACP typed model errors", () => {
 		const response = await harness.prompt("go");
 		expect(response.stopReason).toBe("end_turn");
 		expect(response._meta).toBeUndefined();
+	});
+
+	it("counts no model call for a turn whose only reply failed", async () => {
+		// The daemon charges a model for the calls the turn reports. A failed request is not one: the
+		// provider answered nothing, and counting it would bill a model that never replied and would
+		// name it as the one that answered.
+		const harness = await openSession({
+			omp: TURNS,
+			streamFn: () => providerFailure("upstream connection refused", 400),
+		});
+		await harness.prompt("go");
+		const end = harness.reports().at(-1);
+		expect(end?.params).toMatchObject({ error: { kind: "provider", status: 400 } });
+		expect(end?.params.models).toBeUndefined();
+		expect(end?.params.answeredBy).toBeUndefined();
 	});
 });
