@@ -26,27 +26,64 @@ pub type Running = (i32, String, String);
 /// before make a still moment ([`Looks::take`]).
 #[derive(Default)]
 pub(super) struct Looks {
-	/// The last look, when it found nothing running: each still thread's id
-	/// with its count of context switches, and when that look ended.
-	last:   Option<(Vec<(i32, u64)>, u64)>,
+	/// The last look, when it found nothing running.
+	last:    Option<Look>,
 	/// A process held to obash's park whatever program it runs
 	/// ([`super::wait_parked`]).
-	parked: Option<i32>,
+	parked:  Option<i32>,
+	/// Whether each obash's engine is set apart ([`Looks::instant`]).
+	instant: bool,
+}
+
+/// A look that found nothing running: each still thread's id with its
+/// count of context switches, each engine set apart with its count (none
+/// in looks that set none apart), and when the look ended.
+struct Look {
+	still:   Vec<(i32, u64)>,
+	engines: Vec<(i32, u64)>,
+	ended:   u64,
 }
 
 impl Looks {
-	/// Looks that also hold process `pid` to obash's park.
+	/// Looks that set each obash's engine apart: two of them prove one
+	/// instant at which every thread was blocked and each engine was in its
+	/// park, not a span in which each thread was blocked ([`Self::take`]).
+	pub(super) const fn instant() -> Self {
+		Self { last: None, parked: None, instant: true }
+	}
+
+	/// [`Self::instant`] looks that also hold process `pid` to obash's park.
 	pub(super) const fn parked(pid: i32) -> Self {
-		Self { last: None, parked: Some(pid) }
+		Self { last: None, parked: Some(pid), instant: true }
 	}
 
 	/// One look at `pid`, and below it with `below`: the threads found not
 	/// at their waits, and, where none is and the last look found the same
-	/// threads still with the same counts, the still moment the two looks
-	/// prove, from the end of the last look to the start of this one, in
-	/// `CLOCK_MONOTONIC` nanoseconds ([`now`]). No thread switched between
-	/// its reads in the two looks, so every thread was blocked all through
-	/// that span ([`look_itself`]).
+	/// threads still with the same counts, the span the two looks prove, in
+	/// `CLOCK_MONOTONIC` nanoseconds ([`now`]), from the end of the last look
+	/// to the start of this one. A thread found blocked with the same count
+	/// at two reads did not run between them ([`look_itself`]), so every
+	/// thread compared was blocked all through that span.
+	///
+	/// [`Self::instant`] looks leave each obash's engine (its first thread,
+	/// [`look_itself`]) out of that comparison. Its park times out every
+	/// 50 ms while the shell idles (`process::wait_runnable`), so its count
+	/// moves whenever two looks come further apart than that, as they do on
+	/// a CPU shared with heavier work, and looks that compare it never
+	/// agree. Instead a look after a still one first reads each engine of
+	/// that look, before any other thread, and must find it in its park; it
+	/// reads it again in its place among the others and must find the same
+	/// count: the engine stayed in its park from the one read to the other,
+	/// so it was there when the first reads ended, where the span returned
+	/// ends. Every other thread, of every process below `pid`, is read after
+	/// that, with the count the last look found: blocked all through the
+	/// span. So at its end every thread of the tree was blocked and each
+	/// engine was in its park, and a thread that an engine woke between the
+	/// looks ran, or read `R`, before its second read, which fails the look.
+	/// Such looks do not prove an engine blocked all through the span:
+	/// [`super::wait_blocked_window`] and [`super::two_looks`] compare every
+	/// thread's count. macOS reads each process's counts, not each thread's
+	/// ([`look_itself`]), and sets no engine apart.
 	///
 	/// Where no context switch is counted ([`uncounted`]: gVisor), a look
 	/// that finds every thread blocked is the wait's end, and its span is
@@ -63,15 +100,21 @@ impl Looks {
 	/// test as root under gVisor, Job
 	/// builds/infra-psigint-r13-gvisor-root-p9q4n).
 	pub(super) fn take(&mut self, pid: i32, below: bool) -> (Option<(u64, u64)>, Vec<Running>) {
-		let (mut running, mut still) = (Vec::new(), Vec::new());
+		let mut seen = Seen::default();
+		let first = match &self.last {
+			Some(last) => first_reads(&last.engines, &mut seen.running),
+			None => Vec::new(),
+		};
 		let start = now();
 		if below {
-			look_below(pid, self.parked, &mut running, &mut still);
+			look_below(pid, self.parked, self.instant, &mut seen);
 		} else {
-			look_itself(pid, self.parked == Some(pid), &mut running, &mut still);
+			look_itself(pid, self.parked == Some(pid), self.instant, &mut seen);
 		}
 		let end = now();
+		let Seen { running, mut still, mut engines } = seen;
 		still.sort_unstable();
+		engines.sort_unstable();
 		if !running.is_empty() {
 			self.last = None;
 			return (None, running);
@@ -80,12 +123,48 @@ impl Looks {
 			return (Some((start, end)), running);
 		}
 		let window = match &self.last {
-			Some((seen, ended)) if *seen == still => Some((*ended, start)),
+			Some(last) if last.still == still && last.engines.len() == first.len() => {
+				(first == engines).then_some((last.ended, start))
+			},
 			_ => None,
 		};
-		self.last = Some((still, end));
+		self.last = Some(Look { still, engines, ended: end });
 		(window, running)
 	}
+}
+
+/// What one look found ([`look_itself`]): the threads not at their waits,
+/// and the still ones and each engine set apart, each with its count of
+/// context switches.
+#[derive(Default)]
+struct Seen {
+	running: Vec<Running>,
+	still:   Vec<(i32, u64)>,
+	engines: Vec<(i32, u64)>,
+}
+
+/// The first reads of a look after a still one: each engine of `engines`
+/// (the last look's), read as [`look_itself`] reads it, into `running` if
+/// it is not in its park, else with its count into the reads returned. An
+/// engine gone meanwhile is left out.
+#[cfg(target_os = "linux")]
+fn first_reads(engines: &[(i32, u64)], running: &mut Vec<Running>) -> Vec<(i32, u64)> {
+	let mut read = Vec::with_capacity(engines.len());
+	for &(tid, _) in engines {
+		let task = std::path::PathBuf::from(format!("/proc/{tid}/task/{tid}"));
+		match look_thread(&task, tid, tid, true) {
+			Some(Ok(count)) => read.push((tid, count)),
+			Some(Err(seen)) => running.push(seen),
+			None => {},
+		}
+	}
+	read
+}
+
+/// [`first_reads`] on macOS, which sets no engine apart ([`look_itself`]).
+#[cfg(target_os = "macos")]
+fn first_reads(_engines: &[(i32, u64)], _running: &mut Vec<Running>) -> Vec<(i32, u64)> {
+	Vec::new()
 }
 
 /// Now on `CLOCK_MONOTONIC`, in nanoseconds: one clock for every process
@@ -101,36 +180,32 @@ pub fn now() -> u64 {
 /// One look at `pid` and the processes below it ([`look_itself`]), each
 /// obash, and `parked`, held to obash's park; one gone is none.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn look_below(
-	pid: i32,
-	parked: Option<i32>,
-	running: &mut Vec<Running>,
-	still: &mut Vec<(i32, u64)>,
-) {
-	if look_itself(pid, parked == Some(pid), running, still) {
+fn look_below(pid: i32, parked: Option<i32>, instant: bool, seen: &mut Seen) {
+	if look_itself(pid, parked == Some(pid), instant, seen) {
 		for kid in children(pid) {
-			look_below(kid, parked, running, still);
+			look_below(kid, parked, instant, seen);
 		}
 	}
 }
 
-/// One look at `pid`: into `running` each thread of it that is running or
-/// in an uninterruptible wait (state `R` or `D` in
+/// One look at `pid`, into `seen`: into `running` each thread of it that is
+/// running or in an uninterruptible wait (state `R` or `D` in
 /// `/proc/PID/task/TID/stat`), or whose count of context switches
 /// (`voluntary_ctxt_switches` and `nonvoluntary_ctxt_switches` of its
 /// `status`, read before and after its state) moved meanwhile; into
-/// `still` each other thread's id with that count. Whether `pid` is there
+/// `still` each other thread's id with that count, but with `instant` an
+/// obash's engine into `engines` ([`Looks::take`]). Whether `pid` is there
 /// at all.
 ///
 /// A thread can block again only by being switched out, which raises its
 /// count; one woken but not yet run reads `R`. So a thread found blocked
-/// with the same count in two looks did not run between its reads in them.
+/// with the same count at two reads did not run between them.
 ///
 /// An obash, and `park` (a process held to obash's park), counts as
 /// parked only once its first thread, which runs its engine, is blocked in
 /// the `poll` its engine parks in (`sys::park`'s `Parker::park`, on an
 /// eventfd and a pidfd per awaited program) ([`parked`]), read between the
-/// thread's two counts of context switches: a thread still in two looks
+/// thread's two counts of context switches: a thread still at two reads
 /// was in that call all through them. That excludes the launcher window:
 /// before a program's wait begins (`wait_starts`, `bash/vm/command.rs`),
 /// that thread waits on a futex in `Launcher::run` while the launcher
@@ -141,16 +216,15 @@ fn look_below(
 /// engine parks in the same `poll` for any blocked step, also a spawn the
 /// kernel refused as busy (`ETXTBSY`), which waits on a timer before its
 /// next try with no process started yet ([`super::wait_blocked`]). A
-/// stopped obash is parked. Where no thread's system call can be read
-/// (gVisor has no `/proc/PID/task/TID/syscall`), only each thread's state
-/// at its read holds ([`Looks::take`] ends at one look there).
+/// stopped obash is parked. An obash is a program at a path [`is_obash`]
+/// knows; one elsewhere is held to nothing, and its first thread is
+/// compared as any other. Where no thread's system call can be read, an
+/// engine is shown blocked, not in its park: gVisor has no
+/// `/proc/PID/task/TID/syscall`, and counts no switch either, so there
+/// only each thread's state at its read holds ([`Looks::take`] ends at
+/// one look there).
 #[cfg(target_os = "linux")]
-fn look_itself(
-	pid: i32,
-	park: bool,
-	running: &mut Vec<Running>,
-	still: &mut Vec<(i32, u64)>,
-) -> bool {
+fn look_itself(pid: i32, park: bool, instant: bool, seen: &mut Seen) -> bool {
 	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
 		return false;
 	};
@@ -161,35 +235,50 @@ fn look_itself(
 			.to_str()
 			.and_then(|t| t.parse().ok())
 			.unwrap_or(pid);
-		// A thread may have ended meanwhile.
-		let Some(before) = switches(&task.path()) else {
-			continue;
-		};
-		let call = (held && tid == pid).then(|| parked(pid));
-		let Ok(stat) = fs::read_to_string(task.path().join("stat")) else {
-			continue;
-		};
-		let Some(after) = switches(&task.path()) else {
-			continue;
-		};
-		let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-			continue;
-		};
-		let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
-		let name = &stat[open + 1..close];
-		if matches!(state, "R" | "D") {
-			running.push((tid, state.to_owned(), name.to_owned()));
-		} else if before != after {
-			running.push((tid, format!("{state}, switched"), name.to_owned()));
-		} else if let Some(Err(seen)) = call
-			&& !matches!(state, "T" | "t" | "Z" | "X")
-		{
-			running.push((tid, seen, name.to_owned()));
-		} else {
-			still.push((tid, before));
+		let engine = held && tid == pid;
+		match look_thread(&task.path(), pid, tid, engine) {
+			Some(Ok(count)) if engine && instant => seen.engines.push((tid, count)),
+			Some(Ok(count)) => seen.still.push((tid, count)),
+			Some(Err(running)) => seen.running.push(running),
+			// A thread may have ended meanwhile.
+			None => {},
 		}
 	}
 	true
+}
+
+/// One read of thread `tid` of `pid`, whose directory is `task`, as
+/// [`look_itself`] reads it, held to obash's park with `engine`: `None`
+/// once the thread has gone, `Err` when it is not at its wait, else its
+/// count of context switches.
+#[cfg(target_os = "linux")]
+fn look_thread(
+	task: &std::path::Path,
+	pid: i32,
+	tid: i32,
+	engine: bool,
+) -> Option<Result<u64, Running>> {
+	let before = switches(task)?;
+	let call = engine.then(|| parked(pid));
+	let stat = fs::read_to_string(task.join("stat")).ok()?;
+	let after = switches(task)?;
+	let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+	let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
+	let busy = if matches!(state, "R" | "D") {
+		Some(state.to_owned())
+	} else if before != after {
+		Some(format!("{state}, switched"))
+	} else if let Some(Err(seen)) = call
+		&& !matches!(state, "T" | "t" | "Z" | "X")
+	{
+		Some(seen)
+	} else {
+		None
+	};
+	Some(match busy {
+		Some(seen) => Err((tid, seen, stat[open + 1..close].to_owned())),
+		None => Ok(before),
+	})
 }
 
 /// Whether the first thread of `pid` is blocked in the `poll` obash's
@@ -225,14 +314,24 @@ const POLLS: [libc::c_long; 2] = [libc::SYS_poll, libc::SYS_ppoll];
 #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
 const POLLS: [libc::c_long; 1] = [libc::SYS_ppoll];
 
-/// Whether `pid` runs the obash under test ([`super::obash`]).
+/// Whether `pid` runs an obash under test: the product build
+/// ([`super::obash`]), or the test-support build where the runner names one
+/// (`CARGO_BIN_EXE_obash_test_support`: Bazel's `zle_pty_test` runs it, and
+/// Cargo builds a single obash, which [`super::obash`] names). Both park
+/// their engine in the same `poll`. A path is compared once both are
+/// canonical; the variable's is relative to the test's first working
+/// directory, as Bazel gives it.
 #[cfg(target_os = "linux")]
 fn is_obash(pid: i32) -> bool {
-	static OBASH: std::sync::LazyLock<Option<std::path::PathBuf>> =
-		std::sync::LazyLock::new(|| fs::canonicalize(super::obash()).ok());
-	OBASH
-		.as_deref()
-		.is_some_and(|obash| super::program_path(pid).is_some_and(|p| p == obash))
+	static OBASH: std::sync::LazyLock<Vec<std::path::PathBuf>> = std::sync::LazyLock::new(|| {
+		let support = std::env::var_os("CARGO_BIN_EXE_obash_test_support");
+		[Some(std::ffi::OsString::from(super::obash())), support]
+			.into_iter()
+			.flatten()
+			.filter_map(|path| fs::canonicalize(path).ok())
+			.collect()
+	});
+	super::program_path(pid).is_some_and(|p| OBASH.contains(&p))
 }
 
 /// A thread's context switches so far, voluntary and not
@@ -265,22 +364,22 @@ fn switches(task: &std::path::Path) -> Option<u64> {
 /// one thread at a time, so a thread can switch between the sum's reads.
 /// obash spawns on its engine thread there (its launcher thread is Linux's:
 /// `sys/spawn/unix.rs` declares `mod vfork` for Linux only), so no handoff
-/// precedes its wait for a program.
+/// precedes its wait for a program. No thread's count is read alone, so no
+/// engine is set apart (`instant` changes nothing here): an idle obash's
+/// engine, whose park times out every 50 ms, moves `pti_csw`, and two looks
+/// further apart than that do not agree on macOS.
 #[cfg(target_os = "macos")]
-fn look_itself(
-	pid: i32,
-	_park: bool,
-	running: &mut Vec<Running>,
-	still: &mut Vec<(i32, u64)>,
-) -> bool {
+fn look_itself(pid: i32, _park: bool, _instant: bool, seen: &mut Seen) -> bool {
 	let (Some((n1, before)), Some((n2, after))) = (task_counts(pid), task_counts(pid)) else {
 		return false;
 	};
 	if n1 > 0 || n2 > 0 || before != after {
 		let name = super::bsd_info(pid).map_or_else(String::new, |info| super::comm(&info));
-		running.push((pid, format!("{} running", n1.max(n2)), name));
+		seen
+			.running
+			.push((pid, format!("{} running", n1.max(n2)), name));
 	} else {
-		still.push((pid, before));
+		seen.still.push((pid, before));
 	}
 	true
 }

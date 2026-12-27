@@ -1187,13 +1187,23 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 /// none.
 ///
 /// What it proves, read per platform (`still::look_itself`):
-/// - Every thread of each process was blocked at once, all through the span
-///   between two looks [`still::LOOK_GAP`] apart: each look reads every
-///   thread's state and its count of context switches (Linux:
+/// - Every thread of each process was blocked at one instant. Each look reads
+///   every thread's state and its count of context switches (Linux:
 ///   `/proc/PID/task/TID/stat` and `status`; macOS: `pti_numrunning` and
-///   `pti_csw` of the task), and the second finds every thread blocked with the
-///   count the first read. One look is no moment when all were blocked: a
-///   thread read asleep can be woken by one read later, asleep again by then.
+///   `pti_csw` of the task), and the second, [`still::LOOK_GAP`] or more after
+///   the first, finds every thread blocked with the count the first read: each
+///   was blocked all through the span between them. One look is no moment when
+///   all were blocked: a thread read asleep can be woken by one read later,
+///   asleep again by then. On Linux the looks set each obash's engine apart
+///   (`still::Looks::take`): its park times out every 50 ms while the shell
+///   idles, so on a busy CPU its count moves between any two looks. The second
+///   look reads it first, before every other thread, and must find it in its
+///   park, then again in its place with the same count; every other thread is
+///   read after that first read, with the count of the look before. So when the
+///   first reads end every thread of the tree is blocked and each engine is in
+///   its park, and a thread an engine woke before its second read fails the
+///   look. An engine may have run within the span: [`wait_blocked_window`]
+///   proves the span itself.
 /// - On Linux, an obash is parked, not in the launcher window: its engine
 ///   thread is blocked in the `poll` it parks in
 ///   (`/proc/PID/task/PID/syscall`). At each spawn that thread waits on a futex
@@ -1206,7 +1216,9 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 ///   as busy (`ETXTBSY`, `Started::Busy`, `sys/spawn/mod.rs`), which waits on a
 ///   timer before its next try with no process started yet. No program a test
 ///   of these runs runs is open for writing, so no such spawn comes before its
-///   wait there.
+///   wait there. An obash is the product build or the runner's test-support
+///   build (`still::is_obash`); another build is looked at as any process is,
+///   its engine neither held to its park nor set apart.
 ///
 /// Under gVisor neither holds past the round-1 promise, every thread
 /// blocked at each read: it counts no context switches (each count reads
@@ -1220,27 +1232,33 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 /// not keep for two looks of gVisor's `/proc`. On macOS the first holds
 /// with `pti_csw`, which XNU sums one thread at a time, and the second has
 /// no reading (no wait channel in `proc_threadinfo`); obash spawns on its
-/// engine thread there, with no handoff before its wait.
+/// engine thread there, with no handoff before its wait. macOS reads no
+/// thread's count alone, so no engine is set apart there: an idle obash on
+/// a CPU so busy that two looks come more than 50 ms apart does not settle.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_blocked(pid: i32) {
-	wait_blocked_window(pid);
+	wait_looks(pid, still::Looks::instant(), true);
 }
 
-/// [`wait_blocked`], returning the span its two last looks prove every
-/// thread blocked in, from the end of the first to the start of the
-/// second, in `CLOCK_MONOTONIC` nanoseconds ([`now`]); where no context
-/// switch is counted (gVisor), the span of its one last look, which proves
-/// each thread blocked only at its own read.
+/// Wait until two looks at `pid` and below prove every thread blocked all
+/// through the span between them, each obash's engine too, and return that
+/// span, from the end of the first look to the start of the second, in
+/// `CLOCK_MONOTONIC` nanoseconds ([`now`]); where no context switch is
+/// counted (gVisor), the span of its one last look, which proves each
+/// thread blocked only at its own read. The looks are [`wait_blocked`]'s,
+/// but they compare every thread's count, an engine's too: an idle obash,
+/// whose engine's park times out every 50 ms, ends this wait only where two
+/// looks come within one of those 50 ms. Bounded as [`wait_blocked`].
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_blocked_window(pid: i32) -> (u64, u64) {
 	wait_looks(pid, still::Looks::default(), true)
 }
 
-/// Two looks at `pid` and below, `gap` apart, as [`wait_blocked`] takes
-/// them: the still moment they prove, if any. Where context switches are
-/// counted, none for a process whose counts move between the two looks;
-/// where they are not (gVisor), the second look's own span once it finds
-/// every thread blocked.
+/// Two looks at `pid` and below, `gap` apart, as [`wait_blocked_window`]
+/// takes them, every thread's count compared: the still moment they prove,
+/// if any. Where context switches are counted, none for a process whose
+/// counts move between the two looks; where they are not (gVisor), the
+/// second look's own span once it finds every thread blocked.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[must_use]
 pub fn two_looks(pid: i32, gap: Duration) -> Option<(u64, u64)> {
@@ -1251,10 +1269,15 @@ pub fn two_looks(pid: i32, gap: Duration) -> Option<(u64, u64)> {
 }
 
 /// [`wait_blocked`] for `pid` and below, `pid` held to obash's park
-/// whatever program it runs: its first thread blocked in `poll` (Linux).
+/// whatever program it runs: its first thread blocked in `poll` (Linux),
+/// and set apart as an obash's engine is. The span its two last looks
+/// prove: each thread but the engines (`pid`'s first thread and each
+/// obash's) blocked all through it, and each engine in its park at its end
+/// (`still::Looks::take`); where no context switch is counted (gVisor), the
+/// span of its one last look, each thread blocked at its own read.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn wait_parked(pid: i32) {
-	wait_looks(pid, still::Looks::parked(pid), true);
+pub fn wait_parked(pid: i32) -> (u64, u64) {
+	wait_looks(pid, still::Looks::parked(pid), true)
 }
 
 /// Look at `pid` (and below with `below`) until two looks in a row make a
@@ -1270,7 +1293,8 @@ fn wait_looks(pid: i32, mut looks: still::Looks, below: bool) -> (u64, u64) {
 		assert!(
 			Instant::now() < deadline,
 			"after {TIMEOUT:?}, still running below {pid} (pid, state, name), or none running in two \
-			 looks with no thread switched between them: {running:?}"
+			 looks with no thread switched between them but an engine the looks set apart: \
+			 {running:?}"
 		);
 		std::thread::sleep(if running.is_empty() {
 			still::LOOK_GAP
@@ -1306,12 +1330,13 @@ pub fn wait_until_it_waits(pid: i32) {
 	let Some(program) = program_path(pid) else {
 		return;
 	};
-	// Looks as [`wait_blocked`] takes them: two with the same switch counts
-	// where a sleep's switches are counted; under gVisor, which counts only a
-	// thread's `sched_yield` calls, not the switch of a sleep or a blocking
-	// wait ([`switches_absent`]), one look that finds every thread blocked
-	// (since 2e0e061c), which proves each thread blocked only at its own read.
-	let mut looks = still::Looks::default();
+	// Looks as [`wait_blocked`] takes them: two with the same switch counts,
+	// an obash's engine set apart, where a sleep's switches are counted;
+	// under gVisor, which counts only a thread's `sched_yield` calls, not the
+	// switch of a sleep or a blocking wait ([`switches_absent`]), one look
+	// that finds every thread blocked, which proves each thread blocked only
+	// at its own read.
+	let mut looks = still::Looks::instant();
 	loop {
 		let copies: Vec<i32> = children(pid)
 			.into_iter()
@@ -1366,7 +1391,7 @@ pub fn wait_shell_blocked(pid: i32) {
 /// [`wait_shell_blocked`] on macOS.
 #[cfg(target_os = "macos")]
 pub fn wait_shell_blocked(pid: i32) {
-	wait_looks(pid, still::Looks::default(), false);
+	wait_looks(pid, still::Looks::instant(), false);
 }
 
 /// The threads of `pid` running now (`pti_numrunning` of `proc_pidinfo`'s

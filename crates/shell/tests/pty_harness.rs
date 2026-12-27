@@ -288,6 +288,36 @@ fn wait_blocked_waits_for_each_thread_of_the_process() {
 	assert!(done, "wait_blocked returned while a thread of process {pid} ran");
 }
 
+/// `wait_blocked` ends for an idle obash however late its looks come. The
+/// obash waits for its foreground `cat`, which waits for a line on the
+/// terminal. Nothing runs, but obash's engine parks with a 50 ms time-out
+/// while it waits (`process::wait_runnable`), so that thread wakes and
+/// blocks again every 50 ms and its count of context switches moves. On a
+/// CPU shared with heavier work (the test and its shells pinned to one CPU
+/// under nice 10, beside 32 busy loops there) the harness's looks come
+/// further apart than that, and a wait that needs the engine's count
+/// unchanged between two looks reaches its bound ([`TIMEOUT`]) with nothing
+/// running. The verdict is whether the wait returned, with the obash still
+/// waiting for `cat`: no clock is read for it. Unforced, the looks come
+/// 3 ms apart, and a wait of either kind returns.
+#[cfg(target_os = "linux")]
+#[test]
+fn wait_blocked_ends_for_an_idle_obash_however_late_its_looks_come() -> io::Result<()> {
+	let mut pty = Spawn::zsh()
+		.args(["-f", "-c", "print -r -- ready; cat"])
+		.spawn()?;
+	pty.read_until("ready", TIMEOUT)?;
+	pty_support::wait_blocked(pty.pid());
+	assert!(
+		pty.wait(Duration::ZERO)
+			.is_err_and(|e| e.kind() == io::ErrorKind::TimedOut),
+		"the obash ended before its wait was over"
+	);
+	pty.write("\x04")?;
+	assert!(pty.wait(TIMEOUT)?.success());
+	Ok(())
+}
+
 /// The variable that makes this test binary, run again, the process of
 /// [`wait_blocked_returns_only_at_a_moment_when_every_thread_is_blocked`]:
 /// the file it makes once its threads start handing off.
@@ -616,6 +646,176 @@ fn gated(file: &std::path::Path) {
 	let mut stdin = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
 	// SAFETY: one valid pollfd; no timeout.
 	unsafe { libc::poll(&raw mut stdin, 1, -1) };
+}
+
+/// The variable that makes this test binary, run again, fork the process
+/// of [`wait_parked_returns_no_instant_while_its_engine_wakes_a_helper`]:
+/// the file it makes as it starts.
+#[cfg(target_os = "linux")]
+const ENGINE: &str = "PI_SHELL_TEST_ENGINE";
+
+/// A wait that sets an engine apart, as [`pty_support::wait_blocked`] sets
+/// obash's apart, returns only once every other thread has been blocked
+/// all through the span it returns and the engine is in its park at the
+/// span's end ([`pty_support::wait_parked`]), not while the engine wakes a
+/// helper between its park and the helper's second read. The process,
+/// forked by this test binary run again so that its first thread is the
+/// engine, makes the file; for a second that thread polls its standard
+/// input with a 1 ms time-out, waking a helper thread after each time-out,
+/// and then goes on polling the same way, waking nothing, until its
+/// standard input ends. Each thread logs its runs, from just after it
+/// wakes to just before it blocks, on `CLOCK_MONOTONIC`
+/// ([`pty_support::now`]), into the file with its name as extension. A
+/// logged run lies inside the thread's real one, so a helper run that
+/// overlaps the span, or an engine run around its end, is a false return.
+/// A wait that compared no count of the helper's would return in the first
+/// second, with helper runs inside its span; one that compared the
+/// engine's count never returns, since the engine wakes each millisecond.
+///
+/// Where no context switch is counted (gVisor) the wait ends at one look
+/// that finds every thread blocked, and promises each thread blocked at
+/// its own read in that look: there no logged run may hold the whole look.
+#[cfg(target_os = "linux")]
+#[test]
+fn wait_parked_returns_no_instant_while_its_engine_wakes_a_helper() {
+	const NAME: &str = "wait_parked_returns_no_instant_while_its_engine_wakes_a_helper";
+	if let Some(file) = std::env::var_os(ENGINE) {
+		let file = std::path::PathBuf::from(file);
+		// SAFETY: fork; the child makes threads and files and ends with
+		// `_exit`, never returning into `libtest`, a panic included.
+		match unsafe { libc::fork() } {
+			0 => {
+				let fine = std::panic::catch_unwind(|| engine_and_helper(&file)).is_ok();
+				// SAFETY: ends the forked process at once.
+				unsafe { libc::_exit(i32::from(!fine)) }
+			},
+			-1 => panic!("fork: {}", io::Error::last_os_error()),
+			forked => {
+				let part = file.with_extension("pid.part");
+				std::fs::write(&part, forked.to_string()).expect("write the stand-in's pid");
+				std::fs::rename(&part, file.with_extension("pid")).expect("make the pid whole");
+				let mut status = 0;
+				// SAFETY: waits for the child forked above.
+				let waited = unsafe { libc::waitpid(forked, &raw mut status, 0) };
+				assert_eq!(waited, forked, "wait for the stand-in: {}", io::Error::last_os_error());
+				assert!(
+					libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+					"the stand-in {forked} ended with wait status {status:#x}"
+				);
+			},
+		}
+		return;
+	}
+	let dir = tempfile::tempdir().expect("a directory for the files");
+	let file = dir.path().join("stand-in");
+	let mut child = rerun(NAME, ENGINE, &file);
+	wait_for_file(&file.with_extension("pid"), "the stand-in was never forked");
+	wait_for_file(&file, "the stand-in never started");
+	let pid: i32 = std::fs::read_to_string(file.with_extension("pid"))
+		.expect("read the stand-in's pid")
+		.parse()
+		.expect("a pid");
+	let counted = pty_support::switches_absent().is_none();
+	let (from, to) = pty_support::wait_parked(pid);
+	// Its standard input ends: the stand-in's `poll` returns, it writes its
+	// logs and ends, and so does the process that forked it.
+	drop(child.stdin.take());
+	let status = child.wait().expect("reap the process");
+	assert!(status.success(), "the stand-in's parent ended by {status:?}");
+	let mut false_runs = Vec::new();
+	for who in ["helper", "engine"] {
+		let log = std::fs::read_to_string(file.with_extension(who)).expect("read a thread's log");
+		for line in log.lines() {
+			let (woke, blocked) = line.split_once(' ').expect("a run: two times");
+			let (woke, blocked): (u64, u64) =
+				(woke.parse().expect("a time"), blocked.parse().expect("a time"));
+			let broken = match (counted, who) {
+				(false, _) => woke <= from && blocked >= to,
+				(true, "helper") => woke < to && blocked > from,
+				(true, _) => woke < to && blocked > to,
+			};
+			if broken {
+				false_runs.push((who, woke, blocked));
+			}
+		}
+	}
+	assert!(
+		false_runs.is_empty(),
+		"wait_parked returned the span from {from} to {to} (ns) for process {pid}, whose engine \
+		 woke a helper, but these runs (thread, woke, blocked) break its promise: {false_runs:?}"
+	);
+}
+
+/// The forked process of
+/// [`wait_parked_returns_no_instant_while_its_engine_wakes_a_helper`]: its
+/// first thread, the engine, and a helper that the engine wakes after each
+/// park in its first second, each logging its runs into `file` with its
+/// name as extension once the engine's standard input has ended.
+#[cfg(target_os = "linux")]
+fn engine_and_helper(file: &std::path::Path) {
+	use std::sync::{Arc, Condvar, Mutex};
+	// The wakes the helper has not taken yet, and whether the engine ended.
+	let bell = Arc::new((Mutex::new((0u32, false)), Condvar::new()));
+	let helper = {
+		let bell = Arc::clone(&bell);
+		let log = file.with_extension("helper");
+		std::thread::spawn(move || {
+			let mut runs: Vec<(u64, u64)> = Vec::with_capacity(4096);
+			let (rung, ring) = &*bell;
+			let mut woke = pty_support::now();
+			let mut wakes = rung.lock().expect("the bell");
+			while !wakes.1 {
+				if wakes.0 == 0 {
+					runs.push((woke, pty_support::now()));
+					wakes = ring.wait(wakes).expect("the bell");
+					woke = pty_support::now();
+				} else {
+					wakes.0 = 0;
+				}
+			}
+			drop(wakes);
+			runs.push((woke, pty_support::now()));
+			write_runs(&log, &runs);
+		})
+	};
+	std::fs::write(file, "").expect("make the file");
+	let until = Instant::now() + Duration::from_secs(1);
+	let mut runs: Vec<(u64, u64)> = Vec::with_capacity(1 << 16);
+	let mut woke = pty_support::now();
+	loop {
+		runs.push((woke, pty_support::now()));
+		let mut stdin = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+		// SAFETY: one valid pollfd; a 1 ms time-out.
+		let ready = unsafe { libc::poll(&raw mut stdin, 1, 1) };
+		woke = pty_support::now();
+		if ready != 0 {
+			break;
+		}
+		if Instant::now() < until {
+			bell.0.lock().expect("the bell").0 += 1;
+			bell.1.notify_one();
+		}
+	}
+	bell.0.lock().expect("the bell").1 = true;
+	bell.1.notify_one();
+	runs.push((woke, pty_support::now()));
+	helper.join().expect("the helper");
+	write_runs(&file.with_extension("engine"), &runs);
+}
+
+/// Write `runs`, one `woke blocked` line each, to `log`, made whole by a
+/// rename, so a reader sees all or nothing.
+#[cfg(target_os = "linux")]
+fn write_runs(log: &std::path::Path, runs: &[(u64, u64)]) {
+	let text = runs.iter().fold(String::new(), |mut text, (w, b)| {
+		use std::fmt::Write as _;
+		let _ = writeln!(text, "{w} {b}");
+		text
+	});
+	let mut part = log.as_os_str().to_owned();
+	part.push(".part");
+	std::fs::write(&part, text).expect("write the log");
+	std::fs::rename(&part, log).expect("make the log whole");
 }
 
 /// This test binary run again for test `name`, with `var` naming `file`,
