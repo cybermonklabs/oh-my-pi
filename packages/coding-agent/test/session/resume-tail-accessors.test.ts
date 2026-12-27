@@ -71,6 +71,32 @@ const readFrozenBranchFallback: Read = manager =>
 		"census",
 	);
 
+/**
+ * The restorable snapshot read as its consumer reads it (`#holdConversation` in agent-session.ts): a transition that
+ * loads no history (/new, and a branch with no entry to fork at) takes it right before `newSession` moves the
+ * manager to a new journal, and a failure before the transition commits puts the manager back from it
+ * (`restoreState`). The census does the same and reads what readers then get: the journal and session the manager
+ * is back on, its leaf, the branch from the cut, the facts folded along it and the model's context. A partial open
+ * must come back answering them as a full open does, still partial, with no history read; the snapshot's own
+ * entries are not compared, since a partial open holds fewer of them before the cut by design.
+ */
+const readRestoredAfterMove: Read = async manager => {
+	const snapshot = manager.captureRestorableState();
+	await manager.newSession();
+	if (manager.getSessionFile() === snapshot.sessionFile) {
+		throw new Error("newSession left the manager on the journal the snapshot names");
+	}
+	manager.restoreState(snapshot);
+	return {
+		sessionFile: manager.getSessionFile(),
+		sessionId: manager.getSessionId(),
+		leafId: manager.getLeafId(),
+		branchFromCut: manager.getBranchFromCut(),
+		facts: manager.readReducer(branchFactsReducer),
+		context: manager.buildSessionContext(),
+	};
+};
+
 // Turn iterators and maps into the values their consumers actually read.
 const REDUCED: Record<string, Read> = {
 	getUsageStatistics: manager => manager.getUsageStatistics(),
@@ -95,6 +121,7 @@ const REDUCED: Record<string, Read> = {
 			memoryTranscriptWindow,
 			FIXED_NOW + 24 * 60 * 60_000,
 		),
+	captureRestorableState: readRestoredAfterMove,
 	captureReducerBranch: readFrozenBranchFallback,
 	readReducerBranchFallback: readFrozenBranchFallback,
 	// The messages a full-session Hindsight retain sends, as it extracts them (`hindsight/state.ts`). Its resident tail
