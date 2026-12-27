@@ -386,7 +386,9 @@ describe("AgentSession run starts inside a session reset", () => {
 	 * A client prompt with the approved plan, parked in the busy-retry loop behind a scheduled continue. `/new`'s
 	 * abort drains that continue, so the prompt's next pass comes before `/new` waits for idle.
 	 */
-	async function promptParkedBehindContinue(setup: Setup & { autoPrewalk?: boolean } = {}) {
+	async function promptParkedBehindContinue(
+		setup: Setup & { autoPrewalk?: boolean; approveAfterContinue?: boolean } = {},
+	) {
 		const setupHold = hold();
 		const hooks = setupHooks(setupHold);
 		const continueStreaming = Promise.withResolvers<void>();
@@ -398,13 +400,14 @@ describe("AgentSession run starts inside a session reset", () => {
 			on: hooks.on,
 		});
 		const { session, sessionManager, agent } = created;
-		approvePlan(session, sessionManager);
+		if (!setup.approveAfterContinue) approvePlan(session, sessionManager);
 		if (setup.autoPrewalk) armAutoPrewalk(session);
 		const client = session.prompt("client task");
 		await setupHold.reached;
 		// The continue claims while the client prompt is still in setup.
 		session.resumeAfterAskReanswer();
 		await continueStreaming.promise;
+		if (setup.approveAfterContinue) approvePlan(session, sessionManager);
 		const parked = watchBusyRetry(agent);
 		setupHold.open();
 		await parked(1);
@@ -646,7 +649,10 @@ describe("AgentSession run starts inside a session reset", () => {
 	});
 
 	it("gives back the plan reference and auto arm of a prompt /new refused after its setup, when /new then fails", async () => {
-		const { session, mock, client } = await promptParkedBehindContinue({ autoPrewalk: true });
+		const { session, mock, client } = await promptParkedBehindContinue({
+			autoPrewalk: true,
+			approveAfterContinue: true,
+		});
 		expect(session.getPrewalkState()).toBeDefined();
 		const { starting, held } = newSessionHeldBeforeReset(session, true);
 		await held.reached;
@@ -654,6 +660,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		await expect(starting).rejects.toThrow("recorder drain failed");
 		await client;
 		expect(session.getPrewalkState()).toBeUndefined();
+		expect(planReferences(convertToLlm([...session.agent.state.messages]))).toBe(0);
 		expect(await planInjectedByNextPrompt(session, mock)).toBe(1);
 	});
 
@@ -2332,7 +2339,10 @@ describe("AgentSession run starts inside a session reset", () => {
 	});
 
 	it("gives back the plan reference when a newer refused setup only armed auto-prewalk", async () => {
-		const { session, mock, client, parked } = await promptParkedBehindContinue({ autoPrewalk: true });
+		const { session, mock, client, parked } = await promptParkedBehindContinue({
+			autoPrewalk: true,
+			approveAfterContinue: true,
+		});
 		const firstArm = session.getPrewalkState();
 		expect(firstArm).toBeDefined();
 		await session.sendCustomMessage(
@@ -2354,6 +2364,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		} finally {
 			drainSetup.open();
 		}
+		expect(planReferences(convertToLlm([...session.agent.state.messages]))).toBe(0);
 		expect(await planInjectedByNextPrompt(session, mock)).toBe(1);
 	});
 
