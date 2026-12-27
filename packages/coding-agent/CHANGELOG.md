@@ -184,6 +184,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- The `ask` tool no longer tells the model that preselected answers are submitted when the user is slow to answer. By default it waits, and only `ask.timeout` submits them. ([#24185](https://github.com/can1357/oh-my-pi/pull/24185) by [@Xytronix](https://github.com/Xytronix))
 - `/clear` in a subagent no longer drops a peer IRC message (one from an agent other than its parent or its own subagents, or a broadcast leg) that waits for a turn of its own while the task executor drives the run, while a pooled task owns the worker, or until the assignment is prompted: the message reaches the cleared conversation in that turn. `/clear` still discards the subagent's other queued IRC records and asides.
 
 - Hindsight retains every new turn at session end after a partial resume and failed automatic retains, without including older resumed turns beyond the configured overlap.
