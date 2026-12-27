@@ -128,7 +128,7 @@ Core methods:
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
-- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `registerCarryRule`, `registerSessionReducer`, `exec`
+- `sendMessage`, `sendMessageConfirmed`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `appendEntryConfirmed`, `registerCarryRule`, `registerSessionReducer`, `exec`
 - `getActiveTools`, `getAllTools`, `setActiveTools` — tool selection belongs to `pi`, not to handler contexts (`ctx` has no tool-selection methods). They throw while the factory runs and work from `session_start` on: every session, subagents included, activates its initial tools before `session_start`, so `pi.getActiveTools()` there returns the starting set and `await pi.setActiveTools(...)` there shapes what the model sees from the first turn (e.g. hide tools when `ctx.agent.kind === "sub"`).
 - `getCommands`
 - `getSessionName`, `setSessionName`
@@ -420,6 +420,38 @@ rejection. A send made while startup or `/reload-plugins` discovery runs (from
 a `session_start` or `resources_discover` handler) is held until those handlers
 return, so a handler can await it: it resolves once accepted, and only the host
 reports how it ends.
+
+### Confirmed delivery
+
+An extension that acknowledges a message to its source, or acts once on an entry it wrote, needs to know that the entry is stored. `pi.sendMessageConfirmed` and `pi.appendEntryConfirmed` say so:
+
+```ts
+pi.on("session_start", async (_event, ctx) => {
+	if (!pi.sendMessageConfirmed || !pi.appendEntryConfirmed) return; // this host confirms nothing
+	const binding = ctx.sessionManager.getJournalBinding();
+	await pi.appendEntryConfirmed(binding, "com.example.bridge.seen", { id: "42" });
+	const { admitted, durable } = pi.sendMessageConfirmed(
+		{ customType: "com.example.bridge", content: "Hello", display: true, details: { id: "42" } },
+		{ binding, deliverAs: "steer", triggerTurn: true },
+	);
+	durable.then(
+		entry => acknowledge(entry), // the journal durably holds the message
+		error => keepAtSource(error), // it was not confirmed
+	);
+	await admitted; // accepted; never await `durable` in this handler, it settles only after startup
+});
+```
+
+- Both are `undefined` on a host whose session cannot confirm rows (an in-memory session, a `volatile` store such as `sqlite::memory:` or Redis, whose server answers a write before it has persisted it, or a custom storage module that does not set `volatile: false` or has neither `syncDurable` nor `confirmWrites`), and on every host until its session starts, so test for them in `session_start` or later, not while the extension loads. Once present, a rejection is a failure of the session or its store, or a withdrawal, not a missing feature.
+- `binding` names one journal. Take it when you decide to write. A call with the binding of a journal the session has left rejects and stores nothing.
+- `durable` says what happened to the message. Esc or another abort, `/new`, a switch, a fork, a branch, a tree move, disposal, or a conflict recovery to a sibling journal takes back a confirmed message that still waits in a queue: it is never shown, and `durable` rejects with an error named `MessageWithdrawnError`, which the host does not report to the user. A message that a turn has already taken stays with that turn. If its row is recorded, with or without a turn, `durable` resolves once the row is durable; if the session discards it, `durable` rejects.
+- When a conflict recovery moves the session to a sibling journal, a message that a turn has taken is recorded in the sibling. `durable` then rejects, but only once that row is written, so look for the message with `getEntries()` before you send it again.
+- `admitted` resolves once the session has accepted the message into its ordinary queue or turn, or holds it for its startup; it says nothing about a row. The row is recorded once when the turn takes it (or immediately for an idle no-turn card), in the exact order the agent took it.
+- A confirmed send made while startup or `/reload-plugins` discovery runs (from a `session_start` or `resources_discover` handler) is held until those handlers return, as `sendMessage` is, and then runs in call order with the other held sends. Await `admitted` in such a handler, and never `durable`: `durable` settles only after the handlers returned, so a handler that awaits it waits on itself until the handler timeout. If startup fails, or the session ends, is interrupted or leaves the journal before the held send runs, `durable` rejects and no row is recorded. `pi.appendEntryConfirmed` is not held, so such a handler can await it.
+- While any recorded row of a confirmed message is not yet durable (file and directory `fsync` on file storage, committed write on SQL/indexed storage, plus read-back verification), every acting and summarizing model request of that session waits at one session durability barrier (main loop, side turns, handoff, branch summaries, local and remote compaction, advisors including advisor overflow compaction, and auto-learn capture; confirmed messages also never ride live steering).
+- A confirmed row with `excludeFromContext: true` holds no request, since no request carries it. Sent during a run, it is recorded when the run ends or the next prompt starts, also after Esc, and `durable` settles then.
+- Each sync and read-back attempt has a bounded timeout (`SESSION_LEASE_EXPIRY_MS`) and is retried until the store answers. The waiting request itself has no timeout: while a request waits on a stalled store, the session emits a warning notice naming the kind of store (never credentials, paths, or DSNs), explaining that the user's prompt is kept and will go out once the store answers, and that aborting (Esc) ends the turn. Aborting ends the waiting turn while leaving the recorded row in the journal so the next request still waits for it first. Ending the session ends the waiting request too, and sends nothing.
+- Ordinary `sendMessage`, prompts, and sessions with no pending confirmed row return from the barrier synchronously with zero `fsync` calls and zero extra microtasks.
 
 `pi.sendUserMessage(content, { deliverAs })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;
@@ -1433,7 +1465,7 @@ autocomplete stacking) is inert; `notify` logs a debug notification.
 
 For durable extension state:
 
-1. Persist with `pi.appendEntry("com.example.my-extension.state", data)`. The `customType` namespace is global: use a package- or reverse-domain-qualified value and avoid the core-reserved values in the [`custom` session-entry reference](./session.md#custom).
+1. Persist with `pi.appendEntry("com.example.my-extension.state", data)`, or with `pi.appendEntryConfirmed` when what you do next must not happen unless the entry survives ([Confirmed delivery](#confirmed-delivery)). The `customType` namespace is global: use a package- or reverse-domain-qualified value and avoid the core-reserved values in the [`custom` session-entry reference](./session.md#custom).
 2. Rebuild state from `ctx.sessionManager.getBranch()` on `session_start`, `session_branch`, `session_tree`.
 3. Keep tool result `details` structured when state should be visible/reconstructible from tool result history.
 

@@ -622,6 +622,16 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 
 	/** Commit pending effort after input recording, using the messages this request will carry. */
 	commitInputThinking?: (messages: readonly Message[], model: Model) => PreparedInputThinking | undefined;
+	/**
+	 * Optional durability barrier checked right after turn inputs are emitted and before the provider request of
+	 * `messages` starts. Must return `undefined` synchronously when nothing is pending so ordinary turns add no microtask.
+	 */
+	waitForDurableInputs?: (
+		signal: AbortSignal | undefined,
+		messages: readonly AgentMessage[],
+	) => Promise<void> | undefined;
+	/** Return `true` for steering messages that must wait for a turn boundary rather than ride live steering. */
+	isLiveSteeringExcluded?: (message: AgentMessage) => boolean;
 
 	/**
 	 * Peeks whether steering messages are queued, without consuming them.
