@@ -140,8 +140,9 @@ export interface OwnerPrivateDirOptions {
  * may have created the path first.
  *
  * Opens the final path component with `O_NOFOLLOW | O_DIRECTORY` so a symlink or
- * non-directory is refused at open time, then inspects and normalizes that one
- * pinned inode through the fd (`fstat`/`fchmod`). This closes the swap window
+ * non-directory is refused at open time, then inspects that one pinned inode
+ * through the fd (`fstat`). Unless `repairMode` is false, it normalizes an owned
+ * directory's permissions through `fchmod`. This closes the swap window
  * where another local user could replace the entry with a symlink between two
  * `stat`s and slip a victim-owned 0700 target past the checks (#9070). Rejects a
  * symlink, a non-directory, a foreign owner, or lingering group/other access via
