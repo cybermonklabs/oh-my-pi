@@ -69,7 +69,11 @@ import {
 	clampsContextOverride,
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
-import { foundryBaseUrlFromEnv, resolveOpenAIVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import {
+	foundryBaseUrlFromEnv,
+	resolveAnthropicVendorBaseUrl,
+	resolveOpenAIVendorBaseUrl,
+} from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { providerLocalId, vendorSeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
 import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
 import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
@@ -173,6 +177,7 @@ import {
 	isCommandConfigValue,
 	resolveConfigHeaders,
 	resolveConfigValue,
+	resolveModelListHeaders,
 } from "./resolve-config-value";
 import {
 	buildLlamaCppModel,
@@ -278,6 +283,12 @@ const BUILT_IN_MODEL_MANAGER_PROVIDER_IDS: Readonly<Record<string, true>> = Obje
 		),
 	),
 );
+
+const STANDARD_MODEL_LIST_PROVIDER_IDS = new Set(
+	PROVIDER_DESCRIPTORS.filter(descriptor => descriptor.usesStandardListCache !== false).map(
+		({ providerId }) => providerId,
+	),
+);
 const MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, true>> = Object.freeze(
 	Object.fromEntries(MODELS_DEV_CATALOG_PROVIDER_IDS.map(providerId => [providerId, true as const])),
 );
@@ -376,28 +387,41 @@ const FAMILY_UNFILTERED_PROVIDERS: ReadonlySet<string> = new Set(["ollama-cloud"
  * another origin onward the request carries none of its own headers, so neither a configured header
  * (a configured `User-Agent` included) nor a credential (`authorization`, `x-api-key`,
  * `x-goog-api-key`, a cookie) follows it, even if a later hop returns; fetch adds its own defaults.
- * Nor does a TLS client certificate (`tls.cert` and `tls.key`, which Foundry's list presents): the rest
- * of `tls`, the CAs it trusts included, goes on. fetch itself strips only `authorization` there.
+ * Nor do a TLS client certificate, its key or its passphrase: the rest of `tls`, the certificate
+ * authorities it trusts included, goes on. fetch itself strips only `authorization` there.
  */
-function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
+function withCredentialBoundary(
+	fetchImpl: FetchImpl,
+	configuredList?: { origin: string; headers: Readonly<Record<string, string>> },
+): FetchImpl {
 	const bounded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		let target = input instanceof Request ? input.url : String(input);
 		const origin = URL.parse(target)?.origin;
 		const headers = new Headers(input instanceof Request ? input.headers : undefined);
 		for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
+		if (configuredList && origin === configuredList.origin) {
+			await resolveModelListHeaders(headers, configuredList.headers, init?.signal ?? undefined);
+		}
 		let options: BunFetchRequestInit = { ...init, headers, redirect: "manual" };
 		let left = false;
 		for (let hop = 0; hop <= 20; hop++) {
 			const response = await fetchImpl(target, options);
-			const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+			const { status } = response;
+			const location =
+				status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+					? response.headers.get("location")
+					: null;
 			if (!location) return response;
 			const next = URL.parse(location, target);
-			if (!next) return response;
+			await response.body?.cancel();
+			if (!next || (next.protocol !== "http:" && next.protocol !== "https:")) {
+				throw new Error("invalid model list redirect");
+			}
 			if (!left && next.origin !== origin) {
 				left = true;
 				options = { ...options, headers: new Headers() };
 				if (options.tls) {
-					const { cert: _cert, key: _key, ...tls } = options.tls;
+					const { cert: _cert, key: _key, passphrase: _passphrase, ...tls } = options.tls;
 					options.tls = tls;
 				}
 			}
@@ -3117,7 +3141,7 @@ export class ModelRegistry {
 		if (this.#atGateway(providerId)) return this.#gatewayRosterCacheProviderId(providerId, namespace);
 		return this.#takesRosterFromEndpoint(providerId)
 			? this.#endpointRosterCacheProviderId(providerId, namespace)
-			: namespace;
+			: this.#standardModelListCacheProviderId(providerId, baseUrl, namespace);
 	}
 
 	/**
@@ -3207,12 +3231,14 @@ export class ModelRegistry {
 		const apis =
 			providerId === "google" ? this.#endpointApis(providerId, this.#providerOverrides.get(providerId)) : undefined;
 		const tag = apis === undefined ? "endpoint-v3" : `endpoint-v3:apis=${[...apis].sort().join(",")}`;
-		return this.#endpointScopedCacheProviderId(
-			namespace,
-			tag,
+		const baseUrl =
 			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-				this.#providerOverrides.get(providerId)?.baseUrl ??
-				"",
+			this.#providerOverrides.get(providerId)?.baseUrl ??
+			"";
+		return this.#endpointScopedCacheProviderId(
+			this.#standardModelListCacheProviderId(providerId, baseUrl, namespace),
+			tag,
+			baseUrl,
 			providerId,
 		);
 	}
@@ -5308,7 +5334,7 @@ export class ModelRegistry {
 			baseUrlApis: this.#endpointApis(descriptor.providerId, this.#providerOverrides.get(descriptor.providerId)),
 			// Every list request follows its redirects through the credential boundary: a hop to another
 			// origin carries none of the request's headers, its key header (`x-api-key`, `x-goog-api-key`) included.
-			fetch: withCredentialBoundary(this.#fetch),
+			fetch: this.#builtInModelListFetch(descriptor.providerId, providerBaseUrl),
 			region: identity?.region,
 			inferenceRegion: identity?.inferenceRegion,
 			orgId: identity?.orgId,
@@ -5333,7 +5359,7 @@ export class ModelRegistry {
 		if (isRedirectedBuiltIn) {
 			managerOptions = {
 				...managerOptions,
-				cacheProviderId: resolveModelCacheProviderId(descriptor.providerId, { baseUrl: providerBaseUrl }),
+				cacheProviderId: this.#standardModelListCacheProviderId(descriptor.providerId, providerBaseUrl),
 				...(fetchVendorModels &&
 					!FAMILY_UNFILTERED_PROVIDERS.has(descriptor.providerId) && {
 						fetchDynamicModels: async (signal?: AbortSignal) => {
@@ -5408,6 +5434,53 @@ export class ModelRegistry {
 		// Its rows land beside the provider's running rows (`#discoverWithModelManager`).
 		if (runtimeKeyList) this.#runtimeKeyManagerOptions.add(options);
 		return options;
+	}
+
+	#configuredModelListHeaders(providerId: string, baseUrl: string | undefined): Record<string, string> | undefined {
+		const file = this.#providerOverrides.get(providerId);
+		if (
+			!file?.headers ||
+			!file.baseUrl ||
+			!baseUrl ||
+			!STANDARD_MODEL_LIST_PROVIDER_IDS.has(providerId) ||
+			!isGeneratedProvider(providerId) ||
+			AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(providerId) ||
+			isCredentialScopedModelCacheProvider(providerId) ||
+			this.#runtimeModelManagers.has(providerId) ||
+			this.#discoverableProviders.some(discovery => discovery.provider === providerId) ||
+			this.#atGateway(providerId)
+		)
+			return undefined;
+		const address = URL.parse(baseUrl)?.href.replace(/\/+$/, "");
+		if (
+			!address ||
+			URL.parse(file.baseUrl)?.href.replace(/\/+$/, "") !== address ||
+			isProviderCatalogEndpointUrl(providerId, address)
+		)
+			return undefined;
+		const effective = resolveOpenAIVendorBaseUrl(providerId, resolveAnthropicVendorBaseUrl(providerId, address));
+		return URL.parse(effective)?.href.replace(/\/+$/, "") === address ? file.headers : undefined;
+	}
+
+	#standardModelListCacheProviderId(
+		providerId: string,
+		baseUrl: string | undefined,
+		namespace = resolveModelCacheProviderId(providerId, { baseUrl }),
+	): string {
+		const headers = this.#configuredModelListHeaders(providerId, baseUrl);
+		// The same endpoint and key can list different models when a configured header selects an account.
+		return headers ? `${namespace}:list-headers:${Bun.hash(JSON.stringify(headers)).toString(36)}` : namespace;
+	}
+
+	/** Bind file headers to the list's first origin, before following any redirects. */
+	#builtInModelListFetch(providerId: string, baseUrl: string | undefined): FetchImpl {
+		const rawHeaders = this.#configuredModelListHeaders(providerId, baseUrl);
+		const origin = rawHeaders && baseUrl ? URL.parse(baseUrl)?.origin : undefined;
+		if (!rawHeaders || !origin) return withCredentialBoundary(this.#fetch);
+		const headers = Object.fromEntries(
+			Object.entries(rawHeaders).map(([name, value]) => [name.toLowerCase(), value]),
+		);
+		return withCredentialBoundary(this.#fetch, { origin, headers });
 	}
 
 	async #collectBuiltInModelManagerOptions(
