@@ -6,9 +6,7 @@
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database. The counts wait in real time: JSC and a
  * database client let go of a transient copy of a path on their own schedule, which no fake timer moves.
  *
- * `Bun.generateHeapSnapshot("v8")` can return an empty string once the process heap holds about 2 GB. The CI runner
- * (`scripts/ci-test-ts.ts`) would run this file in its one shared singleton process if it wrote the environment, faked
- * timers or set up the process-wide settings or agent directory.
+ * Each case reads the heap in a `bun test` process of its own ({@link runInOwnProcess}).
  */
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -16,6 +14,7 @@ import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-codi
 import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { collectGarbage, countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
+import { OWN_PROCESS_PROBE, runInOwnProcess } from "../helpers/own-process";
 import {
 	LEASE_BACKENDS,
 	type LeaseDb,
@@ -182,56 +181,76 @@ async function moveSubagentPaths(
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`SessionManager claims on SQL storage: heap counts (${adapter})`, () => {
+		/** The probe rows: each snapshots its process's heap, so each runs in a process of its own. */
+		const leasePathsProbe = `closed subagent lease paths heap probe (${adapter})`;
+		const movedPathProbe = `path moved while its claim settles heap probe (${adapter})`;
+
 		// If this regresses, every subagent session closed while its parent stays open leaves its path in the store's
 		// lease records until the parent closes (a process that runs thousands of subagents under one parent grows with
 		// them), and a move of a closed subagent's path covers the destination with the parent's claim again, so a write
 		// there is refused with the parent's lease while a still held path's move keeps being covered.
 		// Limit: a path that moves while its session is still open stays in the parent's claim after that session
 		// closes, until the parent's claim ends. This case does not show that path leave the claim.
-		it("leaves no lease path of a closed subagent session in the parent's claim, and moves only a path the claim still holds", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			const { manager } = await resume(storage, file);
-			const stem = file.slice(0, -".jsonl".length);
-			const closed: PathMarker = ["closed-subagent-", randomTag()];
-			const movedClosed: PathMarker = ["moved-closed-", randomTag()];
-			const movedHeld: PathMarker = ["moved-held-", randomTag()];
-			let release: (() => void) | undefined;
-			try {
-				await runClosedSubagents(db, storage, stem, closed, 5);
-				const moved = await moveSubagentPaths(db, storage, stem, movedClosed, movedHeld);
-				release = moved.release;
-				const [closedPathsHeld, movedClosedPathsHeld, movedHeldPaths] = await settledPathCounts([
-					{ marker: closed, atMost: 0 },
-					{ marker: movedClosed, atMost: 0 },
-					// The held path stays covered: its count has no bound to wait for.
-					{ marker: movedHeld, atMost: Number.POSITIVE_INFINITY },
-				]);
+		it.skipIf(OWN_PROCESS_PROBE !== undefined)(
+			"leaves no lease path of a closed subagent session in the parent's claim, and moves only a path the claim still holds",
+			() => runInOwnProcess(import.meta.path, leasePathsProbe, process.env),
+			60_000,
+		);
 
-				expect({
-					closedPathsHeld,
-					movedClosedPathsHeld,
-					movedHeldPathCovered: movedHeldPaths > 0,
-					writes: moved.writes,
-				}).toEqual({
-					closedPathsHeld: 0,
-					movedClosedPathsHeld: 0,
-					movedHeldPathCovered: true,
-					writes: adapter === "sqlite" ? undefined : { closed: "stored", held: "lease lost" },
-				});
-			} finally {
-				release?.();
-				await manager.close().catch(() => undefined);
-			}
-		}, 60_000);
+		it.skipIf(OWN_PROCESS_PROBE !== leasePathsProbe)(
+			leasePathsProbe,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const { manager } = await resume(storage, file);
+				const stem = file.slice(0, -".jsonl".length);
+				const closed: PathMarker = ["closed-subagent-", randomTag()];
+				const movedClosed: PathMarker = ["moved-closed-", randomTag()];
+				const movedHeld: PathMarker = ["moved-held-", randomTag()];
+				let release: (() => void) | undefined;
+				try {
+					await runClosedSubagents(db, storage, stem, closed, 5);
+					const moved = await moveSubagentPaths(db, storage, stem, movedClosed, movedHeld);
+					release = moved.release;
+					const [closedPathsHeld, movedClosedPathsHeld, movedHeldPaths] = await settledPathCounts([
+						{ marker: closed, atMost: 0 },
+						{ marker: movedClosed, atMost: 0 },
+						// The held path stays covered: its count has no bound to wait for.
+						{ marker: movedHeld, atMost: Number.POSITIVE_INFINITY },
+					]);
+
+					expect({
+						closedPathsHeld,
+						movedClosedPathsHeld,
+						movedHeldPathCovered: movedHeldPaths > 0,
+						writes: moved.writes,
+					}).toEqual({
+						closedPathsHeld: 0,
+						movedClosedPathsHeld: 0,
+						movedHeldPathCovered: true,
+						writes: adapter === "sqlite" ? undefined : { closed: "stored", held: "lease lost" },
+					});
+				} finally {
+					release?.();
+					await manager.close().catch(() => undefined);
+				}
+			},
+			60_000,
+		);
 
 		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere,
 		// and the claim keeps the moved path until that release ends.
-		it(
+		it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 			"moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends",
+			() => runInOwnProcess(import.meta.path, movedPathProbe, process.env),
+			ROW_GUARD_MS,
+		);
+
+		it.skipIf(OWN_PROCESS_PROBE !== movedPathProbe)(
+			movedPathProbe,
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open({ lease: STILL });

@@ -56,8 +56,11 @@ import {
 	takeV8HeapSnapshot,
 	type V8HeapSnapshot,
 } from "../helpers/heap-snapshot";
+import { OWN_PROCESS_PROBE, runInOwnProcess } from "../helpers/own-process";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+/** The environment as this file loaded it, before setup replaced {@link ENV_KEYS}: where own-process rows start. */
+const envAtLoad = { ...process.env };
 const MODEL = "fake/fake-model";
 const TEST_TIMEOUT_MS = 300_000;
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
@@ -1082,18 +1085,21 @@ interface ParkedBesideBusy {
 	readonly worker: SubagentWorker;
 	/** How many events a main-thread listener saw on `Parked`'s mirror while it ran. */
 	readonly events: number;
-	/** Whether the worker was alive and `Busy` still running once both heaps were read. */
+	/** Whether the worker was alive and `Busy` still running once the heaps were read. */
 	readonly stillHosting: boolean;
-	readonly main: ParkedLook;
 	readonly inWorker: ParkedLook;
 }
 
 /**
  * Hold `Busy` in its model call on the pool's one worker, run `Parked` there and let its idle time park it, then read
- * each thread's heap for `Parked` while the worker still runs `Busy`, and only then let `Busy` answer. `Busy` is a
- * one-shot helper, which has no revive state, so each revive state the worker holds is `Parked`'s.
+ * the `heaps` for `Parked` while the worker still runs `Busy`, and only then let `Busy` answer. `Busy` is a one-shot
+ * helper, which has no revive state, so each revive state the worker holds is `Parked`'s.
  */
-async function parkBesideBusy(): Promise<ParkedBesideBusy> {
+async function parkBesideBusy(heaps: "main and worker"): Promise<ParkedBesideBusy & { readonly main: ParkedLook }>;
+async function parkBesideBusy(heaps: "worker"): Promise<ParkedBesideBusy>;
+async function parkBesideBusy(
+	heaps: "main and worker" | "worker",
+): Promise<ParkedBesideBusy & { readonly main?: ParkedLook }> {
 	settings = isolatedSettings(PARK_TTL_MS);
 	const busy = server.gate("Busy");
 	const busyRun = runSubprocess(runOptions("Busy", { keepAlive: false }));
@@ -1104,7 +1110,10 @@ async function parkBesideBusy(): Promise<ParkedBesideBusy> {
 	// The one string carrying the control marker in each heap: held here through main's snapshots, and by each
 	// snapshot request to the worker through that snapshot.
 	const control = `Control ${controlMarker()}`;
-	const main = await settledLook(mainSnapshot, graph => lookAtParked("main", graph, "Parked"));
+	const main =
+		heaps === "main and worker"
+			? await settledLook(mainSnapshot, graph => lookAtParked("main", graph, "Parked"))
+			: undefined;
 	const file = path.join(root, "worker.heapsnapshot");
 	const inWorker = await settledLook(
 		() => workerSnapshot(worker.threadId, file, control),
@@ -1119,15 +1128,25 @@ async function parkBesideBusy(): Promise<ParkedBesideBusy> {
 	return { worker, events, stillHosting, main, inWorker };
 }
 
+/** The probe rows: each snapshots main's heap, so each runs in a process of its own ({@link runInOwnProcess}). */
+const PARKED_BESIDE_BUSY_PROBE = "parked beside a busy worker heap probe";
+const CRASHED_MID_RUN_PROBE = "crashed mid-run heap probe";
+
 describe("a worker-homed subagent parked while its worker hosts another", () => {
-	it(
+	it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 		"keeps no closure and no text of a parked subagent's run in either thread while its worker hosts another, and revives it on a follow-up",
+		() => runInOwnProcess(import.meta.path, PARKED_BESIDE_BUSY_PROBE, envAtLoad),
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(OWN_PROCESS_PROBE !== PARKED_BESIDE_BUSY_PROBE)(
+		PARKED_BESIDE_BUSY_PROBE,
 		async () => {
 			// If this regresses, every subagent that parks while its worker still runs another keeps, until that
 			// worker exits, a reviver closure, its ledger entry and its drop hook on main and a reviver closure
 			// over its whole revive state on the worker, or a copy of its transcript or its tool results in either
 			// thread.
-			const { worker, events, stillHosting, main, inWorker } = await parkBesideBusy();
+			const { worker, events, stillHosting, main, inWorker } = await parkBesideBusy("main and worker");
 			const answer = await followUp("Parked");
 			const facts = ({ holders, payload, control: strings, ledger }: ParkedLook) => ({
 				holders,
@@ -1177,7 +1196,9 @@ describe("a worker-homed subagent parked while its worker hosts another", () => 
 			// fixture that keeps every tool result in a module-level array, `keptToolResults`, which nothing of the
 			// subagent's references, so the walk finds no holder and the payload check must find the text there.
 			usePool(workerPool("subagent-payload-keeper-worker.ts", 600_000));
-			const { stillHosting, inWorker } = await parkBesideBusy();
+			// It checks the worker's heap only, so it takes no snapshot of this process's heap, which the test files
+			// before it share.
+			const { stillHosting, inWorker } = await parkBesideBusy("worker");
 			expect(
 				{
 					stillHosting,
@@ -1283,8 +1304,14 @@ describe("a worker that exits leaves only its subagents' records on main", () =>
 	// its grants miss the agent's record, the agent's revive opens the view from its seed and loses the tools its own
 	// calls loaded.
 
-	it(
+	it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 		"(a) a crash mid-run parks a subagent with a session file, closes its MCP view and keeps its grants on its record",
+		() => runInOwnProcess(import.meta.path, CRASHED_MID_RUN_PROBE, envAtLoad),
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(OWN_PROCESS_PROBE !== CRASHED_MID_RUN_PROBE)(
+		CRASHED_MID_RUN_PROBE,
 		async () => {
 			settings = mcpSettings();
 			const manager = await connectLazyLoaders();
