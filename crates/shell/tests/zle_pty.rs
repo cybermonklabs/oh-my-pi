@@ -532,24 +532,42 @@ mod ctrl_c_and_the_next_editor {
 	/// out between them did not run, so all of them slept at once between
 	/// the looks, and none was giving a wake, which takes a running thread.
 	///
-	/// With `work`, obash's engine must then park once more with no turn of
-	/// a vproc since before the first look. An engine woken but not yet run
-	/// turns before it parks again, and gVisor shows it sleeping, with switch
-	/// counts that never move. A turn takes the looks again. With
+	/// With `work`, the looks leave out obash's engine, the main thread,
+	/// which runs the drive loop: its park times out while the shell idles
+	/// (`process::wait_runnable`), so its state and switch counts move each
+	/// time the looks are further apart than that time-out, which a CPU
+	/// shared with heavier work makes them. Its counts stand in for it, from
+	/// a read of them on: it must neither turn a vproc nor hand off a write
+	/// or a spawn, which it can also do outside a turn (a park advances
+	/// orphaned output, the drive loop polls host callouts). Any of them
+	/// starts the wait over. The looks start once it has parked since that
+	/// read: a turn it was in ended before that park, so none runs past the
+	/// looks. After the second look it must enter two more parks: a park is
+	/// counted on entry, before the orphaned output it advances, so only the
+	/// entry of the second shows that the first has done that and waited.
+	/// The counts are then read again, after that entry was seen, since a
+	/// read loads writes and spawns before parks. Natively, a wake it gave
+	/// another thread before that thread's second read shows in that
+	/// thread's look, as `R` or as moved switch counts. gVisor shows a thread
+	/// woken but not yet run sleeping, with switch counts that never move.
+	/// For the engine that loses nothing, since it turns before it parks
+	/// again; a helper woken that way looks settled to this wait. With
 	/// `reject_spins`, a spin ends the wait with the counts: a busy loop would
 	/// never let the engine settle. Before `^C` the terminal's writer and
 	/// stdout's can each still owe a wake, whose two retries a healthy engine
 	/// counts as a spin. Each look feeds the screen.
 	fn asleep(pty: &mut Pty, work: Option<&work::Reader>, reject_spins: bool) -> io::Result<()> {
 		let pid = pty.pid();
+		let engine = pid.to_string();
 		let deadline = Instant::now() + TIMEOUT;
 		let start = work.map(work::Reader::read);
+		// The read the engine may not move after, and whether it has parked
+		// since; without `work` there is no engine to wait for.
+		let mut since = start;
+		let mut parked = work.is_none();
 		let mut last = Vec::new();
-		// The work read before the last look.
-		let mut before_last = None;
-		// Once two looks in a row were equal: the turns before the first of
-		// them, and the parks after the second, which a later park passes.
-		let mut settling: Option<(u64, u64)> = None;
+		// Once two looks in a row were equal: the parks read after the second.
+		let mut settling: Option<u64> = None;
 		loop {
 			let now = work.map(work::Reader::read);
 			if reject_spins
@@ -561,24 +579,40 @@ mod ctrl_c_and_the_next_editor {
 					now.since(start)
 				)));
 			}
-			if let (Some((turns, parks)), Some(now)) = (settling, now) {
-				if now.turns != turns {
+			if let (Some(first), Some(now)) = (since, now) {
+				if moved(first, now) {
+					since = Some(now);
+					parked = false;
 					settling = None;
 					last.clear();
-				} else if now.parks > parks {
-					return Ok(());
+				} else if now.parks > first.parks {
+					parked = true;
 				}
-			} else {
-				let look = threads(pid)?;
-				let slept =
-					!look.is_empty() && look.iter().all(|(_, state, ..)| state.starts_with('S'));
+			}
+			if let (Some(parks), Some(reader), Some(first), Some(now)) = (settling, work, since, now) {
+				if now.parks >= parks + 2 {
+					let closing = reader.read();
+					if !moved(first, closing) {
+						return Ok(());
+					}
+					since = Some(closing);
+					parked = false;
+					settling = None;
+					last.clear();
+				}
+			} else if parked {
+				let mut look = threads(pid)?;
+				let listed = !look.is_empty();
+				if work.is_some() {
+					look.retain(|(tid, ..)| *tid != engine);
+				}
+				let slept = listed && look.iter().all(|(_, state, ..)| state.starts_with('S'));
 				if slept && look == last {
 					let Some(reader) = work else {
 						return Ok(());
 					};
-					settling = before_last.map(|first: Work| (first.turns, reader.read().parks));
+					settling = Some(reader.read().parks);
 				}
-				before_last = now;
 				last = look;
 			}
 			match pty.wait(Duration::ZERO) {
@@ -587,16 +621,26 @@ mod ctrl_c_and_the_next_editor {
 				Err(e) => return Err(e),
 			}
 			if Instant::now() >= deadline {
+				let looked = match work {
+					Some(_) => "threads but its engine",
+					None => "threads",
+				};
 				return Err(io::Error::new(
 					io::ErrorKind::TimedOut,
 					format!(
-						"the shell did not settle: its threads (tid, state, voluntary and involuntary \
-						 switches) {last:?}; obash's work {now:?}"
+						"the shell did not settle: its {looked} (tid, state, voluntary and \
+						 involuntary switches) {last:?}; obash's work {now:?}"
 					),
 				));
 			}
 			std::thread::sleep(Duration::from_millis(5));
 		}
+	}
+
+	/// Whether obash's engine turned a vproc, or handed off a write or a
+	/// spawn, between the reads `first` and `now`.
+	const fn moved(first: Work, now: Work) -> bool {
+		now.turns != first.turns || now.writes != first.writes || now.spawns != first.spawns
 	}
 
 	/// The error for a shell that ended before the test was done with it.
