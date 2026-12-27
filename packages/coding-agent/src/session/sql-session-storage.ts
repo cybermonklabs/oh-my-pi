@@ -16,7 +16,6 @@ import { digestStream } from "../utils/file-hash";
 import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
 import {
 	IndexedSessionStorage,
-	ownRefusalWords,
 	SessionAppendBatchRolledBackError,
 	type SessionStorageBackend,
 	type SessionStorageBackendScope,
@@ -4083,8 +4082,12 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	private constructor(backend: SqlSessionStorageBackend) {
 		super(backend);
 		this.#backend = backend;
-		// Claims and blob statements run outside the indexed queue, so they wait for a deferred open there.
-		backend.awaitOpen(() => this.pendingOpen());
+		// Claims and blob statements run outside the indexed queue, so they wait for a deferred open there,
+		// and a blob's failure says why THIS store's pending open refused (see IndexedSessionStorage).
+		backend.awaitOpen(
+			() => this.pendingOpen(),
+			err => this.openRefusalWords(err),
+		);
 		if (!backend.claims) return;
 		backend.onPathUnclaimed(file => this._evictReleasedPath(file));
 		// The last release of a claim waits for this store's queued writes under it.
@@ -4331,13 +4334,14 @@ class SqlBlobTier implements SessionBlobTier {
 	async #landQueued(): Promise<void> {
 		// A driver's, a pooler's or a wrapped client's words go in the cause, never in this message: a
 		// consumer that prints only the message then holds nothing any of them wrote, and such a text can
-		// quote the connection string it tried. What this message does carry is the description of a failed
-		// open that the describer WROTE for it (see {@link ownRefusalWords}) — never a rejection's own
-		// message, whatever its type and whichever step rejected with it. Without it a blob that was the
-		// first use of a store that could not open named no reason at all, while the same store's first
-		// write said which file named the database and why it refused.
+		// quote the connection string it tried. What this message does carry is the description THIS store's
+		// own pending open was refused with, which its describer wrote for a message (see
+		// {@link SqlSessionStorageBackend.openRefusalWords}) — never a rejection's own message, whatever its
+		// type, whichever step rejected with it, and whichever opening it once belonged to. Without it a
+		// blob that was the first use of a store that could not open named no reason at all, while the same
+		// store's first write said which file named the database and why it refused.
 		const failure = (hash: string, cause: Error, why = "") => {
-			const refusal = ownRefusalWords(cause);
+			const refusal = this.#backend.openRefusalWords(cause);
 			return new StoreError(
 				`SqlSessionStorage: session image ${hash} did not reach ${this.#backend.table}_blobs, ` +
 					`so no transcript naming it is written yet${why}${refusal ? `: ${refusal}` : ""}`,
@@ -4690,6 +4694,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #gate: "row" | "lock" | undefined;
 	/** The store's pending open, `undefined` once it is open; see {@link awaitOpen}. */
 	#pendingOpen: () => Promise<void> | undefined = () => undefined;
+	/** The description of that open's refusal, by the error it rejected with; see {@link openRefusalWords}. */
+	#openRefusalWords: (err: unknown) => string | undefined = () => undefined;
 	/** The SQLite database file a `lock` claim is keyed by. */
 	readonly #sqliteFile: string | undefined;
 	readonly #expiryMs: number;
@@ -5267,10 +5273,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the open `pendingOpen` answers while one is pending: the store's open,
 	 * which runs on the first use when the store opens on first use (see
 	 * SqlSessionStorage.createOnFirstUse). A lease release needs no wait: it
-	 * deletes a lease only a claim statement took.
+	 * deletes a lease only a claim statement took. `refusalWords` answers for
+	 * that open's own refusal; see {@link openRefusalWords}.
 	 */
-	awaitOpen(pendingOpen: () => Promise<void> | undefined): void {
+	awaitOpen(
+		pendingOpen: () => Promise<void> | undefined,
+		refusalWords: (err: unknown) => string | undefined = () => undefined,
+	): void {
 		this.#pendingOpen = pendingOpen;
+		this.#openRefusalWords = refusalWords;
+	}
+
+	/**
+	 * The description of this store's own pending open, if `error` is what that open refused with and its
+	 * describer wrote one (see {@link IndexedSessionStorage.openRefusalWords}); `undefined` for every other
+	 * error, and for every error once the store is open.
+	 */
+	openRefusalWords(error: unknown): string | undefined {
+		return this.#openRefusalWords(error);
 	}
 
 	/**
@@ -9097,7 +9117,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * a store whose open is pending (see {@link awaitOpen}), the read waits for
 	 * it, so a server that refuses the connection fails the open, and the
 	 * blob's failure says so in the describer's own words, before this sends
-	 * anything (see {@link SqlBlobTier} and `ownRefusalWords`).
+	 * anything (see {@link SqlBlobTier} and {@link openRefusalWords}).
 	 */
 	maxBlobBytes(): Promise<number> {
 		const bound = Math.min(this.#maxRowBlobBytes, MAX_BLOB_BYTES);

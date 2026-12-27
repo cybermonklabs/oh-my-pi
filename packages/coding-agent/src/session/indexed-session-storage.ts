@@ -895,6 +895,12 @@ function refreshingChunkReads(
  * safe to copy, whatever its type and whatever rejected with it; only whoever WROTE a sentence can say that
  * every word of it is ours. That writer records it here, beside the error it wrote it for, and a refusal
  * nobody recorded is repeated nowhere.
+ *
+ * This map says who wrote a description, and nothing more. An error object OUTLIVES the opening it was
+ * thrown for: a client may reject a later statement with the same object, and one configuration's refusal
+ * may be thrown by a store that configuration never opened. So a storage reads this map once, where its own
+ * open rejects, and keeps the words with THAT attempt ({@link IndexedSessionStorage.openRefusalWords});
+ * nothing else reads it.
  */
 const OWN_REFUSAL_WORDS = new WeakMap<object, string>();
 
@@ -907,11 +913,6 @@ const OWN_REFUSAL_WORDS = new WeakMap<object, string>();
 export function withOwnRefusalWords<E extends Error>(refusal: E, words: string): E {
 	OWN_REFUSAL_WORDS.set(refusal, words);
 	return refusal;
-}
-
-/** The description of `error` this repository wrote whole, if its writer recorded one (see {@link withOwnRefusalWords}). */
-export function ownRefusalWords(error: unknown): string | undefined {
-	return typeof error === "object" && error !== null ? OWN_REFUSAL_WORDS.get(error) : undefined;
 }
 
 export class IndexedSessionStorage implements SessionStorage {
@@ -1011,6 +1012,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
 	#opening: Promise<void> | undefined;
+	/**
+	 * The refusal the deferred open rejected with last, with the description its describer wrote for it
+	 * (see {@link openRefusalWords}): this storage's own attempt, which an open that then succeeds clears.
+	 */
+	#openRefusal: { error: unknown; words: string } | undefined;
 	/**
 	 * Whether the index holds every path the store holds, as of its last load:
 	 * a whole load ran, or the backend reads no scope
@@ -1113,9 +1119,24 @@ export class IndexedSessionStorage implements SessionStorage {
 			try {
 				await this.initialize();
 			} catch (err) {
-				throw describeFailure(err);
+				const refusal = describeFailure(err);
+				// Read once, here, where this attempt's refusal is in hand: the map says whose words these
+				// are, and the record goes with the attempt rather than with the object, which outlives it.
+				const words = OWN_REFUSAL_WORDS.get(refusal);
+				this.#openRefusal = words === undefined ? undefined : { error: refusal, words };
+				throw refusal;
 			}
 		};
+	}
+
+	/**
+	 * The description of this storage's own pending open, if `error` is the refusal that open rejected with
+	 * and the describer wrote one for it (see {@link openOnFirstUse}); `undefined` for anything else,
+	 * including every error once an open has succeeded. A caller may repeat it in a message of its own: the
+	 * words are this repository's, and they describe the opening this failure waited on.
+	 */
+	openRefusalWords(error: unknown): string | undefined {
+		return this.#openRefusal !== undefined && this.#openRefusal.error === error ? this.#openRefusal.words : undefined;
 	}
 
 	/**
@@ -1131,6 +1152,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			() => {
 				this.#deferredOpen = undefined;
 				this.#opening = undefined;
+				// Open: no attempt is pending, so no refusal of one is this storage's to repeat.
+				this.#openRefusal = undefined;
 			},
 			err => {
 				this.#opening = undefined;

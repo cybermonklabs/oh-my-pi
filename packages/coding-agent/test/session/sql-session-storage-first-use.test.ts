@@ -14,6 +14,7 @@
 import { SQL } from "bun";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { withOwnRefusalWords } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import {
 	SqlSessionStorage,
@@ -302,6 +303,86 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 			const { error, hash } = await failedBlob(storage);
 			expect(error.cause).toBe(first);
 			expect(error.message).toBe(blobFailure(storage, hash));
+		} finally {
+			answer = undefined;
+			await client.end();
+		}
+	}, 30_000);
+});
+
+/**
+ * Whose description, and of WHICH open. A description belongs to the opening it was written for: the attempt
+ * of one store that failed, and only while that store is still not open. An error object outlives its
+ * opening — a client may hand the same one back for a later failure, and a refusal of one store's
+ * configuration may be thrown by another store entirely — so a description that follows the OBJECT ends up
+ * on a failure it does not describe. Each row first makes a failure that DOES carry the description, so the
+ * row can tell "the words stopped following the object" from "nothing was written, and nothing is carried".
+ */
+describe("a store repeats the description of its own pending open, and of no other", () => {
+	const SENTINEL = "POOLER_ECHO_48AD";
+	const PLANTED = `pooler could not connect to postgres://app:${SENTINEL}@127.0.0.1/db`;
+
+	it("repeats nothing of a failed open once an open has succeeded, however the client rejects after it", async () => {
+		const client = new SQL("sqlite://:memory:");
+		const first = new Error(PLANTED);
+		const second = new Error("the second attempt");
+		let answer: Error | undefined = first;
+		try {
+			const storage = SqlSessionStorage.createOnFirstUse({ client: failingClient(client, () => answer) }, err =>
+				withOwnRefusalWords(toError(err), err === first ? "FIRST OPEN FAILED" : "SECOND OPEN FAILED"),
+			);
+			// A control: while the store is not open, a blob's failure does carry the description of the
+			// attempt that just failed, so the exclusions below can fail.
+			const pending = await failedBlob(storage);
+			expect(pending.error.message).toBe(`${blobFailure(storage, pending.hash)}: FIRST OPEN FAILED`);
+
+			answer = second;
+			expect((await rejection(storage.pendingOpen() ?? Promise.resolve())).message).toBe("the second attempt");
+			// This attempt runs the store's DDL: the store is open and has no pending open left.
+			answer = undefined;
+			await storage.pendingOpen();
+			expect(storage.pendingOpen()).toBeUndefined();
+
+			// The client hands the first attempt's error back for a failure of its own, long afterwards.
+			answer = first;
+			const { error, hash } = await failedBlob(storage);
+			expect(error.cause).toBe(first);
+			expect(error.message).toBe(blobFailure(storage, hash));
+			expect(error.message).not.toContain("OPEN FAILED");
+			expect(error.message).not.toContain(SENTINEL);
+		} finally {
+			answer = undefined;
+			await client.end();
+		}
+	}, 30_000);
+
+	it("repeats nothing of another store's refusal, whichever configuration wrote it", async () => {
+		using dir = TempDir.createSync("@omp-first-use-other-store-");
+		const dsnFile = dir.join("dsn");
+		await Bun.write(dsnFile, refusingPostgres("28P01", PLANTED));
+		const refused = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			openOnFirstUse: true,
+		});
+		if (!(refused instanceof SqlSessionStorage)) throw new Error("a sql store resolved to another kind");
+		// A control: this refusal has a description, and the store it belongs to does repeat it.
+		const own = await failedBlob(refused);
+		expect(own.error.message).toContain(`: OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, `);
+		const refusal = toError(own.error.cause);
+
+		const client = new SQL("sqlite://:memory:");
+		let answer: Error | undefined;
+		try {
+			// A store of its own, opened: nothing of this one's open is pending, and nothing of it failed.
+			const storage = await SqlSessionStorage.create({ client: failingClient(client, () => answer) });
+			expect(storage.pendingOpen()).toBeUndefined();
+			answer = refusal;
+			const { error, hash } = await failedBlob(storage);
+			expect(error.cause).toBe(refusal);
+			expect(error.message).toBe(blobFailure(storage, hash));
+			expect(error.message).not.toContain(dsnFile);
+			expect(error.message).not.toContain(SENTINEL);
 		} finally {
 			answer = undefined;
 			await client.end();
