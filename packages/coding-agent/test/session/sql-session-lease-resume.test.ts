@@ -1,13 +1,13 @@
 /**
  * `omp --resume` of a session another omp process holds, on SQL session
- * storage, through the CLI's own `createSessionManager` in real processes
- * with the real lease timings (30 s expiry, 10 s heartbeat). Every open of
- * an existing session waits up to 35 s for the holder's lease to go or
- * expire; a live holder keeps it, so the resume moves to a minted id before
- * `session_start` sees the held one, and a killed holder's lease expires, so
- * the resume keeps the id. Under `OMP_SESSION_EXCLUSIVE=1` nothing moves the
- * id: the process exits non-zero instead. SQLite takes the kernel's lock,
- * which needs no wait. PostgreSQL and MySQL run when
+ * storage, through the CLI's own `createSessionManager` in real processes.
+ * An explicit open waits up to 35 s for another holder's lease to go or expire.
+ * Live-holder cases use a lease whose expiry and self-fence outlast the row,
+ * so delayed heartbeat renewal cannot change a held-session case into a takeover.
+ * The resume moves to a minted id before `session_start` sees the held one.
+ * A killed holder's lease expires, so the resume keeps its id. Under
+ * `OMP_SESSION_EXCLUSIVE=1` the process exits non-zero instead of moving the id.
+ * SQLite takes the kernel's lock, which needs no wait. PostgreSQL and MySQL run when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { describe, expect, it } from "bun:test";
@@ -17,17 +17,18 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SESSION_TRANSFER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
+	HELD_LEASE,
 	LEASE_BACKENDS,
 	type LeaseDb,
 	LeaseProcess,
 	type LeaseProcessConfig,
 	openLeaseDb,
+	ROW_GUARD_MS,
 	ROW_LEASE_BACKENDS,
 	transcript,
 } from "./sql-session-lease-fixture";
 
-// These tests wait in real time on purpose: they run the CLI's resume against
-// the real 30 s lease expiry across processes, which no fake timer reaches.
+// The database's lease clock and another process's heartbeat are real; fake timers cannot advance either.
 
 // A new id each run: file storage's claim is an OS lock keyed by the session id alone, machine-wide, so two runs of
 // this file at once under one fixed id would meet each other's holder.
@@ -68,6 +69,11 @@ function continueRecent(session: Session): Record<string, unknown> {
 }
 
 const EXCLUSIVE = { OMP_SESSION_EXCLUSIVE: "1" };
+
+/** Both sides need the same expiry: a claimant judges another holder's lease by its own configuration. */
+function liveHolder(config: LeaseProcessConfig): LeaseProcessConfig {
+	return { ...config, lease: HELD_LEASE };
+}
 
 /** The exit code of `process`, once it exits within `ms`. */
 async function exitOf(process: LeaseProcess, ms: number): Promise<number | undefined> {
@@ -129,87 +135,113 @@ async function appendDeparted(db: LeaseDb, session: Session): Promise<void> {
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`omp --resume of a held SQL session (${adapter})`, () => {
-		it("moves a second live process to a fork before session_start, which names X and no continuation, and leaves X alone", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			await using holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
-			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-			const held = await db.row(session.file);
+		it(
+			"moves a second live process to a fork before session_start, which names X and no continuation, and leaves X alone",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await using holder = await LeaseProcess.start(liveHolder(session.config), db.dir.join("holder"));
+				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
+				const held = await db.row(session.file);
 
-			const second = await LeaseProcess.start(session.config, db.dir.join("second"));
-			const resumed = await second.run(resumeById(session, { turns: 2 }));
-			await second[Symbol.asyncDispose]();
+				const second = await LeaseProcess.start(liveHolder(session.config), db.dir.join("second"));
+				const resumed = await second.run(resumeById(session, { turns: 2 }));
+				await second[Symbol.asyncDispose]();
 
-			expect(resumed.error).toBeUndefined();
-			expect(resumed.sessionId).not.toBe(ID);
-			expect(resumed.sessionStartId).toBe(resumed.sessionId);
-			expect(resumed.notices).toEqual([
-				{ reason: "open-elsewhere", from: session.file, to: resumed.sessionFile ?? "" },
-			]);
-			expect(await db.row(session.file)).toEqual(held);
-			const fork = (await db.row(resumed.sessionFile ?? ""))?.content ?? "";
-			expect([fork.includes(`resumed by ${second.pid}`), fork.includes(`resumed by ${second.pid} (2)`)]).toEqual([
-				true,
-				true,
-			]);
-			// The writer leaves no pointer: a fork of X, and nothing that sends a resume of X to it.
-			const { parentSession, continuationOf } = headerOf(fork);
-			expect({ parentSession, continuationOf }).toEqual({ parentSession: ID, continuationOf: undefined });
-			expect((await db.paths()).filter(file => file.endsWith(".continuation"))).toEqual([]);
-			if (adapter === "sqlite") {
-				// A held OS lock always means a live holder: no wait.
-				expect(resumed.elapsedMs).toBeLessThan(5000);
-				expect(resumed.stderr).not.toContain("held by another omp process");
-			} else {
-				expect(resumed.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
-				expect(resumed.stderr).toContain(`Session ${ID} is held by another omp process (host `);
-				expect(resumed.stderr).toContain(`pid ${holder.pid}); waiting up to 35 s for its lease to expire`);
-			}
-		}, 90_000);
+				expect(resumed.error).toBeUndefined();
+				expect(resumed.sessionId).not.toBe(ID);
+				expect(resumed.sessionStartId).toBe(resumed.sessionId);
+				expect(resumed.notices).toEqual([
+					{ reason: "open-elsewhere", from: session.file, to: resumed.sessionFile ?? "" },
+				]);
+				expect(await db.row(session.file)).toEqual(held);
+				const fork = (await db.row(resumed.sessionFile ?? ""))?.content ?? "";
+				expect([fork.includes(`resumed by ${second.pid}`), fork.includes(`resumed by ${second.pid} (2)`)]).toEqual([
+					true,
+					true,
+				]);
+				// The writer leaves no pointer: a fork of X, and nothing that sends a resume of X to it.
+				const { parentSession, continuationOf } = headerOf(fork);
+				expect({ parentSession, continuationOf }).toEqual({ parentSession: ID, continuationOf: undefined });
+				expect((await db.paths()).filter(file => file.endsWith(".continuation"))).toEqual([]);
+				if (adapter === "sqlite") {
+					// A held OS lock always means a live holder: no wait.
+					expect(resumed.elapsedMs).toBeLessThan(5000);
+					expect(resumed.stderr).not.toContain("held by another omp process");
+				} else {
+					expect(resumed.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
+					expect(resumed.stderr).toContain(`Session ${ID} is held by another omp process (host `);
+					expect(resumed.stderr).toContain(`pid ${holder.pid}); waiting up to 35 s for its lease to expire`);
+				}
+			},
+			ROW_GUARD_MS,
+		);
 
-		it("keeps the id when the holder was killed: the resume waits out its lease and appends to the session", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			const holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
-			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-			await holder.kill();
+		it(
+			"keeps the id when the holder was killed: the resume waits out its lease and appends to the session",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				const config = liveHolder(session.config);
+				const holder = await LeaseProcess.start(config, db.dir.join("holder"));
+				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
+				const host = adapter === "sqlite" ? undefined : (await db.leases(ID))[0]?.host;
+				await holder.kill();
 
-			await using second = await LeaseProcess.start(session.config, db.dir.join("second"));
-			const resumed = await second.run(resumeById(session));
+				await using second = await LeaseProcess.start(
+					{
+						...config,
+						...(adapter === "sqlite" ? {} : { ageLeaseOnWait: { adapter, ms: HELD_LEASE.expiryMs + 60_000 } }),
+					},
+					db.dir.join("second"),
+				);
+				const waitLine =
+					`Session ${ID} is held by another omp process (host ${host}, pid ${holder.pid}); ` +
+					`waiting up to ${RESUME_WAIT_MS / 1000} s for its lease to expire`;
+				const resumed = await second.run(resumeById(session));
 
-			expect(resumed.error).toBeUndefined();
-			expect([resumed.sessionId, resumed.sessionStartId, resumed.sessionFile]).toEqual([ID, ID, session.file]);
-			expect(resumed.notices).toEqual([]);
-			const content = (await db.row(session.file))?.content ?? "";
-			expect([content.includes(`held by ${holder.pid}`), content.includes(`resumed by ${second.pid}`)]).toEqual([
-				true,
-				true,
-			]);
-			if (adapter === "sqlite") {
-				// The kernel dropped the dead holder's lock at once, and the resume holds the session now.
-				expect(await (await db.open()).acquireSessionClaim?.(ID, session.file)).toBeNull();
-			} else {
-				// It waited for the dead holder's lease, and holds the session now.
-				expect(resumed.stderr).toContain(`pid ${holder.pid}); waiting up to 35 s for its lease to expire`);
-				expect((await db.leases(ID)).map(lease => lease.pid)).toEqual([second.pid]);
-			}
-		}, 90_000);
+				expect(resumed.error).toBeUndefined();
+				expect([resumed.sessionId, resumed.sessionStartId, resumed.sessionFile]).toEqual([ID, ID, session.file]);
+				expect(resumed.notices).toEqual([]);
+				const content = (await db.row(session.file))?.content ?? "";
+				expect([content.includes(`held by ${holder.pid}`), content.includes(`resumed by ${second.pid}`)]).toEqual([
+					true,
+					true,
+				]);
+				if (adapter === "sqlite") {
+					// The kernel dropped the dead holder's lock at once, and the resume holds the session now.
+					expect(resumed.stderr).not.toContain("held by another omp process");
+					expect(await (await db.open()).acquireSessionClaim?.(ID, session.file)).toBeNull();
+				} else {
+					expect(resumed.stderr).toContain(waitLine);
+					expect((await db.leases(ID)).map(lease => lease.pid)).toEqual([second.pid]);
+				}
+			},
+			ROW_GUARD_MS,
+		);
 
-		it("with --continue, moves a second live process to a minted id before session_start, too", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			await using holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
-			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-			const held = await db.row(session.file);
+		it(
+			"with --continue, moves a second live process to a minted id before session_start, too",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await using holder = await LeaseProcess.start(liveHolder(session.config), db.dir.join("holder"));
+				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
+				const held = await db.row(session.file);
 
-			await using second = await LeaseProcess.start(session.config, db.dir.join("second"));
-			const continued = await second.run(continueRecent(session));
+				await using second = await LeaseProcess.start(liveHolder(session.config), db.dir.join("second"));
+				const continued = await second.run(continueRecent(session));
 
-			expect(continued.error).toBeUndefined();
-			expect([continued.sessionId === ID, continued.sessionStartId === continued.sessionId]).toEqual([false, true]);
-			expect(await db.row(session.file)).toEqual(held);
-			if (adapter !== "sqlite") expect(continued.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
-		}, 90_000);
+				expect(continued.error).toBeUndefined();
+				expect([continued.sessionId === ID, continued.sessionStartId === continued.sessionId]).toEqual([
+					false,
+					true,
+				]);
+				expect(await db.row(session.file)).toEqual(held);
+				if (adapter !== "sqlite") expect(continued.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
+			},
+			ROW_GUARD_MS,
+		);
 
 		it("opens exactly the session an exact --resume id names, following no continuation header or marker", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -259,125 +291,142 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			expect(await exitOf(resumed, 1000)).toBeUndefined();
 		}, 60_000);
 
-		it("with the automatic resume, claims the newest session at open without waiting, moving a held one off before session_start", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			await using second = await LeaseProcess.start(
-				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable },
-				db.dir.join("second"),
-			);
-			const cwd = db.dir.path();
-			// The automatic resume looks in the default session directory of the second process's home.
-			const dir = (await second.run({ op: "defaultSessionDir", cwd })).sessionDir ?? "";
-			const file = path.join(dir, `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
-			const writer = await db.open({ claims: false });
-			await writer.writeText(file, transcript(ID, "before", cwd));
-			await writer.drain();
-			await using holder = await LeaseProcess.start(
-				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable },
-				db.dir.join("holder"),
-			);
-			expect((await holder.run({ op: "hold", file, sessionDir: dir })).sessionId).toBe(ID);
-			const held = await db.row(file);
-
-			const resumed = await second.run({
-				op: "resume",
-				args: [],
-				cwd,
-				sessionStart: true,
-				settings: { autoResume: true },
-			});
-
-			expect(resumed.error).toBeUndefined();
-			expect([resumed.sessionId === ID, resumed.sessionStartId === resumed.sessionId]).toEqual([false, true]);
-			expect(resumed.notices).toEqual([{ reason: "open-elsewhere", from: file, to: resumed.sessionFile ?? "" }]);
-			// A start that names no session and picks none never waits.
-			expect(resumed.elapsedMs).toBeLessThan(10_000);
-			expect(await db.row(file)).toEqual(held);
-		}, 60_000);
-
-		for (const via of ["switch", "rpc"] as const) {
-			it(`with ${via === "rpc" ? "RPC open_session" : "switchSession"}, takes the lease before the id, so nothing sees X while it waits`, async () => {
+		it(
+			"with the automatic resume, claims the newest session at open without waiting, moving a held one off before session_start",
+			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				const session = await storedSession(db);
-				await using holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
-				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-				const held = await db.row(session.file);
+				const config = liveHolder({ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable });
+				await using second = await LeaseProcess.start(config, db.dir.join("second"));
+				const cwd = db.dir.path();
+				// The automatic resume looks in the default session directory of the second process's home.
+				const dir = (await second.run({ op: "defaultSessionDir", cwd })).sessionDir ?? "";
+				const file = path.join(dir, `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+				const writer = await db.open({ claims: false });
+				await writer.writeText(file, transcript(ID, "before", cwd));
+				await writer.drain();
+				await using holder = await LeaseProcess.start(config, db.dir.join("holder"));
+				expect((await holder.run({ op: "hold", file, sessionDir: dir })).sessionId).toBe(ID);
+				const held = await db.row(file);
 
-				await using second = await LeaseProcess.start(session.config, db.dir.join("second"));
-				const switched = await second.run({
-					op: "switch",
-					via,
-					cwd: session.cwd,
-					scratchDir: db.dir.join("scratch"),
-					file: session.file,
-					dir: session.dir,
+				const resumed = await second.run({
+					op: "resume",
+					args: [],
+					cwd,
+					sessionStart: true,
+					settings: { autoResume: true },
 				});
 
-				expect(switched.error).toBeUndefined();
-				const seenX = [
-					...(switched.events ?? []).filter(event => event.id === ID).map(event => event.type),
-					...(switched.polled ?? []).filter(id => id === ID).map(() => "poll"),
-				];
-				expect({ seenX, movedOff: switched.sessionId !== ID }).toEqual({ seenX: [], movedOff: true });
-				expect(await db.row(session.file)).toEqual(held);
-				if (adapter !== "sqlite") {
-					expect(switched.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
-					// While it waited the manager reported the session it switched from, then the fork.
-					expect(switched.polled?.[0]).toBe(switched.scratchId);
-				}
-			}, 90_000);
+				expect(resumed.error).toBeUndefined();
+				expect([resumed.sessionId === ID, resumed.sessionStartId === resumed.sessionId]).toEqual([false, true]);
+				expect(resumed.notices).toEqual([{ reason: "open-elsewhere", from: file, to: resumed.sessionFile ?? "" }]);
+				// A start that names no session and picks none never waits.
+				expect(resumed.elapsedMs).toBeLessThan(10_000);
+				expect(await db.row(file)).toEqual(held);
+			},
+			ROW_GUARD_MS,
+		);
+
+		for (const via of ["switch", "rpc"] as const) {
+			it(
+				`with ${via === "rpc" ? "RPC open_session" : "switchSession"}, takes the lease before the id, so nothing sees X while it waits`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const session = await storedSession(db);
+					await using holder = await LeaseProcess.start(liveHolder(session.config), db.dir.join("holder"));
+					expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(
+						ID,
+					);
+					const held = await db.row(session.file);
+
+					await using second = await LeaseProcess.start(liveHolder(session.config), db.dir.join("second"));
+					const switched = await second.run({
+						op: "switch",
+						via,
+						cwd: session.cwd,
+						scratchDir: db.dir.join("scratch"),
+						file: session.file,
+						dir: session.dir,
+					});
+
+					expect(switched.error).toBeUndefined();
+					const seenX = [
+						...(switched.events ?? []).filter(event => event.id === ID).map(event => event.type),
+						...(switched.polled ?? []).filter(id => id === ID).map(() => "poll"),
+					];
+					expect({ seenX, movedOff: switched.sessionId !== ID }).toEqual({ seenX: [], movedOff: true });
+					expect(await db.row(session.file)).toEqual(held);
+					if (adapter !== "sqlite") {
+						expect(switched.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
+						// While it waited the manager reported the session it switched from, then the fork.
+						expect(switched.polled?.[0]).toBe(switched.scratchId);
+					}
+				},
+				ROW_GUARD_MS,
+			);
 		}
 
-		it("claims a fresh session at its first write, so a --resume of it from another process waits and moves off", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const config = { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable };
-			const dir = db.dir.join("sessions");
-			await using first = await LeaseProcess.start(config, db.dir.join("first"));
-			const created = await first.run({ op: "create", cwd: db.dir.path(), sessionDir: dir });
-			const freshId = created.sessionId ?? "";
-			const before = await db.row(created.sessionFile ?? "");
+		it(
+			"claims a fresh session at its first write, so a --resume of it from another process waits and moves off",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const config = liveHolder({ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable });
+				const dir = db.dir.join("sessions");
+				await using first = await LeaseProcess.start(config, db.dir.join("first"));
+				const created = await first.run({ op: "create", cwd: db.dir.path(), sessionDir: dir });
+				const freshId = created.sessionId ?? "";
+				const before = await db.row(created.sessionFile ?? "");
 
-			await using second = await LeaseProcess.start(config, db.dir.join("second"));
-			const resumed = await second.run({
-				op: "resume",
-				args: ["--session-dir", dir, "--resume", freshId],
-				cwd: db.dir.path(),
-				sessionStart: true,
-			});
+				await using second = await LeaseProcess.start(config, db.dir.join("second"));
+				const resumed = await second.run({
+					op: "resume",
+					args: ["--session-dir", dir, "--resume", freshId],
+					cwd: db.dir.path(),
+					sessionStart: true,
+				});
 
-			expect(resumed.error).toBeUndefined();
-			expect(resumed.sessionId === freshId).toBe(false);
-			expect(await db.row(created.sessionFile ?? "")).toEqual(before);
-			if (adapter !== "sqlite") expect(resumed.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
-		}, 90_000);
+				expect(resumed.error).toBeUndefined();
+				expect(resumed.sessionId === freshId).toBe(false);
+				expect(await db.row(created.sessionFile ?? "")).toEqual(before);
+				if (adapter !== "sqlite") expect(resumed.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
+			},
+			ROW_GUARD_MS,
+		);
 	});
 }
 
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	describe.skipIf(!url)(`omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 (${adapter})`, () => {
-		it("exits non-zero naming the holder when the session is still held after the wait, and writes no sibling", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			await using holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
-			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-			const before = await db.paths();
+		it(
+			"exits non-zero naming the holder when the session is still held after the wait, and writes no sibling",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await using holder = await LeaseProcess.start(liveHolder(session.config), db.dir.join("holder"));
+				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
+				const before = await db.paths();
 
-			await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
-			const failure = await resumed.run(resumeById(session)).then(
-				opened => `opened ${opened.sessionId}`,
-				(err: unknown) => String(err),
-			);
-			const exitCode = await exitOf(resumed, 60_000);
+				await using resumed = await LeaseProcess.start(
+					liveHolder(session.config),
+					db.dir.join("resumed"),
+					EXCLUSIVE,
+				);
+				const failure = await resumed.run(resumeById(session)).then(
+					opened => `opened ${opened.sessionId}`,
+					(err: unknown) => String(err),
+				);
+				const exitCode = await exitOf(resumed, 60_000);
 
-			expect({
-				exitCode,
-				reason: failure.includes(
-					`Session ${ID} stops (open-elsewhere): another omp process holds its lease (host `,
-				),
-				pid: failure.includes(`pid ${holder.pid})`),
-			}).toEqual({ exitCode: 1, reason: true, pid: true });
-			expect(await db.paths()).toEqual(before);
-		}, 90_000);
+				expect({
+					exitCode,
+					reason: failure.includes(
+						`Session ${ID} stops (open-elsewhere): another omp process holds its lease (host `,
+					),
+					pid: failure.includes(`pid ${holder.pid})`),
+				}).toEqual({ exitCode: 1, reason: true, pid: true });
+				expect(await db.paths()).toEqual(before);
+			},
+			ROW_GUARD_MS,
+		);
 
 		it("exits non-zero when a heartbeat finds its lease taken over, instead of moving to a sibling", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -439,32 +488,39 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	});
 
 	describe.skipIf(!url)(`a stopped holder of a SQL session (${adapter})`, () => {
-		it("has its next write after a takeover refused by the database fence, and moves off without writing X", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			// Timings under which the holder's own clock still proves its claim after the stop.
-			const still = { ...session.config, lease: { expiryMs: 600_000, heartbeatMs: 300_000 } };
-			await using holder = await LeaseProcess.start(still, db.dir.join("holder"));
-			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-			process.kill(holder.pid, "SIGSTOP");
-			let taken: (() => void) | null | undefined;
-			try {
-				// The stopped holder looks dead to the database: another holder takes the lease over.
-				await db.ageLease(ID, 660_000);
-				taken = await (await db.open({ lease: still.lease })).acquireSessionClaim?.(ID, session.file);
-			} finally {
-				process.kill(holder.pid, "SIGCONT");
-			}
-			expect(taken).toBeFunction();
-			const before = await db.row(session.file);
+		it(
+			"has its next write after a takeover refused by the database fence, and moves off without writing X",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				// The holder's self-fence must outlast the row despite explicit database lease aging.
+				const heldConfig = liveHolder(session.config);
+				await using holder = await LeaseProcess.start(heldConfig, db.dir.join("holder"));
+				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
+				process.kill(holder.pid, "SIGSTOP");
+				let taken: (() => void) | null | undefined;
+				try {
+					// The stopped holder looks dead to the database: another holder takes the lease over.
+					await db.ageLease(ID, HELD_LEASE.expiryMs + 60_000);
+					taken = await (await db.open({ lease: heldConfig.lease })).acquireSessionClaim?.(ID, session.file);
+				} finally {
+					process.kill(holder.pid, "SIGCONT");
+				}
+				expect(taken).toBeFunction();
+				const before = await db.row(session.file);
 
-			const late = await holder.run({ op: "append", text: "after the takeover" });
+				const late = await holder.run({ op: "append", text: "after the takeover" });
 
-			expect({ error: late.error, movedOff: late.sessionId !== ID }).toEqual({ error: undefined, movedOff: true });
-			expect(await db.row(session.file)).toEqual(before);
-			expect((await db.row(late.sessionFile ?? ""))?.content).toContain("after the takeover");
-			taken?.();
-		}, 60_000);
+				expect({ error: late.error, movedOff: late.sessionId !== ID }).toEqual({
+					error: undefined,
+					movedOff: true,
+				});
+				expect(await db.row(session.file)).toEqual(before);
+				expect((await db.row(late.sessionFile ?? ""))?.content).toContain("after the takeover");
+				taken?.();
+			},
+			ROW_GUARD_MS,
+		);
 	});
 }
 
@@ -581,135 +637,151 @@ describe("omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 on file storage", () =
 
 	// A launcher starts the next process on a session while the one before it is still ending (`--resume=<file>
 	// --mode rpc`, with OMP_SESSION_EXCLUSIVE=1).
-	it("waits for a holder that ends within the wait, then resumes the session under its own id", async () => {
-		using dir = TempDir.createSync("@omp-exclusive-wait-");
-		const session = await fileSession(dir);
-		await using holder = await LeaseProcess.start(session.config, dir.join("holder"));
-		expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-		const holderPid = holder.pid;
+	it(
+		"waits for a holder that ends within the wait, then resumes the session under its own id",
+		async () => {
+			using dir = TempDir.createSync("@omp-exclusive-wait-");
+			const session = await fileSession(dir);
+			await using holder = await LeaseProcess.start(session.config, dir.join("holder"));
+			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
+			const holderPid = holder.pid;
 
-		await using resumed = await LeaseProcess.start(session.config, dir.join("resumed"), EXCLUSIVE);
-		const resuming = resumed.run(resumeById(session));
-		// The holder ends only once the resume says it waits on the holder's lease.
-		const waiting = await resumed.stderrShows(WAIT_LINE);
-		// Keep the holder live for the elapsed-wait assertion: real processes and kernel leases use real clocks.
-		await Bun.sleep(2000);
-		await holder[Symbol.asyncDispose]();
-		const report = await resuming;
-		const after = await resumed.run({ op: "append", text: "after the wait" });
+			await using resumed = await LeaseProcess.start(session.config, dir.join("resumed"), EXCLUSIVE);
+			const resuming = resumed.run(resumeById(session));
+			// The holder ends only once the resume says it waits on the holder's lease.
+			const waiting = await resumed.stderrShows(WAIT_LINE);
+			// Keep the holder live for the elapsed-wait assertion: real processes and kernel leases use real clocks.
+			await Bun.sleep(2000);
+			await holder[Symbol.asyncDispose]();
+			const report = await resuming;
+			const after = await resumed.run({ op: "append", text: "after the wait" });
 
-		expect({
-			waiting,
-			error: report.error,
-			sessionId: report.sessionId,
-			sessionFile: report.sessionFile,
-			sessionStartId: report.sessionStartId,
-			waited: report.stderr?.includes(WAIT_LINE),
-			waitedForHolder: (report.elapsedMs ?? 0) >= 1500,
-			afterSessionId: after.sessionId,
-			afterSessionFile: after.sessionFile,
-		}).toEqual({
-			waiting: true,
-			error: undefined,
-			sessionId: ID,
-			sessionFile: session.file,
-			sessionStartId: ID,
-			waited: true,
-			waitedForHolder: true,
-			afterSessionId: ID,
-			afterSessionFile: session.file,
-		});
-		expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(session.file),
-		]);
-		const content = await Bun.file(session.file).text();
-		expect([
-			content.includes(`held by ${holderPid}`),
-			content.includes(`resumed by ${resumed.pid}`),
-			content.includes("after the wait"),
-		]).toEqual([true, true, true]);
-	}, 60_000);
+			expect({
+				waiting,
+				error: report.error,
+				sessionId: report.sessionId,
+				sessionFile: report.sessionFile,
+				sessionStartId: report.sessionStartId,
+				waited: report.stderr?.includes(WAIT_LINE),
+				waitedForHolder: (report.elapsedMs ?? 0) >= 1500,
+				afterSessionId: after.sessionId,
+				afterSessionFile: after.sessionFile,
+			}).toEqual({
+				waiting: true,
+				error: undefined,
+				sessionId: ID,
+				sessionFile: session.file,
+				sessionStartId: ID,
+				waited: true,
+				waitedForHolder: true,
+				afterSessionId: ID,
+				afterSessionFile: session.file,
+			});
+			expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(session.file),
+			]);
+			const content = await Bun.file(session.file).text();
+			expect([
+				content.includes(`held by ${holderPid}`),
+				content.includes(`resumed by ${resumed.pid}`),
+				content.includes("after the wait"),
+			]).toEqual([true, true, true]);
+		},
+		ROW_GUARD_MS,
+	);
 
-	it("exits non-zero naming open-elsewhere when the holder still holds the session after the wait, and writes nothing", async () => {
-		using dir = TempDir.createSync("@omp-exclusive-wait-bound-");
-		const session = await fileSession(dir);
-		await using holder = await LeaseProcess.start(session.config, dir.join("holder"));
-		expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-		const before = await Bun.file(session.file).text();
+	it(
+		"exits non-zero naming open-elsewhere when the holder still holds the session after the wait, and writes nothing",
+		async () => {
+			using dir = TempDir.createSync("@omp-exclusive-wait-bound-");
+			const session = await fileSession(dir);
+			await using holder = await LeaseProcess.start(session.config, dir.join("holder"));
+			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
+			const before = await Bun.file(session.file).text();
 
-		await using resumed = await LeaseProcess.start(session.config, dir.join("resumed"), EXCLUSIVE);
-		const started = performance.now();
-		const failure = await resumed.run(resumeById(session)).then(
-			done => `resumed ${done.sessionId} ${done.error ?? ""}`,
-			(err: unknown) => String(err),
-		);
-		const exitCode = await exitOf(resumed, 20_000);
-		const elapsedMs = performance.now() - started;
-
-		expect({
-			exitCode,
-			waited: failure.includes(WAIT_LINE),
-			stopped: failure.includes(`Session ${ID} stops (open-elsewhere): another omp process holds it.`),
-			waitedOut: elapsedMs >= RESUME_WAIT_MS,
-		}).toEqual({ exitCode: 1, waited: true, stopped: true, waitedOut: true });
-		expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(session.file),
-		]);
-		expect(await Bun.file(session.file).text()).toBe(before);
-	}, 90_000);
-
-	it("gives the session up when its manager closes while the claim waits, so the closed manager never takes it back", async () => {
-		using dir = TempDir.createSync("@omp-exclusive-wait-close-");
-		const session = await fileSession(dir);
-		await using holder = await LeaseProcess.start(session.config, dir.join("holder"));
-		expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-
-		await using waiter = await LeaseProcess.start(session.config, dir.join("waiter"), EXCLUSIVE);
-		const opened = await waiter.run({
-			op: "openWaiting",
-			file: session.file,
-			sessionDir: session.dir,
-			waitMs: RESUME_WAIT_MS,
-		});
-		await waiter.run({ op: "closeWaiting" });
-		// The holder ends after the close, while the closed manager's claim would still be waiting.
-		await holder[Symbol.asyncDispose]();
-		const settled = await waiter.run({ op: "settleWaiting" });
-
-		expect({ waiting: opened.waiting, heldAfterSettle: settled.held }).toEqual({
-			waiting: true,
-			heldAfterSettle: false,
-		});
-	}, 60_000);
-
-	it("does not stop the process when its manager closes as the claim starts to wait and the wait is over before it looks again", async () => {
-		using dir = TempDir.createSync("@omp-exclusive-wait-close-early-");
-		const session = await fileSession(dir);
-		await using holder = await LeaseProcess.start(session.config, dir.join("holder"));
-		expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
-		const before = await Bun.file(session.file).text();
-
-		const waiter = await LeaseProcess.start(session.config, dir.join("waiter"), EXCLUSIVE);
-		const opened = await waiter
-			.run({ op: "openWaiting", file: session.file, sessionDir: session.dir, waitMs: 50, closeOnWait: true })
-			.then(
-				report => ({ waiting: report.waiting }),
-				(err: unknown) => ({ error: String(err) }),
+			await using resumed = await LeaseProcess.start(session.config, dir.join("resumed"), EXCLUSIVE);
+			const started = performance.now();
+			const failure = await resumed.run(resumeById(session)).then(
+				done => `resumed ${done.sessionId} ${done.error ?? ""}`,
+				(err: unknown) => String(err),
 			);
-		// The claim settles without stopping the process; the holder still holds the session.
-		const settled = await waiter.run({ op: "settleWaiting" }).then(
-			() => "settled",
-			(err: unknown) => String(err),
-		);
-		await waiter[Symbol.asyncDispose]();
-		const stderr = await waiter.stderr();
+			const exitCode = await exitOf(resumed, 20_000);
+			const elapsedMs = performance.now() - started;
 
-		expect({
-			opened,
-			settled,
-			exitCode: await waiter.exited,
-			stopped: stderr.includes(`Session ${ID} stops (`),
-		}).toEqual({ opened: { waiting: true }, settled: "settled", exitCode: 0, stopped: false });
-		expect(await Bun.file(session.file).text()).toBe(before);
-	}, 60_000);
+			expect({
+				exitCode,
+				waited: failure.includes(WAIT_LINE),
+				stopped: failure.includes(`Session ${ID} stops (open-elsewhere): another omp process holds it.`),
+				waitedOut: elapsedMs >= RESUME_WAIT_MS,
+			}).toEqual({ exitCode: 1, waited: true, stopped: true, waitedOut: true });
+			expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(session.file),
+			]);
+			expect(await Bun.file(session.file).text()).toBe(before);
+		},
+		ROW_GUARD_MS,
+	);
+
+	it(
+		"gives the session up when its manager closes while the claim waits, so the closed manager never takes it back",
+		async () => {
+			using dir = TempDir.createSync("@omp-exclusive-wait-close-");
+			const session = await fileSession(dir);
+			await using holder = await LeaseProcess.start(session.config, dir.join("holder"));
+			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
+
+			await using waiter = await LeaseProcess.start(session.config, dir.join("waiter"), EXCLUSIVE);
+			const opened = await waiter.run({
+				op: "openWaiting",
+				file: session.file,
+				sessionDir: session.dir,
+				waitMs: RESUME_WAIT_MS,
+			});
+			await waiter.run({ op: "closeWaiting" });
+			// The holder ends after the close, while the closed manager's claim would still be waiting.
+			await holder[Symbol.asyncDispose]();
+			const settled = await waiter.run({ op: "settleWaiting" });
+
+			expect({ waiting: opened.waiting, heldAfterSettle: settled.held }).toEqual({
+				waiting: true,
+				heldAfterSettle: false,
+			});
+		},
+		ROW_GUARD_MS,
+	);
+
+	it(
+		"does not stop the process when its manager closes as the claim starts to wait and the wait is over before it looks again",
+		async () => {
+			using dir = TempDir.createSync("@omp-exclusive-wait-close-early-");
+			const session = await fileSession(dir);
+			await using holder = await LeaseProcess.start(session.config, dir.join("holder"));
+			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
+			const before = await Bun.file(session.file).text();
+
+			const waiter = await LeaseProcess.start(session.config, dir.join("waiter"), EXCLUSIVE);
+			const opened = await waiter
+				.run({ op: "openWaiting", file: session.file, sessionDir: session.dir, waitMs: 50, closeOnWait: true })
+				.then(
+					report => ({ waiting: report.waiting }),
+					(err: unknown) => ({ error: String(err) }),
+				);
+			// The claim settles without stopping the process; the holder still holds the session.
+			const settled = await waiter.run({ op: "settleWaiting" }).then(
+				() => "settled",
+				(err: unknown) => String(err),
+			);
+			await waiter[Symbol.asyncDispose]();
+			const stderr = await waiter.stderr();
+
+			expect({
+				opened,
+				settled,
+				exitCode: await waiter.exited,
+				stopped: stderr.includes(`Session ${ID} stops (`),
+			}).toEqual({ opened: { waiting: true }, settled: "settled", exitCode: 0, stopped: false });
+			expect(await Bun.file(session.file).text()).toBe(before);
+		},
+		ROW_GUARD_MS,
+	);
 });
