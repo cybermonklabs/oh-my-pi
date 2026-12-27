@@ -1969,7 +1969,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Removes matching messages from the queue and from what each unclaimed take since its latest clear would put back;
 	 *  a request a prompt already built from its take keeps them. */
-	#filterPendingNextTurnMessages(keep: (message: CustomMessage) => boolean): void {
+	#filterPendingNextTurnMessages(keep: (message: CustomMessage) => boolean, preserveResetHeld = false): void {
 		const pending = this.#pendingNextTurnMessages;
 		if (pending.length > 0) {
 			const kept = pending.filter(keep);
@@ -1977,7 +1977,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (kept.length < pending.length) this.#pendingNextTurnMessages = kept;
 		}
 		for (const take of this.#nextTurnTakes) {
-			if (take.clear === this.#nextTurnQueueClear) take.messages = take.messages.filter(keep);
+			if (take.clear === this.#nextTurnQueueClear && !(preserveResetHeld && take.resetHeld)) {
+				take.messages = take.messages.filter(keep);
+			}
 		}
 	}
 
@@ -9355,8 +9357,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#sessionStopHookActive = false;
 	}
 
-	#clearPendingSessionStopContinuations(): void {
-		this.#filterPendingNextTurnMessages(message => message.customType !== "session-stop-continuation");
+	#clearPendingSessionStopContinuations(preserveResetHeld = false): void {
+		this.#filterPendingNextTurnMessages(
+			message => message.customType !== "session-stop-continuation",
+			preserveResetHeld,
+		);
 	}
 
 	#sessionStopContinuationContext(result: SessionStopEventResult | undefined): string | undefined {
@@ -19413,7 +19418,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// a subsequent prompt() can incorrectly observe the session as busy after an abort.
 			this.#resetInFlight();
 			this.#resetSessionStopContinuationState();
-			this.#clearPendingSessionStopContinuations();
+			// The reset window owns held takes until it either restores them or invalidates their clear token.
+			this.#clearPendingSessionStopContinuations(this.#resetWindowDepth > 0);
 			// Safety net: if the agent loop aborted without producing an assistant
 			// message (e.g. failed before the first stream), the in-flight yield was
 			// never resolved or rejected by the normal message_end path. Reject it now
