@@ -8,6 +8,7 @@ import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { AsyncNotifyEntry } from "@oh-my-pi/pi-coding-agent/session/async-notify";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -812,6 +813,10 @@ describe("IRC", () => {
 				planModeEnabled: () => false,
 				emitSessionEvent: async () => {},
 				wakeForIrc: wake,
+				recordIdle: ({ make, save }: IdleRecord) => {
+					make?.();
+					save?.();
+				},
 			} as unknown as IrcBridgeHost);
 			const session = {
 				...createSessionDefaults(),

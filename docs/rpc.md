@@ -250,6 +250,13 @@ its own. The `bash` response is emitted when the command completes; hosts
 correlate it via `id`. Ordering across concurrent commands is not guaranteed
 — clients MUST match responses on `id`, not on emission order.
 
+A `bash` request received during `clear_context` or `new_session` waits for
+command admission to reopen. The reset releases it after the conversation
+boundary commits, before lifecycle callbacks finish. `abort_bash` also cancels
+waiting requests: they return a cancelled result without starting a shell or
+adding a transcript entry. Disposal cancels waiting requests instead of
+starting them afterward.
+
 ### Session
 
 - `{ id?, type: "get_session_stats" }`
@@ -1389,13 +1396,14 @@ such notice and dropped, and the `btw` or session change proceeds.
 
 Ordinary commands run on a serialized queue. Extension UI responses and host
 tool/URI updates/results bypass that queue, so they can complete a request
-while its command handler is waiting. `bash`, `predict_word`, `btw_cancel`,
+while its command handler is waiting. `bash`, `abort_bash`, `predict_word`, `btw_cancel`,
 `abort_branch_summary` and the four live commands (`live_start`,
 `live_connect`, `live_stop` and `live_mute`) also bypass the serial queue and
 are tracked as background command work; their responses may arrive out of
 order. A `live_stop` or `live_mute` therefore takes effect without waiting for
 a command queued ahead of it, or for the connect a `live_start` is still
 running.
+Background cancellation can therefore overtake a reset that holds command admission.
 `prompt`, `steer`, `follow_up`, `resume`, `abort_and_deliver_queue`, `handoff` and
 `steer_subagent` start in queue order but await admission in the background, and
 `dictation_start` likewise answers only once recording has started, so their

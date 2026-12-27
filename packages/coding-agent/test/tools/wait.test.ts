@@ -15,6 +15,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -626,6 +627,10 @@ describe("wait", () => {
 				planModeEnabled: () => false,
 				emitSessionEvent: async () => {},
 				wakeForIrc: () => {},
+				recordIdle: ({ make, save }: IdleRecord) => {
+					make?.();
+					save?.();
+				},
 			} as unknown as IrcBridgeHost);
 			const registry = AgentRegistry.global();
 			const live = {

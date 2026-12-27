@@ -263,6 +263,13 @@ export class PrewalkCoordinator {
 		this.#todoSeen = false;
 	}
 
+	/** A refused prompt releases only the unused auto arm it created, never a newer or manual arm. */
+	releaseAutoArm(arm: Prewalk): void {
+		if (arm !== this.#autoArm || arm !== this.#prewalk) return;
+		this.#scrubPlanNudge(undefined, true);
+		this.#clearPrewalkState();
+	}
+
 	/**
 	 * A later model/effort selection owns the active model, even if its identity is unchanged: it drops the handoff,
 	 * cancels a pending auto arm, and supersedes any prewalk switch still in flight. Manual and configured arms stay.
