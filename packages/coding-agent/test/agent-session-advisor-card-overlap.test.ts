@@ -796,10 +796,13 @@ it("persists a parked card when the session closes before the last stop returns"
 	await withTimeout(second, BOUND_MS, "The second stop never finished");
 
 	const adviceAppends = append.mock.calls.filter(([customType]) => customType === ADVISOR_TYPE);
-	expect({ recorded: adviceAppends.length, calls: callLog.join(",") }).toEqual({
-		recorded: 1,
-		calls: "stopped,unrelated",
-	});
+	expect({
+		recorded: adviceAppends.length,
+		// The entry's own `startedTurn` argument: the record no turn carried must not claim one,
+		// which is what the sibling rows read off the message. The dispose path owes the same.
+		startedTurn: adviceAppends.map(call => call[7]),
+		calls: callLog.join(","),
+	}).toEqual({ recorded: 1, startedTurn: [undefined], calls: "stopped,unrelated" });
 }, 30_000);
 
 /**
