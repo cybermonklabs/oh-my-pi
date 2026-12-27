@@ -788,24 +788,57 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(revived).toEqual([]);
 	});
 
-	it("drops a parked ref it already holds once a session takes that journal", async () => {
+	it("drops a parked ref it already holds when a session takes that journal mid-scan", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-latch-race-");
 		const tree = await buildTree(tempDir);
-		// A scan with nothing running leaves `Lane` as a parked transcript, so
-		// the next full scan of the tree meets a ref it registered itself. A
-		// claim that landed before that scan reached `Lane` gives the name to
-		// the session running it.
 		await ensurePersistedRoster(registry, tree.rootFile);
-		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		const parked = registry.get("Lane");
+		expect(parked).toMatchObject({ status: "parked", session: null, sessionFile: tree.laneFile });
+		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(manager);
+		const main = makeFakeSession();
+		const get = registry.get.bind(registry);
+		let claimed = false;
+		// A writer in another thread or process need not wait for a local yield
+		// between the entry probe and the held-ref decision.
+		const lookup = spyOn(registry, "get").mockImplementation(id => {
+			const ref = get(id);
+			if (!claimed && id === "Lane" && ref === parked) {
+				claimed = true;
+				manager.claimForWriting();
+				registry.register({
+					id: MAIN_AGENT_ID,
+					displayName: "Main",
+					kind: "main",
+					session: main.session,
+					sessionFile: tree.laneFile,
+				});
+			}
+			return ref;
+		});
+		try {
+			await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false });
+		} finally {
+			lookup.mockRestore();
+		}
 
-		await runLaneHere(tree.laneFile);
+		expect(claimed).toBe(true);
+		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		expect(registry.list()).not.toContain(parked);
+		expect(
+			registry
+				.list()
+				.filter(ref => ref.sessionFile === tree.laneFile)
+				.map(ref => ref.id),
+		).toEqual([MAIN_AGENT_ID]);
 		await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false });
-
-		// The scan must not latch the parked ref onto the journal that went
-		// live: the name belongs to the session running it.
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
-		await ensurePersistedRoster(registry, tree.rootFile);
-		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		const receipt = await bus.send({ from: "Worker", to: "Lane", body: "ping" });
+		expect(receipt.outcome).toBe("injected");
+		expect(main.delivered.map(message => message.body)).toEqual(["ping"]);
 		expect(revived).toEqual([]);
 	});
 
