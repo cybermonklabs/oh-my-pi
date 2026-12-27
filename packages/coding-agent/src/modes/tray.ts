@@ -1564,8 +1564,8 @@ export class TrayFeed {
 	 * The host stopped drawing the tray. Close the Tape and stop the closer look's timer, the feed's own
 	 * rebuilds, so nothing builds the tray until it shows again; then let go of what the last build
 	 * derived from the agents' progress frames (see {@link TrayMemory.release}) and of its input, whose
-	 * rows a session switch can leave holding a frame the registry no longer has. A Tape opened before
-	 * the next build reads the host's input then.
+	 * jobs keep their results after the job manager evicts them. A Tape opened before the next build reads
+	 * the host's input then.
 	 */
 	release(): void {
 		this.#setTape(false);
