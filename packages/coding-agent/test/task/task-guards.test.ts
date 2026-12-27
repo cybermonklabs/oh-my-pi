@@ -36,7 +36,13 @@ interface FakeSessionConfig {
 	events?: AgentSessionEvent[];
 	/** When true, prompt/waitForIdle hang until abort() is called. */
 	hang?: boolean;
-	/** Returned from getLastAssistantMessage (salvage source). */
+	/**
+	 * The reply this child's own run leaves in the transcript, which `getLastAssistantMessage`
+	 * answers with (the salvage source). A child's session is created empty and gains a reply when
+	 * its run produces one, so the stub answers with none until the drive has started its run: the
+	 * salvage refuses a reply the monitor already found there when it took the session, which for a
+	 * child is one no run of this drive wrote.
+	 */
 	lastAssistantMessage?: unknown;
 	/** When true, events after abort() are never delivered, like a provider stream that stops on abort. */
 	stopOnAbort?: boolean;
@@ -113,6 +119,9 @@ function createFakeSession(config: FakeSessionConfig = {}): FakeSessionHandle {
 	const steerCalls: SteerCall[] = [];
 	const { promise: hang, resolve: releaseHang } = Promise.withResolvers<void>();
 	if (!config.hang) releaseHang();
+	// Whether the drive has started this child's run. A child's session is created empty, so its
+	// reader answers with no reply before then and with the run's own reply after it.
+	let runStarted = false;
 
 	const session: Partial<AgentSession> = {
 		...createSessionDefaults(),
@@ -135,16 +144,18 @@ function createFakeSession(config: FakeSessionConfig = {}): FakeSessionHandle {
 			return () => {};
 		},
 		prompt: async () => {
+			runStarted = true;
 			await hang;
 			return true;
 		},
 		waitForIdle: async () => {
+			runStarted = true;
 			await hang;
 		},
 		sendUserMessage: async (content, options) => {
 			steerCalls.push({ content: String(content), options });
 		},
-		getLastAssistantMessage: () => (config.lastAssistantMessage ?? undefined) as never,
+		getLastAssistantMessage: () => (runStarted ? (config.lastAssistantMessage ?? undefined) : undefined) as never,
 		abort: async () => {
 			abortCount += 1;
 			releaseHang();
