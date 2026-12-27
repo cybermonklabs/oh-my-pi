@@ -395,12 +395,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			// Normally stripped by `extractProfileFlags` before parseArgs sees it;
 			// kept here as a fallback for direct parseArgs callers.
 			result.profile = args[++i];
-		} else if (arg.startsWith("--profile=")) {
-			result.profile = arg.slice("--profile=".length);
 		} else if (arg === "--alias" && i + 1 < args.length) {
 			result.alias = args[++i];
-		} else if (arg.startsWith("--alias=")) {
-			result.alias = arg.slice("--alias=".length);
 		} else if (arg === "--continue" || arg === "-c") {
 			result.continue = true;
 		} else if (arg === "--resume-in-cwd") {
