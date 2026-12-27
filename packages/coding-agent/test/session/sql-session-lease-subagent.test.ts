@@ -183,22 +183,27 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				}
 				const original = (await db.row(childFile))?.content;
 
-				// The same lease loss can start the child's follow before the parent finishes flushing. Hold the
-				// parent's artifact copy open after its real writer has stored the child, so the follow still waits.
+				// The same lease loss can start the child's follow before the parent finishes flushing. The copy
+				// stages the child journal and publishes it as one whole write, so a destination another writer
+				// took is refused instead of overwritten (`copyTranscriptIfSize`, session-transcript-tree.ts); it
+				// opens no truncating writer. Hold that publication after it has stored the child, so the follow,
+				// which waits for the parent's artifact copy, still waits.
 				const copyStored = Promise.withResolvers<string>();
 				const finishCopy = Promise.withResolvers<void>();
-				const openWriter = storage.openWriter.bind(storage);
-				storage.openWriter = (file, options) => {
-					const writer = openWriter(file, options);
-					if (file !== childFile && path.basename(file) === "Worker.jsonl" && options?.flags === "w") {
-						const close = writer.close.bind(writer);
-						writer.close = async () => {
-							await close();
-							copyStored.resolve(file);
-							await finishCopy.promise;
-						};
-					}
-					return writer;
+				const holdCopy = async (file: string): Promise<void> => {
+					if (file === childFile || path.basename(file) !== "Worker.jsonl") return;
+					copyStored.resolve(file);
+					await finishCopy.promise;
+				};
+				const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
+				storage.writeLinesAtomic = async (file, lines, atomic) => {
+					await writeLinesAtomic(file, lines, atomic);
+					await holdCopy(file);
+				};
+				const writeTextAtomic = storage.writeTextAtomic.bind(storage);
+				storage.writeTextAtomic = async (file, content, atomic) => {
+					await writeTextAtomic(file, content, atomic);
+					await holdCopy(file);
 				};
 				parent.appendMessage(userTurn("parent's turn after losing the lease"));
 				const parentFlushed = parent.flush();
@@ -219,6 +224,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				expect(child.getSessionFile()).toBe(childFile);
 				const copied = await db.row(target);
 				if (!copied) throw new Error("the parent did not copy the child journal");
+				// The gate above holds every whole write of a `Worker.jsonl` key other than the child's own, so
+				// say which one it held: this child journal's records, not an empty mark for a journal the copy
+				// could not take. The copy reads its source through the store, which lays the title the store
+				// holds now over the head, so that one slot can differ from the source's stored bytes.
+				const records = (text: string): string[] =>
+					text.split("\n").filter(line => !line.startsWith('{"type":"title",'));
+				expect(records(copied.content)).toEqual(records(original ?? ""));
 				const other = await db.open({ claims: false });
 				let expectedId = childId;
 				let expectedTime = creationTime;
