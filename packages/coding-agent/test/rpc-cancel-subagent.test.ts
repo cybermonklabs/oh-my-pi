@@ -839,7 +839,12 @@ describe("handleRpcCancelSubagent", () => {
 		AgentRegistry.global().setStatus(id, "idle", session);
 
 		ending = true;
-		await turnEnded();
+		const finishing = turnEnded();
+		// A host can cancel the moment the cleanup first yields, which is before the salvage read: the
+		// stamp has to be written before that suspension point, not merely somewhere in the cleanup.
+		const atFirstYield = handleRpcCancelSubagent(registry, id);
+		await finishing;
+		await expect(atFirstYield).resolves.toBe(false);
 
 		// The roster still lists the agent, so the cancel landed before the terminal lifecycle frame
 		// pruned it: a probe that never fired, or fired after the prune, reads something else here.

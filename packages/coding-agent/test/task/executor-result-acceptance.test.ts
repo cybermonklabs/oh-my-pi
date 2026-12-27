@@ -914,9 +914,10 @@ describe("runSubprocess result acceptance", () => {
 		const harness = createHarness();
 		const registry = AgentRegistry.global();
 		// The session instance the peer's message came from. `IrcBridge` copies it into the
-		// `irc:incoming` record when the send carried one (`IrcMessage.fromInstance`), which a send
-		// from a registered peer does; a send from a name the registry does not hold carries none.
-		// The wake relay answers that instance alone, so a record naming none is answered by nobody.
+		// `irc:incoming` record when the send carried one (`IrcMessage.fromInstance`), which the bus
+		// takes from the send itself or, failing that, from the sender's registry record; a send with
+		// neither an explicit sender instance nor a registered sender has none. The wake relay answers
+		// that instance alone, so a record naming none is answered by nobody.
 		const peerInstance = "OtherAgent-instance";
 		registry.register({
 			id: "OtherAgent",
