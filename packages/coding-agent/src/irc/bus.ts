@@ -183,10 +183,11 @@ export type IrcSend = Omit<IrcMessage, "id" | "ts" | "fromInstance"> & {
 	sequence?: number;
 	run?: IrcSendRun;
 	/**
-	 * The session instance of the sender's conversation ({@link IrcMessage.fromInstance}). Omitted, the bus fills
-	 * it from evidence that predates the send (see {@link IrcBus.send}). `null`: the sender is no conversation (a
-	 * runtime that sends under an agent's name without being one of its conversations): no asker is recorded or
-	 * filled, and the send asks nothing a conversation of that name would be owed an answer to.
+	 * The session instance of the sender's conversation ({@link IrcMessage.fromInstance}), stamped where the send
+	 * starts. Omitted: a reserved send takes the instance that held the sender's name at the reservation; any other
+	 * send's asker is unknown and counts for every caller by name. `null`: the sender is no conversation (a runtime
+	 * that sends under an agent's name without being one of its conversations): no asker is recorded, and the send
+	 * asks nothing a conversation of that name would be owed an answer to.
 	 */
 	fromInstance?: string | null;
 };
@@ -429,14 +430,11 @@ export class IrcBus implements IrcBusApi {
 			const resolved = this.#registry.get(msg.to)?.id ?? msg.to;
 			if (resolved !== msg.to && resolved === msg.from) return ownTranscriptRefusal(msg.to, resolved);
 			const toInstance = msg.toInstance ?? refInstanceId(addressed);
-			// The asker a send that names none is filled from evidence that predates it: for a reserved send, the
-			// instance that held the sender's name at the reservation; for a send that enters the bus as it starts,
-			// the holder now. Never the holder at a later bus entry, which a conversation that took the name meanwhile
-			// would be: the reservation's unknown asker stays unknown, and counts for every caller by name.
-			const fromInstance =
-				sentFrom === null
-					? undefined
-					: (sentFrom ?? (queued ? queued.fromInstance : refInstanceId(this.#registry.get(msg.from))));
+			// The asker is recorded only from evidence captured where the send starts: the sender's own stamp, or,
+			// for a reserved send, the instance that held the sender's name at the reservation. A send that enters the
+			// bus unstamped and unreserved carries no proof of who sent it (another conversation may hold the name by
+			// now), so its asker stays unknown and counts for every caller by name.
+			const fromInstance = sentFrom === null ? undefined : (sentFrom ?? queued?.fromInstance);
 			const message: IrcMessage = {
 				...msg,
 				to: resolved,

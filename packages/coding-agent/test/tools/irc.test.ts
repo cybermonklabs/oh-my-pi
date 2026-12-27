@@ -1075,7 +1075,10 @@ describe("IRC", () => {
 						}
 						return send(...args);
 					});
-					expect((await bus.send({ from: "0-Caller", to: "0-Answerer", body: "status?" })).outcome).toBe("woken");
+					const fromInstance = refInstanceId(registry.get("0-Caller"));
+					expect(
+						(await bus.send({ from: "0-Caller", to: "0-Answerer", body: "status?", fromInstance })).outcome,
+					).toBe("woken");
 				} else {
 					peer.wake([incoming("held-wake", "0-Caller")]);
 				}

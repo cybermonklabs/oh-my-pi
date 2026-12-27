@@ -15,9 +15,9 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -38,6 +38,11 @@ const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as
 let savedEnv: Record<string, string | undefined> = {};
 let root: string;
 let manager: AsyncJobManager;
+
+/** A message from `from` to the reporter, stamped as a real send is: with the session instance `from`'s record names. */
+function messageFrom(from: string, body: string): IrcSend {
+	return { from, to: AGENT_ID, body, fromInstance: refInstanceId(AgentRegistry.global().get(from)) };
+}
 
 function restoreEnvValue(key: string, value: string | undefined): void {
 	if (value === undefined) {
@@ -214,7 +219,7 @@ it("keeps the report when a peer message arrives during the final report turn, a
 	const child = await startRun({ beforeResponse: report.beforeResponse });
 	try {
 		await report.started;
-		const receipt = await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+		const receipt = await IrcBus.global().send(messageFrom(PEER_ID, PEER_BODY));
 		expect(receipt.outcome).toBe("injected");
 		report.release();
 		const result = await child.run;
@@ -240,7 +245,7 @@ it("returns the report without waiting for the turn that answers a peer", async 
 	});
 	try {
 		await report.started;
-		await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+		await IrcBus.global().send(messageFrom(PEER_ID, PEER_BODY));
 		report.release();
 		// The peer's turn stays gated until the run returns: a run that waited on it never would.
 		const result = await child.run;
@@ -269,7 +274,7 @@ it("keeps the report when answering the peer takes tool calls", async () => {
 	});
 	try {
 		await report.started;
-		await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+		await IrcBus.global().send(messageFrom(PEER_ID, PEER_BODY));
 		report.release();
 		const result = await child.run;
 		expect(result.output).toBe(REPORT);
@@ -293,7 +298,7 @@ function afterReport(from: string, body: string) {
 			const unsubscribe = session?.subscribe(event => {
 				if (event.type !== "agent_end") return;
 				unsubscribe?.();
-				sent.resolve(IrcBus.global().send({ from, to: AGENT_ID, body }));
+				sent.resolve(IrcBus.global().send(messageFrom(from, body)));
 			});
 		},
 	};
@@ -465,7 +470,7 @@ it("keeps a structured run's yield when a peer message arrives as a turn of it e
 		structured: true,
 		// Request 1 ends in prose while a peer message arrives; the driver then reminds the agent to yield.
 		beforeResponse: request => {
-			if (request === 1) void IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+			if (request === 1) void IrcBus.global().send(messageFrom(PEER_ID, PEER_BODY));
 		},
 		respond: (request, context) => {
 			if (context.messages.at(-1)?.role === "toolResult") return { content: ["ok"] };
@@ -494,7 +499,7 @@ it("keeps a structured follow-up's yield when a peer message arrives as a turn o
 		// Request 1 yields the first run. Request 2, the follow-up's first turn, ends in prose
 		// while a peer message arrives; the driver then reminds the agent to yield.
 		beforeResponse: request => {
-			if (request === 2) peerSent = IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+			if (request === 2) peerSent = IrcBus.global().send(messageFrom(PEER_ID, PEER_BODY));
 		},
 		respond: (request, context) => {
 			if (context.messages.at(-1)?.role === "toolResult") return { content: ["ok"] };
@@ -553,7 +558,7 @@ for (const from of [PEER_ID, PARENT_ID]) {
 		});
 		try {
 			await report.started;
-			const receipt = await IrcBus.global().send({ from, to: AGENT_ID, body: PEER_BODY, broadcast: true });
+			const receipt = await IrcBus.global().send({ ...messageFrom(from, PEER_BODY), broadcast: true });
 			expect(receipt.outcome).toBe("injected");
 			report.release();
 			const result = await child.run;
@@ -578,10 +583,10 @@ it("delivers a parent wake turn's answer, not its reply to a peer message that a
 	const child = await startRun({ beforeResponse: wake.beforeResponse });
 	try {
 		expect((await child.run).output).toBe(REPORT);
-		const woken = await IrcBus.global().send({ from: PARENT_ID, to: AGENT_ID, body: WAKE_BODY });
+		const woken = await IrcBus.global().send(messageFrom(PARENT_ID, WAKE_BODY));
 		expect(woken.outcome).toBe("woken");
 		await wake.started;
-		const receipt = await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+		const receipt = await IrcBus.global().send(messageFrom(PEER_ID, PEER_BODY));
 		expect(receipt.outcome).toBe("injected");
 		wake.release();
 		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
@@ -600,7 +605,7 @@ it("still answers the parent's own request that arrives during the final report 
 	const child = await startRun({ beforeResponse: report.beforeResponse });
 	try {
 		await report.started;
-		const receipt = await IrcBus.global().send({ from: PARENT_ID, to: AGENT_ID, body: PARENT_BODY });
+		const receipt = await IrcBus.global().send(messageFrom(PARENT_ID, PARENT_BODY));
 		expect(receipt.outcome).toBe("injected");
 		report.release();
 		const result = await child.run;
@@ -624,7 +629,7 @@ it("still shows a peer message to the agent within the run when it arrives while
 	});
 	try {
 		await work.started;
-		const receipt = await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+		const receipt = await IrcBus.global().send(messageFrom(PEER_ID, PEER_BODY));
 		expect(receipt.outcome).toBe("injected");
 		work.release();
 		const result = await child.run;

@@ -171,7 +171,10 @@ function journalBinding(registry: AgentRegistryApi, name: string, root: string):
 
 /** Record a send's address: see {@link SendAddress}. Each name is looked up once, or taken as the caller resolved it. */
 async function captureAddress(deps: SendContext, params: SendParams): Promise<SendAddress> {
-	const { registry, senderId, senderInstanceId } = deps;
+	const { registry, senderId } = deps;
+	// The sender's conversation, read where the send starts and carried from there: the session's own id when the
+	// caller passed it, else the instance holding the sender's name now, before any await lets the name change hands.
+	const fromInstance = deps.senderInstanceId ?? refInstanceId(registry.get(senderId));
 	const to = params.to.trim();
 	const toInstances = new Map<string, string>();
 	// Each leg is read right after its lookup, before any other registry call (the root below makes some).
@@ -187,7 +190,7 @@ async function captureAddress(deps: SendContext, params: SendParams): Promise<Se
 		const instance = addressOf(registry, target, resolved, root);
 		if (instance !== undefined) toInstances.set(target, instance);
 	}
-	return { targets: legs.map(([target]) => target), fromInstance: senderInstanceId, toInstances };
+	return { targets: legs.map(([target]) => target), fromInstance, toInstances };
 }
 
 /**

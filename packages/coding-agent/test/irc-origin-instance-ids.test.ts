@@ -15,6 +15,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { sendCleanseFollowUp } from "@oh-my-pi/pi-coding-agent/cleanse/agent";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { enqueueSend, resolvedRecipient } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -737,7 +738,16 @@ describe("a wake-turn relay answers only the session instance whose message woke
 		register("Planner", planner);
 		const peer = idleSubagent("Peer", { hold: hold.promise });
 		const relays = relayReceipts();
-		expect((await IrcBus.global().send({ from: "Planner", to: "Peer", body: "status?" })).outcome).toBe("woken");
+		expect(
+			(
+				await IrcBus.global().send({
+					from: "Planner",
+					to: "Peer",
+					body: "status?",
+					fromInstance: planner.instanceId,
+				})
+			).outcome,
+		).toBe("woken");
 		if (renew) await planner.newSession();
 		hold.resolve();
 		await peer.settled();
@@ -766,7 +776,16 @@ describe("a wake-turn relay answers only the session instance whose message woke
 		const peer = idleSubagent("Peer", { hold: hold.promise });
 		const relays = relayReceipts();
 		const bus = IrcBus.global();
-		expect((await bus.send({ from: "Planner", to: "Peer", body: "status?" })).outcome).toBe("woken");
+		expect(
+			(
+				await bus.send({
+					from: "Planner",
+					to: "Peer",
+					body: "status?",
+					fromInstance: planner.instanceId,
+				})
+			).outcome,
+		).toBe("woken");
 		const run = { sessionKey: peer.instanceKey, run: 1 };
 		for (const send of sends) {
 			if (send === "renewed") await planner.newSession();
@@ -830,7 +849,16 @@ describe("a wake-turn relay answers only the session instance whose message woke
 				{ instanceId: () => main.instanceId },
 			);
 			const child = idleSubagent("Child", { parentId: "Main", jobManager, deferWake: true });
-			expect((await IrcBus.global().send({ from: "Main", to: "Child", body: "work" })).outcome).toBe("woken");
+			expect(
+				(
+					await IrcBus.global().send({
+						from: "Main",
+						to: "Child",
+						body: "work",
+						fromInstance: main.instanceId,
+					})
+				).outcome,
+			).toBe("woken");
 			if (renew) await main.newSession();
 			child.wakeDeferred();
 			await child.settled();
@@ -1071,7 +1099,7 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 		const manager = new AsyncJobManager({});
 		cleanups.push(() => manager.dispose());
 		const sent = [
-			await bus.send({ from: "Planner", to: "Scout", body: "which file?" }),
+			await bus.send({ from: "Planner", to: "Scout", body: "which file?", fromInstance: asking.instanceId }),
 			await bus.send({ from: "Scout", to: "Planner", body: "on it", progress: true }),
 		];
 		manager.publishCompleted(
@@ -1191,6 +1219,63 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 			owedToMain: bus.unansweredSends(MAIN_AGENT_ID, 0, main.instanceId),
 			owedByName: bus.unansweredSends(MAIN_AGENT_ID, 0),
 		}).toEqual({ outcome: "injected", asker: [undefined], owedToMain: [], owedByName: [] });
+	});
+});
+
+describe("an asker is recorded only from evidence captured where the send starts", () => {
+	it("takes the name's holder when an agent:// write without its session handle starts", async () => {
+		// If this regresses, a write whose tool session gives no session handle (the handle is optional) is stamped
+		// with an asker only when it enters the bus, after an await: a conversation that took the name in between is
+		// recorded as asking, and the woken agent's automatic answer is delivered to that conversation.
+		const planner = sender();
+		const toPlanner = admitted(planner);
+		const next = realSession("Planner");
+		const toNext = admitted(next);
+		const scout = idleSubagent("Scout");
+		const relays = relayReceipts();
+		const tools = {
+			cwd: process.cwd(),
+			hasUI: false,
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: registry,
+			getAgentId: () => "Planner",
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		} as unknown as ToolSession;
+		const writing = InternalUrlRouter.instance().write("agent://Scout", "status?", { session: tools });
+		// Another conversation takes the name before the write's continuation.
+		register("Planner", next, { kind: "main" });
+		expect((await writing)?.isError).not.toBe(true);
+		await scout.settled();
+		expect({
+			toPlanner,
+			toNext,
+			relays: relays.map(({ message, receipt }) => [message.toInstance, receipt.outcome]),
+		}).toEqual({ toPlanner: [], toNext: [], relays: [[planner.instanceId, "failed"]] });
+	});
+
+	it("records no asker for an unstamped send that enters the bus unreserved, and relays it to nobody", async () => {
+		// If this regresses, the bus stamps an unstamped, unreserved send (a carrier worker's inline send over RPC)
+		// with whoever holds the sender's name when it enters the bus: a conversation that took the name after the
+		// worker sent is recorded as asking, and the woken agent's automatic answer is delivered to it. Unknown, the
+		// question counts for every caller by name.
+		const bus = IrcBus.global();
+		const planner = sender();
+		const next = realSession("Planner");
+		const toNext = admitted(next);
+		const scout = idleSubagent("Scout");
+		const relays = relayReceipts();
+		// The worker sent while `planner` held the name; the send enters the bus after `next` took it.
+		register("Planner", next, { kind: "main" });
+		expect((await bus.send({ from: "Planner", to: "Scout", body: "status?" })).outcome).toBe("woken");
+		await scout.settled();
+		expect({
+			toNext,
+			relays: relays.length,
+			owed: [planner, next].map(conversation =>
+				bus.unansweredSends("Planner", 0, conversation.instanceId).map(row => row.to),
+			),
+		}).toEqual({ toNext: [], relays: 0, owed: [["Scout"], ["Scout"]] });
 	});
 });
 
