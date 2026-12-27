@@ -335,3 +335,28 @@ describe.skipIf(!REDIS_URL)("a fork of a session resumed with the opt-in", () =>
 		expect(outcome).toBe(refusal(launch.id));
 	});
 });
+
+describe.skipIf(!REDIS_URL)("the child a terminal /fork starts", () => {
+	it("forks only the session its opt-in names, and refuses another session it finds at the key", async () => {
+		const launch = await leaselessLaunch();
+		const storage = defaultSessionStorage();
+		// What a terminal `/fork` of session A hands its child: the key it reads, and an opt-in that names A.
+		const childArgs = ["--fork", launch.file, `--allow-unleased-resume=${launch.id}`];
+		// The control: while A is at the key the child forks A, so a refusal below is about the swap.
+		const forked = await createSessionManager(parseArgs(childArgs), launch.cwd, launch.settings);
+		cleanups.push(() => forked?.close());
+		expect(forked?.getHeader()?.parentSession).toBe(launch.id);
+
+		// Before the child reads it, session B lands at that key. The opt-in was for A, and says so.
+		const other = Bun.randomUUIDv7();
+		await storage.writeText(launch.file, transcript(other, "other", launch.cwd));
+		await storage.drain();
+
+		// Named rather than asserted as a rejection, so a failure says which session was forked instead.
+		const outcome = await createSessionManager(parseArgs(childArgs), launch.cwd, launch.settings).then(
+			opened => `forked ${opened?.getHeader()?.parentSession}`,
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		expect(outcome).toContain(`it holds session ${other}, not session ${launch.id} the fork was opened for`);
+	});
+});

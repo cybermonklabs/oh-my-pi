@@ -1539,10 +1539,15 @@ export async function createSessionManager(
 			throw new SessionResolutionError("--fork requires session persistence");
 		}
 		const forkSource = parsed.fork;
+		// An opt-in that names a session (`--allow-unleased-resume=<id>`, as a terminal `/fork` passes the session it
+		// reads) is for that session alone: the fork copies only a source whose header holds it, and refuses any other
+		// session it finds at the key, as a relaunch refuses one.
+		const sourceSessionId = typeof parsed.allowUnleasedResume === "string" ? parsed.allowUnleasedResume : undefined;
 		if (forkSource.includes("/") || forkSource.includes("\\") || forkSource.endsWith(".jsonl")) {
 			try {
 				return await SessionManager.forkFrom(forkSource, cwd, parsed.sessionDir, undefined, {
 					repairInterruptedTail: true,
+					sourceSessionId,
 				});
 			} catch (err) {
 				if (err instanceof ForkSourceNotFoundError) {
@@ -1560,6 +1565,7 @@ export async function createSessionManager(
 		try {
 			return await SessionManager.forkFrom(match.session.path, cwd, parsed.sessionDir, undefined, {
 				repairInterruptedTail: true,
+				sourceSessionId,
 			});
 		} catch (err) {
 			if (err instanceof ForkSourceNotFoundError) {

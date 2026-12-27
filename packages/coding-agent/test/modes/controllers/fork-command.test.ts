@@ -70,6 +70,10 @@ function createContext(
 		isSessionOnDisk: vi.fn(async () => sessionFile !== undefined),
 		// The fork path asks the configured session storage, not the filesystem.
 		getStorage: vi.fn(() => ({ exists: async () => sessionFile !== undefined })),
+		// As a manager on file storage answers: the session by its absolute path, and no opt-in to a resume on a
+		// store that takes no lease (`/fork` asks both of the session it reads).
+		relaunchSessionSource: vi.fn(() => (sessionFile === undefined ? undefined : path.resolve(sessionFile))),
+		resumedWithUnleasedConsent: vi.fn(() => false),
 		flush,
 	};
 	const launchTerminal = vi.fn(async (request: TerminalLaunchRequest): Promise<TerminalLaunchResult> => ({

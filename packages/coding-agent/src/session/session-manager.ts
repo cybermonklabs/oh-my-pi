@@ -13215,6 +13215,12 @@ export class SessionManager {
 			/** @internal `false` holds every entry in memory instead of moving older ones to a cold store. */
 			coldStore?: boolean;
 			storeMasking?: StoreMaskingBinding;
+			/**
+			 * The session the caller means to fork. A source whose loaded header names another is refused before
+			 * anything is written: a key can hold another session by the time the fork reads it, and a caller
+			 * that names its source by key alone would copy whatever is there.
+			 */
+			sourceSessionId?: string;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
@@ -13236,6 +13242,12 @@ export class SessionManager {
 		}
 
 		const sourceHeader = loaded.header;
+		if (options?.sourceSessionId !== undefined && sourceHeader?.id !== options.sourceSessionId) {
+			throw new Error(
+				`Cannot fork "${sourcePath}": it holds session ${sourceHeader?.id ?? "(no header)"}, not session ` +
+					`${options.sourceSessionId} the fork was opened for. Nothing was forked.`,
+			);
+		}
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,
