@@ -11,7 +11,7 @@ let daemon: TestDaemon | undefined;
 afterEach(async () => {
 	await daemon?.dispose();
 	daemon = undefined;
-});
+}, 30_000);
 
 describe.skipIf(process.platform === "win32")("daemon runtime dir loss", () => {
 	it("gives the dir up to a new daemon after the dir is deleted under it", async () => {

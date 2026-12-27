@@ -12,6 +12,8 @@ import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from 
 
 let daemon: TestDaemon | undefined;
 
+// This hook and then dispose() can each wait 6 s to connect, 5 s to stop each running unit (two at most here: 1 s of
+// grace, 2 s after the kill, 2 s to settle) and 5 s for the daemon to exit; dispose() then sweeps for 10 s. That is 52 s.
 afterEach(async () => {
 	const current = daemon;
 	daemon = undefined;
@@ -36,7 +38,7 @@ afterEach(async () => {
 	} finally {
 		await current.dispose();
 	}
-});
+}, 60_000);
 
 async function startDaemon(): Promise<{ daemon: TestDaemon; conn: DaemonConn; root: string }> {
 	const started = await TestDaemon.start();

@@ -24,10 +24,12 @@ const IDLE_EXIT_GRACE_MS = 300;
 
 let daemon: TestDaemon | undefined;
 
+// dispose() can wait 6 s to connect, 5 s to stop each running unit (three at most here: 1 s of grace, 2 s after the
+// kill, 2 s to settle), 5 s for the daemon to exit and 10 s to sweep leftover processes. That is 36 s.
 afterEach(async () => {
 	await daemon?.dispose();
 	daemon = undefined;
-});
+}, 45_000);
 
 async function startDaemon(
 	env?: Record<string, string>,
