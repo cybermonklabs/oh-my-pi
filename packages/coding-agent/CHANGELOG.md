@@ -6,6 +6,7 @@
 
 - ACP: a client that declares `_meta.omp.turnReports` in `initialize` is told the start and end of every turn with `_omp/turn/start` and `_omp/turn/end`, including whether more work is owed and a typed reason when the turn failed; declaring `_meta.omp.agentTurns` as well lets the turns the agent starts by itself — a plugin's message, a finished background job, an IRC wake — run and stream to the client, where before they were held back because ACP has no update that says a turn began without a prompt. A client that declares neither sees no change.
 - ACP: `session/load` and `session/resume` take `_meta.omp.model` (`provider/id`) and reopen the session under that model instead of its saved one
+- Added `--session-id <uuid>` to resume the session with that id or start a new one under it, so a launcher can record the id before the first launch and run the same command every time; it is refused before any model call while another running omp has that session open, and beside `--resume`, `--restore`, `--continue`, `--fork`, `--no-session`, `--from-claude`, `--from-codex` or `--mode acp`
 - ACP: `_omp/session/compact` and `_omp/session/handoff` shorten a session and answer with a typed result, so a client can tell a refusal from a success without reading the text `/compact` and `/handoff` print
 
 ### Fixed
@@ -16,6 +17,7 @@
 - ACP: extensions get one `session_start` when a stored session is reopened, for that session, and can write to it there; before, `session_switch` reached them first in a runtime that was not ready, where `appendEntry` threw
 - ACP: an extension handler that throws, and an extension that fails to load, are now reported on stderr
 - ACP: `ctx.abort()` returns a promise that resolves once the turn has unwound, as in the other modes
+- `--resume <id>` now opens the session whose id is exactly `<id>` before one whose id or file name only starts with it, even when the listing puts that one first
 
 ## [18.18.6] - 2026-11-09
 
