@@ -184,6 +184,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- Hindsight retains every new turn at session end after a partial resume and failed automatic retains, without including older resumed turns beyond the configured overlap.
 - Detached image requests and read-only session views preserve native tool-result values and streaming tool-call state without changing retained history.
 
 - Subagents now start and report persistence failures when their first SQL transcript write fails, retaining pending entries for a later write. PostgreSQL transactions ended by the idle-in-transaction timeout (SQLSTATE 25P03) retry once on a new connection.
