@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- After-write Biome lint and format no longer scan every folder under the session directory: a file with no `biome.json` or `biome.jsonc` above it starts no Biome and is shown as not checked, a file in a nested project runs from that project's root, and each Biome or SwiftLint run ends at 25 s (or the caller's longer budget), when its caller aborts, or on Linux once its process tree holds 4 GiB, killing every process it started on Linux (its process group elsewhere); a lint ended that way, or cut off by the diagnostics budget, is reported as unverified instead of clean
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

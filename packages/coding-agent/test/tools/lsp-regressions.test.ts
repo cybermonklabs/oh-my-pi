@@ -59,6 +59,8 @@ import type { Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { renderResult as renderLocalResult } from "@oh-my-pi/pi-tui/tools/lsp";
 import { getLanguageFromPath } from "@oh-my-pi/pi-tui/lang-from-path";
+import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
+import { writeFakeExecutable } from "../helpers/fake-executable";
 
 const lspTestSettings = Settings.isolated();
 
@@ -2925,6 +2927,233 @@ describe("lsp regressions", () => {
 			tempDir.removeSync();
 		}
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"reports a Biome lint its memory cap ends as a failed server, not as a clean file",
+		async () => {
+			const tempDir = TempDir.createSync("@omp-lsp-biome-memory-cap-");
+			try {
+				await Bun.write(path.join(tempDir.path(), "biome.json"), "{}\n");
+				const targetFile = path.join(tempDir.path(), "target.ts");
+				await Bun.write(targetFile, "export const target = 1;\n");
+				await initTheme();
+				// Grows past the cap, then reports one diagnostic and exits: without the cap the file reads as linted.
+				const command = writeFakeExecutable(
+					tempDir.path(),
+					"biome-allocate",
+					`const held = [];
+const grow = setInterval(() => {
+	if (held.length < 64) return held.push(Buffer.alloc(8 * 1024 * 1024, 1));
+	clearInterval(grow);
+	process.stdout.write(JSON.stringify({ diagnostics: [{ category: "lint/suspicious/noDoubleEquals", severity: "error",
+		message: "stand-in diagnostic", location: { path: process.argv[process.argv.length - 1],
+		start: { line: 1, column: 1 }, end: { line: 1, column: 2 } } }] }));
+}, 20);
+`,
+				);
+				const serverConfig: ServerConfig = {
+					command: "biome",
+					fileTypes: ["ts"],
+					rootMarkers: [],
+					resolvedCommand: command,
+					createClient: (config, cwd) => new BiomeClient(config, cwd, { maxRssBytes: 128 * 1024 * 1024 }),
+				};
+				vi.spyOn(lspConfig, "loadConfig").mockReturnValue({
+					servers: { biome: serverConfig },
+					idleTimeoutMs: undefined,
+				});
+				vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["biome", serverConfig]]);
+
+				const result = await new LspTool(makeLspSession(tempDir.path())).execute("biome-memory-cap", {
+					action: "diagnostics",
+					file: targetFile,
+					timeout: 20,
+				});
+
+				expect(result.details?.success).toBe(false);
+				const output = textResult(result);
+				expect(output).toContain("all language servers failed");
+				expect(output).toContain("biome");
+				expect(output).not.toContain("stand-in diagnostic");
+			} finally {
+				vi.restoreAllMocks();
+				tempDir.removeSync();
+			}
+		},
+		40_000,
+	);
+
+	it("reports a file outside every Biome project as not checked, not as clean", async () => {
+		const tempDir = TempDir.createSync("@omp-lsp-biome-unclaimed-");
+		try {
+			const targetFile = path.join(tempDir.path(), "acp-check.json");
+			await Bun.write(targetFile, '{"known":true}\n');
+			await initTheme();
+			const runs = path.join(tempDir.path(), "biome-runs");
+			const command = writeFakeExecutable(
+				tempDir.path(),
+				"biome-record",
+				`require("node:fs").appendFileSync(${JSON.stringify(runs)}, "ran\\n");\nprocess.stdout.write('{"diagnostics":[]}');\n`,
+			);
+			const serverConfig: ServerConfig = {
+				command: "biome",
+				fileTypes: ["json"],
+				rootMarkers: ["biome.json", "biome.jsonc"],
+				resolvedCommand: command,
+				createClient: (config, cwd) => new BiomeClient(config, cwd),
+			};
+			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({
+				servers: { biome: serverConfig },
+				idleTimeoutMs: undefined,
+			});
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["biome", serverConfig]]);
+
+			const result = await new LspTool(makeLspSession(tempDir.path())).execute("biome-unclaimed", {
+				action: "diagnostics",
+				file: targetFile,
+				timeout: 20,
+			});
+
+			const output = textResult(result);
+			expect(output).toContain("not checked");
+			expect(output).toContain("biome");
+			expect(output).not.toMatch(/^OK$/m);
+			expect(output).not.toContain("all language servers failed");
+			expect(result.details?.success).toBe(true);
+			expect(fs.existsSync(runs)).toBe(false);
+		} finally {
+			vi.restoreAllMocks();
+			tempDir.removeSync();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"a Biome format the write deadline cuts off leaves the write's content on disk and does not overwrite a later write",
+		async () => {
+			const tempDir = TempDir.createSync("@omp-lsp-biome-format-deadline-");
+			try {
+				const root = tempDir.path();
+				await Bun.write(path.join(root, "biome.json"), "{}\n");
+				const target = path.join(root, "target.json");
+				// Rewrites the file it formats, then hangs past the write's deadline and ignores SIGTERM.
+				const command = writeFakeExecutable(
+					root,
+					"biome-format-hang",
+					`process.on("SIGTERM", () => {});
+require("node:fs").writeFileSync(process.argv[process.argv.length - 1], '{"formatter":true}\\n');
+setInterval(() => {}, 60_000);
+`,
+				);
+				const serverConfig: ServerConfig = {
+					command: "biome",
+					fileTypes: ["json"],
+					rootMarkers: [],
+					resolvedCommand: command,
+					isLinter: true,
+					createClient: (config, cwd) => new BiomeClient(config, cwd),
+				};
+				vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["biome", serverConfig]]);
+				const writethrough = createLspWritethrough(root, { enableFormat: true, enableDiagnostics: false });
+
+				const first = await writethrough(target, '{"first":true}\n');
+				const afterFirst = fs.readFileSync(target, "utf8");
+				fs.writeFileSync(target, '{"second":true}\n');
+				await Bun.sleep(2_500);
+
+				expect(afterFirst).toBe(first.finalContent);
+				expect(fs.readFileSync(target, "utf8")).toBe('{"second":true}\n');
+			} finally {
+				vi.restoreAllMocks();
+				tempDir.removeSync();
+			}
+		},
+		40_000,
+	);
+
+	it("names no Biome as pending after a formatted write of a file outside every Biome project", async () => {
+		const tempDir = TempDir.createSync("@omp-lsp-biome-unclaimed-write-");
+		try {
+			const root = tempDir.path();
+			const target = path.join(root, "acp-check.json");
+			const runs = path.join(root, "biome-runs");
+			const command = writeFakeExecutable(
+				root,
+				"biome-record",
+				`require("node:fs").appendFileSync(${JSON.stringify(runs)}, "ran\\n");\nprocess.stdout.write('{"diagnostics":[]}');\n`,
+			);
+			const serverConfig: ServerConfig = {
+				command: "biome",
+				fileTypes: ["json"],
+				rootMarkers: ["biome.json", "biome.jsonc"],
+				resolvedCommand: command,
+				isLinter: true,
+				createClient: (config, cwd) => new BiomeClient(config, cwd),
+			};
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["biome", serverConfig]]);
+			const writethrough = createLspWritethrough(root, { enableFormat: true, enableDiagnostics: true });
+
+			const result = await writethrough(target, '{"known":true}\n');
+
+			expect(result.diagnostics?.unreported ?? []).not.toContain("biome");
+			expect(result.diagnostics?.summary ?? "").not.toContain("no diagnostics report yet");
+			expect(fs.readFileSync(target, "utf8")).toBe('{"known":true}\n');
+			expect(fs.existsSync(runs)).toBe(false);
+		} finally {
+			vi.restoreAllMocks();
+			tempDir.removeSync();
+		}
+	});
+
+	it.skipIf(process.platform !== "linux")(
+		"reports a batch whose only checked file failed as failed, though another file was outside every Biome project",
+		async () => {
+			const tempDir = TempDir.createSync("@omp-lsp-biome-batch-");
+			try {
+				await initTheme();
+				const session = tempDir.path();
+				const project = path.join(session, "project");
+				fs.mkdirSync(project);
+				fs.writeFileSync(path.join(project, "biome.json"), "{}\n");
+				fs.writeFileSync(path.join(project, "target-checked.ts"), "export const target = 1;\n");
+				fs.writeFileSync(path.join(session, "target-skipped.ts"), "export const scratch = 1;\n");
+				// Grows past the cap: the lint of the file inside the project fails.
+				const command = writeFakeExecutable(
+					session,
+					"biome-allocate",
+					`const held = [];
+setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);
+`,
+				);
+				const serverConfig: ServerConfig = {
+					command: "biome",
+					fileTypes: ["ts"],
+					rootMarkers: [],
+					resolvedCommand: command,
+					createClient: (config, cwd) => new BiomeClient(config, cwd, { maxRssBytes: 128 * 1024 * 1024 }),
+				};
+				vi.spyOn(lspConfig, "loadConfig").mockReturnValue({
+					servers: { biome: serverConfig },
+					idleTimeoutMs: undefined,
+				});
+				vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["biome", serverConfig]]);
+
+				const result = await new LspTool(makeLspSession(session)).execute("biome-batch", {
+					action: "diagnostics",
+					file: "**/target-*.ts",
+					timeout: 20,
+				});
+
+				const output = textResult(result);
+				expect(output).toContain("all language servers failed");
+				expect(output).toContain("not checked");
+				expect(result.details?.success).toBe(false);
+			} finally {
+				vi.restoreAllMocks();
+				tempDir.removeSync();
+			}
+		},
+		40_000,
+	);
 
 	it("reports failure when every workspace-symbol server fails (#8387)", async () => {
 		const tempDir = TempDir.createSync("@omp-lsp-workspace-symbol-all-fail-");

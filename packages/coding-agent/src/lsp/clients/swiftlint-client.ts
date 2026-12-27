@@ -3,6 +3,7 @@
  * Parses SwiftLint's JSON reporter output into LSP Diagnostic format.
  */
 import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../../lsp/types";
+import { type LinterCliLimits, linterBoundError, runLinterCli } from "./biome-client";
 
 /** Shape of a single violation from `swiftlint lint --reporter json`. */
 interface SwiftLintViolation {
@@ -26,35 +27,6 @@ function parseSeverity(severity: string): DiagnosticSeverity {
 	}
 }
 
-async function runSwiftLint(
-	args: string[],
-	cwd: string,
-	resolvedCommand?: string,
-	signal?: AbortSignal,
-): Promise<{ stdout: string; stderr: string; success: boolean }> {
-	const command = resolvedCommand ?? "swiftlint";
-
-	try {
-		const proc = Bun.spawn([command, ...args], {
-			cwd,
-			stdout: "pipe",
-			stderr: "pipe",
-			windowsHide: true,
-			signal,
-		});
-
-		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-		await proc.exited;
-		signal?.throwIfAborted();
-
-		// swiftlint exits non-zero when violations found — that's not a failure
-		return { stdout, stderr, success: stdout.length > 0 };
-	} catch (err) {
-		if (signal?.aborted) throw err;
-		return { stdout: "", stderr: String(err), success: false };
-	}
-}
-
 /**
  * SwiftLint CLI-based linter client.
  * Runs `swiftlint lint --reporter json` and converts violations to LSP diagnostics.
@@ -68,6 +40,7 @@ export class SwiftLintClient implements LinterClient {
 	constructor(
 		private readonly config: ServerConfig,
 		private readonly cwd: string,
+		private readonly limits: LinterCliLimits = {},
 	) {}
 
 	async format(_filePath: string, content: string): Promise<string> {
@@ -75,15 +48,18 @@ export class SwiftLintClient implements LinterClient {
 		return content;
 	}
 
-	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
-		const result = await runSwiftLint(
+	async lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]> {
+		const result = await runLinterCli(
+			this.config.resolvedCommand ?? "swiftlint",
 			["lint", "--quiet", "--reporter", "json", filePath],
 			this.cwd,
-			this.config.resolvedCommand,
 			signal,
+			{ ...this.limits, budgetMs },
 		);
+		if (result.exceeded) throw linterBoundError("SwiftLint", result.exceeded);
 
-		if (!result.success) {
+		// swiftlint exits non-zero when violations are found; only empty stdout is a failure.
+		if (result.stdout.length === 0) {
 			return [];
 		}
 
