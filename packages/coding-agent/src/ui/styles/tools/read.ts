@@ -94,6 +94,7 @@ function paintRead(node: UiNode, cx: PaintContext): Block {
 			if (expanded) rendered = cx.paint(md, innerWidth).rows;
 			else {
 				const schemes = routedLinkSchemes();
+				// The unseen tail is not rendered, so keep the cut flag for the minimum-count footer.
 				const head = renderMarkdownHead(
 					content,
 					innerWidth,

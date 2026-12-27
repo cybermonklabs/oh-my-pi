@@ -74,6 +74,7 @@ function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number):
 	const theme = cx.theme;
 	const head = preview.head.path ? `Read ${readPath(cx, preview.head)}` : "Read";
 	const status = preview.status === "success" ? "complete" : preview.status;
+	// Keep the head's cut flag for the footer: omitted source has no rendered row count.
 	const markdown =
 		preview.markdown && preview.text.trim()
 			? preview.expanded

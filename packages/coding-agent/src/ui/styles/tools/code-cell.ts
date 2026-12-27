@@ -50,6 +50,7 @@ export function outputLine(theme: Theme, line: string): string {
 	return normalized.includes("\x1b[") ? normalized : theme.fg("toolOutput", normalized);
 }
 
+/** A minimum reads as a plural, including `… 1+ more lines`. */
 function moreLines(count: number, orMore = false): string {
 	return `… ${count}${orMore ? "+" : ""} more ${count === 1 && !orMore ? "line" : "lines"}`;
 }
@@ -174,7 +175,10 @@ export function markdownCellRows(
 	cell: Omit<CodeCell, "code" | "language"> & {
 		readonly rendered: readonly string[];
 		readonly contentMaxLines?: number;
-		/** The rows cover only a prefix, so the hidden-row count is a minimum. */
+		/**
+		 * A block-boundary prefix leaves the source after the cut unrendered,
+		 * so the hidden-row count is only a minimum (`45+`).
+		 */
 		readonly truncated?: boolean;
 	},
 	width: number,
