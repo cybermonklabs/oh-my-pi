@@ -133,6 +133,26 @@ function markTo(mark: SendMark | undefined, instance: string | undefined): boole
 	);
 }
 
+/**
+ * Per `from` → `to`, the latest mark to each session instance of `to` (keyed by its `toInstance`, `""` for a send
+ * by name): a later send to another conversation of `to` never hides the latest one to this conversation.
+ */
+type InstanceMarkTable = Map<string, Map<string, Map<string, SendMark>>>;
+
+/** The latest mark in `table` from `from` to `to` that counts for session instance `instance` ({@link markTo}). */
+function latestMarkTo(
+	table: InstanceMarkTable,
+	from: string,
+	to: string,
+	instance: string | undefined,
+): SendMark | undefined {
+	let latest: SendMark | undefined;
+	for (const mark of table.get(from)?.get(to)?.values() ?? []) {
+		if (markTo(mark, instance) && (latest?.seq ?? 0) < mark.seq) latest = mark;
+	}
+	return latest;
+}
+
 /** A send awaiting its delivery, and whether the bus forgot either end meanwhile (see {@link IrcBus.forgetAgent}). */
 interface InFlightSend {
 	from: string;
@@ -308,14 +328,14 @@ export class IrcBus implements IrcBusApi {
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
 	readonly #waiters = new Map<string, IrcWaiter[]>();
-	/** The latest successful non-progress send per `from` → `to`; see {@link sentSince}. */
-	readonly #lastSent = new Map<string, Map<string, SendMark>>();
+	/** The latest successful non-progress send per `from` → each session instance of `to`; see {@link sentSince}. */
+	readonly #lastSent: InstanceMarkTable = new Map();
 	/** The latest direct (non-broadcast, non-progress) send per `from` → `to`; see {@link unansweredSends}. */
 	readonly #lastDirect = new Map<string, Map<string, SendMark>>();
-	/** The latest progress message per `from` → `to`: a promise that a reply will follow. */
-	readonly #lastProgress = new Map<string, Map<string, SendMark>>();
-	/** The latest job-carried reply per agent → owner; see {@link IrcBus.recordReply}. */
-	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
+	/** The latest progress message per `from` → each session instance of `to`: a promise that a reply will follow. */
+	readonly #lastProgress: InstanceMarkTable = new Map();
+	/** The latest job-carried reply per agent → each session instance of its owner; see {@link IrcBus.recordReply}. */
+	readonly #lastJobReply: InstanceMarkTable = new Map();
 	/** Last {@link SendMark.seq} handed out, taken at reservation or inline send. */
 	#sendSeq = 0;
 	/** Sends awaiting their delivery; {@link forgetAgent} flags those from or to the agent it forgets. */
@@ -417,13 +437,13 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	#recordSent(
-		table: Map<string, Map<string, SendMark>>,
+		table: InstanceMarkTable,
 		from: string,
 		to: string,
 		mark: SendMark,
 		hold: SentMarkHold | undefined,
 	): void {
-		this.#record(table, from, to, mark);
+		this.#recordToInstance(table, from, to, mark);
 		// A later run can overwrite the latest mark while the wake is still settling.
 		if (!hold || mark.seq <= hold.afterSequence || !mark.run) return;
 		let marks = hold.marks.get(to);
@@ -447,12 +467,29 @@ export class IrcBus implements IrcBusApi {
 		if ((sent.get(to)?.seq ?? 0) < mark.seq) sent.set(to, mark);
 	}
 
+	/** {@link #record} into an answer table: the latest mark to each session instance of `to`. */
+	#recordToInstance(table: InstanceMarkTable, from: string, to: string, mark: SendMark): void {
+		let sent = table.get(from);
+		if (!sent) {
+			sent = new Map();
+			table.set(from, sent);
+		}
+		let byInstance = sent.get(to);
+		if (!byInstance) {
+			byInstance = new Map();
+			sent.set(to, byInstance);
+		}
+		const key = mark.toInstance ?? "";
+		// Deliveries can settle out of order; keep the latest send to this instance.
+		if ((byInstance.get(key)?.seq ?? 0) < mark.seq) byInstance.set(key, mark);
+	}
+
 	/**
 	 * Instance half of {@link IrcBus.recordReply}: records the job-carried reply on this bus; with `toInstance`,
 	 * the owner instance the job's result was for (`AsyncJob.ownerInstanceId`).
 	 */
 	recordReply(from: string, to: string, toInstance?: string): void {
-		this.#record(this.#lastJobReply, from, to, {
+		this.#recordToInstance(this.#lastJobReply, from, to, {
 			ts: Date.now(),
 			seq: ++this.#sendSeq,
 			...(toInstance !== undefined ? { toInstance } : {}),
@@ -540,10 +577,9 @@ export class IrcBus implements IrcBusApi {
 	 * `isOwnRunEvent` to check whether a send belongs to the wake turn.
 	 */
 	sentSince(from: string, to: string, sinceTs: number, toInstance?: string): boolean {
-		return [this.#lastSent, this.#lastProgress].some(table => {
-			const mark = table.get(from)?.get(to);
-			return markTo(mark, toInstance) && (mark?.ts ?? -1) >= sinceTs;
-		});
+		return [this.#lastSent, this.#lastProgress].some(
+			table => (latestMarkTo(table, from, to, toInstance)?.ts ?? -1) >= sinceTs,
+		);
 	}
 
 	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[] {
@@ -698,11 +734,10 @@ export class IrcBus implements IrcBusApi {
 		const unanswered: UnansweredSend[] = [];
 		for (const [to, sent] of sends) {
 			if (sent.ts < sinceTs) continue;
-			// An answer counts only toward the session instance that asked (`markTo`).
-			const after = (table: Map<string, Map<string, SendMark>>) => {
-				const reply = table.get(to)?.get(from);
-				return markTo(reply, sent.fromInstance) && (reply?.seq ?? 0) > sent.seq;
-			};
+			// An answer counts only toward the session instance that asked: the latest answer to that instance, also
+			// when the answerer has since messaged another conversation of the asker's name (`latestMarkTo`).
+			const after = (table: InstanceMarkTable) =>
+				(latestMarkTo(table, to, from, sent.fromInstance)?.seq ?? 0) > sent.seq;
 			const promised = after(this.#lastProgress);
 			if (after(this.#lastSent) || (!promised && after(this.#lastJobReply))) continue;
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised };

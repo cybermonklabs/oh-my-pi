@@ -1013,6 +1013,33 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 			byName: bus.sentRunsSince("Peer", "Worker", 0, run.sessionKey),
 		}).toEqual({ first: [run.run], second: [run.run], byName: [run.run] });
 	});
+
+	it("keeps an answer to the asking conversation after the name's next holder is messaged", async () => {
+		// If this regresses, the answer tables keep one latest mark per recipient NAME: a message the answerer then
+		// sends the conversation that took the asker's name overwrites its answer to the one that asked. That one's
+		// reply wait reads its question as unanswered, and `sentSince` for its instance reads false.
+		const bus = IrcBus.global();
+		register("Scout", realSession("Scout"));
+		const asking = realSession("Planner");
+		register("Planner", asking);
+		const sent = [
+			await bus.send({ from: "Planner", to: "Scout", body: "which file?" }),
+			await bus.send({ from: "Scout", to: "Planner", body: "src/a.ts" }),
+		];
+		expect(bus.unansweredSends("Planner", 0)).toEqual([]);
+		// Another conversation takes the name, and the answerer messages it.
+		const next = realSession("Planner");
+		register("Planner", next);
+		sent.push(await bus.send({ from: "Scout", to: "Planner", body: "and you?" }));
+		expect(sent.map(receipt => receipt.outcome).filter(outcome => outcome === "failed")).toEqual([]);
+		expect({
+			unanswered: bus.unansweredSends("Planner", 0).map(row => row.to),
+			toAsking: bus.sentSince("Scout", "Planner", 0, asking.instanceId),
+			toNext: bus.sentSince("Scout", "Planner", 0, next.instanceId),
+			// The call an older worker makes, by name: the latest send, as before.
+			byName: bus.sentSince("Scout", "Planner", 0),
+		}).toEqual({ unanswered: [], toAsking: true, toNext: true, byName: true });
+	});
 });
 
 describe("a binding of the name to a running journal, made while the write waited for discovery", () => {
