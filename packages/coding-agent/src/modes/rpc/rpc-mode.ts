@@ -2403,6 +2403,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		// `/live on|off|status` typed as a `prompt`, or sent through `sendUserInput`, drive this server's live call.
 		live: liveBridge,
 		runGoalCommand: (args, commandOptions) => goalController.runCommand(args, commandOptions),
+		goalAbortGeneration: () => goalController.hostAbortGeneration,
 	};
 
 	const inputGate = new RpcUserInputGate();

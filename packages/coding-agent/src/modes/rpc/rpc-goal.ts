@@ -146,6 +146,10 @@ export class RpcGoalController {
 		this.#continuationGeneration++;
 	}
 
+	get hostAbortGeneration(): number {
+		return this.#hostAbortGeneration;
+	}
+
 	get #state(): RpcGoalResult {
 		const state = this.#session.getGoalModeState();
 		return { goal: state?.goal ?? null, state: state ?? null };
@@ -301,7 +305,7 @@ export class RpcGoalController {
 		return {
 			transcript: this.#session.sessionManager.getSessionId(),
 			sessionGeneration: this.#session.sessionGeneration,
-			abortGeneration: this.#hostAbortGeneration,
+			abortGeneration: command?.abortGeneration ?? this.#hostAbortGeneration,
 			command,
 		};
 	}

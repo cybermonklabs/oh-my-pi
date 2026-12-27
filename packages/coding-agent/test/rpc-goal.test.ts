@@ -65,7 +65,7 @@ describe("RPC goal command", () => {
 		typedRace?: "reopen";
 		withdrawGoalStatus?: "active" | "paused" | "dropped";
 		withdrawGoalBudget?: number;
-		scopeHold?: "context" | "budget" | "deferred" | "maintenance";
+		scopeHold?: "context" | "budget" | "deferred" | "maintenance" | "input";
 	}): Promise<RpcClient> {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-goal-"));
 		const flag = (on?: boolean) => (on ? "1" : "0");
@@ -886,6 +886,21 @@ describe("RPC goal command", () => {
 		expect(transition.temporary).not.toBe(original);
 		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
 		expect(await userInputs(rpc)).toEqual([{ text: "Save this fixture conversation", tag: undefined }]);
+	}, 30_000);
+
+	test("typed /goal is refused when the host aborts while an extension still reviews the input", async () => {
+		const rpc = await start({ continuation: false, script: "idle", scopeHold: "input" });
+		using held = nextEvent(rpc, event => event.source === "goaltest-scope-held");
+		await rpc.prompt("/goaltest-send /goal Sort the fixture colors");
+		await withTimeout(held.promise, 10_000, "The relayed goal did not reach the input hook");
+		await rpc.abort();
+		await Bun.write(path.join(directory!, "goaltest-scope-release"), "");
+		await rpc.promptAndWait("/goaltest-await-scope-result");
+		expect(await Bun.file(path.join(directory!, "goaltest-send.json")).json()).toMatchObject({
+			error: expect.stringContaining("aborted"),
+		});
+		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
+		expect(await userInputs(rpc)).toEqual([]);
 	}, 30_000);
 
 	test("RPC prompt /goal refuses busy input without queueing and restores a queued invocation on removal", async () => {

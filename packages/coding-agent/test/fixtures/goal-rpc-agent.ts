@@ -151,6 +151,11 @@ const { session } = await createAgentSession({
 						};
 					}
 				});
+				if (scopeHold === "input") {
+					pi.on("input", async event => {
+						if (event.source === "extension") await holdScope();
+					});
+				}
 				pi.registerCommand("goaltest-await-scope-result", {
 					description: "wait for a relayed goal command to finish after its held preparation",
 					handler: async () => {

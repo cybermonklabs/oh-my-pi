@@ -97,6 +97,7 @@ export async function sendSessionUserInput(
 	const streamingBehavior = options?.deliverAs ?? "steer";
 	const transcriptId = session.sessionManager.getSessionId();
 	const sessionGeneration = session.sessionGeneration;
+	const goalAbortGeneration = host?.goalAbortGeneration?.();
 	const tag = options?.tag;
 	let admission: PromptOptions["inputAdmission"];
 	const prepareInput: PromptOptions["prepareInput"] =
@@ -117,7 +118,8 @@ export async function sendSessionUserInput(
 			inputAdmission: admission,
 			prepareInput,
 		};
-		const result = await submitUserInput(session, text, route, host, transcriptId, sessionGeneration);
+		const received = { transcriptId, sessionGeneration, goalAbortGeneration };
+		const result = await submitUserInput(session, text, route, host, received);
 		return admission?.withdrawn ? { handled: "withdrawn" } : result;
 	} catch (error) {
 		if (admission?.withdrawn) return { handled: "withdrawn" };
@@ -132,8 +134,7 @@ async function submitUserInput(
 	text: string,
 	route: UserInputRoute,
 	host: SlashCommandHost | undefined,
-	transcriptId: string,
-	sessionGeneration: number,
+	received: { transcriptId: string; sessionGeneration: number; goalAbortGeneration: number | undefined },
 ): Promise<SendUserInputResult> {
 	// The ingress hook RPC's `prompt` and interactive Enter run before anything else; a handler that
 	// forwards input through `sendUserInput` tells its own calls apart by `source`.
@@ -172,8 +173,8 @@ async function submitUserInput(
 		}
 		const assertGoalInputCurrent = () => {
 			if (
-				session.sessionManager.getSessionId() !== transcriptId ||
-				session.sessionGeneration !== sessionGeneration
+				session.sessionManager.getSessionId() !== received.transcriptId ||
+				session.sessionGeneration !== received.sessionGeneration
 			) {
 				throw new Error("The session changed while the goal was being updated.");
 			}
@@ -193,6 +194,7 @@ async function submitUserInput(
 				? args =>
 						runGoalCommand(args, {
 							queued: true,
+							abortGeneration: received.goalAbortGeneration,
 							assertCurrent: assertGoalInputCurrent,
 							onGoalCommitted: () => {
 								// Withdrawal can still remove the objective once the native queue owns it.
