@@ -84,7 +84,13 @@ import "./painters";
 
 /** Tick of a block drawing smooth motion (a shimmer sweep), ms. */
 const SMOOTH_TICK_MS = 1000 / 20;
-/** Minimum frame and animation interval when the terminal has no audience. */
+/**
+ * Minimum frame and animation interval while the driver reports no audience
+ * (`hasAudience === false`; an unknown audience keeps the full rate). Slowed
+ * rather than stopped, so clock-driven rows such as an `elapsed` timer are at
+ * most this far behind when a client re-attaches, instead of a frozen spinner
+ * and a wrong time until the next real event.
+ */
 const NO_AUDIENCE_FLOOR_MS = 1_000;
 
 /**
@@ -891,6 +897,10 @@ export class TermBackend {
 		if (this.#inTick) return;
 		const now = performance.now();
 		const dueAtMs = now + this.#renderDelayMs(now);
+		// An armed frame only moves earlier. A floor that sized it can lapse while
+		// it waits (a keystroke reopens the audience question), and that
+		// keystroke's repaint must not serve out a delay chosen for a pane nobody
+		// watched; a later due time never pushes an armed frame out.
 		if (this.#frame !== undefined && dueAtMs >= this.#frameDueAtMs) return;
 		clearTimeout(this.#frame);
 		this.#frameDueAtMs = dueAtMs;

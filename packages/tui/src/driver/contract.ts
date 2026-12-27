@@ -119,7 +119,14 @@ export interface TerminalDriver {
 	readonly columns: number;
 	readonly rows: number;
 	readonly capabilities: TerminalCapabilities;
-	/** False only for an established empty audience; unknown terminals retain the full animation rate. */
+	/**
+	 * Whether anything displays this terminal: `false` only for an established
+	 * empty audience, `undefined` whenever that cannot be told (no multiplexer to
+	 * ask, a failed probe). Backends slow down only on `false`: slowing a screen
+	 * someone watches hides updates from them, while animating for nobody costs
+	 * only CPU. Optional, so a driver that cannot tell, including one written
+	 * against an older pi-tui, leaves it out.
+	 */
 	readonly hasAudience?: boolean | undefined;
 	/** Start raw mode, probes and input; resolves once the initial probes settled (bounded wait). */
 	start(): Promise<void>;

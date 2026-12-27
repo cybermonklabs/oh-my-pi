@@ -205,9 +205,22 @@ const BACKGROUND_LATE_REPLY_DEADLINES = 2;
  * one; retaining unlimited debt prevents recovery.
  */
 const BACKGROUND_MAX_CLAIMS = 2;
+/**
+ * Bounds of the gap between audience probes. Only an empty answer lets the gap
+ * shrink toward the minimum, because an attach is the change that must be
+ * noticed soon: a client that attaches without typing or resizing sees the slow
+ * rate until the next probe. Watched or unknown waits the maximum: a detach
+ * noticed late costs only animation nobody sees, and a pane tmux cannot answer
+ * for must not spawn a failing probe every few seconds.
+ */
 const AUDIENCE_PROBE_MIN_INTERVAL_MS = 2_000;
 const AUDIENCE_PROBE_MAX_INTERVAL_MS = 30_000;
-/** Aim for a 1% probe duty cycle, subject to the min/max intervals. */
+/**
+ * After an empty answer the gap is this multiple of the probe's wall time (a 1%
+ * duty cycle within the bounds above). Probe cost differs by host (a `tmux` on
+ * `PATH` can be a wrapper script that forks again), and a fixed gap would notice
+ * an attach late where probes are cheap and cost visibly where they are slow.
+ */
 const AUDIENCE_PROBE_DUTY = 100;
 /** A child in an uninterruptible read can outlive SIGKILL; do not keep the in-flight gate closed forever. */
 const ABANDONED_AUDIENCE_PROBE_MS = 5_000;
@@ -886,6 +899,11 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #onError = (): void => this.#disconnected("stdin failed");
 
 	readonly #onData = (chunk: Buffer | string): void => {
+		// Every non-empty read reopens the audience question, terminal reports
+		// included. A report does not prove a client (a detached multiplexer
+		// answers some queries itself), so a pane fed reports keeps the full rate;
+		// in exchange no keystroke from a newly attached client waits for a probe,
+		// and the in-band resize report needs no path of its own.
 		if (chunk.length > 0) this.#invalidateAudience();
 		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
 		if (this.#drain) this.#drain.activity();
