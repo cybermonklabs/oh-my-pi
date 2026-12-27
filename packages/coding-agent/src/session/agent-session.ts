@@ -3586,6 +3586,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			warn: message => this.emitNotice("warning", message, "session-durability"),
 			unqueue: messages => this.#unqueueMessages(messages),
 			transitioning: () => this.isSessionTransitioning,
+			transitionEnd: () => this.waitForSessionTransition(),
 			atRest: () => !this.isStreaming && !this.#abortInProgress,
 			delivers: message => this.#canStillDeliver(message),
 			context: () => this.agent.state.messages,

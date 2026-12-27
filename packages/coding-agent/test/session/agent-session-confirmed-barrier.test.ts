@@ -14,7 +14,7 @@ import * as fsp from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockContent, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -46,6 +46,7 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -55,6 +56,7 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { SESSION_LEASE_EXPIRY_MS, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { createInMemoryAuthStorage, fixedAdvisorTools } from "../helpers/agent-session-setup";
@@ -82,7 +84,7 @@ type RequestSurface = "main" | "side" | "advisor" | "advisor-compaction" | "auto
 
 interface CardPayload {
 	customType: string;
-	content: string;
+	content: string | Array<TextContent | ImageContent>;
 	display: boolean;
 	details?: Record<string, unknown>;
 	attribution?: "user" | "agent";
@@ -3892,7 +3894,7 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "recorded");
 		});
 
-		it("is withdrawn when the reset drops the row with an earlier conversation", async () => {
+		it("is recorded once after a reset inside another, which would drop a row it held", async () => {
 			const harness = await startHarness();
 			const { session, manager, send } = harness;
 			const cardText = "row28-dropped-row";
@@ -3904,7 +3906,42 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 			await receipt.admitted;
 			reset.open();
 			expect(await replaced).toBe(true);
-			expect(storedCopies([manager.getSessionFile()], cardText)).toBe(0);
+			await receipt.durable;
+			await expectOneEnd(receipt, [manager.getSessionFile()], cardText, "recorded");
+			await assertLiveAndRestartOrder(session, manager, [cardText]);
+		});
+
+		it("is withdrawn when it was sent before the reset, and its images took until the row was dropped", async () => {
+			const harness = await startHarness();
+			const { session, manager, send } = harness;
+			const cardText = "row28-image-card";
+			await seed(harness, "row28-image-seed");
+			const preparing = Promise.withResolvers<void>();
+			const prepared = Promise.withResolvers<void>();
+			vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+				if (!images?.length) return images;
+				preparing.resolve();
+				await prepared.promise;
+				return images;
+			});
+			const content: CardPayload["content"] = [
+				{ type: "text", text: cardText },
+				{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+			];
+			const receipt = send(
+				{ customType: CUSTOM_TYPE, content, display: true },
+				{ binding: manager.getJournalBinding() },
+			);
+			await preparing.promise;
+			const reset = heldReset(() => session.resetSessionContext());
+			const clearing = session.resetSessionContext();
+			await reset.entered;
+			prepared.resolve();
+			await receipt.admitted;
+			await flush(30);
+			reset.open();
+			expect(await clearing).toBeDefined();
+			expect(fs.readFileSync(manager.getSessionFile()!, "utf8")).not.toContain(cardText);
 			expect(JSON.stringify(session.messages)).not.toContain(cardText);
 			await expect(receipt.durable).rejects.toBeInstanceOf(MessageWithdrawnError);
 		});
@@ -4028,6 +4065,239 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 			await running;
 			await flush(30);
 			expect(Bun.peek.status(receipt.durable)).not.toBe("pending");
+		});
+	});
+
+	// =========================================================================
+	// Row 30: A card sent while a resume or a branch still runs
+	// =========================================================================
+	describe("Row 30: a card that a handler sends while a resume or a branch still runs", () => {
+		/** A session of two turns, whose handlers of `event` run `handler`. The next main request is the third. */
+		async function startHandled(
+			event: "session_switch" | "session_branch" | "session_before_switch" | "session_before_branch",
+			handler: (harness: BarrierHarness) => Promise<{ cancel: true } | void>,
+		): Promise<BarrierHarness> {
+			const handle = () => handler(harness);
+			const harness: BarrierHarness = await startHarness({
+				extension: pi => {
+					if (event === "session_switch") pi.on(event, handle as () => Promise<void>);
+					else if (event === "session_branch") pi.on(event, handle as () => Promise<void>);
+					else if (event === "session_before_switch") pi.on(event, handle);
+					else pi.on(event, handle);
+				},
+			});
+			const { session, model } = harness;
+			await seed(harness, "row30-seed");
+			const second = session.prompt("row30-second");
+			await model.arrived(1);
+			model.reply(1, "row30-second-reply");
+			await second;
+			await session.waitForIdle();
+			return harness;
+		}
+
+		const branchAtSecond = ({ session, manager }: BarrierHarness) =>
+			session.branch(
+				manager.getEntries().findLast(entry => entry.type === "message" && entry.message.role === "user")!.id,
+			);
+		const transitions = [
+			{
+				name: "a resume",
+				event: "session_switch",
+				run: async (harness: BarrierHarness) =>
+					expect(await harness.session.switchSession(await journalBeside())).toBe(true),
+			},
+			{
+				name: "a branch",
+				event: "session_branch",
+				run: async (harness: BarrierHarness) => expect((await branchAtSecond(harness)).cancelled).toBe(false),
+			},
+		] as const;
+
+		for (const { name, event, run } of transitions) {
+			it(`is in the next request of ${name}, once and durable, when it asks for no turn`, async () => {
+				const cards = ["row30-first-card", "row30-second-card"];
+				let receipts: MessageReceipt[] = [];
+				const harness = await startHandled(event, async ({ manager, send }) => {
+					receipts = cards.map(card => send(makeCard(card), { binding: manager.getJournalBinding() }));
+					// The transition waits for this handler: an `admitted` that waits for the transition would never come.
+					await Promise.all(receipts.map(receipt => receipt.admitted));
+				});
+				const { session, manager, storage, recorder, model } = harness;
+				const hold = storage.holdAt("sync", cards[1]!);
+				await run(harness);
+
+				const next = session.prompt("row30-next-prompt");
+				await awaitHoldBeforeRequest(hold, recorder, 2, `Row 30 ${name}`, "main");
+				await expectStillHeld(recorder, 2, `Row 30 ${name}`, "main");
+				hold.release();
+				await model.arrived(2);
+				for (const card of cards) {
+					expect(recorder.requests[2]!.serialized.split(card)).toHaveLength(2);
+					assertNoUndurableExposure(recorder, card);
+				}
+				model.reply(2, "row30-next-reply");
+				await next;
+				await session.waitForIdle();
+				for (const [index, card] of cards.entries()) {
+					await expectOneEnd(receipts[index]!, [manager.getSessionFile()], card, "recorded");
+				}
+				await assertLiveAndRestartOrder(session, manager, [...cards, "row30-next-prompt", "row30-next-reply"]);
+			});
+
+			it(`starts the turn it asks for after ${name}, with its words once and durable`, async () => {
+				const cardText = "row30-turn-card";
+				let receipt: MessageReceipt | undefined;
+				const harness = await startHandled(event, async ({ manager, send }) => {
+					receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+					// A handler that goes on with other work: a turn that does not wait starts meanwhile.
+					await flush(60);
+				});
+				const { session, manager, storage, recorder, model } = harness;
+				const hold = storage.holdAt("sync", cardText);
+				await run(harness);
+
+				await awaitHoldBeforeRequest(hold, recorder, 2, `Row 30 ${name} with a turn`, "main");
+				await expectStillHeld(recorder, 2, `Row 30 ${name} with a turn`, "main");
+				hold.release();
+				await model.arrived(2);
+				expect(recorder.requests[2]!.serialized.split(cardText)).toHaveLength(2);
+				assertNoUndurableExposure(recorder, cardText);
+				model.reply(2, "row30-turn-reply");
+				await session.waitForIdle();
+				await expectOneEnd(receipt!, [manager.getSessionFile()], cardText, "recorded");
+				await assertLiveAndRestartOrder(session, manager, [cardText, "row30-turn-reply"]);
+			});
+		}
+
+		it("is rejected and stored nowhere when the resume that opened its journal fails", async () => {
+			const cardText = "row30-failed-card";
+			let receipt: MessageReceipt | undefined;
+			const harness = await startHandled("session_switch", async ({ manager, send }) => {
+				receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+			});
+			const { session, manager, recorder, model, errors } = harness;
+			const source = manager.getSessionFile();
+			const target = await journalBeside();
+			vi.spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockRejectedValueOnce(
+				new Error("row30-failure"),
+			);
+			await expect(session.switchSession(target)).rejects.toThrow("row30-failure");
+			expect(manager.getSessionFile()).toBe(source);
+			await expectOneEnd(receipt!, [source, target], cardText, "rejected");
+			// Taking a card back is no failure: the host shows none.
+			expect(errors).toEqual([]);
+
+			model.releaseAll();
+			await session.prompt("row30-after-failure");
+			expect(recorder.requests.at(-1)!.serialized).toContain("row30-after-failure");
+			expect(recorder.requests.at(-1)!.serialized).not.toContain(cardText);
+		});
+
+		for (const { name, event, run } of [
+			{
+				name: "a resume",
+				event: "session_before_switch",
+				run: async (harness: BarrierHarness) =>
+					expect(await harness.session.switchSession(await journalBeside())).toBe(false),
+			},
+			{
+				name: "a branch",
+				event: "session_before_branch",
+				run: async (harness: BarrierHarness) => expect((await branchAtSecond(harness)).cancelled).toBe(true),
+			},
+		] as const) {
+			it(`is recorded once when the handler cancels ${name}`, async () => {
+				const cardText = "row30-cancelled-card";
+				let receipt: MessageReceipt | undefined;
+				const harness = await startHandled(event, async ({ manager, send }) => {
+					receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+					await receipt.admitted;
+					return { cancel: true };
+				});
+				const { session, manager } = harness;
+				await run(harness);
+				await receipt!.durable;
+				await expectOneEnd(receipt!, [manager.getSessionFile()], cardText, "recorded");
+				await assertLiveAndRestartOrder(session, manager, ["row30-second-reply", cardText]);
+			});
+		}
+
+		it("is rejected when the session ends before the transition does", async () => {
+			const cardText = "row30-quit-card";
+			let receipt: MessageReceipt | undefined;
+			const harness = await startHandled("session_switch", async ({ session, manager, send }) => {
+				receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+				session.beginDispose();
+			});
+			const { session, manager } = harness;
+			const source = manager.getSessionFile();
+			const target = await journalBeside();
+			await session.switchSession(target).catch(() => {});
+			await session.dispose();
+			await expectOneEnd(receipt!, [source, target], cardText, "rejected");
+		});
+	});
+
+	// =========================================================================
+	// Row 31: A journal whose id filter takes the card's row for one of its own
+	// =========================================================================
+	describe("Row 31: a resumed journal whose id filter takes the row left behind for one of its own", () => {
+		/** A journal read from its newest compaction on, whose filter reads every id as held: one in 125 is, in a full one. */
+		async function journalOfEveryId(): Promise<string> {
+			const other = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage());
+			for (let i = 0; i < 3; i++) {
+				other.appendMessage({ role: "user", content: "x".repeat(600 * 1024), timestamp: Date.now() });
+			}
+			const kept = other.appendMessage({ role: "user", content: "row31-kept", timestamp: Date.now() });
+			other.appendCompaction("row31-summary", undefined, kept, 1000);
+			await other.ensureOnDisk();
+			await other.close();
+			const file = other.getSessionFile()!;
+			let filled = 0;
+			const lines = fs.readFileSync(file, "utf8").split("\n");
+			const stored = lines.map(line => {
+				const entry = line ? (JSON.parse(line) as FileEntry) : undefined;
+				if (entry?.type !== "compaction" || !entry.resume?.ids) return line;
+				for (const filter of entry.resume.ids.filters) {
+					filter.bits = Buffer.alloc(Buffer.from(filter.bits, "base64").length, 0xff).toString("base64");
+					filled++;
+				}
+				return JSON.stringify(entry);
+			});
+			expect(filled).toBeGreaterThan(0);
+			fs.writeFileSync(file, stored.join("\n"));
+			return file;
+		}
+
+		it("answers the next prompt, and rejects the receipt", async () => {
+			const harness = await startHarness();
+			const { session, manager, storage, recorder, model, send } = harness;
+			const cardText = "row31-card";
+			await seed(harness, "row31-seed");
+			const source = manager.getSessionFile();
+			storage.holdAt("sync", cardText);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding() });
+			await receipt.admitted;
+			await flush(30);
+			const row = manager.getEntries().find(entry => JSON.stringify(entry).includes(cardText))!;
+			expect(await session.switchSession(await journalOfEveryId())).toBe(true);
+			expect(() => manager.getEntry(row.id)).toThrow(SessionHistoryNotLoadedError);
+			storage.resume();
+
+			const next = session.prompt("row31-next-prompt");
+			const answered = await Promise.race([
+				model.arrived(1).then(() => "sent"),
+				Bun.sleep(3_000).then(() => "still held"),
+			]);
+			model.releaseAll();
+			if (answered !== "sent") await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await next;
+			expect(answered).toBe("sent");
+			assertNoUndurableExposure(recorder, cardText);
+			if (!PLAIN_CONTROL) await expect(receipt.durable).rejects.toThrow();
+			expect(storedCopies([source], cardText)).toBe(1);
+			expect(storedCopies([manager.getSessionFile()], cardText)).toBe(0);
 		});
 	});
 });

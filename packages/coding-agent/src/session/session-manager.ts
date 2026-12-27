@@ -10184,14 +10184,15 @@ export class SessionManager {
 		if (durable) this.#appendTailPastFrontier(durable);
 	}
 
-	/** {@link #healMissingEntries} on the disk queue, then wait until a deferring backend confirms what it wrote. */
-	async #healMissingEntriesAndSettle(afterSeal = false): Promise<void> {
+	/** {@link #healMissingEntries} on the disk queue, then wait with `settle` until a deferring backend confirms it. */
+	async #healMissingEntriesAndSettle(
+		afterSeal = false,
+		settle: () => Promise<void> = () => this.#storage.drain(this.#sessionFile),
+	): Promise<void> {
 		await this.#scheduleDiskWork(async () => this.#healMissingEntries(afterSeal), { ignoreEpoch: true }).catch(
 			() => undefined,
 		);
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
-		}).catch(() => undefined);
+		await this.#scheduleDiskWork(settle).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 	}
 
@@ -10210,7 +10211,12 @@ export class SessionManager {
 	 * and that sibling's artifact copy included, and so does a whole rewrite an
 	 * append queued (see {@link #owesLeaseFenceRewrite}).
 	 */
-	async flush(): Promise<void> {
+	flush(): Promise<void> {
+		return this.#flush(() => this.#storage.drain(this.#sessionFile));
+	}
+
+	/** {@link flush}, where `settle` waits for the writes that the store has queued. */
+	async #flush(settle: () => Promise<void>): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -10229,18 +10235,27 @@ export class SessionManager {
 			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 			// on IndexedSessionStorage during `flushSync`) so callers relying on
 			// flush() see the write durably visible to readers.
-			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
-			}).catch(() => undefined);
+			await this.#scheduleDiskWork(settle).catch(() => undefined);
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
-			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle();
+			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle(false, settle);
 			if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) break;
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
+	}
+
+	/**
+	 * Wait for the writes the store has queued for this session's file, and for no other: with several sessions on one
+	 * store, one of them can write all the time, or wait on a write that hangs. A write that fails reports itself.
+	 */
+	async #settleOwnWrites(): Promise<void> {
+		const file = this.#sessionFile;
+		if (!file || !this.#storage.confirmWrites) return this.#storage.drain(file);
+		await this.#storage.confirmWrites(file).catch(() => undefined);
+		await Promise.all(this.#pendingAppendConfirmations);
 	}
 
 	/**
@@ -10579,11 +10594,17 @@ export class SessionManager {
 		while (this.#sessionFileRelocating) await Bun.sleep(RELOCATION_POLL_MS);
 		if (journal !== this.#journal) return undefined;
 		this.#forceFileCreation = true;
+		const settle = () => this.#settleOwnWrites();
+		const queues = this.#storage.confirmWrites !== undefined;
+		if (queues) await settle();
+		// With every entry stored and no rewrite under way it needs no place in the disk queue, which a `flush()` can
+		// hold for the writes of other sessions.
+		const stored = queues && this.#journalProvenance.activeWholeWrites === 0 && this.#allEntriesHandedToStorage();
 		// What this flush could not write is written or reported below.
-		await this.flush().catch(() => undefined);
+		if (!stored) await this.#flush(settle).catch(() => undefined);
 		if (!this.#released && (this.#owesRewrite() || !this.#frontierMatchingSessionFile())) {
 			await this.#rewriteAtomically();
-			await this.flush();
+			await this.#flush(settle);
 		}
 		const file = this.#sessionFile;
 		const durable = this.#durable;

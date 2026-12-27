@@ -35,6 +35,8 @@ export interface ConfirmedMessagesHost {
 	unqueue(messages: ReadonlySet<AgentMessage>): ReadonlySet<AgentMessage>;
 	/** Whether a transition runs, which can still leave the journal or come back to it. */
 	transitioning(): boolean;
+	/** Settles once no transition runs. */
+	transitionEnd(): Promise<void>;
 	/** Whether no turn, preparation or abort runs that could still record a message it took. */
 	atRest(): boolean;
 	/** Whether a queue, a take, a held set or a wake can still deliver `message`. */
@@ -138,6 +140,8 @@ export class ConfirmedMessages {
 			let started = false;
 			// No await comes before `dispatch`: a held send must keep its place among the caller's other sends.
 			const sent = dispatch(() => {
+				// A transition puts its own context in place after its handlers: what is sent meanwhile waits for its end.
+				if (this.#host.transitioning()) return this.#host.transitionEnd().then(submit);
 				started = true;
 				return submit();
 			});
@@ -357,7 +361,9 @@ export class ConfirmedMessages {
 			// A transition can leave the journal of the row and come back to it: its end decides (`sweep`).
 			if (this.#holdsRow(entryId)) {
 				try {
-					await sessionManager.withHistory(() => sessionManager.getEntry(entryId));
+					const entry = await sessionManager.withHistory(() => sessionManager.getEntry(entryId));
+					// The id filter of a journal read from its newest compaction on took the row for one of its own.
+					if (!entry) this.sweep();
 					const kept = sessionManager.holdsJournal(card.binding);
 					if (!kept) this.#rejectLeft(card);
 					const current = kept ? card.binding : sessionManager.getJournalBinding();

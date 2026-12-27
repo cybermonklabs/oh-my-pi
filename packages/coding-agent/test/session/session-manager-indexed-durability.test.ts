@@ -5,6 +5,7 @@
  * next recovery rewrite an impossible `expectedSize` and the CAS rejects it, losing in-memory entries.
  */
 
+import { setImmediate } from "node:timers/promises";
 import { describe, expect, it, spyOn, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { UserMessage } from "@oh-my-pi/pi-ai";
@@ -503,6 +504,121 @@ describe("SessionManager + indexed backend durability", () => {
 			spy.mockRestore();
 			await manager.close();
 		}
+	});
+
+	describe("a confirmation beside other sessions on the same store", () => {
+		/** Another session of the store, whose next append stays at the backend until `release`. */
+		async function stuckSession(backend: FakeBackend, storage: DurableIndexedStorage) {
+			const other = SessionManager.create("/other", "/sessions/other", storage);
+			await other.ensureOnDisk();
+			const hold = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const append = backend.append.bind(backend);
+			const spy = spyOn(backend, "append").mockImplementationOnce(async (file, line) => {
+				entered.resolve();
+				await hold.promise;
+				await append(file, line);
+			});
+			other.appendCustomEntry("stuck");
+			await entered.promise;
+			return {
+				release: async () => {
+					hold.resolve();
+					await other.close();
+					spy.mockRestore();
+				},
+			};
+		}
+
+		for (const { name, seeded, flushing } of [
+			{ name: "confirms a row", seeded: true, flushing: false },
+			{ name: "confirms the first row of a journal", seeded: false, flushing: false },
+			{ name: "confirms a row behind a flush of its own session that waits", seeded: true, flushing: true },
+		]) {
+			it(`${name} while a write of another session does not end`, async () => {
+				const { backend, storage, manager, sessionFile } = await setup(true);
+				const binding = manager.getJournalBinding();
+				if (seeded) await manager.appendEntryConfirmed(binding, "seed");
+				const other = await stuckSession(backend, storage);
+				const flushed = flushing ? manager.flush() : undefined;
+				const receipt = manager.appendEntryConfirmed(binding, "row");
+				try {
+					await flush(60);
+					expect(Bun.peek.status(receipt)).toBe("fulfilled");
+					expect(backend.files.get(sessionFile)).toContain((await receipt).entryId);
+					if (flushed) expect(Bun.peek.status(flushed)).toBe("pending");
+				} finally {
+					await other.release();
+					await receipt;
+					await flushed;
+					await manager.close();
+				}
+			});
+		}
+
+		it("confirms a row while other sessions write all the time", async () => {
+			const { backend, storage, manager } = await setup(true);
+			const binding = manager.getJournalBinding();
+			await manager.appendEntryConfirmed(binding, "seed");
+			const others = Array.from({ length: 3 }, (_, index) =>
+				SessionManager.create("/other", `/sessions/other-${index}`, storage),
+			);
+			for (const other of others) await other.ensureOnDisk();
+			const append = backend.append.bind(backend);
+			const spy = spyOn(backend, "append").mockImplementation(async (file, line) => {
+				// Writes of different lengths: some session always has one on the way.
+				const turns = 1 + others.findIndex(other => other.getSessionFile() === file);
+				for (let turn = 0; turn < turns; turn++) await setImmediate();
+				await append(file, line);
+			});
+			let writing = true;
+			const writers = others.map(async other => {
+				while (writing) {
+					other.appendCustomEntry("note");
+					await storage.confirmWrites(other.getSessionFile()!);
+				}
+			});
+			const receipt = manager.appendEntryConfirmed(binding, "row");
+			try {
+				await flush(200);
+				expect(Bun.peek.status(receipt)).toBe("fulfilled");
+			} finally {
+				writing = false;
+				await Promise.all(writers);
+				await receipt;
+				spy.mockRestore();
+				for (const session of [manager, ...others]) await session.close();
+			}
+		});
+	});
+
+	it("confirms a stored row beside a rewrite of its own journal, once that has ended", async () => {
+		const { storage, manager } = await setup(true);
+		const binding = manager.getJournalBinding();
+		const { entryId } = await manager.appendEntryConfirmed(binding, "row");
+		const hold = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const write = storage.writeLinesAtomic.bind(storage);
+		// The body is still being prepared: the store has queued nothing for the file yet.
+		const spy = spyOn(storage, "writeLinesAtomic").mockImplementationOnce(async (...args) => {
+			entered.resolve();
+			await hold.promise;
+			await write(...args);
+		});
+		const rewriting = manager.setTaskPromptCacheKey("another-key");
+		await entered.promise;
+		const receipt = manager.confirmEntry(manager.getEntryReference(binding, entryId));
+		receipt.catch(() => {});
+		try {
+			await flush(60);
+			expect(Bun.peek.status(receipt)).toBe("pending");
+		} finally {
+			hold.resolve();
+			await rewriting;
+			spy.mockRestore();
+		}
+		expect((await receipt).entryId).toBe(entryId);
+		await manager.close();
 	});
 
 	it("rejects original entry confirmation after a fork changes its journal", async () => {
