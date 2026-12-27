@@ -73,7 +73,7 @@ describe.skipIf(process.platform === "win32")("daemon connect window", () => {
 				else process.env[key] = value;
 			});
 		}
-	});
+	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	/**
 	 * Runs the daemon in this process. `listening` settles once its endpoint is bound; `accepted` lists every
