@@ -50,7 +50,7 @@ function clearCommandRuntime(session: AgentSession): { ctx: InteractiveModeConte
 		composer: { clearDraft: () => {} },
 		statusLine: { refresh: () => {} },
 		clearTransientSessionUi: () => {},
-		resetTranscript: () => {},
+		replaceResetDisplay: () => {},
 		updateEditorBorderColor: () => {},
 		present: () => {},
 		shell: {},

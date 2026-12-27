@@ -147,6 +147,13 @@ export interface HandedOffJob {
 	label: string;
 }
 
+/** A no-turn append. Held records are all made and saved before any of their paints run. */
+export interface IdleRecord {
+	readonly make?: () => void;
+	readonly save?: () => void;
+	readonly paint?: () => void;
+}
+
 /** One async job as a job inspector (the jobs sheet) shows it beyond its snapshot row. */
 export interface AsyncJobInspection {
 	/** Full command line of a job that runs a process. */

@@ -900,7 +900,13 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		let claimedLive = 0;
 
 		// A prompt admitted before the dispose still runs to a settled turn; only queued turns never start.
-		await recovery.promptAgentWithIdleRetry([], undefined, () => claimedLive++);
+		await recovery.promptAgentWithIdleRetry(
+			[],
+			undefined,
+			() => claimedLive++,
+			undefined,
+			() => false,
+		);
 		expect(disposed).toBe(true);
 		expect({ claims, claimedLive }).toEqual({ claims: 2, claimedLive: 1 });
 	});

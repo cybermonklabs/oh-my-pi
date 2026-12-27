@@ -11,6 +11,7 @@ import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { ty
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, agentHasAncestor, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
+import type { IdleRecord } from "./agent-session-types";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import { takeQueuedGroups } from "./queued-messages";
@@ -25,6 +26,7 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	recordIdle(record: IdleRecord): void;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
@@ -197,6 +199,24 @@ export class IrcBridge {
 		return snapshot;
 	}
 
+	/** Snapshots and discards what {@link clearPending} does, for an in-place context reset
+	 *  (`/clear`), except a peer's deferred wake: it waits on a wake hold or on a turn of its
+	 *  own, not on the cleared transcript, so it stays queued with its receipt still owed. */
+	clearPendingForContextReset(): IrcPendingSnapshot {
+		const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
+		const snapshot = {
+			interrupts: this.#interrupts,
+			asides: this.#asides,
+			deferredWakes: this.#deferredWakes.filter(record => !isPeer(record)),
+			idleWakes: this.#idleWakes,
+		};
+		this.#interrupts = [];
+		this.#asides = [];
+		this.#deferredWakes = this.#deferredWakes.filter(isPeer);
+		this.#idleWakes = [];
+		return snapshot;
+	}
+
 	/** Restores a snapshot taken by `clearPending`, for a rolled-back session transition. Merges
 	 *  ahead of whatever queued in the meantime (e.g. an in-flight IRC auto-reply appending while
 	 *  the rolled-back switch's async load/hooks were still running) instead of overwriting it, so
@@ -347,8 +367,10 @@ export class IrcBridge {
 			return "injected";
 		}
 		if (this.#host.planModeEnabled()) {
-			this.#host.agent.appendMessage(record);
-			this.#host.sessionManager.appendCustomMessage(record);
+			this.#host.recordIdle({
+				make: () => this.#host.agent.appendMessage(record),
+				save: () => this.#host.sessionManager.appendCustomMessage(record),
+			});
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);

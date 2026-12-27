@@ -184,6 +184,8 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- `/clear` in a subagent no longer drops a peer IRC message (one from an agent other than its parent or its own subagents, or a broadcast leg) that waits for a turn of its own while the task executor drives the run, while a pooled task owns the worker, or until the assignment is prompted: the message reaches the cleared conversation in that turn. `/clear` still discards the subagent's other queued IRC records and asides.
+
 - Detached image requests and read-only session views preserve native tool-result values and streaming tool-call state without changing retained history.
 
 - Subagents now start and report persistence failures when their first SQL transcript write fails, retaining pending entries for a later write. PostgreSQL transactions ended by the idle-in-transaction timeout (SQLSTATE 25P03) retry once on a new connection.
@@ -286,6 +288,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 - `/usage`, `/session` and a fork's recorded baseline now count a resumed session's earlier background subagents on their first read, including when a pre-copy hook moves the source journal.
 - Queued next-turn input survives when branch preparation fails before the conversation is replaced.
 - A subagent scan stopped by disposal or a session switch no longer publishes transcripts from the session it left.
+- `/clear` and `/new` refuse run starters while resetting the conversation. Prompts are reported as dropped, and `!` or `$` commands wait for cancellable admission. Records received after the reset point are saved before display, successor live command output survives display replacement once, and outgoing output stays out. Reset display stays cleared with full-history display enabled; a later reload still recovers history. A failed `/new` clears outgoing queued inputs at the reset point and retires plan approval when the session header changes. Closing the session during the reset still saves the records it accepted.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - An open tab keeps shared Chromium running after the connection omp used to open it drops, even when another tab is opened and closed afterward.
 - Importing memory-recall helpers no longer fails during session-module initialization.

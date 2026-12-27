@@ -81,12 +81,14 @@ describe("InteractiveMode transcript replay cut short by /new", () => {
 			h.session.sessionManager.appendMessage({ role: "user", content: `OLD-PROMPT ${index}`, timestamp: index });
 		}
 		await h.mode.init();
-		// Every reset path goes through resetTranscript; input runs at a chunk boundary, as here.
 		const build = h.mode.renderSessionContextIncrementally.bind(h.mode);
 		let boundaries = 0;
 		vi.spyOn(h.mode, "renderSessionContextIncrementally").mockImplementationOnce((context, options) =>
 			build(context, options, () => {
-				if (boundaries++ === 0) h.mode.resetTranscript();
+				if (boundaries++ === 0) {
+					h.session.sessionManager.appendResetBoundary();
+					h.mode.replaceResetDisplay();
+				}
 			}),
 		);
 
