@@ -1628,7 +1628,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}),
 	);
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
-		outputWriter.write(frameEncoder.encodeFrames(obj));
+		outputWriter.write(frameEncoder.encodeFrames(obj), obj);
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
 	};

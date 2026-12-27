@@ -78,6 +78,8 @@ Legacy clients may ignore the added ready fields and remain on v1. In v1, an ove
 
 Output goes directly to stdout while the reader keeps up. The writer counts the bytes it has handed to stdout that are not yet flushed; once that backlog reaches 8 MiB, later frames spill to a private temporary file that drains in 64 KiB blocks, preserving frame order. Queued output memory stays at about 9 MiB per process (the 8 MiB threshold plus the physical frame that crosses it, at most 1 MiB, plus one 64 KiB drain block), and disk is used only past the threshold; temporary disk usage can grow until the reader catches up. The file is removed when the backlog drains or the process shuts down. Output or spool failures are logged, dispose the session, and exit with code `1`.
 
+While the backlog lasts, a `tool_execution_update` that the reader has not begun is dropped once a newer update of the same `toolCallId`, or that call's `tool_execution_end`, follows it. `partialResult` is the call's state so far, not an increment, so the newer frame stands for the dropped one. The newest update of each call waits in memory, not in the file, and is delivered in its place among the other frames, all of which are delivered. A reader that keeps up receives every update.
+
 Clients MUST continue reading stdout after closing stdin. Normal EOF and extension-requested shutdown wait for pending output delivery; a client that keeps its stdout pipe open without reading can delay exit indefinitely.
 
 ### Outbound frame categories (stdout)

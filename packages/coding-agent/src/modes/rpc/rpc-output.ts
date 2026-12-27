@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import type { Writable } from "node:stream";
-import { logger, TempDir, toError } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, TempDir, toError } from "@oh-my-pi/pi-utils";
 import type { BunFile } from "bun";
 
 const READ_BYTES = 64 * 1024;
@@ -15,9 +15,23 @@ const READ_BYTES = 64 * 1024;
  * Queued output memory is bounded by the budget plus the frame that crosses it
  * (at most MAX_RPC_FRAME_BYTES, 1 MiB) plus one 64 KiB pump block: about 9 MiB
  * per RPC process, ~128x the old ~64 KiB high-water bound, so N RPC children
- * may hold about N x 9 MiB before spilling.
+ * may hold about N x 9 MiB before spilling. Past it, the newest undelivered
+ * update of each tool call is held in memory too ({@link HeldUpdate}).
  */
 const RPC_OUTPUT_MEMORY_BACKLOG_BYTES = 8 * 1024 * 1024;
+
+/**
+ * A `tool_execution_update` the reader has not begun. It carries the call's whole result so far, so the call's next
+ * update replaces it and the call's end, which carries the final result, discards it: a long call would otherwise
+ * spool the square of its output.
+ */
+interface HeldUpdate {
+	/** Unset once the id starts another call, whose updates must not replace this one. */
+	toolCallId: string | undefined;
+	/** The spool offset the update is delivered at, which keeps its place among the spooled frames. */
+	at: number;
+	lines: Iterable<string>;
+}
 
 interface Spool {
 	dir: TempDir;
@@ -25,6 +39,10 @@ interface Spool {
 	fd: number;
 	read: number;
 	written: number;
+	/** In delivery order. */
+	updates: HeldUpdate[];
+	/** The rest of an update whose delivery has begun; a chunk sequence must not be interrupted. */
+	delivering: Iterator<string> | undefined;
 }
 
 /** Synchronous event producers spill to disk once the RPC reader falls a full memory backlog behind. */
@@ -49,11 +67,28 @@ export class RpcOutputWriter {
 		process.once("exit", this.#onExit);
 	}
 
-	write(frames: Iterable<string>): void {
+	/**
+	 * Writes the physical `lines` that encode `frame`. While output is backlogged, a `tool_execution_update` that a
+	 * later update or the end of its call supersedes is not delivered; without `frame`, `lines` always are. Delivered
+	 * frames keep their order.
+	 */
+	write(lines: Iterable<string>, frame?: object): void {
 		if (this.#failure || this.#closing) return;
 		try {
-			for (const line of frames) {
-				if (this.#pumping || this.#spool || this.#queuedBytes >= this.memoryBacklogBytes) this.#append(line);
+			if (isRecord(frame) && typeof frame.toolCallId === "string") {
+				const { type, toolCallId } = frame;
+				if (type === "tool_execution_update" && this.#backlogged) {
+					this.#hold(toolCallId, lines);
+					return;
+				}
+				if (type === "tool_execution_end") this.#discardUpdate(toolCallId);
+				else if (type === "tool_execution_start") {
+					const earlier = this.#spool?.updates.find(update => update.toolCallId === toolCallId);
+					if (earlier) earlier.toolCallId = undefined;
+				}
+			}
+			for (const line of lines) {
+				if (this.#backlogged) this.#append(line);
 				else this.#write(line);
 			}
 		} catch (error) {
@@ -74,6 +109,10 @@ export class RpcOutputWriter {
 		process.off("exit", this.#onExit);
 	}
 
+	get #backlogged(): boolean {
+		return this.#pumping || this.#spool !== undefined || this.#queuedBytes >= this.memoryBacklogBytes;
+	}
+
 	#write(bytes: string | Uint8Array): void {
 		const size = typeof bytes === "string" ? Buffer.byteLength(bytes) : bytes.byteLength;
 		this.#pendingWrites++;
@@ -86,21 +125,19 @@ export class RpcOutputWriter {
 		});
 	}
 
+	#hold(toolCallId: string, lines: Iterable<string>): void {
+		this.#discardUpdate(toolCallId);
+		const spool = this.#openSpool();
+		spool.updates.push({ toolCallId, at: spool.written, lines });
+		this.#pumpUnlessBlocked();
+	}
+
+	#discardUpdate(toolCallId: string): void {
+		if (this.#spool) this.#spool.updates = this.#spool.updates.filter(update => update.toolCallId !== toolCallId);
+	}
+
 	#append(line: string): void {
-		const created = !this.#spool;
-		if (!this.#spool) {
-			const dir = TempDir.createSync("@omp-rpc-output-");
-			try {
-				const file = dir.join("output");
-				const handle = Bun.file(file);
-				const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-				this.#spool = { dir, file: handle, fd, read: 0, written: 0 };
-			} catch (error) {
-				dir.removeSync();
-				throw error;
-			}
-		}
-		const spool = this.#spool;
+		const spool = this.#openSpool();
 		const bytes = Buffer.from(line);
 		let offset = 0;
 		// Event callbacks cannot await a disk write without retaining an unbounded queue.
@@ -110,8 +147,27 @@ export class RpcOutputWriter {
 			offset += written;
 			spool.written += written;
 		}
-		// A spool opened while the last write() succeeded gets no `drain`; deliver it now.
-		if (created && !this.#blocked) void this.#pump();
+		this.#pumpUnlessBlocked();
+	}
+
+	#openSpool(): Spool {
+		if (this.#spool) return this.#spool;
+		const dir = TempDir.createSync("@omp-rpc-output-");
+		try {
+			const path = dir.join("output");
+			const file = Bun.file(path);
+			const fd = fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+			this.#spool = { dir, file, fd, read: 0, written: 0, updates: [], delivering: undefined };
+			return this.#spool;
+		} catch (error) {
+			dir.removeSync();
+			throw error;
+		}
+	}
+
+	/** A spool opened while the last write() succeeded gets no `drain`; deliver it now. */
+	#pumpUnlessBlocked(): void {
+		if (!this.#blocked) void this.#pump();
 	}
 
 	#onDrain = (): void => {
@@ -135,13 +191,22 @@ export class RpcOutputWriter {
 		try {
 			while (this.#spool && !this.#blocked && !this.#failure) {
 				const spool = this.#spool;
-				const end = Math.min(spool.written, spool.read + READ_BYTES);
-				const bytes = await spool.file.slice(spool.read, end).bytes();
-				if (this.#failure) break;
-				if (bytes.length !== end - spool.read) throw new Error("RPC output spool ended before delivery completed");
-				spool.read = end;
-				this.#write(bytes);
-				if (spool.read === spool.written) this.#removeSpool();
+				if (!spool.delivering && spool.updates[0]?.at === spool.read)
+					spool.delivering = spool.updates.shift()?.lines[Symbol.iterator]();
+				if (spool.delivering) {
+					const line = spool.delivering.next();
+					if (line.done) spool.delivering = undefined;
+					else this.#write(line.value);
+				} else {
+					const end = Math.min(spool.updates[0]?.at ?? spool.written, spool.read + READ_BYTES);
+					const bytes = await spool.file.slice(spool.read, end).bytes();
+					if (this.#failure) break;
+					if (bytes.length !== end - spool.read)
+						throw new Error("RPC output spool ended before delivery completed");
+					spool.read = end;
+					this.#write(bytes);
+				}
+				if (spool.read === spool.written && !spool.updates.length && !spool.delivering) this.#removeSpool();
 			}
 		} catch (error) {
 			this.#fail(error);

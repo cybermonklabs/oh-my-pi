@@ -418,7 +418,7 @@ export class RpcFrameEncoder {
 	 * Encode one logical frame into physical JSONL lines. Encoder bookkeeping runs
 	 * eagerly; only chunk emission is lazy, so a chunked result can be streamed to
 	 * stdout with backpressure without holding the whole transport in memory. The
-	 * returned iterable MUST be fully consumed exactly once.
+	 * returned iterable MUST be fully consumed exactly once, or dropped unread.
 	 */
 	encodeFrames(frame: object): Iterable<string> {
 		if (isRecord(frame) && frame.type === "agent_start") this.#streamedMessages = [];
