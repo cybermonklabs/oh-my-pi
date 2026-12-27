@@ -136,7 +136,7 @@ function makeFailingGuestContext(failure: Error): InteractiveModeContext {
 	return ctx;
 }
 function makeCancelledSwitchGuestContext(
-	switchSession: () => Promise<boolean>,
+	switchSession: (path: string, options?: { onFailureAfterCommit?: (message: string) => void }) => Promise<boolean>,
 	events: string[],
 ): InteractiveModeContext {
 	const ctx = {
@@ -180,13 +180,14 @@ function makeCancelledSwitchGuestContext(
 		ui: { requestRender: () => {} },
 		chatContainer: { clear: () => {}, disposeChildren: () => {} },
 		resetObserverRegistry: () => {},
-		renderInitialMessages: () => {},
+		renderInitialMessages: () => events.push("render"),
 		syncRunningSubagentBadge: () => {},
 		setCollabGuest: (guest: InteractiveModeContext["collabGuest"]) => {
 			Object.assign(ctx, { collabGuest: guest });
 		},
 		reloadTodos: () => Promise.resolve(),
 		showStatus: (status: string) => events.push(`status:${status}`),
+		showError: (message: string) => events.push(`error:${message}`),
 		updateEditorTopBorder: () => {},
 		updateEditorBorderColor: () => {},
 		collabGuest: undefined,
@@ -347,6 +348,26 @@ describe("collab chunked welcome (#3144)", () => {
 			expect(events.findIndex(event => event.startsWith("status:Joined collab session"))).toBeGreaterThan(
 				events.indexOf("host-thinking"),
 			);
+		} finally {
+			await guest.leave("test cleanup").catch(() => {});
+		}
+	});
+	it("shows a failure after the replica activation committed once the replica is rendered", async () => {
+		const events: string[] = [];
+		const failure = "Switched to session replica, but finishing the switch failed: injected failure after the commit";
+		const guest = new CollabGuestLink(
+			makeCancelledSwitchGuestContext(async (_path, options) => {
+				options?.onFailureAfterCommit?.(failure);
+				return true;
+			}, events),
+		);
+
+		try {
+			await guest.join(host.link);
+			const shown = events
+				.filter(event => event === "render" || event.startsWith("status:") || event.startsWith("error:"))
+				.map(event => (event.startsWith("status:Joined collab session") ? "status:Joined collab session" : event));
+			expect(shown).toEqual(["render", "status:Joined collab session", `error:${failure}`]);
 		} finally {
 			await guest.leave("test cleanup").catch(() => {});
 		}

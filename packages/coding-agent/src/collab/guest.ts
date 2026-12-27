@@ -565,7 +565,16 @@ export class CollabGuestLink {
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.
-		const switched = await this.#ctx.session.switchSession(replicaPath, { preserveLocalCwd: true, keepModel: true });
+		// A step that fails after the switch committed leaves the guest on the replica:
+		// it is shown once the replica's transcript is rendered, which would clear it.
+		const failedAfterCommit: string[] = [];
+		const switched = await this.#ctx.session.switchSession(replicaPath, {
+			preserveLocalCwd: true,
+			keepModel: true,
+			onFailureAfterCommit: message => {
+				failedAfterCommit.push(message);
+			},
+		});
 		if (switched === false) {
 			throw new Error("Collab replica activation was cancelled");
 		}
@@ -629,6 +638,7 @@ export class CollabGuestLink {
 		this.#ctx.showStatus(
 			pending.isResync ? `Reconnected to collab session${suffix}` : `Joined collab session${suffix}`,
 		);
+		for (const message of failedAfterCommit) this.#ctx.showError(message);
 	}
 
 	#armWelcomeTimer(): void {

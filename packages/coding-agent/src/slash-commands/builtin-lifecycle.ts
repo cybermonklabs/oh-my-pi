@@ -554,7 +554,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			try {
 				await runtime.ctx.handleResumeSession(target.session.path, { continuation: target.continuation });
 			} catch (error) {
-				// The picker reports a failed switch itself; `/resume <id>` has no picker.
+				// The picker reports a failed switch itself; `/resume <id>` has no picker. A switch that rejects left the
+				// session where it was; one that committed resolves, and handleResumeSession shows a failure after its commit.
 				runtime.ctx.showError(error instanceof Error ? error.message : String(error));
 			}
 		},

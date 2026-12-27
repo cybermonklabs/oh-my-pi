@@ -1074,9 +1074,8 @@ describe("a transition publishes the agent's journal only with that journal's me
 			}).toEqual({ seq, sameObjects: true, view: whole(a, A_WHOLE) });
 		});
 
-		it("a switch whose step after its commit fails stays on B: the publish is its last step that rolls back", async () => {
-			using tempDir = TempDir.createSync("@omp-binding-after-commit-");
-			const { b, session, peer } = await runA(tempDir);
+		/** Fail Bash's settle of the next transition that commits, the first step after the switch's commit. */
+		function failBashSettleAtCommit(): void {
 			const finish = BashRunner.prototype.finishSessionTransition;
 			spyOn(BashRunner.prototype, "finishSessionTransition").mockImplementation(function (
 				this: BashRunner,
@@ -1085,14 +1084,73 @@ describe("a transition publishes the agent's journal only with that journal's me
 				if (args[1]) throw new Error("injected failure after the commit");
 				return finish.apply(this, args);
 			});
+		}
+
+		/** The notices `session` emits from now on, as `<level>: <message>`. */
+		function noticesOf(session: AgentSession): string[] {
+			const notices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice") notices.push(`${event.level}: ${event.message}`);
+			});
+			return notices;
+		}
+
+		// The switch committed, so it resolves as committed and the failure is reported beside it: a rejection would
+		// tell the caller the session stayed on A, and the callers act on that (no re-render, no registry reset).
+		it("a switch whose step after its commit fails stays on B, resolves as committed and reports the failure: the publish is its last step that rolls back", async () => {
+			using tempDir = TempDir.createSync("@omp-binding-after-commit-");
+			const { b, session, peer } = await runA(tempDir);
+			failBashSettleAtCommit();
+			const notices = noticesOf(session);
+			let sessionChanges = 0;
+			session.registerSessionChangeCallback(() => {
+				sessionChanges++;
+			});
 			expect({
 				outcome: await outcomeOf(session.switchSession(b)),
 				manager: session.sessionManager.getSessionFile(),
 				view: await binding(peer),
+				// The steps after the one that failed still ran: the session id's observers heard of B.
+				sessionChanges,
+				notices,
 			}).toEqual({
-				outcome: "failed: injected failure after the commit",
+				outcome: "ran: true",
 				manager: b,
 				view: whole(b, [B_TEXT]),
+				sessionChanges: 1,
+				notices: [
+					`error: Switched to session ${session.sessionManager.getSessionId()}, but finishing the switch failed: injected failure after the commit`,
+				],
+			});
+		});
+
+		it("a switch whose host failure callback throws after its commit still resolves on B and reports the failure as a notice", async () => {
+			using tempDir = TempDir.createSync("@omp-binding-after-commit-callback-");
+			const { b, session, peer } = await runA(tempDir);
+			failBashSettleAtCommit();
+			const notices = noticesOf(session);
+			const handed: string[] = [];
+			const outcome = await outcomeOf(
+				session.switchSession(b, {
+					onFailureAfterCommit: message => {
+						handed.push(message);
+						throw new Error("the host's failure callback failed");
+					},
+				}),
+			);
+			const message = `Switched to session ${session.sessionManager.getSessionId()}, but finishing the switch failed: injected failure after the commit`;
+			expect({
+				outcome,
+				manager: session.sessionManager.getSessionFile(),
+				view: await binding(peer),
+				handed,
+				notices,
+			}).toEqual({
+				outcome: "ran: true",
+				manager: b,
+				view: whole(b, [B_TEXT]),
+				handed: [message],
+				notices: [`error: ${message}`],
 			});
 		});
 	});

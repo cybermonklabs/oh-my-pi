@@ -23367,12 +23367,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Reload the current session from disk.
 	 *
 	 * Intended for extension commands and headless modes to re-read the current session
-	 * file and re-emit session_switch hooks.
+	 * file and re-emit session_switch hooks. A step that fails after the reload committed
+	 * does not reject it: see {@link switchSession}.
 	 */
-	async reload(): Promise<void> {
+	async reload(options?: { onFailureAfterCommit?: (message: string) => void }): Promise<void> {
 		const sessionFile = this.sessionFile;
 		if (!sessionFile) return;
-		const switched = await this.switchSession(sessionFile);
+		const switched = await this.switchSession(sessionFile, options);
 		if (!switched) throw new Error("Session reload cancelled");
 	}
 	/**
@@ -23395,7 +23396,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a key, and its candidates serve) and the cooldowns it records (`model-cooldown`).
 	 * The requested model is written; the router serves it. A rolled-back switch puts
 	 * back the requested model, its candidates and the route that served them.
-	 * @returns true if switch completed, false if cancelled by hook or cwd change
+	 *
+	 * The switch commits at one step; once it has, the session runs the target. A
+	 * rejection means the session stayed on its own transcript (refused, or rolled
+	 * back). A step after the commit that fails does not undo it and does not reject:
+	 * the switch resolves true, and the failure is reported with it
+	 * (`onFailureAfterCommit`, else an `error` notice) once every step ran.
+	 * @returns true if the switch committed, false if cancelled by hook or cwd change
 	 */
 	switchSession(
 		sessionPath: string,
@@ -23415,6 +23422,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * `notice` event; for hosts that re-render the transcript after switching.
 			 */
 			onModelFallback?: (warning: string) => void;
+			/**
+			 * Receives, once the switch committed and every step after it ran, a message
+			 * for each of those steps that failed (the session runs the target and the
+			 * switch resolves true), instead of an `error` notice; for hosts that
+			 * re-render the transcript after switching.
+			 */
+			onFailureAfterCommit?: (message: string) => void;
 		},
 	): Promise<boolean> {
 		return this.#enterSessionTransition("switch sessions", () => this.#switchSession(sessionPath, options));
@@ -24003,47 +24017,103 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Past the rollback boundary the target is the conversation the session runs: its id stays, also if a step
 		// below throws (nothing below rolls the switch back), and the session admits messages addressed to it again.
-		instanceChange?.commit();
-		this.#bash.finishSessionTransition(bashTransition, true);
-		if (switchingToDifferentSession) this.#recordActivation();
+		// So the switch resolves as committed whatever a step below does: each step runs, also after one before it
+		// threw, and one that throws is reported with the commit, never as a rejection, which tells a caller the
+		// session stayed where it was.
+		const failedAfterCommit: unknown[] = [];
+		const settle = (step: () => void): void => {
+			try {
+				step();
+			} catch (error) {
+				failedAfterCommit.push(error);
+			}
+		};
+		settle(() => instanceChange?.commit());
+		settle(() => this.#bash.finishSessionTransition(bashTransition, true));
+		if (switchingToDifferentSession) settle(() => this.#recordActivation());
 		// Committed: what the switch set aside or took over for the outgoing session is retired now, and the
 		// target's state that a rollback would not have undone is written.
-		providerStaging?.commit();
-		if (outgoingWork) this.#retireOwnAsyncWork(outgoingWork, plainTurnAbortReason("stop"));
-		if (clearsToolState) this.#clearSessionScopedToolState();
-		this.#restoreRecordedCooldowns();
-		this.#reseedTokenRate();
-		this.#advisors.resetSessionState({ preserveCost: true });
+		settle(() => providerStaging?.commit());
+		settle(() => {
+			if (outgoingWork) this.#retireOwnAsyncWork(outgoingWork, plainTurnAbortReason("stop"));
+		});
+		if (clearsToolState) settle(() => this.#clearSessionScopedToolState());
+		settle(() => this.#restoreRecordedCooldowns());
+		settle(() => this.#reseedTokenRate());
+		settle(() => this.#advisors.resetSessionState({ preserveCost: true }));
 		// Keep the old reservations during rollback; the target is committed now,
 		// so the snapshotted old queues can no longer be restored.
-		this.#releaseTtsrReservations(previousSteeringMessages);
-		this.#releaseTtsrReservations(previousFollowUpMessages);
-		this.#discardInputReservations(previousSteeringMessages);
-		this.#discardInputReservations(previousFollowUpMessages);
-		this.#releaseHeldQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
+		settle(() => this.#releaseTtsrReservations(previousSteeringMessages));
+		settle(() => this.#releaseTtsrReservations(previousFollowUpMessages));
+		settle(() => this.#discardInputReservations(previousSteeringMessages));
+		settle(() => this.#discardInputReservations(previousFollowUpMessages));
+		settle(() => this.#releaseHeldQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]));
 		if (previousSessionState.sessionId !== this.sessionManager.getSessionId()) {
 			this.#notifySessionChangeCallbacks();
 		}
-		generationChange.settle();
+		settle(() => generationChange.settle());
 		// Past the rollback window: the records this switch cleared are not coming back, so
 		// settle them as newSession does: discard a background delivery's receipt among them, and
 		// an end an earlier run left open for a turn one of them promised. Before this point a
 		// rollback would restore them and they still wake.
 		this.#ircRollbackSnapshots.delete(previousIrcPending);
 		this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
-		this.#settleDiscardedIrcRecords(previousIrcPending);
+		settle(() => this.#settleDiscardedIrcRecords(previousIrcPending));
 		// The commit callback runs once the generation settled: it may dispose the session, whose disposal waits for the
 		// kept events' write, which can wait for that generation.
 		if (commitReconcileOwed) await this.#runSessionCommitReconciler("committed", sessionPath);
 		// The kept events are written once the generation settled: a reload journals them through its own manager,
 		// whose persistence can wait for that generation.
-		await outgoingEventsWritten;
+		try {
+			await outgoingEventsWritten;
+		} catch (error) {
+			failedAfterCommit.push(error);
+		}
 		// After the rollback window: a host callback that throws here cannot roll the switch back.
-		if (modelFallbackWarning) {
-			if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
-			else this.emitNotice("warning", modelFallbackWarning);
+		const fallbackWarning = modelFallbackWarning;
+		if (fallbackWarning) {
+			settle(() => {
+				if (options?.onModelFallback) options.onModelFallback(fallbackWarning);
+				else this.emitNotice("warning", fallbackWarning);
+			});
+		}
+		for (const error of failedAfterCommit) {
+			this.#reportFailureAfterSwitchCommit(error, switchingToDifferentSession, sessionPath, options);
 		}
 		return true;
+	}
+
+	/**
+	 * Tell the user about a step that failed after a switch or reload committed: the session runs the target, and the
+	 * switch resolves as committed. The message goes to the switch's `onFailureAfterCommit`, or is an `error` notice
+	 * when there is none or it throws.
+	 */
+	#reportFailureAfterSwitchCommit(
+		error: unknown,
+		switchingToDifferentSession: boolean,
+		sessionPath: string,
+		options: Parameters<AgentSession["switchSession"]>[1],
+	): void {
+		logger.warn("A step after the session switch committed failed", {
+			targetSessionFile: sessionPath,
+			error: String(error),
+		});
+		const cause = error instanceof Error ? error.message : String(error);
+		const message = switchingToDifferentSession
+			? `Switched to session ${this.sessionManager.getSessionId()}, but finishing the switch failed: ${cause}`
+			: `Reloaded the session, but finishing the reload failed: ${cause}`;
+		if (options?.onFailureAfterCommit) {
+			try {
+				options.onFailureAfterCommit(message);
+				return;
+			} catch (callbackError) {
+				logger.warn("The session switch's onFailureAfterCommit callback threw", {
+					targetSessionFile: sessionPath,
+					error: String(callbackError),
+				});
+			}
+		}
+		this.emitNotice("error", message);
 	}
 
 	/**

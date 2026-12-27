@@ -330,10 +330,14 @@ export class ExtensionUiController {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			waitForIdle: () => this.ctx.session.agent.waitForIdle(),
 			reload: async () => {
-				await this.ctx.session.reload();
+				// The re-render below clears a notice the session emitted while the reload ran, so a step that failed
+				// after the reload committed is taken here and shown after it.
+				const failedAfterCommit: string[] = [];
+				await this.ctx.session.reload({ onFailureAfterCommit: message => failedAfterCommit.push(message) });
 				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 				await this.ctx.reloadTodos();
 				this.ctx.showStatus("Reloaded session");
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -404,9 +408,14 @@ export class ExtensionUiController {
 				await this.ctx.prepareSessionSwitch();
 				this.clearHookWidgets();
 				let modelFallbackWarning: string | undefined;
+				// Shown after the re-render below, which would clear the notice the session emits without this.
+				const failedAfterCommit: string[] = [];
 				const result = await this.ctx.session.switchSession(sessionPath, {
 					onModelFallback: warning => {
 						modelFallbackWarning = warning;
+					},
+					onFailureAfterCommit: message => {
+						failedAfterCommit.push(message);
 					},
 				});
 				if (!result) {
@@ -416,6 +425,7 @@ export class ExtensionUiController {
 				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 				await this.ctx.reloadTodos();
 				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 				return { cancelled: false };
 			},
 		};
@@ -581,10 +591,13 @@ export class ExtensionUiController {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			waitForIdle: () => this.ctx.session.agent.waitForIdle(),
 			reload: async () => {
-				await this.ctx.session.reload();
+				// As above: a step that failed after the reload committed is shown after the re-render.
+				const failedAfterCommit: string[] = [];
+				await this.ctx.session.reload({ onFailureAfterCommit: message => failedAfterCommit.push(message) });
 				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 				await this.ctx.reloadTodos();
 				this.ctx.showStatus("Reloaded session");
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -652,9 +665,14 @@ export class ExtensionUiController {
 				await this.ctx.prepareSessionSwitch();
 				this.clearHookWidgets();
 				let modelFallbackWarning: string | undefined;
+				// As above: a step that failed after the switch committed is shown after the re-render.
+				const failedAfterCommit: string[] = [];
 				const result = await this.ctx.session.switchSession(sessionPath, {
 					onModelFallback: warning => {
 						modelFallbackWarning = warning;
+					},
+					onFailureAfterCommit: message => {
+						failedAfterCommit.push(message);
 					},
 				});
 				if (!result) {
@@ -663,6 +681,7 @@ export class ExtensionUiController {
 				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 				await this.ctx.reloadTodos();
 				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 				return { cancelled: false };
 			},
 		};

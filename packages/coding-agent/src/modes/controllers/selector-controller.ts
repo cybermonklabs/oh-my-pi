@@ -2146,6 +2146,9 @@ export class SelectorController {
 		// AgentSession owns the transaction. It restores the complete source state
 		// if applying the target project's cwd fails, including in-memory sessions.
 		let modelFallbackWarning: string | undefined;
+		// A step that failed after the switch committed: the session is on the target, so the transcript is
+		// re-rendered for it and the failure is shown after that, as the fallback warning is.
+		const failedAfterCommit: string[] = [];
 		// Shown after the re-render below, which would clear it; a switch that does not
 		// commit renders nothing more, so a rollback's warning shows at once.
 		let memoryWarning: string | undefined;
@@ -2162,6 +2165,9 @@ export class SelectorController {
 				},
 				onModelFallback: warning => {
 					modelFallbackWarning = warning;
+				},
+				onFailureAfterCommit: message => {
+					failedAfterCommit.push(message);
 				},
 			});
 		} finally {
@@ -2187,6 +2193,7 @@ export class SelectorController {
 		if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
 		if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
 		if (memoryWarning) this.ctx.showWarning(memoryWarning);
+		for (const message of failedAfterCommit) this.ctx.showError(message);
 		return true;
 	}
 
