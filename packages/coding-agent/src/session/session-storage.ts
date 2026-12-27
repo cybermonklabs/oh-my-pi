@@ -1672,9 +1672,91 @@ interface UncopiedJournalMark {
 	source: string;
 }
 
+/** A file a copy, a move or a mark of a session's artifacts tree places, as the store spells each side. */
+export interface TreeFilePlacement {
+	from: string;
+	to: string;
+}
+
+/** A source directory or key range a listing could not read, with the error it gave. */
+export interface UnreadTreeSource {
+	directory: string;
+	error: Error;
+}
+
+/**
+ * Where a copy, a move or a mark of the tree under `fromDir` places every file the store holds under it whose
+ * name matches `pattern`. One mapping for all three, so a mark stands exactly where the copy's journal would
+ * have stood and never where another journal already is: a store that keeps keys by their spelling gives the
+ * keys of the four ranges {@link artifactsTreeKeys} reads, whichever session's key spells them, each placed by
+ * its rest under `toDir`'s own prefix; file storage walks the directory, placing each file by its path relative
+ * to `fromDir`.
+ *
+ * `unreadable` says what a failed listing means to the caller. A copy and a move take `throw`: a tree they
+ * cannot list is a tree they cannot copy, and a short copy that reported nothing is the loss this file exists
+ * to prevent. A mark takes `report`: it is itself the report of a failure, so each directory it could not read
+ * comes back in `unread` to be marked under a derived name, and a key range it could not read falls back to the
+ * walk, which answers from what the store has loaded — the stale listing left by a failed refresh still names
+ * journals whose loss is worth marking.
+ */
+export function treeFilePlacements(
+	storage: SessionStorage,
+	fromDir: string,
+	toDir: string,
+	pattern: string,
+	unreadable: "throw" | "report" = "throw",
+): { placements: TreeFilePlacement[]; unread: UnreadTreeSource[] } {
+	const unread: UnreadTreeSource[] = [];
+	const ownTo = artifactsKeyPrefix(toDir);
+	const listUnder = storage.listUnderSync?.bind(storage);
+	if (listUnder) {
+		let rangeFailed: Error | undefined;
+		const placements = artifactsTreeKeys(storage, fromDir, prefix => {
+			try {
+				return listUnder(prefix, pattern);
+			} catch (err) {
+				if (unreadable === "throw") throw err;
+				rangeFailed ??= toError(err);
+				return [];
+			}
+		})
+			.map(({ key, rest }) => ({ from: key, to: `${ownTo}${rest}` }))
+			// A key already where it would go (a move from a relative key onto the absolute key it resolves to) stays.
+			.filter(({ from, to }) => from !== to);
+		if (rangeFailed) {
+			// The ranges are unreadable; the walk reads the same loaded keys by their resolved directory, and each
+			// one it names is placed by its path below the source, which is where the copy would have placed it.
+			const held = new Set(placements.map(placement => placement.from));
+			const walked: string[] = [];
+			listStoredJournals(storage, fromDir, walked, unread, pattern);
+			const resolved = path.resolve(fromDir);
+			for (const key of walked) {
+				if (held.has(key)) continue;
+				placements.push({ from: key, to: `${ownTo}${path.relative(resolved, path.resolve(key))}` });
+			}
+		}
+		return { placements, unread };
+	}
+	const keys: string[] = [];
+	listStoredJournals(storage, fromDir, keys, unread, pattern);
+	if (unreadable === "throw" && unread.length > 0) throw unread[0].error;
+	return { placements: keys.map(from => ({ from, to: path.join(toDir, path.relative(fromDir, from)) })), unread };
+}
+
 /**
  * Leave an empty journal where a named source journal could not be copied. An unlisted source directory gets a
  * separate journal, since the names of the missing journals are unknown. Neither publishes a spend summary.
+ *
+ * Each mark goes where the copy's journal would have gone ({@link treeFilePlacements}), read from the scope the
+ * copy read: a nested journal's mark belongs at the same depth under the destination, and taking its basename
+ * instead would read the root journal of that name as the one that survived and report a loss as no loss.
+ *
+ * A refresh that fails leaves a stale listing, not no listing: every journal it still names is marked, and the
+ * destination is returned unmarked besides, since what the refresh would have added is what nobody can name. A
+ * mark in the tree outlives this process; a caller's own record of the tree does not.
+ *
+ * A compressed journal gets a mark of a derived name, never one of its own: an empty file named `.jsonl.gz` is
+ * no gzip stream, and a reader would meet a corrupt archive where this leaves a journal with no spend summary.
  */
 export async function markUncopiedJournals(
 	storage: SessionStorage,
@@ -1682,21 +1764,25 @@ export async function markUncopiedJournals(
 	to: string,
 ): Promise<{ unmarked: string[] }> {
 	const copyId = crypto.randomUUID();
-	const keys: string[] = [];
-	const unread: string[] = [];
 	const unmarked: string[] = [];
 	try {
-		await storage.refresh?.(artifactsTreeScope(from, to));
+		await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(from), to));
 	} catch (err) {
 		logger.warn("Session journal tree not refreshed before marking", { from, to, error: toError(err).message });
-		return { unmarked: [to] };
+		unmarked.push(to);
 	}
-	listStoredJournals(storage, from, from, keys, unread);
-	// The key as the store gave it, with the source tree's prefix replaced by the destination's: a key-indexed
-	// store keeps a key exactly as written, so `src/./W.jsonl` and `src/W.jsonl` are two journals, and joining
-	// their parts through `path` would make them one and mark only one of the two.
-	for (const key of keys) {
-		const target = `${to}${key.startsWith(from) ? key.slice(from.length) : path.sep + path.basename(key)}`;
+	// A listing that throws leaves the mark no names to stand for, so the whole source reads as the unread
+	// directory it is: one mark of a derived name below, rather than an exception that marks nothing at all.
+	const selected = (pattern: string): { placements: TreeFilePlacement[]; unread: UnreadTreeSource[] } => {
+		try {
+			return treeFilePlacements(storage, from, to, pattern, "report");
+		} catch (err) {
+			logger.debug("Session journal tree not listed while marking", { from, to, error: toError(err).message });
+			return { placements: [], unread: [{ directory: from, error: toError(err) }] };
+		}
+	};
+	const { placements, unread } = selected("*.jsonl");
+	for (const { from: key, to: target } of placements) {
 		const mark: UncopiedJournalMark = { type: "uncopied-journal", copyId, cause: "missing-journal", source: key };
 		try {
 			if (await storage.exists(target)) {
@@ -1721,11 +1807,58 @@ export async function markUncopiedJournals(
 			unmarked.push(target);
 		}
 	}
-	for (const directory of unread) {
+	const compressed = selected(COMPRESSED_JOURNAL_PATTERN).placements;
+	for (const { from: key, to: target } of compressed) {
+		try {
+			if (await storage.exists(target)) continue;
+		} catch (err) {
+			logger.debug("Uncopied compressed journal not inspected", { target, error: toError(err).message });
+			unmarked.push(target);
+			continue;
+		}
+		const left = await markUnreadDirectory(storage, to, key, from, copyId, "missing-journal");
+		if (left !== undefined) unmarked.push(left);
+	}
+	for (const { directory } of unread) {
 		const target = await markUnreadDirectory(storage, to, directory, from, copyId);
 		if (target !== undefined) unmarked.push(target);
 	}
 	return { unmarked };
+}
+
+/** A journal `gc` compressed: no reader of `*.jsonl` lists it, and a copy that loses it loses a transcript. */
+const COMPRESSED_JOURNAL_PATTERN = "*.jsonl.gz";
+
+/**
+ * Whether `to` holds, for every journal the store lists under `from`, that journal rather than a mark or
+ * nothing: what a copy that lost nothing leaves. A source directory the walk could not read, a missing target,
+ * a target an uncopied mark still stands at (an empty journal under its `.uncopied` sidecar), a target that is
+ * no regular file, and any error answer false — a check that cannot see the tree never reports it whole.
+ */
+export async function treeJournalsAllCopied(storage: SessionStorage, from: string, to: string): Promise<boolean> {
+	try {
+		await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(from), to));
+		for (const pattern of ["*.jsonl", COMPRESSED_JOURNAL_PATTERN]) {
+			const { placements, unread } = treeFilePlacements(storage, from, to, pattern, "report");
+			if (unread.length > 0) return false;
+			for (const { from: key, to: target } of placements) {
+				if (!(await storage.exists(target))) return false;
+				if (await storage.exists(`${target}.uncopied`)) return false;
+				if (
+					storage instanceof FileSessionStorage &&
+					fs.lstatSync(target, { throwIfNoEntry: false })?.isFile() !== true
+				) {
+					return false;
+				}
+				// An empty journal where the source holds bytes is the placeholder a mark leaves, not the journal.
+				if (storage.statSync(target).size === 0 && storage.statSync(key).size > 0) return false;
+			}
+		}
+		return true;
+	} catch (err) {
+		logger.debug("Session journal tree copy not checked", { from, to, error: toError(err).message });
+		return false;
+	}
 }
 
 /** The absence precondition protects the journal of a writer that reached this name first. */
@@ -1827,29 +1960,39 @@ export function markUncarriedJournal(storage: SessionStorage, to: string, source
 }
 
 /**
- * Each journal `storage` holds under `root`, at any depth, as the store spells it, into `keys`; each directory it
- * could not list into `unread`. The same listing the status line reads, so what it cannot see here it cannot see
- * there either.
+ * Mark, in the directory `to`, that the source a copy was to read could not be resolved: its tree was never
+ * listed, so no journal of it has a name here, and the mark takes a derived one ({@link markUnreadDirectory}).
+ * The tree then reads incomplete to every later reader of the store, which a record this process keeps cannot
+ * do. Returns the name the mark could not take, else undefined.
+ */
+export function markUnresolvedSource(storage: SessionStorage, to: string, source: string): Promise<string | undefined> {
+	return markUnreadDirectory(storage, to, source, path.dirname(source), crypto.randomUUID());
+}
+
+/**
+ * Each file `storage` holds under `directory`, at any depth, whose name matches `pattern`, as the store spells
+ * it, into `keys`; each directory it could not list into `unread`. The same listing the status line reads, so
+ * what it cannot see here it cannot see there either.
  */
 function listStoredJournals(
 	storage: SessionStorage,
-	root: string,
 	directory: string,
 	keys: string[],
-	unread: string[],
+	unread: UnreadTreeSource[],
+	pattern: string,
 ): void {
 	let files: string[];
 	let dirs: string[];
 	try {
-		files = storage.listFilesSync(directory, "*.jsonl");
+		files = storage.listFilesSync(directory, pattern);
 		dirs = storage.listDirsSync(directory);
 	} catch (err) {
-		unread.push(directory);
+		unread.push({ directory, error: toError(err) });
 		logger.debug("Session journal directory not listed while marking", { directory, error: toError(err).message });
 		return;
 	}
 	keys.push(...files);
-	for (const name of dirs) listStoredJournals(storage, root, `${directory}${path.sep}${name}`, keys, unread);
+	for (const name of dirs) listStoredJournals(storage, `${directory}${path.sep}${name}`, keys, unread, pattern);
 }
 
 /** How many derived names a mark tries before it reports that it cannot be made. */

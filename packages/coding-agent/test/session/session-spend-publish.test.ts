@@ -1435,7 +1435,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 	);
 
 	it.each(MEMORY_STORES.filter(store => store.kind === "file" || store.kind === "sqlite").map(s => [s.kind, s.url]))(
-		"persists one copy identity across journal and directory markers on %s storage",
+		"persists one copy identity across the markers of one pass on %s storage",
 		async (kind, url) => {
 			const { storage, dir } = await openStore(kind, url);
 			const from = path.join(dir, "src");
@@ -1461,7 +1461,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			const journals = await listTreeJournals(storage, `${to}.jsonl`);
 			expect(journals).toHaveLength(2);
 			expect(journals).toContain(target);
-			const derived = journals.find(file => file !== target)!;
+			const other = journals.find(file => file !== target)!;
 			const identity = JSON.parse(await storage.readText(`${target}.uncopied`));
 			expect(identity).toEqual({
 				type: "uncopied-journal",
@@ -1469,16 +1469,30 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				cause: "missing-journal",
 				source,
 			});
-			expect(JSON.parse(await storage.readText(derived))).toEqual({
-				type: "uncopied-journal",
-				copyId: identity.copyId,
-				cause: "unreadable-directory",
-				source: unreadable,
-			});
+			if (kind === "file") {
+				// The walk could not read `Nested`, so no journal of it has a name here: its mark takes a derived
+				// one and stands for the directory.
+				expect(JSON.parse(await storage.readText(other))).toEqual({
+					type: "uncopied-journal",
+					copyId: identity.copyId,
+					cause: "unreadable-directory",
+					source: unreadable,
+				});
+			} else {
+				// A key-indexed store answers from what it loaded, so the nested journal has a name here: its mark
+				// takes that name at the depth the copy would have placed it, with its identity in the sidecar.
+				expect(other).toBe(path.join(to, "Nested", "Child.jsonl"));
+				expect(JSON.parse(await storage.readText(`${other}.uncopied`))).toEqual({
+					type: "uncopied-journal",
+					copyId: identity.copyId,
+					cause: "missing-journal",
+					source: path.join(unreadable, "Child.jsonl"),
+				});
+			}
 			expect(await storage.readSpend!(journals)).toEqual(
 				new Map([
 					[target, undefined],
-					[derived, undefined],
+					[other, undefined],
 				]),
 			);
 		},

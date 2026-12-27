@@ -197,11 +197,13 @@ it("warns and holds a filesystem fork pending when its source symlink cannot be 
 	const warn = spyOn(logger, "warn");
 	await copySessionArtifacts(alias, bad, storage);
 	expect(denied).toHaveBeenCalledWith(alias);
-	expect(await listTreeJournals(storage, bad)).toEqual([]);
+	const tree = await listTreeJournals(storage, bad);
 	expect({
 		pending: artifactsCopyPending(bad),
 		warned: warn.mock.calls.some(([, data]) => data?.error === "source symlink resolution was denied"),
-	}).toEqual({ pending: true, warned: true });
+		// The tree carries the report as well: one mark of a derived name, which outlives this process.
+		marked: tree.length === 1 && /\/uncopied-[0-9a-f]{8}\.jsonl$/.test(tree[0] ?? ""),
+	}).toEqual({ pending: true, warned: true, marked: true });
 });
 
 it("warns and marks an in-memory journal when the destination writer reports ENOENT", async () => {

@@ -249,6 +249,8 @@ import {
 	moveSpendSidecar,
 	notJournalOrSidecar,
 	removeSpendSidecar,
+	markUnresolvedSource,
+	treeJournalsAllCopied,
 } from "./session-storage";
 import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
 import {
@@ -528,9 +530,7 @@ const artifactsCopiedListeners = new Set<(sessionFile: string) => void>();
  * mark is whatever that storage lists: a file on file storage, a row on a key-indexed one. That is what makes it
  * incomplete to every reader of the tree — in this process and in any later one, and under any rename the session
  * takes — rather than to readers of one backend. A mark made on disk would be invisible to the listing a keyed
- * store's reader uses, and a process-local mark could not survive at all: it is keyed to the path the session
- * had, and a `/move` or a second fork copies the short tree to a new path, where the copy succeeds, nothing is
- * marked, and the label clears over a total that already lost spend.
+ * store's reader uses.
  */
 export function artifactsCopyPending(sessionFile: string): boolean {
 	const key = path.resolve(sessionFile);
@@ -542,6 +542,15 @@ export function artifactsCopyPending(sessionFile: string): boolean {
  * is its fallback, each covering what the other cannot: the mark survives this process, a rename, a `/move` and a
  * second fork, and this survives the storage being unable to take it — which is the same disk or the same
  * unreachable store that made the copy fail in the first place, so the two fail together by construction.
+ *
+ * What this holds, it holds for the tree rather than for a path: a `/move` carries it to the path the session
+ * moved to (`#notifySessionRelocated`), and a copy out of a held tree hands it to the destination, which is no
+ * more complete than the tree it was filled from. It is released where a later copy sees the destination hold
+ * every journal its source holds (`treeJournalsAllCopied`), so a tree that was repaired stops reading as short.
+ *
+ * **A restart loses it**: nothing outside this process records a loss whose mark the storage refused, and the
+ * storage is the only place a later process could read one from. The tree then reads as whole, as it did before
+ * any of this. That is the limit of a fallback for a failure of the only durable medium there is.
  */
 const artifactsCopyUnmarked = new Set<string>();
 
@@ -564,11 +573,16 @@ async function copySessionArtifactsNow(
 	try {
 		realSource = await fs.promises.realpath(sourceSessionFile);
 	} catch (error) {
-		if (!isEnoent(error)) {
+		// A link whose target is gone is no absent source: the tree beside that target can be there still, and a
+		// copy that passed over it in silence would leave the destination short and reading as the whole of it.
+		// Only a path that holds nothing — no file, no link — is the absence a fork may skip quietly.
+		const dangling = isEnoent(error) && fs.lstatSync(sourceSessionFile, { throwIfNoEntry: false }) !== undefined;
+		if (!isEnoent(error) || dangling) {
 			sourceResolutionFailed = true;
 			logger.warn("Failed to resolve session artifacts source", {
 				sourceSessionFile,
 				destinationSessionFile,
+				dangling,
 				error: toError(error).message,
 			});
 		}
@@ -583,8 +597,25 @@ async function copySessionArtifactsNow(
 	// One stored tree for both keys: nothing to copy. On a store that keeps keys as given, a relative key's tree
 	// copies to the absolute key it resolves to, while the one directory on disk both name is left as it is.
 	if (sameSessionKey(storage, sourceStoredDir, destinationArtifactsDir)) return;
+	const destination = path.resolve(destinationSessionFile);
+	// A copy out of a tree that is itself short carries the shortfall: a destination is no more complete than the
+	// source it was filled from. Where the source's own loss is marked in its tree the mark travels with the tree
+	// and needs nothing here; this covers the tree whose mark could not be written, which is the only reason a
+	// session is held below.
+	const sourceHeldShort = artifactsCopyUnmarked.has(path.resolve(sourceSessionFile));
+	if (sourceHeldShort) artifactsCopyUnmarked.add(destination);
 	if (sourceResolutionFailed) {
-		artifactsCopyUnmarked.add(path.resolve(destinationSessionFile));
+		artifactsCopyUnmarked.add(destination);
+		// The tree carries the report as well: a source nothing could resolve has journals nobody can name, and
+		// a mark of a derived name says so to every later reader of the store, where this process's own record
+		// ends with the process. The label stands whether or not the mark could be written.
+		const left = await markUnresolvedSource(storage, destinationArtifactsDir, sourceSessionFile).catch(err => {
+			logger.debug("Unresolved fork source not marked", { destinationArtifactsDir, error: toError(err).message });
+			return destinationArtifactsDir;
+		});
+		if (left !== undefined) {
+			logger.warn("An unresolved fork source could not be marked", { destinationArtifactsDir, unmarked: left });
+		}
 		if (storage instanceof FileSessionStorage) return;
 	}
 	/** Whether any copier below could not do all of its work: the tree is then marked once, at the end. */
@@ -686,11 +717,26 @@ async function copySessionArtifactsNow(
 			// staged write alike. Without this the tree would read complete and exact while it is short, which is
 			// the loss the mark exists to report going unreported. Said at `warn`, as every copy failure beside it
 			// is, and held in this process as well, so the label stands here until the tree is marked for good.
-			artifactsCopyUnmarked.add(path.resolve(destinationSessionFile));
+			artifactsCopyUnmarked.add(destination);
 			logger.warn("Some lost session journals could not be marked", {
 				destinationArtifactsDir,
 				unmarked,
 			});
+		}
+	} else if (
+		transcripts === "include" &&
+		!sourceHeldShort &&
+		!sourceResolutionFailed &&
+		artifactsCopyUnmarked.has(destination)
+	) {
+		// The opposite loss to the one above, and this fallback's own: a tree that is whole reading as pending
+		// for the rest of the process, which no later copy, listing or restart of the tracker would ever undo.
+		// A copy that failed nowhere may end the hold an earlier one left — against the tree, never against its
+		// own result: the destination is released only where it is seen to hold every journal its source holds,
+		// each as a journal rather than as a mark ({@link treeJournalsAllCopied}), so a tree still missing one
+		// stays held. A source that is itself held short releases nothing: its shortfall is what this inherited.
+		if (await treeJournalsAllCopied(storage, sourceStoredDir, destinationArtifactsDir)) {
+			artifactsCopyUnmarked.delete(destination);
 		}
 	}
 }
@@ -3921,6 +3967,10 @@ export class SessionManager {
 
 	#notifySessionRelocated(from: string | undefined, to: string | undefined): void {
 		if (from === undefined || to === undefined || from === to) return;
+		// The tree went with the journal, so a hold on it goes too: this is the one file change that moves a
+		// session's artifacts rather than copying them or leaving them where they were.
+		const held = path.resolve(from);
+		if (artifactsCopyUnmarked.delete(held)) artifactsCopyUnmarked.add(path.resolve(to));
 		for (const observer of [...this.#sessionRelocatedCallbacks]) {
 			this.#invokePersistenceObserver(() => observer(from, to), undefined);
 		}

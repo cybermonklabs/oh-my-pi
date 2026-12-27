@@ -25,7 +25,6 @@ import { SESSION_TITLE_SLOT_BYTES, type SessionHeader } from "./session-entries"
 import { adoptedSessionHeader, transcriptByteChunks } from "./session-loader";
 import {
 	artifactsKeyPrefix,
-	artifactsTreeKeys,
 	artifactsTreeScope,
 	artifactsTreeStems,
 	FileSessionStorage,
@@ -37,6 +36,7 @@ import {
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
+	treeFilePlacements,
 } from "./session-storage";
 import { parseTitleSlotFromContent, titleUpdateFromSlot } from "./session-title-slot";
 
@@ -51,7 +51,7 @@ export function artifactsDirectoryFor(sessionFile: string | undefined): string |
  * lists each directory by its resolved path, so a key-indexed storage gives
  * every loaded key, whatever its spelling, whose directory resolves into the
  * tree. A copy and a move select their keys otherwise (see
- * {@link treePlacements}).
+ * {@link treeFilePlacements}).
  */
 export function listTranscriptTree(storage: SessionStorage, dir: string, pattern = "*.jsonl"): string[] {
 	const found: string[] = [];
@@ -86,42 +86,13 @@ export function sameTranscriptFile(left: fs.Stats | undefined, right: fs.Stats |
 }
 
 /**
- * What a copy or a move from `fromDir` to `toDir` takes, each placed under
- * `toDir`. A storage that lists keys by prefix gives the keys of the four
- * ranges {@link artifactsTreeKeys} reads, whichever session's key spells them,
- * each placed by its rest under `toDir`'s own prefix; a draft or draft-only
- * marker the session holds at its own key wins over another spelling's, which
- * stays where it is. File storage walks the directory, as it always has.
- */
-function treePlacements(
-	storage: SessionStorage,
-	fromDir: string,
-	toDir: string,
-	pattern: string,
-): TranscriptPlacement[] {
-	const listUnder = storage.listUnderSync?.bind(storage);
-	if (!listUnder) {
-		return listTranscriptTree(storage, fromDir, pattern).map(from => ({
-			from,
-			to: path.join(toDir, path.relative(fromDir, from)),
-		}));
-	}
-	const ownTo = artifactsKeyPrefix(toDir);
-	return (
-		artifactsTreeKeys(storage, fromDir, prefix => listUnder(prefix, pattern))
-			.map(({ key, rest }) => ({ from: key, to: `${ownTo}${rest}` }))
-			// A key already where it would go (a move from a relative key onto the absolute key it resolves to) stays.
-			.filter(({ from, to }) => from !== to)
-	);
-}
-
-/**
  * Copy every file the storage holds under `fromDir` whose name matches
  * `pattern` (default: transcripts) to the same relative path under `toDir`:
- * what {@link treePlacements} selects. A key-indexed storage passes `*` so
+ * what {@link treeFilePlacements} selects. A key-indexed storage passes `*` so
  * the session's draft row goes too. A file already at the destination wins
  * unless it is an empty journal that the copy can fill with a guarded write.
- * Returns the files it copied.
+ * Returns the files it copied. A journal that fails costs that journal and
+ * no other: the pass goes on and raises the first failure at its end.
  */
 export async function copyTranscriptTree(
 	storage: SessionStorage,
@@ -134,13 +105,21 @@ export async function copyTranscriptTree(
 	// loaded its view; a tree copy that missed them would drop children. It
 	// reads every tree the copy selects from and the destination's.
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
-	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-		const placed = (await storage.exists(to))
-			? to.endsWith(".jsonl") && (await copyTranscriptIfSize(storage, from, to, 0))
-			: await copyTranscriptIfSize(storage, from, to, null);
-		if (!placed) continue;
-		copied.push({ from, to });
+	let failure: unknown;
+	for (const { from, to } of treeFilePlacements(storage, fromDir, toDir, pattern).placements) {
+		try {
+			const placed = (await storage.exists(to))
+				? to.endsWith(".jsonl") && (await copyTranscriptIfSize(storage, from, to, 0))
+				: await copyTranscriptIfSize(storage, from, to, null);
+			if (placed) copied.push({ from, to });
+		} catch (err) {
+			// One journal's failure costs that journal, never the journals after it: a destination that vanished
+			// under this one says nothing about the next. The first error is raised once the pass is over, so the
+			// caller still reads the tree as incomplete and marks it.
+			failure ??= err;
+		}
 	}
+	if (failure !== undefined) throw failure;
 	return copied;
 }
 
@@ -446,7 +425,7 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 /**
  * Move every file the storage holds under `fromDir` whose name matches
  * `pattern` to the same relative path under `toDir`: what
- * {@link treePlacements} selects. A key-indexed storage passes `*`: it keeps
+ * {@link treeFilePlacements} selects. A key-indexed storage passes `*`: it keeps
  * the session's unsent prompt draft (`draft.txt`) beside the subagent
  * transcripts, and no directory move carries its rows. Returns the files it
  * moved, so a later failed step can move them back with
@@ -472,7 +451,7 @@ export async function moveTranscriptTree(
 	const fileStorage = storage instanceof FileSessionStorage;
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	try {
-		for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
+		for (const { from, to } of treeFilePlacements(storage, fromDir, toDir, pattern).placements) {
 			if (!fileStorage && !storage.renameNoReplace && (await storage.exists(to))) continue;
 			if (allowPlacement && !(await allowPlacement({ from, to }, moved))) continue;
 			storage.ensureDirSync(path.dirname(to));
