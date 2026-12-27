@@ -274,7 +274,7 @@
     {"path": ".github/sami-checks/partial-skips.txt", "pinned": "whole file", "sha256": "1b930b562fe8e7bf5a33e34dd63279d447073935c337952cd54c58be78ad4555"},
     {"path": ".github/sami-checks/pi-shell-seconds.txt", "pinned": "whole file", "sha256": "d858f0dee19b421e71204d169479729fb267990845678e10412dc74cf7e03cb4"},
     {"path": ".github/sami-checks/rustfmt.sh", "pinned": "whole file", "sha256": "ae045122ead9ae4b875a4613fb4e4c0cbbef272e0d69b16087d9a7ee87f7e7ac"},
-    {"path": ".github/sami-checks/sc.py", "pinned": "whole file", "sha256": "417ba3c17f3b723cc48a5a2cfb21c66debd33ef4ba8df6357f53185fa15df1cc"},
+    {"path": ".github/sami-checks/sc.py", "pinned": "whole file", "sha256": "e58c76f1c8dc3a1c70f4389db240ce2ee60fbaf5fc23762205cffaad9d95a8c5"},
     {"path": ".github/sami-checks/set.sh", "pinned": "whole file", "sha256": "4817b2ba426779ba86691eb2213d52738159b7d922c41f4e2a381061b748e142"},
     {"path": ".github/sami-checks/skip-forms-not-markers.txt", "pinned": "whole file", "sha256": "e76d9e531515710a9ba67f4f38c9f36a7c9ba8e769f24c5d386240b4e10434b7"},
     {"path": ".github/sami-checks/subagent-memory.sh", "pinned": "whole file", "sha256": "1768aa85d34463be0bc0635cf2a380e409746cfe9dff7e1a4a5d5b5544c0aa52"},

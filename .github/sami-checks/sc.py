@@ -7306,29 +7306,30 @@ def selftest_in(d):
         got_.append((label, last.get("failed"), last.get("skipped")))
     check("record_retry of a case nextest retried itself whose last attempt printed a skip marker: a failure", got_,
           [(lbl, ["omp-builtins::z"], []) for lbl, _, _ in got_])
-    # Reading a retry stays linear in its output: one test printing many distinct skip lines costs in proportion to them.
     # Repeating each sample for at least 0.2 s of process CPU keeps 10 ms clock ticks from dominating
-    # the per-call estimate. Best-of-three samples reduce transient CPU-cost variation.
+    # the per-call estimate.
+    from time import process_time as cpu_clock
+
+    def call_cpu(work_):
+        """The CPU seconds of one call of WORK_: one sample, the mean of repeated calls."""
+        calls_, t0_ = 0, cpu_clock()
+        while True:
+            work_()
+            calls_ += 1
+            spent = cpu_clock() - t0_
+            if spent >= 0.2:
+                return spent / calls_
+
+    # Reading a retry stays linear in its output: one test printing many distinct skip lines costs in proportion to them.
+    # Best-of-three samples reduce transient CPU-cost variation.
     # At 8 times the lines, the 24-times CPU bound leaves room for overhead while rejecting dominant
     # quadratic work. The list-search control uses 1,000 and 8,000 lines to reduce the share of fixed
     # and linear overhead that could mask its quadratic work.
-    from time import process_time as cpu_clock
-
     def reading_cpu(n_):
         p_ = write("skips-many.log", ev("a", "ok") + ev("k", "ok", "".join(f"SKIP: case {i_}\n" for i_ in range(n_)))
                    + ev("q", "failed") + foot(2, 1))
         r_ = json.load(open(rj))
-        best = None
-        for _ in range(3):
-            calls_, t0_ = 0, cpu_clock()
-            while True:
-                retry_reading(r_, "k", p_, "101")
-                calls_ += 1
-                spent = cpu_clock() - t0_
-                if spent >= 0.2:
-                    break
-            best = spent / calls_ if best is None else min(best, spent / calls_)
-        return best
+        return min(call_cpu(lambda: retry_reading(r_, "k", p_, "101")) for _ in range(3))
 
     def reads_linearly(small_n, large_n):
         return reading_cpu(large_n) < 24 * reading_cpu(small_n)
@@ -8399,32 +8400,32 @@ def selftest_in(d):
                         "    at work (skipped:1:2)", "    at work (bin:1:2)skipped:1:2)", "    at work (bin:1:2) skipped: x",
                         "    at work (Skipping:1:2)", "    at retryUnlessSkipping (/w/a.ts:4:34)")
             if bun_frame(f)]), ([], []))
-    # Each part of the reader is linear in its input: each workload below, read at a size and at four times that size,
-    # takes at most eight times the CPU time (four for a linear reader, sixteen for a quadratic one; CPU time, so the
-    # box's load does not decide it) and under a second at the larger size, which is round 7's size: a frame line of
-    # 100,000 characters in any shape, a run of 100,000 digits before an excerpt, 20,000 errors with no excerpt in one
-    # window, a console line of 180,000 characters of `(pass) y ` and of `(fail) x (attempt 1) ` (round 5's frame pattern
-    # took 6.4 s on 80,000 characters of ` (a:1`; round 6's path rule 17 s on `a/` * 50,000 then a blank; round 7's
-    # result scan 3.95 s on the console line).
-    import time
+    # Each part of the reader is linear in its input: each workload below, read at a size and at sixteen times that size,
+    # takes at most 40 times the CPU time (about 16 for a linear reader, 256 for a quadratic one) and under three seconds at
+    # the larger size: a frame line of 100,000 characters in any shape, a run of 100,000 digits before an excerpt, 20,000
+    # errors with no excerpt in one window, a console line of 180,000 characters of `(pass) y ` and of
+    # `(fail) x (attempt 1) `. Three readers that were not linear took 6.4 s on 80,000 characters of ` (a:1`, 17 s on
+    # `a/` * 50,000 then a blank, and 3.95 s on the console line.
+    # 40 lies between the readings taken in a busy gVisor sandbox: this reader at most 22.75 by the CPU clock and 26 by wall
+    # time, and one that also scans to the end of a frame line from every 32nd character at least 70.25.
+    # The sizes are sampled in turn and compared by their sums, because gVisor's CPU clock can charge the same work half or
+    # twice its usual time for several samples in a row.
+    # Three seconds lies between the slowest workload's slowest reading there, 0.75 s for the errors with no excerpt, and
+    # the fastest of those three, 3.95 s.
     one_y = ({("ok", "y", ())}, set(), 0)
     for label, work in (
-            ("a frame line", lambda s: [bun_frame(b) for b in ("    at" + " (a:1" * 5000 * s, "    at" + " (a:1" * 5000 * s + ")",
-                                                                "    at " + "a/" * 12500 * s, "    at " + "1:" * 12500 * s,
-                                                                "    at " + "a/" * 12500 * s + " x:1",
-                                                                "    at " + "a/" * 12500 * s + " x:1:1",
-                                                                "    at x (" + "a/" * 12500 * s + " x:1)")]),
-            ("a run of digits before an excerpt", lambda s: [bun_joined_excerpt("1" * 25000 * s + "x", n) for n in (1, None)]),
-            ("errors with no excerpt", lambda s: bun_errors([p for k in range(5000 * s) for p in
+            ("a frame line", lambda s: [bun_frame(b) for b in ("    at" + " (a:1" * 1250 * s, "    at" + " (a:1" * 1250 * s + ")",
+                                                                "    at " + "a/" * 3125 * s, "    at " + "1:" * 3125 * s,
+                                                                "    at " + "a/" * 3125 * s + " x:1",
+                                                                "    at " + "a/" * 3125 * s + " x:1:1",
+                                                                "    at x (" + "a/" * 3125 * s + " x:1)")]),
+            ("a run of digits before an excerpt", lambda s: [bun_joined_excerpt("1" * 6250 * s + "x", n) for n in (1, None)]),
+            ("errors with no excerpt", lambda s: bun_errors([p for k in range(1250 * s) for p in
                                                               ((2 * k, "Error: boom"), (2 * k + 1, "      at /w/a.ts:1:1"))])),
             ("result lines in one console line", lambda s: bun_console(
-                "(pass) y " * 5000 * s + "\n" + "(fail) x (attempt 1) " * 2000 * s + "\n(pass) y [0.10ms]", one_y))):
-        times = []
-        for scale in (1, 4):
-            t0 = time.process_time()
-            work(scale)
-            times.append(time.process_time() - t0)
-        check(f"bun's reader in linear time: {label}", (times[1] < 1.0, times[1] <= 8 * max(times[0], 0.01)), (True, True))
+                "(pass) y " * 1250 * s + "\n" + "(fail) x (attempt 1) " * 500 * s + "\n(pass) y [0.10ms]", one_y))):
+        small, large = zip(*[(call_cpu(lambda: work(1)), call_cpu(lambda: work(16))) for _ in range(3)])
+        check(f"bun's reader in linear time: {label}", (min(large) < 3.0, sum(large) <= 40 * sum(small)), (True, True))
     # Which lines bun_errors takes out still decides what skip-lines reads (a line SKIP_WORD selects that no reader reads
     # fails it), though no mark: the console output of a failed attempt's excerpt-less error after a heading-shaped print
     # and a note, of an error with an excerpt of two lines, and of an error-shaped print before a case that passed at once.
