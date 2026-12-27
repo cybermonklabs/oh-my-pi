@@ -20,6 +20,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { isEnoent, logger, TempDir, toError } from "@oh-my-pi/pi-utils";
+import { isEexist } from "@oh-my-pi/pi-utils/fs-error";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { transcriptByteChunks } from "./session-loader";
 import {
@@ -290,6 +291,27 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 }
 
 /**
+ * Place one transcript at a free name under file storage. The hard link refuses a destination a writer took
+ * since the caller read it ({@link FileSessionStorage.moveJournalNoReplace}), which a reading before a rename
+ * cannot do. Where the kernel will not link at all — another device, a filesystem with no hard links, an entry
+ * the merge was already denied — the storage's rename is what is left to recover the transcript, and runs with
+ * the destination read one syscall earlier.
+ */
+async function placeTranscript(
+	storage: SessionStorage,
+	files: FileSessionStorage,
+	from: string,
+	to: string,
+): Promise<void> {
+	try {
+		await files.moveJournalNoReplace(from, to);
+	} catch (err) {
+		if (isEexist(err) || isEnoent(err)) throw err;
+		await storage.rename(from, to);
+	}
+}
+
+/**
  * Move every file the storage holds under `fromDir` whose name matches
  * `pattern` to the same relative path under `toDir`: what
  * {@link treePlacements} selects. A key-indexed storage passes `*`: it keeps
@@ -297,13 +319,16 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
  * transcripts, and no directory move carries its rows. Returns the files it
  * moved, so a later failed step can move them back with
  * {@link restoreTranscripts}. All or nothing: when one move fails, the ones
- * before it are moved back before the error is thrown. A storage with a
- * refusing rename never replaces nor skips a taken destination, whether it
- * was taken before the move, by another client while the move runs, or by an
- * earlier placement of this move (two spellings' children of one name): that
- * move fails with `EEXIST` naming it, so the session's tree never ends up
- * split or holding another session's child. Under file storage the directory
- * move already placed what it could. The recovery sweep takes remaining
+ * before it are moved back before the error is thrown. No destination is ever
+ * replaced, whether it was taken before the move, by another client while the
+ * move runs, or by an earlier placement of this move (two spellings' children
+ * of one name). A storage with a refusing rename fails with `EEXIST` naming
+ * it, so the session's tree never ends up split or holding another session's
+ * child; under file storage the transcript is published by hard link
+ * ({@link FileSessionStorage.moveJournalNoReplace}) and a destination taken
+ * since the reading above leaves that one transcript where it was, as a
+ * destination found occupied does. Under file storage the directory move
+ * already placed what it could. The recovery sweep takes remaining
  * transcripts with free, authorized destinations, using `allowPlacement`
  * to check ownership against the directory move and earlier recovered files.
  */
@@ -315,7 +340,8 @@ export async function moveTranscriptTree(
 	allowPlacement?: (placement: TranscriptPlacement, recovered: readonly TranscriptPlacement[]) => Promise<boolean>,
 ): Promise<TranscriptPlacement[]> {
 	const moved: TranscriptPlacement[] = [];
-	const fileStorage = storage instanceof FileSessionStorage;
+	const files = storage instanceof FileSessionStorage ? storage : undefined;
+	const fileStorage = files !== undefined;
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	try {
 		for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
@@ -327,15 +353,19 @@ export async function moveTranscriptTree(
 			if (allowPlacement && !(await allowPlacement({ from, to }, moved))) continue;
 			let fileIdentity: fs.Stats | undefined;
 			try {
-				if (fileStorage) {
+				if (files) {
 					fileIdentity = fs.lstatSync(from, { throwIfNoEntry: false });
 					// Inspect the directory entry itself, after the async ownership check.
-					// A dangling symlink is occupied too. The ordinary rename is not atomic with this check.
+					// A dangling symlink is occupied too. The check is a reading, not the
+					// guarantee: the publication below refuses a destination a writer takes
+					// between the two.
 					if (!fileIdentity || fs.lstatSync(to, { throwIfNoEntry: false })) continue;
-				}
-				await (storage.renameNoReplace ? storage.renameNoReplace(from, to) : storage.rename(from, to));
+					await placeTranscript(storage, files, from, to);
+				} else await (storage.renameNoReplace ? storage.renameNoReplace(from, to) : storage.rename(from, to));
 			} catch (err) {
 				if (isEnoent(err)) continue;
+				// The destination was taken after the reading above: that file stays, as one found there does.
+				if (files && isEexist(err)) continue;
 				throw err;
 			}
 			moved.push(fileIdentity ? { from, to, fileIdentity } : { from, to });
@@ -357,15 +387,17 @@ export async function moveTranscriptTree(
 
 /**
  * Move transcripts {@link moveTranscriptTree} moved back to where they were,
- * newest move first. With a refusing rename, a key another client wrote at an
- * old path since is kept: the restore fails with `EEXIST` there, leaving that
+ * newest move first. A path another client wrote since is kept, whichever
+ * storage holds it: the restore fails with `EEXIST` there, leaving that
  * transcript at its new path.
  */
 export async function restoreTranscripts(
 	storage: SessionStorage,
 	moved: readonly TranscriptPlacement[],
 ): Promise<void> {
+	const files = storage instanceof FileSessionStorage ? storage : undefined;
 	for (const { from, to } of [...moved].reverse()) {
-		await (storage.renameNoReplace ? storage.renameNoReplace(to, from) : storage.rename(to, from));
+		if (files) await placeTranscript(storage, files, to, from);
+		else await (storage.renameNoReplace ? storage.renameNoReplace(to, from) : storage.rename(to, from));
 	}
 }

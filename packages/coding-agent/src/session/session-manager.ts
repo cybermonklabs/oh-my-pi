@@ -278,6 +278,7 @@ import {
 	isSqlStoreError,
 	isWriterFault,
 	MemorySessionStorage,
+	publishesByCopy,
 	retryRacedRead,
 	SESSION_DRAFT_NAME,
 	SESSION_HEADER_PREFIX_BYTES,
@@ -9639,20 +9640,20 @@ export class SessionManager {
 	}
 
 	/**
-	 * Move a session transcript through the storage that holds it. A file
-	 * backend cannot rename across devices, so it falls back to a copy; a
-	 * `"move"` records that in the relocation, so appends that land while the
-	 * copy runs reach the destination too. Its rename is the one a writer may
-	 * meet mid-flight ({@link FileSessionStorage.moveClaimedJournal}), so it is
-	 * awaited rather than published under the file lock: `EXDEV` reaches the
-	 * copy below, and a write held by the fence does not wait on a lock this
-	 * call cannot release until the event loop runs it. On a storage with a
-	 * refusing rename neither a `"move"` nor a `"rollback"` replaces: a
-	 * destination (or, for a rollback, an old path) another client wrote since
-	 * fails with `EEXIST` and changes neither path. The relocation's phase is
-	 * `"renaming"` while the rename runs, then where it left the journal: the
-	 * destination of a `"move"` that landed or a `"rollback"` that failed, else
-	 * the source.
+	 * Move a session transcript through the storage that holds it. Neither a
+	 * `"move"` nor a `"rollback"` ever replaces: on a file backend the journal
+	 * is published by hard link ({@link FileSessionStorage.moveJournalNoReplace}),
+	 * on a storage with a refusing rename by that rename. A destination (or,
+	 * for a rollback, an old path) another client wrote since fails with
+	 * `EEXIST` and changes neither path. A destination a link cannot reach —
+	 * another device, a filesystem with no hard links — falls back to a copy
+	 * that publishes the same way; a `"move"` records that in the relocation,
+	 * so appends that land while the copy runs reach the destination too. The
+	 * publication is awaited rather than taken under the file lock: a write
+	 * the fence sends to either path must not wait, synchronously, for a move
+	 * only the event loop can finish. The relocation's phase is `"renaming"`
+	 * while it runs, then where it left the journal: the destination of a
+	 * `"move"` that landed or a `"rollback"` that failed, else the source.
 	 */
 	async #moveSessionFile(from: string, to: string, mode: "move" | "rollback"): Promise<void> {
 		const relocating = this.#sessionFileRelocating;
@@ -9661,11 +9662,10 @@ export class SessionManager {
 		try {
 			try {
 				if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to);
-				else if (this.#storage instanceof FileSessionStorage) await this.#storage.moveClaimedJournal(from, to);
+				else if (this.#storage instanceof FileSessionStorage) await this.#storage.moveJournalNoReplace(from, to);
 				else await this.#storage.rename(from, to);
 			} catch (error) {
-				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
-					throw error;
+				if (!(this.#storage instanceof FileSessionStorage) || !publishesByCopy(error)) throw error;
 				if (mode === "move" && relocating) relocating.copying = true;
 				await moveFileAcrossDevices(from, to);
 			}

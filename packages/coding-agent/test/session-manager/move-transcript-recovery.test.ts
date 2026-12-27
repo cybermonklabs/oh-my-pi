@@ -162,7 +162,11 @@ it.each([
 			linkSpy.mockRestore();
 			copySpy.mockRestore();
 		}
-		expect(blocked).toEqual(["link", `copy:${fs.constants.COPYFILE_EXCL}`]);
+		// The merge's link and its exclusive copy, then — where the sweep still has the entry to place — the
+		// sweep's own refusing publication, which the same denial refuses before it falls back to the rename.
+		// A foreign journal published at the destination is read before that, and the entry stays at the source.
+		const refusedByMerge = ["link", `copy:${fs.constants.COPYFILE_EXCL}`];
+		expect(blocked).toEqual(publishForeign ? refusedByMerge : [...refusedByMerge, "link"]);
 		expect(f.manager.getSessionFile()).toBe(f.destination);
 		expect(published).toBe(publishForeign !== undefined);
 		expect(await exported(f.destination, storage)).toEqual({
@@ -218,7 +222,7 @@ it.each([
 
 		expect(await Bun.file(path.join(f.destinationTree, "Worker.jsonl")).text()).toBe(live);
 		expect(await Bun.file(sourceJournal).exists()).toBe(false);
-		expect(attempts).toEqual(recover ? ["link", `copy:${fs.constants.COPYFILE_EXCL}`] : ["link"]);
+		expect(attempts).toEqual(recover ? ["link", `copy:${fs.constants.COPYFILE_EXCL}`, "link"] : ["link"]);
 		expect(await Bun.file(path.join(f.destinationTree, "Worker.jsonl.gz")).exists()).toBe(true);
 		const subSessions = await collectSubSessions(f.destination, { storage, includeCompressed: true });
 		expect(subSessions.Worker.header?.id).toBe("same-worker");

@@ -1008,10 +1008,15 @@ export async function recoverOrphanedBackups(sessionDir: string, storage: Sessio
 			candidates.set(primaryPath, { backup, mtimeMs });
 		}
 	}
+	const files = storage instanceof FileSessionStorage ? storage : undefined;
 	for (const [primaryPath, { backup }] of candidates) {
 		if (storage.existsSync(primaryPath)) continue;
 		try {
-			await storage.rename(backup, primaryPath);
+			// The reading above is one syscall old by now: the publication itself refuses a primary another
+			// writer published meanwhile, so a recovery never lands on a live journal.
+			if (files) await files.moveJournalNoReplace(backup, primaryPath);
+			else if (storage.renameNoReplace) await storage.renameNoReplace(backup, primaryPath);
+			else await storage.rename(backup, primaryPath);
 			logger.warn("Recovered orphaned session backup", {
 				sessionFile: primaryPath,
 				backupPath: backup,

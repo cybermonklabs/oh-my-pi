@@ -154,14 +154,22 @@ describe("SessionManager.moveTo", () => {
 		const destination = path.join(destinationDir, path.basename(oldFile));
 		await Bun.write(destination, "another session");
 		const rename = fs.promises.rename.bind(fs.promises);
+		const link = fs.promises.link.bind(fs.promises);
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
 			if (from.toString() === oldFile) throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
 			return rename(from, to);
+		});
+		// The journal is published by hard link: the destination is on another device for that too, so the
+		// occupied name is refused by the copy's publication rather than by this one.
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (from, to) => {
+			if (from.toString() === oldFile) throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+			return link(from, to);
 		});
 		try {
 			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow();
 		} finally {
 			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 		}
 		expect(session.getSessionFile()).toBe(oldFile);
 		expect(getHeader(await loadEntriesFromFile(oldFile))?.cwd).toBe(cwdA);
@@ -175,11 +183,17 @@ describe("SessionManager.moveTo", () => {
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
 		const rename = fs.promises.rename.bind(fs.promises);
+		const link = fs.promises.link.bind(fs.promises);
 		const copyFile = fs.promises.copyFile.bind(fs.promises);
 		let appended = false;
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
 			if (from.toString() === oldFile) throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
 			return rename(from, to);
+		});
+		// The journal is published by hard link: the destination is on another device for that too.
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (from, to) => {
+			if (from.toString() === oldFile) throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+			return link(from, to);
 		});
 		const copySpy = spyOn(fs.promises, "copyFile").mockImplementation(async (from, to, flags) => {
 			await copyFile(from, to, flags);
@@ -192,6 +206,7 @@ describe("SessionManager.moveTo", () => {
 			await session.moveTo(cwdB);
 		} finally {
 			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 			copySpy.mockRestore();
 		}
 		const entries = await loadEntriesFromFile(session.getSessionFile()!);
@@ -217,6 +232,7 @@ describe("SessionManager.moveTo", () => {
 		const destinationDir = path.join(testAgentDir, "destination");
 		const destinationFile = path.join(destinationDir, path.basename(oldFile));
 		const rename = fs.promises.rename.bind(fs.promises);
+		const link = fs.promises.link.bind(fs.promises);
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
 			if (from.toString() === oldFile || from.toString() === destinationFile) {
 				throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
@@ -226,10 +242,18 @@ describe("SessionManager.moveTo", () => {
 			}
 			return rename(from, to);
 		});
+		// The journal is published by hard link, in both directions: that too crosses the device here.
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (from, to) => {
+			if (from.toString() === oldFile || from.toString() === destinationFile) {
+				throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+			}
+			return link(from, to);
+		});
 		try {
 			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow("artifact move denied");
 		} finally {
 			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 		}
 		expect(session.getSessionFile()).toBe(oldFile);
 		expect(getHeader(await loadEntriesFromFile(oldFile))?.cwd).toBe(cwdA);
@@ -244,10 +268,16 @@ describe("SessionManager.moveTo", () => {
 		const oldFile = session.getSessionFile()!;
 		const destinationDir = path.join(testAgentDir, "destination");
 		const rename = fs.promises.rename.bind(fs.promises);
+		const link = fs.promises.link.bind(fs.promises);
 		const unlink = fs.unlinkSync.bind(fs);
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
 			if (from.toString() === oldFile) throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
 			return rename(from, to);
+		});
+		// The journal is published by hard link: the destination is on another device for that too.
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (from, to) => {
+			if (from.toString() === oldFile) throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+			return link(from, to);
 		});
 		const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation(file => {
 			if (file.toString() === oldFile) throw Object.assign(new Error("source removal denied"), { code: "EACCES" });
@@ -257,6 +287,7 @@ describe("SessionManager.moveTo", () => {
 			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow("source removal denied");
 		} finally {
 			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 			unlinkSpy.mockRestore();
 		}
 		expect(session.getSessionFile()).toBe(oldFile);
@@ -454,26 +485,27 @@ describe("SessionManager.moveTo", () => {
 		const oldFile = session.getSessionFile();
 		if (!oldFile) throw new Error("Expected session file");
 
-		const renameFinished = Promise.withResolvers<void>();
+		const publicationFinished = Promise.withResolvers<void>();
 		const allowMoveToResume = Promise.withResolvers<void>();
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			await rename(source, target);
+		// The journal's publication takes the destination name by hard link and removes the source after it.
+		const link = fs.promises.link.bind(fs.promises);
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (source, target) => {
+			await link(source, target);
 			if (path.resolve(source.toString()) !== path.resolve(oldFile)) return;
-			renameFinished.resolve();
+			publicationFinished.resolve();
 			await allowMoveToResume.promise;
 		});
 
 		try {
 			const move = session.moveTo(cwdB);
-			await renameFinished.promise;
+			await publicationFinished.promise;
 			session.appendMessage({ role: "user", content: "during move", timestamp: 2 });
 			allowMoveToResume.resolve();
 			await move;
 			await session.flush();
 		} finally {
 			allowMoveToResume.resolve();
-			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 		}
 
 		expect(fs.existsSync(oldFile)).toBe(false);
@@ -497,20 +529,21 @@ describe("SessionManager.moveTo", () => {
 		const oldFile = session.getSessionFile();
 		if (!oldFile) throw new Error("Expected session file");
 
-		const renameFinished = Promise.withResolvers<void>();
+		const publicationFinished = Promise.withResolvers<void>();
 		const allowMoveToResume = Promise.withResolvers<void>();
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			await rename(source, target);
+		// The journal's publication takes the destination name by hard link and removes the source after it.
+		const link = fs.promises.link.bind(fs.promises);
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (source, target) => {
+			await link(source, target);
 			if (path.resolve(source.toString()) !== path.resolve(oldFile)) return;
-			renameFinished.resolve();
+			publicationFinished.resolve();
 			await allowMoveToResume.promise;
 		});
 
 		try {
 			const move = session.moveTo(cwdB);
-			await renameFinished.promise;
-			// A fenced append followed by a Ctrl+C flushSync in the post-rename,
+			await publicationFinished.promise;
+			// A fenced append followed by a Ctrl+C flushSync in the published,
 			// pre-repoint window must not recreate the old JSONL path.
 			session.appendMessage({ role: "user", content: "during move", timestamp: 2 });
 			session.flushSync();
@@ -519,7 +552,7 @@ describe("SessionManager.moveTo", () => {
 			await session.flush();
 		} finally {
 			allowMoveToResume.resolve();
-			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 		}
 
 		expect(fs.existsSync(oldFile)).toBe(false);
@@ -543,26 +576,27 @@ describe("SessionManager.moveTo", () => {
 		const oldFile = session.getSessionFile();
 		if (!oldFile) throw new Error("Expected session file");
 
-		const renameFinished = Promise.withResolvers<void>();
+		const publicationFinished = Promise.withResolvers<void>();
 		const allowMoveToResume = Promise.withResolvers<void>();
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			await rename(source, target);
+		// The journal's publication takes the destination name by hard link and removes the source after it.
+		const link = fs.promises.link.bind(fs.promises);
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (source, target) => {
+			await link(source, target);
 			if (path.resolve(source.toString()) !== path.resolve(oldFile)) return;
-			renameFinished.resolve();
+			publicationFinished.resolve();
 			await allowMoveToResume.promise;
 		});
 
 		try {
 			const move = session.moveTo(cwdB);
-			await renameFinished.promise;
+			await publicationFinished.promise;
 			await session.setSessionName("during move", "user");
 			allowMoveToResume.resolve();
 			await move;
 			await session.flush();
 		} finally {
 			allowMoveToResume.resolve();
-			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 		}
 
 		expect(fs.existsSync(oldFile)).toBe(false);
@@ -607,20 +641,21 @@ describe("SessionManager.moveTo", () => {
 		const oldFile = session.getSessionFile();
 		if (!oldFile) throw new Error("Expected session file");
 
-		const renameFinished = Promise.withResolvers<{ dest: string }>();
+		const publicationFinished = Promise.withResolvers<{ dest: string }>();
 		const allowMoveToResume = Promise.withResolvers<void>();
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			await rename(source, target);
+		// The journal's publication takes the destination name by hard link and removes the source after it.
+		const link = fs.promises.link.bind(fs.promises);
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (source, target) => {
+			await link(source, target);
 			if (path.resolve(source.toString()) !== path.resolve(oldFile)) return;
-			renameFinished.resolve({ dest: path.resolve(target.toString()) });
+			publicationFinished.resolve({ dest: path.resolve(target.toString()) });
 			await allowMoveToResume.promise;
 		});
 
 		let dest = "";
 		try {
 			const move = session.moveTo(cwdB);
-			({ dest } = await renameFinished.promise);
+			({ dest } = await publicationFinished.promise);
 
 			session.appendMessage({ role: "user", content: "during move crash window", timestamp: 2 });
 			session.appendCustomEntry("tool_execution_start", {
@@ -636,9 +671,15 @@ describe("SessionManager.moveTo", () => {
 				timestamp: 3,
 			});
 
-			// Crash-equivalent: only dest bytes exist; source must stay absent.
-			expect(fs.existsSync(oldFile)).toBe(false);
+			// Crash-equivalent: the destination holds this window's writes. The publication takes the
+			// destination before it removes the source, and this hook pauses inside that window, so the old
+			// path can still be the journal's other name; what it must never be is a second journal holding
+			// a write from this window.
 			expect(fs.existsSync(dest)).toBe(true);
+			const sourceState = fs.statSync(oldFile, { throwIfNoEntry: false });
+			if (sourceState && sourceState.ino !== fs.statSync(dest).ino) {
+				expect(fs.readFileSync(oldFile, "utf8")).not.toContain("during move crash window");
+			}
 			const crashBytes = fs.readFileSync(dest, "utf8");
 			expect(crashBytes).toContain("during move crash window");
 			expect(crashBytes).toContain('"customType":"tool_execution_start"');
@@ -673,7 +714,7 @@ describe("SessionManager.moveTo", () => {
 			await session.flush();
 		} finally {
 			allowMoveToResume.resolve();
-			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 		}
 
 		expect(fs.existsSync(oldFile)).toBe(false);
@@ -984,6 +1025,7 @@ describe("SessionManager.moveTo", () => {
 		await session.saveArtifact("keep me", "bash");
 
 		const realRename = fs.promises.rename.bind(fs.promises);
+		const realLink = fs.promises.link.bind(fs.promises);
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
 			const resolvedSource = path.resolve(source.toString());
 			if (resolvedSource === path.resolve(oldFile)) {
@@ -994,10 +1036,18 @@ describe("SessionManager.moveTo", () => {
 			}
 			return realRename(source, target);
 		});
+		// The journal is published by hard link: the destination is on another device for that too.
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (source, target) => {
+			if (path.resolve(source.toString()) === path.resolve(oldFile)) {
+				throw Object.assign(new Error("EXDEV: cross-device link not permitted"), { code: "EXDEV" });
+			}
+			return realLink(source, target);
+		});
 		try {
 			await expect(session.moveTo(cwdB)).rejects.toThrow("EACCES");
 		} finally {
 			renameSpy.mockRestore();
+			linkSpy.mockRestore();
 		}
 
 		expect(fs.existsSync(oldFile)).toBe(true);

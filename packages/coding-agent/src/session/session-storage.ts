@@ -2785,6 +2785,15 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 	return Object.getPrototypeOf(storage) === FileSessionStorage.prototype ? FileSessionStorage : storage;
 }
 
+/**
+ * Whether a failed no-replace publication ({@link FileSessionStorage.moveJournalNoReplace}) says the destination
+ * cannot be linked at all — it is on another device, or its filesystem has no hard links — rather than that it is
+ * taken (`EEXIST`, which keeps both paths as they were). The caller publishes a completed copy instead.
+ */
+export function publishesByCopy(error: unknown): boolean {
+	return ["EXDEV", "EPERM", "EOPNOTSUPP", "ENOSYS", "EMLINK"].some(code => hasFsCode(error, code));
+}
+
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
 
@@ -3561,21 +3570,36 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Move a journal whose destination the caller has claimed, awaiting the rename instead of running it under the
-	 * publish lock ({@link rename}). Two things need the await. A destination on another device must raise `EXDEV`
-	 * out of this call, so the caller publishes the copy by hard link, which refuses an occupied name as the lock
-	 * never could. And a `flushSync` or an append that lands while the move runs publishes at one of the two paths
-	 * itself: a lock held across the move would make that write wait, synchronously, for a move only the event loop
-	 * can finish. The destination is no name another writer may take meanwhile — the caller holds the lease of the
-	 * session there ({@link SessionStorage.claimSession}) and routes its own writes through its relocation fence
-	 * until the move settles.
+	 * Move a journal into a free name, never onto a file. `link(2)` refuses an occupied destination, so a journal
+	 * another writer published there — a real one, or the empty marker of a publication in flight — is kept and this
+	 * move fails with `EEXIST`, leaving both paths as they were. A check before a rename cannot promise that: a peer
+	 * publishes between the check and the rename, and the rename takes its bytes. The source is removed once the
+	 * destination holds the journal, synchronously, so no write of this process lands between the two; a removal that
+	 * fails gives the destination name back and reports the failure, so the journal stays at one path only.
+	 *
+	 * The link is awaited rather than run under the publish lock ({@link rename}), because a `flushSync` or an append
+	 * that lands while the move runs publishes at one of the two paths itself: a lock held across the move would make
+	 * that write wait, synchronously, for a move only the event loop can finish. The lock is not what keeps the
+	 * destination: the kernel is.
+	 *
+	 * A destination on another device fails with `EXDEV`, and a filesystem with no hard links with `EPERM` or
+	 * `EOPNOTSUPP`; both leave the caller to publish by copy ({@link publishesByCopy}), which links the completed copy
+	 * into place the same way.
 	 */
-	async moveClaimedJournal(from: string, to: string): Promise<void> {
+	async moveJournalNoReplace(from: string, to: string): Promise<void> {
 		const held = heldJournalSpend(from);
 		try {
-			await fs.promises.rename(from, to);
+			await fs.promises.link(from, to);
 		} catch (err) {
 			throw toError(err);
+		}
+		try {
+			fs.unlinkSync(from);
+		} catch (err) {
+			// The destination holds this journal only as the source's second name: give the name back. The failure is
+			// the removal's, not the publication's, so it never reads as a destination this filesystem cannot link to.
+			fs.unlinkSync(to);
+			throw new Error(`Failed to remove the moved journal's source: ${toError(err).message}`, { cause: err });
 		}
 		moveSpendSidecar(from, to, held);
 	}
