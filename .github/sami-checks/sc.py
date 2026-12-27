@@ -144,6 +144,7 @@ TS_SMALL = (
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
     ("fix-changelogs", ".", 600, ["./scripts/fix-changelogs.test.ts"]),
+    ("ci-release-publish", ".", 300, ["./scripts/ci-release-publish.test.ts"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
     ("catalog", "packages/catalog", 300, ["--isolate", "test"]),
     ("ai", "packages/ai", 1800, ["--isolate", "test"]),
@@ -10698,8 +10699,8 @@ def selftest_in(d):
     exp_ts = [(row, unit) for row, unit, _ in expected_units(build)[0] if row in ("ts-small", "ts-native")]
     check("expected_units: the TypeScript rows' units, upstream's test_workspace and test_ts_native suites and the drift unit",
           ([u for row, u in exp_ts if row == "ts-small"], [u for row, u in exp_ts if row == "ts-native"]),
-          (["natives", "utils", "fix-changelogs", "mnemopi", "catalog", "ai", "agent", "omptype", "snapcompact", "stats",
-            "metaharness", "test-preload"],
+          (["natives", "utils", "fix-changelogs", "ci-release-publish", "mnemopi", "catalog", "ai", "agent", "omptype",
+            "snapcompact", "stats", "metaharness", "test-preload"],
            ["tui", "collab-web", "typescript-edit-benchmark", ".omp/tests", "upstream's TS lists"]))
 
     # The TypeScript rows' plants, on a hand-made tree with each unit's place: in each bun unit of the
