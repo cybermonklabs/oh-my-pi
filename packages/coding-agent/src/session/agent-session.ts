@@ -671,6 +671,15 @@ export class PromptDroppedError extends Error {
 	}
 }
 
+/** A session cannot be opened under any model it was saved with. It can still be opened under a named one. */
+export class SessionModelUnavailableError extends Error {
+	/** `selector` is the saved model as `provider/id`. */
+	constructor(readonly selector: string) {
+		super(`Could not restore model ${selector}`);
+		this.name = "SessionModelUnavailableError";
+	}
+}
+
 /**
  * A transcript snapshot ({@link AgentSession.fork} at an entry, a /btw branch) was
  * refused because a turn, user command, or maintenance pass could still write into
@@ -14144,7 +14153,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Like startup resume: never hand the transcript to a model the
 					// session did not choose unless a UI can say so.
 					if (!this.#allowSessionModelFallback || !cfgRetryModelFallback.get(this.settings)) {
-						throw new Error(`Could not restore model ${targetModelStrings[0]}`);
+						throw new SessionModelUnavailableError(targetModelStrings[0]);
 					}
 					const currentModel = this.model;
 					modelFallbackWarning = currentModel

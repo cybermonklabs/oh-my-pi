@@ -66,7 +66,7 @@ import { loadAllExtensions } from "../../modes/components/extensions/state-manag
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
-import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import { type AgentSession, type AgentSessionEvent, SessionModelUnavailableError } from "../../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -230,6 +230,24 @@ function requestedModelId(meta: LoadSessionRequest["_meta"]): string | undefined
 	return model;
 }
 
+/**
+ * The answer for a stored session that did not open. Only a file that cannot be read makes it unreadable: a
+ * client gives such a session up. One whose saved model is gone is whole, and opens under `_meta.omp.model`.
+ */
+async function reopenRefusal(sessionId: string, file: string, error: unknown): Promise<RequestError> {
+	const { message } = toError(error);
+	if (error instanceof SessionModelUnavailableError) {
+		return RequestError.internalError(
+			{ uri: sessionId, reason: "model_unavailable", model: error.selector },
+			`${message}; name another one in _meta.omp.model`,
+		);
+	}
+	const damage = await sessionFileDamage(file);
+	return damage
+		? sessionUnreadable(sessionId, damage)
+		: RequestError.internalError({ uri: sessionId }, `session ${sessionId} did not open: ${message}`);
+}
+
 /** `_meta.omp.sessionId` of `session/new`: the ID the client chose for the session. */
 function requestedSessionId(meta: NewSessionRequest["_meta"]): string | undefined {
 	const omp = meta?.omp;
@@ -261,7 +279,11 @@ function sessionUnreadable(sessionId: string, cause: string): RequestError {
  */
 async function storedSessionDamage(sessionId: string): Promise<string | undefined> {
 	const file = (await findSessionFiles(sessionId)).find(candidate => candidate.endsWith(`_${sessionId}.jsonl`));
-	if (!file) return undefined;
+	return file ? await sessionFileDamage(file) : undefined;
+}
+
+/** Why the session in `file` cannot be read; undefined when its header is whole. */
+async function sessionFileDamage(file: string): Promise<string | undefined> {
 	try {
 		if ((await readSessionHeaderId(file)) !== undefined) return undefined;
 	} catch (error) {
@@ -2444,8 +2466,8 @@ export class AcpAgent implements Agent {
 			// event sent and no directory adopted, nothing can cancel the switch.
 			await session
 				.switchSession(sessionPath, { keepCwd: true, notifyExtensions: false, model })
-				.catch((error: unknown) => {
-					throw sessionUnreadable(params.sessionId, toError(error).message);
+				.catch(async (error: unknown) => {
+					throw await reopenRefusal(params.sessionId, sessionPath, error);
 				});
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
@@ -2681,7 +2703,6 @@ export class AcpAgent implements Agent {
 		// Every piece is queued before the first await, so no other update lands between them.
 		return Promise.all(pieces.map(piece => this.#connection.sessionUpdate(piece))).then(() => undefined);
 	}
-
 
 	/** Send the session updates an event maps to, for a client prompt's turn and an agent turn alike. */
 	async #deliverTurnEvent(
@@ -3960,12 +3981,22 @@ export class AcpAgent implements Agent {
 					const result = await record.session.navigateTree(targetId, { summarize: options?.summarize });
 					return { cancelled: result.cancelled };
 				},
+				// Both stop a run without an `agent_end`, also when they fail or keep the session's ID, so the
+				// session change callback does not end the agent's turn.
 				switchSession: async sessionPath => {
-					const success = await record.session.switchSession(sessionPath);
-					return { cancelled: !success };
+					try {
+						const success = await record.session.switchSession(sessionPath);
+						return { cancelled: !success };
+					} finally {
+						this.#abandonAgentTurn(record);
+					}
 				},
 				reload: async () => {
-					await record.session.reload();
+					try {
+						await record.session.reload();
+					} finally {
+						this.#abandonAgentTurn(record);
+					}
 				},
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},

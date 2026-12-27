@@ -1778,7 +1778,9 @@ export class ExtensionRunner {
 			},
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
 			isIdle: () => this.#isIdleFn(),
-			abort: () => this.#abortFn(),
+			// A tool runs inside the turn that the abort ends: it gets no promise, since awaiting that turn there
+			// would wait for the tool itself.
+			abort: delegation === undefined ? () => this.#abortFn() : () => void this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
 			shutdown: () => this.#shutdownHandler(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),

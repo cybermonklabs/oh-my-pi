@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import type { Api } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -52,8 +53,8 @@ interface World {
 	dirA: string;
 	dirB: string;
 	requests: ModelRequest[];
-	/** Answers a model request; `answer` by default. */
-	respond: (text: string) => string | Promise<string>;
+	/** Answers a model request, with text or by calling a tool; `answer` by default. */
+	respond: (text: string) => string | { callTool: string } | Promise<string>;
 	/** Starts an agent over the same stored sessions, as a new `omp acp` process does. */
 	start(options?: { plugin?: (pi: ExtensionAPI) => void; pluginPaths?: string[] }): Host;
 	/** The file that holds the session. */
@@ -172,6 +173,15 @@ async function createWorld(config = ""): Promise<World> {
 			});
 			void (async () => {
 				const reply = await world.respond(text);
+				if (typeof reply !== "string") {
+					const call = { type: "toolCall" as const, id: "call-1", name: reply.callTool, arguments: {} };
+					const message = { ...answer(""), content: [call], stopReason: "toolUse" as const };
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: message });
+					stream.push({ type: "done", reason: "toolUse", message });
+					return;
+				}
 				const message = answer(reply);
 				stream.push({ type: "text_delta", contentIndex: 0, delta: reply, partial: message });
 				stream.push({ type: "done", reason: "stop", message });
@@ -308,6 +318,25 @@ describe("reopening a stored session", () => {
 		expect((await refusal(reopen(`${PROVIDER}/model-z`)))?.code).toBe(-32602);
 		expect((await refusal(reopen(7)))?.code).toBe(-32602);
 		expect(currentModel(await reopen(`${PROVIDER}/model-a`))).toBe(`${PROVIDER}/model-a`);
+	});
+
+	it("names a saved model that is gone, and opens the session under another one", async () => {
+		// Answered as unreadable, the session of an agent whose model was withdrawn would be given up while it is whole.
+		const world = await createWorld();
+		const sessionId = await storeSession(world);
+		const file = await world.fileOf(sessionId);
+		await Bun.write(file, (await Bun.file(file).text()).replaceAll("model-a", "model-gone"));
+		const host = world.start();
+		const reopen = { sessionId, cwd: world.dirA, mcpServers: [] };
+
+		expect(await refusal(host.agent.resumeSession(reopen))).toMatchObject({
+			code: -32603,
+			data: { reason: "model_unavailable", model: `${PROVIDER}/model-gone` },
+		});
+
+		await host.agent.resumeSession({ ...reopen, _meta: { omp: { model: `${PROVIDER}/model-b` } } });
+		await host.prompt(sessionId, "second life");
+		expect(world.requests.at(-1)).toMatchObject({ model: "model-b", text: expect.stringContaining("first life") });
 	});
 
 	it("says a session it does not hold is unknown, and opens none in its place", async () => {
@@ -486,6 +515,78 @@ describe("a plugin that fails", () => {
 		});
 		await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
 		expect(seen).toEqual([expect.stringMatching(/broken-plugin\.ts.*no such service/), "session_start"]);
+	});
+});
+
+describe("a plugin that stops its own turn", () => {
+	it("can await the abort inside a tool, and the prompt is answered as cancelled", async () => {
+		// The turn waits for its tools: a tool that waits for the turn to unwind would never return, nor the prompt.
+		const world = await createWorld();
+		world.respond = () => ({ callTool: "stop_turn" });
+		let returned = false;
+		const host = world.start({
+			plugin: pi =>
+				pi.registerTool({
+					name: "stop_turn",
+					label: "Stop",
+					description: "Stops the turn",
+					parameters: type({}),
+					execute: async (_id, _params, _signal, _onUpdate, ctx) => {
+						await ctx.abort();
+						returned = true;
+						return { content: [] };
+					},
+				}),
+		});
+		const { sessionId } = await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+		expect((await host.prompt(sessionId, "stop yourself")).stopReason).toBe("cancelled");
+		expect(returned).toBe(true);
+	});
+});
+
+describe("a plugin that reloads the session while the agent's own turn runs", () => {
+	it("ends that turn once, and the next turn gets its own start and end", async () => {
+		// The reload stops the run without its usual end. A client that waits for one counts the agent busy for good.
+		const world = await createWorld();
+		const held = Promise.withResolvers<string>();
+		cleanups.push(() => held.resolve("too late"));
+		const loaded = Promise.withResolvers<ExtensionAPI>();
+		const host = world.start({
+			plugin: pi => {
+				pi.registerCommand("reload-it", { description: "Reloads", handler: async (_args, ctx) => ctx.reload() });
+				loaded.resolve(pi);
+			},
+		});
+		await host.agent.initialize({
+			protocolVersion: 1,
+			clientCapabilities: { _meta: { omp: { turnReports: true, agentTurns: true } } },
+		});
+		const { sessionId } = await host.agent.newSession({ cwd: world.dirA, mcpServers: [] });
+		await host.prompt(sessionId, "first");
+		const pi = await loaded.promise;
+		const wake = (content: string) =>
+			pi.sendMessage({ customType: "card", content, display: true }, { deliverAs: "steer", triggerTurn: true });
+		const turns = () => host.notified.filter(method => method.startsWith("_omp/turn/")).slice(2);
+		const reached = (kinds: string[]) =>
+			withTimeout(
+				(async () => {
+					while (turns().length < kinds.length) await Bun.sleep(5);
+				})(),
+				5_000,
+				`The client got ${JSON.stringify(turns())}, not ${JSON.stringify(kinds)}`,
+			);
+
+		world.respond = () => held.promise;
+		wake("slow work");
+		await reached(["_omp/turn/start"]);
+		await host.prompt(sessionId, "/reload-it");
+		await reached(["_omp/turn/start", "_omp/turn/end"]);
+
+		world.respond = () => "answer";
+		wake("next work");
+		const whole = ["_omp/turn/start", "_omp/turn/end", "_omp/turn/start", "_omp/turn/end"];
+		await reached(whole);
+		expect(turns()).toEqual(whole);
 	});
 });
 
