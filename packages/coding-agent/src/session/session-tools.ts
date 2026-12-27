@@ -290,6 +290,8 @@ export interface SessionToolsHost {
 	toolDefinitionsDigest(tools?: AgentTool[], model?: Model): string;
 	clearMemoryPromotionSnapshot(): void;
 	captureMemoryPromotionSnapshot(state: BaseSystemPromptState): void;
+	/** Installs the memory block advisor prompts carry; hosts without advisors omit it. */
+	setAdvisorMemoryPrompt?(memoryPrompt: string | undefined): void;
 	/**
 	 * Records what the recall the memory backend adopted leaves the conversation carrying: `recall`, as a hidden
 	 * `memory-recall` message or as the system prompt's own last block (undefined when the backend adopted none), and
@@ -347,6 +349,15 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	joinsHeldChange?: boolean;
 	/** A tentative model rebuild must not take in an unrelated pending settings change. */
 	preserveHeldSettings?: boolean;
+	/**
+	 * Runs when this rebuild's render becomes the committed base, or the live build beside a base it keeps, or is
+	 * again the build a kept base stands in for, after every other step of that commit that can throw; a throw from it
+	 * leaves the prompt as it was. A session without a renderer runs it with its prompt unchanged. A rebuild that
+	 * is held, carried forward or discarded never runs it, nor does one made while a resumed transcript's stored prompt
+	 * still waits to be restored. Commits queued behind a pending prompt apply run before such a rebuild, whose own
+	 * commit is never queued.
+	 */
+	onCommit?: () => void;
 }
 
 /** Options for {@link SessionTools.refreshSkills}. */
@@ -357,6 +368,15 @@ export interface RefreshSkillsOptions extends SettingsChangeOptions {
 	 * `refreshSkillsAndCommands` (cwd change, extension-source edit).
 	 */
 	rediscover?: boolean;
+}
+
+/** A base prompt render: the prompt, and what goes with it when it commits. */
+export interface SystemPromptBuild extends BuildSystemPromptResult {
+	settingsRead?: ReadonlyMap<AnySetting, unknown>;
+	pruneToolDescriptions?: boolean;
+	intentTracing?: boolean;
+	/** Memory block for advisor prompts, published with this render's commit; absent leaves the advisors' block. */
+	advisorMemory?: { readonly prompt: string | undefined };
 }
 
 /**
@@ -384,13 +404,7 @@ export type SystemPromptRebuilder = (
 	toolCommands: ToolCommandState | undefined,
 	skills?: readonly Skill[],
 	model?: Model,
-) => Promise<
-	BuildSystemPromptResult & {
-		settingsRead?: ReadonlyMap<AnySetting, unknown>;
-		pruneToolDescriptions?: boolean;
-		intentTracing?: boolean;
-	}
->;
+) => Promise<SystemPromptBuild>;
 
 /** Request-shaping decisions reported by a render; absent fields leave the committed decision unchanged. */
 interface PromptRequestSwitches {
@@ -2069,6 +2083,20 @@ interface PromptListing {
 	readonly skills?: ReadonlyMap<string, string>;
 }
 
+/** What a commit records of the model a render was made for ({@link SessionTools.#recordPromptModel}). */
+interface PromptModelRecord {
+	readonly key: string | undefined;
+	readonly inlineDescriptors: boolean | undefined;
+	readonly template: string | undefined;
+	readonly appendOnly: boolean;
+}
+
+/** What a commit records of the roster, command catalog and skills its prompt lists. */
+interface BasePromptListingRecord {
+	readonly listing: PromptListing;
+	readonly roster: PromptRoster | undefined;
+}
+
 /** What the stored prompt `stored` lists: the roster, devices and skills its record names. */
 function storedPromptListing(stored: StoredSystemPrompt): PromptListing {
 	return {
@@ -2649,7 +2677,7 @@ export class SessionTools {
 		// prompt; until then rebuilds render, and their commits wait for it.
 		this.#promptApplyPlan = this.#pendingPromptPlan();
 		if (!this.#promptApplyPlan?.restore) this.#restoreTranscriptPrompt();
-		this.#recordPromptModel(this.#host.model());
+		this.#recordPromptModel(this.#promptModelRecord(this.#host.model()));
 		this.captureInitialToolSignature();
 	}
 
@@ -3601,12 +3629,22 @@ export class SessionTools {
 		return `${modelKey}|edit-mode:${editMode}`;
 	}
 
+	/** What {@link #recordPromptModel} records for a render made for `model`. */
+	#promptModelRecord(model: Model | undefined): PromptModelRecord {
+		return {
+			key: this.#promptModelKeyFor(model),
+			inlineDescriptors: this.#inlineDescriptorsFor(model),
+			template: this.#promptTemplateFor(model),
+			appendOnly: isAppendOnlyModel(model),
+		};
+	}
+
 	/** Records the model used by a committed render, not the model serving after its awaits. */
-	#recordPromptModel(model: Model | undefined): void {
-		this.#promptModelKey = this.#promptModelKeyFor(model);
-		this.#promptInlineDescriptors = this.#inlineDescriptorsFor(model);
-		this.#promptTemplate = this.#promptTemplateFor(model);
-		this.#promptAppendOnly = isAppendOnlyModel(model);
+	#recordPromptModel(record: PromptModelRecord): void {
+		this.#promptModelKey = record.key;
+		this.#promptInlineDescriptors = record.inlineDescriptors;
+		this.#promptTemplate = record.template;
+		this.#promptAppendOnly = record.appendOnly;
 	}
 
 	/**
@@ -4442,6 +4480,7 @@ export class SessionTools {
 		let rebuiltSwitches: PromptRequestSwitches | undefined;
 		// The model the rebuilt prompt was rendered for, which the commit records it as rendered for.
 		let rebuiltFor: Model | undefined;
+		let rebuiltAdvisorMemory: SystemPromptBuild["advisorMemory"];
 		let candidateSurface: PromptSurface | undefined;
 		/** Live MCP instructions or routes differ from the committed prompt's and ride notices instead. */
 		let mcpHeld = false;
@@ -4518,6 +4557,7 @@ export class SessionTools {
 					rebuiltToolCommandCatalogNames = built.toolCommandCatalogNames;
 					rebuiltSettingsRead = built.settingsRead;
 					rebuiltSwitches = built;
+					rebuiltAdvisorMemory = built.advisorMemory;
 					candidateSurface = candidate;
 				}
 			}
@@ -4599,11 +4639,19 @@ export class SessionTools {
 					this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 					invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 					this.#lastAppliedToolSignature = rebuiltSignature;
-					this.#recordBasePromptListing(validToolNames, rebuiltToolCommandCatalogNames, listing);
-					this.#recordPromptModel(rebuiltFor);
+					this.#recordBasePromptListing(
+						this.#basePromptListingOf(
+							this.#baseSystemPrompt,
+							validToolNames,
+							rebuiltToolCommandCatalogNames,
+							listing,
+						),
+					);
+					this.#recordPromptModel(this.#promptModelRecord(rebuiltFor));
 					this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 					// Commit the exact rendered surface, not one re-derived from mutable live settings.
 					this.#promptSurface = this.#committedSurface(candidateSurface ?? this.#promptSurface);
+					if (rebuiltAdvisorMemory) this.#host.setAdvisorMemoryPrompt?.(rebuiltAdvisorMemory.prompt);
 				} else if (frozenSignature) {
 					this.#lastAppliedToolSignature = frozenSignature;
 					this.#promptRosterHeld = true;
@@ -4666,21 +4714,23 @@ export class SessionTools {
 	}
 
 	/**
-	 * Records the roster, command catalog and skills the committed prompt actually lists: a base whose bytes the branch
-	 * stores lists what that record names (`storedListing`, read before the commit).
+	 * The roster, command catalog and skills a prompt committed as `base` lists, with the roster a hold keeps of it: a
+	 * base whose bytes the branch stores lists what that record names (`storedListing`, read before the commit).
 	 */
-	#recordBasePromptListing(
+	#basePromptListingOf(
+		base: string[],
 		toolNames: readonly string[],
 		toolCommandCatalogNames: readonly string[] | undefined,
 		storedListing: PromptListing | undefined,
-	): void {
+	): BasePromptListingRecord {
+		let listing: PromptListing;
 		if (storedListing) {
-			this.#basePromptListing = storedListing;
+			listing = storedListing;
 		} else {
 			const routed = this.#routedSummaryToolCommandNames();
 			const names = new Set([...(toolCommandCatalogNames ?? []), ...routed]);
-			const catalogBlock = this.#baseSystemPrompt.find(block => block.includes("# Tool Commands"));
-			const routeBlock = this.#baseSystemPrompt.find(block => block.startsWith("<project-context>"));
+			const catalogBlock = base.find(block => block.includes("# Tool Commands"));
+			const routeBlock = base.find(block => block.startsWith("<project-context>"));
 			let blocks: Map<string, Iterable<string>> | undefined;
 			if (catalogBlock !== undefined && toolCommandCatalogNames?.length) {
 				blocks = new Map([[catalogBlock, toolCommandCatalogNames]]);
@@ -4689,13 +4739,20 @@ export class SessionTools {
 				blocks ??= new Map();
 				blocks.set(routeBlock, routeBlock === catalogBlock ? names : routed);
 			}
-			this.#basePromptListing = {
+			listing = {
 				toolNames: [...toolNames],
 				toolCommandNames: names,
 				toolCommandBlocks: blocks,
 			};
 		}
-		this.#recordPromptRoster(this.#basePromptListing.toolNames);
+		return { listing, roster: this.#promptRosterOf(listing.toolNames) };
+	}
+
+	/** Records the roster, command catalog and skills the committed prompt actually lists, and ends any roster hold. */
+	#recordBasePromptListing({ listing, roster }: BasePromptListingRecord): void {
+		this.#basePromptListing = listing;
+		this.#promptRosterHeld = false;
+		this.#basePromptRoster = roster;
 	}
 
 	/** Mounted MCP commands the live route projection lists with their catalog summary. */
@@ -4747,6 +4804,11 @@ export class SessionTools {
 	 */
 	get #promptUnanswered(): boolean {
 		return this.#latestReply() === undefined && this.#capturedCall === undefined;
+	}
+
+	/** Whether nothing binds the prompt yet, on any model ({@link #promptUnanswered}). */
+	get promptUnanswered(): boolean {
+		return this.#promptUnanswered;
 	}
 
 	/** Digest of the base prompt the current branch's newest reply with provider output was produced under. */
@@ -6019,19 +6081,21 @@ export class SessionTools {
 		return this.#lastAppliedToolSignature !== undefined || this.#basePromptRestored ? "frozen" : "free";
 	}
 
-	/**
-	 * Records the roster a just-committed base prompt rendered and ends any hold.
-	 * Only prefix-bound models hold roster changes, so others skip the copy.
-	 */
+	/** Records the roster a just-committed base prompt rendered and ends any hold. */
 	#recordPromptRoster(toolNames: readonly string[]): void {
 		this.#promptRosterHeld = false;
-		if (this.#host.model()?.thinking?.prefixBinding !== true) {
-			this.#basePromptRoster = undefined;
-			return;
-		}
+		this.#basePromptRoster = this.#promptRosterOf(toolNames);
+	}
+
+	/**
+	 * The roster a prompt rendered with `toolNames` keeps. Only prefix-bound models hold roster changes, so others
+	 * skip the copy.
+	 */
+	#promptRosterOf(toolNames: readonly string[]): PromptRoster | undefined {
+		if (this.#host.model()?.thinking?.prefixBinding !== true) return undefined;
 		const tools = new Map(this.#toolRegistry);
 		const toolCommands = this.#toolCommands;
-		this.#basePromptRoster = {
+		return {
 			toolNames: [...toolNames],
 			tools,
 			toolCommands: toolCommands && {
@@ -7599,47 +7663,84 @@ export class SessionTools {
 	 * from then on (a skill an extension's startup `resources_discover` adds,
 	 * {@link #prepareBaseSystemPrompt}), and a bound prompt's goes out at the
 	 * first request after a lapse of the cache entry, a compaction's included.
+	 * A request may capture the prompt while this renders, so the settings hold
+	 * is checked again after the render, before a held rebuild commits one of its
+	 * own, and at the commit. `onCommit` runs only when this rebuild's render becomes the committed base or the live
+	 * build beside a kept one, or is again the build a kept one stands in for, after every other step of that commit
+	 * that can throw; a throw from it leaves the prompt as it was. A session without a renderer runs it with its
+	 * prompt unchanged.
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
-		return this.runToolRegistryMutation(async () => {
-			if (commitIf?.() === false) return;
-			const settingsChange = options?.settingsChange;
-			if (settingsChange && this.#promptApplyPlan) {
-				await this.applyPendingPrompt("stored prompt settings-change prompt hold");
-			}
-			if (settingsChange && this.#holdsSettings && !this.#heldSettingsRebuild && this.#keptRestoredPrompt()) {
-				if (this.#settleKeptRestoredPrompt(await this.#prepareBaseSystemPrompt(commitIf))) return;
-			}
-			if (settingsChange && this.#holdsSettings) {
-				await this.#holdMovingChanges(settingsChange, true);
-				return;
-			}
-			if (options?.joinsHeldChange && this.withholdsPromptChange) {
-				const render = await this.#prepareBaseSystemPrompt(commitIf);
-				if (!render || commitIf?.() === false || this.#settleKeptRestoredPrompt(render)) return;
-				await this.#recordHeldSettingsBuild(render);
-				return;
-			}
-			const base = this.#baseSystemPrompt;
-			const preserveHeldSettings = options?.preserveHeldSettings;
-			let prepared = await this.#prepareBaseSystemPrompt(commitIf, {
-				keepsToldSections: true,
-				joinsHeldChange: options?.joinsHeldChange,
-				preserveHeldSettings,
-			});
-			if (commitIf?.() === false) return;
-			if (
-				!preserveHeldSettings &&
-				this.#heldSettingsRebuild &&
-				prepared &&
-				!sameItems(prepared.systemPrompt, base)
-			) {
-				await this.#absorbHeldSettingsRebuild(commitIf);
-				prepared = await this.#prepareBaseSystemPrompt(commitIf);
-			}
-			if (commitIf && !commitIf()) return;
-			prepared?.commit?.();
+		return this.runToolRegistryMutation(() => this.#refreshBaseSystemPrompt(commitIf, options, true));
+	}
+
+	/**
+	 * {@link refreshBaseSystemPrompt} inside the registry mutation. `rebuilds`: a caller asked for this rebuild for
+	 * `settingsChange` through {@link refreshBaseSystemPrompt}, so a hold renders the prompt for it and, when no
+	 * setting a build read moved that render, holds each changed setting that no build, prompt input or prompt
+	 * surface reads ({@link #holdMovingChanges}).
+	 * {@link #rebuildUnboundPrompt} passes `false`, as {@link holdToolDeclarationChange} does on a bound prompt: its
+	 * change is the whole batch the every-setting listener hands over (a reload from disk), and a render that moved
+	 * for another reason would hold the batch's unrelated settings.
+	 */
+	async #refreshBaseSystemPrompt(
+		commitIf: (() => boolean) | undefined,
+		options: BasePromptRebuildOptions | undefined,
+		rebuilds: boolean,
+	): Promise<void> {
+		if (commitIf?.() === false) return;
+		const settingsChange = options?.settingsChange;
+		const onCommit = options?.onCommit;
+		if (settingsChange && this.#promptApplyPlan) {
+			await this.applyPendingPrompt("stored prompt settings-change prompt hold");
+		}
+		const plan = this.#promptApplyPlan;
+		if (onCommit && plan) {
+			// The branch may lack the stored prompt that waits to be restored (the transcript's start, after a `/tree`
+			// move): an apply here would decline it for good, and a move back would send another prompt than the replies
+			// there were signed under. The caller's state waits instead.
+			if (plan.restore && !plan.restored) return;
+			// A commit queued behind the pending ones runs at the next request, when `commitIf` may refuse it although
+			// nothing had bound the prompt yet: the caller's state would be lost with it.
+			await this.applyPendingPrompt("stored prompt rebuild commit");
+		}
+		if (
+			rebuilds &&
+			settingsChange &&
+			this.#holdsSettings &&
+			!this.#heldSettingsRebuild &&
+			this.#keptRestoredPrompt()
+		) {
+			if (this.#settleKeptRestoredPrompt(await this.#prepareBaseSystemPrompt(commitIf))) return;
+		}
+		if (settingsChange && this.#holdsSettings) {
+			await this.#holdMovingChanges(settingsChange, rebuilds);
+			return;
+		}
+		if (options?.joinsHeldChange && this.withholdsPromptChange) {
+			const render = await this.#prepareBaseSystemPrompt(commitIf);
+			if (!render || commitIf?.() === false || this.#settleKeptRestoredPrompt(render)) return;
+			await this.#recordHeldSettingsBuild(render);
+			return;
+		}
+		const base = this.#baseSystemPrompt;
+		const preserveHeldSettings = options?.preserveHeldSettings;
+		let prepared = await this.#prepareBaseSystemPrompt(commitIf, {
+			keepsToldSections: true,
+			joinsHeldChange: options?.joinsHeldChange,
+			preserveHeldSettings,
+			onCommit,
 		});
+		if (commitIf?.() === false) return;
+		// The prompt may have become bound while this rendered: the checks above hold the change now.
+		if (settingsChange && this.#holdsSettings) return this.#refreshBaseSystemPrompt(commitIf, options, rebuilds);
+		if (!preserveHeldSettings && this.#heldSettingsRebuild && prepared && !sameItems(prepared.systemPrompt, base)) {
+			await this.#absorbHeldSettingsRebuild(commitIf);
+			prepared = await this.#prepareBaseSystemPrompt(commitIf, { onCommit });
+		}
+		if (commitIf && !commitIf()) return;
+		if (settingsChange && this.#holdsSettings) return this.#refreshBaseSystemPrompt(commitIf, options, rebuilds);
+		prepared?.commit?.();
 	}
 
 	/**
@@ -7807,7 +7908,9 @@ export class SessionTools {
 	/**
 	 * Rebuilds the base prompt for a change of a setting its build read at another value, while no reply and no call
 	 * has bound the prompt: nothing is cached yet, so the change goes in now, and no rebuild after the prompt binds
-	 * sends it in place of a held change.
+	 * sends it in place of a held change. On a prefix-binding model that is not append-only ({@link #holdsSettings}),
+	 * a request that captures the prompt while this renders binds it, so the rebuild then holds the change as
+	 * {@link holdToolDeclarationChange} does on a bound prompt; on any other model the rebuild commits it.
 	 */
 	#rebuildUnboundPrompt(settingsChange: readonly SettingChange[]): Promise<void> {
 		const stale = (): boolean => {
@@ -7819,7 +7922,9 @@ export class SessionTools {
 		return this.#toolCallSettingsScope.exit(() =>
 			this.runToolRegistryMutation(async () => {
 				// A rebuild queued before this one (a prompt input's) may have taken the change in already.
-				if (!this.#host.isDisposed() && this.#promptUnanswered && stale()) await this.refreshBaseSystemPrompt();
+				if (!this.#host.isDisposed() && this.#promptUnanswered && stale()) {
+					await this.#refreshBaseSystemPrompt(undefined, { settingsChange }, false);
+				}
 			}),
 		);
 	}
@@ -8556,7 +8661,11 @@ export class SessionTools {
 	 * held settings until its owner accepts the selection; a render of the build the base already stands in for
 	 * keeps that base and its hold. With `keepsToldSections`, a refresh that only changes instruction-section text
 	 * keeps a restored prompt whose change is told in full. Its render becomes the live build beside that base; other
-	 * changes replace it.
+	 * changes replace it. A commit that publishes the render runs in two phases: the first reads and computes
+	 * everything it records and publishes nothing; `onCommit` then publishes the caller's state with the render, and
+	 * the second phase only assigns what the first computed. A preparation that keeps the base runs `onCommit` when it
+	 * records its render as the live build, or when its render is the build the base stands in for. Without a
+	 * renderer the prompt keeps its bytes, and the commit still runs `onCommit`.
 	 */
 	async #prepareBaseSystemPrompt(
 		isCurrent?: () => boolean,
@@ -8564,22 +8673,40 @@ export class SessionTools {
 			keepsToldSections: keepsToldSectionsOption = false,
 			joinsHeldChange = false,
 			preserveHeldSettings = false,
-		}: { keepsToldSections?: boolean; joinsHeldChange?: boolean; preserveHeldSettings?: boolean } = {},
+			onCommit,
+		}: {
+			keepsToldSections?: boolean;
+			joinsHeldChange?: boolean;
+			preserveHeldSettings?: boolean;
+			onCommit?: () => void;
+		} = {},
 	): Promise<SystemPromptPreparation | undefined> {
-		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
+		if (this.#host.isDisposed() || isCurrent?.() === false) return;
+		if (!this.#rebuildSystemPrompt) {
+			if (!onCommit) return;
+			const base = this.#baseSystemPrompt;
+			return {
+				systemPrompt: base,
+				commit: () => {
+					if (this.#host.isDisposed() || isCurrent?.() === false) return false;
+					if (this.#baseSystemPrompt === base) onCommit();
+					return true;
+				},
+			};
+		}
 		// Local alias: closures below cannot observe the field narrowing.
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		const activeToolNames = this.getActiveToolNames();
 		this.#setActiveToolNames?.(activeToolNames);
 		const renderBase = this.#baseSystemPrompt;
-		// A kept transcript prompt and its hold share the identity of the base.
-		// Leave both in place until the model selection is accepted.
-		if (preserveHeldSettings && this.#keptRestoredPrompt()) return;
+		// A kept transcript prompt and its hold share the identity of the base. A tentative model selection leaves both
+		// in place until it is accepted; a rebuild that publishes its caller's state with the render is not tentative.
+		if (preserveHeldSettings && !onCommit && this.#keptRestoredPrompt()) return;
 		const held = preserveHeldSettings ? this.#heldSettingsRebuild : undefined;
 		const heldRoster =
 			this.#promptRosterHeld && this.#implicitRebuildBinding() !== "free" ? this.#basePromptRoster : undefined;
 		if (heldRoster && !held) {
-			const kept = await this.#prepareHeldRosterPrompt(heldRoster, rebuildSystemPrompt, isCurrent);
+			const kept = await this.#prepareHeldRosterPrompt(heldRoster, rebuildSystemPrompt, isCurrent, onCommit);
 			if (kept) return kept;
 		}
 		// Derive the candidate and run the awaited render inside its scope: the
@@ -8629,20 +8756,32 @@ export class SessionTools {
 			previousBaseSystemPrompt: string[],
 			disposing?: () => boolean,
 		): Promise<SystemPromptPreparation | undefined> => {
-			if (preserveHeldSettings && this.#keptRestoredPrompt()) return undefined;
+			if (preserveHeldSettings && !onCommit && this.#keptRestoredPrompt()) return undefined;
 			// Joining a restored hold uses the same preparation as the immediate joining path, not an ordinary
 			// rebuild's instruction-section-only keep policy.
 			const keepsToldSections = keepsToldSectionsOption && !(joinsHeldChange && this.withholdsPromptChange);
 			// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 			// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
-			// process's state, except eval's restored inventory while the restored base is kept.
+			// process's state, except eval's restored inventory while the restored base is kept. The render is still the
+			// build the caller's state goes with, so `onCommit` runs: a summary that changed only past the injection
+			// budget renders that build again.
 			const standIn = this.#baseStandIn;
 			if (standIn?.base === previousBaseSystemPrompt && this.#host.model()?.thinking?.prefixBinding === true) {
 				if (sameItems(built.systemPrompt, standIn.build)) {
+					// A render with the base's bytes leaves no prompt change for the advisors' memory block to wait for.
+					const advisorMemory = sameItems(built.systemPrompt, previousBaseSystemPrompt)
+						? built.advisorMemory
+						: undefined;
 					if (this.#heldSettingsRebuild) {
 						return {
 							systemPrompt: previousBaseSystemPrompt,
-							commit: () => (disposing?.() || !this.#host.isDisposed()) && isCurrent?.() !== false,
+							commit: () => {
+								if ((!disposing?.() && this.#host.isDisposed()) || isCurrent?.() === false) return false;
+								if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
+								onCommit?.();
+								if (advisorMemory) this.#host.setAdvisorMemoryPrompt?.(advisorMemory.prompt);
+								return true;
+							},
 						};
 					}
 					return this.#keptBasePreparation(
@@ -8652,6 +8791,8 @@ export class SessionTools {
 						isCurrent,
 						undefined,
 						disposing,
+						onCommit,
+						advisorMemory,
 					);
 				}
 				if (
@@ -8668,6 +8809,7 @@ export class SessionTools {
 						isCurrent,
 						built,
 						disposing,
+						onCommit,
 					);
 				}
 			}
@@ -8686,10 +8828,11 @@ export class SessionTools {
 					isCurrent,
 					built,
 					disposing,
+					onCommit,
 				);
 			}
-			// The commit lists what the branch stores for these bytes ({@link #recordBasePromptListing}).
-			const listing = held
+			// The commit lists what the branch stores for these bytes ({@link #basePromptListingOf}).
+			const storedListing = held
 				? undefined
 				: await this.#readPromptListing(systemPromptDigest(built.systemPrompt), "stored prompt post-apply commit");
 			return {
@@ -8705,6 +8848,18 @@ export class SessionTools {
 					// awaiting its final commit: its own lifecycle published its own
 					// snapshot, so only carry the prompt forward.
 					if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
+					const tools = this.#host.agent.state.tools;
+					const promptModel = this.#promptModelRecord(renderedFor);
+					// A base the kept restored prompt gives has the render's bytes, so it lists what the render lists.
+					const listing = held
+						? undefined
+						: this.#basePromptListingOf(
+								built.systemPrompt,
+								activeToolNames,
+								built.toolCommandCatalogNames,
+								storedListing,
+							);
+					onCommit?.();
 					const committedBase = this.#committedBase(built);
 					if (committedBase === built.systemPrompt) {
 						this.#systemPromptSources = built.sources;
@@ -8720,20 +8875,21 @@ export class SessionTools {
 					}
 					this.#promptSurface = this.#committedSurface(candidate);
 					this.#host.clearMemoryPromotionSnapshot();
+					if (built.advisorMemory) this.#host.setAdvisorMemoryPrompt?.(built.advisorMemory.prompt);
 					if (!sameItems(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
 						this.#host.clearInheritedProviderPromptCacheKey();
 					}
 					this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
-					invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-					this.#recordPromptModel(renderedFor);
+					invalidateToolSchemaMetadata(tools);
+					this.#recordPromptModel(promptModel);
 					this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 					this.#lastAppliedToolSignature = signature;
-					if (!held) this.#recordBasePromptListing(activeToolNames, built.toolCommandCatalogNames, listing);
+					if (listing) this.#recordBasePromptListing(listing);
 					return true;
 				},
 			};
 		};
-		this.#deferStoredPromptCommit(built.systemPrompt);
+		if (!onCommit) this.#deferStoredPromptCommit(built.systemPrompt);
 		const pending = this.#promptApplyPlan;
 		if (!pending || pending === this.#applyingPromptPlan) return decide(renderBase);
 		// Rendered now; the decision waits for the apply, against the base it leaves.
@@ -8780,6 +8936,7 @@ export class SessionTools {
 		roster: PromptRoster,
 		rebuildSystemPrompt: SystemPromptRebuilder,
 		isCurrent: (() => boolean) | undefined,
+		onCommit: (() => void) | undefined,
 	): Promise<SystemPromptPreparation | undefined> {
 		const previousBaseSystemPrompt = this.#baseSystemPrompt;
 		const candidate: PromptSurface = {
@@ -8793,14 +8950,27 @@ export class SessionTools {
 		const renderedFor = this.#host.model();
 		const built = await this.#renderBasePrompt(rebuildSystemPrompt, roster, candidate, renderedFor);
 		if (!sameItems(built.systemPrompt, previousBaseSystemPrompt)) return undefined;
-		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderedFor, isCurrent, built);
+		return this.#keptBasePreparation(
+			previousBaseSystemPrompt,
+			candidate,
+			renderedFor,
+			isCurrent,
+			built,
+			undefined,
+			onCommit,
+			built.advisorMemory,
+		);
 	}
 
 	/**
 	 * A rebuild that keeps `base`, the base prompt it was prepared against: the commit publishes `candidate`, the
 	 * surface the tool definitions render from, and what a commit records beside it, the model the render that keeps
 	 * the base was rendered for (`renderedFor`) among it, and leaves the base's bytes. With `render`, a render that has
-	 * those bytes or differs only in told instruction sections, the commit records it as the live build.
+	 * those bytes or differs only in told instruction sections, the commit records it as the live build, whose texts
+	 * the instruction-section notices tell. `onCommit` publishes the caller's state after the commit's reads, as a
+	 * commit that publishes the render does; a caller passes it where the render is the live build or the build the
+	 * base stands in for. `advisorMemory` is the memory block of a render that has the base's bytes; one that differs
+	 * gives the advisors its block when it replaces the base.
 	 */
 	#keptBasePreparation(
 		base: string[],
@@ -8809,18 +8979,24 @@ export class SessionTools {
 		isCurrent: (() => boolean) | undefined,
 		render?: OwnBuildRender,
 		disposing?: () => boolean,
+		onCommit?: () => void,
+		advisorMemory?: SystemPromptBuild["advisorMemory"],
 	): SystemPromptPreparation {
 		return {
 			systemPrompt: base,
 			commit: () => {
 				if ((!disposing?.() && this.#host.isDisposed()) || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== base) return true;
+				const tools = this.#host.agent.state.tools;
+				const promptModel = this.#promptModelRecord(renderedFor);
+				onCommit?.();
 				if (render) this.#recordOwnBuild(render);
 				this.#promptSurface = this.#committedSurface(candidate);
 				this.#host.clearMemoryPromotionSnapshot();
+				if (advisorMemory) this.#host.setAdvisorMemoryPrompt?.(advisorMemory.prompt);
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
-				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-				this.#recordPromptModel(renderedFor);
+				invalidateToolSchemaMetadata(tools);
+				this.#recordPromptModel(promptModel);
 				this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 				return true;
 			},
