@@ -29,7 +29,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
-import { IndexedSessionStorage } from "./indexed-session-storage";
+import { IndexedSessionStorage, withOwnRefusalWords } from "./indexed-session-storage";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
@@ -357,6 +357,15 @@ export async function resolveSessionStorage({
  * The refusal for a database that could not be opened: the variable or
  * setting and the path it named, the driver's code and, when a server
  * answered, its SQLSTATE; never the connection string.
+ *
+ * It also writes the shorter description a store may repeat in a message of
+ * its own ({@link withOwnRefusalWords}): the same opening, with the code and
+ * the SQLSTATE as the identifiers they are, and WITHOUT the driver's own
+ * sentence. That sentence is here for whoever reads this refusal — it is
+ * often the only account of why a server said no — but it is the driver's,
+ * the pooler's or a wrapped client's words, and such a text can quote the
+ * connection string it tried. The description is built from what this module
+ * knows, never by cutting that sentence down.
  */
 function openFailure(source: string, dsnFile: string, err: unknown): SessionStorageConfigError {
 	const error = toError(err);
@@ -365,14 +374,27 @@ function openFailure(source: string, dsnFile: string, err: unknown): SessionStor
 		(label): label is string => typeof label === "string" && label.length > 0,
 	);
 	const detail = labels.length > 0 ? `${error.message} (${labels.join(" ")})` : error.message;
-	return new SessionStorageConfigError(
-		`${source} names ${dsnFile}, but the session database could not be opened: ${detail}`,
-		{ cause: error },
+	const opening = `${source} names ${dsnFile}, but the session database could not be opened`;
+	// A `code` is the driver's to set and nothing checks its shape, so only one that reads as an identifier
+	// goes in the description; a SQLSTATE is already checked against {@link SQLSTATE}.
+	const named = [typeof code === "string" && DRIVER_CODE.test(code) ? code : undefined, serverSqlState(error)]
+		.filter((label): label is string => label !== undefined)
+		.join(" ");
+	return withOwnRefusalWords(
+		new SessionStorageConfigError(`${opening}: ${detail}`, { cause: error }),
+		named.length > 0 ? `${opening} (${named})` : opening,
 	);
 }
 
 /** Five digits or upper-case letters: the SQL standard's SQLSTATE, which PostgreSQL and MySQL both send. */
 const SQLSTATE = /^[0-9A-Z]{5}$/;
+
+/**
+ * The shape of a driver's error code (`ERR_POSTGRES_CONNECTION_REFUSED`,
+ * `ERR_MYSQL_SERVER_ERROR`): an upper-case identifier, nothing a sentence or
+ * a URL can pass as.
+ */
+const DRIVER_CODE = /^[A-Z][0-9A-Z_]{0,63}$/;
 
 /**
  * The SQLSTATE a database server refused with, when the driver read one: Bun

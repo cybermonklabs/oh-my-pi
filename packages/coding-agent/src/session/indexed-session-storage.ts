@@ -885,6 +885,35 @@ function refreshingChunkReads(
 	return reads;
 }
 
+/**
+ * The words of an open's refusal that THIS REPOSITORY wrote whole, by the refusal they were written for:
+ * what a store's own message may repeat (see {@link IndexedSessionStorage.openOnFirstUse}).
+ *
+ * A describer's error is the caller's. It may be a driver's error returned unchanged, an error a wrapped
+ * client threw, or a sentence of ours that quotes one of those — and a driver's, a pooler's or a wrapped
+ * client's text can hold the connection string it tried, password and all. So no rejection's `message` is
+ * safe to copy, whatever its type and whatever rejected with it; only whoever WROTE a sentence can say that
+ * every word of it is ours. That writer records it here, beside the error it wrote it for, and a refusal
+ * nobody recorded is repeated nowhere.
+ */
+const OWN_REFUSAL_WORDS = new WeakMap<object, string>();
+
+/**
+ * Record `words` as the description of `refusal` this repository wrote whole, so a store's own message may
+ * carry it; returns `refusal`. Build `words` from what this repository knows — never by cutting down a text
+ * a driver, a pooler or a client gave you, which is how such a text reaches a message nobody meant it to
+ * reach. The refusal itself keeps whatever it says and stays the cause.
+ */
+export function withOwnRefusalWords<E extends Error>(refusal: E, words: string): E {
+	OWN_REFUSAL_WORDS.set(refusal, words);
+	return refusal;
+}
+
+/** The description of `error` this repository wrote whole, if its writer recorded one (see {@link withOwnRefusalWords}). */
+export function ownRefusalWords(error: unknown): string | undefined {
+	return typeof error === "object" && error !== null ? OWN_REFUSAL_WORDS.get(error) : undefined;
+}
+
 export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Sync writes only update {@link #index} and queue the remote publish, so a
@@ -1069,7 +1098,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * may never touch the store (`omp --no-session`): until then nothing
 	 * reaches the backend. The first asynchronous operation, queued write or
 	 * {@link refresh} opens it and waits for it. A failed open is that use's
-	 * error, as `describeFailure` words it, and the next use tries again.
+	 * error, as `describeFailure` words it, and the next use tries again. A
+	 * describer that wants a store to be able to say WHY in a message of the
+	 * store's own writes that description itself and records it with
+	 * {@link withOwnRefusalWords}; a store repeats nothing else, since the
+	 * error may be a driver's or a client's (see {@link OWN_REFUSAL_WORDS}).
 	 * Synchronous reads before the open see only this process's own writes, as
 	 * they see no row another process commits until the next refresh, on a
 	 * backend that reads no scope; on one that does, they refuse every path, as

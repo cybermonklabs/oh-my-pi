@@ -16,6 +16,7 @@ import { digestStream } from "../utils/file-hash";
 import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
 import {
 	IndexedSessionStorage,
+	ownRefusalWords,
 	SessionAppendBatchRolledBackError,
 	type SessionStorageBackend,
 	type SessionStorageBackendScope,
@@ -4328,15 +4329,22 @@ class SqlBlobTier implements SessionBlobTier {
 
 	/** One land's pass over the queued blobs, in the order they were queued (see {@link SqlBlobTier}). */
 	async #landQueued(): Promise<void> {
-		// The driver's own words go in the cause, never in this message: a consumer that prints only the
-		// message then holds nothing a driver or a pooler wrote.
-		const failure = (hash: string, cause: Error, why = "") =>
-			new StoreError(
+		// A driver's, a pooler's or a wrapped client's words go in the cause, never in this message: a
+		// consumer that prints only the message then holds nothing any of them wrote, and such a text can
+		// quote the connection string it tried. What this message does carry is the description of a failed
+		// open that the describer WROTE for it (see {@link ownRefusalWords}) — never a rejection's own
+		// message, whatever its type and whichever step rejected with it. Without it a blob that was the
+		// first use of a store that could not open named no reason at all, while the same store's first
+		// write said which file named the database and why it refused.
+		const failure = (hash: string, cause: Error, why = "") => {
+			const refusal = ownRefusalWords(cause);
+			return new StoreError(
 				`SqlSessionStorage: session image ${hash} did not reach ${this.#backend.table}_blobs, ` +
-					`so no transcript naming it is written yet${why}`,
+					`so no transcript naming it is written yet${why}${refusal ? `: ${refusal}` : ""}`,
 				undefined,
 				{ cause },
 			);
+		};
 		const queued = [...this.#queued];
 		// The blob whose write's repairs are spent, with that write's error: the pass tries no blob after it.
 		let spent: { hash: string; error: Error } | undefined;
@@ -9087,8 +9095,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `max_allowed_packet` is smaller (16 MiB by default on MariaDB, 64 MiB on
 	 * MySQL 8). Read once; a failed read is tried again by the next call. On
 	 * a store whose open is pending (see {@link awaitOpen}), the read waits for
-	 * it, so a server that refuses the connection fails the open, worded as the
-	 * refusal at start-up, before this sends anything.
+	 * it, so a server that refuses the connection fails the open, and the
+	 * blob's failure says so in the describer's own words, before this sends
+	 * anything (see {@link SqlBlobTier} and `ownRefusalWords`).
 	 */
 	maxBlobBytes(): Promise<number> {
 		const bound = Math.min(this.#maxRowBlobBytes, MAX_BLOB_BYTES);
