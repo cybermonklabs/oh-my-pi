@@ -143,3 +143,30 @@ describe("a close while the open's claim is still waiting", () => {
 		expect(released).toBe(true);
 	});
 });
+
+describe("a close after a write reclaimed the session", () => {
+	it("frees the lease the reclaim took, rather than answering with the first close's result", async () => {
+		const dir = scratch();
+		const file = new FileSessionStorage();
+		const { id, file: sessionFile } = await stored(file, dir);
+		const manager = await SessionManager.open(sessionFile, path.dirname(sessionFile), file, {
+			suppressBreadcrumb: true,
+		});
+		cleanups.push(() => manager.close());
+		manager.claimForWriting();
+		expect(isSessionLeaseHeld(id)).toBe(true);
+
+		await manager.close();
+		// The control for the readings below: a close really does free this lease, so "held" and "free" are
+		// states this check can tell apart on this session.
+		expect(isSessionLeaseHeld(id)).toBe(false);
+		// A bare close does not seal the manager, so this write is allowed, and it claims the session again.
+		manager.appendMessage({ role: "user", content: "a write after the close", timestamp: Date.now() });
+		await manager.flush();
+		expect({ id: manager.getSessionId(), held: isSessionLeaseHeld(id) }).toEqual({ id, held: true });
+
+		await manager.close();
+
+		expect(isSessionLeaseHeld(id)).toBe(false);
+	});
+});

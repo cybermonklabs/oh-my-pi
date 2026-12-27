@@ -2,14 +2,17 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { gzipSync } from "node:zlib";
+import { pipeline } from "node:stream/promises";
+import { createGunzip, gzipSync } from "node:zlib";
 import { type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { exportFromFile } from "@oh-my-pi/pi-coding-agent/export/html";
 import { restoreArchivedSession } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
+import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4b";
@@ -481,4 +484,120 @@ test("gc reclaims the temps a killed restore leaves behind, transcript or not", 
 
 	expect(result.archive?.deletedTemps).toBe(2);
 	for (const leftover of leftovers) expect(await Bun.file(leftover).exists()).toBe(false);
+});
+
+/** The session id of the hand-named archive below, which its name does not carry. */
+const SPANNING_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4c";
+
+/**
+ * A session header line of `roots` workspace roots. At 400 it is long enough that the inflate's first chunk
+ * (16 KiB, node's zlib default) ends inside it and short enough to fit the header prefix read (64 KiB); at
+ * 4,096 it is past that read, as a large checkout's really is.
+ */
+function spanningHeaderLine(id: string, cwd: string, roots = 400): string {
+	const directories = Array.from({ length: roots }, (_, index) =>
+		path.join(cwd, "roots", `workspace-root-${String(index).padStart(4, "0")}`),
+	);
+	return JSON.stringify({
+		type: "session",
+		version: 3,
+		id,
+		timestamp: "2026-01-01T00:00:00.000Z",
+		cwd,
+		additionalDirectories: directories,
+	});
+}
+
+/**
+ * An archive whose name carries no session id, so the id comes from the archived bytes alone, and whose first
+ * line is a title slot with the session header on the second line. Returns the archive, its live path, and the
+ * byte the header line ends at.
+ */
+async function titledSpanningArchive(roots?: number): Promise<{ archive: string; live: string; headerEnd: number }> {
+	const header = spanningHeaderLine(SPANNING_ID, root, roots);
+	const slot = serializeTitleSlot({ title: "A titled session", updatedAt: "2026-01-01T00:00:00.000Z" });
+	const body = `${slot}${header}\n${JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: PROMPT } })}\n`;
+	const archive = path.join(root, "archive", "sessions", "--work--", "handwritten-archive.jsonl.gz");
+	await Bun.write(archive, gzipSync(Buffer.from(body)));
+	return {
+		archive,
+		live: path.join(getSessionsDir(root), "--work--", "handwritten-archive.jsonl"),
+		headerEnd: SESSION_TITLE_SLOT_BYTES + Buffer.byteLength(header) + 1,
+	};
+}
+
+/** The sizes of the chunks `createGunzip` yields for `archive`, in order. */
+async function inflateChunkSizes(archive: string): Promise<number[]> {
+	const sizes: number[] = [];
+	await pipeline(Bun.file(archive).stream(), createGunzip(), async (source: NodeJS.ReadableStream) => {
+		for await (const chunk of source as AsyncIterable<Uint8Array>) sizes.push(chunk.byteLength);
+	});
+	return sizes;
+}
+
+test("a restore of a title-prefixed archive refuses while another writer holds the session, chunk boundaries aside", async () => {
+	const { archive, live, headerEnd } = await titledSpanningArchive();
+	// The fixture really is the case this is about: the first inflate chunk ends past the title slot's newline
+	// and before the end of the header line, so a read that stops at the first newline sees no complete header.
+	const sizes = await inflateChunkSizes(archive);
+	expect({ first: sizes[0] > SESSION_TITLE_SLOT_BYTES && sizes[0] < headerEnd, chunks: sizes.length > 1 }).toEqual({
+		first: true,
+		chunks: true,
+	});
+
+	const held = new FileSessionStorage().claimSession(SPANNING_ID, live, { writer: true });
+	expect(held).not.toBeNull();
+	try {
+		await expect(restoreArchivedSession(archive, root)).rejects.toThrow("another omp process holds it");
+	} finally {
+		held?.();
+	}
+	// Nothing was published under the other writer, and the archive copy is still the only one.
+	expect(await Bun.file(live).exists()).toBe(false);
+	expect(await Bun.file(archive).exists()).toBe(true);
+});
+
+test("the same title-prefixed archive restores when nobody holds the session", async () => {
+	const { archive, live } = await titledSpanningArchive();
+
+	const restored = await restoreArchivedSession(archive, root);
+
+	expect(restored.sessionPath).toBe(live);
+	expect(await Bun.file(live).exists()).toBe(true);
+	expect(await Bun.file(archive).exists()).toBe(false);
+});
+
+test("a restore refuses a held session whose header is past the header prefix read", async () => {
+	// A header of a large checkout's workspace roots: valid, and far beyond SESSION_HEADER_PREFIX_BYTES, so a
+	// search that gives up at that bound finds no id and would take no lease at all.
+	const { archive, live, headerEnd } = await titledSpanningArchive(4096);
+	expect(headerEnd).toBeGreaterThan(200_000);
+
+	const held = new FileSessionStorage().claimSession(SPANNING_ID, live, { writer: true });
+	expect(held).not.toBeNull();
+	try {
+		await expect(restoreArchivedSession(archive, root)).rejects.toThrow("another omp process holds it");
+	} finally {
+		held?.();
+	}
+	expect(await Bun.file(live).exists()).toBe(false);
+	expect(await Bun.file(archive).exists()).toBe(true);
+
+	// The control: with nobody holding it, the same oversized archive restores, so the refusal above is the
+	// holder's and not the size's.
+	const restored = await restoreArchivedSession(archive, root);
+	expect(restored.sessionPath).toBe(live);
+});
+
+test("a restore refuses an archive whose session id cannot be read at all, rather than publishing over it", async () => {
+	// A hand-named archive whose head names no session: nothing tells this process whether a writer holds the
+	// path it would land at, so the restore must end rather than publish.
+	const archive = path.join(root, "archive", "sessions", "--work--", "no-header.jsonl.gz");
+	const live = path.join(getSessionsDir(root), "--work--", "no-header.jsonl");
+	await Bun.write(archive, gzipSync(Buffer.from(`${JSON.stringify({ type: "message", id: "m1" })}\n`)));
+
+	await expect(restoreArchivedSession(archive, root)).rejects.toThrow("names the session");
+
+	expect(await Bun.file(live).exists()).toBe(false);
+	expect(await Bun.file(archive).exists()).toBe(true);
 });

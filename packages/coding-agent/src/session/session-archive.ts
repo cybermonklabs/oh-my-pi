@@ -24,11 +24,13 @@ import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { getAgentDir, getSessionsDir, isEexist, isEnoent } from "@oh-my-pi/pi-utils";
 import { withGcLock } from "./gc-lock";
+// The loader imports `isArchivedSessionPath` from here in turn; both uses are calls made long after the module
+// graph is evaluated, so the cycle costs nothing and the program keeps one header search.
+import { HEADER_INCOMPLETE, sessionHeaderIdFromPrefix } from "./session-loader";
 import {
 	FileSessionStorage,
 	SessionHeldElsewhereError,
-	SESSION_HEADER_PREFIX_BYTES,
-	sessionHeaderIdInPrefix,
+	SESSION_HEADER_READ_LIMIT,
 	sessionLeaseId,
 	sessionStagingPath,
 	unleasedClaimError,
@@ -324,31 +326,36 @@ function isAbortError(error: unknown): boolean {
 }
 
 /**
- * The session id this restore is about: the one the live path's name carries, else the one the archived transcript's
- * own header names, so an archive whose name does not carry an id is covered too.
+ * The session id this restore is about: the one the live path's name carries, else the one the archived
+ * transcript's own header names, so an archive whose name does not carry an id is covered too. `undefined` when
+ * neither answers, which refuses the restore: nothing else tells this process whether a live writer holds the
+ * path it would publish over.
  */
 async function archivedSessionId(archiveFile: string, sessionPath: string): Promise<string | undefined> {
 	const fromName = sessionLeaseId(sessionPath);
 	if (fromName !== undefined) return fromName;
-	// Inflate only the head of the transcript: enough for the header line, which holds the id. The head is kept
-	// outside the stream, so breaking out of the loop (which destroys the source and makes `pipeline` reject with
-	// an abort once there was more data) does not lose what was already read; a real read error leaves `head`
-	// empty, and an empty head parses to no id, so a restore with no readable id takes no lease.
-	let head = "";
+	// Inflate the head of the transcript and read it with the search a reader of a stored transcript runs, over
+	// the same bound: a header can span inflate chunks and can be a pretty-printed record over several lines, so
+	// the bytes are kept as bytes and the parse decides when they are whole. The head is kept outside the stream,
+	// so breaking out of the loop (which destroys the source and makes `pipeline` reject with an abort once there
+	// was more data) does not lose what was already read; a real read error leaves `head` empty, and empty bytes
+	// hold no header.
+	let head: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
 	try {
 		await pipeline(Bun.file(archiveFile).stream(), createGunzip(), async (source: NodeJS.ReadableStream) => {
 			for await (const chunk of source as AsyncIterable<Uint8Array>) {
-				head += new TextDecoder().decode(chunk);
-				// The id is in the header line, which a title slot may follow; no session's header needs more.
-				if (head.length >= SESSION_HEADER_PREFIX_BYTES || head.includes("\n")) break;
+				head = head.byteLength === 0 ? chunk : Buffer.concat([head, chunk]);
+				if (head.byteLength >= SESSION_HEADER_READ_LIMIT) break;
+				if (sessionHeaderIdFromPrefix(head, false) !== HEADER_INCOMPLETE) break;
 			}
 		});
 	} catch (error) {
 		// An abort from breaking out of the stream is expected and leaves `head` intact; any other failure is read
 		// as no readable head.
-		if (!isAbortError(error)) head = "";
+		if (!isAbortError(error)) head = new Uint8Array(0);
 	}
-	return sessionHeaderIdInPrefix(head);
+	const id = sessionHeaderIdFromPrefix(head, true);
+	return id === HEADER_INCOMPLETE ? undefined : id;
 }
 
 /**
@@ -356,13 +363,26 @@ async function archivedSessionId(archiveFile: string, sessionPath: string): Prom
  * is published and the archive dropped under the same lease the refusal checks. Nothing is touched unless the claim
  * is this process's own: a claim the store refuses because another live process holds the session ends the restore
  * ({@link SessionHeldElsewhereError}), since that process writes the live transcript and its artifacts, and a
- * claim counted held without its lease ends it with the reason ({@link unleasedClaimError}). Only a session whose id
- * cannot be read at all is restored without a lease to check, which no archive of this program's making is.
+ * claim counted held without its lease ends it with the reason ({@link unleasedClaimError}).
+ *
+ * A restore whose session id cannot be established ends too, with nothing published. The id is what the claim is
+ * keyed on, so without it this process cannot ask whether a live writer holds the path the transcript would land
+ * at; publishing anyway would overwrite that writer's session. The id is missing only for an archive this program
+ * did not name (its own names carry the id) whose header is unreadable or further in than
+ * {@link SESSION_HEADER_READ_LIMIT}, which is the bound every header search shares, so the refusal costs
+ * nothing a reader of the live transcript would have read.
  */
 async function underRestoreLease<T>(archiveFile: string, sessionPath: string, publish: () => Promise<T>): Promise<T> {
 	const sessionId = await archivedSessionId(archiveFile, sessionPath);
-	const release = sessionId ? new FileSessionStorage().claimSession(sessionId, sessionPath, { writer: true }) : null;
-	if (sessionId !== undefined && !release) {
+	if (sessionId === undefined) {
+		throw new Error(
+			`Cannot restore "${archiveFile}": neither its name nor the head of its transcript names the session, so ` +
+				`the session's writer claim cannot be taken and a live omp process may be writing ${sessionPath} now. ` +
+				`Inflate it yourself with \`gunzip -c "${archiveFile}" > <file>.jsonl\` if you know no session is live there.`,
+		);
+	}
+	const release = new FileSessionStorage().claimSession(sessionId, sessionPath, { writer: true });
+	if (!release) {
 		throw new SessionHeldElsewhereError(
 			sessionId,
 			`another omp process holds it, and that process writes ${sessionPath} and its artifact tree. Close that ` +
@@ -370,11 +390,11 @@ async function underRestoreLease<T>(archiveFile: string, sessionPath: string, pu
 		);
 	}
 	try {
-		const refusal = release ? unleasedClaimError(release) : undefined;
+		const refusal = unleasedClaimError(release);
 		if (refusal) throw refusal;
 		return await publish();
 	} finally {
-		release?.();
+		release();
 	}
 }
 

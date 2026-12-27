@@ -1533,6 +1533,15 @@ function sessionOwnersDir(): string {
 export const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
 
 /**
+ * Upper bound on the bytes read looking for a session header: real headers (and the title slot before them) are
+ * far smaller, but a header carries the workspace roots of the checkout it was written in, so a large one runs
+ * well past {@link SESSION_HEADER_PREFIX_BYTES}. Every reader that searches for a header uses this one bound
+ * ({@link readSessionHeaderId} over a stored transcript, the archive restore over an inflated one), so no reader
+ * calls a header missing that another reader finds.
+ */
+export const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
+
+/**
  * The session id in the header at the start of `prefix` (past the title
  * slot), or `undefined` when the prefix holds no complete session header.
  */

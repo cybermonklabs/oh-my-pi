@@ -2564,6 +2564,11 @@ export class SessionManager {
 	 * already disposed, then the builder's own cleanup) waits on this rather than running the close body again.
 	 * Cleared when that close rejects, so a retry is a fresh attempt and not the first failure for ever. */
 	#closePromise: Promise<void> | undefined;
+	/**
+	 * Whether {@link #closePromise} has already completed. A close that is still running is shared with every
+	 * caller; a completed one is reused only while the journal it freed is still free (see {@link close}).
+	 */
+	#closeCompleted = false;
 	/** A subagent transcript's follow of its parent session to the sibling it moved to (see {@link #followParentMove}). */
 	#parentMoveFollow: Promise<void> | undefined;
 	/** The transcript {@link #parentMoveFollow} was started for (see {@link #parentMoveFollowOfThisFile}). */
@@ -9175,10 +9180,23 @@ export class SessionManager {
 		// to protect from a second run, and the caller that retries it — after the store that refused this
 		// session's last write takes writes again — must get a fresh attempt rather than the first failure for the
 		// life of the manager, with the entries it was still holding never written.
-		return (this.#closePromise ??= this.#closeOnce().catch((error: unknown) => {
-			this.#closePromise = undefined;
-			throw error;
-		}));
+		//
+		// A completed close is kept only while the journal it freed is still free. A close does not seal the
+		// manager: a write after it claims the session again (see the release in #closeOnce's `finally`), and only
+		// another close gives that claim back. Handing the earlier close's result to the caller that asks after
+		// such a write would leave the reclaimed journal held for the life of the process.
+		const memo = this.#closePromise;
+		if (memo && !(this.#closeCompleted && this.#sessionClaim?.release !== undefined)) return memo;
+		this.#closeCompleted = false;
+		return (this.#closePromise = this.#closeOnce().then(
+			() => {
+				this.#closeCompleted = true;
+			},
+			(error: unknown) => {
+				this.#closePromise = undefined;
+				throw error;
+			},
+		));
 	}
 
 	async #closeOnce(): Promise<void> {

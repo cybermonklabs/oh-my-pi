@@ -26,8 +26,16 @@ import * as path from "node:path";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, SessionLeaseUnavailableError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { editSessionRecords, fixtureAgent, openReviveEnv, type ReviveEnv, spawnerOptions } from "./revive-harness";
+import {
+	editSessionRecords,
+	fixtureAgent,
+	LOOKUP_TOOL,
+	openReviveEnv,
+	type ReviveEnv,
+	spawnerOptions,
+} from "./revive-harness";
 
 const OWNERS_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 let env: ReviveEnv;
@@ -175,5 +183,73 @@ it("runs the reopened manager's close once however many callers close it", async
 	const second = reopened.close();
 	expect(second).toBe(first);
 	await first;
+	expect(journalIsFree(spawned.sessionFile)).toBe(true);
+});
+
+/**
+ * A parked subagent whose record names a custom tool, revived in a process whose kernel serves none: the cold
+ * revive then has an unavailable-tools notice to send, which is a step after the builder handed the session over
+ * and set `handedOver`, so the build's own cleanup no longer covers it. `onNotice` runs in place of that notice.
+ */
+async function parkedSubagentFailingAtTheNotice(
+	id: string,
+	onNotice: (session: AgentSession) => never,
+): Promise<{ id: string; sessionFile: string }> {
+	const spawner = env.createLiveParent();
+	env.kernels.define(spawner.toolSession, [LOOKUP_TOOL]);
+	env.installColdReviver(spawner);
+	const spawned = await env.spawn({
+		...spawnerOptions(spawner.toolSession),
+		...env.subagentInputs(id, fixtureAgent()),
+		parentToolCallId: `call-${id}`,
+		customTools: createEvalCustomTools(spawner.toolSession, [LOOKUP_TOOL]),
+	});
+	await env.park(spawned.id);
+	// Nothing holds the parked transcript: the control for the question each case below asks after its revive.
+	expect(journalIsFree(spawned.sessionFile)).toBe(true);
+	env.restart(env.createLiveParent());
+	const sendCustomMessage = AgentSession.prototype.sendCustomMessage;
+	vi.spyOn(AgentSession.prototype, "sendCustomMessage").mockImplementation(
+		async function (this: AgentSession, message, options) {
+			// The payload is generic over its custom type; only the notice's own type is answered with a failure.
+			const notice =
+				typeof message === "object" && "customType" in message && message.customType === "unavailable-custom-tools";
+			if (!notice) return sendCustomMessage.call(this, message, options);
+			onNotice(this);
+		},
+	);
+	return spawned;
+}
+
+it("frees the journal when the cold revive fails after the builder handed the session over", async () => {
+	let built: AgentSession | undefined;
+	const spawned = await parkedSubagentFailingAtTheNotice("ReviveFailsAfterHandover", session => {
+		built = session;
+		throw new Error("unavailable-tools notice refused by the test");
+	});
+
+	await expect(env.revive(spawned.id)).rejects.toThrow("unavailable-tools notice refused by the test");
+
+	// The notice really ran: without it the journal question below would be asked of a revive that never
+	// reached the step this case is about.
+	expect(built).toBeDefined();
+	expect(journalIsFree(spawned.sessionFile)).toBe(true);
+});
+
+it("frees the journal when the failed revive's own disposal fails, and keeps the failure that ended it", async () => {
+	// A disposer registered during the dispose runs in a later pass of the drain, so this one throws from inside
+	// the disposal the cleanup region starts. The release of the claim must not depend on that chain finishing.
+	const spawned = await parkedSubagentFailingAtTheNotice("ReviveDisposalFails", session => {
+		session.addDisposer(() =>
+			session.addDisposer(() => {
+				throw new Error("nested teardown failed");
+			}),
+		);
+		throw new Error("unavailable-tools notice refused by the test");
+	});
+
+	// The caller is told what ended the revive, not what went wrong clearing up after it.
+	await expect(env.revive(spawned.id)).rejects.toThrow("unavailable-tools notice refused by the test");
+
 	expect(journalIsFree(spawned.sessionFile)).toBe(true);
 });

@@ -56,6 +56,7 @@ import {
 	readStoredText,
 	retryRacedRead,
 	SessionReadConflictError,
+	SESSION_HEADER_READ_LIMIT,
 	type SessionStorage,
 } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
@@ -298,8 +299,7 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 	};
 }
 
-/** Upper bound on the bytes read to find a header: real headers (and the title slot before them) are far smaller. */
-const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
+// The bound every header search shares lives in `./session-storage` ({@link SESSION_HEADER_READ_LIMIT}).
 /** First read; holds the title slot and any real header, so the full limit is read only for outliers. */
 const SESSION_HEADER_FIRST_READ = 16 * 1024;
 /**
@@ -308,8 +308,12 @@ const SESSION_HEADER_FIRST_READ = 16 * 1024;
  */
 const SESSION_HEADER_PROBE_BYTES = 4096;
 
-/** {@link sessionHeaderIdFromPrefix} result when the window ends inside the first record. */
-const HEADER_INCOMPLETE = Symbol("header-incomplete");
+/**
+ * {@link sessionHeaderIdFromPrefix} result when the window ends inside the first record. Exported with it, so a
+ * reader of bytes that are not a stored transcript (the archive restore, over an inflated one) can tell "no
+ * header here" from "read further".
+ */
+export const HEADER_INCOMPLETE = Symbol("header-incomplete");
 
 /**
  * The session id in `filePath`'s header, or `undefined` when the storage holds
@@ -345,12 +349,18 @@ export async function readSessionHeaderId(
 }
 
 /**
- * The header id from a file's leading bytes, past the optional title slot
+ * The header id from a transcript's leading bytes, past the optional title slot
  * line. Parses only the first record, which may span lines (a pretty-printed
  * header). {@link HEADER_INCOMPLETE} when that record runs past `prefix` and
- * `final` is false (more of the file can be read).
+ * `final` is false (more can be read).
+ *
+ * This is the one header search of the program: {@link readSessionHeaderId} runs it over a stored transcript and
+ * the archive restore runs it over an inflated one, so no reader calls a header missing that another finds.
  */
-function sessionHeaderIdFromPrefix(prefix: Uint8Array, final: boolean): string | undefined | typeof HEADER_INCOMPLETE {
+export function sessionHeaderIdFromPrefix(
+	prefix: Uint8Array,
+	final: boolean,
+): string | undefined | typeof HEADER_INCOMPLETE {
 	const first = firstRecordFromPrefix(prefix, final);
 	if (first === HEADER_INCOMPLETE) return first;
 	return isValidSessionHeader(first.entry) ? first.entry.id : undefined;

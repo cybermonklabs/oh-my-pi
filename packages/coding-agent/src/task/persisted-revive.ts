@@ -1168,29 +1168,57 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			agentActionsScope: { reviverFactory: spec.reviverFactory, idleTtlMs: spec.agentIdleTtlMs },
 		},
 	});
-	if (spawnSpec.perCallModel) {
-		// A per-call worker runs only on the model it was approved on, never a similarly named survivor.
-		const expected = model.kind === "model" && model.model ? formatModelStringWithRouting(model.model) : undefined;
-		const identity = session.model ? formatModelStringWithRouting(session.model) : undefined;
-		if (identity !== expected) {
-			await session.dispose();
-			throw new PerCallModelError(
-				`Cannot revive subagent "${spec.id}": its per-call model ${expected} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
+	// Everything from here to the return runs on a session the builder has already handed over: its `handedOver`
+	// flag is set, so the build's own cleanup no longer disposes it, and the lifecycle never receives it when this
+	// function rejects. A step that throws here would leave the writer claim this revive took held for the life of
+	// the process, and the next revive of that transcript would divert to a sibling under a new id. One region
+	// disposes on every such path, so the claim is released whenever no live owner receives the session.
+	try {
+		if (spawnSpec.perCallModel) {
+			// A per-call worker runs only on the model it was approved on, never a similarly named survivor.
+			const expected = model.kind === "model" && model.model ? formatModelStringWithRouting(model.model) : undefined;
+			const identity = session.model ? formatModelStringWithRouting(session.model) : undefined;
+			if (identity !== expected) {
+				throw new PerCallModelError(
+					`Cannot revive subagent "${spec.id}": its per-call model ${expected} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
+				);
+			}
+			// An explicit unset selector must not inherit a new default while reviving.
+			if (!parts.thinking && init.perCallThinkingLevel === null) session.setThinkingLevel(undefined);
+		}
+		if (prepared.unavailableTools.length > 0) {
+			// After the transcript, so the held prompt, the tool list and the conversation keep their bytes.
+			await session.sendCustomMessage(
+				{
+					customType: UNAVAILABLE_CUSTOM_TOOLS_NOTICE,
+					content: prompt.render(unavailableCustomToolsPrompt, { tools: prepared.unavailableTools }),
+					display: false,
+				},
+				{ deliverAs: "nextTurn" },
 			);
 		}
-		// An explicit unset selector must not inherit a new default while reviving.
-		if (!parts.thinking && init.perCallThinkingLevel === null) session.setThinkingLevel(undefined);
-	}
-	if (prepared.unavailableTools.length > 0) {
-		// After the transcript, so the held prompt, the tool list and the conversation keep their bytes.
-		await session.sendCustomMessage(
-			{
-				customType: UNAVAILABLE_CUSTOM_TOOLS_NOTICE,
-				content: prompt.render(unavailableCustomToolsPrompt, { tools: prepared.unavailableTools }),
-				display: false,
-			},
-			{ deliverAs: "nextTurn" },
-		);
+	} catch (error) {
+		// Disposal seals and closes the reopened manager, which gives the claim back — but a disposer of the
+		// session can itself fail, and then the dispose chain stops before the close. The claim this revive took
+		// must not depend on every disposer succeeding, so the close runs in its own `finally`; a close the
+		// disposal already made answers with its own result. The failure that ended the revive stays the one the
+		// caller sees, with a teardown failure logged rather than put in its place.
+		try {
+			await session.dispose();
+		} catch (teardown) {
+			logger.warn("Revived subagent could not be disposed after its revive failed; its journal is closed anyway", {
+				subagent: spec.id,
+				error: teardown instanceof Error ? teardown.message : String(teardown),
+			});
+		} finally {
+			await reopened.close().catch((closing: unknown) => {
+				logger.warn("Revived subagent's reopened journal could not be closed after its revive failed", {
+					subagent: spec.id,
+					error: closing instanceof Error ? closing.message : String(closing),
+				});
+			});
+		}
+		throw error;
 	}
 	return session;
 }
