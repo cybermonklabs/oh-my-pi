@@ -72,6 +72,7 @@ function createMockSession(
 		discoverStartupSkillPaths: async () => {},
 		sessionManager: {
 			appendSessionInit: () => {},
+			getSessionId: () => "subagent-session",
 		},
 		getActiveToolNames: () => ["read", "yield"],
 		getEnabledToolNames: () => ["read", "yield"],

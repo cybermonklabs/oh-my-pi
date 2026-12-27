@@ -156,6 +156,26 @@ export interface SlashCommandRuntime {
 	 * `RpcLiveBridge`); hosts without one (ACP, print mode, subagents) answer `/live` as not available.
 	 */
 	live?: SlashCommandLiveHost;
+	/** Run `/goal` through the host's goal controller. Refusals reject the command. */
+	runGoalCommand?: (args: string, options?: GoalCommandOptions) => Promise<GoalCommandResult>;
+	/** Count of host aborts. Input read before a wait passes it back, so an abort during the wait refuses `/goal`. */
+	goalAbortGeneration?: () => number;
+}
+
+export interface GoalCommandOptions {
+	queued?: boolean;
+	/** {@link SlashCommandRuntime.goalAbortGeneration} when the host received the command. Default: when it runs. */
+	abortGeneration?: number;
+	assertCurrent?: () => void;
+	/** Marks the tagged command taken after journal append, before notifying extensions; storage remains lazy. */
+	onGoalCommitted?: () => void;
+	/** The host retains this reservation and scope guard until the objective is admitted or fails. */
+	onFirstTurnReserved?: (release: () => void, assertCurrent: () => void) => void;
+}
+
+export interface GoalCommandResult {
+	message?: string;
+	prompt?: string;
 }
 
 /** State of a host's live voice call, as `/live status` reports it. */
@@ -198,6 +218,8 @@ export type SlashCommandHost = Pick<
 	| "mcpManager"
 	| "reconnectMcpServer"
 	| "live"
+	| "runGoalCommand"
+	| "goalAbortGeneration"
 >;
 
 /**
