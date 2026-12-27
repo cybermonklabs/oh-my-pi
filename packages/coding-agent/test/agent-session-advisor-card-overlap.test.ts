@@ -31,6 +31,7 @@ import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
@@ -46,6 +47,9 @@ const NEIGHBOUR_TYPE = "test-hidden-context";
 const NEIGHBOUR = "ordinary hidden next-turn context";
 const TRIGGERED_TYPE = "test-triggered-message";
 const TRIGGERED = "the message whose own turn the preflight never gave it";
+const QUEUE_RUN = "The run the card is queued behind, with no stop in sight.";
+const HOLDING_PROMPT = "The prompt whose take a stop interrupts.";
+const HANDBACK_CARD = "queued with no stop, then handed back by the take the stop interrupted";
 const noop = (): void => {};
 
 let active: { session: AgentSession; auth: AuthStorage; temp: TempDir; restore: () => void } | undefined;
@@ -839,4 +843,166 @@ it("a stop that begins after queueing keeps the card out of a later prompt befor
 		appends: append.mock.calls.filter(([customType]) => customType === ADVISOR_TYPE).length,
 		calls: callLog.join(","),
 	}).toEqual({ nextSawCard: false, startedTurn: undefined, queued: 0, cards: 1, appends: 1, calls: "stopped,next" });
+}, 30_000);
+
+/**
+ * The queue's third way in: a take's return. A card queued with NO stop in sight is ordinary
+ * next-prompt context, so a prompt takes it. That prompt's generation check returns before its
+ * claim, so a take held across a stop's pre-replay await ends unclaimed and hands the card straight
+ * back to the live queue - at a moment when the stop already owns what the queue holds, and after
+ * both marks that watch cards which stay put have had their say. From that return on, the card is
+ * the stop's: a prompt admitted before the replay must leave it alone.
+ *
+ * `stops` runs the same hand-back under overlapping stops, which do not close the window by
+ * themselves: each stop's sweep ran while the take, not the queue, still held the card.
+ */
+async function handbackScene(options: { interveningPrompt: boolean; stops: number }) {
+	const temp = TempDir.createSync("@pi-advisor-card-handback-");
+	const auth = await AuthStorage.create(":memory:");
+	auth.keys.setRuntime("anthropic", "test-key");
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+
+	const queueRunLive = Promise.withResolvers<void>();
+	const releaseQueueRun = Promise.withResolvers<void>();
+	// The prompt's take, held inside its pre-prompt compaction: before its claim, after its take.
+	const takeHeld = Promise.withResolvers<AgentMessage[]>();
+	const releaseTake = Promise.withResolvers<void>();
+	const settling = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	let stops = 0;
+	const callLog: string[] = [];
+
+	const compaction = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+	const compactionSpy = spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded");
+	const onTaskAborted = GoalRuntime.prototype.onTaskAborted;
+	const stopSpy = spyOn(GoalRuntime.prototype, "onTaskAborted");
+	stopSpy.mockImplementation(async function (
+		this: GoalRuntime,
+		abortOptions?: { reason?: "interrupted" | "internal" },
+	): Promise<void> {
+		const index = stops++;
+		if (index < options.stops) {
+			settling[index]?.resolve();
+			await release[index]?.promise;
+		}
+		return onTaskAborted.call(this, abortOptions);
+	});
+
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [] },
+		streamFn: (_model, context) => {
+			const stream = new AssistantMessageEventStream();
+			const seen = JSON.stringify(context.messages ?? []);
+			// Newest first: the later context still holds the earlier prompt.
+			const which = seen.includes(NEXT_PROMPT) ? "next" : seen.includes(QUEUE_RUN) ? "queued" : "side";
+			callLog.push(which);
+			if (which === "queued") {
+				queueRunLive.resolve();
+				void releaseQueueRun.promise.then(() => {
+					stream.push({ type: "done", reason: "stop", message: assistant("queued reply") });
+				});
+			} else {
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: "stop", message: assistant(`${which} reply`) });
+				});
+			}
+			return stream;
+		},
+	});
+
+	const sessionManager = SessionManager.inMemory();
+	const append = spyOn(sessionManager, "appendCustomMessageEntry");
+	const session = new AgentSession({
+		agent,
+		sessionManager,
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+		modelRegistry: new ModelRegistry(auth, temp.join("models.yml")),
+	});
+	active = {
+		session,
+		auth,
+		temp,
+		restore: () => {
+			append.mockRestore();
+			compactionSpy.mockRestore();
+			stopSpy.mockRestore();
+		},
+	};
+	// Each advisor entry's own `startedTurn` argument: a record no turn carried claims none.
+	const advice = (): (boolean | undefined)[] =>
+		append.mock.calls.filter(([customType]) => customType === ADVISOR_TYPE).map(call => call[7]);
+
+	const queued = session.prompt(QUEUE_RUN);
+	void queued.catch(noop);
+	await withTimeout(queueRunLive.promise, BOUND_MS, "The run the card is queued behind never reached the provider");
+	await session.sendCustomMessage(advisorCard(HANDBACK_CARD), { deliverAs: "nextTurn", triggerTurn: false });
+	expect(session.queuedMessageCount).toBe(1);
+	releaseQueueRun.resolve();
+	await withTimeout(queued, BOUND_MS, "The run the card is queued behind never finished");
+
+	// No stop exists yet, so this prompt takes the card as ordinary next-prompt context. Its own
+	// pre-prompt compaction is the hold: after the take, before the claim. Armed only now, so the
+	// run the card was queued behind reaches the provider on its own.
+	compactionSpy.mockImplementationOnce(async function (this: SessionMaintenance, messages: AgentMessage[]) {
+		takeHeld.resolve(messages);
+		await releaseTake.promise;
+		return compaction.call(this, messages);
+	});
+	const holding = session.prompt(HOLDING_PROMPT);
+	void holding.catch(noop);
+	const taken = await withTimeout(takeHeld.promise, BOUND_MS, "The prompt never held its take");
+	expect({ held: taken.filter(isAdvisorCard).length, queued: session.queuedMessageCount }).toEqual({
+		held: 1,
+		queued: 0,
+	});
+
+	const aborts: Promise<void>[] = [];
+	for (let index = 0; index < options.stops; index++) {
+		const abort = session.abort({ reason: USER_INTERRUPT_LABEL });
+		void abort.catch(noop);
+		aborts.push(abort);
+		await withTimeout(settling[index]!.promise, BOUND_MS, "A stop never reached its settle step");
+	}
+
+	// The held prompt ends unclaimed and hands the card back while the stops are still unwinding.
+	releaseTake.resolve();
+	await withTimeout(holding, BOUND_MS, "The unclaimed prompt never returned its take");
+	expect({ queued: session.queuedMessageCount, recorded: advice() }).toEqual({ queued: 1, recorded: [] });
+
+	if (options.interveningPrompt) {
+		await withTimeout(session.prompt(NEXT_PROMPT), BOUND_MS, "The next prompt never finished");
+	}
+	const recordedBeforeReplay = advice();
+	for (let index = 0; index < options.stops; index++) {
+		release[index]!.resolve();
+		await withTimeout(aborts[index]!, BOUND_MS, "A stop never finished");
+	}
+	await withTimeout(session.waitForIdle(), BOUND_MS, "The session never went idle");
+	return { calls: callLog.join(","), recordedAfterReplay: advice(), recordedBeforeReplay };
+}
+
+it("the stop replays an unclaimed take returned before replay when there is no intervening prompt", async () => {
+	expect(await handbackScene({ interveningPrompt: false, stops: 1 })).toEqual({
+		calls: "queued",
+		recordedAfterReplay: [undefined],
+		recordedBeforeReplay: [],
+	});
+}, 30_000);
+
+it("an unclaimed take returned during a stop remains reserved for replay despite a later prompt", async () => {
+	expect(await handbackScene({ interveningPrompt: true, stops: 1 })).toEqual({
+		calls: "queued,next",
+		recordedAfterReplay: [undefined],
+		recordedBeforeReplay: [],
+	});
+}, 30_000);
+
+it("an unclaimed take returned while two stops overlap stays reserved for the replay", async () => {
+	expect(await handbackScene({ interveningPrompt: true, stops: 2 })).toEqual({
+		calls: "queued,next",
+		recordedAfterReplay: [undefined],
+		recordedBeforeReplay: [],
+	});
 }, 30_000);

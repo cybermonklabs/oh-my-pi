@@ -1771,8 +1771,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#pendingNextTurnMessagesValue;
 	}
 	set #pendingNextTurnMessages(messages: CustomMessage[]) {
+		for (const message of messages) this.#markHiddenQueueEntryForStop(message);
 		this.#pendingNextTurnMessagesValue = messages;
 		this.#wakeQueueDrainWaiters();
+	}
+
+	/** The hidden next-prompt queue's one ownership rule, at every way into it: a card entering the
+	 *  queue while a stop owns the queue is parked, because that stop's replay claims every card the
+	 *  queue holds ({@link abort}) and preserves it as a record of its own, never as a turn's input.
+	 *  The ways in are the writer above (a take's return, a rolled-back switch's restore, any filter
+	 *  that rewrites the list) and {@link #pushPendingNextTurnMessage} (an enqueue, and the park in
+	 *  {@link #parkWithoutTurnRecord}); `abort` sweeps what the queue already holds when the stop
+	 *  begins, which is the one case that is not an entry. Each is a moment a card can become that
+	 *  stop's before {@link #takePromptNextTurnMessages} runs, and the take leaves parked records
+	 *  alone; with no stop unwinding, nothing is marked and a queued card is ordinary next-prompt
+	 *  context that rides the next prompt. */
+	#markHiddenQueueEntryForStop(message: CustomMessage): void {
+		if (this.#stopUnwinds.size > 0 && isAdvisorCard(message)) this.#parkedWithoutTurnRecords.add(message);
 	}
 
 	get #scheduledHiddenNextTurnGeneration(): number | undefined {
@@ -1784,20 +1799,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeQueueDrainWaiters();
 	}
 
-	/** Put a record into the hidden next-prompt queue. An advisor card queued while a stop unwinds
-	 *  goes in parked: that stop's replay claims every card this queue holds ({@link abort}) and
-	 *  preserves it as a record of its own, so the card is owed a record from the moment it is
-	 *  queued. The mark closes the window between the queueing and that replay, in which
-	 *  {@link #takePromptNextTurnMessages} - which leaves parked records alone, and cannot also be
-	 *  the reader that knows every way a card arrives - would hand the card to a prompt as that
-	 *  prompt's input, to be persisted with `startedTurn: true` against a turn it was no part of.
-	 *  A card queued BEFORE a stop begins is owed the same record from the moment that stop begins,
-	 *  which is where `abort` marks what this queue already holds; here is only the other half, for
-	 *  what arrives after. With no stop unwinding at all, a card queued hidden is ordinary
-	 *  next-prompt context: it rides the next prompt, and an abort takes back what that prompt did
-	 *  not send ({@link #endNextTurnTake}). */
+	/** Put a record into the hidden next-prompt queue, under the queue's ownership rule
+	 *  ({@link #markHiddenQueueEntryForStop}): a card queued while a stop unwinds is parked, so the
+	 *  window between the queueing and that stop's replay - in which a prompt's take would hand the
+	 *  card to that prompt as its input, to be persisted with `startedTurn: true` against a turn it
+	 *  was no part of - is closed. A card queued BEFORE a stop begins is owed the same record from
+	 *  the moment that stop begins, which is where `abort` sweeps what this queue already holds. */
 	#pushPendingNextTurnMessage(message: CustomMessage): void {
-		if (this.#stopUnwinds.size > 0 && isAdvisorCard(message)) this.#parkedWithoutTurnRecords.add(message);
+		this.#markHiddenQueueEntryForStop(message);
 		this.#nextTurnMessageOrder.set(message, this.#nextTurnMessageSequence++);
 		this.#pendingNextTurnMessagesValue.push(message);
 		this.#wakeQueueDrainWaiters();
@@ -1845,6 +1854,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * switch still in progress whose clear came next, or nowhere after any other clear. Abort's advisor preservation
 	 * waits for this outcome: a busy retry can still claim after abort, and must not both send and separately preserve
 	 * the same advice.
+	 *
+	 * A return to the live queue is an ENTRY to it, and the prompt's generation check can return before its claim, so a
+	 * take held across a stop's pre-replay await hands its card back while that stop is unwinding. The write below goes
+	 * through the queue's ownership rule ({@link #markHiddenQueueEntryForStop}), which parks what the stop now owns;
+	 * without that the card is back in the queue unmarked, the next prompt takes it, and the replay finds neither the
+	 * card nor an unclaimed take to return it. `preserveAdvisors` is right to be false here: a take that ends with no
+	 * stop in flight returns ordinary next-prompt context, which the rule leaves unmarked.
 	 */
 	#endNextTurnTake(take: NextTurnTake): void {
 		if (!this.#nextTurnTakes.delete(take) || take.messages.length === 0) return;
