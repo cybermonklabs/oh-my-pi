@@ -478,14 +478,25 @@ pub struct ShellFilesystem {
 }
 
 impl ShellFilesystem {
+	fn guarded(fs: Fs) -> Fs {
+		#[cfg(target_os = "linux")]
+		let fs = fs
+			.with_native_mutation_guard(crate::held_files::check_sqlite_mutation)
+			.with_native_read_guard(
+				crate::held_files::check_sqlite_read,
+				crate::held_files::sqlite_read_guard_needed,
+			);
+		fs
+	}
+
 	/// Filesystem facade backed by this provider.
 	pub fn into_fs(self) -> Fs {
-		let fs = Fs::new(Arc::new(JsFileSystem {
+		let fs = Self::guarded(Fs::new(Arc::new(JsFileSystem {
 			bridge:             Arc::new(Bridge { handler: self.handler }),
 			native_local_paths: self.native_local_paths.unwrap_or(false),
-			native:             Fs::native(),
+			native:             Self::guarded(Fs::native()),
 			cleanup:            false,
-		}));
+		})));
 		if self.on_file_change.is_none() && self.on_access.is_none() {
 			return fs;
 		}
@@ -500,13 +511,13 @@ impl ShellFilesystem {
 	/// provider, or the native host filesystem when absent. Call on the
 	/// JavaScript thread while unpacking the options, as the shell does.
 	pub fn blocking(filesystem: Option<Self>) -> BlockingFs {
-		filesystem.map_or_else(BlockingFs::native, |filesystem| filesystem.into_fs().blocking())
+		Self::resolve(filesystem).blocking()
 	}
 
 	/// Async facade for walker searches: `filesystem`'s provider, or the
 	/// native host filesystem when absent.
 	pub fn resolve(filesystem: Option<Self>) -> Fs {
-		filesystem.map_or_else(Fs::native, Self::into_fs)
+		filesystem.map_or_else(|| Self::guarded(Fs::native()), Self::into_fs)
 	}
 }
 

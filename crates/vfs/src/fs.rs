@@ -34,11 +34,13 @@ use crate::{
 	},
 	file::{COPY_CHUNK, File},
 	metadata::Metadata,
+	mutation::NativeMutations,
 	native,
 	options::{CanonicalizeOptions, DirOptions, OpenOptions, TempOptions},
 	path::{is_virtual_path, join_path},
 	pool::{Access, Pool},
 	provider::FileSystem,
+	read_policy::NativeReads,
 	runtime::{CloseTracker, Scope, block_on, offload},
 	types::{FileId, FileTime, NodeKind, Permissions, StatFs, SymlinkKind},
 };
@@ -915,7 +917,7 @@ impl Fs {
 	/// A [`ChangeCollector`] reporting to this facade's sink, for tracers that
 	/// observe writes outside the facade; `None` without a sink.
 	pub fn change_collector(&self) -> Option<ChangeCollector> {
-		self.scope.changes.collector()
+		self.scope.changes.collector(self.scope.reads)
 	}
 
 	/// The host filesystem.
@@ -949,6 +951,35 @@ impl Fs {
 	/// provider calls from threads outside it.
 	pub fn blocking(&self) -> BlockingFs {
 		BlockingFs { fs: self.clone(), runtime: Handle::try_current().ok() }
+	}
+
+	/// Install a synchronous host-file mutation check. Clones and blocking
+	/// views retain it; provider-owned operations do not call it.
+	pub fn with_native_mutation_guard(mut self, check: fn(&Path) -> io::Result<()>) -> Self {
+		self.scope.mutations = NativeMutations(Some(check));
+		self
+	}
+
+	/// Admission checks for callers performing native filesystem fast paths.
+	pub const fn native_mutations(&self) -> NativeMutations {
+		self.scope.mutations
+	}
+
+	/// Install the host read admission policy. `needed` lets descriptor-relative
+	/// callers avoid constructing a path when the policy would allow every read.
+	/// Neither callback is invoked for provider-owned operations.
+	pub fn with_native_read_guard(
+		mut self,
+		check: fn(&Path) -> io::Result<()>,
+		needed: fn() -> bool,
+	) -> Self {
+		self.scope.reads = NativeReads { check: Some(check), needed: Some(needed) };
+		self
+	}
+
+	/// Host read admission for callers that bypass the facade's own opens.
+	pub const fn native_reads(&self) -> NativeReads {
+		self.scope.reads
 	}
 
 	/// No provider is installed.
@@ -1043,7 +1074,7 @@ impl Fs {
 	/// [`Fs::note_change`]) is let go of at once.
 	pub fn begin_changes(&self) -> Self {
 		let mut fs = self.clone();
-		fs.scope.changes = self.scope.changes.begin();
+		fs.scope.changes = self.scope.changes.begin(self.scope.reads);
 		fs.scope.pool = cfg!(unix).then(Arc::default);
 		fs
 	}
@@ -1070,7 +1101,7 @@ impl Fs {
 		matches!(self.route(path), Ok(Route::Native))
 			.then(|| {
 				self.scope.release(path);
-				self.scope.changes.guard(path)
+				self.scope.changes.guard(path, self.scope.reads)
 			})
 			.flatten()
 	}
@@ -1214,7 +1245,11 @@ impl Fs {
 		let route = self.route(path)?;
 		note_routed(&self.scope, &route, open_access(options), path);
 		match route {
-			Route::Native => native_open_scoped_async(&self.scope, path, options, before_fifo).await,
+			Route::Native => {
+				self.scope.mutations.check_open(path, options)?;
+				self.scope.reads.check_open(path, options)?;
+				native_open_scoped_async(&self.scope, path, options, before_fifo).await
+			},
 			Route::Provider(provider) => Ok(self
 				.guard(provider.open(path, options))
 				.await?
@@ -1279,7 +1314,10 @@ impl Fs {
 		let route = self.route(path)?;
 		note_routed(&self.scope, &route, FileAccess::Read, path);
 		match route {
-			Route::Native => native_read_async(&self.scope, path).await,
+			Route::Native => {
+				self.scope.reads.check(path)?;
+				native_read_async(&self.scope, path).await
+			},
 			Route::Provider(provider) => self.guard(provider.read(path)).await,
 			Route::Mounted(file) => {
 				let file = mount_open_async(file, &read_options()).await?;
@@ -1301,6 +1339,7 @@ impl Fs {
 		note_routed(&self.scope, &route, FileAccess::Write, path);
 		match route {
 			Route::Native => {
+				self.scope.mutations.check(path)?;
 				self.scope.touch(path);
 				let (path, contents) = (path.to_path_buf(), contents.to_vec());
 				offload(move || std::fs::write(path, contents)).await
@@ -1487,6 +1526,7 @@ impl Fs {
 		note_routed(&self.scope, &route, FileAccess::Write, path);
 		match route {
 			Route::Native => {
+				self.scope.mutations.check_entry(path)?;
 				self.scope.touch(path);
 				std::fs::remove_file(path)
 			},
@@ -1512,6 +1552,7 @@ impl Fs {
 		note_routed(&self.scope, &route, FileAccess::Write, path);
 		match route {
 			Route::Native => {
+				self.scope.mutations.check_remove_dir_all(path)?;
 				self.scope.touch(path);
 				native::remove_dir_all(path)
 			},
@@ -1527,6 +1568,8 @@ impl Fs {
 		self.scope.changes.accessed(FileAccess::Write, Some(to));
 		match self.route_pair(from, to)? {
 			PairRoute::Native => {
+				self.scope.mutations.check_entry(from)?;
+				self.scope.mutations.check_entry(to)?;
 				self.scope.touch(from);
 				self.scope.touch(to);
 				std::fs::rename(from, to)
@@ -1542,6 +1585,8 @@ impl Fs {
 		self.scope.changes.accessed(FileAccess::Write, Some(to));
 		match (self.route(from)?, self.route(to)?) {
 			(Route::Native, Route::Native) => {
+				self.scope.mutations.check(to)?;
+				self.scope.reads.check(from)?;
 				self.scope.touch(to);
 				std::fs::copy(from, to)
 			},
@@ -1959,7 +2004,11 @@ impl BlockingFs {
 		let route = self.fs.route(path)?;
 		note_routed(&self.fs.scope, &route, open_access(options), path);
 		match route {
-			Route::Native => native_open_scoped(&self.fs.scope, path, options),
+			Route::Native => {
+				self.fs.scope.mutations.check_open(path, options)?;
+				self.fs.scope.reads.check_open(path, options)?;
+				native_open_scoped(&self.fs.scope, path, options)
+			},
 			Route::Provider(provider) => {
 				Ok(self.run(provider.open(path, options))?.bind(&self.fs.scope))
 			},
@@ -2062,7 +2111,10 @@ impl BlockingFs {
 		let route = self.fs.route(path)?;
 		note_routed(&self.fs.scope, &route, FileAccess::Read, path);
 		match route {
-			Route::Native => native_read(&self.fs.scope, path),
+			Route::Native => {
+				self.fs.scope.reads.check(path)?;
+				native_read(&self.fs.scope, path)
+			},
 			Route::Provider(provider) => self.run(provider.read(path)),
 			Route::Mounted(file) => {
 				let mut contents = Vec::new();
@@ -2083,6 +2135,7 @@ impl BlockingFs {
 		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
 		match route {
 			Route::Native => {
+				self.fs.scope.mutations.check(path)?;
 				self.fs.scope.touch(path);
 				std::fs::write(path, contents)
 			},
@@ -2228,6 +2281,7 @@ impl BlockingFs {
 		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
 		match route {
 			Route::Native => {
+				self.fs.scope.mutations.check_entry(path)?;
 				self.fs.scope.touch(path);
 				std::fs::remove_file(path)
 			},
@@ -2253,6 +2307,7 @@ impl BlockingFs {
 		note_routed(&self.fs.scope, &route, FileAccess::Write, path);
 		match route {
 			Route::Native => {
+				self.fs.scope.mutations.check_remove_dir_all(path)?;
 				self.fs.scope.touch(path);
 				native::remove_dir_all(path)
 			},
@@ -2267,6 +2322,8 @@ impl BlockingFs {
 		self.fs.scope.changes.accessed(FileAccess::Write, Some(to));
 		match self.fs.route_pair(from, to)? {
 			PairRoute::Native => {
+				self.fs.scope.mutations.check_entry(from)?;
+				self.fs.scope.mutations.check_entry(to)?;
 				self.fs.scope.touch(from);
 				self.fs.scope.touch(to);
 				std::fs::rename(from, to)
@@ -2282,6 +2339,8 @@ impl BlockingFs {
 		self.fs.scope.changes.accessed(FileAccess::Write, Some(to));
 		match (self.fs.route(from)?, self.fs.route(to)?) {
 			(Route::Native, Route::Native) => {
+				self.fs.scope.mutations.check(to)?;
+				self.fs.scope.reads.check(from)?;
 				self.fs.scope.touch(to);
 				std::fs::copy(from, to)
 			},

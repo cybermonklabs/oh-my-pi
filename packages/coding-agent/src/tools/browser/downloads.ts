@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { hasFsCode, isEnoent, isRecord, toError, untilAborted } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type { Browser, CDPSession, Connection, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
 import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
@@ -919,6 +920,9 @@ async function entryKind(file: string): Promise<"file" | "missing" | "other"> {
 /** Move a saved file into place, replacing a same-named file as Chromium's own saves do. */
 async function moveDownload(source: string, target: string): Promise<void> {
 	await fs.mkdir(path.dirname(target), { recursive: true });
+	// Rename leaves the old inode intact for open descriptors, but replaces the path
+	// SQLite and its next connection use to find the database or WAL index.
+	assertNotHeldOpen(target);
 	try {
 		await replaceFileAtomically(source, target);
 	} catch (error) {

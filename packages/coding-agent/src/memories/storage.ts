@@ -1,5 +1,5 @@
-import { Database } from "bun:sqlite";
 import { initializeSqliteSchema } from "@oh-my-pi/pi-utils";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 
 export interface MemoryThread {
 	id: string;

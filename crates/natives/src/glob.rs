@@ -318,7 +318,7 @@ pub fn read_file_beneath(
 		env,
 		"readFileBeneath",
 		ct,
-		omp_vfs::Fs::native(),
+		ShellFilesystem::resolve(None),
 		move |fs| async move {
 			let read = read_beneath(
 				&fs,

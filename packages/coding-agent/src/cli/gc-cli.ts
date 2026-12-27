@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -25,6 +24,7 @@ import {
 	readLines,
 	type FileLockHandle,
 } from "@oh-my-pi/pi-utils";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
