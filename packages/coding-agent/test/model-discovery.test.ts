@@ -10,6 +10,7 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import * as catalogBuild from "@oh-my-pi/pi-catalog/build";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
@@ -42,7 +43,7 @@ import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings"
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-import { nextSlice } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { EVENT_LOOP_SLICE_MS, nextSlice } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
 
 // The stubbed fetches read no key; a provider needs one to send or to list.
@@ -4917,6 +4918,104 @@ describe("ModelRegistry runtime discovery", () => {
 });
 
 describe("configured discovery model-list slicing", () => {
+	test.each([
+		["openai-models-list", "mapping"],
+		["openai-models-list", "building"],
+		["litellm", "mapping"],
+		["litellm", "building"],
+		["ollama", "building"],
+	] as const)("%s yields between rows during %s independently of other phases", async (protocol, phase) => {
+		await nextSlice();
+		const count = 64;
+		let now = 1_000;
+		let rowsInTurn = 0;
+		let maxRowsInTurn = 0;
+		let reset: NodeJS.Immediate | undefined;
+		const visited = new Set<string>();
+		const observe = (id: string) => {
+			// A mapper may inspect one row more than once; only distinct rows spend fixture work.
+			if (visited.has(id)) return;
+			visited.add(id);
+			rowsInTurn++;
+			maxRowsInTurn = Math.max(maxRowsInTurn, rowsInTurn);
+			now += EVENT_LOOP_SLICE_MS + 1;
+			reset ??= setImmediate(() => {
+				rowsInTurn = 0;
+				reset = undefined;
+			});
+		};
+		const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+		const parse = JSON.parse;
+		const parseSpy = vi
+			.spyOn(JSON, "parse")
+			.mockImplementation((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+				const payload = parse(text, reviver);
+				if (phase === "mapping" && payload?.phaseFixture === true) {
+					const key = protocol === "litellm" ? "model_group" : "id";
+					for (const row of payload.data as Json[]) {
+						const id = row[key] as string;
+						Object.defineProperty(row, key, {
+							enumerable: true,
+							get: () => {
+								observe(id);
+								return id;
+							},
+						});
+					}
+				}
+				return payload;
+			});
+		const build = catalogBuild.buildModel;
+		const discovered = catalogBuild.buildDiscoveredModel;
+		const buildSpy = vi
+			.spyOn(catalogBuild, "buildModel")
+			.mockImplementation(<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi> => {
+				if (phase === "building" && spec.provider === "slice-test") observe(spec.id);
+				return build(spec);
+			});
+		const discoveredSpy = vi.spyOn(catalogBuild, "buildDiscoveredModel").mockImplementation((spec, type) => {
+			if (phase === "building" && spec.provider === "slice-test") observe(spec.id);
+			return discovered(spec, type);
+		});
+		try {
+			const data = Array.from({ length: count }, (_, index) => ({
+				id: `local-${String(index).padStart(4, "0")}`,
+			}));
+			const fetch = routes({
+				"https://catalog.example/v1/models": { phaseFixture: true, data },
+				"https://catalog.example/model_group/info": {
+					phaseFixture: true,
+					data: data.map(row => ({ model_group: row.id, providers: ["openai"] })),
+				},
+				"https://catalog.example/api/tags": { models: data.map(row => ({ name: row.id })) },
+			});
+			const config: DiscoveryProviderConfig = {
+				provider: "slice-test",
+				api: "openai-completions",
+				baseUrl: "https://catalog.example/v1",
+				discovery: { type: protocol },
+			};
+			const discover =
+				protocol === "ollama"
+					? discoverOllamaModels
+					: protocol === "litellm"
+						? discoverLiteLLMModels
+						: discoverOpenAIModelsList;
+			const result = await discover(config, noKeyCtx(fetch));
+			expect(result.map(row => row.id)).toEqual(data.map(row => row.id));
+			expect(visited.size).toBe(count);
+			// Timer/check-phase ordering can defer the observer reset by one row after a yield.
+			expect(maxRowsInTurn).toBeLessThanOrEqual(2);
+		} finally {
+			clearImmediate(reset);
+			discoveredSpy.mockRestore();
+			buildSpy.mockRestore();
+			parseSpy.mockRestore();
+			clock.mockRestore();
+			await nextSlice();
+		}
+	});
+
 	test.each(["openai-models-list", "litellm", "ollama"] as const)(
 		"%s returns to timers while mapping and building a long list",
 		async protocol => {

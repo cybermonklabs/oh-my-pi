@@ -220,21 +220,29 @@ describe("runSubprocess", () => {
 		let inputInFlight = false;
 		let inputStarted = false;
 
-		const session = createMockSession(async ({ text, emit }) => {
-			if (text === "hello from session_start") {
-				inputStarted = true;
-				inputInFlight = true;
-				// Like the sendUserMessage case above: the input must still be in flight when the
-				// executor would prompt its task, a moment the test cannot observe.
-				await Bun.sleep(20);
-				inputInFlight = false;
-				return;
-			}
-			if (inputInFlight) {
-				throw new AgentBusyError();
-			}
-			emit(yieldOk());
-		});
+		const session = createMockSession(
+			async ({ text, emit }) => {
+				if (text === "hello from session_start") {
+					inputStarted = true;
+					inputInFlight = true;
+					// Like the sendUserMessage case above: the input must still be in flight when the
+					// executor would prompt its task, a moment the test cannot observe.
+					await Bun.sleep(20);
+					inputInFlight = false;
+					return;
+				}
+				if (inputInFlight) {
+					throw new AgentBusyError();
+				}
+				emit(yieldOk());
+			},
+			{
+				sessionManager: {
+					appendSessionInit: () => {},
+					getSessionId: () => "subagent-session-start-extension-input",
+				},
+			},
+		);
 		const mutableSession = session as unknown as {
 			extensionRunner: NonNullable<AgentSession["extensionRunner"]>;
 		};
@@ -403,6 +411,32 @@ describe("runSubprocess", () => {
 	});
 
 	it.each([
+		["report", "## Review\n\nThe attestation gate has no blocking findings."],
+		["status only", "Everything verified; writing the report now."],
+	])("completes a malformed-schema %s with its initial warning", async (_kind, report) => {
+		const reminderReply = "See the summary above.";
+		let prompts = 0;
+		const session = createMockSession(ctx => {
+			prompts++;
+			stop(ctx, ctx.promptIndex === 1 ? report : reminderReply);
+		});
+		const { result } = await run(session, { outputSchema: "" });
+		const expected = `${SUBAGENT_WARNING_MISSING_YIELD}\n\n${report}${reminderReply.repeat(3)}`;
+		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+
+		expect(prompts).toBe(4);
+		expect(result).toMatchObject({
+			exitCode: 0,
+			output: expected,
+			stderr: SUBAGENT_WARNING_MISSING_YIELD,
+			missingYield: "initial",
+		});
+		expect(summary).toContain('status="completed"');
+		expect(summary).toContain('missing-yield="initial"');
+		expect(summary).toContain(`<output>\n${expected}\n</output>`);
+	});
+
+	it.each([
 		["line cap", "finding\n".repeat(5001)],
 		["byte cap", "x".repeat(500_001)],
 	])("keeps the missing-yield warning in a %s result", async (_kind, report) => {
@@ -416,6 +450,28 @@ describe("runSubprocess", () => {
 		expect(result.truncated).toBe(true);
 		expect(result.missingYield).toBe("initial");
 		expect(result.output.startsWith(SUBAGENT_WARNING_MISSING_YIELD)).toBe(true);
+		expect(summary).toContain(SUBAGENT_WARNING_MISSING_YIELD);
+	});
+
+	it.each([
+		["line cap", "finding\n".repeat(5001)],
+		["byte cap", "x".repeat(500_001)],
+	])("keeps successful malformed-schema warning metadata through the %s", async (_kind, report) => {
+		const session = createMockSession(ctx => {
+			stop(ctx, ctx.promptIndex === 1 ? report : "See the summary above.");
+		});
+		const { result } = await run(session, { outputSchema: "" });
+		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+
+		expect(result).toMatchObject({
+			exitCode: 0,
+			stderr: SUBAGENT_WARNING_MISSING_YIELD,
+			truncated: true,
+			missingYield: "initial",
+		});
+		expect(result.output.startsWith(`${SUBAGENT_WARNING_MISSING_YIELD}\n\n`)).toBe(true);
+		expect(summary).toContain('status="completed"');
+		expect(summary).toContain('missing-yield="initial"');
 		expect(summary).toContain(SUBAGENT_WARNING_MISSING_YIELD);
 	});
 

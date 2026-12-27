@@ -1038,16 +1038,30 @@ describe("model cache materialized round trip", () => {
 		let now = 1_000_000;
 		const options = authoritative(dbPath, source, () => now);
 		expect(ids((await resolveProviderModels(options, "online")).models)).toEqual([model.id]);
+		// A second successful fetch creates a freshness side row to preserve, making the total fetch count four.
+		now = 1_100_000;
+		await resolveProviderModels(options, "online");
+		const persisted = () =>
+			withDb(dbPath, db => ({
+				payload: db.query("SELECT * FROM model_cache ORDER BY provider_id, materialization_policy").all(),
+				freshness: db
+					.query("SELECT * FROM model_cache_freshness ORDER BY provider_id, materialization_policy")
+					.all(),
+			}));
+		const before = persisted();
+		expect(before.payload).toHaveLength(1);
+		expect(before.freshness).toHaveLength(1);
 		const writes = getModelCacheWriteStats();
 		now = 2_000_000;
 		source.result = null;
 		await resolveProviderModels(options, "online");
 		expect(getModelCacheWriteStats()).toEqual(writes);
+		expect(persisted()).toEqual(before);
 
 		// An attempted rewrite would change freshness even though omitted headers remain unresolved.
 		source.result = [model];
 		expect(ids((await resolveProviderModels(options, "online-if-uncached")).models)).toEqual([model.id]);
-		expect(source.fetches).toBe(3);
+		expect(source.fetches).toBe(4);
 	});
 
 	cacheTest("restores static model headers on fresh cache reads", async cacheDbPath => {
@@ -1233,28 +1247,31 @@ describe("sliced refresh cache ordering", () => {
 		});
 	});
 
-	it("copies a preceding successful catalog on a later failed refresh without treating that failure as fresh authority", async () => {
-		const first = Promise.withResolvers<void>();
-		let failedStale: boolean | undefined;
-		const stored = await race("failure-after-success", (db, provider) => [
-			refresh(db, provider, 1_000_000, {
-				strategy: "online-if-uncached",
-				endpoint: async () => {
-					first.resolve();
-					return rows("fetched", 300, provider);
-				},
-			}),
-			refresh(db, provider, 1_100_000, {
-				strategy: "online-if-uncached",
-				endpoint: later(first.promise, null),
-			}).then(result => {
-				failedStale = result.stale;
-			}),
-		]);
-		expect(stored.ids).toHaveLength(300);
-		expect(stored.authoritative).toBe(false);
-		expect(failedStale).toBe(true);
-	});
+	it.each(["online", "online-if-uncached"] as const)(
+		"copies a preceding successful catalog on a later failed %s refresh without treating that failure as fresh authority",
+		async strategy => {
+			const first = Promise.withResolvers<void>();
+			let failedStale: boolean | undefined;
+			const stored = await race("failure-after-success", (db, provider) => [
+				refresh(db, provider, 1_000_000, {
+					strategy,
+					endpoint: async () => {
+						first.resolve();
+						return rows("fetched", 300, provider);
+					},
+				}),
+				refresh(db, provider, 1_100_000, {
+					strategy,
+					endpoint: later(first.promise, null),
+				}).then(result => {
+					failedStale = result.stale;
+				}),
+			]);
+			expect(stored.ids).toHaveLength(300);
+			expect(stored.authoritative).toBe(false);
+			expect(failedStale).toBe(true);
+		},
+	);
 
 	it("lets a later success replace a failed refresh's sliced copy of a large prior catalog", async () => {
 		const first = Promise.withResolvers<void>();
@@ -1363,7 +1380,7 @@ describe("sliced refresh cache ordering", () => {
 				expect(readModelCache(provider, Infinity, () => 0, db)?.models.map(model => model.id)).toEqual(["next-0"]);
 			})(),
 		]);
-	});
+	}, 5_000);
 
 	it("keeps early-disposed turns chained and treats dotted paths as the same row", async () => {
 		const db = path.join(os.tmpdir(), "pi-catalog-turn-order-unopened.db");

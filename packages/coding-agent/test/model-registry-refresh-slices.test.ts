@@ -174,10 +174,8 @@ describe("ModelRegistry discovery slicing", () => {
 	});
 
 	test("an extension's rows take their roots inside the sliced publication, one clock check per row", async () => {
-		// The publication of a discovery result is sliced (3393de5afa2): the slice clock is read
-		// before each row. Resolving each extension row's own root (`#runtimeRowBaseUrl`) is part
-		// of that publication, so the clock must be read between those resolutions too.
-		// A steady clock, as `mockSteadyClock`, that also counts its reads.
+		// Resolving extension roots belongs to the sliced publication budget; doing it
+		// before that budget starts would leave long extension lists blocking the loop.
 		let clockReads = 0;
 		vi.spyOn(performance, "now").mockImplementation(() => 1_000 + clockReads++);
 		const rows = 200;

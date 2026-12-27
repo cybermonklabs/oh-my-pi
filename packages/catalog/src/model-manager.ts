@@ -1011,7 +1011,11 @@ export function fingerprintStaticModels<TApi extends Api>(
 	return runToCompletion(fingerprintStaticModelsSteps(models, policy));
 }
 
-/** Uses bundled digests directly; caller-owned rows serialize one model per slice unit. */
+/**
+ * Serializing one caller-owned model per unit avoids one long stringify.
+ * Joining those serializations produces exactly JSON.stringify(models), so
+ * existing cache fingerprints remain valid. Bundled rows use their stored digest.
+ */
 export function* fingerprintStaticModelsSteps<TApi extends Api>(
 	models: readonly (ModelSpec<TApi> | Model<TApi>)[],
 	policy: StaticFingerprintPolicy = {},

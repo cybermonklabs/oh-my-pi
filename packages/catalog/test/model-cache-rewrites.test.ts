@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	areModelCacheRowsAbsent,
+	closeModelCache,
 	getModelCacheWriteStats,
 	readCacheForHeaderRestore,
 	readModelCache,
@@ -19,7 +20,7 @@ import { fingerprintStaticModels, resolveProviderModels } from "@oh-my-pi/pi-cat
 import { type GeneratedProvider, getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import { modelsDevCatalogFallback } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { VERSION } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getModelDbPath, setAgentDir, VERSION } from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "../../utils/src/temp";
 import rules from "../src/compat/rules.json" with { type: "json" };
 
@@ -560,6 +561,27 @@ describe("sliced cache reads", () => {
 		write(2_000, ["b"]);
 		expect(steps.next().value?.models.map(row => row.id)).toEqual(["a"]);
 		expect(readIds(2_000)).toEqual(["b"]);
+	});
+
+	it("does not memoize a stale parse on the default shared connection", () => {
+		const restoreDirs = __saveDirsForTests();
+		closeModelCache();
+		try {
+			setAgentDir(tempDir);
+			expect(getModelDbPath().startsWith(tempDir)).toBe(true);
+			expect(writeModelCache(P, 1_000, [model("default-before")], true, "fp")).toBe("written");
+			const steps = readModelCacheSteps(P, TTL_MS, () => 1_000);
+			expect(steps.next().done).toBe(false);
+			// SQLite data_version does not change for writes on this shared handle.
+			expect(writeModelCache(P, 2_000, [model("default-after")], true, "fp")).toBe("written");
+			const parsed = steps.next();
+			expect(parsed.done).toBe(true);
+			expect(parsed.value?.models.map(row => row.id)).toEqual(["default-before"]);
+			expect(readModelCache(P, TTL_MS, () => 2_000)?.models.map(row => row.id)).toEqual(["default-after"]);
+		} finally {
+			closeModelCache();
+			restoreDirs();
+		}
 	});
 
 	it("deletes a corrupt row only while that payload and its provenance still match", () => {

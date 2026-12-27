@@ -25,6 +25,7 @@ import {
 	attachIrcWakeTurnMonitor,
 	runSubagentFollowUpTurn,
 	runSubprocess,
+	SUBAGENT_WARNING_MISSING_YIELD_WAKE,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
 import {
 	SessionObserverRegistry,
@@ -258,6 +259,27 @@ const parentToolSession = (manager: AsyncJobManager) =>
 		asyncJobManager: manager,
 		getAgentId: () => "Parent",
 	}) as unknown as ToolSession;
+
+// IrcBus drops sends to an unregistered recipient without enqueueing them, so "Parent"
+// must be registered with a recording inbox for duplicate-relay checks to observe a send.
+function registerParent(): IrcMessage[] {
+	const relays: IrcMessage[] = [];
+	const session = createHarness().session;
+	Object.assign(session, {
+		deliverIrcMessage: async (msg: IrcMessage) => {
+			relays.push(msg);
+			return "injected" as const;
+		},
+	});
+	AgentRegistry.global().register({
+		id: "Parent",
+		displayName: "Parent",
+		kind: "main",
+		session,
+		status: "running",
+	});
+	return relays;
+}
 
 async function writeAccepted(dir: string, md = ACCEPTED, json: string | undefined = ACCEPTED) {
 	await Bun.write(path.join(dir, `${AGENT_ID}.md`), md);
@@ -1031,6 +1053,83 @@ describe("runSubprocess result acceptance", () => {
 		});
 		expect(body).not.toContain("Running the tests.");
 		expect(body).toContain("produced no output");
+	});
+
+	it.each([
+		["report", "## Findings\nThe mask path is fixed."],
+		["status only", "Everything verified; writing the report now."],
+	])("completes a malformed-schema parent wake with a warning and no duplicate reply (%s)", async (_kind, reply) => {
+		const jobs = manager();
+		const parentRelays = registerParent();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, artifactsDir, "");
+		await writeAccepted(artifactsDir);
+		const finish = observer([ircRecord("Parent", "report your findings")]);
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitAssistantText(reply);
+		await finish?.(undefined);
+
+		const waited = await waiting;
+		expect(parentRelays).toEqual([]);
+		const job = waited.details?.jobs?.[0];
+		expect(job?.status).toBe("completed");
+		expect(job?.resultText).toContain('status="completed"');
+		expect(job?.resultText).toContain('missing-yield="wake"');
+		expect(job?.resultText).toContain(`${SUBAGENT_WARNING_MISSING_YIELD_WAKE}\n\n${reply}`);
+		expect(job?.resultText?.split(SUBAGENT_WARNING_MISSING_YIELD_WAKE)).toHaveLength(2);
+		expect(job?.errorText).toBeUndefined();
+		await expectAcceptedKept(artifactsDir);
+	});
+
+	it("completes a malformed-schema wake joined by a parent steer without changing the peer reply", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		AgentRegistry.global().register({
+			id: "OtherAgent",
+			displayName: "OtherAgent",
+			kind: "sub",
+			session: createHarness().session,
+			status: "running",
+		});
+		const observer = idleChild(harness, undefined, "");
+		const finish = observer([ircRecord("OtherAgent", "is line 42 fine?")]);
+		const peerReply = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
+		harness.emitParentSteer("report your findings");
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitAssistantText("Line 42 is fine.");
+		await finish?.(undefined);
+
+		const job = (await waiting).details?.jobs?.[0];
+		expect(job?.status).toBe("completed");
+		expect(job?.resultText).toContain('status="completed"');
+		expect(job?.resultText).toContain('missing-yield="wake"');
+		expect(job?.resultText).toContain(`${SUBAGENT_WARNING_MISSING_YIELD_WAKE}\n\nLine 42 is fine.`);
+		expect(job?.errorText).toBeUndefined();
+		expect((await peerReply)?.body).toBe("Line 42 is fine.");
+		expect(IrcBus.global().take("OtherAgent")).toBeUndefined();
+	});
+
+	it("delivers only a malformed-schema parent wake's final report with its completion warning", async () => {
+		const jobs = manager();
+		const parentRelays = registerParent();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, undefined, "");
+		const finish = observer([ircRecord("Parent", "report your findings")]);
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitReadResult();
+		harness.emitAssistantText("Answer.");
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+
+		const waited = await waiting;
+		expect(parentRelays).toEqual([]);
+		const job = waited.details?.jobs?.[0];
+		expect(job?.status).toBe("completed");
+		expect(job?.resultText).toContain('status="completed"');
+		expect(job?.resultText).toContain('missing-yield="wake"');
+		expect(job?.resultText).toContain(`${SUBAGENT_WARNING_MISSING_YIELD_WAKE}\n\nAnswer.`);
+		expect(job?.resultText).not.toContain("Checking.");
+		expect(job?.errorText).toBeUndefined();
 	});
 
 	it.each([
