@@ -1390,7 +1390,17 @@ export class CommandController {
 		this.ctx.clearTransientSessionUi();
 
 		await this.#cancelMaintenance();
-		if (!(await this.ctx.session.newSession(options))) return;
+		// The transcript is rebuilt below, which clears a notice the session emitted while the transition ran: a step
+		// that failed after the new journal opened is taken here and shown after that.
+		const failedAfterCommit: string[] = [];
+		if (
+			!(await this.ctx.session.newSession({
+				...options,
+				onFailureAfterCommit: message => failedAfterCommit.push(message),
+			}))
+		) {
+			return;
+		}
 		// A focused subagent view keeps its own history: return to the main session
 		// first so the transcript below cannot rebuild from the subagent's surviving
 		// conversation, then drop any turn-scoped anchors (coalescing timers,
@@ -1408,6 +1418,7 @@ export class CommandController {
 
 		this.ctx.present([new Spacer(1), new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 1)]);
 		await this.ctx.reloadTodos();
+		for (const message of failedAfterCommit) this.ctx.showError(message);
 		this.ctx.ui.requestRender(true, { clearScrollback: true });
 	}
 
@@ -1429,7 +1440,10 @@ export class CommandController {
 
 	async handleResetContextCommand(): Promise<void> {
 		await this.#cancelMaintenance();
-		const result = await this.ctx.session.resetSessionContext();
+		const failedAfterCommit: string[] = [];
+		const result = await this.ctx.session.resetSessionContext({
+			onFailureAfterCommit: message => failedAfterCommit.push(message),
+		});
 		if (!result) {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before resetting the context.");
 			return;
@@ -1451,6 +1465,7 @@ export class CommandController {
 			),
 		]);
 		this.ctx.ui.requestRender(true, { clearScrollback: true });
+		for (const message of failedAfterCommit) this.ctx.showError(message);
 	}
 
 	async handleDeleteCommand(): Promise<void> {
@@ -1488,7 +1503,11 @@ export class CommandController {
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 
-		const success = await this.ctx.session.fork();
+		// Shown after the fork's notice below; a notice the session emitted meanwhile would sit above it.
+		const failedAfterCommit: string[] = [];
+		const success = await this.ctx.session.fork(undefined, {
+			onFailureAfterCommit: message => failedAfterCommit.push(message),
+		});
 		if (!success) {
 			this.ctx.showError("Fork failed (session not persisted or cancelled)");
 			return;
@@ -1510,6 +1529,7 @@ export class CommandController {
 				1,
 			),
 		]);
+		for (const message of failedAfterCommit) this.ctx.showError(message);
 	}
 
 	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {

@@ -948,6 +948,21 @@ export interface ResetSessionContextResult {
 	droppedCount: number;
 }
 
+/**
+ * The caller's side of a session transition's commit: a switch, reload, new session, branch, fork, `/btw` promotion,
+ * context reset or tree navigation commits at one step, and the session stays where it took it. A transition that
+ * rejects did not commit: the session stayed where it was. A step after the commit that fails does not undo it and
+ * does not reject: the transition resolves as committed and reports the failure once every step ran.
+ */
+export interface SessionTransitionReporting {
+	/**
+	 * Receives one message per step that failed after the transition committed, naming the move and the failure,
+	 * instead of an `error` notice; for hosts that re-render the transcript after the transition and show it after
+	 * that. A callback that throws leaves the message to the notice.
+	 */
+	onFailureAfterCommit?: (message: string) => void;
+}
+
 /** Queued user content restored to the editor. */
 export type RestoredQueuedMessage = { text: string; images?: ImageContent[] };
 

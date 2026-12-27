@@ -346,7 +346,12 @@ export class ExtensionUiController {
 				// Create new session
 				this.clearExtensionTerminalInputListeners();
 				this.clearHookWidgets();
-				const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
+				// Shown after the transcript reset below, which clears a notice the session emits without this.
+				const failedAfterCommit: string[] = [];
+				const success = await this.ctx.session.newSession({
+					parentSession: options?.parentSession,
+					onFailureAfterCommit: message => failedAfterCommit.push(message),
+				});
 				if (!success) {
 					return { cancelled: true };
 				}
@@ -369,12 +374,16 @@ export class ExtensionUiController {
 				]);
 				await this.ctx.reloadTodos();
 				this.ctx.ui.requestRender(true, { clearScrollback: true });
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
 			branch: async entryId => {
 				await this.ctx.prepareSessionSwitch();
-				const result = await this.ctx.session.branch(entryId);
+				const failedAfterCommit: string[] = [];
+				const result = await this.ctx.session.branch(entryId, {
+					onFailureAfterCommit: message => failedAfterCommit.push(message),
+				});
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
@@ -384,11 +393,16 @@ export class ExtensionUiController {
 				await this.ctx.reloadTodos();
 				this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
 				this.ctx.showStatus("Branched to new session");
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
+				const failedAfterCommit: string[] = [];
+				const result = await this.ctx.session.navigateTree(targetId, {
+					summarize: options?.summarize,
+					onFailureAfterCommit: message => failedAfterCommit.push(message),
+				});
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
@@ -400,6 +414,7 @@ export class ExtensionUiController {
 					this.ctx.editor.setDraft(result.editorText, result.editorImages);
 				}
 				this.ctx.showStatus("Navigated to selected point");
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
@@ -606,7 +621,12 @@ export class ExtensionUiController {
 				// Create new session
 				this.clearExtensionTerminalInputListeners();
 				this.clearHookWidgets();
-				const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
+				// As above: a step that failed after the new journal opened is shown after the transcript reset.
+				const failedAfterCommit: string[] = [];
+				const success = await this.ctx.session.newSession({
+					parentSession: options?.parentSession,
+					onFailureAfterCommit: message => failedAfterCommit.push(message),
+				});
 				if (!success) {
 					return { cancelled: true };
 				}
@@ -626,12 +646,16 @@ export class ExtensionUiController {
 				]);
 				await this.ctx.reloadTodos();
 				this.ctx.ui.requestRender(true, { clearScrollback: true });
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
 			branch: async entryId => {
 				await this.ctx.prepareSessionSwitch();
-				const result = await this.ctx.session.branch(entryId);
+				const failedAfterCommit: string[] = [];
+				const result = await this.ctx.session.branch(entryId, {
+					onFailureAfterCommit: message => failedAfterCommit.push(message),
+				});
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
@@ -641,11 +665,16 @@ export class ExtensionUiController {
 				await this.ctx.reloadTodos();
 				this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
 				this.ctx.showStatus("Branched to new session");
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
+				const failedAfterCommit: string[] = [];
+				const result = await this.ctx.session.navigateTree(targetId, {
+					summarize: options?.summarize,
+					onFailureAfterCommit: message => failedAfterCommit.push(message),
+				});
 				if (result.cancelled) {
 					return { cancelled: true };
 				}
@@ -657,6 +686,7 @@ export class ExtensionUiController {
 					this.ctx.editor.setDraft(result.editorText, result.editorImages);
 				}
 				this.ctx.showStatus("Navigated to selected point");
+				for (const message of failedAfterCommit) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},

@@ -10610,7 +10610,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		images?: ImageContent[],
 	): Promise<void> {
 		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			// Shown after the transcript rebuild below, which clears a notice the session emitted while it branched.
+			const failedAfterCommit: string[] = [];
+			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images, {
+				onFailureAfterCommit: message => failedAfterCommit.push(message),
+			});
 			if (result.cancelled) {
 				this.showStatus("/btw branch cancelled", { dim: true });
 				return;
@@ -10623,6 +10627,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showStatus(
 				result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
 			);
+			for (const message of failedAfterCommit) this.showError(message);
 		} catch (error) {
 			this.showError(`Cannot branch /btw: ${error instanceof Error ? error.message : String(error)}`);
 		}

@@ -540,7 +540,9 @@ describe("a transition publishes the agent's journal only with that journal's me
 			});
 		});
 
-		it("keeps the new journal with its empty conversation published when a step after the open fails: /new commits at the open", async () => {
+		// The failure comes after the commit: the /new resolves on the new journal and reports it. A rejection here, which
+		// this row expected before, told the caller the session stayed on A while it ran the new journal.
+		it("keeps the new journal with its empty conversation published when a step after the open fails, and resolves: /new commits at the open", async () => {
 			using tempDir = TempDir.createSync("@omp-binding-new-late-");
 			const { a, session, peer } = await runA(tempDir);
 			const held = gate();
@@ -557,7 +559,7 @@ describe("a transition publishes the agent's journal only with that journal's me
 				after: await binding(peer),
 				manager: session.sessionManager.getSessionFile(),
 			}).toEqual({
-				outcome: "failed: injected failure after the new journal opened",
+				outcome: "ran: true",
 				opened: true,
 				atFailure: whole(opened, []),
 				after: whole(opened, []),
@@ -1153,6 +1155,98 @@ describe("a transition publishes the agent's journal only with that journal's me
 				notices: [`error: ${message}`],
 			});
 		});
+
+		// Every transition commits at one step and keeps the session where it took it: a step after that which fails is
+		// reported beside the commit, and the transition resolves. The injection is a step past each one's commit.
+		const injected = () => {
+			throw new Error("injected failure after the commit");
+		};
+		const failAfterCommit =
+			(method: "advisor clearCost" | "advisor resetSessionState" | "memory reset") => (): void => {
+				if (method === "advisor clearCost")
+					spyOn(SessionAdvisors.prototype, "clearCost").mockImplementationOnce(injected);
+				else if (method === "advisor resetSessionState")
+					spyOn(SessionAdvisors.prototype, "resetSessionState").mockImplementationOnce(injected);
+				else spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(injected);
+			};
+		it.each([
+			{
+				transition: "/new",
+				inject: failAfterCommit("advisor clearCost"),
+				run: (session: AgentSession) => session.newSession(),
+				moved: (session: AgentSession) => `Started new session ${session.sessionManager.getSessionId()}`,
+				what: "new session",
+			},
+			{
+				transition: "branch",
+				inject: failAfterCommit("advisor clearCost"),
+				run: (session: AgentSession) => session.branch(entryOf(session, A_LATER)),
+				moved: (session: AgentSession) => `Branched into session ${session.sessionManager.getSessionId()}`,
+				what: "branch",
+			},
+			{
+				transition: "fork at an entry",
+				inject: failAfterCommit("advisor clearCost"),
+				run: (session: AgentSession) => session.fork(entryOf(session, A_ROOT)),
+				moved: (session: AgentSession) => `Forked into session ${session.sessionManager.getSessionId()}`,
+				what: "fork",
+			},
+			{
+				transition: "whole-session fork",
+				inject: failAfterCommit("memory reset"),
+				run: (session: AgentSession) => session.fork(),
+				moved: (session: AgentSession) => `Forked into session ${session.sessionManager.getSessionId()}`,
+				what: "fork",
+			},
+			{
+				transition: "/btw promotion",
+				inject: failAfterCommit("advisor clearCost"),
+				run: (session: AgentSession) => promoteBtw(session),
+				moved: (session: AgentSession) =>
+					`Branched the /btw answer into session ${session.sessionManager.getSessionId()}`,
+				what: "branch",
+			},
+			{
+				transition: "context reset",
+				inject: failAfterCommit("memory reset"),
+				run: (session: AgentSession) => session.resetSessionContext(),
+				moved: () => "Cleared the context",
+				what: "reset",
+			},
+			{
+				transition: "tree navigation",
+				inject: failAfterCommit("advisor resetSessionState"),
+				run: (session: AgentSession) => session.navigateTree(entryOf(session, A_LATER)),
+				moved: () => "Moved to another point of the session tree",
+				what: "navigation",
+			},
+		])(
+			"a $transition whose step after its commit fails stays committed, resolves and reports the failure",
+			async ({ inject, run, moved, what }) => {
+				using tempDir = TempDir.createSync("@omp-binding-after-commit-each-");
+				const { a, session } = await runA(tempDir);
+				const before = { file: session.sessionManager.getSessionFile(), leaf: session.sessionManager.getLeafId() };
+				const notices = noticesOf(session);
+				inject();
+				const outcome = await outcomeOf(run(session));
+				const after = { file: session.sessionManager.getSessionFile(), leaf: session.sessionManager.getLeafId() };
+				expect({
+					resolved: outcome.startsWith("ran: "),
+					// The session is where the transition took it: another journal, or (a reset, a tree move) A with
+					// another conversation or leaf.
+					changed: after.file !== before.file || after.leaf !== before.leaf || session.messages.length === 0,
+					onA: after.file === a,
+					notices,
+				}).toEqual({
+					resolved: true,
+					changed: true,
+					onA: what === "reset" || what === "navigation",
+					notices: [
+						`error: ${moved(session)}, but finishing the ${what} failed: injected failure after the commit`,
+					],
+				});
+			},
+		);
 	});
 
 	describe("a session homed on a real worker", () => {

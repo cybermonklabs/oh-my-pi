@@ -1070,7 +1070,12 @@ export class CollabGuestLink {
 			}
 			return;
 		}
-		if ((await this.#ctx.session.newSession()) === false) {
+		// Shown after the transcript rebuild below, which clears a notice the session emitted while it moved.
+		const failedAfterCommit: string[] = [];
+		const started = await this.#ctx.session.newSession({
+			onFailureAfterCommit: message => failedAfterCommit.push(message),
+		});
+		if (started === false) {
 			throw new Error("Local session restoration was cancelled");
 		}
 		setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());
@@ -1081,6 +1086,7 @@ export class CollabGuestLink {
 		await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.#ctx.reloadTodos();
 		this.#ctx.ui.requestRender(true, { clearScrollback: true });
+		for (const message of failedAfterCommit) this.#ctx.showError(message);
 	}
 
 	#updateStatusSegment(): void {
