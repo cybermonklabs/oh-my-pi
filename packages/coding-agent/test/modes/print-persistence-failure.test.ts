@@ -201,6 +201,32 @@ describe("headless persistence failure (#11493)", () => {
 		).rejects.toBe(unrelated);
 	});
 
+	it("does not misattribute an unrelated dispose error while a persistence failure stays latched", async () => {
+		const manager = await store();
+		const failedWrite = failWrites();
+		const stderr = captureStderr();
+		const unrelated = new Error("unrelated dispose failure");
+		try {
+			await expect(
+				runPrintMode(
+					session(manager, {
+						dispose: async () => {
+							throw unrelated;
+						},
+					}),
+					prompt,
+				),
+			).rejects.toBe(unrelated);
+			expect(manager.getPersistenceFailure()).toBeDefined();
+			expect(manager.getPersistenceFailure()).not.toBe(unrelated);
+			expect(stderr.diagnostics()).toHaveLength(1);
+			expect(stderr.text()).not.toContain("not durable");
+		} finally {
+			failedWrite.mockRestore();
+			await manager.close();
+		}
+	});
+
 	it.each(["live", "latched"])(
 		"sends a %s write failure as an RPC notice without a session listener",
 		async timing => {

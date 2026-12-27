@@ -26,7 +26,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { flush } from "@oh-my-pi/pi-utils/logger";
 import { activateTodoTool, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -399,6 +399,62 @@ async function withManualHandoff(answer: Answer): Promise<void> {
 	await verifyRefused(f, answer, 2);
 }
 
+async function withBlockingCompaction(answer: Answer): Promise<void> {
+	const entered = Promise.withResolvers<void>();
+	const release = gate<void>(undefined);
+	const f = await setup(
+		[
+			reply(SEED),
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return reply(TARGET);
+			},
+			reply(NEXT),
+		],
+		answer,
+		{
+			family: "anthropic-messages",
+			settings: { "compaction.methodOrder": ["soft"], "compaction.asyncEnabled": false },
+		},
+	);
+	let maintenance: SessionMaintenance | undefined;
+	const check = SessionMaintenance.prototype.checkCompaction;
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(function (
+		this: SessionMaintenance,
+		...args
+	) {
+		maintenance = this;
+		return check.apply(this, args);
+	});
+	await prompt(f, "Earlier context to summarize. ".repeat(100));
+	if (!maintenance) throw new Error("Expected the session's maintenance instance");
+	f.events.length = 0;
+	const compact = holdSoftCompaction();
+	const debug = vi.spyOn(logger, "debug");
+	const turn = f.session.prompt("Answer this request.");
+	let work: Promise<unknown> | undefined;
+	try {
+		await reached(entered.promise, "the target request");
+		work = maintenance.runAutoCompaction("threshold", false, { autoContinue: false });
+		await reached(compact.started.promise, "blocking compaction before the target stop");
+		expect(f.session.isCompacting).toBe(true);
+		expect(f.session.isBackgroundCompacting).toBe(false);
+		release.resolve();
+		await turn;
+		await idle(f);
+		expect(debug.mock.calls).toContainEqual([
+			"agent_end maintenance routing",
+			expect.objectContaining({ route: "skip-post-turn-maintenance" }),
+		]);
+	} finally {
+		release.resolve();
+		compact.finish.resolve();
+		await Promise.all([turn, work]);
+	}
+	await verifyRefused(f, answer, 2);
+}
+
 async function withLengthStop(answer: Answer, supersede: boolean): Promise<void> {
 	const f = await setup([reply(SEED, BAND), { ...reply(TARGET, BAND), stopReason: "length" }, reply(NEXT)], answer, {
 		family: "openai-responses",
@@ -643,9 +699,9 @@ const routes: Record<StopRoute, Case> = {
 		},
 	},
 	"skip-post-turn-maintenance": {
-		name: "manual handoff refuses continuation but notifies",
+		name: "blocking compaction skips post-turn maintenance but not stop notification",
 		continuation: "refused",
-		drive: withManualHandoff,
+		drive: withBlockingCompaction,
 	},
 	"skip-superseded-speculative-maintenance": {
 		name: "superseded length stop refuses continuation but notifies",
@@ -798,6 +854,40 @@ for (const suppressDelivery of [false, true]) {
 	});
 }
 
+it("diagnoses an ended async wait separately while a background handoff refuses feedback", async () => {
+	const jobs = new AsyncJobManager({});
+	cleanups.push(() => jobs.dispose().then(() => undefined));
+	const f = await setup([reply(SEED), reply(TARGET)], "continue", {
+		family: "anthropic-messages",
+		jobs,
+	});
+	await prompt(f, "Earlier context to summarize. ".repeat(100));
+	f.events.length = 0;
+	f.sessionEvents.length = 0;
+	const job = holdOwnedJob(jobs);
+	await prompt(f);
+	expect(f.events).toEqual([end(TARGET, true, true)]);
+	const held = holdHandoff();
+	const handoff = f.session.compact(undefined, { mode: "handoff" });
+	const debug = vi.spyOn(logger, "debug");
+	try {
+		await reached(held.started.promise, "the background handoff during the async wait");
+		expect(f.session.isBackgroundCompacting).toBe(true);
+		jobs.acknowledgeDeliveries([job.id]);
+		job.finish();
+		await job.job.promise;
+		await reached(f.session.waitForRunEnd(), "the waiting run's terminal end");
+		await idle(f);
+		expect(debug.mock.calls).toContainEqual(["session_stop continuation refused", { route: "async-wait-ended" }]);
+		expect(f.events).toEqual([end(TARGET, true, true), stop(TARGET), end(TARGET)]);
+		expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
+		expect(f.mock.calls).toHaveLength(2);
+	} finally {
+		held.finish.resolve(SUMMARY);
+		await handoff;
+	}
+});
+
 function holdSoftCompaction() {
 	const started = Promise.withResolvers<void>();
 	const finish = gate<void>(undefined);
@@ -841,6 +931,7 @@ async function withTodoContinuation(
 	f.session.setTodoPhases([{ name: "Review", tasks: [{ content: "Finish the review", status: "pending" }] }]);
 	const handoff = mode === "compaction" ? undefined : holdHandoff();
 	const compact = mode === "compaction" ? holdSoftCompaction() : undefined;
+	const debug = vi.spyOn(logger, "debug");
 	let maintenance: SessionMaintenance | undefined;
 	if (compact) {
 		const check = SessionMaintenance.prototype.checkCompaction;
@@ -895,6 +986,7 @@ async function withTodoContinuation(
 	} else {
 		// Blocking compaction dropped the todo turn; the next scripted reply belongs to the next user prompt.
 		await verifyRefused(f, answer, 2, target, [end(target, true)]);
+		expect(debug.mock.calls).toContainEqual(["session_stop continuation refused", { route: "continuation-dropped" }]);
 	}
 }
 
@@ -927,6 +1019,12 @@ function register(row: Case, control = false): void {
 
 for (const [route, row] of Object.entries(routes))
 	register(row, route === "normal" || route === "no-assistant-message");
+
+register({
+	name: "background handoff refuses stop feedback but notifies",
+	continuation: "refused",
+	drive: withManualHandoff,
+});
 
 it("keeps a normal stop's block decision short-circuiting before its hidden continuation", async () => {
 	const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "block");
@@ -1019,6 +1117,11 @@ register(
 				end(FOLLOW_UP),
 			]);
 			expect(f.mock.calls).toHaveLength(3);
+			expect(f.sessionEvents.filter(event => event.type === "agent_pause")).toEqual([
+				expect.objectContaining({ yielded: false, awaiting: false }),
+			]);
+			expect(f.sessionEvents.filter(event => event.type === "agent_end")).toHaveLength(1);
+			expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
 		},
 	},
 	true,
@@ -1333,6 +1436,127 @@ it("drops deferred stop feedback when a new prompt is admitted during the hook",
 	expect(requestContains(f, 1, newPrompt)).toBe(true);
 });
 
+it("keeps a newer core loop's established continuation budget when an older hook finishes", async () => {
+	const activeAtStop: boolean[] = [];
+	let continueChain = true;
+	const f = await setup(
+		[reply(TARGET), reply(FOLLOW_UP), ...Array.from({ length: 10 }, () => reply(NEXT))],
+		"continue",
+		{
+			onStop: event => {
+				activeAtStop.push(event.stop_hook_active);
+				if (continueChain) f.arm(assistantText(event.last_assistant_message));
+			},
+		},
+	);
+	const hookEntered = Promise.withResolvers<void>();
+	const hookRelease = gate<void>(undefined);
+	const emit = ExtensionRunner.prototype.emitSessionStop;
+	vi.spyOn(ExtensionRunner.prototype, "emitSessionStop").mockImplementation(async function (
+		this: ExtensionRunner,
+		event,
+		options,
+	) {
+		const result = await emit.call(this, event, options);
+		if (assistantText(event.last_assistant_message) === FOLLOW_UP) {
+			hookEntered.resolve();
+			await hookRelease.promise;
+		}
+		return result;
+	});
+	const first = f.session.agent.prompt("Start a continuation chain.");
+	let newer: Promise<void> | undefined;
+	try {
+		await reached(hookEntered.promise, "the continued loop's stop hook");
+		await f.session.agent.waitForIdle();
+		// The first hidden turn already spent one continuation before this core loop takes ownership.
+		newer = f.session.agent.prompt("Take over the existing chain without admitting a prompt.");
+		await reached(newer, "the newer core loop's end");
+	} finally {
+		hookRelease.resolve();
+		await Promise.all([first, newer]);
+	}
+	await idle(f);
+
+	expect(activeAtStop.slice(0, 3)).toEqual([false, true, true]);
+	expect(f.mock.calls).toHaveLength(10);
+	expect(passCount(f)).toBe(10);
+	continueChain = false;
+	await prompt(f, "Start a separate request after the cap.");
+	expect(activeAtStop.at(-1)).toBe(false);
+	expect(f.mock.calls).toHaveLength(11);
+});
+
+it("keeps an already-established newer continuation count when an overtaken stop notifies", async () => {
+	const activeAtStop: Array<{ text: string; active: boolean }> = [];
+	const olderCheckEntered = Promise.withResolvers<void>();
+	const olderCheckRelease = gate<void>(undefined);
+	const newerReplyEntered = Promise.withResolvers<void>();
+	const newerReplyRelease = gate<void>(undefined);
+	const olderStopFinished = Promise.withResolvers<void>();
+	const f = await setup(
+		[
+			reply(TARGET),
+			reply(NEXT),
+			async () => {
+				newerReplyEntered.resolve();
+				await newerReplyRelease.promise;
+				return reply(FOLLOW_UP);
+			},
+			...Array.from({ length: 8 }, () => reply(NEXT)),
+		],
+		"continue",
+		{
+			onStop: event => {
+				const text = assistantText(event.last_assistant_message);
+				activeAtStop.push({ text, active: event.stop_hook_active });
+				if (text !== TARGET) f.arm(text);
+			},
+		},
+	);
+	const check = SessionMaintenance.prototype.checkCompaction;
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementation(async function (
+		this: SessionMaintenance,
+		message,
+		...args
+	) {
+		if (assistantText(message) === TARGET) {
+			olderCheckEntered.resolve();
+			await olderCheckRelease.promise;
+		}
+		return check.call(this, message, ...args);
+	});
+	vi.spyOn(logger, "debug").mockImplementation((message, fields) => {
+		if (message === "session_stop continuation refused" && fields?.route === "normal") {
+			olderStopFinished.resolve();
+		}
+	});
+	const older = f.session.agent.prompt("Hold this loop's post-turn maintenance.");
+	let newer: Promise<boolean> | undefined;
+	try {
+		await reached(olderCheckEntered.promise, "the older loop's maintenance");
+		await reached(older, "the older core loop's end");
+		newer = f.session.prompt("Establish a newer continuation chain.");
+		await reached(newerReplyEntered.promise, "the newer chain's first hidden model request");
+		olderCheckRelease.resolve();
+		await reached(olderStopFinished.promise, "the overtaken stop's refused feedback");
+	} finally {
+		olderCheckRelease.resolve();
+		newerReplyRelease.resolve();
+		await Promise.all([older, newer]);
+	}
+	await idle(f);
+
+	expect(activeAtStop.slice(0, 3)).toEqual([
+		{ text: NEXT, active: false },
+		{ text: TARGET, active: false },
+		{ text: FOLLOW_UP, active: true },
+	]);
+	expect(f.mock.calls).toHaveLength(10);
+	expect(passCount(f)).toBe(10);
+	expect(f.session.isRunActive).toBe(false);
+});
+
 it("clears active stop feedback when abort interrupts a blocked settle before cleanup finishes", async () => {
 	const stopHookActive: boolean[] = [];
 	const f = await setup([reply(TARGET), reply(FOLLOW_UP), reply(NEXT)], "continue", {
@@ -1401,6 +1625,31 @@ it("publishes the terminal end when usage preflight refuses a hidden stop contin
 	expect(passCount(f)).toBe(1);
 	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), end(TARGET)]);
 	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
+});
+
+it("starts a fresh eight-turn stop continuation budget after a hidden turn is refused before dispatch", async () => {
+	const usage = mockHealthyUsage();
+	const activeAtStop: boolean[] = [];
+	let continueChain = false;
+	const f = await setup([reply(TARGET), ...Array.from({ length: 9 }, () => reply(NEXT))], "continue", {
+		settings: FAIL_CLOSED_USAGE_SETTINGS,
+		onStop: event => {
+			activeAtStop.push(event.stop_hook_active);
+			const text = assistantText(event.last_assistant_message);
+			if (text === TARGET) usage.mockResolvedValueOnce({ state: "depleted", accounts: [] });
+			else if (continueChain) f.arm(text);
+		},
+	});
+	await prompt(f);
+	expect(f.mock.calls).toHaveLength(1);
+	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
+
+	continueChain = true;
+	await prompt(f, "Start a fresh continuation chain.");
+	expect(activeAtStop.slice(0, 3)).toEqual([false, false, true]);
+	expect(passCount(f)).toBe(10);
+	expect(f.mock.calls).toHaveLength(10);
+	expect(f.session.isRunActive).toBe(false);
 });
 
 it.each([
@@ -1725,6 +1974,44 @@ it("cancelled speculation does not clear the threshold compaction's admission ba
 	}
 	await idle(f);
 	expect(f.session.isCompacting).toBe(false);
+});
+
+it("does not resume old speculative maintenance after a new core loop starts without a prompt", async () => {
+	const f = await setup(
+		[reply(SEED, BAND), { ...reply(TARGET, BAND), stopReason: "length" }, reply(NEXT)],
+		"continue",
+		{ family: "openai-responses" },
+	);
+	const held = holdHandoff();
+	await startSpeculation(f, held.started.promise);
+	const check = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
+	const debug = vi.spyOn(logger, "debug");
+	const turn = f.session.agent.prompt("End at the context limit.");
+	let newer: Promise<void> | undefined;
+	try {
+		await reached(turn, "the core length stop");
+		await scheduler.yield();
+		expect(passCount(f)).toBe(0);
+		newer = f.session.agent.prompt("Start another core loop without a session prompt.");
+		await reached(newer, "the newer core loop's end");
+	} finally {
+		held.finish.resolve(SUMMARY);
+		await Promise.all([turn, newer]);
+	}
+	await idle(f);
+
+	expect(check.mock.calls.some(([message]) => assistantText(message) === TARGET)).toBe(false);
+	expect(debug.mock.calls).toContainEqual([
+		"agent_end maintenance routing",
+		expect.objectContaining({ route: "skip-superseded-speculative-maintenance" }),
+	]);
+	expect(debug.mock.calls).not.toContainEqual([
+		"agent_end maintenance routing",
+		expect.objectContaining({ route: "resume-post-turn-maintenance" }),
+	]);
+	expect(f.events).toEqual([stop(TARGET), end(TARGET), stop(NEXT), end(NEXT)]);
+	expect(f.mock.calls).toHaveLength(3);
+	expect(f.mock.calls.some((_, index) => requestContains(f, index, HIDDEN))).toBe(false);
 });
 
 it("speculative states: no speculation at stop notifies normally", async () => {
