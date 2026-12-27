@@ -1,3 +1,8 @@
+/**
+ * The startup picker can leave long-lived handles and a SQL session lease behind.
+ * Cancellation must use `postmortem.exitAfterCleanup(0)` so the cleanup callbacks,
+ * including the SQL session store's lease release, run before `process.exit(0)`.
+ */
 import { afterEach, expect, it, vi } from "bun:test";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { resumeThroughCli, writeSessionFile } from "./helpers/Ucodingagen27";

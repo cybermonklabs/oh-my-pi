@@ -60,6 +60,10 @@ interface AdvisorTranscriptCostFileSnapshot {
  * Only the session's own advisors count: subagent advisors write to
  * `<session>/<SubId>/__advisor.jsonl`, and their spend belongs to the subagent,
  * not to this roster. Hence the scan stays at the top level of the directory.
+ *
+ * Read from the owning session's storage (`options.storage`), where the advisor
+ * recorder writes its transcripts: under `session.storage: sql` they are rows,
+ * so a local directory scan would miss persisted spend.
  */
 export async function loadAdvisorTranscriptCosts(
 	sessionFile: string | undefined,

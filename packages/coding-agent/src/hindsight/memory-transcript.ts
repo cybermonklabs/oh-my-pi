@@ -230,11 +230,19 @@ interface MessageFrameData {
 	toolCalls?: string[];
 }
 
+/** An unavailable initial count keeps its entry boundary until an operation's fold can resolve it. */
+export type MemoryTranscriptTrackingStart = number | { readonly entryId: string };
+
 /** What a read names: a Hindsight scope and the windows, document and recall turns it asks for. */
 export interface MemoryTranscriptQuery {
 	readonly scope?: string;
 	readonly afterUserTurn?: number;
-	readonly gate?: { readonly lastUserTurn: number; readonly everyNTurns: number; readonly forced?: boolean };
+	readonly gate?: {
+		readonly lastUserTurn: number;
+		readonly everyNTurns: number;
+		readonly forced?: boolean;
+		readonly trackingStart?: MemoryTranscriptTrackingStart;
+	};
 	readonly retain?: RetainWindowOptions;
 	readonly append?: { readonly everyNTurns: number; readonly options: AppendExtractOptions };
 	readonly documentId?: string;
@@ -273,6 +281,7 @@ export type UnfinishedTranscriptRecord = PendingRecord & { entryId: string; last
 export interface MemoryTranscriptAnswer {
 	/** `countUserTurns`. */
 	userTurns: number;
+	gateWaits?: boolean;
 	/** `nextDocumentTime` at the read's time. */
 	documentTime: number;
 	/** `retainedPosition` of the scope, by entry id. */
@@ -982,11 +991,44 @@ function resolveMemoryTranscriptQuery(
 	state: MemoryTranscriptState,
 	query: MemoryTranscriptQuery,
 ): MemoryTranscriptQuery {
+	const whole = state;
+	state = retentionView(state, query.retentionHeaderId);
 	if (query.afterUserTurn === undefined && query.gate === undefined) return query;
 	let turns = state.userTurnsBefore;
 	for (const entry of state.journal) if (countsAsUserTurn(entry)) turns++;
-	if (query.gate && !query.gate.forced && turns - query.gate.lastUserTurn < query.gate.everyNTurns) {
-		return { recallTurns: 0, metadataOnly: true };
+	let gate = query.gate;
+	if (gate?.trackingStart !== undefined) {
+		let start = gate.trackingStart;
+		if (typeof start !== "number") {
+			const { entryId } = start;
+			const rawIndex = whole.journal.findIndex(entry => entry.id === entryId);
+			if (rawIndex === -1) {
+				throw pastReducerBound(memoryTranscriptReducer, "the remaining retain's tracking-start entry");
+			}
+			const index = rawIndex - (whole.journal.length - state.journal.length);
+			if (index >= 0 && state.bound !== undefined && index < state.bound) {
+				throw pastReducerBound(memoryTranscriptReducer, "the remaining retain's tracking-start count");
+			}
+			let count = index < 0 ? 0 : state.userTurnsBefore;
+			for (let at = 0; at <= index; at++) if (countsAsUserTurn(state.journal[at]!)) count++;
+			start = count;
+		}
+		gate = { ...gate, lastUserTurn: Math.max(gate.lastUserTurn, start), trackingStart: start };
+		const everyNTurns = Math.max(0, turns - gate.lastUserTurn);
+		query = {
+			...query,
+			gate,
+			...(query.retain && { retain: { ...query.retain, everyNTurns } }),
+			...(query.append && { append: { ...query.append, everyNTurns } }),
+		};
+	}
+	if (gate && !gate.forced && turns - gate.lastUserTurn < gate.everyNTurns) {
+		return {
+			...(query.afterUserTurn !== undefined && { recallTurns: 0 }),
+			metadataOnly: true,
+			gate,
+			retentionHeaderId: query.retentionHeaderId,
+		};
 	}
 	return query.afterUserTurn === undefined
 		? query
@@ -1001,8 +1043,8 @@ export function memoryTranscriptWindow(
 	state: MemoryTranscriptState,
 	query: MemoryTranscriptQuery,
 ): SessionReducerWindowPlan {
-	state = retentionView(state, query.retentionHeaderId);
 	query = resolveMemoryTranscriptQuery(state, query);
+	state = retentionView(state, query.retentionHeaderId);
 	if (state.bound !== undefined) checkMemoryTranscriptBound(state, state.bound, query);
 	const { needed, firstAppendFrom } = transcriptBodyPlan(state, query);
 	const ids = new Set([...needed].map(index => state.journal[index]!.id));
@@ -1183,8 +1225,8 @@ export const memoryTranscriptReducer: SessionReducer<
 	},
 	bound: boundMemoryTranscript,
 	read(state, now, query, history) {
-		state = retentionView(state, query.retentionHeaderId);
 		query = resolveMemoryTranscriptQuery(state, query);
+		state = retentionView(state, query.retentionHeaderId);
 		if (state.bound !== undefined) checkMemoryTranscriptBound(state, state.bound, query);
 		const journal = readableJournal(state, query, history);
 		let userTurns = state.userTurnsBefore;
@@ -1194,6 +1236,9 @@ export const memoryTranscriptReducer: SessionReducer<
 			state.documentTimeBefore === undefined ? now : state.documentTimeBefore + 1,
 		);
 		const answer: MemoryTranscriptAnswer = { userTurns, documentTime };
+		if (query.gate) {
+			answer.gateWaits = !query.gate.forced && userTurns - query.gate.lastUserTurn < query.gate.everyNTurns;
+		}
 		if (query.recallTurns !== undefined) {
 			answer.recallMessages = sliceLastTurnsByUserBoundary(
 				extractMessages(journal, state.bound ?? 0),

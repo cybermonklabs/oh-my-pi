@@ -9466,6 +9466,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		continuation: StopContinuation = STOP_CONTINUATION[route],
 		diagnosticRoute: StopRoute | "async-wait-ended" | "continuation-dropped" = route,
 	): Promise<void> {
+		// Abort excludes stop hooks. Route this end before the prompt unwinds so
+		// queued input can keep the run open instead of publishing a terminal end.
 		if (this.#abortInProgress) {
 			if (continuation === "allowed" || this.#promptSequence === end.promptSequence) {
 				this.#resetSessionStopContinuationState();

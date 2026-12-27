@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -33,7 +33,7 @@ import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { type InitializeExtensionsOptions, initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	convertToLlm,
@@ -168,6 +168,7 @@ describe("pi.sendUserInput", () => {
 
 	async function start(options?: {
 		skills?: Skill[];
+		tools?: AgentTool[];
 		promptTemplates?: PromptTemplate[];
 		/**
 		 * Which host wires the actions: `initializeExtensions`, as print, RPC and subagent sessions use (default),
@@ -266,13 +267,14 @@ describe("pi.sendUserInput", () => {
 		}));
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			initialState: { model, systemPrompt: ["Test"], tools: options?.tools ?? [], messages: [] },
 			convertToLlm,
 			transformContext: options?.transformContext,
 			transformProviderContext: async (context, model, signal) => {
 				const described = await imageDescriptions.transform(context, model, signal);
 				return options?.transformProviderContext ? options.transformProviderContext(described) : described;
 			},
+			getToolChoice: () => session?.nextToolChoiceDirective(),
 			streamFn: mock.stream,
 		});
 		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, modelRegistry);
@@ -402,24 +404,28 @@ describe("pi.sendUserInput", () => {
 		};
 	}
 
-	it("submits plain text as a user turn whose message carries the caller's tag", async () => {
-		const { api, session, manager, started } = await start();
+	it.each([{}, { origin: "outside" }] as const)(
+		"submits plain text as a tagged user turn with origin %j",
+		async originOptions => {
+			const { api, session, manager, started } = await start();
 
-		expect(await api.sendUserInput("hello there", { tag: "msg-1" })).toEqual({ handled: "prompt" });
-		await session.waitForIdle();
+			expect(await api.sendUserInput("hello there", { tag: "msg-1", ...originOptions })).toEqual({
+				handled: "prompt",
+			});
+			await session.waitForIdle();
 
-		const [turn, ...rest] = userTurns(started);
-		expect(rest).toHaveLength(0);
-		expect(turn?.role).toBe("user");
-		expect(messageText(turn!)).toBe("hello there");
-		expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-1");
-		expect(session.messages.some(message => message.role === "assistant")).toBe(true);
-		// A bridge that rebuilds from the transcript finds the same tag on disk.
-		const persisted = manager
-			.getEntries()
-			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []));
-		expect(persisted.map(message => ("tag" in message ? message.tag : undefined))).toEqual(["msg-1"]);
-	});
+			const [turn, ...rest] = userTurns(started);
+			expect(rest).toHaveLength(0);
+			expect(turn).toMatchObject({ role: "user", attribution: "user" });
+			expect(messageText(turn!)).toBe("hello there");
+			expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-1");
+			expect(session.messages.some(message => message.role === "assistant")).toBe(true);
+			const persisted = manager
+				.getEntries()
+				.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []));
+			expect(persisted).toMatchObject([{ attribution: "user", tag: "msg-1" }]);
+		},
+	);
 
 	it("withdraws the queued input under the tag and delivery chosen at admission", async () => {
 		const entered = Promise.withResolvers<void>();
@@ -1381,31 +1387,129 @@ describe("pi.sendUserInput", () => {
 		expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-3");
 	});
 
-	it("invokes /skill:<name> as the user's skill prompt, tagged and persisted with its tag", async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-${Snowflake.next()}-`));
-		const skillPath = path.join(tempDir, "SKILL.md");
-		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
-		const { api, session, manager, started } = await start({
-			skills: [
-				{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: tempDir, source: "project" },
-			],
+	it.each([{}, { origin: "outside" }] as const)(
+		"invokes a tagged user skill prompt with origin %j",
+		async originOptions => {
+			tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-${Snowflake.next()}-`));
+			const skillPath = path.join(tempDir, "SKILL.md");
+			await Bun.write(
+				skillPath,
+				"---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n",
+			);
+			const { api, session, manager, started } = await start({
+				skills: [
+					{
+						name: "reviewer",
+						description: "Review code",
+						filePath: skillPath,
+						baseDir: tempDir,
+						source: "project",
+					},
+				],
+			});
+
+			expect(await api.sendUserInput("/skill:reviewer focus on risks", { tag: "msg-4", ...originOptions })).toEqual({
+				handled: "skill",
+			});
+			await session.waitForIdle();
+
+			const [turn, ...rest] = userTurns(started);
+			expect(rest).toHaveLength(0);
+			expect(turn?.role).toBe("custom");
+			expect(turn && turn.role === "custom" ? turn.customType : undefined).toBe(SKILL_PROMPT_MESSAGE_TYPE);
+			expect(turn && turn.role === "custom" ? turn.attribution : undefined).toBe("user");
+			expect(messageText(turn!)).toContain("Review the supplied code.");
+			expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-4");
+			const persisted = manager.getEntries().flatMap(entry => (entry.type === "custom_message" ? [entry] : []));
+			expect(persisted).toMatchObject([{ attribution: "user", tag: "msg-4" }]);
+			expect(
+				manager
+					.buildSessionContext()
+					.messages.filter(message => message.role === "custom" && message.tag === "msg-4"),
+			).toMatchObject([{ customType: SKILL_PROMPT_MESSAGE_TYPE, attribution: "user" }]);
+		},
+	);
+
+	it.each([{}, { origin: "outside" }] as const)(
+		"runs a built-in's tagged user prompt and forces its tool with origin %j",
+		async originOptions => {
+			let executions = 0;
+			const noop: AgentTool = {
+				name: "noop",
+				label: "No-op",
+				description: "Complete the requested check",
+				parameters: type({}),
+				execute: async () => {
+					executions += 1;
+					return { content: [{ type: "text", text: "checked" }] };
+				},
+			};
+			const { api, session, manager, started, mock } = await start({
+				tools: [noop],
+				responses: [
+					{ content: [{ type: "toolCall", name: "noop", arguments: {} }] },
+					{ content: ["Check complete"] },
+				],
+			});
+
+			expect(
+				await api.sendUserInput("/force:noop Check the supplied change", { tag: "forced-input", ...originOptions }),
+			).toEqual({ handled: "prompt", output: "Next turn forced to use noop." });
+			await session.waitForIdle();
+
+			const turns = userTurns(started);
+			expect(turns).toMatchObject([{ role: "user", attribution: "user", tag: "forced-input" }]);
+			expect(turns.map(messageText)).toEqual(["Check the supplied change"]);
+			expect(
+				manager
+					.getEntries()
+					.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : [])),
+			).toMatchObject([{ attribution: "user", tag: "forced-input" }]);
+			expect(mock.calls[0]?.options?.toolChoice).toEqual({ type: "tool", name: "noop" });
+			expect(executions).toBe(1);
+		},
+	);
+
+	it.each([{}, { origin: "outside" }] as const)(
+		"handles /compact on an empty session through its lifecycle events with origin %j",
+		async originOptions => {
+			const { api, session, started } = await start();
+			const lifecycle: AgentSessionEvent[] = [];
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "manual_compaction_start" || event.type === "manual_compaction_end") {
+					lifecycle.push(event);
+				}
+			});
+			try {
+				expect(await api.sendUserInput("/compact", originOptions)).toEqual({
+					handled: "command",
+					output: "Compaction failed: Nothing to compact (session too small)",
+				});
+				expect(lifecycle).toEqual([
+					{ type: "manual_compaction_start" },
+					{
+						type: "manual_compaction_end",
+						aborted: false,
+						skipped: true,
+						errorMessage: "Nothing to compact (session too small)",
+					},
+				]);
+				expect(userTurns(started)).toHaveLength(0);
+			} finally {
+				unsubscribe();
+			}
+		},
+	);
+
+	it("refuses a built-in prompt naming an inactive tool without submitting user input", async () => {
+		const { api, session, started } = await start();
+
+		expect(await api.sendUserInput("/force:missing Check the supplied change", { origin: "outside" })).toEqual({
+			handled: "command",
+			output: 'Tool "missing" is not currently active.',
 		});
-
-		expect(await api.sendUserInput("/skill:reviewer focus on risks", { tag: "msg-4" })).toEqual({ handled: "skill" });
 		await session.waitForIdle();
-
-		const [turn, ...rest] = userTurns(started);
-		expect(rest).toHaveLength(0);
-		expect(turn?.role).toBe("custom");
-		expect(turn && turn.role === "custom" ? turn.customType : undefined).toBe(SKILL_PROMPT_MESSAGE_TYPE);
-		expect(turn && turn.role === "custom" ? turn.attribution : undefined).toBe("user");
-		expect(messageText(turn!)).toContain("Review the supplied code.");
-		expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-4");
-		const persisted = manager.getEntries().flatMap(entry => (entry.type === "custom_message" ? [entry] : []));
-		expect(persisted.map(entry => entry.tag)).toEqual(["msg-4"]);
-		expect(
-			manager.buildSessionContext().messages.filter(message => message.role === "custom" && message.tag === "msg-4"),
-		).toMatchObject([{ customType: SKILL_PROMPT_MESSAGE_TYPE }]);
+		expect(userTurns(started)).toHaveLength(0);
 	});
 
 	it.each([

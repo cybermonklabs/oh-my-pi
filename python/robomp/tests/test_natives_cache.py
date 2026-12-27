@@ -198,15 +198,13 @@ def test_compute_key_uses_all_documented_paths() -> None:
 
 
 def test_image_seed_key_matches_the_workspace_inputs_in_order(tmp_path: Path) -> None:
-    # Execute the same producer Docker runs, then compare its records with the
-    # workspace consumer's Git objects. No Dockerfile source matching.
+    # A seed computed from different inputs cannot serve a workspace of the same commit.
     repo = _seed_repo(tmp_path / "repo")
     (repo / ".cargo").mkdir()
     (repo / ".cargo" / "config.toml").write_text('[build]\nrustflags = ["-C", "target-cpu=x86-64-v2"]\n')
     _git(["add", "."], cwd=repo)
     _git(["commit", "-m", "cargo configuration"], cwd=repo)
-    trees = tmp_path / "trees.txt"
-    _image_seed_trees(repo, trees)
+    records = _image_seed_records(repo)
     expected = subprocess.run(
         ["git", "cat-file", "--batch-check"],
         input="".join(f"HEAD:{path}\n" for path in CACHE_KEY_PATHS),
@@ -215,7 +213,7 @@ def test_image_seed_key_matches_the_workspace_inputs_in_order(tmp_path: Path) ->
         capture_output=True,
         text=True,
     ).stdout.splitlines()
-    assert trees.read_text().splitlines() == expected
+    assert records == expected
     assert natives_cache._key_from_lines(expected, "linux-arm64") == compute_key(repo, target="linux-arm64")
 
 
@@ -263,15 +261,26 @@ def _dockerignore_excludes(patterns: list[str], rel: str) -> bool:
     return excluded
 
 
-def _image_seed_trees(context: Path, trees: Path) -> None:
-    """Run the production image-seed key producer against a fixture context."""
-    script = Path(__file__).resolve().parents[3] / "scripts" / "native-seed-key.sh"
+def _image_seed_records(context: Path) -> list[str]:
+    """Exercise Dockerfile wiring as well as the shared producer's input selection."""
+    root = Path(__file__).resolve().parents[3]
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    steps = [
+        line.removeprefix("RUN ")
+        for line in dockerfile.replace("\\\n", " ").splitlines()
+        if line.startswith("RUN ") and "natives-seed/trees.txt" in line
+    ]
+    assert len(steps) == 1, f"the Dockerfile has {len(steps)} RUN steps that write natives-seed/trees.txt, not 1"
+    context = context.resolve()
+    shutil.copytree(root / "scripts", context / "scripts")
+    image_paths = {"/pi": context, "/out": context.parent / f"{context.name}.out"}
+    step = re.sub(r"(?<![\w.-])/(?:pi|out)(?![\w.-])", lambda found: str(image_paths[found[0]]), steps[0])
     config = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    subprocess.run(
-        ["bash", str(script), str(context.resolve()), str(trees.resolve())],
-        check=True,
-        env=os.environ | config,
+    ran = subprocess.run(
+        ["sh", "-c", step], cwd=context, env=os.environ | config, capture_output=True, text=True, check=False
     )
+    assert ran.returncode == 0, f"the Dockerfile's seed-key step exited {ran.returncode}: {step}\n{ran.stderr}"
+    return (image_paths["/out"] / "natives-seed" / "trees.txt").read_text(encoding="utf-8").splitlines()
 
 
 @pytest.mark.parametrize("dockerignore", [".dockerignore", "Dockerfile.dockerignore"])
@@ -301,12 +310,9 @@ def test_image_seed_key_ignores_a_host_sources_record_in_the_context(tmp_path: P
             continue
         (context / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, context / rel)
-    trees = tmp_path / "trees.txt"
-    _image_seed_trees(context, trees)
+    records = _image_seed_records(context)
 
-    assert natives_cache._key_from_lines(trees.read_text().splitlines(), "linux-arm64") == compute_key(
-        repo, target="linux-arm64"
-    )
+    assert natives_cache._key_from_lines(records, "linux-arm64") == compute_key(repo, target="linux-arm64")
 
 
 def test_compute_key_raises_on_non_repo(tmp_path: Path) -> None:

@@ -5811,6 +5811,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const target = await writeSession([SONNET], { message: true });
 		await expect(session.switchSession(target)).resolves.toBe(true);
 		session.sessionManager.appendModelChange("retired-provider/retired-model");
+		// `reload()` is this switch of the current session file onto itself.
 		await expect(session.switchSession(target)).resolves.toBe(true);
 		expect(session.sessionFile).toBe(target);
 		expect(modelKey(session.model)).toBe(SONNET);

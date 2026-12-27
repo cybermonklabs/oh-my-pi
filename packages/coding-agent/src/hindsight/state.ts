@@ -49,7 +49,12 @@ import {
 	resolveSeedsForScope,
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
-import { memoryTranscriptReducer, readMemoryTranscript, retentionHeaderId } from "./memory-transcript";
+import {
+	type MemoryTranscriptTrackingStart,
+	memoryTranscriptReducer,
+	readMemoryTranscript,
+	retentionHeaderId,
+} from "./memory-transcript";
 import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
 import { RecallFailureWait, type RecallWait, recallSkippedNotice } from "./recall-wait";
 import {
@@ -355,6 +360,7 @@ function extendRetentionPrefixKey(key: string, messages: HindsightMessage[], fro
 /** A transcript's recall, retention and mental-model tracking ({@link HindsightSessionState.conversationTracking}). */
 export interface HindsightConversationTracking {
 	readonly lastRetainedTurn: number;
+	readonly turnsAtTrackingStart: MemoryTranscriptTrackingStart;
 	readonly hasRecalledForFirstTurn: boolean;
 	readonly lastRecallSnippet: string | undefined;
 	readonly retryRecallAfterFailure: boolean;
@@ -420,6 +426,7 @@ interface RetainGate {
 	lastUserTurn: number;
 	everyNTurns: number;
 	forced: boolean;
+	trackingStart?: MemoryTranscriptTrackingStart;
 }
 
 /** Whether a retain under `gate` still waits for user turns, the transcript holding `userTurns`. */
@@ -482,7 +489,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * User turns the transcript already held when tracking started (a resumed or branched
 	 * session). A `remaining` retain does not count them as new: this process did not add them.
 	 */
-	#turnsAtTrackingStart = 0;
+	#turnsAtTrackingStart: MemoryTranscriptTrackingStart = 0;
 	/** Append mode: the bank's resolved `config.store_document_text`, read once before the first write. */
 	#bankKeepsText?: boolean;
 	/** Append mode: the next try of a retain held behind an open operation ({@link #holdAppendRetain}). */
@@ -542,11 +549,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#turnsAtTrackingStart = this.#currentUserTurns();
 	}
 
-	/**
-	 * User turns of the current transcript, counted as the retain gates count them. 0 when the memory reducer cannot
-	 * answer without the older entries of a partial resume.
-	 */
-	#currentUserTurns(): number {
+	/** A partial resume's unknown count stays tied to the entry tracking actually started after. */
+	#currentUserTurns(): MemoryTranscriptTrackingStart {
 		const sessionManager = this.session.sessionManager;
 		if (!sessionManager?.readReducer) return 0;
 		try {
@@ -554,7 +558,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				retentionHeaderId: retentionHeaderId(sessionManager),
 			}).userTurns;
 		} catch (error) {
-			if (error instanceof SessionHistoryNotLoadedError) return 0;
+			if (error instanceof SessionHistoryNotLoadedError) {
+				const entry = sessionManager.getEntriesView().at(-1);
+				if (!entry) throw error;
+				return { entryId: entry.id };
+			}
 			throw error;
 		}
 	}
@@ -588,6 +596,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	conversationTracking(): HindsightConversationTracking {
 		return {
 			lastRetainedTurn: this.lastRetainedTurn,
+			turnsAtTrackingStart: this.#turnsAtTrackingStart,
 			hasRecalledForFirstTurn: this.hasRecalledForFirstTurn,
 			lastRecallSnippet: this.lastRecallSnippet,
 			retryRecallAfterFailure: this.#retryRecallAfterFailure,
@@ -611,6 +620,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#mentalModelsLoadGeneration++;
 		this.#retentionGeneration++;
 		this.lastRetainedTurn = tracking.lastRetainedTurn;
+		this.#turnsAtTrackingStart = tracking.turnsAtTrackingStart;
 		this.hasRecalledForFirstTurn = tracking.hasRecalledForFirstTurn;
 		this.lastRecallSnippet = tracking.lastRecallSnippet;
 		this.#retryRecallAfterFailure = tracking.retryRecallAfterFailure;
@@ -851,9 +861,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		try {
 			const read = sessionManager.readReducer(memoryTranscriptReducer, {
 				residentTail: { from: this.#retainedEntries?.lastOrder },
+				gate,
 				retentionHeaderId: retentionHeaderId(sessionManager),
 			});
-			if (gateWaits(gate, read.userTurns)) return undefined;
+			if (read.gateWaits) return undefined;
 			const { entries, from } = read.residentTail!;
 			const covered = this.#coveredIndex(source, entries, from);
 			if (covered !== -1) {
@@ -874,7 +885,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			generation !== this.#retentionGeneration ||
 			!this.#ownsSession(sessionManager, ownership) ||
 			messages.length === 0 ||
-			gateWaits(gate, userTurns)
+			this.#fullRetainWaits(gate, userTurns, full.residentTail)
 		)
 			return undefined;
 		const tail = full.residentTail;
@@ -892,6 +903,22 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			messages: messages.length,
 			userTurns,
 		};
+	}
+
+	#fullRetainWaits(gate: RetainGate, userTurns: number, tail: readonly SessionEntry[]): boolean {
+		const start = gate.trackingStart;
+		if (start === undefined) return gateWaits(gate, userTurns);
+		let trackingTurns = start;
+		if (typeof trackingTurns !== "number") {
+			const { entryId } = trackingTurns;
+			const index = tail.findIndex(entry => entry.id === entryId);
+			if (index === -1) {
+				throw new SessionHistoryNotLoadedError("resolve the remaining retain's tracking-start entry");
+			}
+			const from = Math.max(index + 1, retentionStart(tail, this.session.sessionManager.getHeader?.()));
+			trackingTurns = userTurns - countUserTurns(tail, from);
+		}
+		return gateWaits({ ...gate, lastUserTurn: Math.max(gate.lastUserTurn, trackingTurns) }, userTurns);
 	}
 
 	/**
@@ -1040,9 +1067,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	#retainGate(kind: RetainKind): RetainGate {
 		if (kind === "remaining") {
 			return {
-				lastUserTurn: Math.max(this.lastRetainedTurn, this.#turnsAtTrackingStart),
+				lastUserTurn: this.lastRetainedTurn,
 				everyNTurns: 1,
 				forced: false,
+				trackingStart: this.#turnsAtTrackingStart,
 			};
 		}
 		return {
@@ -1066,21 +1094,21 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// Cheap gate first: most turn ends are not retain turns, so skip text extraction.
 		let userTurns: number | undefined;
 		try {
-			userTurns = sessionManager.readReducer(memoryTranscriptReducer, {
+			const read = sessionManager.readReducer(memoryTranscriptReducer, {
+				gate,
 				retentionHeaderId: retentionHeaderId(sessionManager),
-			}).userTurns;
-			if (gateWaits(gate, userTurns)) return;
+			});
+			userTurns = read.userTurns;
+			if (read.gateWaits) return;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
 		}
-		// A `remaining` window holds the turns this process added since the last retain, not `retainEveryNTurns`.
-		const everyNTurns = kind === "remaining" && userTurns !== undefined ? userTurns - gate.lastUserTurn : undefined;
 		if (this.config.retainMode === "last-turn") {
-			await this.#retainSinceMarker(kind, signal, everyNTurns);
+			await this.#retainSinceMarker(kind, signal);
 			return;
 		}
 		if (this.config.retainMode === "append") {
-			await this.#appendRetain(kind, signal, everyNTurns);
+			await this.#appendRetain(kind, signal);
 			return;
 		}
 		try {
@@ -1192,11 +1220,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * parts, since the store's writer masks each part on its own and would miss a secret that a
 	 * cut splits. The first send is the text unmasked; a resend sends the record's joined parts.
 	 */
-	async #retainSinceMarker(
-		kind: RetainKind,
-		signal?: AbortSignal,
-		everyNTurns = this.config.retainEveryNTurns,
-	): Promise<void> {
+	async #retainSinceMarker(kind: RetainKind, signal?: AbortSignal): Promise<void> {
 		const forced = kind === "forced";
 		const gate = this.#retainGate(kind);
 		const sessionManager = this.session.sessionManager;
@@ -1210,14 +1234,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				retentionHeaderId: ownership.retentionHeaderId,
 				gate,
 				retain: {
-					everyNTurns,
+					everyNTurns: this.config.retainEveryNTurns,
 					overlapTurns: this.config.retainOverlapTurns,
 					forced,
 				},
 			};
 			let read = await readMemoryTranscript(sessionManager, query, ownership.bodies);
 			let userTurns = read.userTurns;
-			if (gateWaits(gate, userTurns)) return;
+			if (read.gateWaits) return;
 			if (read.unfinished) {
 				if (!(await this.#finishUnfinished(sessionManager, ownership, undefined))) return;
 				read = await readMemoryTranscript(sessionManager, query, ownership.bodies);
@@ -1362,11 +1386,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * text, and every send of the claim, the first one included, sends that stored form, so each
 	 * send of a claim is the same request whatever the mask holds by then.
 	 */
-	async #appendRetain(
-		kind: RetainKind,
-		signal?: AbortSignal,
-		everyNTurns = this.config.retainEveryNTurns,
-	): Promise<void> {
+	async #appendRetain(kind: RetainKind, signal?: AbortSignal): Promise<void> {
 		const forced = kind === "forced";
 		const gate = this.#retainGate(kind);
 		const sessionManager = this.session.sessionManager;
@@ -1397,12 +1417,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 						gate,
 						documentId,
 						documentText: true,
-						append: { everyNTurns, options: extract },
+						append: { everyNTurns: this.config.retainEveryNTurns, options: extract },
 					},
 					ownership.bodies,
 				);
 				userTurns = read.userTurns;
-				if (gateWaits(gate, userTurns)) return;
+				if (read.gateWaits) return;
 				if (read.unfinished) {
 					if (!(await this.#finishUnfinished(sessionManager, ownership, documentId))) return;
 					continue;
@@ -1450,12 +1470,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					{
 						scope,
 						retentionHeaderId: ownership.retentionHeaderId,
+						gate,
 						documentId,
-						append: { everyNTurns, options: extract },
+						append: { everyNTurns: this.config.retainEveryNTurns, options: extract },
 					},
 					ownership.bodies,
 				);
 				userTurns = read.userTurns;
+				if (read.gateWaits) return;
 				if (!this.#ownsSession(sessionManager, ownership)) return;
 				if (read.unfinished) continue;
 				const fresh = sessionManager.readReducer(

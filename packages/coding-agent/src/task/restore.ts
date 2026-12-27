@@ -414,6 +414,9 @@ async function findRevivals(
 /**
  * Register `revival`'s interrupted turn as a background job of its parent, telling it
  * which of its own children in `revivals` go on beside it.
+ *
+ * Keep this long-lived callback out of {@link findRevivals}: its scope holds everything read from
+ * the restored transcripts, and a closure there would keep all of it until the relaunched turn ends.
  */
 async function startRevival(
 	session: AgentSession,

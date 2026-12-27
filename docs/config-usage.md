@@ -56,13 +56,13 @@ Key integration points:
 
 User-level base (only one; omp never reads another tool's home-directory config):
 
-- OMP native: the active agent directory, `getAgentDir()` (normally `~/.omp/agent`; `PI_CONFIG_DIR`, a named profile, or the default-profile `PI_CODING_AGENT_DIR` changes it as described below)
+- OMP native: the active agent directory, `getAgentDir()` (normally `~/.omp/agent`; `PI_CONFIG_DIR`, `OMP_CONFIG_ROOT`, a named profile, or the default-profile `PI_CODING_AGENT_DIR` changes it as described below)
 
 Project-level bases:
 
 - `<cwd>/.omp`
 
-`CONFIG_DIR_NAME` is `.omp` (`packages/utils/src/dirs.ts`). `PI_CONFIG_DIR` changes the OMP user root used by the generic helpers. In the default profile, `PI_CODING_AGENT_DIR` replaces the whole agent directory, so it relocates the generic `getConfigDirs()` / `findConfigFile()` OMP user base along with native discovery, settings, and runtime state. Project bases stay `<cwd>/.omp`. Named profiles ignore `PI_CODING_AGENT_DIR`.
+`CONFIG_DIR_NAME` is `.omp` (`packages/utils/src/dirs.ts`). `PI_CONFIG_DIR` selects the directory under HOME, and an absolute `OMP_CONFIG_ROOT` replaces that config root. In the default profile, `PI_CODING_AGENT_DIR` replaces the whole agent directory, so it relocates the generic `getConfigDirs()` / `findConfigFile()` OMP user base along with native discovery, settings, and runtime state. Project bases stay `<cwd>/.omp`. Named profiles derive their agent directory from the config root and ignore `PI_CODING_AGENT_DIR`.
 
 ## Profiles
 

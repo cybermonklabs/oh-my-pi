@@ -235,6 +235,7 @@ function launchSessionStatsDashboard(
 	args: StatsDashboardArgs,
 	owner: Pick<SlashCommandRuntime, "settings" | "session" | "sessionManager">,
 ) {
+	// Throws inside the callers' try: they report the refusal as the launch failure.
 	assertSessionsOnDisk(owner.sessionManager.getStorage(), "/stats", STATS_DISK_ONLY_REASON);
 	const judge = resolveJudge({
 		settings: owner.settings,
