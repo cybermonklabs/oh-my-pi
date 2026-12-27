@@ -92,7 +92,8 @@ it("reports every agent's work from the session that owns the job manager, and a
 		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 		sessionManager,
 		modelRegistry,
-		settings: Settings.isolated(),
+		// Services off: a top-level session with them on asks a daemon on this machine first, and reads busy meanwhile.
+		settings: Settings.isolated({ "launch.enabled": false }),
 		extensionRunner: runner,
 		ownedAsyncJobManager: jobs,
 		agentId: "Main",

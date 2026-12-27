@@ -58,6 +58,7 @@ import { isPromptCachePrewarmSupported } from "@oh-my-pi/pi-catalog/compat/promp
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
+import { type ActorWorkReading, NO_ACTOR_WORK } from "./actor-work";
 
 export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult };
 
@@ -641,6 +642,17 @@ export class CacheWarmer {
 
 	get status(): CacheWarmingStatus {
 		return this.#statusOf(this.#run?.change);
+	}
+
+	/**
+	 * Busy while a decision, refresh or bridge compaction is under way (a run without an armed timer); wakes at the
+	 * next decision while one is armed.
+	 */
+	actorWork(): ActorWorkReading {
+		const run = this.#run;
+		if (!run) return NO_ACTOR_WORK;
+		if (run.timer === undefined) return { busy: true, backgroundJobs: 0, wakeAt: undefined };
+		return { busy: false, backgroundJobs: 0, wakeAt: run.nextWarmAt };
 	}
 
 	/**
