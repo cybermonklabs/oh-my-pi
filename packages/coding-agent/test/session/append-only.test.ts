@@ -49,6 +49,7 @@ import {
 	responsesToolCallAnswer,
 } from "../helpers/openai-gateway";
 import { pinSnapshotHost } from "../helpers/snapshot-host";
+import { type HeldWarmerTimer, holdWarmerTimer } from "../helpers/warmer-timer";
 
 const MINUTE = 60_000;
 const GPT62 = "gpt-6.2-sol";
@@ -1225,12 +1226,7 @@ for (const added of [true, false]) {
 	);
 }
 
-/**
- * An 11-second cache entry is refreshed after one second, exactly at the ten-second expiry margin.
- * Timer drift can put the warmer past that margin. Rewind the session clock after the main prompt resolves,
- * before the warmer's timer fires: dispatch and any strict-fallback retry have recorded the entry's touch,
- * so only the refresh decision reads the earlier clock.
- */
+/** An 11-second cache entry, refreshed one second after each request, and an extension that always decides to warm it. */
 function cacheWarmingFixture(): Pick<Row, "bindPrompt" | "modelsYml" | "options"> {
 	const extension: ExtensionFactory = pi => {
 		pi.on("cache_warming_decision", () => ({ action: "warm" }));
@@ -1247,6 +1243,16 @@ function cacheWarmingFixture(): Pick<Row, "bindPrompt" | "modelsYml" | "options"
 			settings: Settings.isolated({ ...defaultSettings, "providers.cacheWarming": "off" }),
 		},
 	};
+}
+
+/**
+ * Stops the session's clock and holds the warmer's refresh timer from here on, so the refresh goes out when the row
+ * fires it: an event loop that stalls cannot age the 11-second entry past the lifetime a refresh needs left.
+ */
+function holdCacheWarming(session: AgentSession): HeldWarmerTimer {
+	const now = Date.now();
+	vi.spyOn(Date, "now").mockImplementation(() => now);
+	return holdWarmerTimer(session);
 }
 
 inventory(
@@ -1267,17 +1273,18 @@ inventory(
 					{ status: 400 },
 				);
 			},
-			async drive({ session, settings, setClock }) {
+			async drive({ session, settings }) {
 				await session.prompt("Record the initial strict declarations.");
 				const replay = Promise.withResolvers<void>();
 				const unsubscribe = session.subscribe(event => {
 					if (event.type === "cache_warming_end") replay.resolve();
 				});
+				using refreshTimer = holdCacheWarming(session);
 				try {
 					cfgProvidersCacheWarming.override(settings, "idle");
 					await session.prompt("Reject a kept strict declaration.");
-					setClock(-1);
 					recordsAfterMain = responsePrefixRecords(session);
+					refreshTimer.fire();
 					await withTimeout(replay.promise, 8_000, "Warmer did not finish its replay");
 				} finally {
 					unsubscribe();
@@ -1315,15 +1322,15 @@ inventory(
 				if (turn === 3) replayed.resolve();
 				return undefined;
 			},
-			async drive({ session, settings, setClock }) {
+			async drive({ session, settings }) {
 				session.setThinkingLevel(ThinkingLevel.High);
 				await session.prompt("Before adding a tool and changing effort.");
 				await session.refreshRpcHostTools([lookupTool()]);
 				session.setThinkingLevel(ThinkingLevel.Low);
 				cfgProvidersCacheWarming.override(settings, "idle");
-				// The live agent turn uses timers itself. Wait for the real replay's fetch, not a fixed sleep.
+				using refreshTimer = holdCacheWarming(session);
 				await session.prompt("After adding the tool and changing effort.");
-				setClock(-1);
+				refreshTimer.fire();
 				try {
 					await withTimeout(replayed.promise, 8_000, "Warmer did not send a replay");
 				} catch (cause) {

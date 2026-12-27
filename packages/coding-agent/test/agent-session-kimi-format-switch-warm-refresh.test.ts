@@ -20,6 +20,7 @@ import { cfgProvidersKimiApiFormat } from "@oh-my-pi/pi-coding-agent/session/set
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { holdWarmerTimer, WARMER_REFRESH_DELAY_MS } from "./helpers/warmer-timer";
 
 /** Where Kimi Code takes each API format's requests. */
 const MESSAGES = "https://api.kimi.com/coding/v1/messages";
@@ -28,12 +29,8 @@ const CHAT_COMPLETIONS = "https://api.kimi.com/coding/v1/chat/completions";
 /** Prompt tokens each reply reports, enough for the warmer's economics to refresh an idle session's entry. */
 const PROMPT_TOKENS = 800_000;
 
-/**
- * How long the test waits for a refresh: the warmer sends one a second after the reply on an 11-second lifetime. The
- * warmer schedules it on the platform clock inside a whole session, which fake timers would also stop; the test waits
- * for the refresh request itself and gives up after this long, so a warmer that sends none passes as well.
- */
-const REFRESH_WINDOW_MS = 8_000;
+/** How long the test waits for a refresh that must not be sent. */
+const WAIT_LIMIT_MS = 8_000;
 
 function sse(events: readonly Record<string, unknown>[], named: boolean): Response {
 	const body = events
@@ -111,8 +108,14 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 		vi.restoreAllMocks();
 	});
 
-	/** The endpoints a session's requests went to: one prompt, then `switchTo` (if any), then the refresh window. */
-	async function run(switchTo: "openai" | undefined): Promise<string[]> {
+	/**
+	 * A Kimi Code session whose warmer runs on the test's clock: `Date.now` holds still, and the warmer's refresh timer
+	 * waits for the test. `prompt` sends one main request and returns the slot the warmer scheduled, once the request's
+	 * touch and the schedule exist. `fireRefreshTimer` then runs the warmer's timer with the clock `late` ms past that
+	 * slot. `urls` lists the endpoints the session's requests went to, and `requested(count)` settles when there are
+	 * `count` of them.
+	 */
+	async function startSession() {
 		const dir = TempDir.createSync("@pi-kimi-format-switch-warm-refresh-");
 		cleanups.push(() => dir.remove());
 		const k3 = getBundledModel<"openai-completions">("kimi-code", "k3");
@@ -124,13 +127,13 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 			promptCache: { short: 11, long: 11 },
 		};
 		const urls: string[] = [];
-		const refreshed = Promise.withResolvers<void>();
+		const requests = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
 		const spy = vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch(async input => {
 				const url = String(input instanceof Request ? input.url : input);
 				if (url !== MESSAGES && url !== CHAT_COMPLETIONS) throw new Error(`Unexpected request to ${url}`);
 				urls.push(url);
-				if (urls.length === 2) refreshed.resolve();
+				requests[urls.length - 1]?.resolve();
 				return url === MESSAGES ? messagesAnswer(urls.length) : completionsAnswer(urls.length);
 			}),
 		);
@@ -160,27 +163,60 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 			skipPythonPreflight: true,
 		});
 		cleanups.push(() => session.dispose());
-		const realNow = Date.now.bind(Date);
-
-		await session.prompt("first");
-		// The warmer decides a second after the send, exactly at its ten-second expiry margin on this 11-second
-		// lifetime: a timer that fires a millisecond late would find the margin passed. Rewinding the clock a minute
-		// after the prompt keeps the decision inside it.
-		vi.spyOn(Date, "now").mockImplementation(() => realNow() - 60_000);
-		if (switchTo) cfgProvidersKimiApiFormat.set(settings, switchTo);
-		await Promise.race([refreshed.promise, Bun.sleep(REFRESH_WINDOW_MS)]);
-		await session.dispose();
-		return urls;
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const refreshTimer = holdWarmerTimer(session);
+		return {
+			session,
+			settings,
+			urls,
+			requested: (count: number) => requests[count - 1]!.promise,
+			async prompt(text: string): Promise<number> {
+				await session.prompt(text);
+				const slot = now + WARMER_REFRESH_DELAY_MS;
+				expect(session.cacheWarmingStatus).toMatchObject({ state: "scheduled", nextWarmAt: slot });
+				return slot;
+			},
+			fireRefreshTimer(slot: number, late: number): void {
+				now = slot + late;
+				refreshTimer.fire();
+			},
+		};
 	}
 
-	it("refreshes the entry on the endpoint the next request reads while the setting stays", async () => {
-		const urls = await run(undefined);
+	it("refreshes the entry on the endpoint the next request reads while the setting stays, from a timer 2 s late", async () => {
+		const { session, urls, requested, prompt, fireRefreshTimer } = await startSession();
+		fireRefreshTimer(await prompt("first"), 2_000);
 
+		// Eight seconds left of the 11-second entry, over the five-second floor: the decision goes on to refresh.
+		expect(session.cacheWarmingStatus).toMatchObject({ state: "scheduled" });
+		await requested(2);
 		expect(urls.slice(0, 2)).toEqual([MESSAGES, MESSAGES]);
 	}, 30_000);
 
+	it("refuses the refresh a timer 6 s late would send, and warms the entry again after the next request", async () => {
+		const { session, urls, requested, prompt, fireRefreshTimer } = await startSession();
+		fireRefreshTimer(await prompt("first"), 6_000);
+
+		// Four seconds left of the 11-second entry, under the five-second floor: refused at the timer, nothing sent.
+		expect(session.cacheWarmingStatus).toMatchObject({
+			state: "inactive",
+			reason: "cache expiry safety margin reached",
+		});
+		expect(urls).toEqual([MESSAGES]);
+
+		fireRefreshTimer(await prompt("second"), 0);
+		await requested(3);
+		expect(urls.slice(0, 3)).toEqual([MESSAGES, MESSAGES, MESSAGES]);
+	}, 30_000);
+
 	it("sends no refresh to the endpoint the setting moved away from", async () => {
-		const urls = await run("openai");
+		const { settings, urls, requested, prompt, fireRefreshTimer } = await startSession();
+		const slot = await prompt("first");
+		cfgProvidersKimiApiFormat.set(settings, "openai");
+		fireRefreshTimer(slot, 0);
+		// A refresh the decision let through goes out after it: wait a while for one that must not come.
+		await Promise.race([requested(2), Bun.sleep(WAIT_LIMIT_MS)]);
 
 		// Precondition: the prompt went to the endpoint the catalog's format names.
 		expect(urls[0]).toBe(MESSAGES);

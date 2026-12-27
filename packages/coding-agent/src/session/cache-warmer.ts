@@ -41,13 +41,16 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
+	type DispatchHold,
 	type Model,
 	openAICompletionsReasoningOptions,
 	resolveCacheRetention,
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { bedrockSendsForcedToolChoice } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { openAICompletionsSendsNonDefaultToolChoice } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { mapOpenAIResponsesToolChoiceForTools } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -134,10 +137,12 @@ const CACHE_WARMING_DECIDE_TIMEOUT_MS = 2_000;
 const REPLAY_OUTPUT_PRIOR_TOKENS = 512;
 /** A bridge compaction is decided this long before its entry expires, so its request still reads the entry. */
 const BRIDGE_COMPACTION_LEAD_MS = 60_000;
-/** Minimum remaining cache lifetime for a warming decision to act. */
+/** Least cache lifetime a scheduled refresh leaves, and the most a warming decision needs left to act. */
 const CACHE_WARMING_EXPIRY_MARGIN_MS = 10_000;
 /** Status reason while a bridge compaction holds the entry. */
 const BRIDGE_IN_PROGRESS_REASON = "bridge compaction in progress";
+/** Stop reason when the entry has too little lifetime left for a refresh to reach it. */
+const EXPIRY_MARGIN_REASON = "cache expiry safety margin reached";
 
 /**
  * Prompt size from which a streaming wait may be bridged with compaction:
@@ -508,6 +513,11 @@ interface ActiveRun extends CacheWarmRequest {
 	entry: TrackedCacheEntry;
 	/** The request can be refreshed without changing its cache key ({@link isReplayable}). */
 	replayable: boolean;
+	/**
+	 * The refresh goes out through hooks that check the entry's expiry again as it is sent, so a decision may act
+	 * on a short-lived entry with less than the full expiry margin left.
+	 */
+	sendChecked: boolean;
 	/** Dollars the provider billed for this run's refreshes. */
 	spent: number;
 	/** Decisions taken so far; the "compact" strategy compacts at the first. */
@@ -777,6 +787,13 @@ export class CacheWarmer {
 			this.#stop("cache lifetime unavailable");
 			return dispatched;
 		}
+		// The warmer checks the entry's expiry again as the refresh goes out, in `onPayload` and in its dispatch hold,
+		// which runs before every HTTP attempt. An auth gateway (`transport: "pi-native"`) builds and sends the request
+		// on its own host, and an extension's provider stream or custom API need call neither.
+		const sendChecked =
+			request.model.transport !== "pi-native" &&
+			!getProviderHooks(request.model.provider)?.stream &&
+			!getCustomApi(request.model.api);
 		this.#run = {
 			...request,
 			change,
@@ -789,6 +806,7 @@ export class CacheWarmer {
 			nextWarmAt: 0,
 			extensionOverride: false,
 			replayable: isReplayable(request.model, request.options),
+			sendChecked,
 			spent: 0,
 			decisions: 0,
 			bridgeFailed: false,
@@ -875,6 +893,40 @@ export class CacheWarmer {
 	#expiresAt(run: ActiveRun): number | undefined {
 		const seconds = run.model.promptCache?.[run.tier];
 		return seconds === undefined ? undefined : run.entry.touchedAt + seconds * 1000;
+	}
+
+	/**
+	 * Whether the run's entry, expiring at `expiresAt`, has less lifetime left than a warming action needs: the expiry
+	 * margin, or, where the refresh is checked again as it is sent, half of what the schedule leaves when that is less,
+	 * so a short-lived entry whose timer fires late is still refreshed.
+	 */
+	#pastExpiryFloor(run: ActiveRun, expiresAt: number): boolean {
+		const lifetime = expiresAt - run.entry.touchedAt;
+		const floor = run.sendChecked
+			? Math.min(CACHE_WARMING_EXPIRY_MARGIN_MS, (lifetime - run.delayMs) / 2)
+			: CACHE_WARMING_EXPIRY_MARGIN_MS;
+		return Date.now() > expiresAt - floor;
+	}
+
+	/**
+	 * The check a refresh runs as it goes out, past any wait for a provider slot or a pause: in its `onPayload`, and
+	 * as its dispatch hold before every HTTP attempt, retries and provider resends included. An entry that reached its
+	 * expiry floor meanwhile is not refreshed, and the throw keeps the request unsent. The transport reads the hold's
+	 * probe again in the step that sends, after it authorized the attempt: a credential lookup or signing that ran
+	 * past the floor sends the attempt back to the hold, which then refuses it.
+	 */
+	#refuseLateSend(run: ActiveRun): DispatchHold {
+		const late = (): boolean => {
+			const expiresAt = this.#expiresAt(run);
+			return this.#run === run && expiresAt !== undefined && this.#pastExpiryFloor(run, expiresAt);
+		};
+		const refuse: DispatchHold = () => {
+			if (!late()) return;
+			this.#stop(EXPIRY_MARGIN_REASON);
+			run.controller.signal.throwIfAborted();
+		};
+		refuse.isClosed = late;
+		return refuse;
 	}
 
 	/** Latest decision time at which a bridge compaction still reads the entry before it expires. */
@@ -1118,6 +1170,7 @@ export class CacheWarmer {
 	/** Sends the request with `max_tokens: 0`: the provider reads the prompt and returns usage without generating. */
 	async #prewarm(run: ActiveRun): Promise<AssistantMessage | undefined> {
 		const onPayload = run.options.onPayload;
+		const refuseLateSend = this.#refuseLateSend(run);
 		let stream: CacheWarmStream;
 		try {
 			stream = await this.#deps.stream(run.model, run.context, {
@@ -1125,8 +1178,9 @@ export class CacheWarmer {
 				prewarm: true,
 				signal: run.controller.signal,
 				// A refresh owns its lifetime; it must not reuse the ended turn's hold.
-				beforeDispatch: agentPauseGate.dispatchHold(run.controller.signal),
+				beforeDispatch: agentPauseGate.dispatchHold(run.controller.signal, refuseLateSend),
 				onPayload: (payload, model, signal) => {
+					refuseLateSend();
 					run.refreshSentAt = Date.now();
 					return onPayload?.(payload, model, signal);
 				},
@@ -1160,6 +1214,7 @@ export class CacheWarmer {
 		let stream: CacheWarmStream;
 		const replaySignal = AbortSignal.any([run.controller.signal, cutoff.signal]);
 		const onPayload = run.options.onPayload;
+		const refuseLateSend = this.#refuseLateSend(run);
 		const replayOptions: SimpleStreamOptions = {
 			...run.options,
 			maxTokens: 1,
@@ -1167,8 +1222,9 @@ export class CacheWarmer {
 			// The armed options carry the agent loop's own hold, bound to a turn
 			// that has ended and to its pause reporting. A refresh is a request of
 			// the warmer's, so `/pause` holds it on the warmer's own lifetime.
-			beforeDispatch: agentPauseGate.dispatchHold(replaySignal),
+			beforeDispatch: agentPauseGate.dispatchHold(replaySignal, refuseLateSend),
 			onPayload: (payload, model, signal) => {
+				refuseLateSend();
 				run.refreshSentAt = Date.now();
 				return onPayload?.(payload, model, signal);
 			},
@@ -1269,8 +1325,7 @@ export class CacheWarmer {
 		if (!reason) {
 			const expiresAt = this.#expiresAt(run);
 			if (expiresAt === undefined) reason = "cache lifetime unavailable";
-			else if (Date.now() > expiresAt - CACHE_WARMING_EXPIRY_MARGIN_MS)
-				reason = "cache expiry safety margin reached";
+			else if (this.#pastExpiryFloor(run, expiresAt)) reason = EXPIRY_MARGIN_REASON;
 		}
 		if (!reason) return true;
 		this.#stop(reason);
