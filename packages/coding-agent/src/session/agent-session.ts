@@ -19526,6 +19526,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#releaseQueuedInputReservations();
 				this.#sessionGeneration = ++this.#sessionGenerationSequence;
 				this.agent.reset();
+				// The reset removes the delivered plan reference from live requests even if the manager switch fails.
+				this.#planReferenceSent = false;
 				this.#maintenance.clearPrefixToolCalls();
 				this.#prunedTerminalFailure = undefined;
 				// Clearing custody here prevents a later failed manager switch from reviving outgoing inputs.
@@ -19554,7 +19556,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} finally {
 					// The manager can switch headers before its disk write fails.
 					if (this.sessionManager.getHeader() !== header) {
-						this.#planReferenceSent = false;
 						this.#planReferencePath = "local://PLAN.md";
 						this.#planReferenceApproval = undefined;
 					}
